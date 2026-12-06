@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from tests.support.config_helpers import offline_pipeline
 
 from reef.core.reports import ReportValidationError
 from reef.testing import OfflinePipeline
@@ -19,7 +20,7 @@ QUICKSTART = REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart"
 @pytest.fixture
 def pipeline(monkeypatch: pytest.MonkeyPatch) -> OfflinePipeline:
     monkeypatch.setenv("REEF_TOKEN", "test-token")
-    return OfflinePipeline.from_deployment(QUICKSTART / "serve.yaml")
+    return offline_pipeline(QUICKSTART / "serve.yaml")
 
 
 def reported_call(pipeline: OfflinePipeline, question: str, answer: str, demonstration: str) -> None:

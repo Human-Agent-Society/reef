@@ -146,6 +146,8 @@ SECTIONS = (
                 RemoteInferenceSettings,
                 "The remote inference component that runs the engines.",
             ),
+            Table("inference.runtime", InferenceProxySettings, "With ``inference.runtime.type: inference_proxy``."),
+            Table("inference.runtime", TinkerInferenceSettings, "With ``inference.runtime.type: tinker``."),
         ),
     ),
     Section(
@@ -174,8 +176,6 @@ SECTIONS = (
         "Recipe selection, artifact activation and pipeline stages.",
         (
             Table("recipe.config", WeightTrainingRecipe, "Every recipe has ``training-mode``."),
-            Table("recipe.runtime", InferenceProxySettings, "With ``recipe.runtime.type: inference_proxy``."),
-            Table("recipe.runtime", TinkerInferenceSettings, "With ``recipe.runtime.type: tinker``."),
             Table(
                 "recipe.jobs",
                 JobsSettings,

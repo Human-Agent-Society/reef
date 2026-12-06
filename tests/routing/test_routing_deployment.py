@@ -677,7 +677,6 @@ def test_the_documented_validate_command_reads_a_public_configuration_without_do
                     "routing_manifest": str(deployment_manifest),
                     "routing_deployment": {"deployment_id": "validate-test"},
                 },
-                "recipe": {"implementation": "recipe"},
                 "inference": {"upstream_url": "http://127.0.0.1:8101", "upstream_model": "provider-student"},
             }
         )

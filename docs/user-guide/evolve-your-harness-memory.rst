@@ -230,8 +230,8 @@ The example learns from the live sessions of pi clients. It needs:
   in ``REEF_UPSTREAM_API_KEY``. Edit the ``inference`` section of the file for another model;
 - the pi harness on the host of each client.
 
-The deployment file selects the recipe and sets the options of the method
-(`serve.yaml <../../recipes/reasoning_bank/examples/serve.yaml>`__). The recipe class names the four classes, so
+The recipe file selects the recipe and sets the options of the method
+(`recipe.yaml <../../recipes/reasoning_bank/examples/recipe.yaml>`__). The recipe class names the four classes, so
 the file names none of them:
 
 .. code:: yaml
@@ -249,15 +249,24 @@ the file names none of them:
              max_items_per_trace: 3
              max_items: 50
 
+The deployment file (`serve.yaml <../../recipes/reasoning_bank/examples/serve.yaml>`__) names the harness:
+
+.. code:: yaml
+
    harness:
      adapter: pi
      state_dir: .reef/reasoning-bank/harness
 
-Start Reef from the repository root:
+Start Reef from the repository root, and mount the recipe file on the scenario of the clients, here
+``reasoning-bank``:
 
 .. code:: bash
 
    reef serve -c recipes/reasoning_bank/examples/serve.yaml
+
+.. code:: bash
+
+   reef scenario mount reasoning-bank recipes/reasoning_bank/examples/recipe.yaml
 
 Connect a pi client in a second terminal. The command installs the served tree and makes the ``pi`` command run
 through Reef (`A coding agent <connect-an-agent.rst#a-coding-agent>`__):

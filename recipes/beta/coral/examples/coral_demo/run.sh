@@ -43,6 +43,9 @@ while ! curl -sf http://127.0.0.1:8900/healthz > /dev/null; do
     sleep 5
 done
 
+# The demo's scenario (run.py's SCENARIO) runs the CORAL recipe.
+python3 -m reef scenario mount coral-demo "$PWD/recipe.yaml"
+
 # CORAL runtime (agents + gateway + grader) with the reef adapter spliced in;
 # writes work/coral-demo/bundle.json.
 python3 run.py --work "$CORAL_TTT_STATE_DIR" "$@"

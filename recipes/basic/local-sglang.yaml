@@ -1,4 +1,4 @@
-# Local inference (SGLang) — 1+ GPUs, recipe, no training.
+# Local inference (SGLang) — 1+ GPUs, no training: each scenario records its traffic.
 # Reef creates the SGLang and Reef server processes from the inference settings.
 # Set CUDA_VISIBLE_DEVICES=0 to select a particular GPU.
 #
@@ -18,7 +18,5 @@ inference:
   model-path: Qwen/Qwen2.5-7B-Instruct
   backend: sglang
   tensor-parallel-size: 1
-recipe:
-  implementation: recipe
 storage:
   agent-record-dir: .reef/agent-record

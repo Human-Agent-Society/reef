@@ -76,7 +76,7 @@ class SFTRecipe(WeightTrainingRecipe):
     jobs = SFTJobData
     # training: the built-in sft algorithm. Every job trains, with cross-entropy on each turn that trains.
     algorithm = "sft"
-    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
     evaluation = AlwaysActivate
 
     @classmethod

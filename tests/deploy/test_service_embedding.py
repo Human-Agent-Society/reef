@@ -112,7 +112,7 @@ def test_a_plugin_artifact_backend_gets_its_config_and_the_deployment_context(tm
 @pytest.mark.unit
 def test_service_config_reads_the_artifact_backend_from_the_storage_section() -> None:
     backend = {"module": MEMORY_BACKEND, "config": {"label": "memory"}}
-    layout = translate_layout({"recipe": {"implementation": "recipe"}, "storage": {"artifact_backend": backend}})
+    layout = translate_layout({"storage": {"artifact_backend": backend}})
 
     assert service_config_from_mapping(layout).artifact_backend == backend
     assert service_config_from_mapping({"reef": {"recipe": "recipe"}}).artifact_backend == "git_lfs"

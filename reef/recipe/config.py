@@ -80,7 +80,7 @@ def stage_config_in_pipeline(config: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def recipe_config_from_section(section: Any, path: str, framework_sections: tuple[str, ...] = ()) -> dict[str, Any]:
-    """Read a ``{implementation, config, runtime, report}`` section into a flat recipe config, before validation.
+    """Read a ``{implementation, config, report}`` section into a flat recipe config, before validation.
 
     ``path`` names the section in error messages: ``recipe`` in a file, or
     ``components.<name>`` in a composite recipe. A field under ``config`` goes
@@ -97,9 +97,9 @@ def recipe_config_from_section(section: Any, path: str, framework_sections: tupl
             "see the configuration layout in docs/reference/configuration.rst"
         )
     for key in section:
-        if key not in ("implementation", "config", "runtime", "report"):
+        if key not in ("implementation", "config", "report"):
             raise RecipeConfigError(
-                f"{path}.{key} is not accepted: {path} takes implementation, config, runtime and report; "
+                f"{path}.{key} is not accepted: {path} takes implementation, config and report; "
                 f"recipe fields go under {path}.config"
             )
     supplied = section.get("config", {})
@@ -119,8 +119,6 @@ def recipe_config_from_section(section: Any, path: str, framework_sections: tupl
     for name in sections:
         if name in resolved and not isinstance(resolved[name], Mapping):
             raise RecipeConfigError(f"{path}.config.{name} must be an object")
-    if "runtime" in section:
-        resolved["runtime"] = section["runtime"]
     if section.get("report") is not None:
         resolved["report"] = section["report"]
     return resolved
@@ -131,9 +129,8 @@ def recipe_config_from_file_layout(loaded: Any) -> dict[str, Any]:
 
     The file selects its class under ``recipe.implementation``, its fields under
     ``recipe.config``, the config of its stages under ``recipe.samples`` and
-    ``recipe.jobs`` (``stage_config_in_pipeline``), its runtime under
-    ``recipe.runtime`` and its report type under ``recipe.report``. A standalone file names its model in the ``inference``
-    section; a deployment supplies its already resolved runtime instead.
+    ``recipe.jobs`` (``stage_config_in_pipeline``) and its report type under ``recipe.report``. A standalone file
+    names its model in the ``inference`` section; a deployment supplies its already resolved runtime instead.
     """
     if not isinstance(loaded, Mapping):
         raise RecipeConfigError("recipe config must be a YAML object")

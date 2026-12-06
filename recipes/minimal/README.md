@@ -37,10 +37,12 @@ export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
 reef serve -c recipes/minimal/examples/slime/serve.yaml    # or examples/tinker/serve.yaml
 ```
 
-When `/healthz` answers, run the client in a second terminal:
+When `/healthz` answers, mount the recipe file beside the deployment file on the client's scenario, `demo`, and
+run the client, in a second terminal:
 
 ```bash
 export REEF_TOKEN=reef-local
+reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml    # or examples/tinker/recipe.yaml
 python recipes/minimal/examples/client.py
 ```
 
@@ -71,7 +73,9 @@ minimal/
     agent.py             the same loop for an agent whose run is two model calls
     versions.py          lists the versions, and serves the first one again
     slime/serve.yaml     a deployment on two GPUs
+    slime/recipe.yaml    its recipe, which the client's scenario mounts
     tinker/serve.yaml    a deployment on Tinker
+    tinker/recipe.yaml   its recipe
 ```
 
 The test is [`tests/recipes/minimal/test_minimal_recipe.py`](../../tests/recipes/minimal/test_minimal_recipe.py).

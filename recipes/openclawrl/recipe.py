@@ -59,5 +59,5 @@ class OpenClawRLRecipe(WeightTrainingRecipe):
     # worker module holds the frozen teacher's passes over the hint candidates before each step, and the loss of
     # the step: the reward term plus the distillation term toward the teacher.
     algorithm = OpenclawrlAlgorithm
-    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
     evaluation = AlwaysActivate

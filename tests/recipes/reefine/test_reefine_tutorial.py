@@ -15,6 +15,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from tests.support.config_helpers import load_deployment
 from tests.support.config_helpers import load_harness_deployment as load_config
 from tests.support.harness_jobs import configured_component, objects_of
 
@@ -65,7 +66,8 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     """The demos use the built-in recipe with tutorial-local state, no agent, training_mode manual (one step per
     accepted instruction and no failure driven step between them) and the evaluation's floor over the one health task,
     so a change publishes when the tree still works and an extension still waits."""
-    from reef.api.assembly.server import _upstream_runtime, load_named_recipe
+    from reef.api.assembly.server import DeploymentRecipes, deployment_objects
+    from reef.deploy.scenario_cli import recipe_object
 
     monkeypatch.setenv("REEF_UPSTREAM_URL", "http://127.0.0.1:8000")
     monkeypatch.setenv("REEF_UPSTREAM_MODEL", "provider/model-a")
@@ -104,12 +106,10 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     assert config["harness"]["state_dir"].startswith("recipes/beta/reefine/examples/work/")
     assert config["reef"]["port"] == 8901 and config["reef"]["token"] == "reef-local"
 
-    service = service_config_from_mapping(config)
-    built, runtime = load_named_recipe(
-        "deployment",
-        {**os.environ, "REEF_RECIPE_CONFIG_DIR": str(TUTORIAL / "configs")},
-        default_runtime=_upstream_runtime(service),
-    )
+    # run.sh mounts deployment.recipe.yaml on the demo's scenario; the scenario loads it with the deployment's settings.
+    service = service_config_from_mapping(load_deployment(path))
+    built = DeploymentRecipes(service, os.environ).load(recipe_object(TUTORIAL / "configs" / "deployment.recipe.yaml"))
+    runtime = deployment_objects(service, os.environ, runs_training=False).runtime
     assert isinstance(built, ReefineRecipe) and built.adapter == "pi"
     rule = built.activation_rule()
     assert isinstance(rule, AlwaysActivate) and rule.review_kinds == {"extension"}

@@ -2,7 +2,8 @@
 # two for the actor (tensor parallel 2) and two for two single-GPU engines.
 # Every value is literal except the two run.sh computes: TTTD_STATE_DIR, the
 # absolute root all durable state hangs off, and REEF_INFERENCE_HOST, this
-# machine's IP.
+# machine's IP. run.sh then mounts recipe.yaml, the tttd recipe, on the task's scenario
+# (reef scenario mount tttd-<task> recipe.yaml).
 
 reef:
   host: 127.0.0.1
@@ -23,16 +24,6 @@ inference:
   model-path: work/model
   timeout-s: 7200
   handler-factory: reef.inference.engines.sglang.chat:SGLangInferenceHandler
-recipe:
-  implementation: recipes.tttd.recipe:TTTDRecipe
-  # The step grid. The job stage reads it from here, and so does harness/harbor_agent.py, so the harness and the
-  # stack cannot disagree about the step.
-  samples:
-    groups-per-step: 8
-    rollouts-per-group: 64
-  jobs:
-    # One job is the whole grid, groups-per-step x rollouts-per-group samples: the same value as global-batch-size.
-    job-samples: 512
 training:
   backend: slime
   ready-timeout: 3600

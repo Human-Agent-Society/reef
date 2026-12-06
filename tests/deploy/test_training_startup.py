@@ -33,11 +33,6 @@ from reef.execution.listener import bind_listener
 from reef.train.slime_backend.launch import SlimeDeployment, global_batch_size, slime_arguments
 
 RECIPE = "recipes.sao.recipe:SAORecipe"
-#: The resolved pipeline of RECIPE with the job size that the tests set: each stage names its class (RFC #1861).
-SAO_STAGES = {
-    "samples": {"module": "recipes.sao.samples:SAOSamples"},
-    "jobs": {"module": "recipes.sao.jobs:SAOJobData", "config": {"buffer_size": 8}},
-}
 CONTROL_TOKEN_ENV = "REEF_REMOTE_CONTROL_TOKEN"
 FULL_WEIGHTS = ArtifactFormat("full")
 INFERENCE_TOKEN_ENV = "REEF_REMOTE_INFERENCE_TOKEN"
@@ -45,10 +40,8 @@ INFERENCE_TOKEN_ENV = "REEF_REMOTE_INFERENCE_TOKEN"
 
 def training_config():
     return {
-        "recipe": {"implementation": RECIPE},
-        "pipeline": {"jobs": {"config": {"buffer_size": 4}}},
         "inference": {"model-path": "/models/demo"},
-        "training": {"options": {"lr": 0.000001, "use-critic": True, "global-batch-size": 4}},
+        "training": {"backend": "slime", "options": {"lr": 0.000001, "use-critic": True, "global-batch-size": 4}},
     }
 
 
@@ -75,11 +68,10 @@ def clean_environment():
         yield
 
 
-def test_cli_and_yaml_share_selected_recipe_and_native_option_parsing(tmp_path):
+def test_cli_and_yaml_share_native_option_parsing(tmp_path):
     overrides = {
-        "recipe.implementation": RECIPE,
         "inference.model-path": "/models/demo",
-        "pipeline.jobs.config.buffer_size": "8",
+        "training.backend": "slime",
         "training.options.lr": "0.000002",
         "training.options.use-critic": "true",
         "training.options.global-batch-size": "4",
@@ -90,7 +82,6 @@ def test_cli_and_yaml_share_selected_recipe_and_native_option_parsing(tmp_path):
     cli_config, _ = resolve_deployment_config(command_line_config({}), overrides, tmp_path / "cli")
     for config in (file_config, cli_config):
         reef = config["reef"]
-        assert config["pipeline"] == SAO_STAGES
         assert reef["training_backend_options"] == {
             "lr": "0.000002",
             "use-critic": True,
@@ -199,8 +190,8 @@ def test_cli_only_training_resolves_public_config_references(tmp_path):
     config, _ = resolve_deployment_config(
         command_line_config({}),
         {
-            "recipe.implementation": RECIPE,
             "inference.model-path": "/models/demo",
+            "training.backend": "slime",
             "training.config.checkpoint_dir": "work/checkpoints",
             "training.options.hf-checkpoint": "${inference.model-path}",
             "training.options.save": "${training.config.checkpoint_dir}/megatron",
@@ -246,12 +237,10 @@ def test_cli_only_training_downloads_once_and_transports_the_resolved_config(tmp
         main(
             [
                 "serve",
-                "--recipe.implementation",
-                RECIPE,
                 "--inference.model-path",
                 "org/model",
-                "--pipeline.jobs.config.buffer_size",
-                "8",
+                "--training.backend",
+                "slime",
                 "--training.options.use-critic",
                 "true",
                 "--training.options.global-batch-size",
@@ -262,14 +251,12 @@ def test_cli_only_training_downloads_once_and_transports_the_resolved_config(tmp
     assert downloads == ["org/model"]
     reef = configs[0]["reef"]
     assert reef["model_path"] == "/downloaded/snapshot"
-    assert configs[0]["pipeline"] == SAO_STAGES
     assert interpolate_config(configs[0], reef["training_backend_options"]["hf-checkpoint"]) == reef["model_path"]
     assert not paths[0].exists()
     assert not (tmp_path / "reef.yaml").exists()
 
 
-@pytest.mark.parametrize("recipe", [RECIPE, "recipes.openclawrl.recipe:OpenClawRLRecipe"])
-def test_training_planning_does_not_import_gpu_packages(tmp_path, recipe):
+def test_training_planning_does_not_import_gpu_packages(tmp_path):
     script = """
 import sys
 class NoTrainingImports:
@@ -283,11 +270,6 @@ config, _ = resolve_deployment_config(json.loads(sys.argv[1]), None, sys.argv[2]
 assert config['processes'][-1]['name'] == 'reef'
 """
     raw = training_config()
-    raw["recipe"]["implementation"] = recipe
-    if "openclawrl" in recipe:
-        raw["pipeline"]["samples"] = {
-            "config": {"prm_url": "http://external:23001", "prm_tokenizer_path": "/models/judge"}
-        }
     result = subprocess.run(
         [sys.executable, "-c", script, json.dumps(raw), str(tmp_path / "serve.yaml")],
         capture_output=True,
@@ -486,8 +468,6 @@ def test_free_loopback_port_is_outside_the_ephemeral_ports_and_skips_reserved_an
 )
 def test_no_local_inference_component_without_local_engines(tmp_path, change):
     raw = {**training_config(), **change}
-    if "backend" in change["inference"]:
-        raw["recipe"]["implementation"] = "reef.recipe.sft:SFTRecipe"
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert [service["name"] for service in config["processes"]] == ["reef"]
     assert not config["processes"][0].get("depends_on")
@@ -613,7 +593,6 @@ def test_vllm_serving_engines_get_their_options_and_slime_gets_no_engine_flags(t
 
 def test_a_deployment_without_an_inference_engine_trains_on_every_gpu(tmp_path):
     overrides = {
-        "recipe.implementation": "reef.recipe.sft:SFTRecipe",
         "inference.model-path": "/models/demo",
         "inference.backend": "none",
         "training.options.actor-num-gpus-per-node": "8",
@@ -631,23 +610,6 @@ def test_a_deployment_without_an_inference_engine_trains_on_every_gpu(tmp_path):
         for argument in argv
     )
     assert serving_config(config, None)["type"] == "none"
-
-
-def test_a_deployment_without_an_inference_engine_refuses_a_composite_recipe(tmp_path):
-    raw = {
-        "recipe": {
-            "implementation": "reef.recipe.composite:CompositeRecipe",
-            "config": {
-                "components": {
-                    "weights": {"implementation": "reef.recipe.sft:SFTRecipe"},
-                    "records": {"implementation": "recipe"},
-                }
-            },
-        },
-        "inference": {"model-path": "/models/demo", "backend": "none"},
-    }
-    with pytest.raises(DeployConfigError, match="cannot serve a composite recipe"):
-        resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
 
 
 def test_slime_serves_on_a_remote_inference_component(tmp_path):

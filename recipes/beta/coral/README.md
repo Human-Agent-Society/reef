@@ -41,11 +41,12 @@ npm install -g opencode-ai
 ./run.sh
 ```
 
-`run.sh` downloads `Qwen/Qwen3-8B` to `work/model` on the first run, starts `reef serve -c serve.yaml` and waits for
-`/healthz`. Then `run.py` starts CORAL's `AgentManager` on the task in `task/`: implement a stable merge of two
-sorted lists, scored by the fraction of checks that pass. Two agents run until 8 attempts are graded (`--agents`,
-`--max-attempts`). The run then writes `work/coral-demo/bundle.json`: the score over time, the best attempt, the
-model revisions served and the token counts.
+`run.sh` downloads `Qwen/Qwen3-8B` to `work/model` on the first run, starts `reef serve -c serve.yaml`, waits for
+`/healthz`, and mounts `recipe.yaml` on the demo's scenario (`reef scenario mount coral-demo recipe.yaml`). Then
+`run.py` starts CORAL's `AgentManager` on the task in `task/`: implement a stable merge of two sorted lists, scored
+by the fraction of checks that pass. Two agents run until 8 attempts are graded (`--agents`, `--max-attempts`). The
+run then writes `work/coral-demo/bundle.json`: the score over time, the best attempt, the model revisions served
+and the token counts.
 
 Without GPUs, `smoke/run_smoke.sh` runs `run.py` against the Reef service with a canned model and a scripted CORAL
 runtime. `coral validate task/` checks the task package.
@@ -83,7 +84,8 @@ coral/
   bundle.py              the run's result bundle from the journal and the reports
   examples/coral_demo/
     serve.yaml           the Slime deployment: Qwen3-8B LoRA on 4 GPUs
-    run.sh               downloads the model, starts Reef, runs run.py
+    recipe.yaml          the CORAL recipe, which the demo's scenario mounts
+    run.sh               downloads the model, starts Reef, mounts the recipe, runs run.py
     run.py               CORAL's AgentManager with the adapter and the watcher
     task/                the CORAL task: the seed, the grader and the LiteLLM gateway config
     smoke/               the run without GPUs: a canned Reef service and a scripted runtime

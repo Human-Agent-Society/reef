@@ -1,0 +1,11 @@
+# The TTTD recipe of serve.yaml beside this file. smoke.py mounts it on the scenario that it creates, as
+# reef scenario mount does.
+recipe:
+  implementation: recipes.tttd.recipe:TTTDRecipe
+  # TTTD's step grid: one group of four rollouts.
+  samples:
+    groups-per-step: 1
+    rollouts-per-group: 4
+  jobs:
+    # One job is the whole grid, groups-per-step x rollouts-per-group samples: the same value as batch-size.
+    job-samples: 4

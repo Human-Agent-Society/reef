@@ -1,7 +1,7 @@
 """The AIME benchmark as the GEPA method's task side: pins, scorer, feedback.
 
 Everything the method needs to know about AIME lives here, and nothing here
-knows about GEPA beyond its ``Feedback`` hook: ``gepa.yaml`` names the scorer
+knows about GEPA beyond its ``Feedback`` hook: ``gepa.recipe.yaml`` names the scorer
 as ``evolution.evaluation.scorer`` and the feedback as the method's
 ``feedback``, and Reef calls them with a task prompt and a run result.
 The answer table is keyed by the prompt text because that is all a run

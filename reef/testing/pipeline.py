@@ -9,9 +9,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from reef.api.assembly.server import weight_recipe_config
+from reef.api.assembly.server import recipe_of
 from reef.api.request_handling import normalize_request_payload
-from reef.config.parsing import service_config_from_mapping
+from reef.config.parsing import mounted_recipe_settings, service_config_from_mapping
 from reef.config.training import training_deployment_for
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.job_data import JobData, Sample
@@ -19,8 +19,8 @@ from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import ReportValidationError, validate_report_payload
 from reef.core.trajectory.index import TrajectoryIndex
 from reef.deploy.orchestrator import load_deployment
-from reef.recipe import Recipe, WeightTrainingRecipe, load_recipe
-from reef.recipe.registry import recipe_class_for
+from reef.deploy.scenario_cli import recipe_object
+from reef.recipe import Recipe, WeightTrainingRecipe
 from reef.samples.context import PipelineContext
 from reef.train.component import training_backend_facts
 from reef.train.slime_backend import objectives as slime_objectives
@@ -73,26 +73,30 @@ class OfflinePipeline:
         self.trajectories = TrajectoryIndex()
 
     @classmethod
-    def from_deployment(cls, path: str | Path, *, scenario: str = "test") -> OfflinePipeline:
-        """The pipeline of the weight-training recipe that the deployment file at ``path`` selects.
+    def from_deployment(cls, path: str | Path, recipe_path: str | Path, *, scenario: str = "test") -> OfflinePipeline:
+        """The pipeline of the weight-training recipe of the recipe file at ``recipe_path`` on the deployment of the
+        deployment file at ``path``.
 
-        The file is read as ``reef serve`` reads it, environment variables included, and the recipe is loaded as
-        each service loads it: its ``recipe.config``, ``pipeline`` and ``activation`` sections apply. The jobs are
-        for the deployment's training backend, whose facts give ``backend``. The training backend and the inference
-        engines are not started. ``ValueError``: the recipe does not train weights.
+        Both files are read as ``reef serve`` and ``reef scenario mount`` read them, environment variables included,
+        and the recipe is loaded as control loads a mounted recipe (``reef.api.assembly.server.recipe_of``): its
+        ``recipe.config``, ``pipeline`` and ``activation`` sections apply. The jobs are for the deployment's training
+        backend, whose facts give ``backend``. The training backend and the inference engines are not started.
+        ``ValueError``: the recipe does not train weights, or the deployment names no training backend.
         """
         loaded = load_deployment(str(path), None)
         if loaded.listener is not None:
             # Nothing serves here: release the port that reef.port 0 bound.
             loaded.listener.close()
-        settings = service_config_from_mapping(loaded.resolved)
-        recipe_type = recipe_class_for(settings.recipe)
-        if recipe_type is None or not issubclass(recipe_type, WeightTrainingRecipe):
-            raise ValueError(f"{path} selects {settings.recipe!r}, which is not a weight-training recipe")
-        config, values = weight_recipe_config(recipe_type, settings, os.environ)
+        settings = mounted_recipe_settings(
+            service_config_from_mapping(loaded.resolved), recipe_object(Path(recipe_path))
+        )
+        recipe = recipe_of(settings, os.environ)
+        if not isinstance(recipe, WeightTrainingRecipe):
+            raise ValueError(f"{recipe_path} selects {settings.recipe!r}, which is not a weight-training recipe")
+        if settings.training_backend is None:
+            raise ValueError(f"{path} names no training.backend: the deployment trains no weights")
         component_config = training_deployment_for(settings.training_backend).component_config(asdict(settings))
-        facts = training_backend_facts(component_config, model_path=config["model"]["path"])
-        recipe = load_recipe(recipe_type, config, os.environ, field_values=values)
+        facts = training_backend_facts(component_config, model_path=str(settings.model_path))
         return cls(recipe, backend=facts.algorithm_backend, scenario=scenario)
 
     def call(

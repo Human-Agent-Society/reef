@@ -2,7 +2,8 @@
 # two for the actor (tensor parallel 2) and two for two single-GPU engines.
 # The cardinalities and sequence limits below are deployment inputs, not
 # algorithm constants; harness/config.py reads the same values so a
-# qualification and a full run cannot silently disagree.
+# qualification and a full run cannot silently disagree. run.sh starts it, and then mounts recipe.yaml, the tttd
+# recipe and its step grid, on the task's scenario (reef scenario mount guidance-ttt-<task> recipe.yaml).
 
 reef:
   host: 127.0.0.1
@@ -23,16 +24,6 @@ inference:
   model-path: ${GUIDANCE_MODEL_PATH}
   timeout-s: 7200
   handler-factory: reef.inference.engines.sglang.chat:SGLangInferenceHandler
-recipe:
-  implementation: recipes.tttd.recipe:TTTDRecipe
-  # The step grid. The job stage reads it from here, and so does harness/config.py, so the harness and the
-  # stack cannot disagree about the step.
-  samples:
-    groups-per-step: 2
-    rollouts-per-group: 4
-  jobs:
-    # One job is the whole grid, groups-per-step x rollouts-per-group samples: the same value as global-batch-size.
-    job-samples: 8
 training:
   backend: slime
   ready-timeout: 3600

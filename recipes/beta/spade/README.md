@@ -45,11 +45,10 @@ Known limitations:
 ```bash
 export TINKER_API_KEY=... REEF_TOKEN=reef-local REEF_SPADE_STATE_DIR="$PWD/work/spade"
 reef serve -c recipes/beta/spade/examples/tinker/serve.yaml
-curl -s -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-  -d '{"name": "spade"}' http://127.0.0.1:8900/reef/scenarios
+reef scenario mount spade recipes/beta/spade/examples/tinker/recipe.yaml
 ```
 
-The `POST` creates the scenario, and round 0 starts when the training pipeline first asks for job data. Each
+The mount creates the scenario with the generated-task recipe of `recipe.yaml`, and round 0 starts when the training pipeline first asks for job data. Each
 generation's report is the state document `report/<n>` of the scenario's task store `generated-tasks`. To read the
 report of generation 0:
 
@@ -66,7 +65,8 @@ Designer may read, then `validate`.
 
 The generator's keys, in `recipe.samples.generator.config`:
 
-- `generator_url` (required): the generator, `${endpoints.generator}`.
+- `generator_url` (required): the generator of the deployment's `generator` section, `http://127.0.0.1:8910` at its
+  default host and port.
 - `count` (8): the Designer's proposals in each generation.
 - `skills` (none): the skills that the proposals cycle through.
 - `difficulty` (`medium`): `easy`, `medium` or `hard`, the difficulty that the Designer aims for.
@@ -76,10 +76,10 @@ The generator's keys, in `recipe.samples.generator.config`:
 - `designer_report` (true): report each proposal's regret against the Designer's call.
 - `served_model` (the deployment's): the model that the Designer and the hint plays ask for.
 
-The deployment also sets the rounds (`rounds`, `jobs-per-round`, `description`), the split (`eval-fraction`,
-`split-seed`; keep both fixed for the life of a scenario), the `generator` section (`generator.designer-url` and
-`generator.designer-model` send the Designer to another model), and the rollouts in
-`recipe.config.job_parameters.rollout`. See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst)
+The recipe file also sets the rounds (`rounds`, `jobs-per-round`, `description`), the split (`eval-fraction`,
+`split-seed`; keep both fixed for the life of a scenario), and the rollouts in `recipe.config.job_parameters.rollout`.
+The deployment file's `generator` section (`generator.designer-url` and `generator.designer-model`) sends the Designer
+to another model. See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst)
 and the [settings reference](../../../docs/reference/configuration-settings.rst#recipe).
 
 ## Results
@@ -94,7 +94,8 @@ spade/
   generator.py           SpadeTaskGenerator: the Designer's generations, the hint plays and the regret reports
   generation.py          the experience section of the prompt, and the records of one generation
   examples/tinker/
-    serve.yaml           a Tinker deployment with the generator and the generated-task recipe
+    serve.yaml           a Tinker deployment with the generator
+    recipe.yaml          the generated-task recipe, which the scenario mounts
 ```
 
 The tests are in [`tests/recipes/spade/`](../../../tests/recipes/spade/).

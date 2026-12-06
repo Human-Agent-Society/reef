@@ -39,6 +39,7 @@ from reef.api.assembly.server import (
     build_data_store,
     build_dispatcher,
     build_task_files,
+    composes_components,
     default_served_url,
     deployment_adapter,
     harness_components,
@@ -55,7 +56,6 @@ from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, d
 from reef.control.workers.serving import ServingWorker
 from reef.execution.workers import SERVICE_NAMES
 from reef.observability import build_record_observer
-from reef.recipe.composite import CompositeRecipe
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
@@ -112,7 +112,7 @@ class InferenceApp(ServiceApp):
                 runtime,
                 upstream_api_key=settings.upstream_api_key,
                 inference_timeout_s=settings.inference_timeout_s,
-                for_codex=deployment_adapter(settings, recipe) == "codex",
+                for_codex=deployment_adapter(settings) == "codex",
                 connection_limit=settings.inference_connection_limit,
             ),
         )
@@ -203,7 +203,7 @@ class TrainingApp(ServiceApp):
 
     def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
         recipe, live = load_deployment(settings, environ, runs_training=True)
-        if isinstance(recipe, CompositeRecipe):
+        if composes_components(settings):
             live = replace(
                 live,
                 served_endpoint=ServedEndpoint(

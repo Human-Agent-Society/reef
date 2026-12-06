@@ -24,6 +24,7 @@ harbor/science/       the Science Q&A stage
     judge_server.py   the reef-eval template judge
   tests/grade.py      the verifier that returns the judge's final score
 serve.yaml            the training stack config
+recipe.yaml           the sdft recipe, which run.py mounts on each stage's scenario
 docker-compose.yaml   the stack in the reef image on eight GPUs
 run.sh                checks the setup and runs run.py
 results/              the learning curve of the recorded run

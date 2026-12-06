@@ -57,7 +57,7 @@ The recipe class names them (`recipe.py <../../recipes/sdft/recipe.py>`__):
    # training: SdftAlgorithm trains every job. At each optimizer step it sends each sample's teacher sequence to
    # the GPU workers. It names their two functions: the self-teacher's pass before the step, and the KL loss.
    algorithm = SdftAlgorithm
-   # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+   # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
    evaluation = AlwaysActivate
 
 1. The report (control): the demonstration
@@ -128,14 +128,14 @@ request and then the reply. The teacher's sequence is the teacher's request and 
 
 **The data of a job.** SDFT keeps the default
 (`definition <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__): a job holds its samples as they come.
-The deployment sets the size of a job to the batch of one optimizer step, so each job is one step
-(`serve.yaml <../../recipes/sdft/examples/quickstart/serve.yaml>`__):
+The recipe file sets the size of a job to the batch of one optimizer step, so each job is one step
+(`recipe.yaml <../../recipes/sdft/examples/quickstart/recipe.yaml>`__):
 
 .. code:: yaml
 
    jobs:
-     # A job starts when four reports wait: one optimizer step.
-     job-samples: ${training.config.global_batch_size}
+     # A job starts when four reports wait: one optimizer step, training.config.global_batch_size.
+     job-samples: 4
 
 3. The algorithm (training): the self-teacher and the KL loss
 -------------------------------------------------------------
@@ -245,7 +245,7 @@ one to serve the model and one to train it, inside the
 `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__, with
 ``Qwen/Qwen2.5-1.5B-Instruct`` in ``~/models/``.
 
-The deployment file selects the recipe and sets the settings of its classes:
+The recipe file selects the recipe and sets the settings of its classes:
 
 .. code:: yaml
 
@@ -256,13 +256,13 @@ The deployment file selects the recipe and sets the settings of its classes:
        # does not train.
        max-teacher-tokens: 2048
      jobs:
-       # A job starts when four reports wait: one optimizer step.
-       job-samples: ${training.config.global_batch_size}
+       # A job starts when four reports wait: one optimizer step, training.config.global_batch_size.
+       job-samples: 4
      algorithm:
        # SDFT's own loss: KL(teacher || student) over the whole vocabulary.
        divergence: forward
 
-Start Reef, and run the client in a second terminal:
+Start Reef. In a second terminal, mount the recipe file on the client's scenario, and run the client:
 
 .. code:: bash
 
@@ -272,6 +272,7 @@ Start Reef, and run the client in a second terminal:
 .. code:: bash
 
    export REEF_TOKEN=reef-local
+   reef scenario mount sdft-quickstart recipes/sdft/examples/quickstart/recipe.yaml
    python recipes/sdft/examples/quickstart/client.py
 
 For each step, the client asks four questions, reports each answer with its demonstration, and waits for the new

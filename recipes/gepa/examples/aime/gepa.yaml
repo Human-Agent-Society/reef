@@ -1,61 +1,12 @@
-# The recipe the AIME driver boots: run.py loads this file, fills
+# The deployment the AIME driver boots: run.py loads this file and the recipe
+# file beside it, gepa.recipe.yaml, fills the recipe's
 # evolution.evaluation.tasks with the pinned validation split, builds the
-# implementation below, and serves it from its own embedded Reef server. The
-# Pi runs the driver runs point at that service, so the problems it solves
-# are recorded traffic and the method reflects on the served tree's own
-# transcripts.
+# recipe, and serves it from its own embedded Reef server. The Pi runs the
+# driver runs point at that service, so the problems it solves are recorded
+# traffic and the method reflects on the served tree's own transcripts.
 #
 # ${REEF_*} values interpolate from the environment through reef's config
 # loader; run.sh exports the defaults.
-
-# The GEPA recipe names the class of each part of a GEPA iteration: one job is
-# one minibatch, the method is GEPA (the archive, Pareto parent sampling, and
-# the reflective proposal), and the evaluation is GEPA's validation pass, which
-# keeps a candidate by a strict improvement of its mean score. This file gives
-# only what the deployment chooses.
-recipe:
-  implementation: recipes.gepa.recipe:GEPARecipe
-
-  config:
-    evolution:
-      # The first tree, beside this file: rules.md is the quickstart's system
-      # prompt and the only evolvable file; config/primary.json (Pi starts with
-      # no built-in tools, one model call per problem) and the extension that
-      # makes the rules Pi's whole system prompt reproduce the quickstart's
-      # request envelope and never change. run.py resolves the path.
-      seed: seed
-      method:
-        config:
-          # The archive is the method's state/archive.json, which Reef commits
-          # with each step: the candidates, their validation vectors and the
-          # metric-call count a resumed run continues from. run.py sets seed from
-          # --seed and trainset_size to the pinned training split, so each
-          # iteration walks GEPA's own minibatch order.
-          # The minibatch size is also the size of a job: the third report
-          # closes the minibatch and starts the step. Both correct and incorrect
-          # transcripts contribute to reflection.
-          minibatch_size: 3
-          seed: 0
-          skip_perfect_score: true
-          perfect_score: 1.0
-          max_metric_calls: 150
-          # The evolvable parts of the tree. run.py appends "skill" under REEF_GEPA_MULTI=1.
-          components: [rules]
-          # The wording GEPA's own default evaluator writes into the reflective
-          # records, in the harness/ package.
-          feedback: harness.aime:AIMEFeedback
-      evaluation:
-        # The validation set, which the evaluation scores every candidate on.
-        # Left empty here because it is data, not configuration: run.py fills it
-        # with the 45 validation problems from the pinned split before build_recipe.
-        tasks: []
-        # The quickstart's containment score over one run, in the harness/
-        # package. run.py binds this scorer and the feedback hook to a
-        # serializable answer and context snapshot after it builds the recipe.
-        scorer: harness.aime:AIMEAnswerScorer
-        # The recipe's policy is GEPA's rule: publish a candidate whose validation
-        # mean is strictly above the served tree's. The served tree's scores come
-        # from the score cache.
 
 harness:
   adapter: pi

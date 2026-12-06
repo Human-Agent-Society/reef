@@ -1,4 +1,7 @@
 # SDFT on two GPUs: Qwen2.5-1.5B-Instruct, one GPU trains and one GPU serves. See client.py beside this file.
+# Start it, then mount the recipe file beside it on the client's scenario:
+#   reef serve -c recipes/sdft/examples/quickstart/serve.yaml
+#   reef scenario mount sdft-quickstart recipes/sdft/examples/quickstart/recipe.yaml
 reef:
   host: 127.0.0.1
   port: 8900
@@ -11,20 +14,6 @@ inference:
   tensor-parallel-size: 1
   options:
     router-port: 30000
-
-# The recipe and its settings.
-recipe:
-  implementation: recipes.sdft.recipe:SDFTRecipe
-  samples:
-    # A teacher sequence (the request, the demonstration and the response) longer than the trainer's window
-    # does not train.
-    max-teacher-tokens: 2048
-  jobs:
-    # A job starts when four reports wait: one optimizer step.
-    job-samples: ${training.config.global_batch_size}
-  algorithm:
-    # SDFT's own loss: KL(teacher || student) over the whole vocabulary.
-    divergence: forward
 
 # Slime: where it saves, the batch, the model's architecture, the optimizer.
 training:

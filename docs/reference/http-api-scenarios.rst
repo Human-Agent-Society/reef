@@ -2,8 +2,7 @@ HTTP API: scenarios
 ===================
 
 A scenario is one workload: its records, trainers, artifacts and settings. Every scenario uses the deployment's
-components and runtime, and its settings survive restarts. A scenario runs the deployment's recipe, or a recipe that
-it mounts (`Mount a recipe on a scenario <configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__). Create it before inference, or let a report or a
+components and runtime, and its settings survive restarts. A scenario runs the recipe that it mounts, or keeps its records and trains nothing when it mounts none (`Mount a recipe on a scenario <configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__). Create it before inference, or let a report or a
 record import create it (``reef.allow-implicit-scenario-creation``). ``reef.max-scenarios`` and
 ``reef.max-loaded-scenarios`` limit scenarios (`Server settings <configuration-settings.rst#server>`__).
 
@@ -45,7 +44,7 @@ artifacts are also its training starts, with ``operation: creation`` and a ``sou
 scenario ignores ``artifact_id``, ``component`` and ``serves``, and applies ``owner`` and ``recipe``.
 
 **Errors:** Reef registers no scenario, except for a ``recipe`` that fails when the new scenario loads. The scenario
-then runs the deployment's recipe.
+then mounts no recipe.
 
 - 400: an unknown key or wrong type, an item that is not an artifact or has no ``source_uri``, an invalid layout, an
   owner that cannot change, a refused ``recipe``, or a second scenario of a weight-training deployment that cannot
@@ -90,7 +89,7 @@ Reads the settings of a scenario.
 
 **Response:** 200 with ``Cache-Control: no-store``: the stored ``training_mode``, ``artifact_evaluation``,
 ``activation``, ``serving_config``, ``samples_config`` and
-``recipe`` (null when the scenario runs the deployment's recipe);
+``recipe`` (null when the scenario mounts none);
 ``effective_activation`` and
 ``effective_serving_config`` with the deployment's values filled in (default activation ``{"module": "always",
 "config": {}}``), from the scenario's recipe; ``served``, each component's served artifacts and weights; and
@@ -124,10 +123,10 @@ Changes one or more settings.
 .. container:: config
 
    ``recipe`` : object or null
-       The recipe that the scenario mounts in place of the deployment's: ``implementation`` and the other keys of a
-       deployment file's ``recipe`` section, and ``pipeline`` and ``activation``
+       The recipe that the scenario runs: ``implementation`` and the other keys of a recipe file's ``recipe``
+       section, and ``pipeline`` and ``activation``
        (`Mount a recipe on a scenario <configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__). null unmounts it,
-       and the scenario runs the deployment's recipe. A running job goes on. The trainers reload and replay the
+       and the scenario keeps its records and trains nothing. A running job goes on. The trainers reload and replay the
        records that no job consumed; the training start stays. Only the service token sets it.
 
    ``training_mode`` : string

@@ -5,11 +5,6 @@ reef:
   host: 127.0.0.1
   port: 8900
   token: ${REEF_TOKEN}
-recipe:
-  implementation: reef.recipe.harness:HarnessEvolutionRecipe
-  config:
-    evolution: {}
-
 harness:
   # The harness adapter: a built-in name, or a name of the reef.harness_adapters entry point group.
   adapter: pi

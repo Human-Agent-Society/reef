@@ -1,0 +1,31 @@
+# The Reefine recipe (beta) of deployment.yaml beside this file: the demo's floor evaluation, training_mode manual.
+# ./run.sh mounts it on the demo's scenario once Reef serves:
+#   reef scenario mount reefine-demo recipes/beta/reefine/examples/configs/deployment.recipe.yaml \
+#     --url http://127.0.0.1:8901 --token reef-local
+recipe:
+  implementation: recipes.beta.reefine.recipe:ReefineRecipe
+  # The recipe uses the upstream runtime's model for evaluation as well as serving.
+
+  config:
+    evolution:
+      # No binary: at startup reef installs the descriptor's pinned pi under
+      # ~/.local/share/reef-harness/pi, which the demo's show session runs too.
+      # Set harness.binary to a path to use an install of your own instead.
+      evaluation:
+        # The recipe's policy is the floor, and its scorer grades the health task. The floor runs the candidate
+        # alone on the health task and publishes it when the task passes: it checks that the tree still works
+        # (the model binding, the tools, the extensions load), not that the requested change does; the step
+        # page's design and review and the person judge the change itself.
+        tasks:
+          - '[health] Run the shell command `echo reef-ok` with your shell tool and reply with its exact output
+            as a plain word alone on the last line.'
+      # No seed: the first tree is the recipe's own (recipes/beta/reefine/seed), the starter skill.
+    # One step per request and no failure driven step between them: the measurement counts a step per request.
+    training-mode: manual
+
+# Every kept tree serves at once, except one that changes an extension: an evolved extension runs in pi's process
+# with your privileges, so a person activates it (`served` of POST /reef/scenarios/{scenario}/update).
+activation:
+  module: always
+  config:
+    review_kinds: [extension]

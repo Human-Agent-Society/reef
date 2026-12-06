@@ -67,12 +67,7 @@ def component_recipe_config(component: str, section: Any) -> dict[str, Any]:
     A component has no runtime of its own: every component shares the deployment's runtime.
     """
     path = f"components.{component}"
-    settings = recipe_config_from_section(section, path, COMPONENT_FRAMEWORK_SECTIONS)
-    if "runtime" in settings:
-        raise RecipeConfigError(
-            f"{path}.runtime is not accepted: every component shares the deployment's runtime, set by recipe.runtime"
-        )
-    return settings
+    return recipe_config_from_section(section, path, COMPONENT_FRAMEWORK_SECTIONS)
 
 
 @dataclass(frozen=True, kw_only=True)

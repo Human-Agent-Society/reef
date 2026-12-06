@@ -10,7 +10,8 @@
 # Checkpoints and artifacts go to SAO_CKPT_DIR. The training node writes the
 # checkpoints and the Reef server reads them, so both must see that directory.
 #
-# Started by run.sh with SAO_SERVE_YAML=serve-30b.yaml SAO_DRIVER=stream.py.
+# Started by run.sh with SAO_SERVE_YAML=serve-30b.yaml SAO_DRIVER=stream.py; run.sh then mounts recipe-30b.yaml,
+# the SAO recipe, on the drivers' scenario.
 
 reef:
   host: 127.0.0.1
@@ -37,16 +38,6 @@ inference:
     chunked-prefill-size: "4096"
     max-running-requests: "16"
   model-path: ~/models/Qwen3-30B-A3B-Thinking-2507
-recipe:
-  implementation: recipes.sao.recipe:SAORecipe
-  samples:
-    max-artifact-lag: 18
-  jobs:
-    # The fewest samples of one job: one optimizer step of Slime's global batch.
-    job-samples: ${training.config.global_batch_size}
-  algorithm:
-    length-adaptive-lambda: true
-    lambda-alpha: "1.5"
 training:
   backend: slime
   ready-timeout: 1800

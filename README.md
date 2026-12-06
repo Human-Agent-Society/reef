@@ -120,7 +120,8 @@ Use the source checkout for development and for the training examples below.
 ## 🔧 Using Reef
 
 Reef supports two learning surfaces: model **weights** and agent **harnesses**.
-The deployment's recipe determines which surface its scenarios update.
+The deployment declares which surfaces it can update, and the recipe that a scenario mounts decides which one the
+scenario updates.
 
 As a minimal example, start Reef as a pure inference server. This needs SGLang and
 GPU-enabled PyTorch in the environment:
@@ -148,6 +149,9 @@ reef serve -c recipes/sao/examples/imo_answerbench/serve.yaml \
   --reef.port "8900"
 
 curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
+
+# Create the scenario hello-reef and mount the SAO recipe on it
+reef scenario mount hello-reef recipes/sao/examples/imo_answerbench/recipe.yaml
 ```
 
 #### Send an inference request and report feedback
@@ -157,9 +161,9 @@ SAO recipe uses each eligible scored rollout to run a training step.
 
 Reef's inference endpoint is OpenAI- and Anthropic-compatible: `/v1/chat/completions`,
 `/v1/responses` and `/v1/messages` take the provider's own request body. A request includes the
-`x-reef-scenario` header. Inference requests do not create scenarios or select recipes. Create
-the scenario with `POST /reef/scenarios`; it uses the deployment's configured recipe. Then wait
-until `GET /reef/scenarios/{scenario}/inference/status` reports `ready`.
+`x-reef-scenario` header. Inference requests do not create scenarios or select recipes.
+`reef scenario mount` above created the scenario and mounted its recipe. A scenario that mounts no
+recipe keeps its records and trains nothing. Then wait until `GET /reef/scenarios/{scenario}/inference/status` reports `ready`.
 
 The response body uses the provider's OpenAI-compatible format. Reef adds the
 `x-reef-agent-record-id` response header. Its value is the **receipt** that a

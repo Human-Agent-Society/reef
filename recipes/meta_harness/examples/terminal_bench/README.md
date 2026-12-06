@@ -118,7 +118,7 @@ Sandbox `egress_hosts` enables networking, not hostname filtering; see the
 SQLite storage, and Git LFS artifacts without an HTTP listener. Terminus calls
 the model endpoint directly.
 
-`terminal_bench.yaml` names `MetaHarnessRecipe`, which trains in `manual`
+`terminal_bench.recipe.yaml` names `MetaHarnessRecipe`, which trains in `manual`
 mode, so a training request starts
 each step, as `POST /reef/train` does in a deployment. For each step,
 `run.py` queues one request with the dispatcher's `accept_request`, the

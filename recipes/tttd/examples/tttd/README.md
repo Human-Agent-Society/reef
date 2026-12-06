@@ -26,7 +26,9 @@ harness/              agent harness (PUCT search + Reef adapter)
   run_controller.py     training barrier + paired PUCT resume state
   harbor_agent.py       Harbor BaseAgent (imports harbor package)
 serve.yaml            Reef + Ray + Slime/Megatron + SGLang stack config
+recipe.yaml           its tttd recipe and step grid, which run.sh mounts on the task's scenario
 serve-tinker.yaml     the same method on Tinker's hosted LoRA training, no local GPU
+recipe-tinker.yaml    its tttd recipe, with the reduced grid
 run.py                one reef-eval rollout owning the complete TTT trajectory
 run.sh                starts the reef training stack, then runs run.py
 pyproject.toml        makes the harness importable
@@ -156,8 +158,10 @@ pip install -e .
 That runs `harbor/erdos_min_overlap` on the paper grid: 8 groups of 64
 rollouts, one optimizer step, thinking enabled, four GPUs (two train, two
 serve). Nothing has to be
-exported first except `TTTD_TASK` — `run.py`, `harness/harbor_agent.py`, and
-`serve.yaml` each write out the values they use.
+exported first except `TTTD_TASK` — `run.py`, `harness/harbor_agent.py`,
+`serve.yaml` and `recipe.yaml` each write out the values they use. After Reef
+answers, `run.sh` mounts `recipe.yaml` on the task's scenario
+(`reef scenario mount tttd-<task> recipe.yaml`).
 
 Reef starts and stops the shared Ray runtime automatically; no `ray start`
 or fixed Ray port is needed. `run.sh` defaults the local cluster's GPU pool to
@@ -185,7 +189,7 @@ and sizes the memory limits for it — the packing tasks need a longer context
 (`32768`) on the same GPUs, so they get a smaller per-GPU token budget.
 
 The step grid has one source: `groups-per-step` and `rollouts-per-group` under
-`recipe.samples` in `serve.yaml`. `harness/harbor_agent.py`
+`recipe.samples` in `recipe.yaml`. `harness/harbor_agent.py`
 reads them as `GROUPS_PER_STEP` and `ROLLOUTS_PER_GROUP`, so the harness sends
 exactly the coordinates that Reef waits for. Slime's `--global-batch-size` in
 `serve.yaml` must equal their product. A one-step plumbing smoke sets the grid
@@ -205,8 +209,8 @@ the model remotely (see the [Tinker guide](../../../../docs/user-guide/productio
 no GPU, Ray, or model download on this machine, the paper's LoRA, Adam, KL and
 sampling settings, and the reduced 2 x 3 grid for one step. Point the harness at
 it with `TTTD_STACK=serve-tinker.yaml`, export `TINKER_API_KEY` and
-`TTTD_STATE_DIR`, start `python -m reef serve -c serve-tinker.yaml` and run
-`run.py` as `run.sh` does. Raise `rollouts-per-group` before reading anything
+`TTTD_STATE_DIR`, start `python -m reef serve -c serve-tinker.yaml`, mount
+`recipe-tinker.yaml` on the task's scenario, and run `run.py` as `run.sh` does. Raise `rollouts-per-group` before reading anything
 into the update. Tinker's `batch-size` is the rollouts in one optimizer step.
 It must not exceed the grid's rollouts; equal to the grid, it trains one step
 per grid.

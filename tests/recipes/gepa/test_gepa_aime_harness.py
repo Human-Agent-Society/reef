@@ -65,6 +65,12 @@ def load(monkeypatch, tmp_path):
     purge_example_modules()
 
 
+def read_in_place(monkeypatch, driver, files) -> None:
+    """Make the driver read ``files``, configs by file name, in place of the example's files of those names."""
+    read = driver.load_config
+    monkeypatch.setattr(driver, "load_config", lambda path: files[path.name] if path.name in files else read(path))
+
+
 def artifacts_of(recipe) -> ComponentArtifacts:
     """A commit history whose head is the recipe's seed, as a new scenario's root snapshot is."""
     return ComponentArtifacts(TreeArtifacts(recipe.seed), "harness")
@@ -124,12 +130,13 @@ def test_scorer_snapshot_and_feedback_survive_serialization_without_registry(aim
 
 
 def test_the_example_config_loads_the_gepa_recipe(load):
-    """gepa.yaml names the recipe class, and no method class, policy, statistic or job size: the class gives them."""
+    """gepa.recipe.yaml names the recipe class, and no method class, policy, statistic or job size: the class gives
+    them."""
     import yaml
 
     from recipes.gepa import GEPA, GEPARecipe, MinibatchJobData, ValidationMeanPolicy
 
-    section = yaml.safe_load((EXAMPLE_DIR / "gepa.yaml").read_text(encoding="utf-8"))["recipe"]
+    section = yaml.safe_load((EXAMPLE_DIR / "gepa.recipe.yaml").read_text(encoding="utf-8"))["recipe"]
     assert section["implementation"] == "recipes.gepa.recipe:GEPARecipe" and "jobs" not in section
     evolution = section["config"]["evolution"]
     assert set(evolution["method"]) == {"config"} and set(evolution["evaluation"]) == {"tasks", "scorer"}
@@ -151,7 +158,7 @@ def test_driver_preserves_executor_profiles(load, monkeypatch, tmp_path):
     config = driver.load_config(EXAMPLE_DIR / "gepa.yaml")
     config["executors"] = {"cpu-pool": {"backend": "mp", "workers": 2}}
     config["execution"] = {"evolution": "cpu-pool"}
-    monkeypatch.setattr(driver, "load_config", lambda path: config)
+    read_in_place(monkeypatch, driver, {"gepa.yaml": config})
     _, _, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
     assert driver.harness_component(live).worker_executor.backend == "mp"
     # One --seed drives both draws, and the method plans over the training split.
@@ -166,7 +173,7 @@ def test_default_driver_pool_uses_a_stable_answer_snapshot(load, monkeypatch, tm
     config = driver.load_config(EXAMPLE_DIR / "gepa.yaml")
     assert config["execution"]["evolution"]["backend"] == "auto"
     config["execution"]["evolution"]["workers"] = 1
-    monkeypatch.setattr(driver, "load_config", lambda path: config)
+    read_in_place(monkeypatch, driver, {"gepa.yaml": config})
     monkeypatch.setattr("reef.evaluation.harness.runner.run_task", lambda *args, **kwargs: pi_run("### 17"))
     _, recipe, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
     records = memory_records("test")
@@ -248,11 +255,11 @@ def test_driver_binds_the_example_hooks_to_one_snapshot_and_keeps_other_hooks(lo
         isinstance(objects_of(component).scorer, driver.aime.AIMEScorer)
         and objects_of(component).method.feedback is objects_of(component).scorer
     )
-    config = driver.load_config(EXAMPLE_DIR / "gepa.yaml")
-    evolution = config["recipe"]["config"]["evolution"]
+    recipe_file = driver.load_config(EXAMPLE_DIR / "gepa.recipe.yaml")
+    evolution = recipe_file["recipe"]["config"]["evolution"]
     evolution["evaluation"]["scorer"] = "reef.evaluation.harness:VerifierRewardScorer"
     evolution["method"]["config"]["feedback"] = "recipes.gepa:ScoreFeedback"
-    monkeypatch.setattr(driver, "load_config", lambda path: config)
+    read_in_place(monkeypatch, driver, {"gepa.recipe.yaml": recipe_file})
     _, _, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
     component = driver.harness_component(live)
     assert isinstance(objects_of(component).scorer, VerifierRewardScorer) and isinstance(
@@ -345,7 +352,7 @@ def test_the_pins_a_report_names_stay_exact(aime):
 def test_the_seed_tree_carries_the_quickstart_envelope():
     import yaml
 
-    evolution = yaml.safe_load((EXAMPLE_DIR / "gepa.yaml").read_text(encoding="utf-8"))["recipe"]["config"][
+    evolution = yaml.safe_load((EXAMPLE_DIR / "gepa.recipe.yaml").read_text(encoding="utf-8"))["recipe"]["config"][
         "evolution"
     ]
     seed = HarnessTree.read(EXAMPLE_DIR / evolution["seed"])

@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from reef.config.layout import (
+    RECIPE_SECTIONS,
     component_config_arguments,
     name_recipe_classes,
     normalize_component_config,
@@ -216,110 +217,70 @@ def test_null_is_rejected_where_the_field_is_not_optional(tmp_path, section, fie
 
 
 def test_null_is_kept_for_optional_fields(tmp_path):
-    raw = {
-        "inference": {"upstream-url": "http://localhost:8000", "upstream-model": "001", "upstream-api-key": None},
-        "recipe": {"implementation": "recipes.sao.recipe:SAORecipe", "config": {"training-mode": None}},
-    }
-    with pytest.raises(DeployConfigError, match=r"recipe\.config\.training-mode does not accept null"):
-        orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
-    raw["recipe"]["config"] = {}
-    raw["inference"] = {"model-path": "/models/demo", "upstream-api-key": None}
-    raw["training"] = {"options": {"global-batch-size": 1}}
+    raw = {"inference": {"model-path": "/models/demo", "upstream-api-key": None}}
     config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
     assert config["reef"]["upstream_api_key"] is None
 
 
-def test_recipe_config_refuses_the_removed_artifact_cadence(tmp_path):
+def mounted(recipe):
+    """The settings of a deployment of the model ``/models/demo`` that mounts the recipe object ``recipe``."""
+    return mounted_recipe_settings(ServiceSettings(model_path="/models/demo"), recipe)
+
+
+def test_a_mounted_recipe_refuses_null_for_a_field_that_takes_no_null():
+    recipe = {"implementation": "reef.recipe.sft:SFTRecipe", "config": {"training-mode": None}}
+    with pytest.raises(DeployConfigError, match="does not accept null"):
+        mounted(recipe)
+
+
+def test_a_deployment_file_holds_no_recipe_section(tmp_path):
+    for section in RECIPE_SECTIONS:
+        raw = {"inference": {"model-path": "/models/demo"}, section: {}}
+        with pytest.raises(
+            DeployConfigError, match=rf"the deployment file holds no recipe: move its {section} section"
+        ):
+            orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+
+
+def test_recipe_config_refuses_the_removed_artifact_cadence():
     # The training backend's saves decide which versions become artifacts; no recipe setting does.
-    raw = {
-        "inference": {"model-path": "/models/demo"},
-        "recipe": {"implementation": "recipes.sao.recipe:SAORecipe", "config": {"checkpoint-every-n-versions": 1}},
-    }
+    recipe = {"implementation": "recipes.sao.recipe:SAORecipe", "config": {"checkpoint-every-n-versions": 1}}
     with pytest.raises(DeployConfigError, match=r"unknown recipe\.config field: checkpoint_every_n_versions"):
-        orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+        mounted(recipe)
 
 
-def test_recipe_config_refuses_a_stage_setting(tmp_path):
+def test_recipe_config_refuses_a_stage_setting():
     # The training backend owns batch_size; the recipe config has no such field.
-    raw = {
-        "inference": {"model-path": "/models/demo"},
-        "recipe": {"implementation": "recipes.sao.recipe:SAORecipe", "config": {"batch-size": 4}},
-    }
+    recipe = {"implementation": "recipes.sao.recipe:SAORecipe", "config": {"batch-size": 4}}
     with pytest.raises(DeployConfigError, match=r"unknown recipe\.config field: batch_size"):
-        orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+        mounted(recipe)
 
 
-def test_the_recipe_section_holds_the_settings_of_the_recipe_s_stages_and_algorithm(tmp_path):
-    raw = {
-        "inference": {"model-path": "/models/demo"},
-        "recipe": {
-            "implementation": "recipes.sao.recipe:SAORecipe",
-            "samples": {"max-artifact-lag": 2},
-            "jobs": {"job-samples": 4},
-            "algorithm": {"lambda-alpha": 0.5},
-        },
+def test_the_recipe_object_holds_the_settings_of_the_recipe_s_stages_and_algorithm():
+    recipe = {
+        "implementation": "recipes.sao.recipe:SAORecipe",
+        "samples": {"max-artifact-lag": 2},
+        "jobs": {"job-samples": 4},
+        "algorithm": {"lambda-alpha": 0.5},
         "pipeline": {"samples": {"module": "recipes.sao.samples:SAOSamples"}},
-        "training": {"options": {"global-batch-size": 4}},
     }
-    config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
-    settings = service_config_from_mapping(config)
-    # The jobs stage names the recipe's own class (RFC #1861).
+    settings = mounted(recipe)
+    # The pipeline section names the samples class; the jobs stage names the recipe's own class (RFC #1861).
     assert settings.pipeline_settings == {
         "samples": {"module": "recipes.sao.samples:SAOSamples", "config": {"max-artifact-lag": 2}},
         "jobs": {"module": "recipes.sao.jobs:SAOJobData", "config": {"job-samples": 4}},
     }
     assert settings.algorithm_options == {"lambda-alpha": 0.5}
 
-    overrides = {"recipe.jobs.job-samples": "8", "recipe.algorithm.lambda-alpha": "0.25"}
-    config, _ = orchestrator.resolve_deployment_config(raw, overrides, tmp_path / "config.yaml")
-    settings = service_config_from_mapping(config)
-    assert settings.pipeline_settings["jobs"] == {
-        "module": "recipes.sao.jobs:SAOJobData",
-        "config": {"job-samples": 8},
-    }
-    assert settings.algorithm_options == {"lambda-alpha": 0.25}
-
-    raw["pipeline"] = {"jobs": {"config": {"job-samples": 2}}}
-    with pytest.raises(DeployConfigError, match=r"recipe\.jobs and pipeline\.jobs\.config both set"):
-        orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
-
-
-def test_the_older_key_recipe_objective_is_refused(tmp_path):
-    # recipe.objective was the older key of recipe.algorithm (removed by RFC #1918).
-    raw = {
-        "inference": {"model-path": "/models/demo"},
-        "recipe": {"implementation": "recipes.sao.recipe:SAORecipe", "objective": {"lambda-alpha": 0.5}},
-        "training": {"options": {"global-batch-size": 4}},
-    }
-    with pytest.raises(DeployConfigError, match=r"recipe\.objective"):
-        orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
-
-
-def mounted(recipe):
-    """The settings of a deployment of the model ``/models/demo`` that mounts the recipe object ``recipe``."""
-    return mounted_recipe_settings(ServiceSettings(recipe="recipe", model_path="/models/demo"), recipe)
-
-
-def test_a_mounted_recipe_takes_the_pipeline_section():
-    recipe = {
-        "implementation": "recipes.sao.recipe:SAORecipe",
-        "jobs": {"job-samples": 4},
-        "pipeline": {"samples": {"module": "recipes.sao.samples:SAOSamples", "config": {"max-artifact-lag": 2}}},
-    }
-    # The pipeline section names the samples class; the recipe's jobs stage keeps its own class.
-    assert mounted(recipe).pipeline_settings == {
-        "samples": {"module": "recipes.sao.samples:SAOSamples", "config": {"max-artifact-lag": 2}},
-        "jobs": {"module": "recipes.sao.jobs:SAOJobData", "config": {"job-samples": 4}},
-    }
-
     recipe["pipeline"] = {"jobs": {"config": {"job-samples": 2}}}
     with pytest.raises(DeployConfigError, match=r"recipe\.jobs and pipeline\.jobs\.config both set"):
         mounted(recipe)
 
 
-def test_a_mounted_recipe_refuses_null_for_a_field_that_takes_no_null():
-    recipe = {"implementation": "reef.recipe.sft:SFTRecipe", "config": {"training-mode": None}}
-    with pytest.raises(DeployConfigError, match="does not accept null"):
+def test_a_mounted_recipe_refuses_the_older_key_recipe_objective():
+    # recipe.objective was the older key of recipe.algorithm (removed by RFC #1918).
+    recipe = {"implementation": "recipes.sao.recipe:SAORecipe", "objective": {"lambda-alpha": 0.5}}
+    with pytest.raises(DeployConfigError, match=r"recipe\.objective"):
         mounted(recipe)
 
 
@@ -329,7 +290,8 @@ def test_a_mounted_recipe_refuses_null_for_a_field_that_takes_no_null():
 )
 def test_the_settings_that_the_production_guide_shows_are_settings_of_reef(guide, least_blocks):
     """Each YAML block of "Run Reef in production" and of "Production interfaces" holds only sections and keys that
-    the deployment layout takes. A block that shows a harness adapter's descriptor is no deployment file."""
+    the deployment layout takes, or, for a block of recipe sections alone, that a recipe object takes. A block that
+    shows a harness adapter's descriptor is no deployment file."""
     from pathlib import Path
 
     from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
@@ -347,7 +309,8 @@ def test_the_settings_that_the_production_guide_shows_are_settings_of_reef(guide
     assert len(blocks) >= least_blocks
     for block in blocks:
         # The layout refuses a section or a key that no setting declares.
-        translate_layout(yaml.safe_load(block))
+        layout = yaml.safe_load(block)
+        translate_layout(layout, recipe=set(layout) <= set(RECIPE_SECTIONS))
     with pytest.raises(DeployConfigError, match=r"unknown config fields: storage\.record-store"):
         translate_layout({"storage": {"record-store": "postgres"}})
 
@@ -385,7 +348,9 @@ def test_shipped_reef_yamls_use_the_public_layout():
             if not re.search(r"(?m)^(reef|recipe|implementation):", text):
                 continue
             configs.append(path)
-            translate_layout(yaml.safe_load(text))
+            # A recipe file holds recipe sections alone; a scenario mounts it.
+            layout = yaml.safe_load(text)
+            translate_layout(layout, recipe=set(layout) <= set(RECIPE_SECTIONS))
     assert len(configs) >= 15
 
 
@@ -625,24 +590,20 @@ def test_the_named_classes_and_rule_are_the_ones_the_recipe_builds(recipe_type):
     assert "training_objectives" not in named["reef"]
 
 
-def test_each_component_of_a_composite_names_its_stage_classes_and_a_bare_name_names_none(tmp_path):
-    inference = {"upstream-url": "http://127.0.0.1:9", "upstream-model": "demo"}
-    raw = {
-        "recipe": {
-            "implementation": "reef.recipe.composite:CompositeRecipe",
-            "config": {
-                "components": {
-                    "weights": {
-                        "implementation": "reef.recipe.sft:SFTRecipe",
-                        "config": {"pipeline": {"jobs": {"config": {"job_samples": 8}}}},
-                    },
-                    "records": {"implementation": "recipe"},
-                }
-            },
+def test_each_component_of_a_composite_names_its_stage_classes_and_a_deployment_names_none(tmp_path):
+    recipe = {
+        "implementation": "reef.recipe.composite:CompositeRecipe",
+        "config": {
+            "components": {
+                "weights": {
+                    "implementation": "reef.recipe.sft:SFTRecipe",
+                    "config": {"pipeline": {"jobs": {"config": {"job_samples": 8}}}},
+                },
+                "records": {"implementation": "recipe"},
+            }
         },
-        "inference": inference,
     }
-    components = orchestrator.resolve_config(raw, None, tmp_path / "config.yaml").config["reef"]["components"]
+    components = mounted(recipe).recipe_settings["components"]
     assert components["weights"]["report"] == "reef.core.reports.teacher_context:TeacherContextReport"
     assert "report" not in components["records"]
     assert components["weights"]["config"]["pipeline"] == {
@@ -653,16 +614,13 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_bare_name_n
         "samples": {"module": "reef.samples.base:NoSamples"},
         "jobs": {"module": "reef.train.jobs.base:NoJobData"},
     }
-    # A bare name is the record-only recipe or a preset, which sets its stages in its own file.
+    # A deployment holds no recipe, so it names no stage.
+    inference = {"upstream-url": "http://127.0.0.1:9", "upstream-model": "demo"}
     assert (
         "pipeline" not in orchestrator.resolve_config({"inference": inference}, None, tmp_path / "config.yaml").config
     )
 
 
-def test_recipe_report_names_the_report_type_that_replaces_the_recipe_s(tmp_path):
-    raw = {
-        "recipe": {"implementation": "reef.recipe.sft:SFTRecipe", "report": "reef.core.reports:ScoredRolloutReport"},
-        "inference": {"upstream-url": "http://127.0.0.1:9", "upstream-model": "demo"},
-    }
-    config = orchestrator.resolve_config(raw, None, tmp_path / "config.yaml").config
-    assert service_config_from_mapping(config).report_setting == "reef.core.reports:ScoredRolloutReport"
+def test_recipe_report_names_the_report_type_that_replaces_the_recipe_s():
+    recipe = {"implementation": "reef.recipe.sft:SFTRecipe", "report": "reef.core.reports:ScoredRolloutReport"}
+    assert mounted(recipe).report_setting == "reef.core.reports:ScoredRolloutReport"

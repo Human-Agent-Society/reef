@@ -49,16 +49,15 @@ of the job's algorithm, here ``--sdft-divergence``. Reef also sets ``training.op
 algorithm's. Set a flag in one section only: a job whose flag is in both sections fails its check. The Tinker and
 Spindle backends refuse a job with ``algorithm_options``.
 
-A command line override uses the same names, such as ``--recipe.jobs.job-samples 8``.
-
 Choose a ``recipe.implementation``:
 
-- ``recipe`` (default) records requests and reports without training.
-- A class such as ``my_pkg.method:MyRecipe`` loads from an installed package or a parent of the config directory. Existing ``PYTHONPATH`` entries take priority.
-- A bare name loads a preset from ``$REEF_RECIPE_CONFIG_DIR/<name>.yaml``. Presets contain literal deployment YAML. They can select the default recipe or a class that does not train weights.
+- ``recipe`` records requests and reports without training. A scenario that mounts no recipe does the same.
+- A class such as ``my_pkg.method:MyRecipe`` loads from an installed package, or from the ``recipes`` cookbook in
+  the nearest directory above the deployment file. Existing ``PYTHONPATH`` entries take priority.
 
-Only dotted classes accept ``samples``, ``jobs``, ``report`` and the top-level ``pipeline`` and ``activation`` sections.
-The Reef server validates these settings and ``recipe.config.training-mode`` at startup. ``--print-config`` skips this validation.
+Only dotted classes accept ``samples``, ``jobs``, ``report`` and the ``pipeline`` and ``activation`` sections.
+Reef checks these settings and ``recipe.config.training-mode`` when a scenario mounts the recipe, and refuses a
+recipe that fails a check (`Mount a recipe on a scenario <#mount-a-recipe-on-a-scenario>`__).
 For backend job parameters see `Job parameters <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__.
 
 Composite recipes
@@ -111,8 +110,8 @@ See `job size <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__,
 Mount a recipe on a scenario
 ----------------------------
 
-The deployment file's recipe is the recipe of each scenario that mounts none. A scenario can mount a recipe of its
-own with ``recipe`` in `POST /reef/scenarios <http-api-scenarios.rst#post-reef-scenarios>`__ or `POST
+The deployment file holds no recipe. A scenario that mounts no recipe keeps its records and trains nothing. A
+scenario mounts its recipe with ``recipe`` in `POST /reef/scenarios <http-api-scenarios.rst#post-reef-scenarios>`__ or `POST
 .../update <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__. Reef keeps the recipe in the scenario's
 settings. The scenario runs it until an update replaces it, or unmounts it with ``null``.
 
@@ -122,8 +121,8 @@ A mounted recipe is a JSON object with these keys:
 - ``config``, ``samples``, ``jobs``, ``algorithm`` and ``report``: as in the ``recipe`` section.
 - ``pipeline`` and ``activation``: as the sections of those names.
 
-Reef reads the object as it reads these sections of a deployment file, with the deployment's other settings, such
-as the model. The same sections give the same recipe. The object has no ``${...}`` references: give each value.
+Reef reads the object as the sections of a recipe file (``reef scenario mount SCENARIO FILE`` sends one), with the
+deployment's settings, such as the model. The object has no ``${...}`` references: give each value.
 
 ``reef scenario mount SCENARIO FILE`` mounts a recipe file: a YAML file with a ``recipe`` section and, optionally,
 ``pipeline`` and ``activation`` sections. The command expands the file's ``${VAR}`` references from the environment,
@@ -144,8 +143,8 @@ Reef checks the recipe before it stores it, and answers 400 for a recipe that fa
 
 - Only the service token mounts a recipe (403 for another credential). A mounted recipe runs in the control
   process.
-- The recipe trains the same components as the deployment's recipe. For example, a harness deployment mounts a
-  harness recipe, and a composite deployment mounts a composite of the same component names and kinds.
+- The recipe trains only components that the deployment declares: ``weights`` when ``training.backend`` is set,
+  and ``harness`` when the deployment has a ``harness`` section. A record-only recipe fits every deployment.
 - The training backend can run the recipe's algorithm. A harness recipe needs a deployment with a ``harness``
   section; the training service checks the method, the scorer and the evaluation class of each job.
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn
 
@@ -13,10 +14,12 @@ import yaml
 
 import reef
 from reef.cli import main as cli_main
+from reef.core.config import config_option
 from reef.deploy import orchestrator
 from reef.deploy.diagnostics import mask_secrets, startup_report
 from reef.deploy.inference import command_line_config
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.inference.registry import RuntimeFactory
 
 
 @pytest.fixture
@@ -79,16 +82,33 @@ def test_command_line_startup_reports_environment_and_flag_sources(monkeypatch):
     assert "env-secret" not in "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class EnvSettings:
+    batch_size: int = config_option(1, env="REEF_CONFIGURED_BATCH_SIZE")
+
+
+class EnvRuntime(RuntimeFactory):
+    """A runtime whose one setting falls back to an environment variable; it builds no runtime."""
+
+    kind = "env"
+
+    def config_type(self):
+        return EnvSettings
+
+    def __call__(self, config, model_path, recipe_config, environ):
+        raise NotImplementedError
+
+
 def test_declared_environment_fallbacks_are_reported(tmp_path):
     raw = {
-        "recipe": {"implementation": "tests.recipe.test_recipe_config_fields:ConfiguredRecipe"},
-        "inference": {"model-path": "/models/demo"},
-        "training": {"options": {"global-batch-size": 1}},
+        "inference": {
+            "upstream-model": "demo",
+            "runtime": {"type": "tests.deploy.test_startup_diagnostics:EnvRuntime"},
+        },
     }
     resolved, _ = resolve_deployment_config(raw, None, tmp_path / "stack.yaml")
     lines = startup_report(raw, resolved, {}, environ={"REEF_CONFIGURED_BATCH_SIZE": "4"}, from_file=True)
-    assert "  recipe.config.batch-size = 4  (environment REEF_CONFIGURED_BATCH_SIZE)" in lines
-    assert "  training.backend = slime  (automatic)" in lines
+    assert "  inference.runtime.batch-size = 4  (environment REEF_CONFIGURED_BATCH_SIZE)" in lines
 
 
 def test_secrets_are_masked_by_key_name_at_any_depth():

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from tests.support.config_helpers import deployment_layout
+from tests.support.config_helpers import deployment_layout, resolved_recipe
 
 from reef.config.parsing import service_config_from_mapping
 from reef.deploy.execution import process_executor_selection, validate_processes
@@ -123,7 +123,8 @@ def test_openclawrl_isolates_external_models_from_reef_training():
         assert int(command[command.index("--tp") + 1]) == len(pools[name])
         assert "RAY_ADDRESS" not in compose[name].get("environment", {})
     prm = compose["prm"]["command"]
-    judging = config["pipeline"]["samples"]["config"]
+    # The judging stage of the recipe file that each stream's scenario mounts.
+    judging = resolved_recipe(root / "recipe.yaml")["pipeline"]["samples"]["config"]
     assert judging["prm-url"] == f"http://127.0.0.1:{prm[prm.index('--port') + 1]}"
     assert judging["prm-tokenizer-path"] == prm[prm.index("--model-path") + 1]
     assert compose["reef"]["depends_on"] == {"prm": {"condition": "service_healthy"}}

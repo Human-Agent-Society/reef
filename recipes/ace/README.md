@@ -48,7 +48,14 @@ export REEF_UPSTREAM_URL=http://127.0.0.1:8000 REEF_UPSTREAM_MODEL=qwen3-8b
 reef serve -c recipes/ace/examples/serve.yaml
 ```
 
-Connect pi as [Evolve your harness](../../docs/user-guide/connect-an-agent.rst#a-coding-agent) describes.
+In another terminal, mount the recipe file on a scenario, here `ace`:
+
+```bash
+reef scenario mount ace recipes/ace/examples/recipe.yaml
+```
+
+Connect pi to that scenario as [Evolve your harness](../../docs/user-guide/connect-an-agent.rst#a-coding-agent)
+describes.
 After each session, post a report (`POST /reef/report`) with a `score` and the receipt of the session's last model
 call. Each report starts one job. The new `rules.md` has a `## Playbook` block below the seed's base rules, and the
 job's record is under `recipes/ace/work/harness/<scenario>/harness/steps/<step>/`.
@@ -56,9 +63,9 @@ job's record is under `recipes/ace/work/harness/<scenario>/harness/steps/<step>/
 ## Configuration
 
 `recipe.implementation: recipes.ace.recipe:ACERecipe` selects the recipe. [`ACERecipe`](recipe.py) names the
-class of each service, so a deployment sets no method class and no evaluation policy. The
+class of each service, so the recipe file sets no method class and no evaluation policy. The
 [settings reference](../../docs/reference/configuration-settings.rst#harness-evolution) describes the
-`recipe.config.evolution` keys. A deployment sets or changes:
+`recipe.config.evolution` keys. The recipe file sets or changes:
 
 - `evolution.method.config`: the fields of `ACESettings` in [`algorithm.py`](algorithm.py):
   - `model`: the Reflector's and the Curator's model, `served` (the default, as in the paper) or an `harness.models` name.
@@ -90,6 +97,7 @@ ace/
   prompts/reflector.md   the Reflector's instructions
   prompts/curator.md     the Curator's instructions
   examples/serve.yaml    an online deployment on pi
+  examples/recipe.yaml   its ACE recipe, which a scenario mounts
   examples/seed/rules.md the first tree: base rules
 ```
 

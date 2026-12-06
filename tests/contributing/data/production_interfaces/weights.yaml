@@ -1,14 +1,10 @@
-# A weight-training deployment that names a class of its own at each plug point.
-# Each class is a test double of this repository. The guide "Production interfaces" shows lines of this file, and
-# tests/contributing/test_guide_code_blocks.py loads it.
+# A weight-training deployment that names a class of its own at each plug point; its recipe file,
+# weights.recipe.yaml, names the activation rule. Each class is a test double of this repository. The guide
+# "Production interfaces" shows lines of this file, and tests/contributing/test_guide_code_blocks.py loads it.
 reef:
   host: 127.0.0.1
   port: 8900
   token: ${REEF_TOKEN}
-recipe:
-  implementation: recipes.minimal.recipe:MinimalRecipe
-  jobs:
-    job-samples: 4
 training:
   # The training backend: a TrainingDeployment class.
   backend: tests.support.training_deployment:LocalDeployment
@@ -20,11 +16,6 @@ inference:
   serving: tests.support.training_deployment:LocalServingFactory
   serving-config:
     replicas: 2
-activation:
-  # The activation rule: an ActivationRule class. Its from_config gets config.
-  module: tests.support.activation_rule_plugin:ComponentRule
-  config:
-    component: weights
 storage:
   # Records and work queues on PostgreSQL.
   record-backend: postgres

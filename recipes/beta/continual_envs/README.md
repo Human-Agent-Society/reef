@@ -44,8 +44,7 @@ export REEF_CONTINUAL_ENVS_MODEL_PATH=/models/Qwen3.5-9B PYTORCH_CUDA_ALLOC_CONF
 export REEF_PLATFORM_URL=https://console.example REEF_ACCESS_TOKEN=rft_...
 export REEF_GENERATION_SPEC=terminal-failures REEF_GENERATION_GENERATOR=terminalworld-continual
 reef serve -c recipes/beta/continual_envs/examples/terminalworld/serve.yaml
-curl -s -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-  -d '{"name": "traffic"}' http://127.0.0.1:8900/reef/scenarios
+reef scenario mount traffic recipes/beta/continual_envs/examples/terminalworld/recipe.yaml
 ```
 
 Then send the traffic to the scenario `traffic`. Each session sends `x-reef-tag-source: traffic` with each model call
@@ -118,6 +117,7 @@ continual_envs/
   sessions.py              the traffic sessions of a round's records, and the folders that a run reads
   examples/terminalworld/
     serve.yaml             Qwen3.5-9B on Slime, one node of 8 GPUs, on a replay of TerminalWorld traffic
+    recipe.yaml            the generated-task recipe, which the scenario traffic mounts
 ```
 
 The tests are in [`tests/recipes/continual_envs/`](../../../tests/recipes/continual_envs/).

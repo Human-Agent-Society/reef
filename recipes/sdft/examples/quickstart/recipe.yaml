@@ -1,0 +1,14 @@
+# The SDFT recipe of serve.yaml beside this file, and its settings. Once Reef serves, mount it on the client's scenario:
+#   reef scenario mount sdft-quickstart recipes/sdft/examples/quickstart/recipe.yaml
+recipe:
+  implementation: recipes.sdft.recipe:SDFTRecipe
+  samples:
+    # A teacher sequence (the request, the demonstration and the response) longer than the trainer's window
+    # does not train.
+    max-teacher-tokens: 2048
+  jobs:
+    # A job starts when four reports wait: one optimizer step, training.config.global_batch_size.
+    job-samples: 4
+  algorithm:
+    # SDFT's own loss: KL(teacher || student) over the whole vocabulary.
+    divergence: forward

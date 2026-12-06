@@ -29,11 +29,13 @@ ENVIRONMENT = {"REEF_TOKEN": "test-token", "TINKER_API_KEY": "test-key", "REEF_M
 
 
 def minimal() -> OfflinePipeline:
-    return OfflinePipeline.from_deployment(REPO_ROOT / "recipes" / "minimal" / "examples" / "tinker" / "serve.yaml")
+    example = REPO_ROOT / "recipes" / "minimal" / "examples" / "tinker"
+    return OfflinePipeline.from_deployment(example / "serve.yaml", example / "recipe.yaml")
 
 
 def sdft() -> OfflinePipeline:
-    return OfflinePipeline.from_deployment(REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart" / "serve.yaml")
+    example = REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart"
+    return OfflinePipeline.from_deployment(example / "serve.yaml", example / "recipe.yaml")
 
 
 def sft() -> OfflinePipeline:

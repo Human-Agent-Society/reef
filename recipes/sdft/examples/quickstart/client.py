@@ -4,7 +4,8 @@ The model answers each question on its own. The client then reports the answer's
 ``Answer: <number>``. After every four reports Reef trains one step and serves the new version. The client prints
 the loss of each step, and the model's answer to one question before the first step and after the last one.
 
-Run it against ``serve.yaml`` beside this file. ``SDFT_STEPS`` sets the number of steps. Each step saves a
+Run it against ``serve.yaml`` beside this file, once the scenario ``sdft-quickstart`` mounts ``recipe.yaml``
+(``reef scenario mount``). ``SDFT_STEPS`` sets the number of steps. Each step saves a
 checkpoint of about 13 GB.
 """
 
@@ -15,7 +16,7 @@ from reef_client import ReefClient
 
 SCENARIO = "sdft-quickstart"
 STEPS = int(os.environ.get("SDFT_STEPS", "5"))
-REPORTS_PER_STEP = 4  # recipe.jobs.job-samples of serve.yaml
+REPORTS_PER_STEP = 4  # recipe.jobs.job-samples of recipe.yaml
 TEST_QUESTION = "What is 3 + 9?"
 
 client = ReefClient(os.environ.get("REEF_URL", "http://127.0.0.1:8900"), token=os.environ["REEF_TOKEN"], timeout_s=900)

@@ -15,9 +15,8 @@ MODEL = "/models/demo"
 
 
 def deployment_config(tmp_path: Path, *, inference: dict | None = None, training: dict | None = None) -> dict:
-    """The resolved configuration of a Slime deployment of SAO."""
+    """The resolved configuration of a Slime deployment."""
     raw = {
-        "recipe": {"implementation": "recipes.sao.recipe:SAORecipe"},
         "inference": {"model-path": MODEL, "num-gpus": 2, **(inference or {})},
         "training": {
             "backend": "slime",

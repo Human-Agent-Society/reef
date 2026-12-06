@@ -48,18 +48,20 @@ run and its output.
 ## Configuration
 
 The [settings reference](../../docs/reference/configuration-settings.rst#harness-evolution) describes the
-`recipe.config.evolution` keys. Start from the example's [`gepa.yaml`](examples/aime/gepa.yaml). A deployment sets:
+`recipe.config.evolution` keys. Start from the example's recipe file,
+[`gepa.recipe.yaml`](examples/aime/gepa.recipe.yaml), which sets:
 
 - `recipe.implementation`: `recipes.gepa.recipe:GEPARecipe`. The class names the method, the size of a job and the
-  publication policy, so a deployment sets none of them.
+  publication policy, so a recipe file sets none of them.
 - `evolution.method.config`: the fields of `GEPASettings` in [`algorithm.py`](algorithm.py), such as
   `minibatch_size` (3), `max_metric_calls` and `components` (`[rules, skill]`). A job starts when `minibatch_size`
   reported runs wait; the recipe refuses a `recipe.jobs.job-samples` of another size.
-- `harness.models.reflection`: the reflection model. Without it, the served model reflects.
+- `harness.models.reflection`, in the deployment file ([`gepa.yaml`](examples/aime/gepa.yaml)): the reflection
+  model. Without it, the served model reflects.
 - `evolution.evaluation`: the validation `tasks` and a `scorer`. The policy is `compare` on the `mean`; the recipe
   refuses another policy or statistic.
 
-A deployment of `reef.recipe.harness:HarnessEvolutionRecipe` with `evolution.method: recipes.gepa:GEPA` still runs
+A recipe file of `reef.recipe.harness:HarnessEvolutionRecipe` with `evolution.method: recipes.gepa:GEPA` still runs
 the method. It must set `statistic: mean` and `recipe.jobs.job-samples` itself.
 
 ## Results
@@ -82,7 +84,7 @@ gepa/
   components.py         the tree's evolvable files as named texts
   reflection.py         the upstream reflection prompt's rendering and its reply extractor
   reflection_prompt.md  the upstream reflection prompt, verbatim
-  examples/aime/        the AIME 2025 validation run: harness, seed tree, gepa.yaml and results
+  examples/aime/        the AIME 2025 validation run: harness, seed tree, gepa.yaml, gepa.recipe.yaml and results
 ```
 
 The tests are in [`tests/recipes/gepa/`](../../tests/recipes/gepa/).

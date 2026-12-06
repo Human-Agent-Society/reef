@@ -14,8 +14,8 @@ from threading import Event
 from typing import Any
 
 import pytest
-import yaml
 from tests.support.chat_templates import CharTemplate
+from tests.support.config_helpers import example_sections
 from tests.support.conversations import conversation
 from tests.support.runtime_stubs import (
     STUB_ROOT,
@@ -35,7 +35,6 @@ from recipes.sao.jobs import SAOJobData
 from recipes.sao.samples import SAOSamples
 from reef.artifact import CachedRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.artifact.artifact import SnapshotRef
-from reef.config.loading import interpolate_config_values
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
@@ -159,13 +158,13 @@ def test_sao_recipe_reads_reef_side_config() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("example", ["imo_answerbench/serve.yaml", "ceobench/serve.yaml"])
 def test_example_pipeline_section_builds_the_sao_stages(example: str) -> None:
-    deployment = yaml.safe_load((EXAMPLES / example).read_text(encoding="utf-8"))
-    pipeline_section = interpolate_config_values(deployment, stage_config_in_pipeline(deployment)["pipeline"])
-    recipe = load_recipe(SAORecipe, {"pipeline": pipeline_section}, {})
-    # One job is one optimizer step: job-samples names Slime's global batch size.
+    # The deployment file and its recipe file, recipe.yaml.
+    deployment = example_sections(EXAMPLES / example)
+    recipe = load_recipe(SAORecipe, {"pipeline": stage_config_in_pipeline(deployment)["pipeline"]}, {})
+    # One job is one optimizer step: the recipe file's job-samples is Slime's global batch size.
     global_batch_size = deployment["training"]["config"]["global_batch_size"]
     assert deployment["training"]["options"]["global-batch-size"] == "${training.config.global_batch_size}"
-    assert deployment["recipe"]["jobs"]["job-samples"] == "${training.config.global_batch_size}"
+    assert deployment["recipe"]["jobs"]["job-samples"] == global_batch_size
 
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
     assert pipeline.jobs.job_samples == global_batch_size

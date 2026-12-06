@@ -56,5 +56,5 @@ class CoralRecipe(WeightTrainingRecipe):
     # adaptive-entropic advantage of each attempt from its sibling group. At each optimizer step, the loss is
     # TTT-Discover's importance-sampling loss with the KL penalty to the frozen base model.
     algorithm = (TttdAlgorithm, TttdTinkerAlgorithm)
-    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
     evaluation = AlwaysActivate

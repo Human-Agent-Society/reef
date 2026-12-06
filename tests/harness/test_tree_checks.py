@@ -14,8 +14,8 @@ from reef.harness.tree.checks import directive_shaped
 PI = get_adapter("pi")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TASK_SOURCES = (
-    "recipes/beta/reefine/examples/configs/deployment.yaml",
-    "recipes/beta/reefine/examples/configs/serve.yaml",
+    "recipes/beta/reefine/examples/configs/deployment.recipe.yaml",
+    "recipes/beta/reefine/examples/configs/recipe.yaml",
 )
 
 CREDENTIAL_BODIES = [

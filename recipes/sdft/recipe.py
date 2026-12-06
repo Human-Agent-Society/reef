@@ -50,5 +50,5 @@ class SDFTRecipe(WeightTrainingRecipe):
     # training: SdftAlgorithm trains every job. At each optimizer step it sends each sample's teacher sequence to
     # the GPU workers. It names their two functions: the self-teacher's pass before the step, and the KL loss.
     algorithm = SdftAlgorithm
-    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
     evaluation = AlwaysActivate

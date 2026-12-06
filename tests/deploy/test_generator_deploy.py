@@ -9,11 +9,12 @@ import pytest
 import yaml
 
 from reef.config.loading import DeployConfigError
-from reef.config.parsing import service_config_from_mapping
+from reef.config.parsing import mounted_recipe_settings, service_config_from_mapping
 from reef.deploy import generator_process as generator_main
 from reef.deploy.execution import process_executor_selection, validate_processes
 from reef.deploy.generator import GeneratorSettings, attach_generator_process, generator_process_definition
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.scenario_cli import recipe_object
 from reef.execution.executor.config import ExecutorSettings, role_executor_settings, select_executor
 from reef.samples.generator import HarborChecks, ReefGeneratorRollouts
 
@@ -138,7 +139,10 @@ def test_the_spade_example_selects_the_generated_task_recipe_and_the_spade_gener
     example = Path(__file__).parents[2] / "recipes/beta/spade/examples/tinker/serve.yaml"
     resolved, _ = resolve_deployment_config(yaml.safe_load(example.read_text()), None, example)
     assert [service["name"] for service in resolved["processes"]] == ["generator", "reef"]
-    settings = service_config_from_mapping(resolved)
+    # The scenario that trains mounts the recipe file beside the deployment file.
+    settings = mounted_recipe_settings(
+        service_config_from_mapping(resolved), recipe_object(example.with_name("recipe.yaml"))
+    )
     assert settings.recipe == "reef.recipe.generated_tasks:GeneratedTaskRecipe"
     pipeline = settings.pipeline_settings
     assert pipeline is not None

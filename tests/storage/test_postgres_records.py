@@ -124,7 +124,6 @@ def test_deployment_rejects_invalid_record_backend(values):
 def test_deployment_file_names_a_storage_plugin_with_its_config(tmp_path):
     path = tmp_path / "deployment.yaml"
     path.write_text(
-        "recipe:\n  implementation: recipe\n"
         "storage:\n  record_backend:\n    module: reef.storage.sql.scenario.postgres:PostgresScenarioStorage\n"
         "    config:\n      database_url: postgresql://user:secret@example.invalid/db\n"
         "  coordination_backend: postgres\n  record_database_url: postgresql://user:secret@example.invalid/db\n"

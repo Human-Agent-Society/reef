@@ -314,7 +314,7 @@ class WeightTrainingRecipe(Recipe):
             except PluginConfigError as exc:
                 raise RecipeConfigError(
                     f"{type(self).__name__}.evaluation names {evaluation.__name__}, which needs config: name the "
-                    f"rule and its config in the deployment's activation section ({exc})"
+                    f"rule and its config in the recipe file's activation section ({exc})"
                 ) from exc
         return super().activation_rule(reference)
 

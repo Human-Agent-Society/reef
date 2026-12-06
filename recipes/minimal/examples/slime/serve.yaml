@@ -1,5 +1,7 @@
 # The minimal recipe on two GPUs: Slime trains on one GPU, and an SGLang engine serves on the other.
-# See recipes/minimal/README.md.
+# See recipes/minimal/README.md. Start it, then mount the recipe file beside it on the client's scenario:
+#   reef serve -c recipes/minimal/examples/slime/serve.yaml
+#   reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
 reef:
   host: 127.0.0.1
   port: 8900
@@ -13,14 +15,6 @@ inference:
   tensor-parallel-size: 1
   options:
     router-port: 30000
-recipe:
-  implementation: recipes.minimal.recipe:MinimalRecipe
-  samples:
-    # A run trains when its check scores it 1 or more.
-    min-score: 1.0
-  jobs:
-    # A job starts when four runs that passed wait: one optimizer step.
-    job-samples: ${training.config.global_batch_size}
 training:
   backend: slime
   config:

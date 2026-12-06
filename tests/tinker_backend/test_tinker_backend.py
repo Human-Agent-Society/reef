@@ -8,8 +8,10 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -23,6 +25,7 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
 from reef.cli import main
+from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import RuntimeConfigError, UpstreamStatusError
@@ -35,6 +38,7 @@ from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.training import local_model_required
 from reef.inference.tinker import TINKER_URL, TinkerInferenceRuntime
 from reef.integration.tinker.checkpoint import MANIFEST
+from reef.recipe import Recipe
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingArtifactLayout, TrainingJob, job_id_for
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
@@ -831,7 +835,6 @@ def test_activation_serves_the_new_sampler_and_freezes_older_snapshots(component
 def test_deployment_preserves_remote_model_and_discovers_without_sdk(tmp_path, monkeypatch):
     monkeypatch.setenv("TINKER_API_KEY", "test-key")
     raw = {
-        "recipe": {"implementation": "recipes.tttd.recipe:TTTDRecipe"},
         "inference": {"model-path": MODEL},
         "training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state")}},
     }
@@ -861,7 +864,6 @@ def test_serve_skips_the_model_download_for_a_hosted_backend(tmp_path, monkeypat
         yaml.safe_dump(
             {
                 "reef": {"run-dir": str(tmp_path / "stack")},
-                "recipe": {"implementation": "recipes.tttd.recipe:TTTDRecipe"},
                 "inference": {"model-path": MODEL},
                 "training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state")}},
             }
@@ -891,7 +893,7 @@ def test_serve_skips_the_model_download_for_a_hosted_backend(tmp_path, monkeypat
         main(["serve", "-c", str(path)])
     assert result.value.code == 0
     assert started[0]["reef"]["model_path"] == MODEL
-    assert local_model_required({"reef": {"recipe": "recipes.tttd.recipe:TTTDRecipe", "training_backend": "slime"}})
+    assert local_model_required({"reef": {"training_backend": "slime"}})
     assert local_model_required({"reef": {}})
 
 
@@ -1085,13 +1087,22 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
         spec=TTTDRecipe.pipeline_spec(),
         environ={},
     )
+
+    class StepGridTTTD(RecipeLoader):
+        """Loads the tutorial's TTTD recipe, which the smoke mounts, with the test's small step grid."""
+
+        def load(self, recipe: Mapping[str, Any]) -> Recipe:
+            assert recipe["implementation"] == "recipes.tttd.recipe:TTTDRecipe"
+            return TTTDRecipe(pipeline_stages=step_grid)
+
     dispatcher = Dispatcher(
-        TTTDRecipe(pipeline_stages=step_grid),
+        Recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(runtime=inference, training_component=component, training_facts=component.facts),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
+        recipes=StepGridTTTD(),
     )
     script = Path(__file__).resolve().parents[2] / "tutorials" / "tinker" / "smoke.py"
     monkeypatch.setenv("REEF_TOKEN", "test-token")

@@ -1,5 +1,5 @@
-"""A scenario mounts its own weight recipe over HTTP (RFC #1861, step 1): the deployment's assembly loads it, control
-checks it, and every service runs it after a reload."""
+"""A scenario mounts its own recipe over HTTP (RFC #1861): the deployment's assembly loads it, control checks it, and
+every service runs it after a reload. A scenario without a mount runs the record-only recipe."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from reef.api.auth import evaluation_token_for
 from reef.artifact import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
-from reef.control.scenario.live_objects import close_runtimes
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.recipe.sft import SFTRecipe
 from reef.train.tinker_backend.objectives import TinkerAlgorithm
@@ -30,12 +29,6 @@ TOKEN = "service-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 SFT = "reef.recipe.sft:SFTRecipe"
 HARNESS = "reef.recipe.harness:HarnessEvolutionRecipe"
-#: The deployment's recipe: SFT, whose jobs carry the marker ``deployment``.
-DEPLOYMENT_RECIPE = {
-    "implementation": SFT,
-    "config": {"job_parameters": {"marker": "deployment"}},
-    "jobs": {"job-samples": 2},
-}
 #: A recipe that a scenario mounts: SFT with other job parameters, another training mode and another activation rule.
 MOUNTED = {
     "implementation": SFT,
@@ -43,7 +36,7 @@ MOUNTED = {
     "jobs": {"job_samples": 1},
     "activation": {"module": "never"},
 }
-SAO_EXAMPLE = Path(__file__).parents[2] / "recipes" / "sao" / "examples" / "imo_answerbench" / "serve.yaml"
+SAO_EXAMPLE = Path(__file__).parents[2] / "recipes" / "sao" / "examples" / "imo_answerbench" / "recipe.yaml"
 
 
 class TinkerOnlyAlgorithm(TinkerAlgorithm):
@@ -63,11 +56,11 @@ class TinkerOnlyRecipe(SFTRecipe):
 
 
 def deployment(
-    tmp_path: Path, recipe: dict[str, Any], *, backend: str = "tests.support.training_deployment:LocalDeployment"
+    tmp_path: Path, *, backend: str = "tests.support.training_deployment:LocalDeployment"
 ) -> ServiceSettings:
-    """The settings of a deployment file with the ``recipe`` section, on the CPU training ``backend``, whose stores
-    are under ``tmp_path``."""
-    raw = {"recipe": recipe, "inference": {"model-path": "/models/test"}, "training": {"backend": backend}}
+    """The settings of a deployment that trains weights on the CPU training ``backend``, whose stores are under
+    ``tmp_path``."""
+    raw = {"inference": {"model-path": "/models/test"}, "training": {"backend": backend}}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     return replace(
         service_config_from_mapping(config),
@@ -87,7 +80,7 @@ async def settings_of(client: TestClient, scenario: str) -> dict[str, Any]:
 
 @pytest.mark.unit
 def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> None:
-    app = assembly.build_app(deployment(tmp_path, DEPLOYMENT_RECIPE), environ={})
+    app = assembly.build_app(deployment(tmp_path), environ={})
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
@@ -112,8 +105,9 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
             response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": None})
             assert response.status == 200 and (await response.json())["recipe"] is None
             settings = await settings_of(client, "math")
+            # The scenario runs the record-only recipe again.
             assert settings["recipe"] is None
-            assert settings["job_parameters"]["trajectory"]["marker"] == "deployment"
+            assert settings["job_parameters"] == {"trajectory": {}, "task": {}}
             assert settings["effective_activation"] == {"module": "always", "config": {}}
 
             # Only the service token mounts a recipe: an evaluation token does not open the route.
@@ -152,7 +146,7 @@ REFUSED = [
 @pytest.mark.unit
 @pytest.mark.parametrize(("recipe", "message"), REFUSED)
 def test_a_refused_recipe_stores_nothing(tmp_path: Path, recipe: dict[str, Any], message: str) -> None:
-    app = assembly.build_app(deployment(tmp_path, DEPLOYMENT_RECIPE), environ={})
+    app = assembly.build_app(deployment(tmp_path), environ={})
     dispatcher = get_dispatcher(app)
 
     async def run() -> None:
@@ -174,7 +168,7 @@ def test_a_refused_recipe_stores_nothing(tmp_path: Path, recipe: dict[str, Any],
 def test_a_scenario_that_a_refused_recipe_would_create_is_not_registered(
     tmp_path: Path, recipe: dict[str, Any], message: str
 ) -> None:
-    app = assembly.build_app(deployment(tmp_path, DEPLOYMENT_RECIPE), environ={})
+    app = assembly.build_app(deployment(tmp_path), environ={})
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
@@ -186,8 +180,8 @@ def test_a_scenario_that_a_refused_recipe_would_create_is_not_registered(
 
 
 @pytest.mark.unit
-def test_a_new_scenario_whose_recipe_fails_its_first_load_runs_the_deployment_recipe(tmp_path: Path) -> None:
-    app = assembly.build_app(deployment(tmp_path, DEPLOYMENT_RECIPE), environ={})
+def test_a_new_scenario_whose_recipe_fails_its_first_load_runs_the_record_only_recipe(tmp_path: Path) -> None:
+    app = assembly.build_app(deployment(tmp_path), environ={})
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
@@ -197,25 +191,21 @@ def test_a_new_scenario_whose_recipe_fails_its_first_load_runs_the_deployment_re
             assert refused.status == 400 and "job_samples" in await refused.text()
             settings = await settings_of(client, "math")
             assert settings["recipe"] is None
-            assert settings["job_parameters"]["trajectory"]["marker"] == "deployment"
+            assert settings["job_parameters"] == {"trajectory": {}, "task": {}}
 
     asyncio.run(run())
 
 
-def harness_deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ServiceSettings:
-    """The settings of a harness deployment: its recipe runs ``IdleMethod`` (``evolution_config``), and its
-    ``harness`` section names pi and a state directory under ``tmp_path``."""
+def harness_deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, weights: bool = False) -> ServiceSettings:
+    """The settings of a harness deployment, whose ``harness`` section names pi and a state directory under
+    ``tmp_path``. With ``weights``, it also trains weights on the CPU training backend."""
     monkeypatch.setattr(
         assembly, "build_artifact_backend", lambda settings: InMemoryRepositoryBackend.factory(directory=tmp_path)
     )
     return replace(
-        deployment(tmp_path, DEPLOYMENT_RECIPE),
-        recipe=HARNESS,
-        recipe_settings=evolution_config(),
+        deployment(tmp_path),
+        training_backend=deployment(tmp_path).training_backend if weights else None,
         harness_settings={"adapter": "pi", "state_dir": str(tmp_path / "state")},
-        pipeline_settings=None,
-        report_setting=None,
-        activation_settings=None,
     )
 
 
@@ -234,11 +224,10 @@ def test_a_harness_deployment_mounts_a_harness_recipe_of_its_own(
             assert created.status == 201, await created.text()
             harness = (await settings_of(client, "agents"))["job_parameters"]["trajectory"]["harness"]
             assert harness["limits"]["max_steps"] == 7 and harness["evaluation"]["repeats"] == 3
-            # A scenario without a mount runs the deployment's recipe.
+            # A scenario without a mount runs the record-only recipe, whose jobs carry no harness.
             default = await client.post("/reef/scenarios", headers=AUTH, json={"name": "plain"})
             assert default.status == 201, await default.text()
-            harness = (await settings_of(client, "plain"))["job_parameters"]["trajectory"]["harness"]
-            assert harness["limits"]["max_steps"] == 0 and harness["evaluation"]["repeats"] == 1
+            assert (await settings_of(client, "plain"))["job_parameters"] == {"trajectory": {}, "task": {}}
             # A weight recipe trains a weights component, which a harness deployment does not declare.
             refused = await client.post("/reef/scenarios/agents/update", headers=AUTH, json={"recipe": MOUNTED})
             assert refused.status == 400 and "trains the weights component" in await refused.text()
@@ -256,8 +245,8 @@ def test_a_harness_deployment_mounts_a_harness_recipe_of_its_own(
 
 
 def composite_section(**evolution: Any) -> dict[str, Any]:
-    """The ``recipe`` section of a composite of an SFT recipe of the weights and a harness recipe that runs
-    ``IdleMethod`` with ``evolution``."""
+    """The ``config`` of a composite of an SFT recipe of the weights and a harness recipe that runs ``IdleMethod``
+    with ``evolution``."""
     return {
         "components": {
             "weights": {
@@ -274,11 +263,7 @@ def composite_section(**evolution: Any) -> dict[str, Any]:
 
 @pytest.mark.unit
 def test_a_composite_deployment_mounts_a_composite_of_its_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    settings = replace(
-        harness_deployment(tmp_path, monkeypatch),
-        recipe="reef.recipe.composite:CompositeRecipe",
-        recipe_settings=composite_section(),
-    )
+    settings = harness_deployment(tmp_path, monkeypatch, weights=True)
     mounted = {"implementation": "reef.recipe.composite:CompositeRecipe", "config": composite_section(max_steps=5)}
     with closing(assembly.build_dispatcher(settings, environ={})) as dispatcher:
         assert dispatcher.get_or_create_scenario("agents") is not None
@@ -298,7 +283,7 @@ def test_a_composite_deployment_mounts_a_composite_of_its_own(tmp_path: Path, mo
     "section",
     [
         pytest.param({**MOUNTED, "report": "reef.core.reports:TeacherContextReport"}, id="sft"),
-        # The cookbook's SAO example, with a job size in place of its reference to the training config.
+        # The cookbook's SAO recipe file, with a job size in place of its reference to the training config.
         pytest.param(
             {**yaml.safe_load(SAO_EXAMPLE.read_text())["recipe"], "jobs": {"job-samples": 1}},
             id="sao-cookbook",
@@ -306,31 +291,26 @@ def test_a_composite_deployment_mounts_a_composite_of_its_own(tmp_path: Path, mo
         ),
     ],
 )
-def test_a_mounted_recipe_equals_the_deployment_recipe_of_the_same_sections(
+def test_a_mounted_recipe_loads_the_same_in_each_deployment_of_its_backend(
     tmp_path: Path, section: dict[str, Any]
 ) -> None:
-    recipe_section = {key: value for key, value in section.items() if key != "activation"}
-    own = deployment(tmp_path / "own", recipe_section)
-    if "activation" in section:
-        own = replace(own, activation_settings=section["activation"])
-    expected, live = assembly.load_deployment(own, {}, runs_training=False)
-    close_runtimes(live.job_components(), live.runtime)
-    # Another deployment's settings load the mounted recipe: only its recipe sections change.
-    mounted = assembly.DeploymentRecipes(deployment(tmp_path / "other", DEPLOYMENT_RECIPE), {}).load(section)
+    own = assembly.DeploymentRecipes(deployment(tmp_path / "own"), {}).load(section)
+    # Another deployment's settings load the mounted recipe: only the stores differ.
+    mounted = assembly.DeploymentRecipes(deployment(tmp_path / "other"), {}).load(section)
 
-    assert type(mounted) is type(expected) and mounted == expected
-    assert mounted.stages() == expected.stages()
-    assert mounted.report_type is expected.report_type
-    assert mounted.activation == expected.activation
-    assert mounted.algorithm_options == expected.algorithm_options
-    assert mounted.parameters_by_kind("slime") == expected.parameters_by_kind("slime")
+    assert type(mounted) is type(own) and mounted == own
+    assert mounted.stages() == own.stages()
+    assert mounted.report_type is own.report_type
+    assert mounted.activation == own.activation
+    assert mounted.algorithm_options == own.algorithm_options
+    assert mounted.parameters_by_kind("slime") == own.parameters_by_kind("slime")
 
 
 @pytest.mark.unit
 def test_another_process_runs_the_mounted_recipe_after_control_mounts_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    settings = deployment(tmp_path, DEPLOYMENT_RECIPE, backend="tests.support.training_deployment:FactsDeployment")
+    settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
     # The two processes reach the same artifact repository, as two processes reach one store.
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     monkeypatch.setattr(assembly, "build_artifact_backend", lambda settings: repository)
@@ -339,7 +319,7 @@ def test_another_process_runs_the_mounted_recipe_after_control_mounts_it(
     try:
         control.create_scenario("math")
         before = data.scenario_settings("math")
-        assert before["recipe"] is None and before["job_parameters"]["trajectory"]["marker"] == "deployment"
+        assert before["recipe"] is None and before["job_parameters"] == {"trajectory": {}, "task": {}}
 
         control.set_recipe("math", MOUNTED)
         # The data service loads the scenario again when it reads it: control mounted the recipe without a commit.

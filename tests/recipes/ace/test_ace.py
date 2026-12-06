@@ -291,7 +291,8 @@ def test_the_reflector_reads_the_score_the_feedback_and_the_conversation_of_a_ru
 def test_the_example_serves_ace_on_pi_with_no_evaluation(monkeypatch: pytest.MonkeyPatch) -> None:
     # reef serve runs the example from the repository root, where its paths start.
     monkeypatch.chdir(EXAMPLE.parents[3])
-    config = load_recipe_config(EXAMPLE)
+    # The recipe file beside the deployment file, which a scenario mounts.
+    config = load_recipe_config(EXAMPLE.with_name("recipe.yaml"))
     # The example names the recipe class, and neither the method nor the policy: the class fixes them.
     assert config["implementation"] == "recipes.ace.recipe:ACERecipe"
     assert "module" not in config["evolution"]["method"] and "evaluation" not in config["evolution"]

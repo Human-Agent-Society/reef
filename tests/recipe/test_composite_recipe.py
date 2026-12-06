@@ -436,23 +436,15 @@ def test_composite_recipe_names_its_weight_training_component() -> None:
 def test_service_connects_the_training_component_of_a_composite_weight_component(tmp_path) -> None:
     from tests.support.training_deployment import LocalRuntime
 
-    from reef.api.assembly.server import _load_deployment
+    from reef.api.assembly.server import DeploymentRecipes, deployment_objects
     from reef.config.parsing import service_config_from_mapping
-    from reef.config.settings import ServiceSettings
+    from reef.core.errors import DeployConfigError
 
-    def composite_service(activation: Mapping[str, Any] | None = None, **reef: Any) -> ServiceSettings:
-        settings = {
-            "reef": {
-                "recipe": COMPOSITE,
-                "model_path": "demo-model",
-                "training_backend": _LOCAL_TRAINING,
-                "components": _WEIGHTS_AND_HARNESS,
-                **reef,
-            }
-        }
-        return service_config_from_mapping(settings if activation is None else {**settings, "activation": activation})
-
-    recipe, live = _load_deployment(COMPOSITE, composite_service(), {}, runs_training=True)
+    settings = service_config_from_mapping({"reef": {"model_path": "demo-model", "training_backend": _LOCAL_TRAINING}})
+    recipes = DeploymentRecipes(settings, {})
+    composite = {"implementation": COMPOSITE, "config": {"components": _WEIGHTS_AND_HARNESS}}
+    recipe = recipes.load(composite)
+    live = deployment_objects(settings, {}, runs_training=True)
     assert isinstance(recipe, CompositeRecipe)
     assert isinstance(live.training_component, LocalRuntime)
     assert live.training_component.received_model_path == "demo-model"
@@ -464,33 +456,28 @@ def test_service_connects_the_training_component_of_a_composite_weight_component
     moved = replace(live, training_component=queued, training_facts=StubFacts(queued))
     assert moved.job_components() == (queued,)
 
-    # A flat weight recipe setting has no place at the top of a composite.
-    with pytest.raises(ValueError, match=r"reef\.training_mode is not a setting of CompositeRecipe"):
-        _load_deployment(COMPOSITE, composite_service(training_mode="manual"), {}, runs_training=True)
+    # A weight recipe's setting has no place at the top of a composite: it goes in the component's config.
+    with pytest.raises(DeployConfigError, match=r"unknown recipe\.config field: job_parameters"):
+        recipes.load({**composite, "config": {**composite["config"], "job_parameters": {"marker": "x"}}})
 
     # A top level activation section is the composite's own: one rule activates the artifacts of every component.
-    never, _ = _load_deployment(COMPOSITE, composite_service({"module": "never"}), {}, runs_training=True)
+    never = recipes.load({**composite, "activation": {"module": "never"}})
     assert isinstance(never.activation_rule(), NeverActivate)
     with pytest.raises(RecipeConfigError, match=r"cannot import activation 'no\.such\.module:Rule'"):
-        _load_deployment(COMPOSITE, composite_service({"module": "no.such.module:Rule"}), {}, runs_training=True)
+        recipes.load({**composite, "activation": {"module": "no.such.module:Rule"}})
 
 
 @pytest.mark.unit
-def test_the_deployments_algorithm_options_reach_the_recipe_that_trains_weights() -> None:
-    from reef.api.assembly.server import _load_deployment
+def test_the_recipes_algorithm_options_reach_the_recipe_that_trains_weights() -> None:
+    from reef.api.assembly.server import DeploymentRecipes
     from reef.config.parsing import service_config_from_mapping
 
     options = {"lambda-alpha": 1.5, "length-adaptive-lambda": True}
-    reef = {"model_path": "demo-model", "training_backend": _LOCAL_TRAINING, "algorithm_options": options}
-    sao = "recipes.sao.recipe:SAORecipe"
-    alone, _ = _load_deployment(
-        sao, service_config_from_mapping({"reef": {**reef, "recipe": sao}}), {}, runs_training=False
-    )
-    composite, _ = _load_deployment(
-        COMPOSITE,
-        service_config_from_mapping({"reef": {**reef, "recipe": COMPOSITE, "components": _WEIGHTS_AND_HARNESS}}),
-        {},
-        runs_training=False,
+    settings = service_config_from_mapping({"reef": {"model_path": "demo-model", "training_backend": _LOCAL_TRAINING}})
+    recipes = DeploymentRecipes(settings, {})
+    alone = recipes.load({"implementation": "recipes.sao.recipe:SAORecipe", "algorithm": options})
+    composite = recipes.load(
+        {"implementation": COMPOSITE, "config": {"components": _WEIGHTS_AND_HARNESS}, "algorithm": options}
     )
     assert isinstance(composite, CompositeRecipe)
     for recipe in (alone, composite.components["weights"]):
@@ -500,41 +487,20 @@ def test_the_deployments_algorithm_options_reach_the_recipe_that_trains_weights(
 
 
 @pytest.mark.unit
-def test_deployment_treats_a_composite_with_a_weight_component_as_training(tmp_path: Path, monkeypatch) -> None:
+def test_deployment_trains_by_its_backend_and_a_composite_names_its_weight_component(tmp_path: Path) -> None:
     from reef.config.layout import selected_weight_training
     from reef.deploy.execution import validate_processes
     from reef.deploy.orchestrator import resolve_deployment_config
 
-    raw = {
-        "recipe": {
-            "implementation": COMPOSITE,
-            "config": {"components": _WEIGHTS_AND_HARNESS},
-        },
-        "inference": {"model-path": "demo-model"},
-        "training": {"backend": _LOCAL_TRAINING},
-    }
+    raw = {"inference": {"model-path": "demo-model"}, "training": {"backend": _LOCAL_TRAINING}}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert config["reef"]["training_backend"] == _LOCAL_TRAINING
     assert [process["name"] for process in validate_processes(config, "test")] == ["reef"]
-    assert config["reef"]["recipe"] == COMPOSITE
     from recipes.sao.recipe import SAORecipe
 
-    # The service builds the training component for the weight component's class and loss family.
-    assert selected_weight_training(CompositeRecipe, config) is SAORecipe
-
-    # A component named through the environment is classified once the environment is applied.
-    monkeypatch.setenv("PROBE_WEIGHTS", "recipes.sao.recipe:SAORecipe")
-    interpolated = {
-        **raw,
-        "recipe": {
-            "implementation": COMPOSITE,
-            "config": {"components": {**_WEIGHTS_AND_HARNESS, "weights": {"implementation": "${PROBE_WEIGHTS}"}}},
-        },
-    }
-    config, _ = resolve_deployment_config(interpolated, None, tmp_path / "serve.yaml")
-    assert config["reef"]["training_backend"] == _LOCAL_TRAINING
-
-    assert selected_weight_training(CompositeRecipe, config) is SAORecipe
+    # The service trains the weight component's class and loss family.
+    mounted = {"reef": {"recipe": COMPOSITE, "components": _WEIGHTS_AND_HARNESS}}
+    assert selected_weight_training(CompositeRecipe, mounted) is SAORecipe
 
     # An unimportable component is refused the way an unimportable recipe is.
     broken = {
@@ -950,26 +916,31 @@ def test_an_evaluation_call_during_a_delete_neither_holds_it_up_nor_brings_the_s
 
 @pytest.mark.unit
 @pytest.mark.parametrize("composite", [True, False])
-def test_only_a_composite_evaluates_through_the_service(
+def test_only_a_deployment_of_several_components_evaluates_through_the_service(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, composite: bool
 ) -> None:
-    """A composite's evaluation calls come back to the service and hold its local cycles until it answers. A recipe of
-    one component keeps calling its runtime's endpoint directly: it gets no served endpoint and runs at once."""
+    """A deployment of several components (a training backend and a harness section) sends its evaluation calls back
+    to the service and holds its local cycles until it answers. A deployment of one component keeps calling its
+    runtime's endpoint directly: it gets no served endpoint and runs at once."""
     from reef.api.assembly import server as assembly
     from reef.config.settings import ServiceSettings
 
-    flat = _TreeRecipe()
-    recipe = CompositeRecipe(components={"harness": flat, "weights": _ConfigRecipe()}) if composite else flat
     built: dict[str, Any] = {}
 
     def dispatcher(recipe: Recipe, *args: Any, **kwargs: Any) -> SimpleNamespace:
         built.update(live=kwargs["live"], hold=kwargs["hold_local_cycles"])
         return SimpleNamespace(services=ServiceSet.of(kwargs["components"]))
 
-    monkeypatch.setattr(assembly, "_load_deployment", lambda *args, **kwargs: (recipe, LiveObjects()))
+    monkeypatch.setattr(assembly, "load_deployment", lambda *args, **kwargs: (Recipe(), LiveObjects()))
+    monkeypatch.setattr(assembly, "harness_components", lambda recipe, live, *args, **kwargs: live)
     monkeypatch.setattr(assembly, "Dispatcher", dispatcher)
     monkeypatch.setattr(GitLFSRepositoryBackendFactory, "from_config", lambda *args, **kwargs: lambda name: object())
-    settings = ServiceSettings(recipe="recipe", agent_record_dir=str(tmp_path), port=8900)
+    settings = ServiceSettings(
+        agent_record_dir=str(tmp_path),
+        port=8900,
+        training_backend=_LOCAL_TRAINING,
+        harness_settings={"adapter": "pi"} if composite else None,
+    )
     assembly.build_dispatcher(
         settings, hold_local_cycles=True, evaluation_token="rollout", components=frozenset({"control"})
     )

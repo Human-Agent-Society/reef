@@ -23,6 +23,19 @@ for serving and training.
 Run the example
 ---------------
 
+The deployment file trains with Slime:
+
+.. code:: yaml
+
+   training:
+     backend: slime
+     options:
+       global-batch-size: 64
+       disable-compute-advantages-and-returns: true
+
+The recipe file selects SFT, and a scenario mounts it with ``reef scenario mount SCENARIO recipe.yaml``
+(`Mount a recipe on a scenario <../../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__):
+
 .. code:: yaml
 
    recipe:
@@ -32,11 +45,6 @@ Run the example
        max-tokens: 8192
      jobs:
        job-samples: 64
-   training:
-     backend: slime
-     options:
-       global-batch-size: 64
-       disable-compute-advantages-and-returns: true
 
 Write an inference record and a report that references it for each example, and import them
 (`file format <../../reference/http-api-records.rst#post-reef-records>`__):

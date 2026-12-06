@@ -164,12 +164,13 @@ reef:
   routing_deployment:
     deployment_id: opd-routing   # names the SR container and its saved state
     restart_policy: fail_stop    # or bounded: up to max_restarts SR recoveries
-recipe: {implementation: recipe}
 inference:
   # Reef's launcher needs a reachable default; routed requests use the manifest's targets.
   upstream_url: http://127.0.0.1:8101
   upstream_model: code-student
 ```
+
+The file has no recipe: the routed scenarios mount none, so they keep their records and train nothing.
 
 Start it in its own terminal:
 

@@ -1,7 +1,8 @@
 #!/bin/bash
 # Reefine on pi, end to end. Usage: ./run.sh bugfix | research | measure [--n N]
-# Starts reef serve on configs/deployment.yaml, waits for /healthz, installs
-# the served tree under work/harness, runs run.py <mode>, stops the service.
+# Starts reef serve on configs/deployment.yaml, waits for /healthz, mounts
+# configs/deployment.recipe.yaml on the demo's scenario, installs the served
+# tree under work/harness, runs run.py <mode>, stops the service.
 # State and logs go to ./work. Setup (once): see README.
 set -e
 cd "$(dirname "$0")"
@@ -48,6 +49,10 @@ while ! curl -sf http://127.0.0.1:8901/healthz > /dev/null; do
     kill -0 "$SERVE_PID" 2>/dev/null || { cat work/reef.log >&2; exit 1; }
     sleep 1
 done
+
+# The demo's scenario (run.py's SCENARIO) runs the Reefine recipe; the token is deployment.yaml's.
+python3 -m reef scenario mount reefine-demo "$TUTORIAL/configs/deployment.recipe.yaml" \
+    --url http://127.0.0.1:8901 --token reef-local
 
 # The served tree, rendered for pi with a binding at this Reef, and its snapshot file land under work/harness.
 python3 run.py install

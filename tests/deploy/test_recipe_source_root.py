@@ -1,9 +1,10 @@
-"""``reef serve`` puts a dotted recipe's package on every service's import path.
+"""``reef serve`` puts the recipe cookbook on every service's import path.
 
-A cookbook recipe such as ``recipes.sao.recipe:SAORecipe`` is not
-pip-installed; it lives beside the ``serve.yaml`` that selects it. The
-orchestrator resolves that directory from the config file and exports it,
-so example launchers no longer hand-roll ``PYTHONPATH``.
+A cookbook recipe such as ``recipes.sao.recipe:SAORecipe``, which a scenario
+mounts, is not pip-installed; the ``recipes`` package lives above the
+``serve.yaml`` of the deployment. The orchestrator resolves that directory
+from the config file and exports it, so example launchers no longer hand-roll
+``PYTHONPATH``.
 """
 
 from __future__ import annotations
@@ -35,28 +36,23 @@ def _checkout(tmp_path: Path, package: str = "recipes") -> tuple[Path, Path]:
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "reef_section, keep_init, holds_package",
+    "package, keep_init, holds_package",
     [
-        ({"recipe": "recipes.sao.recipe:SAORecipe"}, True, True),
-        # Bare recipe names and a missing recipe have no package.
-        ({"recipe": "recipe"}, True, False),
-        ({"recipe": "my-preset"}, True, False),
-        (None, True, False),
-        # A missing package leaves the import to the service.
-        ({"recipe": "other_pkg.method:Recipe"}, True, False),
+        ("recipes", True, True),
+        # Another package is not the cookbook.
+        ("other_pkg", True, False),
         # A directory without __init__.py is not the package.
-        ({"recipe": "recipes.sao.recipe:SAORecipe"}, False, False),
+        ("recipes", False, False),
     ],
 )
-def test_dotted_recipe_resolves_to_the_nearest_ancestor_holding_its_package(
-    tmp_path: Path, reef_section: dict | None, keep_init: bool, holds_package: bool
+def test_the_cookbook_resolves_to_the_nearest_ancestor_holding_its_package(
+    tmp_path: Path, package: str, keep_init: bool, holds_package: bool
 ) -> None:
-    root, config_path = _checkout(tmp_path)
+    root, config_path = _checkout(tmp_path, package=package)
     if not keep_init:
-        (root / "recipes" / "__init__.py").unlink()
-    config = {} if reef_section is None else {"reef": reef_section}
+        (root / package / "__init__.py").unlink()
 
-    assert recipe_source_root(config, config_path) == (root if holds_package else None)
+    assert recipe_source_root(config_path) == (root if holds_package else None)
 
 
 @pytest.mark.unit
@@ -100,13 +96,11 @@ def test_without_a_source_root_pythonpath_is_untouched(tmp_path: Path, monkeypat
 def test_a_process_imports_the_recipe_package_beside_the_config(tmp_path: Path, monkeypatch, backend: str) -> None:
     """End to end: a service started from an example directory imports the
     cookbook package without the launcher exporting ``PYTHONPATH``."""
-    root, config_path = _checkout(tmp_path, package="probe_recipes")
-    (root / "probe_recipes" / "method.py").write_text("from reef.recipe import Recipe\n")
+    root, config_path = _checkout(tmp_path)
+    (root / "recipes" / "probe_method.py").write_text("from reef.recipe import Recipe\n")
     marker = tmp_path / "imported_from.txt"
-    probe = "import probe_recipes.method as m, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(m.__file__)"
+    probe = "import recipes.probe_method as m, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(m.__file__)"
     config_path.write_text(
-        "recipe:\n"
-        "  implementation: probe_recipes.method:Recipe\n"
         "reef:\n"
         f"  run-dir: {tmp_path / 'run'}\n"
         "inference:\n"
@@ -130,7 +124,7 @@ def test_a_process_imports_the_recipe_package_beside_the_config(tmp_path: Path, 
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
 
-    assert Path(marker.read_text()).resolve() == (root / "probe_recipes" / "method.py").resolve()
+    assert Path(marker.read_text()).resolve() == (root / "recipes" / "probe_method.py").resolve()
     assert str(root) in sys.path
 
 

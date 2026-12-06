@@ -218,7 +218,7 @@ class GeneratedTaskSettings(PluginSettings):
         "", help="What the tasks are about; every generation request carries it. Required when rounds is above 0."
     )
     generator_url: str = config_option(
-        "", help="The URL of the generator process, ${endpoints.generator}. Required when rounds is above 0."
+        "", help="The URL of the generator process, such as http://127.0.0.1:8910. Required when rounds is above 0."
     )
     eval_fraction: float = config_option(
         DEFAULT_EVAL_FRACTION, help="The fraction of new source groups that go to the eval split, from 0 to 1."
@@ -510,7 +510,7 @@ class GeneratedTaskSamples(ReportSamples):
                 generator_url = settings.generator_url
                 if not generator_url or "${" in generator_url:
                     raise ValueError(
-                        "rounds need generator_url: the generator's address, ${endpoints.generator} "
+                        "rounds need generator_url: the generator's address, such as http://127.0.0.1:8910 "
                         "when the deployment has a generator section"
                     )
                 generator_client = HttpGenerator(generator_url)
