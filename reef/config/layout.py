@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from reef.config.loading import config_value, interpolate_config, interpolate_config_values
-from reef.config.settings import service_config_arguments, service_owned_keys
+from reef.config.settings import recipe_config_arguments, recipe_owned_config, service_config_arguments
 from reef.config.training import training_recipe_config
 from reef.core.activation import ActivationRule
 from reef.core.config import ConfigArgument, config_arguments, config_metadata, parse_config_values
@@ -155,8 +155,10 @@ def translate_layout(config: Mapping[str, Any], *, recipe: bool = False) -> dict
     extra = given - known_sections
     if extra:
         raise DeployConfigError(f"unknown config sections: {', '.join(sorted(extra))}; {LAYOUT_HINT}")
-    resolved: dict[str, Any] = {"reef": {"recipe": "recipe", "host": "127.0.0.1"}, "run_dir": ".reef/run"}
-    for argument in (*service_config_arguments(), *deployment_config_arguments()):
+    resolved: dict[str, Any] = {"reef": {"host": "127.0.0.1"}, "run_dir": ".reef/run"}
+    if recipe:
+        resolved["reef"]["recipe"] = "recipe"
+    for argument in (*service_config_arguments(), *recipe_config_arguments(), *deployment_config_arguments()):
         path = argument.public_path or argument.path
         value = _take(pending, path)
         if value is not _MISSING:
@@ -200,7 +202,7 @@ def reject_null_settings(config: Mapping[str, Any], arguments: tuple[ConfigArgum
     Omitting a field selects its default; writing ``null`` where the field is
     not optional is an error rather than a silent fallback to that default.
     """
-    for argument in (*service_config_arguments(), *arguments):
+    for argument in (*service_config_arguments(), *recipe_config_arguments(), *arguments):
         node: Any = config
         for key in argument.path[:-1]:
             node = node.get(key) if isinstance(node, Mapping) else None
@@ -475,8 +477,7 @@ def normalize_component_config(config: Mapping[str, Any], arguments: tuple[Confi
         node[argument.path[-1]] = parse_config_values((argument,), {argument.name: value})[argument.name]
     recipe_type, _ = _recipe_definition(normalized)
     if recipe_type is not None and issubclass(recipe_type, WeightTrainingRecipe):
-        owned = {key: value for key, value in normalized["reef"].items() if key not in service_owned_keys()}
-        training_recipe_config(recipe_type, owned, model_path="")
+        training_recipe_config(recipe_type, recipe_owned_config(normalized["reef"]), model_path="")
     elif recipe_type is not None:
         data = normalized.get("reef", {}).get("data", {})
         parse_config_values(config_arguments(recipe_type), data, include_defaults=False)

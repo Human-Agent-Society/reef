@@ -177,7 +177,7 @@ def test_family_flags_binding_and_worker_settings_preserve_engine(teacher_path):
 
 
 def test_managed_teacher_has_separate_gpu_allocation_and_scoring_endpoint():
-    config = asdict(ServiceSettings(recipe="recipe", teacher_model_path="/models/teacher", teacher_num_gpus=2))
+    config = asdict(ServiceSettings(teacher_model_path="/models/teacher", teacher_num_gpus=2))
     service = teacher_process(config)
     assert service["executor"] == "ray"
     assert service["resources"]["num_gpus"] == 2
@@ -191,15 +191,13 @@ def test_managed_teacher_has_separate_gpu_allocation_and_scoring_endpoint():
         "teacher-model-path": "/models/teacher",
         "teacher-timeout": config["teacher_timeout"],
     }
-    assert teacher_options(asdict(ServiceSettings(recipe="recipe")), {}) == {}
+    assert teacher_options(asdict(ServiceSettings()), {}) == {}
 
 
 @pytest.mark.parametrize("flag", ["model-path", "tp", "base-gpu-id", "tokenizer-path", "enable-lora", "enable-mis"])
 def test_managed_teacher_rejects_identity_and_placement_overrides(flag):
     with pytest.raises(DeployConfigError):
-        teacher_process(
-            asdict(ServiceSettings(recipe="recipe", teacher_model_path="/teacher", teacher_options={flag: "value"}))
-        )
+        teacher_process(asdict(ServiceSettings(teacher_model_path="/teacher", teacher_options={flag: "value"})))
 
 
 @pytest.mark.parametrize("actual", ["/wrong/model", None])
@@ -243,7 +241,6 @@ def test_unsupported_training_backend_rejects_teacher():
         assemble_training_processes(
             {
                 "reef": {
-                    "recipe": "recipe",
                     "training_backend": "tinker",
                     "training_backend_options": {"state-dir": "tinker-state"},
                     "model_path": "student",
@@ -257,7 +254,7 @@ def test_provider_recipe_rejects_teacher():
     from reef.deploy.inference import assemble_provider_processes
 
     with pytest.raises(DeployConfigError, match="weight-training recipe"):
-        assemble_provider_processes({"reef": {"recipe": "recipe", "teacher_model_path": "teacher"}})
+        assemble_provider_processes({"reef": {"teacher_model_path": "teacher"}})
 
 
 def test_engine_columns_match_native_actor_columns_on_identical_logits(monkeypatch):
@@ -326,7 +323,7 @@ def test_engine_temperature_is_rejected_before_loading_models():
 
 @pytest.mark.parametrize("port", [True, "30001", 0, 65536, 8000])
 def test_teacher_rejects_invalid_or_conflicting_port(port):
-    config = asdict(ServiceSettings(recipe="recipe", port=8000, teacher_model_path="/teacher"))
+    config = asdict(ServiceSettings(port=8000, teacher_model_path="/teacher"))
     config["teacher_port"] = port
     with pytest.raises(DeployConfigError, match=r"teacher\.port"):
         teacher_process(config)

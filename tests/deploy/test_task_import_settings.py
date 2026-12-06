@@ -32,7 +32,6 @@ def test_the_deployment_imports_its_tasks_into_each_scenario(tmp_path: Path) -> 
     # An in-memory artifact backend: this test checks the task import, not the Git LFS repository.
     settings = replace(
         settings,
-        recipe="recipe",
         artifact_backend={
             "module": "tests.support.artifact_backend_plugin:MemoryArtifactBackend",
             "config": {"label": "tasks"},
@@ -49,4 +48,4 @@ def test_the_deployment_imports_its_tasks_into_each_scenario(tmp_path: Path) -> 
         dispatcher.close()
 
     with pytest.raises(ValueError, match="task-import needs both manifest and tasks-root"):
-        ServiceSettings(recipe="recipe", task_import_manifest=str(path))
+        ServiceSettings(task_import_manifest=str(path))

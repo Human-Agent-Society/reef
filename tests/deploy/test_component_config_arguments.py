@@ -14,7 +14,7 @@ import yaml
 
 from reef.config.layout import component_config_arguments, normalize_component_config
 from reef.config.loading import DeployConfigError, interpolate_environment
-from reef.config.parsing import normalize_service_config, service_config_from_mapping
+from reef.config.parsing import normalize_service_config, recipe_settings_from_mapping
 from reef.core.config import config_arguments, config_option, parse_config_values
 from reef.core.errors import RuntimeConfigError
 from reef.deploy import orchestrator
@@ -113,7 +113,7 @@ def test_extension_yaml_cli_and_runtime_values_are_equivalent(extension, field, 
     assert yaml_values[field] == cli_values[field] == backend[field]
     assert type(yaml_values[field]) is type(cli_values[field]) is type(backend[field])
     restored = yaml.safe_load(yaml.safe_dump(cli_config))
-    child_values = service_config_from_mapping(restored).recipe_settings
+    child_values = recipe_settings_from_mapping(restored).recipe_config
     assert resolve_config_field_values(ExtensionRecipe, {field: child_values[field]}, {})[field] == cli_values[field]
 
 
@@ -278,7 +278,7 @@ def test_selected_runtime_help_works_without_optional_gpu_modules(tmp_path):
 
 def test_a_training_recipe_resolves_its_fields_once_and_connects_nothing(extension, monkeypatch):
     from reef.api.assembly import server as assembly
-    from reef.config.settings import ServiceSettings
+    from reef.config.settings import RecipeSettings, ServiceSettings
 
     resolved = []
     original = assembly.resolve_config_field_values
@@ -294,13 +294,10 @@ def test_a_training_recipe_resolves_its_fields_once_and_connects_nothing(extensi
     monkeypatch.setattr(assembly, "resolve_config_field_values", resolve)
     monkeypatch.setattr(assembly, "connect_weight_objects", connect)
     settings = ServiceSettings(
-        recipe="reef_config_extension:Training",
-        model_path="model",
-        ray_address="local",
-        training_backend_options={"global-batch-size": 1},
-        recipe_settings={"count": "2", "label": "run-a"},
+        model_path="model", ray_address="local", training_backend_options={"global-batch-size": 1}
     )
-    recipe = assembly.recipe_of(settings, {})
+    mounted = RecipeSettings(recipe="reef_config_extension:Training", recipe_config={"count": "2", "label": "run-a"})
+    recipe = assembly.recipe_of(mounted, settings, {})
     assert recipe.count == 2 and recipe.label == "run-a"
     assert len(resolved) == 1
 
@@ -347,7 +344,7 @@ def test_optional_extension_null_and_string_null_are_distinct():
 def test_switching_recipe_uses_only_the_final_selected_schema(extension):
     config = {"reef": {"recipe": "missing_recipe:Missing"}}
     combined = resolve_deployment(
-        config, ["--recipe.implementation", "reef_config_extension:Training", "--recipe.config.label", "001"]
+        config, ["--reef.recipe", "reef_config_extension:Training", "--recipe.config.label", "001"]
     )
     assert combined["reef"]["label"] == "001"
     assert "missing_recipe" not in sys.modules

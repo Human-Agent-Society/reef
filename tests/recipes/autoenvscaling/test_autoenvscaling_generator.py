@@ -58,7 +58,7 @@ from recipes.beta.autoenvscaling.checks import CheckResult, PassRateBand
 from recipes.beta.autoenvscaling.designer import AgentTools, TaskVariant
 from recipes.beta.autoenvscaling.designer_credentials import CredentialHeldError
 from recipes.beta.autoenvscaling.tinker import AutoEnvScalingAlgorithm
-from reef.config.parsing import service_config_from_mapping
+from reef.config.parsing import recipe_settings_from_mapping
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import HarborTask, read_harbor_task
@@ -952,9 +952,9 @@ def test_the_example_selects_the_generated_task_recipe_and_builds_the_generator(
     }.items():
         monkeypatch.setenv(name, value)
     # The deployment with its recipe file mounted, as reef scenario mount mounts it.
-    settings = service_config_from_mapping(mounted_deployment(EXAMPLES / "recorded_sessions/serve-tinker.yaml"))
-    assert settings.recipe == "reef.recipe.generated_tasks:GeneratedTaskRecipe"
-    section = settings.pipeline_settings["samples"]["config"]["generator"]
+    recipe = recipe_settings_from_mapping(mounted_deployment(EXAMPLES / "recorded_sessions/serve-tinker.yaml"))
+    assert recipe.recipe == "reef.recipe.generated_tasks:GeneratedTaskRecipe"
+    section = recipe.pipeline_settings["samples"]["config"]["generator"]
     assert section["module"] == "recipes.beta.autoenvscaling:AutoEnvScalingGenerator"
     # The generator process of the deployment's generator section, at its default host and port.
     assert section["config"]["generator_url"] == "http://127.0.0.1:8910"

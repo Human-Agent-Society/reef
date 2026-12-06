@@ -569,12 +569,11 @@ def test_domain_labels_must_agree_between_the_classifier_files_and_the_rules(
 
 
 def test_managed_settings_parse_at_the_service_boundary() -> None:
-    default = service_config_from_mapping({"reef": {"recipe": "recipe"}})
+    default = service_config_from_mapping({"reef": {}})
     # Non-routing deployments construct default settings and need no identity.
     assert default.routing_deployment == RoutingDeploymentSettings()
     config = {
         "reef": {
-            "recipe": "recipe",
             "routing_deployment": {
                 "deployment-id": "test-routing",
                 "restart_policy": "bounded",
@@ -593,7 +592,7 @@ def test_managed_settings_parse_at_the_service_boundary() -> None:
 
 
 def test_routed_retry_deadline_follows_inference_timeout_unless_supplied() -> None:
-    config = {"reef": {"recipe": "recipe", "inference_timeout_s": 42}}
+    config = {"reef": {"inference_timeout_s": 42}}
     assert service_config_from_mapping(normalize_service_config(config)).inference_retry_timeout_s == 42
     config["reef"]["inference_retry_timeout_s"] = 12
     assert service_config_from_mapping(normalize_service_config(config)).inference_retry_timeout_s == 12
@@ -705,7 +704,6 @@ def test_validate_checks_a_source_without_an_image_as_fully_as_a_render(tmp_path
     without_image(manifest)
     (tmp_path / "vela-domain" / "model.safetensors").write_text("other weights")
     settings = ServiceSettings(
-        recipe="base",
         host="127.0.0.1",
         tokens=("unit-token",),
         routing_manifest=str(manifest),

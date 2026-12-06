@@ -35,7 +35,6 @@ class EchoHandler(InferenceHandler):
 
 def _settings(tmp_path: Path, **overrides) -> ServiceSettings:
     values = {
-        "recipe": "recipe",
         "agent_record_dir": str(tmp_path / "records"),
         "artifact_work_dir": str(tmp_path / "work"),
         "artifact_cache_dir": str(tmp_path / "cache"),
@@ -115,7 +114,7 @@ def test_service_config_reads_the_artifact_backend_from_the_storage_section() ->
     layout = translate_layout({"storage": {"artifact_backend": backend}})
 
     assert service_config_from_mapping(layout).artifact_backend == backend
-    assert service_config_from_mapping({"reef": {"recipe": "recipe"}}).artifact_backend == "git_lfs"
+    assert service_config_from_mapping({"reef": {}}).artifact_backend == "git_lfs"
 
 
 @pytest.mark.unit
@@ -132,7 +131,7 @@ def test_service_config_reads_the_artifact_backend_from_the_storage_section() ->
 )
 def test_service_config_refuses_an_unusable_artifact_backend(overrides, message) -> None:
     with pytest.raises(ValueError, match=message):
-        ServiceSettings(recipe="recipe", **overrides)
+        ServiceSettings(**overrides)
 
 
 @pytest.mark.unit

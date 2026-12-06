@@ -28,7 +28,7 @@ from reef.api.routed_inference import InferenceRetryPolicy
 from reef.artifact.repository import ConfigurableRepositoryBackendFactory, RepositoryBackendContext
 from reef.artifact.sources import ArtifactSources
 from reef.config.parsing import mounted_recipe_settings
-from reef.config.settings import ServiceSettings, service_owned_keys
+from reef.config.settings import RecipeSettings, ServiceSettings
 from reef.config.training import training_deployment_for, training_recipe_config
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations, NewArtifacts
@@ -91,21 +91,6 @@ def _training_recipe_type(name: str) -> type[WeightTrainingRecipe] | None:
     return None
 
 
-def _recipe_owned_settings(settings: ServiceSettings) -> dict[str, Any]:
-    """The flat ``reef.*`` keys that belong to the recipe, not the service.
-
-    The service's own vocabulary is :class:`ServiceSettings`' fields plus the
-    config spellings that map onto them (``reef.token`` feeds ``tokens``), so
-    it never drifts from what the settings layer consumes. Everything else
-    the operator wrote under ``reef:`` is recipe configuration and must be
-    consumed by a recipe config field. ``training_recipe_config`` raises for
-    any key the selected recipe does not declare, instead of letting the
-    deployment silently run on recipe defaults.
-    """
-    service_owned = service_owned_keys()
-    return {key: value for key, value in settings.recipe_settings.items() if key not in service_owned}
-
-
 #: The factory that ``storage.artifact_backend: git_lfs`` selects, over ``storage.artifact_repository``.
 GIT_LFS_ARTIFACT_BACKEND = "reef.artifact.git_lfs:GitLFSRepositoryBackendFactory"
 #: The template items that one evaluation process builds at a time (``TaskTemplateWorker``).
@@ -163,26 +148,27 @@ def _upstream_runtime(settings: ServiceSettings) -> InferenceRuntime | None:
 
 
 def weight_recipe_config(
-    recipe_type: type[WeightTrainingRecipe], settings: ServiceSettings, env: Mapping[str, str]
+    recipe_type: type[WeightTrainingRecipe], recipe: RecipeSettings, settings: ServiceSettings, env: Mapping[str, str]
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The config of a weight-training recipe in a deployment, and its fields' values resolved against ``env``.
+    """The config of a weight-training recipe of the settings ``recipe`` in the deployment of ``settings``, and its
+    fields' values resolved against ``env``.
 
-    The config holds the recipe's own settings (``recipe.config``), the model path, the deployment's
+    The config holds the recipe's own settings (``recipe.config``), the deployment's model path, the recipe's
     ``activation`` and ``pipeline`` sections, and the options of the recipe's algorithm (``recipe.algorithm``) as its
     ``algorithm`` section. ``load_recipe(recipe_type, config, env, field_values=values)`` builds
     the recipe from the result, as each service does. ``ValueError``: ``reef.model_path`` is empty.
     ``RecipeConfigError``: a setting is not a field of the recipe.
     """
     model_path = _require_non_empty(settings.model_path, "reef.model_path")
-    recipe_config = training_recipe_config(recipe_type, _recipe_owned_settings(settings), model_path=model_path)
-    if settings.activation_settings is not None:
-        recipe_config["activation"] = dict(settings.activation_settings)
-    if settings.pipeline_settings is not None:
-        recipe_config["pipeline"] = dict(settings.pipeline_settings)
-    if settings.report_setting is not None:
-        recipe_config["report"] = settings.report_setting
-    if settings.algorithm_options:
-        recipe_config[ALGORITHM_SECTION] = dict(settings.algorithm_options)
+    recipe_config = training_recipe_config(recipe_type, recipe.recipe_config, model_path=model_path)
+    if recipe.activation_settings is not None:
+        recipe_config["activation"] = dict(recipe.activation_settings)
+    if recipe.pipeline_settings is not None:
+        recipe_config["pipeline"] = dict(recipe.pipeline_settings)
+    if recipe.report_setting is not None:
+        recipe_config["report"] = recipe.report_setting
+    if recipe.algorithm_options:
+        recipe_config[ALGORITHM_SECTION] = dict(recipe.algorithm_options)
     return recipe_config, resolve_config_field_values(recipe_type, recipe_config.get("data", {}), env)
 
 
@@ -194,6 +180,7 @@ def composed_recipe_config(
     recipe_type: type[Recipe],
     config: dict[str, Any],
     weight_type: type[WeightTrainingRecipe],
+    recipe: RecipeSettings,
     settings: ServiceSettings,
 ) -> dict[str, Any]:
     """The config of ``recipe_type``, a composite that trains weights through one of its components of class
@@ -211,10 +198,10 @@ def composed_recipe_config(
         )
     config = {**config, "model": {**dict(config.get("model", {})), "path": model_path}}
     weight_sections: dict[str, Any] = {}
-    if settings.pipeline_settings is not None:
-        weight_sections["pipeline"] = dict(settings.pipeline_settings)
-    if settings.algorithm_options:
-        weight_sections[ALGORITHM_SECTION] = dict(settings.algorithm_options)
+    if recipe.pipeline_settings is not None:
+        weight_sections["pipeline"] = dict(recipe.pipeline_settings)
+    if recipe.algorithm_options:
+        weight_sections[ALGORITHM_SECTION] = dict(recipe.algorithm_options)
     if weight_sections:
         # The component that trains weights keeps these sections under its own config.
         components = dict(config["components"])
@@ -222,40 +209,42 @@ def composed_recipe_config(
             if recipe_class_for(section["implementation"]) is weight_type:
                 components[name] = {**section, "config": {**section.get("config", {}), **weight_sections}}
         config = {**config, "components": components}
-    if settings.activation_settings is not None:
+    if recipe.activation_settings is not None:
         # The composite activates the artifacts of all its components with one rule.
-        config = {**config, "activation": dict(settings.activation_settings)}
-    if settings.report_setting is not None:
+        config = {**config, "activation": dict(recipe.activation_settings)}
+    if recipe.report_setting is not None:
         # The composite refuses it: each component sets its own report type.
-        config = {**config, "report": settings.report_setting}
+        config = {**config, "report": recipe.report_setting}
     return config
 
 
-def recipe_of(settings: ServiceSettings, env: Mapping[str, str]) -> Recipe:
-    """The recipe that the recipe fields of ``settings`` describe (``mounted_recipe_settings``), with the
-    deployment's other settings, such as its model path. It builds no live object.
+def recipe_of(recipe: RecipeSettings, settings: ServiceSettings, env: Mapping[str, str]) -> Recipe:
+    """The recipe that ``recipe`` describes (``mounted_recipe_settings``), with the settings of the deployment,
+    ``settings``, such as its model path. It builds no live object.
 
     A weight recipe loads with its fields from the flat config (``weight_recipe_config``); a composite that trains
     weights through a component with the deployment's model (``composed_recipe_config``); any other class, and
     ``recipe``, the record-only recipe, with its sections (``with_recipe_sections``). Raise ``ValueError`` for a
     recipe that does not load.
     """
-    weight_type = _training_recipe_type(settings.recipe)
+    weight_type = _training_recipe_type(recipe.recipe)
     if weight_type is not None:
-        config, values = weight_recipe_config(weight_type, settings, env)
+        config, values = weight_recipe_config(weight_type, recipe, settings, env)
         return load_recipe(weight_type, config, env, field_values=values)
-    config = dotted_recipe_config(settings)
-    recipe_type = recipe_class_for(settings.recipe)
+    config = dotted_recipe_config(recipe, settings)
+    recipe_type = recipe_class_for(recipe.recipe)
     if recipe_type is None:
-        raise ValueError(f"recipe.implementation {settings.recipe!r} is recipe or a package.module:ClassName")
+        raise ValueError(f"recipe.implementation {recipe.recipe!r} is recipe or a package.module:ClassName")
     if config.get("runtime"):
         raise ValueError("a recipe has no runtime: the deployment's inference.runtime selects it")
     weight_training = weight_training_selection(recipe_type, config)
     if weight_training is not None:
         return build_recipe(
-            settings.recipe, env, config=composed_recipe_config(recipe_type, config, weight_training[0], settings)
+            recipe.recipe,
+            env,
+            config=composed_recipe_config(recipe_type, config, weight_training[0], recipe, settings),
         )
-    return build_recipe(settings.recipe, env, config=with_recipe_sections(config, settings))
+    return build_recipe(recipe.recipe, env, config=with_recipe_sections(config, recipe))
 
 
 def deployment_objects(settings: ServiceSettings, env: Mapping[str, str], *, runs_training: bool) -> LiveObjects:
@@ -274,12 +263,11 @@ def deployment_objects(settings: ServiceSettings, env: Mapping[str, str], *, run
             model_path=_require_non_empty(settings.model_path, "inference.model_path"),
             runs_training=runs_training,
         )
-    runtime_config = settings.recipe_settings.get("runtime")
     runtime = (
         RuntimeRegistry().build(
-            runtime_config, model_path=settings.model_path or settings.upstream_model or "", environ=env
+            settings.inference_runtime, model_path=settings.model_path or settings.upstream_model or "", environ=env
         )
-        if runtime_config
+        if settings.inference_runtime
         else _upstream_runtime(settings)
     )
     return LiveObjects(runtime=resolve_proxy_runtime(env, runtime))
@@ -367,33 +355,32 @@ def composes_components(settings: ServiceSettings) -> bool:
     return settings.training_backend is not None and settings.harness_settings is not None
 
 
-def dotted_recipe_config(settings: ServiceSettings) -> dict[str, Any]:
-    """The flat config of the recipe class that ``settings.recipe`` names by its ``package.module:ClassName``, when
-    the class trains no weights itself: the recipe's keys of the ``reef`` section, the deployment's ``execution`` and
-    ``executors`` sections, and its ``harness`` section, whose adapter a harness recipe reads
-    (``HarnessEvolutionRecipe.adapter``)."""
-    config = {**_recipe_owned_settings(settings), **dict(settings.execution_config)}
+def dotted_recipe_config(recipe: RecipeSettings, settings: ServiceSettings) -> dict[str, Any]:
+    """The flat config of the recipe class that ``recipe.recipe`` names by its ``package.module:ClassName``, when
+    the class trains no weights itself: the recipe's own config (``RecipeSettings.recipe_config``), and the
+    ``execution``, ``executors`` and ``harness`` sections of the deployment of ``settings``, whose adapter a harness
+    recipe reads (``HarnessEvolutionRecipe.adapter``)."""
+    config = {**dict(recipe.recipe_config), **dict(settings.execution_config)}
     if settings.harness_settings is not None:
         config["harness"] = dict(settings.harness_settings)
     return config
 
 
-def with_recipe_sections(config: Mapping[str, Any], settings: ServiceSettings) -> dict[str, Any]:
-    """``config`` with the deployment's ``pipeline``, ``activation`` and ``report`` sections that ``settings`` set."""
+def with_recipe_sections(config: Mapping[str, Any], recipe: RecipeSettings) -> dict[str, Any]:
+    """``config`` with the ``pipeline``, ``activation`` and ``report`` sections that ``recipe`` sets."""
     sections = dict(config)
-    if settings.pipeline_settings is not None:
-        sections["pipeline"] = dict(settings.pipeline_settings)
-    if settings.activation_settings is not None:
-        sections["activation"] = dict(settings.activation_settings)
-    if settings.report_setting is not None:
-        sections["report"] = settings.report_setting
+    if recipe.pipeline_settings is not None:
+        sections["pipeline"] = dict(recipe.pipeline_settings)
+    if recipe.activation_settings is not None:
+        sections["activation"] = dict(recipe.activation_settings)
+    if recipe.report_setting is not None:
+        sections["report"] = recipe.report_setting
     return sections
 
 
 @dataclass(frozen=True)
 class DeploymentRecipes(RecipeLoader):
-    """Loads the recipe that a scenario mounts (``ScenarioSettings.recipe``) as ``reef serve`` loads the recipe
-    sections of the deployment file.
+    """Loads the recipe that a scenario mounts (``ScenarioSettings.recipe``) with the settings of the deployment.
 
     Values: ``settings`` are the deployment's settings, and ``environ`` is the environment that the recipe's config
     fields fall back to. Purpose: ``build_dispatcher`` gives one to the dispatcher, whose scenario factory loads each
@@ -406,7 +393,7 @@ class DeploymentRecipes(RecipeLoader):
     def load(self, recipe: Mapping[str, Any]) -> Recipe:
         """The recipe of ``recipe``, read with the deployment's other settings (``mounted_recipe_settings``,
         ``recipe_of``). Raise ``ValueError`` for a recipe that does not load."""
-        return recipe_of(mounted_recipe_settings(self.settings, recipe), self.environ)
+        return recipe_of(mounted_recipe_settings(recipe), self.settings, self.environ)
 
 
 def default_served_url(host: str, port: int) -> str:

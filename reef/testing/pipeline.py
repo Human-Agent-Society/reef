@@ -87,12 +87,11 @@ class OfflinePipeline:
         if loaded.listener is not None:
             # Nothing serves here: release the port that reef.port 0 bound.
             loaded.listener.close()
-        settings = mounted_recipe_settings(
-            service_config_from_mapping(loaded.resolved), recipe_object(Path(recipe_path))
-        )
-        recipe = recipe_of(settings, os.environ)
+        settings = service_config_from_mapping(loaded.resolved)
+        mounted = mounted_recipe_settings(recipe_object(Path(recipe_path)))
+        recipe = recipe_of(mounted, settings, os.environ)
         if not isinstance(recipe, WeightTrainingRecipe):
-            raise ValueError(f"{recipe_path} selects {settings.recipe!r}, which is not a weight-training recipe")
+            raise ValueError(f"{recipe_path} selects {mounted.recipe!r}, which is not a weight-training recipe")
         if settings.training_backend is None:
             raise ValueError(f"{path} names no training.backend: the deployment trains no weights")
         component_config = training_deployment_for(settings.training_backend).component_config(asdict(settings))

@@ -296,7 +296,7 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     """The Slime arguments the Reef server builds, the recipe reference, and the name or reference of its loss
     family (``loss_family_reference``)."""
     from reef.config.layout import selected_weight_training
-    from reef.config.parsing import service_config_from_mapping
+    from reef.config.parsing import recipe_settings_from_mapping, service_config_from_mapping
     from reef.execution.executor.arguments import native_arguments
     from reef.recipe.registry import recipe_class_for
     from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, slime_arguments, teacher_options
@@ -323,7 +323,8 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     # Reef server as an environment variable once its service is up.
     environ = {TEACHER_URL_ENV: "http://127.0.0.1:30010"}
     arguments = slime_arguments(runtime["settings"])
-    options = {**settings.algorithm_options, **teacher_options(runtime["settings"], environ)}
+    algorithm_options = recipe_settings_from_mapping(config).algorithm_options
+    options = {**algorithm_options, **teacher_options(runtime["settings"], environ)}
     flags = native_arguments({f"{loss_family}-{name}": value for name, value in options.items()})
     written = any(argument.startswith("--loss-type") for argument in arguments)
     tokens = [*([] if written else [f"--loss-type={algorithm.loss_type}"]), *arguments, *flags]
@@ -527,7 +528,7 @@ def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
 
     # The deployment file holds no recipe; a deployment that trains weights has a recipe file, which loads with the
     # deployment's settings as a scenario that mounts it loads it.
-    assert settings.recipe == "recipe"
+    assert "recipe" not in config["reef"]
     recipe_file = recipe_file_of(config_path)
     assert recipe_file.is_file() or settings.training_backend is None, f"{config_path} trains with no recipe file"
     if recipe_file.is_file():

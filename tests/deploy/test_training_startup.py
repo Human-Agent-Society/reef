@@ -384,7 +384,7 @@ def test_generated_processes_share_tokens_and_ray_cluster_and_clean_up(
 def test_local_inference_component_listens_on_loopback_and_records_its_address(tmp_path):
     config = {"reef": {}, "run_dir": str(tmp_path / "run")}
     settings = ServiceSettings(
-        recipe=RECIPE, port=8900, inference_backend="vllm", ray_address="10.0.0.1:6379", training_ready_timeout=77
+        port=8900, inference_backend="vllm", ray_address="10.0.0.1:6379", training_ready_timeout=77
     )
     service = local_inference_component(config, settings)
     port = int(service["command"][service["command"].index("--port") + 1])
@@ -419,7 +419,7 @@ def test_local_inference_component_keeps_operator_tokens_and_defaults_to_sglang(
     monkeypatch.setenv(CONTROL_TOKEN_ENV, "control")
     monkeypatch.setenv(INFERENCE_TOKEN_ENV, "inference")
     config = {"reef": {}}
-    service = local_inference_component(config, ServiceSettings(recipe=RECIPE))
+    service = local_inference_component(config, ServiceSettings())
     command = service["command"]
     assert command[command.index("--engine") + 1] == "sglang"
     assert command[command.index("--work-dir") + 1] == str(Path(".reef/run") / INFERENCE_COMPONENT_PROCESS)
@@ -431,7 +431,7 @@ def test_local_inference_component_refuses_one_token_for_control_and_inference(m
     monkeypatch.setenv(CONTROL_TOKEN_ENV, "shared")
     monkeypatch.setenv(INFERENCE_TOKEN_ENV, "shared")
     with pytest.raises(DeployConfigError, match="must differ"):
-        local_inference_component({"reef": {}}, ServiceSettings(recipe=RECIPE))
+        local_inference_component({"reef": {}}, ServiceSettings())
 
 
 def test_free_loopback_port_is_outside_the_ephemeral_ports_and_skips_reserved_and_held_ports(monkeypatch):

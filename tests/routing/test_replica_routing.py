@@ -49,7 +49,6 @@ MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"
 
 def external_settings(tmp_path: Path, manifest: Path | None, port: int = 50053) -> ServiceSettings:
     return ServiceSettings(
-        recipe="recipe",
         agent_record_dir=str(tmp_path / "records"),
         artifact_work_dir=str(tmp_path / "work"),
         artifact_cache_dir=str(tmp_path / "cache"),

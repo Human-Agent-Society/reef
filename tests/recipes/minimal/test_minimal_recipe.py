@@ -100,7 +100,7 @@ def test_reef_serve_print_config_reads_the_example(monkeypatch, tmp_path, capsys
     assert result.value.code == 0
     lines = capsys.readouterr().out.splitlines()
     # The deployment file holds no recipe: the scenario of the client mounts the recipe file.
-    assert "  recipe.implementation = recipe  (default)" in lines
+    assert not any(line.startswith("  recipe.") for line in lines)
     assert "  training.backend = tinker  (file)" in lines
 
 

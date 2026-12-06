@@ -35,12 +35,8 @@ from reef.train.manager import TrainingManager
 
 @dataclass(frozen=True)
 class ServiceSettings:
-    """The Reef server's settings, translated from a deployment config.
-
-    Recipe-specific config fields (batch sizes, group counts)
-    are not fields here: they stay in ``recipe_settings`` — the raw ``reef``
-    config section — and each recipe extracts its own via
-    ``reef.config.training.training_recipe_config``, so their defaults live with the recipe.
+    """The Reef server's settings, translated from a deployment file. The recipe of a scenario is not here: a
+    recipe file gives it (``RecipeSettings``).
 
     ``routing_manifest`` is None, which turns routing off, or a non-empty manifest path; the public reader
     takes a blank value as not supplied, and nothing checks the file when the value is made.
@@ -50,14 +46,6 @@ class ServiceSettings:
     those when they start, not here.
     """
 
-    recipe: str = config_option(
-        "recipe",
-        public_path=("recipe", "implementation"),
-        help=(
-            "The recipe class of a recipe file: recipe, which only records, or a package.module:ClassName. A "
-            "scenario that mounts no recipe runs recipe."
-        ),
-    )
     host: str = config_option("0.0.0.0", public_path=("reef", "host"), help="HTTP bind address.")
     port: int = config_option(
         8900,
@@ -249,18 +237,6 @@ class ServiceSettings:
                 " against the working directory of the Reef process."
             ),
             public_path=("training", "options"),
-        ),
-    )
-    algorithm_options: Mapping[str, Any] = field(
-        default_factory=dict,
-        metadata=config_metadata(
-            (
-                "Options of the recipe's algorithm, by name. The recipe puts them in the parameters of each job "
-                "that trains its algorithm, as algorithm_options. On Slime, each option is the flag "
-                "<algorithm>-<name> of the job's algorithm. Other backends refuse a job with algorithm "
-                "options."
-            ),
-            public_path=("recipe", "algorithm"),
         ),
     )
     #: The OpenAI-compatible provider no-update recipes proxy to (no ``/v1``
@@ -654,43 +630,6 @@ class ServiceSettings:
             public_path=("training", "config"),
         ),
     )
-    #: The rule that activates the artifacts that training makes, for any recipe.
-    activation_settings: Mapping[str, Any] | None = field(
-        default=None,
-        metadata=config_metadata(
-            (
-                "Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated"
-                " or a package.module:ClassName) and config (review_kinds for always, min_mean_score for "
-                "evaluated). A recipe file without it activates each new artifact at once, unless the evaluation "
-                "class of a weight recipe decides otherwise."
-            ),
-            path=("activation",),
-        ),
-    )
-    #: The classes that replace a weight-training recipe's own samples class and jobs class: ``samples`` and ``jobs``.
-    pipeline_settings: Mapping[str, Any] | None = field(
-        default=None,
-        metadata=config_metadata(
-            (
-                "The recipe's samples class and jobs class as a JSON/YAML object: samples and jobs, each with an "
-                "optional module, a package.module:ClassName. Without module, the class is the recipe's own. A file "
-                "sets their config in recipe.samples and recipe.jobs."
-            ),
-            path=("pipeline",),
-        ),
-    )
-    #: The report type that replaces the recipe's own ``report``: a ``package.module:ClassName``.
-    report_setting: str | None = field(
-        default=None,
-        metadata=config_metadata(
-            (
-                "The report type of the recipe, a package.module:ClassName of a Report class. Omitted is the "
-                "recipe's own report type. A composite recipe sets it on each component."
-            ),
-            path=("report",),
-            public_path=("recipe", "report"),
-        ),
-    )
     #: The generator ``reef serve`` starts beside the Reef server; ``reef.deploy.generator`` parses it.
     generator_settings: Mapping[str, Any] | None = field(
         default=None,
@@ -711,9 +650,9 @@ class ServiceSettings:
             path=("harness",),
         ),
     )
-    #: The flat ``reef`` config section, interpolated; recipes read their own
-    #: config fields from it (see the class docstring).
-    recipe_settings: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    #: The deployment's ``inference.runtime`` section, the runtime of a deployment that trains no weights (``type``
+    #: and the factory's own keys), or None; ``reef.inference.registry.RuntimeRegistry`` builds it.
+    inference_runtime: Mapping[str, Any] | None = field(default=None, repr=False)
     #: The deployment's ``execution`` and ``executors`` sections, which select each role's executor.
     #: Its keys are a subset of ``{"execution", "executors"}``; a training integration reads it.
     execution_config: Mapping[str, Any] = field(default_factory=dict, repr=False)
@@ -859,6 +798,84 @@ class ServiceSettings:
         )
 
 
+@dataclass(frozen=True)
+class RecipeSettings:
+    """The settings of one recipe object: the sections of a recipe file, which a scenario mounts
+    (``reef.config.parsing.mounted_recipe_settings``).
+
+    Values: ``recipe`` is ``recipe`` or a ``package.module:ClassName``; ``algorithm_options`` maps option names to
+    values; ``activation_settings`` and ``pipeline_settings`` are the ``activation`` and ``pipeline`` sections, or
+    None; ``report_setting`` is a ``package.module:ClassName`` or None; ``recipe_config`` holds the recipe's own keys
+    of the resolved ``reef`` section (``recipe.config`` and the recipe's config sections), which the recipe class
+    reads (``reef.config.training.training_recipe_config``), so their defaults live with the recipe.
+    Purpose: ``reef.api.assembly.server.recipe_of`` builds the ``Recipe`` of these settings with the deployment's
+    ``ServiceSettings``, such as its model path.
+    """
+
+    recipe: str = config_option(
+        "recipe",
+        public_path=("recipe", "implementation"),
+        help=(
+            "The recipe class of a recipe file: recipe, which only records, or a package.module:ClassName. A "
+            "scenario that mounts no recipe runs recipe."
+        ),
+    )
+    algorithm_options: Mapping[str, Any] = field(
+        default_factory=dict,
+        metadata=config_metadata(
+            (
+                "Options of the recipe's algorithm, by name. The recipe puts them in the parameters of each job "
+                "that trains its algorithm, as algorithm_options. On Slime, each option is the flag "
+                "<algorithm>-<name> of the job's algorithm. Other backends refuse a job with algorithm "
+                "options."
+            ),
+            public_path=("recipe", "algorithm"),
+        ),
+    )
+    #: The rule that activates the artifacts that training makes, for any recipe.
+    activation_settings: Mapping[str, Any] | None = field(
+        default=None,
+        metadata=config_metadata(
+            (
+                "Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated"
+                " or a package.module:ClassName) and config (review_kinds for always, min_mean_score for "
+                "evaluated). A recipe file without it activates each new artifact at once, unless the evaluation "
+                "class of a weight recipe decides otherwise."
+            ),
+            path=("activation",),
+        ),
+    )
+    #: The classes that replace a weight-training recipe's own samples class and jobs class: ``samples`` and ``jobs``.
+    pipeline_settings: Mapping[str, Any] | None = field(
+        default=None,
+        metadata=config_metadata(
+            (
+                "The recipe's samples class and jobs class as a JSON/YAML object: samples and jobs, each with an "
+                "optional module, a package.module:ClassName. Without module, the class is the recipe's own. A file "
+                "sets their config in recipe.samples and recipe.jobs."
+            ),
+            path=("pipeline",),
+        ),
+    )
+    #: The report type that replaces the recipe's own ``report``: a ``package.module:ClassName``.
+    report_setting: str | None = field(
+        default=None,
+        metadata=config_metadata(
+            (
+                "The report type of the recipe, a package.module:ClassName of a Report class. Omitted is the "
+                "recipe's own report type. A composite recipe sets it on each component."
+            ),
+            path=("report",),
+            public_path=("recipe", "report"),
+        ),
+    )
+    recipe_config: Mapping[str, Any] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.recipe, str) or not self.recipe.strip():
+            raise ValueError("recipe.implementation must be recipe or a package.module:ClassName")
+
+
 #: ``reef.*`` keys the Reef server consumes under a different field name. The
 #: server's vocabulary is ``ServiceSettings``' fields plus these, so the
 #: recipe-owned remainder of the section never includes them.
@@ -867,20 +884,26 @@ SERVICE_CONFIG_ALIASES: Mapping[str, str] = {"token": "tokens"}
 
 def service_owned_keys() -> frozenset[str]:
     """Every ``reef.*`` key the Reef server consumes."""
-    non_reef_fields = {
-        "activation_settings",
-        "generator_settings",
-        "harness_settings",
-        "pipeline_settings",
-        "tracing_config",
-        "training_settings",
-        "wandb_config",
-    }
+    non_reef_fields = {"generator_settings", "harness_settings", "tracing_config", "training_settings", "wandb_config"}
     return frozenset(
         settings_field.name
         for settings_field in dataclasses.fields(ServiceSettings)
         if settings_field.name not in non_reef_fields
     ) | frozenset(SERVICE_CONFIG_ALIASES)
+
+
+def recipe_owned_config(section: Mapping[str, Any]) -> dict[str, Any]:
+    """The keys of a resolved ``reef`` section that belong to the recipe class: those that neither the server
+    (``service_owned_keys``) nor ``RecipeSettings`` consume."""
+    consumed = service_owned_keys() | {argument.name for argument in recipe_config_arguments()}
+    return {key: value for key, value in section.items() if key not in consumed}
+
+
+@lru_cache(maxsize=1)
+def recipe_config_arguments() -> tuple[ConfigArgument, ...]:
+    """The settings of a recipe file, which derive their types and defaults from ``RecipeSettings``; its
+    ``recipe_config`` is no setting of its own."""
+    return config_arguments(RecipeSettings)
 
 
 @lru_cache(maxsize=1)

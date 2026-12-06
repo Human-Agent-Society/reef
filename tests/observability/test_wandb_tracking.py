@@ -348,7 +348,7 @@ def test_config_surface_is_generic_and_rejects_credentials() -> None:
 
     settings = service_config_from_mapping(
         {
-            "reef": {"recipe": "pg"},
+            "reef": {},
             "observability": {
                 "wandb": {
                     "enabled": True,

@@ -207,7 +207,7 @@ def test_managed_routing_refuses_one_service_on_its_own(
         pytest.fail("a managed deployment started one service on its own")
 
     monkeypatch.setattr(SERVICE_APPS[service], "build", refuse_start)
-    settings = ServiceSettings(recipe="recipe", routing_manifest=str(tmp_path / "manifest.yaml"))
+    settings = ServiceSettings(routing_manifest=str(tmp_path / "manifest.yaml"))
     with pytest.raises(ValueError, match="requires reef serve without --service"):
         build_service_app(service, settings)
     with pytest.raises(orchestrator.DeployConfigError, match="requires reef serve without --service"):

@@ -1309,7 +1309,7 @@ def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(tmp_
     policy = RoutingDeploymentSettings(deployment_id="unit-routing", selection_timeout_seconds=1)
     controller = RoutingDeploymentController(
         policy,
-        ServiceSettings(recipe="base", inference_timeout_s=6).routed_service(),
+        ServiceSettings(inference_timeout_s=6).routed_service(),
         FakeRuntime([]),
         registry_root=tmp_path / "registry",
     )

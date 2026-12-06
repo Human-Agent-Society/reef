@@ -477,7 +477,6 @@ class SubdirectoryTaskFileStore(LocalTaskFileStore):
 )
 def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_root):
     settings = ServiceSettings(
-        recipe="recipe",
         agent_record_dir=str(tmp_path / "records"),
         artifact_repository=str(tmp_path / "artifacts.git"),
         artifact_work_dir=str(tmp_path / "work"),
@@ -506,4 +505,4 @@ def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_roo
 )
 def test_the_deployment_rejects_an_invalid_task_file_backend(backend):
     with pytest.raises(ValueError, match="task_file_backend"):
-        ServiceSettings(recipe="recipe", task_file_backend=backend)
+        ServiceSettings(task_file_backend=backend)

@@ -19,8 +19,8 @@ from reef.deploy.cli import _apply_overrides
 
 _MISSING = object()
 _SECRET_KEY = re.compile(r"token|api[_-]?key|secret|password|database[_-]?url|authorization", re.IGNORECASE)
-#: Settings reported even when they keep their defaults: the recipe and the HTTP bind.
-_ALWAYS_REPORTED = {("reef", "recipe"), ("reef", "host"), ("reef", "port")}
+#: Settings reported even when they keep their defaults: the HTTP bind.
+_ALWAYS_REPORTED = {("reef", "host"), ("reef", "port")}
 
 
 def _lookup(config: Any, path: tuple[str, ...]) -> Any:
