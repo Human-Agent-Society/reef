@@ -9,7 +9,9 @@ from tests.support.conversations import conversation, turn
 from tests.support.records import report
 
 from reef.core.plugins import PluginConfigError
+from reef.core.records_types import AgentRecord
 from reef.samples import ReportSamples, ReportSet, SampleStage, TrajectorySamples
+from reef.samples.traces import InferenceSamples
 from reef.train import PipelineContext
 
 
@@ -79,7 +81,7 @@ def test_a_trajectory_forms_its_set_after_its_last_call_was_idle(monkeypatch) ->
     stage.advance(115.0)
     (ready,) = stage.take_ready_units()
     unit = ready.unit
-    assert unit.set_ids() == (("trajectory", "call-2"),)
+    assert unit.set_ids() == ("call-2",)
     assert unit.consumed_ids() == {"call-1", "call-2"}
     assert "r1" in stage.releasable_record_ids()
     assert stage.operational_metrics() == {"waiting_calls": 0}
@@ -99,7 +101,7 @@ def test_a_trajectory_read_after_its_idle_time_forms_its_set_at_once(monkeypatch
     stage.advance(55.0)
     (ready,) = stage.take_ready_units()
     unit = ready.unit
-    assert unit.set_ids() == (("trajectory", "call-2"),)
+    assert unit.set_ids() == ("call-2",)
 
 
 def test_a_retried_call_ends_with_the_trajectory_that_replaced_it(monkeypatch) -> None:
@@ -147,3 +149,60 @@ def test_the_idle_time_must_be_positive() -> None:
         {"trajectory_idle_seconds": 30}, context=PipelineContext(scenario="math"), environ={}
     )
     assert stage.trajectory_idle_seconds == 30
+
+
+def test_a_conversation_that_goes_on_after_its_run_ended_trains_the_next_run(monkeypatch) -> None:
+    clock = [0.0]
+    monkeypatch.setattr("reef.samples.trajectories.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("reef.samples.trajectories.time.time", lambda: clock[0])
+    stage = trajectory_stage()
+    stage.push(conversation("call-1", 1, created_at=0.0))
+    stage.push(conversation("call-2", 2, created_at=0.0))
+    stage.advance(10.0)
+    (first,) = stage.take_ready_units()
+    assert first.unit.consumed_ids() == {"call-1", "call-2"}
+    stage.consume(first.unit)
+    # The user comes back to the same conversation: the run after the cut trains by itself.
+    clock[0] = 20.0
+    stage.push(conversation("call-3", 3, created_at=20.0))
+    stage.push(conversation("call-4", 4, created_at=20.0))
+    stage.advance(30.0)
+    (second,) = stage.take_ready_units()
+    assert second.unit.set_ids() == ("call-4",)
+    assert second.unit.consumed_ids() == {"call-3", "call-4"}
+
+
+class EndsAtEveryCall(TrajectorySamples):
+    """A run ends at each call at once, whatever follows it."""
+
+    def run_ends_after(self, last_call: AgentRecord, next_call: AgentRecord | None) -> float:
+        return 0.0
+
+
+def test_a_run_whose_end_condition_waits_no_time_ends_as_its_call_arrives() -> None:
+    context = PipelineContext(scenario="math")
+    stage = EndsAtEveryCall(context).make_stage(context)
+    stage.push(conversation("call-1", 1))
+    stage.push(conversation("call-2", 2))
+    readies = stage.take_ready_units()
+    assert [ready.unit.set_ids() for ready in readies] == [("call-1",), ("call-2",)]
+    assert [ready.unit.consumed_ids() for ready in readies] == [{"call-1"}, {"call-2"}]
+    assert stage.next_due() is None
+
+
+def test_inference_samples_make_one_sample_of_a_call_and_one_of_its_retry() -> None:
+    context = PipelineContext(scenario="math")
+    stage = InferenceSamples.from_config({}, context=context, environ={}).make_stage(context)
+    first = conversation("first", 1)
+    stage.push(first)
+    stage.push(replace(first, agent_record_id="retry", payload={**first.payload, "response": {"output": [turn(9)]}}))
+    stage.push(report("r1", "retry"))
+    readies = stage.take_ready_units()
+    assert [ready.unit.set_ids() for ready in readies] == [("first",), ("retry",)]
+    assert [
+        sample.source_agent_record_ids for ready in readies for _, samples in ready.samples for sample in samples
+    ] == [
+        ("first",),
+        ("retry",),
+    ]
+    assert "r1" in stage.releasable_record_ids()

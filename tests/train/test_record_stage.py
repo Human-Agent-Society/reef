@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from tests.support.record_stage import counting_jobs, inference, report
+from tests.support.record_stages import EachRecordSamples, EachRecordStage
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT
 from tests.support.samples import data_storage, made_task, open_sample_store, sample_store
@@ -27,8 +28,6 @@ from reef.core.tasks import write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.samples import (
     GroupDecision,
-    InferenceRecordSamples,
-    InferenceRecordStage,
     NoSamples,
     RecordSet,
     ReportContext,
@@ -53,7 +52,7 @@ from reef.train.jobs import Jobs, JobsSettings
 from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
 
 
-class RecordingSamples(InferenceRecordSamples):
+class RecordingSamples(EachRecordSamples):
     """Keeps the record IDs of every set that its stage forms, and skips the set."""
 
     def __init__(self) -> None:
@@ -67,7 +66,7 @@ class RecordingSamples(InferenceRecordSamples):
         return SampleResult.skipped()
 
 
-class RecordingStage(InferenceRecordStage):
+class RecordingStage(EachRecordStage):
     """Forms a set of each inference record, except records whose ID starts with ``drop``: it ends those itself."""
 
     def __init__(self, samples: RecordingSamples) -> None:
@@ -504,7 +503,7 @@ def test_the_trainer_reserves_a_batch_when_a_waiting_set_finishes() -> None:
     assert batch is not None and task_names(batch) == ["t1"]
 
 
-class InferenceSamples(InferenceRecordSamples):
+class InferenceSamples(EachRecordSamples):
     """Each inference set becomes one task named after its record."""
 
     def make_samples(self, record_set: RecordSet) -> SampleResult:

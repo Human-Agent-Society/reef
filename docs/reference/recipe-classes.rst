@@ -125,19 +125,42 @@ Samples
    * - ``TaskSample.metadata``, ``TaskSample.files``
      - The task's metadata, and its files in the task file store
 
-**Other base classes.**
+Samples without a report
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+A method that learns from the recorded traffic alone subclasses ``TrajectorySamples``
+(`trajectories.py <../../reef/samples/trajectories.py>`__):
+
+.. code:: text
+
+   class TrajectorySamples:                       # reef/samples/trajectories.py
+       def run_ends_after(self, last_call: AgentRecord, next_call: AgentRecord | None) -> float | None
+       def trajectory_sample(self, run: TrajectorySet) -> TrajectorySample | None
+
+- The samples service links the calls into conversations, and cuts each conversation into runs. A run is the calls
+  after the last cut, up to the call where it ends. A later call of the conversation starts the next run.
+- ``run_ends_after`` is the end condition: the seconds after ``last_call`` at which a run ends there, or None when
+  none ends there. ``next_call`` is the first later call that continued or retried ``last_call``. The default ends a
+  run when nothing continued its last call for ``recipe.samples.trajectory-idle-seconds`` (300).
+- A run whose end condition returns ``0`` ends as its call arrives. Any other run ends when the samples service next
+  looks after its end time.
+- ``trajectory_sample`` makes the run's sample, or returns None for a run that trains nothing. The default is the
+  run's calls as one trajectory, without a reward.
 
 .. list-table::
    :header-rows: 1
 
-   * - Base class
-     - Makes
-   * - ``JudgedSamples`` (`judging.py <../../reef/samples/judging.py>`__)
-     - Samples that a model judge scores
+   * - Class
+     - Its runs
+   * - ``TrajectorySamples``
+     - A conversation, after it is idle
    * - ``InferenceSamples`` (`traces.py <../../reef/samples/traces.py>`__)
-     - Samples without a report, such as one sample for each run that ends
-   * - ``TrajectorySamples`` (`trajectories.py <../../reef/samples/trajectories.py>`__)
-     - One sample for each uploaded trajectory
+     - Each call by itself, at once: one unscored trace of each call
+   * - ``RunSamples`` of ReasoningBank (`samples.py <../../recipes/reasoning_bank/samples.py>`__)
+     - Each call by itself; only a call that ends with a final reply trains
+
+``JudgedSamples`` (`judging.py <../../reef/samples/judging.py>`__) makes samples that a model judge scores on a
+background worker, after later traffic completes each call.
 
 Jobs
 ----

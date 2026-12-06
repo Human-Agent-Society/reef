@@ -29,9 +29,9 @@ Entry point: ``Samples`` in ``base.py``.
 Samples classes, each with its stage:
 
 * ``NoSamples`` (``base.py``, ``NoStage``): the default of a pipeline that trains nothing.
-* ``TrajectorySamples`` (``trajectories.py``, ``TrajectoryStage``): each trajectory that ended without a report, after
-  ``trajectory_idle_seconds`` without a continuing call, into one ATIF trajectory sample. A method without reports
-  extends it.
+* ``TrajectorySamples`` (``trajectories.py``, ``TrajectoryStage``): each run that ended without a report into one ATIF
+  trajectory sample. The class's end condition (``run_ends_after``) says where a run ends; by default after
+  ``trajectory_idle_seconds`` without a continuing call. A method without reports extends it.
 * ``ReportSamples`` (``reports.py``, ``ReportStage``): one valid report and the calls of the trajectories that it scores into one
   sample, alone or in groups. A report references the last call of each trajectory; the stage expands it to the
   trajectory's calls (``reef.core.trajectory.index``). The default sample is the trajectory with the report's score;
@@ -39,9 +39,8 @@ Samples classes, each with its stage:
   groups.
 * ``JudgedSamples`` (``judging.py``, ``JudgedStage``): records that a model judges on a background worker after later traffic
   completes them, one sample each. A recipe's ``RecordJudging`` holds the correlation and the judge.
-* ``InferenceRecordSamples`` (``base.py``, ``InferenceRecordStage``): one set per inference record.
-* ``InferenceSamples`` (``traces.py``): each recorded request, as served, into one unscored trace sample, for harness
-  evolution without reports.
+* ``InferenceSamples`` (``traces.py``): a ``TrajectorySamples`` whose every call is its own run: each recorded request,
+  as served, into one unscored trace sample, for harness evolution without reports.
 * ``DistillSamples`` (``distill.py``): one report into one distillation sample, the student's sample plus the
   teacher sequence. ``TeacherRenderer`` renders the teacher's request with the served model's chat template.
 * ``SFTSamples`` (``sft.py``): the samples class of the built-in SFT recipe (``reef.recipe.sft``): one report into
@@ -72,17 +71,7 @@ The modules in this directory depend only on ``reef.core``, ``reef.execution.job
 and ``reef.samples.context``. Thus the trainer can use them without the generator.
 """
 
-from reef.samples.base import (
-    InferenceRecordSamples,
-    InferenceRecordStage,
-    NoSamples,
-    NoStage,
-    ReadyUnit,
-    SampleResult,
-    Samples,
-    SampleStage,
-    SampleStatus,
-)
+from reef.samples.base import NoSamples, NoStage, ReadyUnit, SampleResult, Samples, SampleStage, SampleStatus
 from reef.samples.judging import JudgedSamples, JudgedSet, JudgedStage, RecordJudging
 from reef.samples.reports import (
     GroupDecision,
@@ -99,8 +88,6 @@ from reef.samples.trajectories import TrajectorySamples, TrajectorySet, Trajecto
 
 __all__ = [
     "GroupDecision",
-    "InferenceRecordSamples",
-    "InferenceRecordStage",
     "JudgedSamples",
     "JudgedSet",
     "JudgedStage",
