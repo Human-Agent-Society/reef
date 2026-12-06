@@ -21,8 +21,9 @@ import tempfile
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
@@ -1093,51 +1094,55 @@ class DataStore(Plugin, JobDataReader, ABC):
 
     def move_task_digests(self, seconds: float) -> int:
         """Move the task items after ``task_digest_cursor()`` to the current digest of their files for ``seconds``, and
-        return the number moved. The call ends when the time is up, after the moves that are running then, or when no
-        task item is left after the cursor. It reads ``TASK_DIGEST_MOVE_BATCH`` items at a time and moves
-        ``TASK_DIGEST_MOVERS`` of them at the same time. It moves nothing when another caller holds
+        return the number moved. The call starts no move when the time is up, waits for the moves that are running
+        then, and ends. It also ends when no task item is left after the cursor. It keeps ``TASK_DIGEST_MOVERS`` moves
+        running: when one ends, the next item starts, so one slow item does not stop the others. It reads
+        ``TASK_DIGEST_MOVE_BATCH`` items at a time. It moves nothing when another caller holds
         ``task_digest_move_lock()``, so the deployments that share the store do not read the same items.
 
         A task item made before #1504 has the older content-only digest of its files. For each item, the store reads
         its files, and when ``files_digest`` of them differs from the item's digest, it saves a copy under the current
         digest (``TaskFileStore.write_current``) and moves the item (``move_task_digest``). The copy under the older
         digest stays: a pinned evaluation or a sample that names it still reads it. An item whose files the store
-        cannot read is logged and passed. The cursor then passes each item of the batch up to the first one that the
-        time left no move for, so a later call goes on from there.
+        cannot read is logged and passed. The cursor passes each item when it and all items before it are done, so a
+        later call goes on from the first item not done.
         """
         deadline = time.monotonic() + seconds
         moved = 0
         with self.task_digest_move_lock() as locked:
             if not locked:
                 return 0
+            after = self.task_digest_cursor()
+            waiting: deque[StoredItem] = deque()
+            started: deque[int] = deque()
+            done: set[int] = set()
+            running: dict[Future[bool], StoredItem] = {}
             with ThreadPoolExecutor(TASK_DIGEST_MOVERS, thread_name_prefix="task-digest-move") as movers:
-                while time.monotonic() < deadline and (
-                    items := self.task_items_after(self.task_digest_cursor(), TASK_DIGEST_MOVE_BATCH)
-                ):
-                    moved += self.move_task_items(items, deadline, movers)
-        return moved
+                while True:
+                    while len(running) < TASK_DIGEST_MOVERS and time.monotonic() < deadline:
+                        if not waiting:
+                            waiting.extend(self.task_items_after(after, TASK_DIGEST_MOVE_BATCH))
+                            if not waiting:
+                                break
+                            after = waiting[-1].sequence
+                        item = waiting.popleft()
+                        running[movers.submit(self.move_task_item, item)] = item
+                        started.append(item.sequence)
+                    if not running:
+                        return moved
+                    finished, _ = wait(running, return_when=FIRST_COMPLETED)
+                    for future in finished:
+                        moved += future.result()
+                        done.add(running.pop(future).sequence)
+                    passed = None
+                    while started and started[0] in done:
+                        passed = started.popleft()
+                        done.discard(passed)
+                    if passed is not None:
+                        self.advance_task_digest_cursor(passed)
 
-    def move_task_items(self, items: Sequence[StoredItem], deadline: float, movers: ThreadPoolExecutor) -> int:
-        """Move the task items of ``items`` with ``movers``, start no move when ``time.monotonic()`` reaches
-        ``deadline``, advance the cursor past the items before the first one not started, and return the number moved
-        (``move_task_digests``)."""
-        moved = 0
-        passed: StoredItem | None = None
-        results = list(movers.map(lambda item: self.move_task_item(item, deadline), items))
-        for item, result in zip(items, results, strict=True):
-            if result is None:
-                break
-            moved += result
-            passed = item
-        if passed is not None:
-            self.advance_task_digest_cursor(passed.sequence)
-        return moved
-
-    def move_task_item(self, item: StoredItem, deadline: float) -> bool | None:
-        """Move one task item to the current digest of its files; return whether it moved, or None when
-        ``deadline`` came before the move started."""
-        if time.monotonic() >= deadline:
-            return None
+    def move_task_item(self, item: StoredItem) -> bool:
+        """Move one task item to the current digest of its files; return whether it moved (``move_task_digests``)."""
         partition = task_partition(item.owner)
         try:
             path = self.task_files.path(partition, item.digest)
