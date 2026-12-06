@@ -41,8 +41,8 @@ inference:
   num-gpus: "1"
   tensor-parallel-size: "1"
   options:
-    router-port: "23000"
-    context-length: "65536"
+    router-port: 23000
+    context-length: 65536
     reasoning-parser: "qwen3-thinking"
     tool-call-parser: "qwen25"
   model-path: /root/models/Qwen3-4B-Thinking-2507
