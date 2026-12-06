@@ -187,7 +187,6 @@ def item(sample):
 
 def local_engine_config(tmp_path):
     return {
-        "recipe": {"implementation": "recipes.tttd.recipe:TTTDRecipe"},
         "inference": {"model-path": "Qwen/Qwen3-8B", "backend": "sglang", "num-gpus": 2},
         "training": {
             "backend": "tinker",

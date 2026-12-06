@@ -6,7 +6,7 @@ import dataclasses
 from pathlib import Path
 
 import pytest
-import yaml
+from tests.support.config_helpers import example_sections
 from tests.support.trajectories import policy_trajectory
 
 from recipes.beta.autoenvscaling.tinker import AutoEnvScalingAlgorithm, AutoEnvScalingTinkerObjective
@@ -72,5 +72,5 @@ def test_a_job_whose_groups_are_all_constant_is_skipped_and_keeps_the_step_count
 @pytest.mark.unit
 @pytest.mark.parametrize("example", ["recorded_sessions/serve-tinker.yaml", "tmax_seeds/serve-tinker.yaml"])
 def test_the_tinker_examples_name_this_objective(example: str) -> None:
-    reference = yaml.safe_load((EXAMPLES / example).read_text())["recipe"]["config"]["job_parameters"]["objective"]
+    reference = example_sections(EXAMPLES / example)["recipe"]["config"]["job_parameters"]["objective"]
     assert isinstance(resolve_objective(reference), AutoEnvScalingAlgorithm)

@@ -1,0 +1,34 @@
+# The sdpo recipe of serve.yaml beside this file. run.sh mounts it on the rollout's scenario (REEF_SCENARIO,
+# sdpo-chemistry by default) once Reef serves:
+#   reef scenario mount sdpo-chemistry recipes/sdpo/examples/sciknoweval/recipe.yaml --url http://127.0.0.1:28902
+recipe:
+  implementation: recipes.sdpo.recipe:SDPORecipe
+  # The sampling grid (one step is groups-per-step questions by rollouts-per-group attempts) and the teacher's
+  # windows. The stage is on-policy: a sample of an artifact that no longer serves does not train.
+  samples:
+    groups-per-step: 32            # MUST equal the stage's SDPO_GROUPS_PER_STEP
+    rollouts-per-group: 8          # MUST equal the stage's SDPO_ROLLOUTS_PER_GROUP
+    max-teacher-prompt-tokens: 10240  # the reference's max_reprompt_len
+    max-teacher-tokens: 18944         # the trainer's seq-length; a longer teacher sequence does not train
+  # What the teacher reads: a correct sibling's response, and the feedback when enabled.
+  jobs:
+    # The fewest samples of one job: the whole grid, which is one optimizer step of Slime's global batch
+    # (training.config.global_batch_size).
+    job-samples: 256
+    success-reward-threshold: 0.5        # the task's reward is binary
+    include-environment-feedback: false  # Section 3's generalization sweep disables it
+  # The sdpo loss family: the backend's distillation loss against an EMA
+  # teacher that rereads the question with a successful sibling's response.
+  algorithm:
+    teacher: self
+    divergence: jsd
+    jsd-beta: "0.5"
+    top-k: "100"
+    top-k-source: student
+    top-k-distribution: tail
+    # Each job's new driver seeds the EMA teacher from the weights that the job
+    # starts from, so the teacher moves only within a job: a job of one step
+    # trains against a teacher with the student's weights.
+    teacher-update-rate: "0.05"
+    importance-sampling-level: token
+    importance-sampling-cap: "2.0"

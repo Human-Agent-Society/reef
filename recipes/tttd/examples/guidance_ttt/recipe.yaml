@@ -1,0 +1,13 @@
+# The tttd recipe of the Guidance-TTT stack, serve.yaml beside this file. run.sh mounts it on the task's scenario,
+# guidance-ttt-<task>, once Reef serves:
+#   reef scenario mount guidance-ttt-polyomino-packing recipes/tttd/examples/guidance_ttt/recipe.yaml --token reef-local
+recipe:
+  implementation: recipes.tttd.recipe:TTTDRecipe
+  # The step grid. The job stage reads it from here, and so does harness/config.py, so the harness and the
+  # stack cannot disagree about the step.
+  samples:
+    groups-per-step: 2
+    rollouts-per-group: 4
+  jobs:
+    # One job is the whole grid, groups-per-step x rollouts-per-group samples: the same value as global-batch-size.
+    job-samples: 8

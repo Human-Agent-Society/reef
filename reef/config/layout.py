@@ -34,10 +34,31 @@ from reef.recipe.stages import pipeline_section
 _MISSING = object()
 #: Appended to unknown-section and unknown-field errors.
 LAYOUT_HINT = "see the configuration layout in docs/reference/configuration.rst"
-#: Public recipe sections and the resolved paths they move to.
-RECIPE_SECTION_PATHS: Mapping[tuple[str, ...], tuple[str, ...]] = {
+#: The sections of a recipe object, which a scenario mounts (``ScenarioSettings.recipe``). A deployment file holds
+#: none of them.
+RECIPE_SECTIONS = ("recipe", "pipeline", "activation")
+#: The sections of a deployment file.
+DEPLOYMENT_SECTIONS = frozenset(
+    {
+        "reef",
+        "inference",
+        "teacher",
+        "training",
+        "storage",
+        "data",
+        "evaluation",
+        "execution",
+        "executors",
+        "generator",
+        "task_import",
+        "observability",
+        "harness",
+    }
+)
+#: Public paths whose values move to another resolved path: the recipe's own fields, and the deployment's runtime.
+SECTION_PATHS: Mapping[tuple[str, ...], tuple[str, ...]] = {
     ("recipe", "config"): ("reef", "data"),
-    ("recipe", "runtime"): ("reef", "runtime"),
+    ("inference", "runtime"): ("reef", "runtime"),
 }
 
 
@@ -107,32 +128,31 @@ def _unknown(values: Mapping[str, Any], prefix: str = "") -> list[str]:
     return paths
 
 
-def translate_layout(config: Mapping[str, Any]) -> dict[str, Any]:
-    """Translate a configuration file's public sections to the resolved deployment layout."""
+def translate_layout(config: Mapping[str, Any], *, recipe: bool = False) -> dict[str, Any]:
+    """Translate a deployment file's public sections to the resolved deployment layout; with ``recipe``, the sections
+    of a recipe object (``RECIPE_SECTIONS``) alone.
+
+    Raise ``DeployConfigError`` for an unknown section or field, and for a deployment file with a recipe section:
+    a scenario mounts its recipe.
+    """
     try:
         pending = copy.deepcopy(stage_config_in_pipeline(config))
     except RecipeConfigError as exc:
         raise DeployConfigError(str(exc)) from exc
-    known_sections = {
-        "reef",
-        "inference",
-        "teacher",
-        "recipe",
-        "training",
-        "storage",
-        "data",
-        "evaluation",
-        "execution",
-        "executors",
-        "activation",
-        "pipeline",
-        "generator",
-        "task_import",
-        "observability",
-        "harness",
-    }
     # A section name, like a field name, can use a hyphen for an underscore.
-    extra = {section.replace("-", "_") for section in pending} - known_sections
+    given = {section.replace("-", "_") for section in pending}
+    if recipe:
+        known_sections = set(RECIPE_SECTIONS)
+    else:
+        moved = sorted(given & set(RECIPE_SECTIONS))
+        if moved:
+            raise DeployConfigError(
+                f"the deployment file holds no recipe: move its {', '.join(moved)} section{'s' if len(moved) > 1 else ''} "
+                "to a recipe file, and mount it on a scenario with reef scenario mount "
+                "(docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)"
+            )
+        known_sections = set(DEPLOYMENT_SECTIONS)
+    extra = given - known_sections
     if extra:
         raise DeployConfigError(f"unknown config sections: {', '.join(sorted(extra))}; {LAYOUT_HINT}")
     resolved: dict[str, Any] = {"reef": {"recipe": "recipe", "host": "127.0.0.1"}, "run_dir": ".reef/run"}
@@ -142,7 +162,7 @@ def translate_layout(config: Mapping[str, Any]) -> dict[str, Any]:
         if value is not _MISSING:
             _put(resolved, argument.path, value)
     for path, target in (
-        *RECIPE_SECTION_PATHS.items(),
+        *SECTION_PATHS.items(),
         (("execution",), ("execution",)),
         (("executors",), ("executors",)),
     ):
@@ -233,7 +253,7 @@ def translate_references(config: dict[str, Any], arguments: tuple[ConfigArgument
         ".".join(argument.public_path or argument.path): ".".join(argument.path)
         for argument in (*service_config_arguments(), *arguments)
     }
-    paths.update({".".join(public): ".".join(internal) for public, internal in RECIPE_SECTION_PATHS.items()})
+    paths.update({".".join(public): ".".join(internal) for public, internal in SECTION_PATHS.items()})
     paths.update({f"recipe.{key}": f"pipeline.{stage}.config" for key, stage in RECIPE_STAGE_KEYS.items()})
 
     def convert(value: Any) -> Any:
@@ -399,8 +419,9 @@ def component_config_arguments(config: Mapping[str, Any]) -> tuple[ConfigArgumen
             "str",
             True,
             None,
-            "Selected recipe runtime factory.",
-            public_path=("recipe", "runtime", "type"),
+            "The runtime factory of a deployment that trains no weights: inference_proxy, tinker or another "
+            "registered type.",
+            public_path=("inference", "runtime", "type"),
         )
     )
     runtime = config.get("reef", {}).get("runtime", {})
@@ -409,7 +430,7 @@ def component_config_arguments(config: Mapping[str, Any]) -> tuple[ConfigArgumen
         settings_type = factory.config_type()
         if settings_type is not None:
             arguments.extend(
-                replace(argument, public_path=("recipe", "runtime", argument.name))
+                replace(argument, public_path=("inference", "runtime", argument.name))
                 for argument in config_arguments(settings_type, prefix=("reef", "runtime"))
             )
     for role in _EXECUTION_ROLES:

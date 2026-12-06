@@ -36,6 +36,7 @@ harness/              agent harness (imports reef_client, not reef)
 serve.yaml            smoke stack config (batch 1): Reef + Ray + Slime/Megatron + SGLang, critic on the actor GPU
 serve-30b.yaml        Qwen3-30B-A3B-Thinking-2507 on two 8-GPU nodes (one trains, one serves), fed by stream.py
 serve-30b-multi.yaml  the same model with data-parallel training nodes and separate serving engines, batch 128
+recipe*.yaml          the SAO recipe of each stack config, which run.sh mounts on the drivers' scenario, sao-smoke
 run.py                the loop, written out: solve, verify, report, task by task
 run.sh                starts the Reef training stack, then runs run.py or SAO_DRIVER
 stream.py             the paper-shaped streaming driver: one rollout per prompt, many prompts in flight
@@ -166,7 +167,8 @@ with `reef.ready-timeout` in `serve.yaml`; startup errors are in `work/reef.log`
 the script also stops its Reef process.
 
 `run.sh` starts `reef serve -c serve.yaml` with its state under `./work`,
-waits for `/healthz`, and runs `run.py`. `serve.yaml` describes a two-GPU
+waits for `/healthz`, mounts `recipe.yaml` on the drivers' scenario
+(`reef scenario mount sao-smoke recipe.yaml`), and runs `run.py`. `serve.yaml` describes a two-GPU
 stack: one GPU for the Megatron actor and the critic, which shares the
 actor's GPU, and one GPU for the SGLang serving engine, which serves
 `Qwen2.5-1.5B-Instruct`. On the first start Reef
@@ -180,8 +182,8 @@ same Ray cluster. No manual wiring is needed. Serving records no tokens or
 log-probabilities: the training component renders each rollout with the
 model's chat template, and the actor computes the old-policy log-probabilities
 that SAO needs with the weights of the job's start.
-`training.options` holds the model and Slime settings, and `recipe.algorithm` the
-SAO options. CLI overrides use the same paths, for example
+`training.options` holds the model and Slime settings, and `recipe.algorithm` of
+`recipe.yaml` the SAO options. CLI overrides use the same paths, for example
 `--training.options.lr 0.000002`.
 
 Reef starts and stops the shared Ray runtime automatically; no `ray start`
@@ -274,7 +276,7 @@ uses the paper's shape at a budget of two nodes.
 problem drawn from a training pool, grades each completion with the
 verifier's rule and reports it against its receipt; `serve-30b.yaml` takes
 the optimizer step size from `SAO_BATCH` (`training.config.global_batch_size`,
-the driver's `--global-batch-size`). Held-out problem indices
+the driver's `--global-batch-size`), and `recipe-30b.yaml` takes a job's size from it. Held-out problem indices
 are never served, and `evaluate.py` scores the base and the trained weights
 on them afterwards with fresh samples. `serve-30b.yaml` needs two 8-GPU
 nodes in one Ray cluster: set `RAY_ADDRESS` to that cluster's head.

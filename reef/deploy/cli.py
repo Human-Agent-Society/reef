@@ -14,7 +14,7 @@ from typing import Any
 
 import yaml
 
-from reef.config.layout import RECIPE_SECTION_PATHS, component_config_arguments, deployment_config_arguments
+from reef.config.layout import SECTION_PATHS, component_config_arguments, deployment_config_arguments
 from reef.config.parsing import service_override
 from reef.config.settings import service_config_arguments
 from reef.core.config import ConfigArgument
@@ -211,7 +211,7 @@ def _apply_overrides(
             if object_path is not None:
                 key = ".".join(object_path)
         if declared is None:
-            for public, internal in RECIPE_SECTION_PATHS.items():
+            for public, internal in SECTION_PATHS.items():
                 prefix = ".".join(public) + "."
                 if key.startswith(prefix):
                     key = ".".join(internal) + "." + key[len(prefix) :].replace("-", "_")

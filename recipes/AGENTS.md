@@ -68,8 +68,9 @@ my_example/
     __init__.py           lazily exports HarborAgent
     agent.py              HarborAgent(BaseAgent) — the agent logic
     report.py             optional: post a trainable verifier reward to Reef
-  my_example.yaml         Reef config (recipe, inference, training, HTTP settings)
-  run.sh                  starts reef serve, then runs reef-eval with the harness
+  my_example.yaml         Reef config (inference, training, HTTP settings)
+  recipe.yaml             the recipe that the scenario mounts (none for a record-only example)
+  run.sh                  starts reef serve, mounts the recipe, then runs reef-eval with the harness
   pyproject.toml          makes harness/ importable by reef-eval
   README.md               what the example demonstrates and how to run it
 ```
@@ -153,7 +154,8 @@ trial result, not in the training scenario's report contract.
 
 ## `my_example.yaml`
 
-Reef server config. The minimal record-only config (no training stack) is:
+Reef server config: the deployment file. It holds no recipe; a scenario that
+mounts none only records. The minimal record-only config (no training stack) is:
 
 ```yaml
 reef:
@@ -164,8 +166,6 @@ inference:
   upstream-url: ${REEF_UPSTREAM_URL:?}
   upstream-model: ${REEF_UPSTREAM_MODEL:?}
   upstream-api-key: ${REEF_UPSTREAM_API_KEY}
-recipe:
-  implementation: recipe
 storage:
   agent-record-dir: ${REEF_WORK}/agent-record
   artifact-repository: ${REEF_WORK}/artifacts.git
@@ -173,24 +173,34 @@ storage:
   artifact-cache-dir: ${REEF_WORK}/artifact-cache
 ```
 
-Training examples put the settings of the recipe's classes in `recipe.samples`,
-`recipe.jobs` and `recipe.algorithm`, other native training flags in
+Training examples set `training.backend`, and put native training flags in
 `training.options`, engine flags in `inference.options`, and inference GPU capacity/parallelism in `inference.num-gpus`
 and `inference.tensor-parallel-size`; Reef assembles their worker topology. Do not add `service` or `services` to Reef YAML. HTTP
 settings belong in `reef`. Deploy method-owned servers independently and pass
 their endpoints through recipe fields; Reef coordinates only native inference
 and training. See `recipes/openclawrl/examples/openclawrl/docker-compose.yaml`
-for starting external servers and GPU isolation. Recipe fields and owned sections go
-under `recipe.config`. Docker Compose and third-party task files retain their
-own schemas.
+for starting external servers and GPU isolation. Docker Compose and third-party
+task files retain their own schemas.
+
+## `recipe.yaml`
+
+The recipe file beside the deployment file (`recipe-<name>.yaml` beside
+`serve-<name>.yaml` when their recipes differ). It holds the `recipe` section
+and, optionally, `activation` and `pipeline`, nothing else. The settings of the
+recipe's classes go in `recipe.samples`, `recipe.jobs` and `recipe.algorithm`;
+recipe fields and owned sections go under `recipe.config`. Only `${ENV_VAR}`
+references expand in a recipe file: write the values that the deployment file
+sets, such as its global batch size, as literals. `reef scenario mount
+<scenario> recipe.yaml` mounts it on a scenario of a running Reef.
 
 ## `run.sh`
 
-1. Set environment variables (port, token, scenario, work dir); select the
-   deployment recipe in YAML.
+1. Set environment variables (port, token, scenario, work dir).
 2. Start `reef serve -c <yaml>` in the background; wait for `/healthz`.
    `reef serve` finds the `recipes/` package beside the YAML and puts it on
    the `PYTHONPATH` of every process it starts; the script does not set it.
+   Then mount the recipe file on the scenario that the harness uses:
+   `reef scenario mount <scenario> recipe.yaml`.
 3. Run reef-eval with `--with-editable "$PWD"` (installs `harness/`) and
    `--with reef-client` (installs the SDK from PyPI).
 4. reef-eval resolves `--agent harness:HarborAgent` and runs the Harbor task.

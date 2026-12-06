@@ -8,6 +8,7 @@ case "$GUIDANCE_TASK" in
     *) echo "Unknown GUIDANCE_TASK: $GUIDANCE_TASK" >&2; exit 2 ;;
 esac
 export GUIDANCE_CONFIG="${GUIDANCE_CONFIG:-$PWD/serve.yaml}"
+export GUIDANCE_RECIPE="${GUIDANCE_RECIPE:-$PWD/recipe.yaml}"
 export GUIDANCE_STATE_DIR="${GUIDANCE_STATE_DIR:-$PWD/work/$GUIDANCE_TASK}"
 export GUIDANCE_MODEL="${GUIDANCE_MODEL:-Qwen/Qwen3-8B}"
 export GUIDANCE_MODEL_PATH="${GUIDANCE_MODEL_PATH:-$PWD/work/models/${GUIDANCE_MODEL##*/}}"
@@ -39,4 +40,8 @@ while ! curl -sf "$service_url/healthz" > /dev/null; do
     fi
     sleep 5
 done
+# The task's scenario runs the tttd recipe of GUIDANCE_RECIPE, with the token of the stack file.
+scenario="$(python3 -c 'from harness.config import RunConfig; print(RunConfig.load().scenario)')"
+token="$(python3 -c 'from harness.config import RunConfig; print(RunConfig.load().token)')"
+python3 -m reef scenario mount "$scenario" "$GUIDANCE_RECIPE" --url "$service_url" --token "$token"
 python3 run.py

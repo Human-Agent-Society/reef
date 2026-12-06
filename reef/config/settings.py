@@ -51,10 +51,11 @@ class ServiceSettings:
     """
 
     recipe: str = config_option(
+        "recipe",
         public_path=("recipe", "implementation"),
         help=(
-            "Recipe of the deployment: recipe (records only), a package.module:ClassName, or the name"
-            " of a YAML preset under REEF_RECIPE_CONFIG_DIR."
+            "The recipe of a recipe object that a scenario mounts: recipe (records only) or a "
+            "package.module:ClassName. A deployment file holds no recipe, so its value is recipe."
         ),
     )
     host: str = config_option("0.0.0.0", public_path=("reef", "host"), help="HTTP bind address.")
@@ -225,9 +226,9 @@ class ServiceSettings:
         None,
         public_path=("training", "backend"),
         help=(
-            "Managed weight-training backend: slime, tinker, spindle_full, an installed "
+            "The weight-training backend: slime, tinker, spindle_full, an installed "
             "reef.training_backends entry-point name, or the package.module:ClassName of a "
-            "TrainingDeployment class. Default: slime."
+            "TrainingDeployment class. Unset, the deployment trains no weights."
         ),
     )
     training_ready_timeout: int = config_option(
@@ -712,7 +713,6 @@ class ServiceSettings:
     #: The flat ``reef`` config section, interpolated; recipes read their own
     #: config fields from it (see the class docstring).
     recipe_settings: Mapping[str, Any] = field(default_factory=dict, repr=False)
-    preset_config: Mapping[str, Any] | None = field(default=None, repr=False)
     #: The deployment's ``execution`` and ``executors`` sections, which select each role's executor.
     #: Its keys are a subset of ``{"execution", "executors"}``; a training integration reads it.
     execution_config: Mapping[str, Any] = field(default_factory=dict, repr=False)

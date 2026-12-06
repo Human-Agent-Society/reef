@@ -1134,7 +1134,10 @@ def test_task_pins_the_upstream_commit_and_ships_no_credentials() -> None:
             assert "sk-ant-" not in text and "AKIA" not in text, path
     serve = (EXAMPLE_DIR / "serve.yaml").read_text(encoding="utf-8")
     deployment = yaml.safe_load(serve)
-    assert deployment["recipe"]["implementation"] == "recipes.sao.recipe:SAORecipe"
+    # The recipe is in the recipe file that run.sh mounts on the rollout's scenario; a job is one optimizer step.
+    recipe = yaml.safe_load((EXAMPLE_DIR / "recipe.yaml").read_text(encoding="utf-8"))["recipe"]
+    assert recipe["implementation"] == "recipes.sao.recipe:SAORecipe"
+    assert recipe["jobs"]["job-samples"] == deployment["training"]["config"]["global_batch_size"]
     # About a week of decision turns per step; the driver's batch sizes read the one value.
     assert deployment["training"]["config"]["global_batch_size"] == 8
     options = deployment["training"]["options"]

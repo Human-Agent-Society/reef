@@ -14,12 +14,14 @@ from tests.support.trajectories import policy_trajectory
 from recipes.openclawrl import OpenClawRLJobData, OpenClawRLRecipe
 from recipes.sao import SAOJobData, SAORecipe
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe
-from reef.api.assembly.server import load_named_recipe
+from reef.api.assembly.server import DeploymentRecipes, deployment_objects
+from reef.config.parsing import service_config_from_mapping
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
+from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.http import InferenceProxyRuntime
 from reef.recipe import Recipe, RecipeConfigError, load_recipe_config
 from reef.recipe.config import recipe_config_from_mapping
@@ -343,95 +345,49 @@ def test_recipe_config_requires_implementation(tmp_path) -> None:
         load_recipe_config(path)
 
 
-def test_named_recipe_resolves_preset_from_filename(tmp_path) -> None:
-    path = tmp_path / "thorough.yaml"
-    path.write_text(
-        """recipe:
-  implementation: recipe
-  runtime:
-    type: inference_proxy
-    base_url: http://provider
-    api_key: secret
-inference:
-  upstream-model: Qwen/Qwen3.5-27B
-"""
-    )
-
-    recipe, runtime = load_named_recipe("thorough", config_directory=tmp_path)
-
-    assert isinstance(recipe, Recipe)
-    assert isinstance(runtime, InferenceProxyRuntime)
+def deployment_settings(tmp_path, inference):
+    """The settings of a deployment whose ``inference`` section is ``inference``."""
+    config, _ = resolve_deployment_config({"inference": inference}, None, tmp_path / "serve.yaml")
+    return service_config_from_mapping(config)
 
 
-def test_config_backed_training_recipe_requires_an_injected_training_component(tmp_path) -> None:
-    path = tmp_path / "sao-qwen.yaml"
-    path.write_text(
-        """recipe:
-  implementation: recipes.sao.recipe:SAORecipe
-inference:
-  model-path: Qwen/Qwen3.5-27B
-"""
-    )
+def test_a_weight_recipe_on_a_deployment_that_trains_no_weights_requires_a_training_backend(tmp_path) -> None:
+    settings = deployment_settings(tmp_path, {"model-path": "Qwen/Qwen3.5-27B"})
+    recipe = DeploymentRecipes(settings, {}).load({"implementation": "recipes.sao.recipe:SAORecipe"})
+    live = deployment_objects(settings, {}, runs_training=False)
+
     with pytest.raises(RecipeConfigError, match="requires the facts of its training backend"):
-        load_named_recipe("sao-qwen", config_directory=tmp_path)
+        check_recipe_objects(recipe, live)
 
 
-def test_named_recipe_without_config_directory_resolves_core_recipe_only() -> None:
-    assert isinstance(load_named_recipe("recipe", {})[0], Recipe)
-    with pytest.raises(RecipeConfigError, match="unknown deployment recipe 'thorough'"):
-        load_named_recipe("thorough", {})
-
-
-def test_named_recipe_reads_the_config_directory_from_the_environment(tmp_path) -> None:
-    (tmp_path / "thorough.yaml").write_text(
-        "recipe:\n  implementation: recipe\ninference:\n  upstream-model: Qwen/Qwen3.5-27B\n"
-    )
-
-    recipe, _ = load_named_recipe("thorough", {"REEF_RECIPE_CONFIG_DIR": str(tmp_path)})
-
-    assert isinstance(recipe, Recipe)
-
-
-def test_named_recipes_never_import_implementation_references() -> None:
-    with pytest.raises(RecipeConfigError, match="invalid recipe name"):
-        load_named_recipe("reef.recipe.base:Recipe", {})
-
-
-def test_named_recipe_configs_resolve_by_name(monkeypatch, tmp_path) -> None:
+def test_the_deployment_runtime_resolves_a_provider_by_its_section(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "test-minimax-key")
-    # A local proxy preset: the core recipe pinned to a deployment's
-    # own endpoint and model.
-    (tmp_path / "local-proxy.yaml").write_text(
-        "recipe:\n"
-        "  implementation: recipe\n"
-        "  runtime:\n"
-        "    type: inference_proxy\n"
-        "    base_url: http://127.0.0.1:30000\n"
-        "    timeout_s: 300\n"
-        "inference:\n"
-        "  upstream-model: Qwen/Qwen3.6-27B\n"
+    # A local proxy: the deployment's own endpoint and model.
+    local = deployment_settings(
+        tmp_path,
+        {
+            "upstream-model": "Qwen/Qwen3.6-27B",
+            "runtime": {"type": "inference_proxy", "base_url": "http://127.0.0.1:30000", "timeout_s": 300},
+        },
     )
-    _, local_runtime = load_named_recipe("local-proxy", config_directory=tmp_path)
-
-    settings = load_recipe_config(tmp_path / "local-proxy.yaml")
-    assert settings["model"]["path"] == "Qwen/Qwen3.6-27B"
+    local_runtime = deployment_objects(local, {}, runs_training=False).runtime
     assert isinstance(local_runtime, InferenceProxyRuntime)
     assert local_runtime.model_path == "Qwen/Qwen3.6-27B"
 
-    # The hosted-provider shape (api_key_env) needs no built-in example: any
-    # directory of named YAMLs resolves the same way.
-    (tmp_path / "hosted-proxy.yaml").write_text(
-        "recipe:\n"
-        "  implementation: recipe\n"
-        "  runtime:\n"
-        "    type: inference_proxy\n"
-        "    base_url: https://api.minimax.io/anthropic\n"
-        "    api_key_env: ANTHROPIC_AUTH_TOKEN\n"
-        "    timeout_s: 300\n"
-        "inference:\n"
-        "  upstream-model: MiniMax-M3\n"
+    # A hosted provider reads its key from the variable that api_key_env names.
+    hosted = deployment_settings(
+        tmp_path,
+        {
+            "upstream-model": "MiniMax-M3",
+            "runtime": {
+                "type": "inference_proxy",
+                "base_url": "https://api.minimax.io/anthropic",
+                "api_key_env": "ANTHROPIC_AUTH_TOKEN",
+                "timeout_s": 300,
+            },
+        },
     )
-    _, runtime = load_named_recipe("hosted-proxy", config_directory=tmp_path)
+    runtime = deployment_objects(hosted, {"ANTHROPIC_AUTH_TOKEN": "test-minimax-key"}, runs_training=False).runtime
     assert isinstance(runtime, InferenceProxyRuntime)
     assert runtime.model_path == "MiniMax-M3"
     assert runtime.base_url == "https://api.minimax.io/anthropic"

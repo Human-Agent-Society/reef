@@ -55,7 +55,10 @@ each file holds the complete code.
        type and its samples class in two files beside it.
    * - The deployment file
      - `examples/slime/serve.yaml <../../recipes/minimal/examples/slime/serve.yaml>`__
-     - What Reef runs: the model, the recipe, the training backend and the storage.
+     - What Reef runs: the model, the training backend and the storage.
+   * - The recipe file
+     - `examples/slime/recipe.yaml <../../recipes/minimal/examples/slime/recipe.yaml>`__
+     - The recipe that the client's scenario mounts, and its settings.
    * - The client
      - `examples/client.py <../../recipes/minimal/examples/client.py>`__
      - Your side: about 60 lines that call the model through Reef and report on each run.
@@ -71,10 +74,10 @@ The recipe class names four classes, one for each step of the loop that the reci
    samples = PassedRuns
    # training: the built-in sft algorithm. Every job trains, with cross-entropy on each reply of the model.
    algorithm = "sft"
-   # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+   # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
    evaluation = AlwaysActivate
 
-The deployment file selects that class by its module and name, and sets two of its settings:
+The recipe file selects that class by its module and name, and sets two of its settings:
 
 .. code:: yaml
 
@@ -84,8 +87,8 @@ The deployment file selects that class by its module and name, and sets two of i
        # A run trains when its check scores it 1 or more.
        min-score: 1.0
      jobs:
-       # A job starts when four runs that passed wait: one optimizer step.
-       job-samples: ${training.config.global_batch_size}
+       # A job starts when four runs that passed wait: one optimizer step, training.config.global_batch_size.
+       job-samples: 4
 
 - ``implementation`` is ``<module>:<class>``: the class ``MinimalRecipe`` of the file ``recipes/minimal/recipe.py``.
   To use another recipe, name another class here.
@@ -106,7 +109,7 @@ Reef does the rest: it trains the model on the reported runs, and serves the new
 1. Start Reef with a recipe
 ---------------------------
 
-Start Reef with the deployment file of the example. It names the recipe ``minimal`` and a model:
+Start Reef with the deployment file of the example. It names a model and the training backend:
 
 .. code:: bash
 
@@ -126,16 +129,21 @@ terminal, check that Reef answers:
 
    {"ok": true}
 
+Then mount the recipe file on the client's scenario, ``demo``. The command creates the scenario:
+
+.. code:: bash
+
+   reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
+
 Each section of the deployment file is for one part of Reef:
 
 - ``reef``: the address and the token of the Reef server.
 - ``inference``: the model, and the engine that serves it. Here one SGLang engine on one GPU.
-- ``recipe``: the training method and its settings.
 - ``training``: the backend that trains, and its options. Here Slime on the other GPU.
 - ``storage``: where Reef keeps the records and the versions.
 
 **On Tinker**, install the Tinker extra, give the key, and start the other deployment file of the recipe.
-Every later step is the same:
+Mount ``examples/tinker/recipe.yaml`` in place of ``examples/slime/recipe.yaml``. Every later step is the same:
 
 .. code:: bash
 

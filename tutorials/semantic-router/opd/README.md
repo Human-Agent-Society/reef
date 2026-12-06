@@ -5,7 +5,7 @@ next request with the updated weights? This example checks that loop over two
 on-policy distillation (OPD) updates. It uses a separate frozen teacher for scoring
 and for two short chat requests.
 
-The routed Reef server runs the base record-only recipe. For each student request,
+The scenarios of the routed Reef server mount no recipe: they keep their records and train nothing. For each student request,
 the example adapter calls the native [OPD service](../../../recipes/opd/examples/math/README.md)
 and includes its receipt in the response. The driver checks the routing record and
 reports the **native student receipt** for training. A teacher chat goes directly

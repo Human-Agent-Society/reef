@@ -47,7 +47,8 @@ results/
   learning_curve.py              per-session accept and style metrics, logged to W&B during a stream or exported afterwards
   2026-08-27-gsm8k-stream-qwen3-4b-thinking/
                                  the learning curve of a complete run
-serve.yaml                       Reef/Slime configuration and the recipe's PRM endpoint
+serve.yaml                       Reef/Slime configuration
+recipe.yaml                      the OpenClawRL recipe and its PRM endpoint, which each stream's scenario mounts
 docker-compose.yaml              Reef, PRM and student-model containers with separate GPUs
 run.sh                           builds the student service image, starts the stack, runs the stream
 restamp.sh                       re-pins the 72 tasks to user_sim/'s content hash after a change there
@@ -106,9 +107,9 @@ position. Around the unmodified agent it makes three changes:
    hermes's model endpoint at it. Hermes cannot set the `x-reef-scenario`
    or `x-reef-tag-session` header itself, so the shim attaches the scenario
    and stable conversation tag, then forwards the request to Reef.
-2. It mints a Reef scenario id at position 0 and writes it to
-   `$REEF_EVAL_STATE_DIR`. One stream is one scenario, which is one chain of
-   artifacts in Reef.
+2. It mints a Reef scenario id at position 0, creates the scenario with
+   `recipe.yaml` mounted, and writes the id to `$REEF_EVAL_STATE_DIR`. One
+   stream is one scenario, which is one chain of artifacts in Reef.
 3. It writes the hermes config at the start of every position, with context
    compression, reasoning display and the tirith scanner turned off (the
    reply on stdout must be the answer alone).
@@ -271,19 +272,14 @@ The Reef YAML contains no `service` or `services` sections. HTTP settings use
 `reef.*`; Reef assembles inference and training. OpenClawRL's judging stage
 consumes an independently deployed PRM through
 `recipe.samples.prm-url` and
-`recipe.samples.prm-tokenizer-path`. The tokenizer must match
-the served PRM. CLI overrides use the same paths, for example:
-
-```bash
-reef serve -c recipes/openclawrl/examples/openclawrl/serve.yaml \
-  --recipe.samples.prm-url http://prm-host:23001 \
-  --recipe.samples.prm-tokenizer-path /models/prm-tokenizer
-```
+`recipe.samples.prm-tokenizer-path` in `recipe.yaml`, the recipe file that
+the harness mounts on each stream's scenario. The tokenizer must match
+the served PRM.
 
 The example's Compose file owns PRM and student-model launch arguments, health
 checks and GPU assignments. Configure native SGLang options in those containers'
 commands. The student-model endpoint belongs to the user-simulation harness;
 Reef does not receive it. To use an existing PRM in the Compose example, remove
 the `prm` container and Reef's Compose `depends_on: prm` entry, then update the
-two PRM fields under `recipe.samples`. PRM request timeouts and
+two PRM fields under `recipe.samples` in `recipe.yaml`. PRM request timeouts and
 scoring errors remain the OpenClawRL recipe's responsibility.

@@ -630,14 +630,14 @@ or only when a person activates it.
 #. When an evaluation of a version finishes, control calls ``activates_evaluated(artifact_id, evaluation)``, and
    activates the version when the answer is true.
 
-Reef builds the rule from the ``activation`` section when the deployment loads, so a wrong section stops the
-startup.
+Reef builds the rule from the ``activation`` section of a recipe file when a scenario mounts it, so Reef refuses a
+recipe with a wrong section.
 
 **Select it.** A weight recipe names an ``Evaluation`` class in its attribute ``evaluation``
 (`Write a recipe <write-a-recipe.rst#the-evaluation-evaluation>`__); the default is ``always``. An activation rule
 is an ``Evaluation``. The ``activation``
-section of the deployment file names another rule in its place, for every scenario
-(`deployment.yaml <../../recipes/beta/reefine/examples/configs/deployment.yaml>`__):
+section of the recipe file names another rule in its place, for every scenario that mounts the recipe
+(`deployment.recipe.yaml <../../recipes/beta/reefine/examples/configs/deployment.recipe.yaml>`__):
 
 .. code:: yaml
 
@@ -655,7 +655,7 @@ must not choose the code that the service imports:
      -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/json' \
      -d '{"activation": {"module": "never"}}'
 
-``{"activation": null}`` restores the rule of the deployment. The section needs a ``recipe.implementation`` that
+``{"activation": null}`` restores the rule of the scenario's recipe. The section needs a ``recipe.implementation`` that
 is a class reference.
 
 **Built in.**
@@ -749,8 +749,8 @@ a weight component and a harness component:
        def activates(self, made: MadeArtifact) -> bool:
            return made.component == self.component
 
-No registration exists apart from the deployment file. The ``activation`` section names the class, and gives its
-config (`weights.yaml <../../tests/contributing/data/production_interfaces/weights.yaml>`__):
+No registration exists apart from the recipe file. The ``activation`` section names the class, and gives its
+config (`weights.recipe.yaml <../../tests/contributing/data/production_interfaces/weights.recipe.yaml>`__):
 
 .. code:: yaml
 
@@ -762,7 +762,8 @@ config (`weights.yaml <../../tests/contributing/data/production_interfaces/weigh
 
 **Limits and open gaps.**
 
-- A scenario selects only a built-in rule. A rule class of your own applies to the whole deployment.
+- A scenario's update selects only a built-in rule. A rule class of your own comes with a recipe file that the
+  scenario mounts.
 - A rule gets the version's component, the changed kinds and one evaluation. Reef gives it no record, no
   training metric and no earlier version.
 - An evaluation whose harness is an item of the data store activates nothing.

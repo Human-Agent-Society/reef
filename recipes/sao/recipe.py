@@ -67,5 +67,5 @@ class SAORecipe(WeightTrainingRecipe):
     # the actor's update; during the critic-only warmup the actor waits (SaoSchedule). Its worker module holds
     # the advantages from the critic's values and the policy loss with the masked importance ratio.
     algorithm = SaoAlgorithm
-    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
     evaluation = AlwaysActivate

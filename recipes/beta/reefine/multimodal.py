@@ -92,9 +92,9 @@ class MultimodalSettings:
     @classmethod
     def from_config(cls, section: Any, environ: Mapping[str, str]) -> MultimodalSettings | None:
         """``{preset, url, api_key}``: the preset (``openrouter`` by default), the gateway's address when not the
-        preset's, and its key, as ``inference.upstream_api_key`` takes the chat key (``${REEF_MULTIMODAL_API_KEY}``
-        in the serve config, or ``--recipe.config.evolution.method.config.multimodal.api_key`` on the command
-        line); empty is no key. ``api_key_env`` names a variable instead, as for ``harness.models``. No section
+        preset's, and its key, as ``inference.upstream_api_key`` takes the chat key; empty is no key.
+        ``api_key_env`` names a variable of the process environment instead, as for ``harness.models``: a recipe
+        file names ``REEF_MULTIMODAL_API_KEY`` so that the scenario's stored recipe holds no key. No section
         is no settings."""
         if section is None:
             return None

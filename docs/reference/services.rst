@@ -61,7 +61,7 @@ Owns the scenarios and runs their recipes: it accepts records and reports, turns
   - artifact repository: commits and activation
   - coordination store: served models, the control lease and the work queues
 
-- **What a recipe adds:** The report type (``Recipe.report``), the class that makes the samples (``Recipe.samples``) with the task generator of a generated-task recipe, and the class that makes the data of a job (``Recipe.jobs``). The deployment's activation rule decides whether a new version serves.
+- **What a recipe adds:** The report type (``Recipe.report``), the class that makes the samples (``Recipe.samples``) with the task generator of a generated-task recipe, and the class that makes the data of a job (``Recipe.jobs``). The scenario's activation rule, from its recipe, decides whether a new version serves.
 - **Control lease:** Needs the control lease. Standbys wait for it; an instance that loses it stops.
 - **Scaling:** One active instance and any number of standbys. A standby takes over within 10 seconds after a normal stop, and after a crash when the 30-second control lease runs out.
 

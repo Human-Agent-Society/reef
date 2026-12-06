@@ -49,5 +49,5 @@ class DatasetRecipe(WeightTrainingRecipe):
     # training: the built-in slime_dataset algorithm of the Slime backend. Slime rolls the dataset's prompts out,
     # rewards them and trains them with its own options.
     algorithm = "slime_dataset"
-    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
     evaluation = AlwaysActivate

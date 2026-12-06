@@ -44,7 +44,7 @@ REEF_PI_BINARY=/path/to/pi ./run.sh --dry-run
 ```
 
 A dry run verifies the Pi binary is `0.84.2`, loads and hash-checks the pinned
-splits, boots the recipe from `gepa.yaml` with the validation set filled in,
+splits, boots the recipe from `gepa.recipe.yaml` with the validation set filled in,
 and prints the plan. It makes no model call. Git LFS is not needed: the
 embedded service keeps its artifacts in memory under `./work`.
 
@@ -205,6 +205,6 @@ iteration.
   than a direct evaluation call, which is the point of the exercise but means
   a minibatch problem is scored by the driver and re-read by the method from
   the transcript, not scored twice.
-- `evolution.evaluation.tasks` is data, not configuration, so `gepa.yaml`
+- `evolution.evaluation.tasks` is data, not configuration, so `gepa.recipe.yaml`
   ships it empty and `run.py` fills it from the pinned split before
   `build_recipe`.

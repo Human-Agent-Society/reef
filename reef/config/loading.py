@@ -134,28 +134,23 @@ def load_config(config_path: str | Path, *, interpolate_env: bool = True) -> dic
     return interpolate_environment(config, path) if interpolate_env else config
 
 
-def recipe_source_root(config: Mapping[str, Any], config_path: str | Path) -> Path | None:
-    """The directory a dotted ``reef.recipe`` class imports from, found beside the config.
+#: The top-level package of the recipe cookbook, which ships with the source checkout and not with the wheel.
+COOKBOOK_PACKAGE = "recipes"
 
-    A dotted reference such as ``recipes.sao.recipe:SAORecipe`` names a
-    package that is not pip-installed: the ``recipes/`` cookbook ships with
-    the source checkout, next to the ``serve.yaml`` that selects it. Walk up
-    from the config file to the nearest directory holding that top-level
-    package and return it, so ``reef serve`` can put it on the import path
-    of every process instead of each launcher exporting ``PYTHONPATH`` by
-    hand. ``None`` when the recipe is a bare name (core or preset) or when no
-    ancestor of the config holds the package; the import then fails in the
-    process exactly as it does today.
+
+def recipe_source_root(config_path: str | Path) -> Path | None:
+    """The directory that the recipe cookbook (``COOKBOOK_PACKAGE``) imports from, found beside the deployment file.
+
+    A scenario mounts a recipe such as ``recipes.sao.recipe:SAORecipe``, whose package is not pip-installed: the
+    ``recipes/`` cookbook ships at the root of the source checkout, beside its ``pyproject.toml`` and above the
+    deployment file that serves it. Walk up from the file to the nearest project root that holds the package and
+    return it, so ``reef serve`` can put it on the import path of every process. A ``recipes`` package below the
+    root, such as the one of the test suite, is not the cookbook. ``None`` when no project root holds it; a mounted
+    class then imports from the installed packages and ``PYTHONPATH`` alone.
     """
-    reference = config_value(config, "reef", "recipe")
-    if not isinstance(reference, str) or ":" not in reference:
-        return None
-    top_level = reference.partition(":")[0].partition(".")[0]
-    if not top_level:
-        return None
     config_dir = Path(config_path).resolve().parent
     for ancestor in (config_dir, *config_dir.parents):
-        if (ancestor / top_level / "__init__.py").is_file():
+        if (ancestor / COOKBOOK_PACKAGE / "__init__.py").is_file() and (ancestor / "pyproject.toml").is_file():
             return ancestor
     return None
 

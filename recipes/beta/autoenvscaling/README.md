@@ -58,8 +58,7 @@ export REEF_TOKEN=reef-local REEF_AUTOENVSCALING_STATE_DIR="$PWD/work/autoenvsca
 export REEF_AUTOENVSCALING_SOURCES_PATH="$PWD/sources.json"
 export REEF_AUTOENVSCALING_DESIGNER_URL=http://127.0.0.1:8901 REEF_AUTOENVSCALING_DESIGNER_TOKEN=<its token>
 reef serve -c recipes/beta/autoenvscaling/examples/recorded_sessions/serve-tinker.yaml
-curl -s -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-  -d '{"name": "autoenvscaling"}' http://127.0.0.1:8900/reef/scenarios
+reef scenario mount autoenvscaling recipes/beta/autoenvscaling/examples/recorded_sessions/recipe-tinker.yaml
 curl -s -X POST -H "Authorization: Bearer $REEF_AUTOENVSCALING_DESIGNER_TOKEN" -H "Content-Type: application/json" \
   -d '{"name": "autoenvscaling"}' "$REEF_AUTOENVSCALING_DESIGNER_URL/reef/scenarios"
 ```
@@ -70,29 +69,31 @@ the scenario's SQLite database. It gives each session the stage where it stopped
 [`generator.py`](generator.py)).
 
 **From seed tasks.** Convert unzipped TMax-15K tasks, or extracted TMax v1.1 tasks with `--harbor`
-([`tmax.py`](tmax.py)); 6,844 of the 13,565 v1.1 tasks convert. Then start a deployment and create the scenario as above:
+([`tmax.py`](tmax.py)); 6,844 of the 13,565 v1.1 tasks convert. Then start a deployment and mount its recipe file on the scenario as above:
 
 ```bash
 python -m recipes.beta.autoenvscaling.tmax --harbor --tasks tmax-v11-tasks --out /data/tmax-seeds
 export REEF_AUTOENVSCALING_SEEDS_PATH=/data/tmax-seeds CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-...
 reef serve -c recipes/beta/autoenvscaling/examples/tmax_seeds/serve-tinker.yaml
+reef scenario mount autoenvscaling recipes/beta/autoenvscaling/examples/tmax_seeds/recipe-tinker.yaml
 ```
 
-On Slime, run [`tmax_seeds/serve.yaml`](examples/tmax_seeds/serve.yaml) as its header says, with
+On Slime, run [`tmax_seeds/serve.yaml`](examples/tmax_seeds/serve.yaml) and its `recipe.yaml` as its header says, with
 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. The first round trains seeds only; later rounds give up to half
 their slots to Claude Code's variants, 6 to 20 minutes each.
 
 **Train from saved tasks.** Run the generations with no trainer, as
 [`test_autoenvscaling_generator.py`](../../../tests/recipes/autoenvscaling/test_autoenvscaling_generator.py) does:
 `run(GenerationJob(...))` of the stage of `GeneratedTaskSamples` for each generation, on the scenario's storage, with the generator
-service of a deployment that trains nothing. Then start the example with `--recipe.samples.rounds <n>`;
-it trains the saved tasks and generates no more.
+service of a deployment that trains nothing. Then mount the example's recipe file with `recipe.samples.rounds` set to
+`<n>`; it trains the saved tasks and generates no more.
 
 ## Configuration
 
 The generator's keys, in `recipe.samples.generator.config`; a mode `off` may be a bare YAML `off`:
 
-- `generator_url` (required): `${endpoints.generator}`.
+- `generator_url` (required): the generator of the deployment's `generator` section, `http://127.0.0.1:8910` at its
+  default host and port.
 - `sources_path`, or `seed_tasks_path` (needs `adaptive`): the sessions or the seeds. Keep the seeds fixed for a scenario;
   without sessions, give enough seeds for the rounds before the first parents exist.
 - `count` (8), `designer_concurrency` (1): the tasks of a generation, and the Designer runs at once.
@@ -173,9 +174,9 @@ autoenvscaling/
   tmax_verifier.sh         a converted TMax task's verifier
   tinker.py                the Tinker algorithm of a task job
   examples/
-    recorded_sessions/serve-tinker.yaml  pi rebuilds recorded sessions, on Tinker
-    tmax_seeds/serve-tinker.yaml         TMax seeds and Claude Code's variants, on Tinker
-    tmax_seeds/serve.yaml                the same on Slime, one node of 8 GPUs
+    recorded_sessions/serve-tinker.yaml  pi rebuilds recorded sessions, on Tinker; its recipe is recipe-tinker.yaml
+    tmax_seeds/serve-tinker.yaml         TMax seeds and Claude Code's variants, on Tinker; recipe-tinker.yaml
+    tmax_seeds/serve.yaml                the same on Slime, one node of 8 GPUs; recipe.yaml
 ```
 
 The tests are in [`tests/recipes/autoenvscaling/`](../../../tests/recipes/autoenvscaling/).

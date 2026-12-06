@@ -53,7 +53,7 @@ From one host to production
 
 Start from the deployment file that runs on one host, such as the one of the ``minimal`` recipe
 (`serve.yaml <../../recipes/minimal/examples/slime/serve.yaml>`__) from `Use Reef <use-reef.rst>`__.
-The ``recipe``, ``inference`` and ``training`` sections stay as they are. Three things change:
+The ``inference`` and ``training`` sections stay as they are. Two things change in the deployment file:
 
 .. code:: yaml
 
@@ -69,11 +69,16 @@ The ``recipe``, ``inference`` and ``training`` sections stay as they are. Three 
      # The versions and the files, on a disk that every host mounts.
      artifact-repository: /mnt/reef/artifacts.git
      agent-record-dir: /mnt/reef/agent-record
+
+The recipe file (`recipe.yaml <../../recipes/minimal/examples/slime/recipe.yaml>`__) stays a separate file. To
+hold each new version back until you choose it, add this section to the recipe file, not to the deployment file:
+
+.. code:: yaml
+
    activation:
-     # Hold each new version back until you choose it.
      module: never
 
-Then start one process for each service, with the same file:
+Then start one process for each service, with the same deployment file:
 
 .. code:: bash
 

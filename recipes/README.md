@@ -143,12 +143,16 @@ component sections such as `inference:`, with `${VAR}` environment
 interpolation. `reef serve` derives the processes from the components and
 starts them in dependency order. Copy one and adapt it;
 `reef serve -c <stack> --<section.field> <value>` overrides the matching YAML setting,
-for example `--inference.model-path /models/demo` or `--reef.port 9000`. The
-`recipe` they bind is the base contract in
-[`reef/recipe/base.py`](../reef/recipe/base.py); a stack that binds a method
-lives with that method (`recipes/<method>/examples/<example>/serve.yaml`; the
+for example `--inference.model-path /models/demo` or `--reef.port 9000`. A
+deployment file holds no recipe: a scenario that mounts none runs the
+record-only `recipe`, the base contract in
+[`reef/recipe/base.py`](../reef/recipe/base.py). A method's example lives with
+that method as a deployment file and a recipe file
+(`recipes/<method>/examples/<example>/serve.yaml` and `recipe.yaml`; the
 smallest weight-training one is
-[`recipes/sao/examples/imo_answerbench/serve.yaml`](sao/examples/imo_answerbench/serve.yaml)).
+[`recipes/sao/examples/imo_answerbench/`](sao/examples/imo_answerbench/)).
+Start the deployment with `reef serve -c serve.yaml`, then mount the recipe on
+a scenario with `reef scenario mount <scenario> recipe.yaml`.
 Two contracts hold the set honest:
 [`test_training_server.py`](../tests/api/test_training_server.py)
 boots the Reef server from every cookbook stack, and

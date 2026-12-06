@@ -9,14 +9,14 @@ from aiohttp import web
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
 
 from reef.api.assembly import server as assembly
-from reef.api.assembly.server import load_named_recipe
+from reef.api.assembly.server import deployment_objects
 from reef.artifact import GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend
+from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
 from reef.recipe import Recipe
-from reef.recipe.errors import RecipeConfigError
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -116,7 +116,7 @@ def test_dispatcher_releases_the_runtime_when_scenario_teardown_fails(tmp_path):
     assert events == ["close component", "shutdown runtime"]
 
 
-def test_a_named_recipe_takes_its_configured_runtime_and_an_invalid_one_releases_it(tmp_path):
+def test_a_deployment_takes_its_configured_runtime_and_refuses_a_training_component(monkeypatch):
     events: list[str] = []
     runtimes: list[OwnedRuntime] = []
 
@@ -134,33 +134,20 @@ def test_a_named_recipe_takes_its_configured_runtime_and_an_invalid_one_releases
             return OwnedComponent(events)
 
     registry = RuntimeRegistry({"injected": RuntimeBuilder(), "component": ComponentBuilder()})
-    (tmp_path / "valid.yaml").write_text(
-        "recipe:\n  implementation: recipe\n  runtime:\n    type: injected\ninference:\n  upstream-model: test-model\n"
-    )
-    _, runtime = load_named_recipe("valid", config_directory=tmp_path, environ={}, runtime_registry=registry)
-    assert runtime == runtimes[0]
+    monkeypatch.setattr(assembly, "RuntimeRegistry", lambda: registry)
+
+    def settings(runtime_type):
+        return service_config_from_mapping(
+            {"reef": {"runtime": {"type": runtime_type}, "upstream_model": "test-model"}}
+        )
+
+    live = deployment_objects(settings("injected"), {}, runs_training=False)
+    assert live.runtime == runtimes[0]
     assert events == []
-    (tmp_path / "invalid.yaml").write_text(
-        """recipe:
-  implementation: recipe
-  config:
-    training_mode: sideways
-  runtime:
-    type: injected
-inference:
-  upstream-model: test-model
-"""
-    )
-    with pytest.raises(RecipeConfigError, match="training_mode must be"):
-        load_named_recipe("invalid", config_directory=tmp_path, environ={}, runtime_registry=registry)
-    assert events == ["shutdown runtime"]
-    # A recipe's runtime never trains; training.backend selects the training component.
-    (tmp_path / "training.yaml").write_text(
-        "recipe:\n  implementation: recipe\n  runtime:\n    type: component\ninference:\n  upstream-model: test-model\n"
-    )
+    # The deployment's runtime never trains; training.backend selects the training component.
     with pytest.raises(TypeError, match=r"training\.backend selects training"):
-        load_named_recipe("training", config_directory=tmp_path, environ={}, runtime_registry=registry)
-    assert events == ["shutdown runtime"]
+        deployment_objects(settings("component"), {}, runs_training=False)
+    assert events == []
 
 
 def test_service_app_cleanup_closes_its_owned_runtime_once(monkeypatch, tmp_path):
@@ -168,7 +155,7 @@ def test_service_app_cleanup_closes_its_owned_runtime_once(monkeypatch, tmp_path
     component, runtime = owned_pair(events)
     monkeypatch.setattr(
         assembly,
-        "_load_deployment",
+        "load_deployment",
         lambda *args, **kwargs: (
             Recipe(),
             LiveObjects(runtime=runtime, training_component=component, training_facts=StubFacts(component)),
@@ -192,7 +179,7 @@ def test_failed_service_assembly_releases_its_runtime(monkeypatch, tmp_path):
     component, runtime = owned_pair(events)
     monkeypatch.setattr(
         assembly,
-        "_load_deployment",
+        "load_deployment",
         lambda *args, **kwargs: (
             Recipe(),
             LiveObjects(runtime=runtime, training_component=component, training_facts=StubFacts(component)),

@@ -262,14 +262,14 @@ def control_plane(tmp_path, monkeypatch, url, repository):
     api_key = os.environ["TINKER_API_KEY"] if REAL else "fake-key"
     for name, value in {**TOKENS, "TINKER_API_KEY": api_key}.items():
         monkeypatch.setenv(name, value)
+    # The recipe's pipeline: the Dispatcher runs TTTD with it.
+    pipeline = {
+        "samples": {"config": {"groups_per_step": 1, "rollouts_per_group": 4}},
+        "jobs": {"config": {"job_samples": 4}},
+    }
     raw = {
-        "recipe": {"implementation": "recipes.tttd.recipe:TTTDRecipe"},
         # The serving executor of the component's SGLang stack. The engine, receiver and handler stay built in.
         "execution": {"rollout": SERVING_EXECUTOR},
-        "pipeline": {
-            "samples": {"config": {"groups_per_step": 1, "rollouts_per_group": 4}},
-            "jobs": {"config": {"job_samples": 4}},
-        },
         "inference": {
             "model-path": MODEL,
             "backend": ENGINE,
@@ -294,9 +294,7 @@ def control_plane(tmp_path, monkeypatch, url, repository):
     try:
         dispatcher = Dispatcher(
             TTTDRecipe(
-                pipeline_stages=PipelineSettings.from_setting(
-                    raw["pipeline"], spec=TTTDRecipe.pipeline_spec(), environ={}
-                ),
+                pipeline_stages=PipelineSettings.from_setting(pipeline, spec=TTTDRecipe.pipeline_spec(), environ={}),
             ),
             repository,
             live=LiveObjects(runtime=inference, training_component=component, training_facts=component.facts),

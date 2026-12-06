@@ -1097,8 +1097,8 @@ class AutoEnvScalingGenerator(TaskGenerator):
         generator_url = str(config.get("generator_url", "") or "")
         if not generator_url or "${" in generator_url:
             raise PluginConfigError(
-                "AutoEnvScalingGenerator needs generator_url: ${endpoints.generator} when the deployment has a "
-                "generator section"
+                "AutoEnvScalingGenerator needs generator_url: the address of the deployment's generator, "
+                "http://<generator.host>:<generator.port>"
             )
         sources_path = str(config.get("sources_path", "") or "")
         seed_tasks_path = config.get("seed_tasks_path")

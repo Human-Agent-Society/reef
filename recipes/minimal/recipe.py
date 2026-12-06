@@ -31,5 +31,5 @@ class MinimalRecipe(WeightTrainingRecipe):
     samples = PassedRuns
     # training: the built-in sft algorithm. Every job trains, with cross-entropy on each reply of the model.
     algorithm = "sft"
-    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
     evaluation = AlwaysActivate

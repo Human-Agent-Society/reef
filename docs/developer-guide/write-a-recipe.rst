@@ -56,7 +56,7 @@ The recipe class names the four classes. This is the whole ``minimal`` recipe
    samples = PassedRuns
    # training: the built-in sft algorithm. Every job trains, with cross-entropy on each reply of the model.
    algorithm = "sft"
-   # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+   # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
    evaluation = AlwaysActivate
 
 ``minimal`` writes two of the four classes itself, ``RunReport`` and ``PassedRuns``. The other two are classes
@@ -488,7 +488,7 @@ the pairs, and ``difference`` is ``candidate_mean - current_mean``. With no rema
      - The candidate and the current tree
      - A tree that scores better than the current tree
 
-A deployment can name another class in place of the recipe's: for a weight recipe in its ``activation`` section
+A recipe file can name another class in place of the recipe's: for a weight recipe in its ``activation`` section
 (`the activation section <../reference/configuration-recipe.rst#the-activation-section>`__), and for a harness
 recipe in ``evolution.evaluation.policy``. A class with settings, such as ``EvaluatedActivation``, gets them
 there.
@@ -496,9 +496,9 @@ there.
 5. Run the recipe
 -----------------
 
-A deployment file selects the recipe by its class: ``recipe.implementation`` is ``<package>.<module>:<Class>``.
+A recipe file selects the recipe by its class: ``recipe.implementation`` is ``<package>.<module>:<Class>``.
 No other registration exists. The sections beside it set the settings of the classes
-(`serve.yaml <../../recipes/minimal/examples/slime/serve.yaml>`__):
+(`recipe.yaml <../../recipes/minimal/examples/slime/recipe.yaml>`__):
 
 .. code:: yaml
 
@@ -508,13 +508,13 @@ No other registration exists. The sections beside it set the settings of the cla
        # A run trains when its check scores it 1 or more.
        min-score: 1.0
      jobs:
-       # A job starts when four runs that passed wait: one optimizer step.
-       job-samples: ${training.config.global_batch_size}
+       # A job starts when four runs that passed wait: one optimizer step, training.config.global_batch_size.
+       job-samples: 4
 
 .. list-table::
    :header-rows: 1
 
-   * - Section of the deployment file
+   * - Section of the recipe file
      - Sets the settings of
    * - ``recipe.samples``
      - The class ``samples``
@@ -532,8 +532,9 @@ GPU (`test_minimal_recipe.py <../../tests/recipes/minimal/test_minimal_recipe.py
 
    python -m pytest tests/recipes/minimal -q
 
-Then check the deployment file, and run it as `Use Reef <../user-guide/use-reef.rst>`__ does from step 1. The
-first command prints each setting with its source, and starts no process:
+Then check the deployment file, start it, and mount the recipe file on a scenario as
+`Use Reef <../user-guide/use-reef.rst>`__ does from step 1. The first command prints each setting of the deployment
+file with its source, and starts no process:
 
 .. code:: bash
 
@@ -542,9 +543,9 @@ first command prints each setting with its source, and starts no process:
 The deployment file also holds where the recipe runs: the training backend, the engine that serves the model and
 the stores (`Run Reef in production <../user-guide/production.rst>`__).
 
-A running deployment can also try a weight recipe on one scenario, without a restart. Send the same sections as a
-JSON object in ``recipe`` of a scenario update, with the service token. The scenario runs the recipe from its next
-job, and other scenarios keep the deployment's recipe
+A running deployment can also try another weight recipe on one scenario, without a restart. Send the same sections
+as a JSON object in ``recipe`` of a scenario update, with the service token, as ``reef scenario mount`` does. The
+scenario runs the recipe from its next job, and other scenarios keep their recipes
 (`Mount a recipe on a scenario <../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__):
 
 .. code:: bash

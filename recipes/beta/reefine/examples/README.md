@@ -38,13 +38,14 @@ If you use a token, export it in both terminals and add
 
 ## 2. Create a scenario
 
-Open another terminal. Create a scenario to keep this harness's snapshots and
-requests together, then read its first snapshot:
+Open another terminal at the repository root. Create a scenario to keep this
+harness's snapshots and requests together, with the Reefine recipe of
+[configs/recipe.yaml](configs/recipe.yaml) mounted, then read its first
+snapshot:
 
 ```bash
-curl -fsS -H 'Content-Type: application/json' \
-  -d '{"name": "reefine-example"}' \
-  http://127.0.0.1:8901/reef/scenarios
+reef scenario mount reefine-example recipes/beta/reefine/examples/configs/recipe.yaml \
+  --url http://127.0.0.1:8901
 
 curl -fsS -H 'x-reef-scenario: reefine-example' \
   http://127.0.0.1:8901/reef/harness
@@ -165,7 +166,8 @@ again. A published snapshot alone does not establish that the request was
 followed. If the behavior is incomplete, submit a more specific request.
 
 The [scripted deployment](configs/deployment.yaml) answers requests in text,
-with no agent, and stores state under `work/`. The
+with no agent, and stores state under `work/`; `run.sh` mounts its recipe,
+[configs/deployment.recipe.yaml](configs/deployment.recipe.yaml), on the demo's scenario. The
 [configuration](configs/serve.yaml) used above runs the agent where the host
 can isolate it. Both use manual training and a health evaluation. The script
 sets model call limits of 900 seconds and 16,384 tokens by default.

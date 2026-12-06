@@ -57,5 +57,5 @@ class TTTDRecipe(WeightTrainingRecipe):
     # importance-sampling loss on those advantages, with a KL penalty to the frozen base model: TttdAlgorithm's
     # worker module computes it on Slime's GPU workers, and TttdTinkerAlgorithm shapes it for Tinker's built-in loss.
     algorithm = (TttdAlgorithm, TttdTinkerAlgorithm)
-    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
     evaluation = AlwaysActivate

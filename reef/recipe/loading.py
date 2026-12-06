@@ -13,9 +13,8 @@ A recipe class declares its configuration and does not load itself.
 - ``refused_sections``, which fail the load when the config sets them;
 - the components of a composite, each loaded the same way.
 
-:func:`build_recipe` loads the class that a reference names, and
-:func:`named_recipe_config` reads the config of the preset that a deployment
-names. :func:`weight_training_selection` answers from the config alone whether a
+:func:`build_recipe` loads the class that a reference names.
+:func:`weight_training_selection` answers from the config alone whether a
 deployment trains weights. No recipe class decides that for the launcher.
 
 The loader builds no runtime and no training component, and a recipe holds
@@ -26,9 +25,7 @@ none (RFC #1390): the service assembly builds them
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
 from reef.core.errors import ConfigError
@@ -43,7 +40,7 @@ from reef.recipe.composite import (
     component_recipe_config,
     configured_training_mode,
 )
-from reef.recipe.config import load_recipe_config, recipe_config_from_mapping
+from reef.recipe.config import recipe_config_from_mapping
 from reef.recipe.config_fields import (
     resolve_config_field_values,
     resolve_reader_field_values,
@@ -52,9 +49,6 @@ from reef.recipe.config_fields import (
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.registry import recipe_class_for
 from reef.recipe.stages import PipelineSettings
-
-#: The names that a deployment may give a preset: the stem of a YAML file.
-RECIPE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
 def load_recipe(
@@ -211,34 +205,3 @@ def build_recipe(
     if recipe_class is None:
         raise ValueError(f"unknown recipe reference {implementation!r}")
     return load_recipe(recipe_class, config or {}, os.environ if environ is None else environ)
-
-
-def named_recipe_config(
-    name: str, environ: Mapping[str, str], *, config_directory: str | Path | None = None
-) -> dict[str, Any] | None:
-    """The flat recipe config of the recipe that a deployment names by its public name.
-
-    ``name`` is a YAML preset ``<name>.yaml`` under ``config_directory``
-    (defaulting to ``REEF_RECIPE_CONFIG_DIR`` in ``environ``), or the reserved
-    core name ``recipe``. Presets are deployment data (see
-    ``docs/reference/configuration.rst``); Reef bundles none. The result is
-    the preset's config (``load_recipe_config``), or ``None`` for the core
-    name ``recipe`` without a preset file. Dotted references are not names:
-    they are operator configuration for :func:`build_recipe`, so a name never
-    triggers an import.
-
-    Raise ``RecipeConfigError`` for an invalid name and for a name with no preset.
-    """
-    if not RECIPE_NAME.fullmatch(name):
-        raise RecipeConfigError(f"invalid recipe name {name!r}")
-    configured = config_directory or environ.get("REEF_RECIPE_CONFIG_DIR") or None
-    directory = None if configured is None else Path(configured)
-    path = None if directory is None else directory / f"{name}.yaml"
-    if path is not None and path.exists():
-        return load_recipe_config(path)
-    if name == "recipe":
-        return None
-    available = {"recipe"}
-    if directory is not None:
-        available.update(preset.stem for preset in directory.glob("*.yaml"))
-    raise RecipeConfigError(f"unknown deployment recipe {name!r}; available recipes: {', '.join(sorted(available))}")

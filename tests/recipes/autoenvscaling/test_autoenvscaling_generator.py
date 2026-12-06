@@ -34,6 +34,7 @@ from tests.recipes.autoenvscaling.support import (
     state,
     write_workspace_task,
 )
+from tests.support.config_helpers import example_sections, mounted_deployment
 from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import DOCUMENT, StandInGenerator
 
@@ -61,7 +62,6 @@ from reef.config.parsing import service_config_from_mapping
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import HarborTask, read_harbor_task
-from reef.deploy.orchestrator import resolve_deployment_config
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.generated_tasks.generation import GenerationJob, complete_generation_count
@@ -951,16 +951,15 @@ def test_the_example_selects_the_generated_task_recipe_and_builds_the_generator(
         "TINKER_API_KEY": "tinker-test",
     }.items():
         monkeypatch.setenv(name, value)
-    example = EXAMPLES / "recorded_sessions/serve-tinker.yaml"
-    resolved, _ = resolve_deployment_config(yaml.safe_load(example.read_text()), None, example)
-    settings = service_config_from_mapping(resolved)
+    # The deployment with its recipe file mounted, as reef scenario mount mounts it.
+    settings = service_config_from_mapping(mounted_deployment(EXAMPLES / "recorded_sessions/serve-tinker.yaml"))
     assert settings.recipe == "reef.recipe.generated_tasks:GeneratedTaskRecipe"
     section = settings.pipeline_settings["samples"]["config"]["generator"]
     assert section["module"] == "recipes.beta.autoenvscaling:AutoEnvScalingGenerator"
-    # reef serve publishes the generator's endpoint when it starts the services.
-    config = {**section["config"], "generator_url": "http://127.0.0.1:8910"}
+    # The generator process of the deployment's generator section, at its default host and port.
+    assert section["config"]["generator_url"] == "http://127.0.0.1:8910"
     generator = AutoEnvScalingGenerator.from_config(
-        config, scenario="autoenvscaling", environ=os.environ, state=state(tmp_path)
+        section["config"], scenario="autoenvscaling", environ=os.environ, state=state(tmp_path)
     )
     assert isinstance(generator.designer, AgentDesigner)
     assert generator.designer.upstream.api_key == "designer-token" and generator.designer.upstream.model == "gpt-6-sol"
@@ -969,7 +968,7 @@ def test_the_example_selects_the_generated_task_recipe_and_builds_the_generator(
 @pytest.mark.unit
 @pytest.mark.parametrize("name", TINKER_EXAMPLES)
 def test_an_examples_calibration_and_training_agents_match_and_cap_each_reply(name: str) -> None:
-    config = yaml.safe_load((EXAMPLES / name).read_text())
+    config = example_sections(EXAMPLES / name)
     rollout_agent = config["recipe"]["config"]["job_parameters"]["rollout"]["agent"]
     # The calibration measures a task with the agent that trains on it.
     assert config["generator"]["agent"] == rollout_agent
@@ -988,15 +987,15 @@ def test_an_examples_calibration_and_training_agents_match_and_cap_each_reply(na
 @pytest.mark.unit
 @pytest.mark.parametrize("name", (*TINKER_EXAMPLES, SLIME_EXAMPLE))
 def test_an_examples_generation_deadline_covers_the_designer_and_the_calibration(name: str) -> None:
-    stage = yaml.safe_load((EXAMPLES / name).read_text())["recipe"]["samples"]
+    stage = example_sections(EXAMPLES / name)["recipe"]["samples"]
     # A generation took about 93 minutes in the Tinker training run; the default ends it during the calibration.
     assert stage["generation-deadline-seconds"] > DEFAULT_GENERATION_DEADLINE_SECONDS
 
 
 @pytest.mark.unit
 def test_the_slime_example_trains_the_tinker_examples_agent_and_tasks_one_optimizer_step_per_job() -> None:
-    slime = yaml.safe_load((EXAMPLES / SLIME_EXAMPLE).read_text())
-    tinker = yaml.safe_load((EXAMPLES / "tmax_seeds/serve-tinker.yaml").read_text())
+    slime = example_sections(EXAMPLES / SLIME_EXAMPLE)
+    tinker = example_sections(EXAMPLES / "tmax_seeds/serve-tinker.yaml")
     parameters = slime["recipe"]["config"]["job_parameters"]
     # The calibration measures a task with the agent that trains on it, and both backends train the same agent.
     harbor, rollout = parameters["harbor"], tinker["recipe"]["config"]["job_parameters"]["rollout"]
@@ -1039,7 +1038,7 @@ def test_the_slime_example_trains_the_tinker_examples_agent_and_tasks_one_optimi
 
 @pytest.mark.unit
 def test_the_slime_example_trains_with_slimes_own_qwen35_loss() -> None:
-    config = yaml.safe_load((EXAMPLES / SLIME_EXAMPLE).read_text())
+    config = example_sections(EXAMPLES / SLIME_EXAMPLE)
     options = config["training"]["options"]
     # REINFORCE with truncated importance sampling and score centering, each token weighing the same. Reef sets
     # loss-type to the loss family's.
@@ -1056,7 +1055,7 @@ def test_the_slime_example_trains_with_slimes_own_qwen35_loss() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("name", (*TINKER_EXAMPLES, SLIME_EXAMPLE))
 def test_an_examples_stage_settings_parse(name: str) -> None:
-    stage = yaml.safe_load((EXAMPLES / name).read_text())["recipe"]["samples"]
+    stage = example_sections(EXAMPLES / name)["recipe"]["samples"]
     settings = GeneratedTaskSettings.parse(stage, plugin_class=GeneratedTaskSamples)
     if name == SLIME_EXAMPLE:
         # Generation runs ahead of training, and a generation's candidates are checked at the same time.

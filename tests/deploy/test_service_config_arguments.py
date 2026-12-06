@@ -316,7 +316,6 @@ def test_load_service_settings_reads_the_file_as_reef_serve(tmp_path: Path, monk
     config_path = write_config(
         tmp_path / "stack.yaml",
         {
-            "recipe": {"implementation": "recipe"},
             "reef": {"port": 9123},
             "inference": {"upstream-url": "${DEMO_UPSTREAM_URL}", "upstream-model": "demo"},
         },
@@ -340,7 +339,7 @@ def test_load_service_settings_adds_no_process_and_downloads_no_model(
     monkeypatch.setattr(orchestrator, "assemble_training_processes", refuse)
     config_path = write_config(
         tmp_path / "training.yaml",
-        {"recipe": {"implementation": "recipes.sao.recipe:SAORecipe"}, "inference": {"model-path": "Qwen/Qwen3-8B"}},
+        {"inference": {"model-path": "Qwen/Qwen3-8B"}, "training": {"backend": "slime"}},
     )
     assert load_service_settings(config_path).model_path == "Qwen/Qwen3-8B"
     # reef serve reads the same file and then assembles its training processes.

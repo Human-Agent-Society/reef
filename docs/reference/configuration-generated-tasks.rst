@@ -2,7 +2,8 @@ Generated tasks
 ===============
 
 Use ``reef.recipe.generated_tasks:GeneratedTaskRecipe`` to generate Harbor tasks and train on their rollouts.
-Start from the `SPADE deployment <../../recipes/beta/spade/examples/tinker/serve.yaml>`__.
+Start from the `SPADE deployment <../../recipes/beta/spade/examples/tinker/serve.yaml>`__ and its
+`recipe file <../../recipes/beta/spade/examples/tinker/recipe.yaml>`__, which a scenario mounts.
 
 Set training and evaluation splits in ``recipe.samples``. Set ``rounds: 0`` to train on previously generated tasks.
 A positive ``pool-capacity`` reuses generated training tasks across jobs. Imported tasks train once.

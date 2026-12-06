@@ -61,5 +61,5 @@ class GeneratedTaskRecipe(WeightTrainingRecipe):
     # training: the recipe names no algorithm. The deployment names the objective and the rollouts in
     # recipe.config.job_parameters, and the training service rolls the tasks out and trains on their rollouts.
     algorithm = None
-    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
     evaluation = AlwaysActivate

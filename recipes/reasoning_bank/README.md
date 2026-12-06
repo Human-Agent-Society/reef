@@ -51,17 +51,23 @@ the repository root:
 reef serve -c recipes/reasoning_bank/examples/serve.yaml
 ```
 
-Connect pi clients as [Evolve your harness](../../docs/user-guide/connect-an-agent.rst#a-coding-agent)
+In another terminal, mount the recipe file on the scenario of the clients, here `reasoning-bank`:
+
+```bash
+reef scenario mount reasoning-bank recipes/reasoning_bank/examples/recipe.yaml
+```
+
+Connect pi clients to that scenario as [Evolve your harness](../../docs/user-guide/connect-an-agent.rst#a-coding-agent)
 describes. Reef records every model call, and each call that ends a run starts one job, so no client reports a
 score. Each published snapshot carries the bank as `skills/rb-*`.
 
 ## Configuration
 
 The [settings reference](../../docs/reference/configuration-settings.rst#harness-evolution) describes the
-`recipe.config.evolution` keys. A deployment sets:
+`recipe.config.evolution` keys. The recipe file sets:
 
 - `recipe.implementation`: `recipes.reasoning_bank.recipe:ReasoningBankRecipe`. The class names the method, so a
-  deployment sets no `evolution.method.module`.
+  recipe file sets no `evolution.method.module`.
 - `evolution.method.config`: the fields of `ReasoningBankSettings` in [`algorithm.py`](algorithm.py): `judge_model`,
   `extract_model`, `success_score`, `max_items_per_trace`, `max_items` and `max_traces_per_step`.
 - `harness.models`: a stronger judge or extractor, named in `judge_model` or `extract_model`. The default is the
@@ -93,6 +99,7 @@ reasoning_bank/
   prompts/success.md     what the extractor looks for in a success
   prompts/failure.md     what the extractor looks for in a failure
   examples/serve.yaml    an online deployment on pi, without ground truth
+  examples/recipe.yaml   its ReasoningBank recipe, which the clients' scenario mounts
 ```
 
 The tests are in [`tests/recipes/reasoning_bank/`](../../tests/recipes/reasoning_bank/).

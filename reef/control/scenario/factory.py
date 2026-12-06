@@ -359,9 +359,9 @@ class RecipeLoader(ABC):
     """Turns the recipe that a scenario mounts (``ScenarioSettings.recipe``) into a ``Recipe``.
 
     Purpose: the service assembly makes one from the deployment's settings
-    (``reef.api.assembly.server.DeploymentRecipes``). It loads a mounted recipe as ``reef serve`` loads the recipe
-    sections of the deployment file, so equal sections give equal recipes. The scenario factory loads each mounted
-    recipe with it (``ScenarioFactory.mounted_recipe``).
+    (``reef.api.assembly.server.DeploymentRecipes``), which loads a mounted recipe with the deployment's other
+    settings, such as its model path, so equal recipe objects give equal recipes. The scenario factory loads each
+    mounted recipe with it (``ScenarioFactory.mounted_recipe``).
     """
 
     @abstractmethod
@@ -512,7 +512,7 @@ class ScenarioFactory:
         if self._local_artifact_dir is not None:
             self._local_artifact_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="reef-root-", dir=self._local_artifact_dir) as work:
-            root, source = self.root_snapshot(components, start, Path(work))
+            root, source = self.root_snapshot(scenario, components, start, Path(work))
             if start is not None:
                 check_root_start(self.live, ScenarioRoot(root, source))
             registration_metadata: dict[str, object] = {
@@ -528,12 +528,14 @@ class ScenarioFactory:
             backend.register(root, metadata=registration_metadata)
 
     def root_snapshot(
-        self, components: ScenarioComponents, start: ItemStart | None, work: Path
+        self, scenario: str, components: ScenarioComponents, start: ItemStart | None, work: Path
     ) -> tuple[Artifact, RootSource]:
-        """The unpublished root snapshot of a new scenario that ``components`` serves, under ``work``, and its source."""
+        """The unpublished root snapshot of the new scenario ``scenario`` that ``components`` serves, under ``work``,
+        and its source. The components that no item starts hold the default start of the recipe that the scenario
+        runs (``scenario_recipe``)."""
         item: tuple[str, Artifact] | None = None
         if start is None:
-            default = default_start(self._recipe, self.live)
+            default = default_start(self.scenario_recipe(scenario, self._storage.read_settings(scenario)), self.live)
             source = RootSource("default", inputs=default.inputs)
         else:
             component, layout = components.import_target(start.component)
@@ -546,7 +548,7 @@ class ScenarioFactory:
             if components.single:
                 return stored, source
             item = (component, stored)
-            default = default_start(self._recipe, self.live)
+            default = default_start(self.scenario_recipe(scenario, self._storage.read_settings(scenario)), self.live)
         tree = work / "default"
         tree.mkdir()
         default.write(tree)

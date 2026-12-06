@@ -180,13 +180,10 @@ def test_call_takes_one_answer_and_each_record_once() -> None:
 
 @pytest.mark.unit
 def test_from_deployment_refuses_a_recipe_that_trains_no_weights(tmp_path: Path, monkeypatch) -> None:
-    example = (REPO_ROOT / "recipes" / "minimal" / "examples" / "tinker" / "serve.yaml").read_text(encoding="utf-8")
-    deployment = tmp_path / "serve.yaml"
-    deployment.write_text(
-        example.replace("recipes.minimal.recipe:MinimalRecipe", "reef.recipe.harness:HarnessEvolutionRecipe"),
-        encoding="utf-8",
-    )
-    for name in ("REEF_TOKEN", "REEF_MINIMAL_STATE_DIR"):
+    example = REPO_ROOT / "recipes" / "minimal" / "examples" / "tinker"
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text("recipe:\n  implementation: recipe\n", encoding="utf-8")
+    for name in ("REEF_TOKEN", "REEF_MINIMAL_STATE_DIR", "TINKER_API_KEY"):
         monkeypatch.setenv(name, str(tmp_path))
     with pytest.raises(ValueError, match="weight-training recipe"):
-        OfflinePipeline.from_deployment(deployment)
+        OfflinePipeline.from_deployment(example / "serve.yaml", recipe)

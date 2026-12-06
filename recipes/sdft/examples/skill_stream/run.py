@@ -4,8 +4,8 @@ The stream is two Harbor tasks, ``harbor/tooluse`` then ``harbor/science``,
 run under ``harness:HarborAgent``. Each stage is a fresh Reef stack started
 from the previous stage's exported weights, the way the reference
 implementation chains its single-task runs; the stack's recipe is the
-``sdft`` recipe (``serve.yaml``) and its learning-rate schedule spans
-exactly the stage's steps. The stack takes eight GPUs (four for the actor,
+``sdft`` recipe (``recipe.yaml``, which the stage's scenario mounts) and its
+learning-rate schedule (``serve.yaml``) spans exactly the stage's steps. The stack takes eight GPUs (four for the actor,
 four for the rollout engines) and one host port, and the stream names it, so
 a second stream on other GPUs and another port (``CUDA_VISIBLE_DEVICES``,
 ``REEF_PORT``) runs beside it: a smoke beside the full run.
@@ -13,7 +13,8 @@ a second stream on other GPUs and another port (``CUDA_VISIBLE_DEVICES``,
 For each stage:
 
     start   — ``docker compose up`` with the stage's starting weights and
-              its step count
+              its step count, then ``reef scenario mount`` of the recipe
+              on the stage's scenario
     run     — ``lab.run`` builds the task's images, starts the judge, and
               runs the stage in the task container; the judge scores the
               served model on both skills every few steps
@@ -57,9 +58,13 @@ LR_WARMUP_STEPS = 10
 AGENT = {"name": "harness:HarborAgent", "model_name": "reef"}
 #: The stack's container name prefix, as docker-compose.yaml fixes it; the stream's name follows.
 CONTAINER = "reef-sdft-skills"
-#: Container paths: the base model under the models mount, a stage's export under the run mount.
+#: Container paths: the base model under the models mount, a stage's export under the run mount, and the recipe
+#: file that each stage's scenario mounts.
 BASE_MODEL = "/root/models/Qwen2.5-7B-Instruct"
 EXPERIMENT_MOUNT = "/var/lib/experiment"
+RECIPE_FILE = "/workspace/Reef/recipes/sdft/examples/skill_stream/recipe.yaml"
+#: The port Reef listens on inside the stack's container (serve.yaml's reef.port).
+CONTAINER_PORT = 28902
 
 RUN_DIR = Path(os.environ.get("RUN_DIR", HERE / "work")).resolve()
 
@@ -118,6 +123,25 @@ def start_stack(stream: str, model_path: str, steps: int, stage_dir: Path) -> No
     compose(stream, "up", "-d", "--wait", environment=environment)
 
 
+def mount_recipe(stream: str, scenario: str) -> None:
+    """Mount the sdft recipe on ``scenario`` of the stream's stack, creating the scenario, before its first call."""
+    subprocess.run(
+        [
+            "docker",
+            "exec",
+            f"{CONTAINER}-{stream}",
+            "reef",
+            "scenario",
+            "mount",
+            scenario,
+            RECIPE_FILE,
+            "--url",
+            f"http://127.0.0.1:{CONTAINER_PORT}",
+        ],
+        check=True,
+    )
+
+
 def stop_stack(stream: str, stage_dir: Path) -> None:
     environment = {"RUN_DIR": str(stage_dir), "EXPERIMENT_DIR": str(RUN_DIR)}
     compose(stream, "down", "--timeout", "120", environment=environment)
@@ -141,6 +165,7 @@ async def run_stream(stream: str, seed: int) -> None:
         if row is None:
             start_stack(stream, model_path, stage_steps(task), stage_dir)
             try:
+                mount_recipe(stream, os.environ["REEF_SCENARIO"])
                 row = await lab.run(str(HARBOR / task), AGENT, tags=tags, key=key)
             finally:
                 stop_stack(stream, stage_dir)

@@ -40,7 +40,6 @@ def deployment_config(directory: Path, *, managed: bool = False) -> Path:
         yaml.safe_dump(
             {
                 "reef": reef,
-                "recipe": {"implementation": "recipe"},
                 "inference": {"upstream_url": "http://127.0.0.1:8101", "upstream_model": "student"},
             }
         )

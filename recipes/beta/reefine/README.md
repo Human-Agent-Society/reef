@@ -46,10 +46,10 @@ reef serve -c recipes/beta/reefine/examples/configs/serve.yaml \
   --inference.upstream-api-key dummy
 ```
 
-In another terminal, create a scenario and send a request:
+In another terminal, mount the recipe file on a new scenario and send a request:
 
 ```bash
-curl -sS -H "Content-Type: application/json" -d '{"name": "my-harness"}' http://127.0.0.1:8901/reef/scenarios
+reef scenario mount my-harness recipes/beta/reefine/examples/configs/recipe.yaml --url http://127.0.0.1:8901
 curl -sS -H "x-reef-scenario: my-harness" -H "Content-Type: application/json" \
   -d '{"text": "when I ask you to fix a bug, reproduce it with a failing test first", "session": "me", "artifact_id": ""}' \
   http://127.0.0.1:8901/reef/train
@@ -63,7 +63,7 @@ use the change, and the review. A tree that changes an extension stays inactive 
 ## Configuration
 
 The [settings reference](../../../docs/reference/configuration-settings.rst#harness-evolution) describes the
-`recipe.config.evolution` keys. A deployment sets:
+`recipe.config.evolution` keys. The recipe file and the deployment file set:
 
 - `recipe.implementation`: `recipes.beta.reefine.recipe:ReefineRecipe`, whose classes and defaults are in
   [`recipe.py`](recipe.py). `reef.recipe.harness:HarnessEvolutionRecipe` with
@@ -75,7 +75,8 @@ The [settings reference](../../../docs/reference/configuration-settings.rst#harn
   [`harness_facts/`](harness_facts/) holds what the prompts say about each adapter other than pi.
 - `harness.agent`: `sandbox` and `timeout_s` (1800 s) of the agent, as
   [`agent_settings`](../../../reef/train/harness_backend/agent/settings.py) reads them. `null` answers in text, as
-  [`configs/deployment.yaml`](examples/configs/deployment.yaml) does.
+  [`configs/deployment.yaml`](examples/configs/deployment.yaml) does. The other keys here are in the recipe file,
+  [`configs/recipe.yaml`](examples/configs/recipe.yaml).
 - `evolution.method.config`: `trial_timeout_s` (300 s) and `multimodal` (`preset`, `url`, `api_key` or
   `api_key_env`; see [`multimodal.py`](multimodal.py)).
 - `evolution.evaluation`: `tasks` is required, and the example names the health task. The `floor` policy and the

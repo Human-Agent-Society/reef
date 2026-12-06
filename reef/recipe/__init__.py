@@ -13,12 +13,9 @@ weights or the harness*. This package holds everything a method binds to:
 - ``composite`` — ``CompositeRecipe`` maps each snapshot component's name to
   its recipe, and ``component_recipes`` gives the recipes of any deployment;
   the scenario runs their trainers side by side.
-- ``deployment`` — what the recipes of a deployment answer from configuration
-  alone: the harness recipe, its adapter and its state directory, and the
-  directories of a scenario.
+- ``deployment`` — the harness recipe among the recipes of a composite.
 - ``loading`` — the one loader: ``load_recipe`` makes the recipe value of a
-  class from its config, ``build_recipe`` from a class reference, and
-  ``named_recipe_config`` reads the config of a deployment preset. A recipe
+  class from its config, and ``build_recipe`` from a class reference. A recipe
   class declares its configuration and does not load itself.
 - ``registry`` — dotted class resolution (``recipe_class_for``).
 - ``config_fields`` — one dataclass field as the whole configuration surface
@@ -71,7 +68,7 @@ from reef.recipe.composite import CompositeRecipe
 from reef.recipe.config import load_recipe_config
 from reef.recipe.config_fields import config_field
 from reef.recipe.errors import RecipeConfigError
-from reef.recipe.loading import build_recipe, load_recipe, named_recipe_config
+from reef.recipe.loading import build_recipe, load_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.samples import ReportSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm
@@ -95,6 +92,5 @@ __all__ = [
     "config_field",
     "load_recipe",
     "load_recipe_config",
-    "named_recipe_config",
     "recipe_class_for",
 ]

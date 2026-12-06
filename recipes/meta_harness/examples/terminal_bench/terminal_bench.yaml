@@ -1,20 +1,5 @@
-# run.py embeds this recipe in a durable Reef scenario and sends one training request per step.
-# The recipe class fixes the method, the request-started steps (training_mode: manual) and the selection on mean scores.
-recipe:
-  implementation: recipes.meta_harness.recipe:MetaHarnessRecipe
-  config:
-    evolution:
-      seed: seed  # The first tree, beside this file; run.py resolves the path.
-      method:
-        config:
-          mode: full_history
-          components: [extension]
-      evaluation:
-        tasks: []  # Filled from the pinned manifest and --tasks-root by run.py.
-        scorer: harness.benchmark:VerifierScorer
-        repeats: 2
-        task_timeout_s: 9000
-        forbid_residue: true
+# The deployment of the Terminal-Bench search. run.py loads it with the recipe file beside it,
+# terminal_bench.recipe.yaml, embeds the recipe in a durable Reef scenario and sends one training request per step.
 
 harness:
   adapter: terminus

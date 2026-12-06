@@ -117,8 +117,8 @@ python3 -c "import reef; print(reef.__version__)"
 
 ## 🔧 使用 Reef
 
-Reef 支持两类学习载体：模型**权重**和 Agent 的 **harness**。每个部署使用的 recipe
-决定其 scenario 更新哪一种载体。
+Reef 支持两类学习载体：模型**权重**和 Agent 的 **harness**。部署声明它能更新哪些载体，
+scenario 挂载的 recipe 决定该 scenario 更新哪一种。
 
 作为最小示例，将 Reef 启动为纯推理服务。运行环境需要已安装 SGLang 和支持 GPU 的 PyTorch：
 
@@ -144,6 +144,9 @@ reef serve -c recipes/sao/examples/imo_answerbench/serve.yaml \
   --reef.port "8900"
 
 curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
+
+# Create the scenario hello-reef and mount the SAO recipe on it
+reef scenario mount hello-reef recipes/sao/examples/imo_answerbench/recipe.yaml
 ```
 
 #### 发送推理请求并上报反馈
@@ -153,7 +156,8 @@ rollout 执行一次训练。
 
 Reef 的推理端点兼容 OpenAI 和 Anthropic：`/v1/chat/completions`、`/v1/responses` 与 `/v1/messages`
 直接接收相应模型提供商的请求体。请求需包含 `x-reef-scenario` 请求头。推理请求不会创建 scenario，
-也不选择 recipe。请先用 `POST /reef/scenarios` 创建 scenario，它会使用部署配置的 recipe；然后等待
+也不选择 recipe。上面的 `reef scenario mount` 已创建 scenario 并挂载了它的 recipe；没有挂载 recipe 的
+scenario 只保存记录、不训练。然后等待
 `GET /reef/scenarios/{scenario}/inference/status` 返回 `ready`。
 
 响应体使用模型提供商的 OpenAI 兼容格式。Reef 会添加 `x-reef-agent-record-id` 响应头，

@@ -52,12 +52,13 @@ Otherwise, the provider selects its default output limit. Executor service error
 `serve.yaml` defaults to one update with two groups of four rollouts on four GPUs, and `run.sh` to Qwen3-8B.
 `run.sh` selects GPUs `0,1,2,3` unless `CUDA_VISIBLE_DEVICES` is set: two for the
 LoRA actor and two for the serving engines.
-The grid is `recipe.samples` in `serve.yaml`; the harness reads it there.
+The grid is `recipe.samples` in `recipe.yaml`, which `run.sh` mounts on the task's scenario; the harness reads it
+there.
 Set the grid to 8 by 16, `global-batch-size` to 128, and `steps` to 30 for
 the paper's search budget. Set `GUIDANCE_MODEL=Qwen/Qwen3-14B` for the paper's
 AHC058 and TriMul configurations. Size the GPU allocation for that model.
 
-`GUIDANCE_CONFIG` selects an alternative YAML file. `GUIDANCE_STATE_DIR`
+`GUIDANCE_CONFIG` selects an alternative YAML file, and `GUIDANCE_RECIPE` an alternative recipe file. `GUIDANCE_STATE_DIR`
 selects an isolated state root. `GUIDANCE_MODEL_PATH` selects existing weights.
 The launcher passes absolute paths to the runtime. The host judge URL is
 `GUIDANCE_JUDGE_URL`; the Docker verifier uses `GUIDANCE_JUDGE_CONTAINER_URL`.
@@ -115,7 +116,7 @@ also requires the frozen executor and a supported GPU stack.
 - `harness/`: guidance search, executor client, judge adapter, archive, and controller.
 - `prepare.py`: pinned external benchmark and bootstrap downloads.
 - `judges/`: official evaluator adapters and setup instructions.
-- `run.sh`, `run.py`, `serve.yaml`: one complete Reef and Harbor trajectory.
+- `run.sh`, `run.py`, `serve.yaml`, `recipe.yaml`: one complete Reef and Harbor trajectory.
 - `results/`: historical measurements and paper result records.
 
 ## Source licenses

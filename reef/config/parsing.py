@@ -141,12 +141,8 @@ def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
     values["tokens"] = tuple(dict.fromkeys(token for token in tokens if token))
     values["console_origins"] = console_origins(values["console_origins"])
     values["routing_deployment"] = routing_deployment_settings(values["routing_deployment"])
-    # Preserve shared execution settings for directly selected recipes.
-    preset = dict(config) if ":" in values["recipe"] else None
     execution = {key: config[key] for key in ("execution", "executors") if key in config}
-    return ServiceSettings(
-        **values, recipe_settings=_reef_section(config), preset_config=preset, execution_config=execution
-    )
+    return ServiceSettings(**values, recipe_settings=_reef_section(config), execution_config=execution)
 
 
 def mounted_recipe_settings(settings: ServiceSettings, recipe: Mapping[str, Any]) -> ServiceSettings:
@@ -154,11 +150,11 @@ def mounted_recipe_settings(settings: ServiceSettings, recipe: Mapping[str, Any]
     (``ScenarioSettings.recipe``), in place of the deployment's.
 
     ``recipe`` holds a recipe object: the keys of a ``recipe`` section, and the ``activation`` and ``pipeline``
-    sections under their names. It goes through the steps that ``reef serve`` takes for these sections of a file: the
-    layout translation, the check of the values that the recipe class declares, and the naming of its stage classes,
-    report type and activation rule (``name_recipe_classes``). It has no references and no environment variables to
-    expand. The result keeps the deployment's other settings, such as the model path. Raise ``ValueError`` for a
-    section that the translation or the checks refuse, and for a null value of a setting that takes none.
+    sections under their names. It goes through the layout translation of a recipe (``translate_layout`` with
+    ``recipe``), the check of the values that the recipe class declares, and the naming of its stage classes, report
+    type and activation rule (``name_recipe_classes``). It has no references and no environment variables to expand.
+    The result keeps the deployment's other settings, such as the model path. Raise ``ValueError`` for a section that
+    the translation or the checks refuse, and for a null value of a setting that takes none.
     """
     public: dict[str, Any] = {
         "recipe": {key: value for key, value in recipe.items() if key not in ("activation", "pipeline")}
@@ -166,7 +162,7 @@ def mounted_recipe_settings(settings: ServiceSettings, recipe: Mapping[str, Any]
     for section in ("activation", "pipeline"):
         if section in recipe:
             public[section] = recipe[section]
-    config = translate_layout(public)
+    config = translate_layout(public, recipe=True)
     arguments = component_config_arguments(config)
     config = normalize_component_layout(config, arguments)
     reject_null_settings(config, arguments)

@@ -12,6 +12,7 @@ import copy
 import ipaddress
 import json
 import os
+import re
 import signal
 import socket
 import sys
@@ -29,12 +30,11 @@ from typing import Any
 import yaml
 
 from reef.config.layout import (
+    RECIPE_SECTIONS,
     component_config_arguments,
-    name_recipe_classes,
     normalize_component_config,
     normalize_component_layout,
     reject_null_settings,
-    selected_weight_training,
     translate_layout,
     translate_override_key,
     translate_references,
@@ -70,7 +70,6 @@ from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.ray_runtime import RayRuntimeLease, acquire_ray_runtime
 from reef.execution.listener import bind_listener, inherited_listener
 from reef.recipe.errors import RecipeConfigError
-from reef.recipe.registry import recipe_class_for
 from reef.routing.managed.containers import ContainerCommandError, DockerComposeRuntime
 from reef.routing.managed.deployment_controller import RoutingDeploymentController, RoutingDeploymentError
 from reef.routing.managed.policy import RouterPolicyError
@@ -123,8 +122,7 @@ class _Stack:
         self.run_dir = run_dir
         self.ready_timeout_default = ready_timeout_default
         self.config_path = Path(config_path)
-        # Where the deployment's dotted recipe package lives (see
-        # ``recipe_source_root``); every process gets it on ``PYTHONPATH``.
+        # Where the recipe cookbook lives (see ``recipe_source_root``); every process gets it on ``PYTHONPATH``.
         self.source_root = source_root
         self.routing_controller = routing_controller
         self._executors: dict[str, Executor] = {}
@@ -420,17 +418,12 @@ def _component_selection(
     reef = selected.get("reef", {})
     if not isinstance(reef, Mapping):
         raise DeployConfigError("reef must be an object")
-    selected_reference = interpolate_environment({"reef": {"recipe": reef.get("recipe")}}, config_path)
-    reference = selected_reference["reef"]["recipe"]
-    if reference is not None and not isinstance(reference, str):
-        raise DeployConfigError("reef.recipe must be a string")
-    selected.setdefault("reef", {})["recipe"] = interpolate_config(selected, reference) if reference else reference
-    runtime = selected["reef"].get("runtime")
+    runtime = selected.setdefault("reef", {}).get("runtime")
     if isinstance(runtime, dict) and isinstance(runtime.get("type"), str):
         runtime["type"] = interpolate_config(
             selected, interpolate_environment({"type": runtime["type"]}, config_path)["type"]
         )
-    source_root = recipe_source_root(selected, config_path)
+    source_root = recipe_source_root(config_path)
     if source_root is not None and str(source_root) not in sys.path:
         sys.path.append(str(source_root))
     return selected, source_root
@@ -442,8 +435,8 @@ class ResolvedConfig:
 
     Values: ``config`` is the configuration in the resolved layout, with the overrides, the references and the
     environment applied and the settings normalized; ``service_config_from_mapping`` accepts it. ``source_root`` is
-    the directory that the recipe package resolves from, or None. ``weight_training`` is True exactly when the
-    selected recipe trains weights.
+    the directory that the recipe cookbook resolves from (``recipe_source_root``), or None. ``weight_training`` is
+    True exactly when the deployment names a training backend (``training.backend``).
 
     Purpose: ``resolve_config`` makes it. ``assemble_processes`` adds the processes of ``reef serve`` to ``config``
     (training processes when ``weight_training``), and ``load_service_settings`` reads only the settings.
@@ -454,21 +447,30 @@ class ResolvedConfig:
     weight_training: bool
 
 
+#: A ``${...}`` reference to a value of a recipe section, which a deployment file does not hold.
+RECIPE_REFERENCE = re.compile(rf"\$\{{(?:{'|'.join(RECIPE_SECTIONS)})[.}}][^}}]*\}}?")
+
+
 def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, source: str | Path) -> ResolvedConfig:
     """Resolve a public layout, its selected schemas, ``overrides`` and the environment of the file ``source``.
 
     It adds no process, starts nothing and downloads no model. Raise ``DeployConfigError`` for an invalid
-    configuration or an unknown override.
+    configuration, an unknown override, or an override of a recipe section.
     """
     resolved_config_path = Path(source).resolve()
     config = translate_layout(config)
     overrides = {translate_override_key(key): value for key, value in (overrides or {}).items()}
+    for key in overrides:
+        if key.partition(".")[0] in RECIPE_SECTIONS:
+            raise DeployConfigError(
+                f"--{key} sets a recipe, and the deployment file holds none: set it in a recipe file and mount it "
+                "with reef scenario mount (docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)"
+            )
     selected, source_root = _component_selection(config, overrides or {}, resolved_config_path)
     if source_root is not None:
         log_status(f"recipe package resolves from {source_root}")
     try:
         arguments = component_config_arguments(selected)
-        recipe_type = recipe_class_for(config_value(selected, "reef", "recipe") or "recipe")
         config = normalize_component_layout(config, arguments)
         for key, value in (overrides or {}).items():
             if (
@@ -480,17 +482,20 @@ def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, 
                 raise DeployConfigError(f"unknown configuration flag --{key}")
         config = _apply_overrides(config, overrides or {}, arguments=arguments)
         config = translate_references(config, arguments)
+        recipe_reference = RECIPE_REFERENCE.search(json.dumps(config))
+        if recipe_reference is not None:
+            raise DeployConfigError(
+                f"{recipe_reference[0]} refers to a recipe, and the deployment file holds none: give the value itself"
+            )
         config = interpolate_environment(config, resolved_config_path)
-        # A component named through ${VAR} is only known once the environment is applied.
-        training = recipe_type is not None and selected_weight_training(recipe_type, config) is not None
+        # A deployment trains weights exactly when it names a training backend; ${VAR} is applied by now.
+        training = bool(config_value(config, "reef", "training_backend"))
         reject_null_settings(config, arguments)
         for name, flag in (("host", "reef.host"), ("model_path", "inference.model-path")):
             value = config.get("reef", {}).get(name)
             if isinstance(value, str) and not value.strip():
                 raise DeployConfigError(f"--{flag} must be non-empty")
         normalized_config = normalize_component_config(normalize_service_config(config), arguments)
-        # Every process reads the stage classes from the configuration (RFC #1861).
-        normalized_config = name_recipe_classes(normalized_config)
     except DeployConfigError:
         raise
     except ValueError as exc:
@@ -850,7 +855,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         bootstrap = build_serve_parser(service_arguments=False)
         selection, extras = bootstrap.parse_known_args([arg for arg in argv if arg not in ("--help", "-h")])
         help_config = None
-        if selection.config or any(arg.startswith("--recipe.implementation") for arg in extras):
+        if selection.config:
             path = Path(selection.config or "reef.yaml")
             config = translate_layout(load_config(path, interpolate_env=False)) if selection.config else {}
             help_config, _ = _component_selection(config, _parse_overrides(extras), path.resolve())

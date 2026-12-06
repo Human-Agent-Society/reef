@@ -1,0 +1,8 @@
+# The CORAL recipe of serve.yaml beside this file. run.sh mounts it on the demo's scenario once Reef serves:
+#   reef scenario mount coral-demo recipes/beta/coral/examples/coral_demo/recipe.yaml
+recipe:
+  implementation: recipes.beta.coral.recipe:CoralRecipe
+  samples:
+    group-size: 2        # two scored siblings release a training group
+  jobs:
+    job-samples: 4       # one optimizer step: the same value as serve.yaml's global-batch-size

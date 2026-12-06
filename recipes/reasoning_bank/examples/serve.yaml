@@ -5,18 +5,11 @@
 # run and becomes one trace sample; a call that ends with a tool call is the middle of a run and becomes none. Each
 # finished run starts one step: the judge labels the run a success or a failure, the extractor writes at most
 # three memory items from it, and the step publishes the bank at once as the skills skills/rb-*/SKILL.md (the
-# recipe keeps every valid tree). Start it from the repository root:
+# recipe keeps every valid tree). Start it from the repository root, and mount the recipe file beside it on the
+# scenario of the pi clients, here reasoning-bank:
 #
 #   reef serve -c recipes/reasoning_bank/examples/serve.yaml
-#
-# To learn from more runs in one step, set recipe.jobs.job-samples. When the clients report a score for each run
-# (POST /reef/report), name the stage of reported runs:
-#
-#   pipeline:
-#     samples:
-#       module: reef.samples.traces:TraceSamples
-#
-# Each trace is then a scored run, and its score decides the outcome instead of the judge.
+#   reef scenario mount reasoning-bank recipes/reasoning_bank/examples/recipe.yaml
 
 reef:
   host: 127.0.0.1
@@ -24,19 +17,6 @@ reef:
   # Unset REEF_TOKEN leaves this loopback demo without authentication; set it to require a Bearer token.
   token: ${REEF_TOKEN}
   run-dir: .reef/reasoning-bank/run
-
-recipe:
-  implementation: recipes.reasoning_bank.recipe:ReasoningBankRecipe
-  config:
-    evolution:
-      method:
-        config:
-          # The served model judges and extracts, as in the paper. To use another model, declare it under
-          # harness.models (url, model, api_key_env) and give its name here.
-          judge_model: served
-          extract_model: served
-          max_items_per_trace: 3
-          max_items: 50
 
 harness:
   adapter: pi

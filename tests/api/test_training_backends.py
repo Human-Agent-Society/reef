@@ -18,7 +18,7 @@ from tests.support.runtime_stubs import STUB_ROOT
 from tests.support.trainers import recipe_trainer
 from tests.support.training_deployment import LocalDeployment
 
-from reef.api.assembly.server import _training_recipe
+from reef.api.assembly.server import DeploymentRecipes, deployment_objects
 from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
@@ -34,7 +34,6 @@ RECIPE = "recipes.sao.recipe:SAORecipe"
 
 def deployment():
     return {
-        "recipe": {"implementation": RECIPE},
         "inference": {"model-path": "/models/test"},
         "training": {"backend": BACKEND, "options": {"lora-rank": 8, "checkpoint-layers": True}},
     }
@@ -42,12 +41,10 @@ def deployment():
 
 def test_cli_and_yaml_select_the_same_in_process_topology_and_runtime(tmp_path):
     overrides = {
-        "recipe.implementation": RECIPE,
         "inference.model-path": "/models/test",
         "training.backend": BACKEND,
         "training.options.lora-rank": "16",
         "training.options.checkpoint-layers": "false",
-        "pipeline.samples.config.realign_threshold": "2",
     }
     file_config, _ = resolve_deployment_config(deployment(), overrides, tmp_path / "serve.yaml")
     cli_config, _ = resolve_deployment_config(command_line_config({}), overrides, tmp_path / "cli")
@@ -61,7 +58,6 @@ def test_cli_and_yaml_select_the_same_in_process_topology_and_runtime(tmp_path):
         assert runtime.config["lora_rank"] == 16
         assert runtime.config["checkpoint_layers"] is False
         assert runtime.config["label"] == "001"
-        assert "realign_threshold" not in runtime.config
         inference.shutdown()
         runtime.close()
         assert runtime.closed
@@ -85,7 +81,7 @@ def test_invalid_options_fail_before_constructing_runtime(tmp_path, options):
         # The backend serves its own snapshots; Reef's engines are not that serving.
         {"inference.serving": "trainer", "inference.backend": "sglang"},
         {"inference.serving": "trainer", "inference.tensor-parallel-size": "2"},
-        {"recipe.runtime.type": "ray_training"},
+        {"inference.runtime.type": "ray_training"},
     ],
 )
 def test_in_process_backend_rejects_other_topologies(tmp_path, overrides):
@@ -121,16 +117,19 @@ def test_a_component_factory_that_builds_no_training_component_is_refused(monkey
 def test_recipe_build_submits_jobs_to_the_backend_component_and_preserves_cleanup(tmp_path):
     from recipes.sao.recipe import SAORecipe
 
-    config, _ = resolve_deployment_config(
-        {**deployment(), "pipeline": {"jobs": {"config": {"job_samples": 2}}}}, None, tmp_path / "serve.yaml"
+    config, _ = resolve_deployment_config(deployment(), None, tmp_path / "serve.yaml")
+    settings = service_config_from_mapping(config)
+    recipe = DeploymentRecipes(settings, {}).load(
+        {"implementation": RECIPE, "pipeline": {"jobs": {"config": {"job_samples": 2}}}}
     )
-    recipe, live = _training_recipe(SAORecipe, service_config_from_mapping(config), {}, runs_training=True)
+    live = deployment_objects(settings, {}, runs_training=True)
     records = memory_records("scenario")
     try:
         trainer = recipe_trainer(recipe, live, "scenario", records, root=STUB_ROOT)
         assert trainer.job_loop.component is live.training_component
+        assert isinstance(recipe, SAORecipe)
         assert type(live.training_component).__name__ == "LocalRuntime"
-        # The deployment's pipeline section sets the job size.
+        # The mounted recipe's pipeline section sets the job size.
         assert trainer.job_samples == 2
     finally:
         live.runtime.shutdown()
@@ -138,26 +137,20 @@ def test_recipe_build_submits_jobs_to_the_backend_component_and_preserves_cleanu
         records.close()
 
 
-def test_a_failed_recipe_build_closes_the_component_and_shuts_down_its_runtime(tmp_path, monkeypatch):
-    from tests.support.runtime_stubs import StubInferenceRuntime
-
-    from recipes.sao.recipe import SAORecipe
-
+def test_a_failed_runtime_build_closes_the_training_component(tmp_path, monkeypatch):
     raw = deployment()
     marker = tmp_path / "runtime"
     raw["training"]["options"]["marker"] = str(marker)
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
-    shutdowns = []
-    monkeypatch.setattr(StubInferenceRuntime, "shutdown", lambda runtime: shutdowns.append(runtime))
 
     def refuse(*args, **kwargs):
-        raise ValueError("bad recipe config")
+        raise ValueError("bad runtime config")
 
-    monkeypatch.setattr("reef.api.assembly.server.load_recipe", refuse)
-    with pytest.raises(ValueError, match="bad recipe config"):
-        _training_recipe(SAORecipe, service_config_from_mapping(config), {}, runs_training=True)
+    monkeypatch.setattr("reef.api.assembly.server.RuntimeRegistry.build", refuse)
+    with pytest.raises(ValueError, match="bad runtime config"):
+        deployment_objects(service_config_from_mapping(config), {}, runs_training=True)
+    assert marker.exists()
     assert Path(f"{marker}.closed").exists()
-    assert len(shutdowns) == 1
 
 
 def test_in_process_serving_boots_on_cpu_without_loading_slime_or_ray(tmp_path):
@@ -179,7 +172,7 @@ def test_in_process_serving_boots_on_cpu_without_loading_slime_or_ray(tmp_path):
     raw["reef"] = {"port": 0, "ready-timeout": 10}
     config_path = tmp_path / "serve.yaml"
     config_path.write_text(yaml.safe_dump(raw))
-    # The recipe names its Slime algorithm class: the service imports at most the modules of the algorithm's base
+    # A mounted recipe may name a Slime algorithm class: the service imports at most the modules of the algorithm's base
     # class and of Slime's objectives, which load no torch, and nothing else of the Slime backend.
     script = """
 import sys
@@ -250,14 +243,12 @@ from reef.deploy.orchestrator import resolve_deployment_config
 from reef.config.parsing import service_config_from_mapping
 directory = Path(sys.argv[1])
 raw = {
-    'recipe': {'implementation': 'recipes.sao.recipe:SAORecipe'},
     'inference': {'model-path': '/models/demo', 'num-gpus': 2},
     'training': {
         'backend': 'slime',
         'ray-address': 'ray://head:10001',
         'options': {'global-batch-size': 4, 'lr': 1e-6, 'megatron-lora-rank': 8},
     },
-    'pipeline': {'jobs': {'config': {'job_samples': 2}}},
 }
 config, _ = resolve_deployment_config(raw, None, directory / 'serve.yaml')
 settings = replace(

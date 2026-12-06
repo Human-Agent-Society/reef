@@ -54,12 +54,12 @@ per step and writes `work/<campaign-id>/summary.json`: each candidate's parent, 
 ## Configuration
 
 `recipe.implementation: recipes.meta_harness.recipe:MetaHarnessRecipe` selects the recipe.
-[`MetaHarnessRecipe`](recipe.py) names the class of each service and fixes three settings, so a deployment sets
+[`MetaHarnessRecipe`](recipe.py) names the class of each service and fixes three settings, so a recipe file sets
 none of them: the method class; `training_mode: manual`, so each `POST /reef/train` runs one job
 ([manual training](../../docs/reference/http-api-training.rst#post-reef-train)); and the evaluation policy
 `compare` with `statistic: mean`. The
 [settings reference](../../docs/reference/configuration-settings.rst#harness-evolution) describes the
-`recipe.config.evolution` keys. A deployment sets:
+`recipe.config.evolution` keys. The recipe file and the deployment file (`harness`) set:
 
 - `evolution.method.config`: the fields of `MetaHarnessSettings` in [`algorithm.py`](algorithm.py): `mode`,
   `model`, `components`, `max_files`, `max_runs` and `run_chars`.
@@ -68,7 +68,8 @@ none of them: the method class; `training_mode: manual`, so each `POST /reef/tra
 - `evolution.evaluation`: fixed `tasks` and a `scorer`. Keep the tasks fixed (no task collection), so that the
   scores of all candidates stay comparable.
 - To evolve Terminus 2 code: `adapter: terminus`, `executor: sandbox` and `components: [extension]`, as in
-  [`terminal_bench.yaml`](examples/terminal_bench/terminal_bench.yaml).
+  [`terminal_bench.yaml`](examples/terminal_bench/terminal_bench.yaml) and its recipe file,
+  [`terminal_bench.recipe.yaml`](examples/terminal_bench/terminal_bench.recipe.yaml).
 
 ## Results
 

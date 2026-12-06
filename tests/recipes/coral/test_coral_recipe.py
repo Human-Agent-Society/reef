@@ -9,10 +9,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-import yaml
 
 reef_recipe = pytest.importorskip("reef.recipe.base", reason="requires a reef checkout")
 
+from tests.support.config_helpers import example_sections
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
 from reef.recipe.config import stage_config_in_pipeline
@@ -68,7 +68,8 @@ def test_example_pipeline_section_builds_the_coral_stages():
     from recipes.beta.coral.jobs import CoralJobData
     from recipes.beta.coral.samples import CoralGrouping, CoralSamples
 
-    deployment = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    # The deployment file and its recipe file, recipe.yaml.
+    deployment = example_sections(EXAMPLE)
     stages = stage_config_in_pipeline(deployment)["pipeline"]
     pipeline = TrainingPipeline.of(coral_recipe({"pipeline": stages}).stages(), PipelineContext("coral-demo"))
 

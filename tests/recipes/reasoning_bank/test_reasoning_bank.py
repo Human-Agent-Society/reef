@@ -33,7 +33,8 @@ from reef.train.harness_backend import HarnessJob, Workspace
 from reef.train.harness_backend.workspace import JobOutput
 
 PI = get_adapter("pi")
-EXAMPLE = Path(__file__).resolve().parents[3] / "recipes" / "reasoning_bank" / "examples" / "serve.yaml"
+# The recipe file of the example deployment, which the clients' scenario mounts.
+EXAMPLE = Path(__file__).resolve().parents[3] / "recipes" / "reasoning_bank" / "examples" / "recipe.yaml"
 #: The pi seed with a skill of its own, which the method leaves as it is.
 SEED = PI_SEED.apply(TreePatch({"skills/review/SKILL.md": "Review the diff before you commit.\n"}))
 

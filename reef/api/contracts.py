@@ -100,7 +100,7 @@ SERVICES: tuple[ServiceContract, ...] = (
         recipe=(
             "The report type (``Recipe.report``), the class that makes the samples (``Recipe.samples``) with the "
             "task generator of a generated-task recipe, and the class that makes the data of a job (``Recipe.jobs``). "
-            "The deployment's activation rule decides whether a new version serves."
+            "The scenario's activation rule, from its recipe, decides whether a new version serves."
         ),
         lease="Needs the control lease. Standbys wait for it; an instance that loses it stops.",
         scaling=(

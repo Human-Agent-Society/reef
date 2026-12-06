@@ -12,7 +12,7 @@
 # left) and the discounted changes of the weeks after it, scaled against the
 # weeks before (harness/report.py). A global batch size of 8 trains about a week of decision turns per step
 # (the SAO example trains one rollout per step; the paper trains 128), and
-# recipe.samples.max-artifact-lag admits the turns of a week that earlier steps have aged.
+# recipe.yaml's recipe.samples.max-artifact-lag admits the turns of a week that earlier steps have aged.
 #
 # Context: a CEO-Bench week is one conversation whose tool outputs accumulate
 # until the agent calls next-week, and the agent reads the benchmark's docs
@@ -34,7 +34,8 @@
 # checkpoints every eighth commit, and a step trains 8 decision turns (the
 # harness reports only the turns that changed the company, a few per week),
 # so training keeps pace with the game (about a week of play per step). Paths are the
-# container's; run.sh mounts the model directory and the run directory.
+# container's; run.sh mounts the model directory and the run directory. Once the stack is healthy, run.sh mounts
+# recipe.yaml, the SAO recipe, on the rollout's scenario (reef scenario mount <scenario> recipe.yaml).
 
 reef:
   ready-timeout: 3600
@@ -66,16 +67,6 @@ inference:
       top_p: 0.95
       top_k: 20
       max_new_tokens: 16384
-recipe:
-  implementation: recipes.sao.recipe:SAORecipe
-  samples:
-    max-artifact-lag: 64
-  jobs:
-    # The fewest samples of one job: one optimizer step of Slime's global batch.
-    job-samples: ${training.config.global_batch_size}
-  algorithm:
-    length-adaptive-lambda: true
-    lambda-alpha: "1.5"
 training:
   backend: slime
   ready-timeout: 900

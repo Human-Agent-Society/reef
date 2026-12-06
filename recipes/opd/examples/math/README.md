@@ -20,6 +20,7 @@ run.sh                          starts the Reef stack and runs the campaign
 run.py                          samples, reports and evaluates against the live service
 prepare.py                      pins the datasets and writes the prompts and the evaluation set
 serve.yaml                      the stack: TP2 actor, four serving engines and the TP2 teacher engine on eight GPUs
+recipe.yaml                     the opd recipe, which run.sh mounts on the campaign's scenario
 results/                        the learning curve of the recorded run
 ```
 
@@ -86,7 +87,7 @@ recipes/opd/examples/math/run.sh
 ```
 
 `run.sh` mints the service token, starts `reef serve` with `serve.yaml`, waits
-for `/healthz` and runs the campaign, whose output goes to
+for `/healthz`, mounts `recipe.yaml` on the campaign's scenario and runs the campaign, whose output goes to
 `$OPD_RUN_DIR/results`. `OPD_DATA` names `prepare.py`'s output (default
 `/work/data`). `OPD_STEPS`, `OPD_EVAL_EVERY`, `OPD_EVAL_TOKENS` and
 `OPD_EVAL_REPEATS` change the schedule and budgets, and `REEF_PORT` and

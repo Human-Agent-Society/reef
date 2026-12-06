@@ -8,9 +8,8 @@ Usage:
 a config's components and assembles their processes. Run `reef serve --help` for
 config options; the configuration reference documents the layout.
 
-Named recipe YAML is deployment data, not library data: point
-``REEF_RECIPE_CONFIG_DIR`` at your own directory. ``reef scenario mount`` mounts
-a recipe file on a scenario of a running Reef.
+A deployment file holds no recipe: a scenario mounts its recipe. ``reef scenario
+mount`` mounts a recipe file on a scenario of a running Reef.
 """
 
 from __future__ import annotations

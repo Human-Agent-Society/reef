@@ -1,6 +1,6 @@
 """``reef scenario mount``: mount a recipe file on a scenario of a running Reef.
 
-A scenario mounts its recipe (RFC #1861). The command reads a recipe file, which
+A deployment file holds no recipe (RFC #1861); a scenario mounts its recipe. The command reads a recipe file, which
 holds the ``recipe`` section and, optionally, the ``activation`` and ``pipeline`` sections, as one recipe object
 (``recipe_object``). It sends the object to ``POST /reef/scenarios``, which creates the scenario when it does not
 exist and mounts the recipe on it (``reef.api.routes.scenarios``). Only the service token mounts a recipe.

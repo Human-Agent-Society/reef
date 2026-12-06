@@ -1,4 +1,5 @@
-# Four short rollouts and one optimizer step; synthetic smoke rewards, not an evaluation.
+# Four short rollouts and one optimizer step; synthetic smoke rewards, not an evaluation. smoke.py mounts the recipe
+# file beside it, recipe.yaml, on the scenario that it creates.
 reef:
   host: 127.0.0.1
   port: 8900
@@ -10,15 +11,6 @@ reef:
 inference:
   model-path: Qwen/Qwen3-8B
   timeout-s: 300
-recipe:
-  implementation: recipes.tttd.recipe:TTTDRecipe
-  # TTTD's step grid: one group of four rollouts.
-  samples:
-    groups-per-step: 1
-    rollouts-per-group: 4
-  jobs:
-    # One job is the whole grid, groups-per-step x rollouts-per-group samples: the same value as batch-size.
-    job-samples: 4
 training:
   backend: tinker
   ready-timeout: 1800

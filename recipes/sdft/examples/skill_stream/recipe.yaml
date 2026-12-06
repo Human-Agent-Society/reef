@@ -1,0 +1,24 @@
+# The sdft recipe of the skill stream's stack (serve.yaml beside this file). run.py mounts it on each stage's
+# scenario, <stream>-sdft-<task>, once the stack serves:
+#   reef scenario mount skill-stream-sdft-tooluse /workspace/Reef/recipes/sdft/examples/skill_stream/recipe.yaml \
+#     --url http://127.0.0.1:28902
+recipe:
+  implementation: recipes.sdft.recipe:SDFTRecipe
+  # The teacher's window. The stage is on-policy: a sample of an artifact that no longer serves does not train.
+  samples:
+    max-teacher-tokens: 8192         # the trainer's seq-length; a longer teacher sequence does not train
+  jobs:
+    # The fewest samples of one job: one optimizer step of Slime's global batch, training.config.global_batch_size.
+    job-samples: 32
+  # The sdft algorithm: the backend's distillation loss over the self-teacher's whole distributions.
+  algorithm:
+    teacher: "self"
+    divergence: "forward"
+    importance-sampling-cap: "2.0"
+    skip-response-tokens: "3"
+    # The teacher is a frozen copy of the stage's initial weights. A teacher
+    # that follows the policy (the reference's ref_model_mixup_alpha, 0.02 in
+    # these runs) drifts with it: in both runs that used it Tool Use collapsed
+    # after step 170 (66% to 23% by step 252) while the loss stayed small and
+    # the responses grew longer.
+    teacher-update-rate: "0"

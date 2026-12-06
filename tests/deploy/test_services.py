@@ -153,7 +153,7 @@ def test_the_training_service_runs_queued_jobs_without_opening_scenario_stores(
     backend.register(Artifact.local(root), metadata={})
     component = StubTrainingComponent(tmp_path / "checkpoints")
     deployment = (Recipe(), LiveObjects(training_component=component, training_facts=StubFacts(component)))
-    monkeypatch.setattr(assembly, "_load_deployment", lambda selected, settings, environ, runs_training: deployment)
+    monkeypatch.setattr(service_apps, "load_deployment", lambda settings, environ, runs_training: deployment)
     trajectory = policy_trajectory("sample", (1, 2), (1,), (-0.1,), 1.0, artifact_id="v1")
     coordination = assembly.open_service_coordination(config)
     view = JobQueueComponent(StubFacts(component), coordination.work_queue)
@@ -199,7 +199,7 @@ def test_a_training_worker_start_failure_closes_its_component_and_queue(
     component = StubTrainingComponent()
     deployment = (Recipe(), LiveObjects(training_component=component, training_facts=StubFacts(component)))
     coordination = memory_coordination()
-    monkeypatch.setattr(assembly, "_load_deployment", lambda selected, settings, environ, runs_training: deployment)
+    monkeypatch.setattr(service_apps, "load_deployment", lambda settings, environ, runs_training: deployment)
     monkeypatch.setattr(service_apps, "open_service_coordination", lambda settings: coordination)
     threads: list[Thread | None] = []
     start = TrainingJobWorker.start
@@ -230,16 +230,22 @@ def test_a_training_worker_start_failure_closes_its_component_and_queue(
 def test_the_training_service_keeps_composite_harness_evaluation_on_the_served_endpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = replace(settings(tmp_path), served_url="http://reef-inference:8000")
-    # The training service builds the harness training component from the recipe's settings, after the live
+    # The deployment declares weights (a training backend) and a harness (a harness section).
+    config = replace(
+        settings(tmp_path),
+        served_url="http://reef-inference:8000",
+        training_backend="tests.support.training_deployment:LocalDeployment",
+        harness_settings={},
+    )
+    # The training service builds the harness training component from the harness section, after the live
     # objects have the served endpoint.
     harness = load_recipe(HarnessEvolutionRecipe, evolution_config(state_dir=str(tmp_path / "harness")), {})
-    # The deployment also declares weights, which no job trains: each component keeps its own directory.
+    # No job trains the weights: each component keeps its own directory.
     deployment = (
         CompositeRecipe(components={"harness": harness, "weights": Recipe()}),
         LiveObjects(runtime=runtime(), training_facts=DeclaredFacts(name="weights")),
     )
-    monkeypatch.setattr(assembly, "_load_deployment", lambda selected, settings, environ, runs_training: deployment)
+    monkeypatch.setattr(service_apps, "load_deployment", lambda settings, environ, runs_training: deployment)
     bindings = []
     start = TrainingJobWorker.start
 
@@ -440,16 +446,16 @@ def test_the_inference_service_alone_answers_the_model_routes_of_a_split_deploym
     asyncio.run(run())
 
 
-def weight_settings(
-    tmp_path: Path, training: dict, inference: dict | None = None, *, recipe: str = "recipes.sao.recipe:SAORecipe"
-) -> ServiceSettings:
-    """The settings of a deployment that trains the weights of ``recipe``, SAO by default, on the ``training``
-    section's backend, with its stores under ``tmp_path``."""
+#: The recipe that the scenarios of a weight deployment mount: SAO, with jobs of one sample.
+SAO_RECIPE = {"implementation": "recipes.sao.recipe:SAORecipe", "jobs": {"job-samples": 1}}
+
+
+def weight_settings(tmp_path: Path, training: dict, inference: dict | None = None) -> ServiceSettings:
+    """The settings of a deployment that trains weights on the ``training`` section's backend, with its stores
+    under ``tmp_path``."""
     raw = {
-        "recipe": {"implementation": recipe},
         "inference": {"model-path": "/models/test", **(inference or {})},
         "training": training,
-        "pipeline": {"jobs": {"config": {"job_samples": 1}}},
     }
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     stores = settings(tmp_path)
@@ -487,7 +493,7 @@ def test_control_of_a_split_deployment_serves_its_routes_without_a_training_comp
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
-            created = await client.post("/reef/scenarios", headers=auth, json={"name": "math"})
+            created = await client.post("/reef/scenarios", headers=auth, json={"name": "math", "recipe": SAO_RECIPE})
             assert created.status == 201, await created.text()
             # The root holds the default start that the facts write, and the trainer's start names that root.
             scenario = get_dispatcher(app).get_or_create_scenario("math")
@@ -538,7 +544,7 @@ def test_the_inference_service_serves_an_activated_artifact_without_a_training_c
         control_runtime, inference_runtime = runtimes
         async with TestClient(TestServer(app)) as client:
             auth = {"Authorization": f"Bearer {TOKEN}"}
-            created = await asyncio.to_thread(control.get_or_create_scenario, "math")
+            created, _ = await asyncio.to_thread(control.create_scenario, "math", recipe=SAO_RECIPE)
             artifact_id = created.serving_artifact_id()
             deadline = asyncio.get_running_loop().time() + 20
             while True:
@@ -573,12 +579,14 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
         "num-gpus": 2,
         "remote": {"url": "https://gpu.example"},
     }
-    # SAO's algorithm has a Slime class only: Tinker cannot train it.
-    with pytest.raises(RecipeConfigError, match=r"SAORecipe cannot train on the tinker training backend"):
-        assembly.load_deployment(weight_settings(tmp_path, training, inference), {}, runs_training=False)
-    deployment = weight_settings(tmp_path, training, inference, recipe="recipes.tttd.recipe:TTTDRecipe")
+    deployment = weight_settings(tmp_path, training, inference)
     _, live = assembly.load_deployment(deployment, {}, runs_training=False)
     try:
+        # SAO's algorithm has a Slime class only: Tinker cannot train it. TTTD's can.
+        recipes = assembly.DeploymentRecipes(deployment, {})
+        with pytest.raises(RecipeConfigError, match=r"SAORecipe cannot train on the tinker training backend"):
+            check_recipe_objects(recipes.load(SAO_RECIPE), live)
+        check_recipe_objects(recipes.load({"implementation": "recipes.tttd.recipe:TTTDRecipe"}), live)
         assert built == [] and live.training_component is None
         assert isinstance(live.training_facts, TinkerFacts)
         # Tinker's snapshots hold no weight files, so the engines load what the deployment's weights plugin fetches.

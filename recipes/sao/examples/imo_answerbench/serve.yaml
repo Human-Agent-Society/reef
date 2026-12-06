@@ -3,7 +3,7 @@
 # SAO (Single-Rollout Asynchronous Optimization, arXiv:2607.07508) samples one
 # rollout per prompt with no comparison group, and trains on the global batch
 # size of them per optimizer step (the paper: 128). This smoke config sets
-# global_batch_size 1 and job-samples to match, so Reef submits a training job
+# global_batch_size 1 and recipe.yaml's job-samples to match, so Reef submits a training job
 # as soon as one rollout is scored. That is a different estimator from the
 # paper's, and it is only here so the loop is visible end to end on two GPUs. The value model
 # computes advantages in-backend via skip-observation GAE, so reef ships no
@@ -20,7 +20,8 @@
 # models have no QKV bias, so pointing model_path at one while these flags
 # stay fails the HF-to-Megatron load.
 #
-# Started by run.sh; state under ./work.
+# Started by run.sh; state under ./work. run.sh then mounts recipe.yaml, the SAO recipe, on the drivers' scenario
+# (reef scenario mount sao-smoke recipe.yaml).
 
 reef:
   host: 127.0.0.1
@@ -35,16 +36,6 @@ inference:
   options:
     router-port: "30000"
   model-path: ~/models/Qwen2.5-1.5B-Instruct
-recipe:
-  implementation: recipes.sao.recipe:SAORecipe
-  samples:
-    max-artifact-lag: 18
-  jobs:
-    # The fewest samples of one job: one optimizer step of Slime's global batch.
-    job-samples: ${training.config.global_batch_size}
-  algorithm:
-    length-adaptive-lambda: true
-    lambda-alpha: "1.5"
 training:
   backend: slime
   ready-timeout: 900

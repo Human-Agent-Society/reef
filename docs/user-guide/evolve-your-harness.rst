@@ -354,11 +354,11 @@ of a pi agent, ``rules.md``. It needs no GPU. It needs:
 - network access to Hugging Face, where the driver loads the AIME problems.
 
 The driver, `run.py <../../recipes/gepa/examples/aime/run.py>`__, takes the place of ``reef serve``. It loads the
-deployment file and starts a Reef server in its own process. The driver is also the client: it runs each minibatch
+deployment file and the recipe file, and starts a Reef server in its own process. The driver is also the client: it runs each minibatch
 as pi runs through that server, and reports each score.
 
-The deployment file (`gepa.yaml <../../recipes/gepa/examples/aime/gepa.yaml>`__) selects the recipe. The recipe
-class names the method, the jobs class and the policy:
+The recipe file (`gepa.recipe.yaml <../../recipes/gepa/examples/aime/gepa.recipe.yaml>`__) selects the recipe. The
+recipe class names the method, the jobs class and the policy:
 
 .. code:: yaml
 
@@ -384,7 +384,7 @@ The file gives the settings of the method under ``recipe.config.evolution.method
 file: the driver fills it with the 45 validation problems.
 
 Check the setup first. The dry run checks the pi version and the pinned problems, loads the recipe from the
-deployment file, and prints its plan as JSON. It calls no model:
+recipe file, and prints its plan as JSON. It calls no model:
 
 .. code:: bash
 

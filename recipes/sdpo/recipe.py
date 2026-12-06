@@ -62,5 +62,5 @@ class SDPORecipe(WeightTrainingRecipe):
     # weight to the GPU workers. Its worker module holds the self-teacher's pass before the step, and the loss
     # of the step: a Jensen-Shannon divergence on the student's top-K ids.
     algorithm = SdpoAlgorithm
-    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
     evaluation = AlwaysActivate

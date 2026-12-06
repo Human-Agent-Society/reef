@@ -318,6 +318,47 @@ Request providers and engines that serve trained weights.
    ``inference.remote.shared-filesystem`` : boolean : false
        Whether the components see the control plane's files at the same paths. A full-weight load then sends the path instead of uploading the files; each component must run with --shared-filesystem. reef serve sets it for the component that it starts on its own host.
 
+**inference.runtime.** With ``inference.runtime.type: inference_proxy``.
+
+.. container:: config
+
+   ``inference.runtime.base-url`` : string : empty
+       Inference provider base URL.
+
+   ``inference.runtime.api`` : string : openai
+       Provider API format.
+
+   ``inference.runtime.api-key`` : string : unset
+       Provider credential.
+
+   ``inference.runtime.api-key-env`` : string : unset
+       Environment variable containing the provider credential.
+
+   ``inference.runtime.timeout-s`` : number : 300
+       Inference request timeout in seconds.
+
+**inference.runtime.** With ``inference.runtime.type: tinker``.
+
+.. container:: config
+
+   ``inference.runtime.api-key`` : string : unset
+       Tinker API key; prefer api_key_env.
+
+   ``inference.runtime.api-key-env`` : string : TINKER_API_KEY
+       Environment variable holding the Tinker API key.
+
+   ``inference.runtime.project-id`` : string : unset
+       Optional Tinker project ID.
+
+   ``inference.runtime.base-url`` : string : unset
+       Base URL of the Tinker-compatible service; unset is Thinking Machines' hosted Tinker.
+
+   ``inference.runtime.timeout-s`` : number : 300
+       Sampling request timeout in seconds.
+
+   ``inference.runtime.parameterization`` : string : lora
+       lora: each snapshot is a LoRA's manifest; full: Spindle's full-parameter snapshots.
+
 Training
 --------
 
@@ -332,7 +373,7 @@ Training backend and teacher engine.
        Ray namespace of the training component.
 
    ``training.backend`` : string : unset
-       Managed weight-training backend: slime, tinker, spindle_full, an installed reef.training_backends entry-point name, or the package.module:ClassName of a TrainingDeployment class. Default: slime.
+       The weight-training backend: slime, tinker, spindle_full, an installed reef.training_backends entry-point name, or the package.module:ClassName of a TrainingDeployment class. Unset, the deployment trains no weights.
 
    ``training.ready-timeout`` : integer : 3600
        Startup deadline in seconds of the inference component and the teacher engine; a positive integer. With Slime or serving engines, reef.ready-timeout is at least this value.
@@ -447,7 +488,7 @@ Recipe selection, artifact activation and pipeline stages.
 .. container:: config
 
    ``recipe.implementation`` : string : recipe
-       Recipe of the deployment: recipe (records only), a package.module:ClassName, or the name of a YAML preset under REEF_RECIPE_CONFIG_DIR.
+       The recipe of a recipe object that a scenario mounts: recipe (records only) or a package.module:ClassName. A deployment file holds no recipe, so its value is recipe.
 
    ``recipe.algorithm`` : object : {}
        Options of the recipe's algorithm, by name. The recipe puts them in the parameters of each job that trains its algorithm, as algorithm_options. On Slime, each option is the flag <loss_family>-<name> of the job's loss family. Other backends refuse a job with algorithm options.
@@ -470,47 +511,6 @@ Recipe selection, artifact activation and pipeline stages.
 
    ``recipe.config.job-parameters`` : object : unset
        Job parameters that the recipe sends with every job, over its default parameters; the training component refuses a parameter it does not take.
-
-**recipe.runtime.** With ``recipe.runtime.type: inference_proxy``.
-
-.. container:: config
-
-   ``recipe.runtime.base-url`` : string : empty
-       Inference provider base URL.
-
-   ``recipe.runtime.api`` : string : openai
-       Provider API format.
-
-   ``recipe.runtime.api-key`` : string : unset
-       Provider credential.
-
-   ``recipe.runtime.api-key-env`` : string : unset
-       Environment variable containing the provider credential.
-
-   ``recipe.runtime.timeout-s`` : number : 300
-       Inference request timeout in seconds.
-
-**recipe.runtime.** With ``recipe.runtime.type: tinker``.
-
-.. container:: config
-
-   ``recipe.runtime.api-key`` : string : unset
-       Tinker API key; prefer api_key_env.
-
-   ``recipe.runtime.api-key-env`` : string : TINKER_API_KEY
-       Environment variable holding the Tinker API key.
-
-   ``recipe.runtime.project-id`` : string : unset
-       Optional Tinker project ID.
-
-   ``recipe.runtime.base-url`` : string : unset
-       Base URL of the Tinker-compatible service; unset is Thinking Machines' hosted Tinker.
-
-   ``recipe.runtime.timeout-s`` : number : 300
-       Sampling request timeout in seconds.
-
-   ``recipe.runtime.parameterization`` : string : lora
-       lora: each snapshot is a LoRA's manifest; full: Spindle's full-parameter snapshots.
 
 **recipe.jobs.** Every built-in jobs class that trains on records.
 
@@ -594,7 +594,7 @@ Recipe selection, artifact activation and pipeline stages.
        What the tasks are about; every generation request carries it. Required when rounds is above 0.
 
    ``recipe.samples.generator-url`` : string : empty
-       The URL of the generator process, ${endpoints.generator}. Required when rounds is above 0.
+       The URL of the generator process, such as http://127.0.0.1:8910. Required when rounds is above 0.
 
    ``recipe.samples.eval-fraction`` : number : 0
        The fraction of new source groups that go to the eval split, from 0 to 1.

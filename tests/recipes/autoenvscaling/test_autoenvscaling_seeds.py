@@ -13,7 +13,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-import yaml
 from tests.recipes.autoenvscaling.support import (
     NAMES,
     REQUEST,
@@ -35,6 +34,7 @@ from tests.recipes.autoenvscaling.support import (
     state,
     write_workspace_task,
 )
+from tests.support.config_helpers import mounted_deployment
 from tests.support.task_service_stubs import DOCUMENT, StandInGenerator
 
 from recipes.beta.autoenvscaling import (
@@ -73,7 +73,6 @@ from reef.config.parsing import service_config_from_mapping
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.tasks.split import TaskSplit, extend_split_by_source
-from reef.deploy.orchestrator import resolve_deployment_config
 from reef.execution.sandbox.process import ProcessOutcome
 from reef.samples.generated_tasks.generation import split_source_ids
 from reef.samples.generated_tasks.generator import HeldOutTask, RejectedTask, RolledOutTask
@@ -748,14 +747,12 @@ def test_the_seed_task_examples_build_claude_code_on_the_seeds_with_a_refusing_c
     }.items():
         monkeypatch.setenv(variable, value)
     example = Path(__file__).resolve().parents[3] / "recipes/beta/autoenvscaling/examples/tmax_seeds" / name
-    resolved, _ = resolve_deployment_config(yaml.safe_load(example.read_text()), None, example)
-    settings = service_config_from_mapping(resolved)
+    # The deployment with its recipe file mounted, as reef scenario mount mounts it.
+    settings = service_config_from_mapping(mounted_deployment(example))
     assert settings.recipe == "reef.recipe.generated_tasks:GeneratedTaskRecipe"
     section = settings.pipeline_settings["samples"]["config"]["generator"]
-    # reef serve publishes the generator's endpoint when it starts the services.
-    config = {**section["config"], "generator_url": "http://127.0.0.1:8910"}
     generator = AutoEnvScalingGenerator.from_config(
-        config, scenario="autoenvscaling", environ=os.environ, state=state(tmp_path)
+        section["config"], scenario="autoenvscaling", environ=os.environ, state=state(tmp_path)
     )
     assert isinstance(generator.designer, ClaudeCodeDesigner)
     assert generator.designer_concurrency == designer_concurrency

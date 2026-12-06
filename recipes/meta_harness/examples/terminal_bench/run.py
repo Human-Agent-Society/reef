@@ -44,10 +44,10 @@ DEFAULT_STEPS = 4
 
 
 def configuration(tasks: tuple[str, ...], repeats: int | None) -> dict[str, Any]:
-    """The deployment's recipe sections with the seed path, the selected tasks and the repeats filled in, and the
+    """The recipe file's sections with the seed path, the selected tasks and the repeats filled in, and the
     deployment's harness section under ``harness``."""
     config = load_config(HERE / "terminal_bench.yaml")
-    sections = recipe_config_from_file_layout(config)
+    sections = recipe_config_from_file_layout(load_config(HERE / "terminal_bench.recipe.yaml"))
     sections["harness"] = dict(config["harness"])
     evolution = sections["evolution"]
     evaluation = evolution["evaluation"]
