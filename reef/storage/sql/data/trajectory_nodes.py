@@ -135,6 +135,8 @@ class NewNode:
     key: CallKey
     shape: CallShape
     call_json: str
+    #: The ``agent_record_id`` of the node that the record says it follows (``declared_parent``), or None.
+    declared_parent: str | None = None
 
 
 def node_call_json(payload: Mapping[str, Any], shape: CallShape) -> str:
@@ -224,15 +226,16 @@ class TrajectoryNodes:
                     table.c.entry_count,
                     table.c.reply_count,
                     table.c.reply_sha256,
+                    table.c.agent_record_id,
                 ).where(
                     self.nodes.condition(),
                     table.c.scenario.in_({node.scenario for node in new_nodes}),
                     table.c.list_sha256.in_(batch),
                 )
             )
-            for scenario, list_sha256, sequence, count, reply_count, reply in rows:
+            for scenario, list_sha256, sequence, count, reply_count, reply, record_id in rows:
                 candidates.setdefault((scenario, list_sha256), []).append(
-                    ParentCandidate(int(sequence), int(count), int(reply_count), reply)
+                    ParentCandidate(int(sequence), int(count), int(reply_count), reply, record_id)
                 )
         return candidates
 
@@ -273,6 +276,7 @@ class TrajectoryNodes:
             parent = best_parent(
                 node.key,
                 (found for prefix in node.key.prefix_sha256 for found in candidates.get((node.scenario, prefix), ())),
+                node.declared_parent,
             )
             start = 0 if parent is None else parent.entry_count
             entries_json = canonical_json(atif_entries(node.payload, shape, start))
@@ -301,7 +305,13 @@ class TrajectoryNodes:
             if parent is not None:
                 children[parent.sequence] = children.get(parent.sequence, 0) + 1
             candidates.setdefault((node.scenario, node.key.list_sha256), []).append(
-                ParentCandidate(node.node_sequence, node.key.entry_count, node.key.reply_count, node.key.reply_sha256)
+                ParentCandidate(
+                    node.node_sequence,
+                    node.key.entry_count,
+                    node.key.reply_count,
+                    node.key.reply_sha256,
+                    node.agent_record_id,
+                )
             )
         connection.execute(table.insert().values(values))
         # A parent that is new in this call gets its children here too. Most parents have one child, so this is

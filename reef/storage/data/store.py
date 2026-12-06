@@ -34,7 +34,7 @@ from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTo
 from reef.core.job_data import JobData, Sample, TaskFiles
 from reef.core.plugins import Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType, stored_record_artifact_id
-from reef.core.trajectory.index import RecordLink, TrajectoryIndex
+from reef.core.trajectory.index import RecordLink, TrajectoryIndex, declared_parent
 from reef.core.values import canonical_json, require_integer
 from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference, task_partition
 from reef.storage.data.job_data import (
@@ -222,6 +222,13 @@ def sum_evaluation_calls(metadata: Iterable[Mapping[str, Any]]) -> dict[tuple[st
             (0 if found is None else found.completion_tokens) + (call.get("completion_tokens") or 0),
         )
     return summed
+
+
+def declared_item_id(payload: Mapping[str, Any], metadata: Mapping[str, Any]) -> str | None:
+    """The item ID of the record that a record item's call says it follows (``declared_parent``): the record of the
+    same origin scenario with that receipt, or None. A store links the call to it when the content continues it."""
+    parent = declared_parent(payload)
+    return None if parent is None else f"{metadata['origin']['scenario']}/{parent}"
 
 
 def record_link_scope(metadata: Mapping[str, Any]) -> str:
@@ -1478,7 +1485,8 @@ class MemoryDataStore(DataStore):
                         payload=content["payload"],
                         agent_record_id=item.item_id,
                         artifact_id=stored_record_artifact_id(content, content["payload"]),
-                    )
+                    ),
+                    named_parent=declared_item_id(content["payload"], metadata),
                 )
             result.append(replace(created, inserted=True))
         return tuple(item_snapshot(item, content=False) for item in result)
