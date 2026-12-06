@@ -596,7 +596,7 @@ fields of the dataclass that the factory's ``config_type`` returns, with a hyphe
 - No test of CI trains on a GPU or calls the Tinker service. The TTT-Discover recipe states that its Tinker backend
   has no measured results.
 - An algorithm with its own loss needs one class for each backend
-  (`Write a recipe <../reference/recipe-classes.rst#algorithm>`__). The built-in ``sft`` algorithm has a class for
+  (`Recipe classes <../reference/recipe-classes.rst#algorithm>`__). The built-in ``sft`` algorithm has a class for
   Slime and a class for Tinker only.
 
 Activation rule
@@ -637,11 +637,17 @@ are in `reef/evaluation/activation.py <../../reef/evaluation/activation.py>`__).
      - The rule
 
 **Setting.** The ``activation`` section of the recipe file, ``recipe.yaml``, for every scenario that mounts it
-(`The activation section <../reference/configuration-recipe.rst#the-activation-section>`__). Without it, the weight
-recipe's ``evaluation`` class decides (`Recipe classes <../reference/recipe-classes.rst#evaluation>`__); the default
-is ``always``. An activation rule is an ``Evaluation`` that a recipe file names with a config, so the section
-replaces that class. For one recipe's own decision, write a plain ``Evaluation`` instead
-(`Write a recipe <write-a-recipe.rst#the-evaluation>`__). This block is from
+(`The activation section <../reference/configuration-recipe.rst#the-activation-section>`__). For a weight recipe,
+the rule that decides is, in order (`Who decides <write-a-recipe.rst#who-decides>`__):
+
+#. the scenario's own ``activation`` setting, a built-in rule (below);
+#. else the recipe file's ``activation`` section;
+#. else the recipe class's ``evaluation`` (`Recipe classes <../reference/recipe-classes.rst#evaluation>`__). Its
+   default is ``always``.
+
+An activation rule is an ``Evaluation`` that can take a config. A recipe class builds its ``evaluation`` without
+config, so a rule that needs config, such as ``evaluated``, goes in the recipe file's section. For one recipe's own
+decision, write a plain ``Evaluation`` instead (`Write a recipe <write-a-recipe.rst#the-evaluation>`__). This block is from
 `recipe-demo.yaml <../../recipes/beta/reefine/examples/configs/recipe-demo.yaml>`__:
 
 .. code:: yaml

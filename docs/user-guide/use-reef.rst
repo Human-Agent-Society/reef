@@ -11,6 +11,10 @@ How the loop runs
 .. figure:: ../assets/reef-loop-light.svg
    :alt: One model call and its report through Reef. The agent calls the model, and inference answers, stores the call and returns its receipt. The agent reports on the run. Control checks the report and queues the work, samples makes samples, control makes a job, training trains it, and control commits the new version. With the activation rule evaluated, evaluation scores the version on tasks. Control activates the version by the activation rule, and inference serves it.
 
+Reef runs as a few services, each with one kind of work (`Services <../reference/services.rst>`__). This page names
+four: **inference** answers model calls, **control** checks reports and decides the next work, **samples** makes
+training data, and **training** trains.
+
 Your agent calls the model through Reef's inference service, which answers and stores the call. When a run ends, your
 agent sends a report: how good the run was. Control checks the report and queues the next piece of work. The samples
 service turns the report into training data. When enough data waits, control makes a training job, and the training
@@ -171,7 +175,8 @@ Run the client in the second terminal (on Tinker, with the environment active):
    export REEF_TOKEN=reef-local
    python recipes/minimal/examples/client.py
 
-On two GPUs it takes about five minutes. You should see four passed runs, the new version, and an answer from it:
+On two GPUs it takes about five minutes. On Tinker, the time depends on the Tinker service, and we have not
+measured it. You should see four passed runs, the new version, and an answer from it:
 
 .. code:: text
 
@@ -260,7 +265,8 @@ The model is in the deployment file. Change these lines together:
      - ``inference.model-path``
      - The directory of a Hugging Face model on this host
    * - Slime
-     - ``training.options``, the block below ``architecture flags``
+     - The lines of ``training.options`` below the comment ``# Qwen2.5 architecture flags beyond the sizes that Reef
+       reads from the model's config.``
      - The model's architecture flags and ``padded-vocab-size``
    * - Slime
      - ``inference.num-gpus``; ``actor-num-gpus-per-node`` and ``num-gpus-per-node`` of ``training.options``

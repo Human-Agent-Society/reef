@@ -66,7 +66,8 @@ A client can also send the recipe object itself, as ``recipe`` in ``POST /reef/s
 .../update <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__. A recipe object is a JSON object with
 these keys:
 
-- ``implementation`` (required): ``recipe`` or a ``package.module:ClassName``, as in the ``recipe`` section.
+- ``implementation`` (required): ``recipe``, the record-only recipe, or a ``package.module:ClassName``, as in the
+  ``recipe`` section.
 - ``config``, ``samples``, ``jobs``, ``algorithm`` and ``report``: as in the ``recipe`` section.
 - ``pipeline`` and ``activation``: as the sections of those names.
 
@@ -165,7 +166,8 @@ Choose the implementation
 
 ``recipe.implementation`` takes one of two values:
 
-- ``recipe`` records requests and reports without training. A scenario that mounts no recipe does the same.
+- ``recipe``: the record-only recipe. It records requests and reports, and trains nothing. A scenario that mounts no
+  recipe does the same. The value is the word ``recipe``; it names no class.
 - A class, such as ``my_pkg.method:MyRecipe``. Reef loads it from an installed package, or from the ``recipes``
   package at the project root above the deployment file: the nearest directory with a ``pyproject.toml``, such as a
   Reef source checkout. Existing ``PYTHONPATH`` entries take priority.
@@ -292,9 +294,11 @@ The rules:
 The config keys use underscores.
 
 A rule that reads scores waits for an evaluation of each new artifact: ``evaluated``, or an ``Evaluation`` whose
-``sides`` is ``("candidate",)``. The scenario setting ``artifact_evaluation`` runs that evaluation, on the
-scenario's evaluation tasks. It takes the keys of an `evaluation request
-<http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__ without ``artifact_id``:
+``sides`` is ``("candidate",)``. The scenario setting ``artifact_evaluation`` runs that evaluation, on the Harbor
+tasks of the scenario's ``eval`` split, which you upload (`Serve only evaluated versions
+<../user-guide/operate.rst#serve-only-evaluated-versions>`__). It takes the keys of an `evaluation request
+<http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__ without ``artifact_id``; ``harness`` is the
+agent that runs each task:
 
 .. code:: bash
 

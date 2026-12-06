@@ -63,8 +63,8 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     files: [
       "getting-started/intro.rst",
       "getting-started/quickstart.rst",
-      "getting-started/installation.rst",
       "getting-started/concepts.rst",
+      "getting-started/installation.rst",
     ],
   },
   {

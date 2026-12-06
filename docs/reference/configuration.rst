@@ -27,8 +27,9 @@ Set the token and your provider key, and start Reef:
    export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...
    reef serve -c serve.yaml
 
-A file reads an environment variable only through ``${VAR}``. Without ``reef.token`` or ``reef.tokens``, a Reef on
-``127.0.0.1`` takes requests without a token, even when ``REEF_TOKEN`` is set.
+A file reads an environment variable only through ``${VAR}``. So with a file that has no ``reef.token`` or
+``reef.tokens``, a Reef on ``127.0.0.1`` takes requests without a token, even when ``REEF_TOKEN`` is set. Without a
+file, Reef reads ``REEF_TOKEN`` (`How Reef reads values`_).
 
 Without a file, ``reef serve --model openai/gpt-4o-mini`` starts the same server
 (`Quickstart <../getting-started/quickstart.rst>`__).
@@ -107,6 +108,9 @@ Reef takes each value from the first source that sets it:
 The environment fallbacks apply only when Reef starts without a file (no ``-c``). Then Reef reads
 ``REEF_UPSTREAM_URL``, ``REEF_UPSTREAM_MODEL``, ``REEF_UPSTREAM_API_KEY`` and ``REEF_TOKEN``. With a file, name each
 variable in the file with ``${VAR}``.
+
+One flag is the exception: ``--model openai/<model>`` always reads ``REEF_UPSTREAM_API_KEY``, also with a file. It
+fails when the variable is empty, unless ``--inference.upstream-api-key`` gives the key.
 
 Rules for values:
 

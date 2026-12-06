@@ -133,6 +133,9 @@ that report. ``context`` holds the report and the model calls of the runs that i
 - ``context.parsed_report`` is the report, parsed with your report class. ``context.score`` is its score.
 - ``context.inferences`` holds every model call of those runs, oldest first. In each call, ``payload["messages"]``
   is the request and ``payload["response"]`` is the model's answer.
+- ``context.ends`` holds the last call of each run. For a run of several calls, its request holds the whole run.
+
+The other members of ``context`` are in `Recipe classes <../reference/recipe-classes.rst#samples>`__.
 
 ``make_sample`` returns one ``Sample``: one piece of training data. For a report that should not train, it returns
 ``SkippedReport(reason)``. The base class ``ReportSamples`` already returns a useful sample: the run's calls as one
@@ -175,7 +178,10 @@ A run below ``min_score`` trains nothing, and every other run becomes one trajec
 
 To give a class a setting:
 
-#. Declare a frozen dataclass that subclasses ``PluginSettings``.
+#. Declare a frozen dataclass that subclasses the settings of the base class: ``PluginSettings`` for a samples
+   class, ``JobsSettings`` (``from reef.train.jobs import JobsSettings``) for a jobs class. ``JobsSettings``
+   holds ``job-samples`` and ``buffer-size``: a jobs class whose settings subclass only ``PluginSettings`` fails on
+   ``recipe.jobs.job-samples`` as an unknown field.
 #. Give each field a default and a help text with ``config_option(default, help=...)``.
 #. Name the dataclass in the class attribute ``settings_type``. The class reads the values in ``self.settings``.
 
@@ -195,8 +201,9 @@ each job its ID. A job that control starts when enough samples wait has the ID `
 the number counts the jobs of the scenario. A job that a training request starts has the ID
 ``<scenario>:request:<request id>``. The training service and the job's records use this ID.
 
-A recipe that must arrange the samples of a job names a ``Jobs`` class (``from reef.train.jobs import Jobs``) in the
-attribute ``jobs``. Its ``make_job_data(samples, data_id)`` gets the waiting samples, oldest first, and the ID that
+A recipe that must arrange the samples of a job names a jobs class in the attribute ``jobs``: a subclass of ``Jobs``
+(``from reef.train.jobs import Jobs``). By convention its name ends in ``JobData``, such as ``SAOJobData``; the
+value that it returns is a ``JobData``. Its ``make_job_data(samples, data_id)`` gets the waiting samples, oldest first, and the ID that
 control chose. It returns a ``JobData`` with that same ID and the samples in the order to train them. For example,
 TTT-Discover arranges one step as groups of rollouts (`jobs.py <../../recipes/tttd/jobs.py>`__), and GEPA makes each
 job one minibatch (`jobs.py <../../recipes/gepa/jobs.py>`__).
@@ -277,8 +284,8 @@ A Tinker algorithm gives its loss in another form, so a recipe that supports bot
 The evaluation
 --------------
 
-Each job makes a new version of the model. The recipe's ``evaluation`` class decides whether the version serves.
-It subclasses ``Evaluation`` (``from reef.core.evaluation import Evaluation, VersionScores``) and has two members:
+Each job makes a new version of the model. The recipe's ``evaluation`` class decides whether the version serves,
+unless a rule replaces it (`Who decides`_). It subclasses ``Evaluation`` (``from reef.core.evaluation import Evaluation, VersionScores``) and has two members:
 
 - ``sides``: which scores the decision reads. ``()`` reads none, and ``("candidate",)``, the default, reads the
   scores of the new version.
@@ -299,9 +306,14 @@ It subclasses ``Evaluation`` (``from reef.core.evaluation import Evaluation, Ver
      - When an evaluation of the new version finishes
      - The score of each run of the evaluation tasks
 
-The evaluation tasks are the scenario's ``artifact_evaluation`` setting. Without it no evaluation runs, and a class
-that reads scores never lets a version serve. Set it on the scenario, for example with Terminus 2 as the agent and
-two runs of each evaluation task:
+The evaluation of a new version runs the tasks of the scenario's ``eval`` split
+(`HTTP API: evaluation <../reference/http-api-evaluation.rst>`__). Import them first:
+`upload the task directories <../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-tasks>`__ with
+an ``eval`` assignment.
+
+The scenario's ``artifact_evaluation`` setting sets how to run the tasks: the agent, the runs of each task, and
+optionally a subset of the tasks. Without it, no evaluation runs, and a class that reads scores never lets a version
+serve. Set it on the scenario, for example with Terminus 2 as the agent and two runs of each task:
 
 .. code:: bash
 
@@ -314,7 +326,7 @@ The keys of ``artifact_evaluation`` are those of an evaluation request without `
 
 ``minimal`` uses ``AlwaysActivate``. It reads no scores and accepts every version, so each new version serves at
 once. A recipe that wants a minimum quality reads the scores of the new version. This class accepts a version whose
-mean score is at least a half (`test_recipe_declaration.py <../../tests/recipe/test_recipe_declaration.py>`__):
+mean score is at least a half (`test_evaluation.py <../../tests/recipes/minimal/test_evaluation.py>`__):
 
 .. code:: python
 
@@ -327,17 +339,31 @@ mean score is at least a half (`test_recipe_declaration.py <../../tests/recipe/t
        def accepts(self, scores: VersionScores) -> bool:
            return scores.mean_score is not None and scores.mean_score >= 0.5
 
-A version that is not accepted is stored, and does not serve.
+A version that is not accepted is stored, and does not serve. A weight recipe cannot compare the new version with
+the current one: Reef scores only the new version, and a weight recipe whose class names the side ``current`` fails
+when Python defines the class (``TypeError``).
 
-``AlwaysActivate`` is an activation rule. An activation rule (``ActivationRule``) is an ``Evaluation`` that a recipe
-file can name with a config. Reef has three: ``always``, ``never`` and ``evaluated``. The recipe file's
-``activation`` section, or a scenario's ``activation`` setting, replaces the recipe's ``evaluation`` class
-(`The activation section <../reference/configuration-recipe.rst#the-activation-section>`__).
+Who decides
+~~~~~~~~~~~
 
-For your recipe's own decision, write an ``Evaluation``: ``sides`` and ``accepts``. Write an ``ActivationRule``,
-with ``activates`` and ``activates_evaluated``, only for a rule that recipe files name with a config
-(`Activation rule <production-interfaces.rst#activation-rule>`__). The other classes that Reef has, and how to
-compare the new version with the current one, are in `Recipe classes <../reference/recipe-classes.rst#evaluation>`__.
+For a weight recipe, the recipe class's ``evaluation`` decides, unless a rule replaces it:
+
+#. A scenario's ``activation`` setting, a built-in rule (`Scenario updates
+   <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__), replaces everything below it.
+#. Else the recipe file's ``activation`` section, a rule with its config
+   (`The activation section <../reference/configuration-recipe.rst#the-activation-section>`__), replaces the class.
+#. Else the recipe class's ``evaluation`` decides.
+
+An activation rule (``ActivationRule``) is an ``Evaluation`` that can take a config. Reef has three: ``always``
+(``AlwaysActivate``), ``never`` (``NeverActivate``) and ``evaluated`` (``EvaluatedActivation``). The recipe class
+builds its ``evaluation`` without config, so it can name ``AlwaysActivate`` or ``NeverActivate``, but not
+``EvaluatedActivation``: that rule needs ``min_mean_score``, and the recipe fails to load. Name ``evaluated`` in the
+recipe file's ``activation`` section instead.
+
+For your recipe's own decision, write an ``Evaluation``: ``sides`` and ``accepts``. Write an ``ActivationRule``, with
+``activates`` and ``activates_evaluated``, only for a rule that recipe files name with a config
+(`Activation rule <production-interfaces.rst#activation-rule>`__). The other classes that Reef has are in
+`Recipe classes <../reference/recipe-classes.rst#evaluation>`__.
 
 Write the test
 --------------
@@ -355,7 +381,10 @@ server, no GPU and no model:
 - ``prepare(job)`` returns the result of the algorithm's ``prepare_job`` for that job.
 
 This test of ``minimal`` sends five runs, of which four pass, and checks that they make one job. Save a test of
-your recipe as ``tests/recipes/<name>/test_recipe.py``, beside an empty ``__init__.py``:
+your recipe as ``tests/recipes/<name>/test_recipe.py``, beside an empty ``__init__.py``. Copy minimal's
+``examples/`` to ``recipes/<name>/examples/`` and change its recipe files to name your recipe class. Then point
+``EXAMPLE`` at ``recipes/<name>/examples/tinker``: as shown, the test checks ``minimal``, and it passes whatever your
+recipe does.
 
 .. code:: python
 
@@ -398,7 +427,25 @@ your recipe as ``tests/recipes/<name>/test_recipe.py``, beside an empty ``__init
        with pytest.raises(ReportValidationError, match="score is required"):
            pipeline.report([receipt])
 
-Run it from the root of the checkout:
+``OfflinePipeline`` never asks the evaluation class. Test it on its own: build the ``VersionScores`` that Reef
+gives it, and call ``accepts`` (`test_evaluation.py <../../tests/recipes/minimal/test_evaluation.py>`__):
+
+.. code:: python
+
+   @pytest.mark.unit
+   def test_a_version_serves_when_its_mean_score_is_at_least_a_half():
+       # Two evaluation tasks with two runs each: the scores are given task by task.
+       tasks = ["add", "subtract"]
+       three_of_four = [RolloutScore.scored(value) for value in (1.0, 0.0, 1.0, 1.0)]
+       one_of_four = [RolloutScore.scored(value) for value in (0.0, 0.0, 1.0, 0.0)]
+       assert PassingVersions().accepts(VersionScores(candidate=RolloutScores.by_task(tasks, three_of_four)))
+       assert not PassingVersions().accepts(VersionScores(candidate=RolloutScores.by_task(tasks, one_of_four)))
+       # A run that the sandbox could not run has no score. When no run has a score, the mean is None.
+       no_run = [RolloutScore.failed()] * 4
+       assert not PassingVersions().accepts(VersionScores(candidate=RolloutScores.by_task(tasks, no_run)))
+
+The test imports ``Evaluation``, ``RolloutScore``, ``RolloutScores`` and ``VersionScores`` from
+``reef.core.evaluation``. Run the tests from the root of the checkout:
 
 .. code:: bash
 
@@ -427,8 +474,9 @@ class and sets the settings of its classes (`recipe.yaml <../../recipes/minimal/
 
 - ``recipe.samples`` fills the settings of the samples class: ``min-score`` becomes ``min_score`` of
   ``PassedRunsSettings``. The recipe file writes keys with hyphens.
-- ``recipe.jobs.job-samples`` is the number of samples of one job. On Slime, one job is one optimizer step, so set
-  the deployment's ``training.options.global-batch-size`` to the same number.
+- ``recipe.jobs.job-samples`` is the number of samples of one job. On Slime, one job is one optimizer step, so the
+  deployment's batch size must be the same number. In the example's ``serve.yaml``, edit
+  ``training.config.global_batch_size``: ``training.options.global-batch-size`` reads it.
 
 `The recipe file <../reference/configuration-recipe.rst>`__ lists every section. Mount the file on a scenario of a
 running deployment:
@@ -520,7 +568,7 @@ same classes fill the same steps. Two of them work differently:
 - The algorithm is a ``HarnessAlgorithm``. Its ``run(job)`` gets a workspace with a copy of the tree that serves
   (``harness/``) and the traces of the job (``material/``). It edits the tree in place.
 - The evaluation runs inside the same training job, right after ``run``. An accepted tree becomes the new version, and
-  one that is not accepted is dropped.
+  one that is not accepted is dropped. The activation rule then decides whether the new version serves.
 
 The base recipe already names a report class and a samples class: each reported run becomes one trace, and one trace
 starts one job. So a harness recipe often writes only its algorithm. `Evolve a harness

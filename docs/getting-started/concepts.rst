@@ -76,7 +76,8 @@ The smallest complete example
 The ``minimal`` recipe fine-tunes a model on the runs that pass your own check. Its two files are in
 `recipes/minimal/examples/slime/ <../../recipes/minimal/examples/slime/>`__.
 
-The deployment file names the model, the training backend and the storage. These are its main lines:
+The deployment file names the model, the training backend and the storage. These are its main lines.
+``REEF_MINIMAL_STATE_DIR`` is an environment variable that you set to a directory for Reef's state:
 
 .. code:: yaml
 
@@ -100,26 +101,8 @@ The recipe file names the recipe class and two of its settings. This is the whol
      jobs:
        job-samples: 4  # four such runs make one training job
 
-Two terminals run the loop, on a host with two GPUs, inside the `Reef GPU image
-<installation.rst#build-the-gpu-image-for-weight-training>`__ with the model in ``~/models``. In the first terminal,
-start the deployment. ``reef serve`` stays in the foreground:
-
-.. code:: bash
-
-   export REEF_TOKEN=reef-local REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
-   reef serve -c recipes/minimal/examples/slime/serve.yaml
-
-In a second terminal, when ``curl -f http://127.0.0.1:8900/healthz`` answers, mount the recipe on the scenario
-``demo`` and run the client:
-
-.. code:: bash
-
-   export REEF_TOKEN=reef-local
-   reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
-   python recipes/minimal/examples/client.py
-
-The client calls the model through Reef, checks each answer, and reports a score. After four runs that pass, Reef
-trains a new version and serves it. `Use Reef <../user-guide/use-reef.rst>`__ runs this example step by step.
+`Use Reef <../user-guide/use-reef.rst>`__ starts this deployment, mounts this recipe, and runs the client that calls
+the model and reports. After four runs that pass, Reef trains a new version and serves it.
 
 Next
 ----

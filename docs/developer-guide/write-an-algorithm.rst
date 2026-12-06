@@ -17,17 +17,21 @@ The smallest algorithm
 ----------------------
 
 This class gives each run its score as the advantage. It subclasses ``ImportanceSamplingLoss``, Tinker's
-importance-sampling loss that Reef has, and writes only ``prepare_job``:
+importance-sampling loss that Reef has, and writes only ``prepare_job``
+(`test_algorithm.py <../../tests/recipes/minimal/test_algorithm.py>`__):
 
 .. code:: python
 
    from collections.abc import Mapping
    from dataclasses import dataclass
+   from pathlib import Path
    from typing import Any
+
+   import pytest
 
    from reef.core.job_data import JobData, trajectories
    from reef.core.trajectory.atif import trajectory_reward
-   from reef.recipe import WeightTrainingRecipe, load_recipe
+   from reef.recipe import WeightTrainingRecipe
    from reef.samples import ReportSamples
    from reef.testing import OfflinePipeline
    from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
@@ -59,17 +63,31 @@ The recipe names the class in its attribute ``algorithm``. Each job of the recip
        samples = ReportSamples
        algorithm = ScoredRuns
 
-The test builds the recipe, sends two reported runs, and reads the job and the algorithm's result for it, without a
-GPU. ``ScoredRuns`` is a Tinker class, so the pipeline makes jobs for the ``tinker`` backend. Give
-``OfflinePipeline`` the backend that your class subclasses: ``tinker`` for ``TinkerAlgorithm``, ``slime`` for
-``SlimeAlgorithm``. With the three blocks in one module, such as ``tests/recipes/<name>/test_algorithm.py``:
+The test loads the recipe as a scenario that mounts it loads it: from a recipe file, on a deployment file
+(``OfflinePipeline.from_deployment``, as in `Write the test <write-a-recipe.rst#write-the-test>`__). The recipe file
+names the recipe class by its reference and sets ``recipe.jobs.job-samples``. The deployment file is the Tinker
+example of ``minimal``, so the jobs are for the ``tinker`` backend, as ``ScoredRuns`` is. Use a deployment file of
+the backend that your class subclasses: ``tinker`` for ``TinkerAlgorithm``, ``slime`` for ``SlimeAlgorithm``.
+
+The test sends two reported runs and reads the job and the algorithm's result for it, without a GPU. With the three
+blocks in one module, such as ``tests/recipes/<name>/test_algorithm.py``:
 
 .. code:: python
 
-   def test_each_run_trains_with_its_score_as_the_advantage():
-       recipe = load_recipe(ScoredRecipe, {"pipeline": {"jobs": {"config": {"job-samples": 2}}}}, {})
-       # ScoredRuns is a Tinker class: the pipeline makes jobs for the tinker backend.
-       pipeline = OfflinePipeline(recipe, backend="tinker")
+   EXAMPLE = Path(__file__).resolve().parents[3] / "recipes" / "minimal" / "examples" / "tinker"
+
+
+   @pytest.mark.unit
+   def test_each_run_trains_with_its_score_as_the_advantage(monkeypatch, tmp_path):
+       # The variables that serve.yaml reads. Nothing starts, so the values are placeholders.
+       monkeypatch.setenv("REEF_TOKEN", "test-token")
+       monkeypatch.setenv("TINKER_API_KEY", "test-key")
+       monkeypatch.setenv("REEF_MINIMAL_STATE_DIR", str(tmp_path))
+       # A recipe file that names the recipe of this module, with two samples in each job.
+       recipe_file = tmp_path / "recipe.yaml"
+       recipe_file.write_text(f"recipe:\n  implementation: {__name__}:ScoredRecipe\n  jobs:\n    job-samples: 2\n")
+       # The deployment trains on Tinker, so the jobs are for the tinker backend, as ScoredRuns is.
+       pipeline = OfflinePipeline.from_deployment(EXAMPLE / "serve.yaml", recipe_file)
        for question, score in (("a", 0.5), ("b", 1.0)):
            receipt = pipeline.call([{"role": "user", "content": question}], f"answer to {question}")
            pipeline.report([receipt], score=score)
@@ -80,8 +98,9 @@ GPU. ``ScoredRuns`` is a Tinker class, so the pipeline makes jobs for the ``tink
        assert signal.advantages == (0.5, 1.0)
        assert signal.next_algorithm_state == {"jobs": 1}
 
-In a recipe package, the classes go in ``recipes/<name>/``, and the test imports them. `test_offline_pipeline.py
-<../../tests/recipe/test_offline_pipeline.py>`__ tests the same class with a report class and more jobs.
+In a recipe package, the classes go in ``recipes/<name>/``, the test imports them, and the recipe file of your
+example names them (``recipes/<name>/examples/``). The recipe file's keys are in `The recipe file
+<../reference/configuration-recipe.rst#the-recipe-section>`__.
 
 Compute a group statistic, such as an advantage relative to the group's mean, in ``prepare_job``. It gets the
 whole job, so the result does not depend on how the backend cuts the job into steps.
@@ -133,7 +152,8 @@ The members of every algorithm
    * - ``supports_multiple_epochs``
      - No
      - Whether a job may train its data more than once. The default is ``False``: Reef refuses a job with
-       ``epochs`` above 1.
+       ``epochs`` above 1. A job's ``epochs`` is in its ``scheduling`` parameter, which the recipe file sets in
+       ``recipe.config.job-parameters`` (``scheduling: {epochs: 2}``) and a training request in its parameters.
    * - ``rollout_unit``
      - No
      - The rows that one optimizer step keeps together: ``"sample"``, the default, or ``"comparison_set"``.
@@ -242,12 +262,30 @@ are in three layers. Most algorithms write only the first:
      - ``validate_specific_args(args, source)``
      - Checks the backend's arguments for this algorithm, and raises for a deployment that the loss cannot train.
        Required.
+   * - The contract
+     - ``required_worker_functions``
+     - For a base class, such as ``DistillAlgorithm``: the worker-function attributes that each subclass must set.
+       The training service refuses a subclass that leaves one unset.
+   * - The contract
+     - ``uses_pg_loss_primitive``
+     - Set by the base class, not by you: ``True`` for a class that names ``token_loss``. Reef then keeps Slime's
+       ``policy_loss`` and puts the ``token_loss`` function in place of its per-token term.
+   * - Data shaping
+     - ``allows_slime_advantage_computation``
+     - Whether the job keeps Slime's own advantage pass. The default is ``False``: Reef gives the advantages, and
+       refuses a deployment without ``training.options.disable-compute-advantages-and-returns``. Set it to ``True``
+       for an algorithm with ``token_advantages``.
    * - Data shaping
      - ``advantages``, ``shape_sample_row``, ``build_rollout_data``, ``rollout_data_keys``,
        ``rollout_tensor_dtypes``, ``external_batch_keys``
      - Whether ``prepare_job`` gives advantages (``"required"``, ``"forbidden"`` or ``"optional"``); the row of one
        sample and the batch of one step, for an algorithm whose loss reads more than the tokens, the loss mask,
        the rollout log-probabilities and the reward.
+   * - Backend plumbing
+     - ``policy_gradient_weight(args)``
+     - For a policy-gradient loss of the form ``-A * f(p / q) * log p``, where ``q`` is the rollout engine's
+       probability: the weight ``f``. Score centering reads it to correct the loss. The default, ``None``, refuses
+       score centering.
    * - Backend plumbing
      - ``train``, ``bind``, ``prepare_rollout``, ``configure_backend_args``, ``configure_critic_args``,
        ``rollout_metrics`` and the ``critic_*`` attributes
@@ -346,7 +384,7 @@ Rules
   driver starts the workers with the job's algorithm and ``algorithm_options``. The training service refuses a job
   whose algorithm cannot run with the deployment's options, such as a critic when the deployment starts none.
 - An algorithm supports `score centering <../../reef/train/slime_backend/objectives/score_centering/__init__.py>`__ only
-  when it declares ``policy_gradient_weight``.
+  when its ``policy_gradient_weight`` returns a weight.
 
 Test it
 -------

@@ -59,7 +59,8 @@ Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configu
 Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
 
 - `training.backend`: `slime` or `tinker`, one in each example directory.
-- `training.options`: the backend's options. On Slime, `global-batch-size` equals `job-samples`. On Tinker, they
+- `training.options`: the backend's options. On Slime, the batch size equals `job-samples`: edit
+  `training.config.global_batch_size`, which `training.options.global-batch-size` reads. On Tinker, they
   include `batch-size` and `learning-rate` (see [Train with Tinker](../../docs/user-guide/production.rst#train-with-tinker)).
 
 ## Results
@@ -84,4 +85,12 @@ minimal/
     tinker/recipe.yaml   its recipe
 ```
 
-The test is [`tests/recipes/minimal/test_minimal_recipe.py`](../../tests/recipes/minimal/test_minimal_recipe.py).
+The tests are in [`tests/recipes/minimal/`](../../tests/recipes/minimal/):
+
+- [`test_recipe.py`](../../tests/recipes/minimal/test_recipe.py): the template to copy for a new recipe's test.
+  [Write a recipe](../../docs/developer-guide/write-a-recipe.rst#write-the-test) explains it.
+- [`test_evaluation.py`](../../tests/recipes/minimal/test_evaluation.py) and
+  [`test_algorithm.py`](../../tests/recipes/minimal/test_algorithm.py): templates for a test of an evaluation class
+  and of an algorithm.
+- [`test_minimal_recipe.py`](../../tests/recipes/minimal/test_minimal_recipe.py): the checks of this recipe and its
+  examples, and of the guides that quote them. Do not copy it.

@@ -57,7 +57,7 @@ Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configu
 - `recipe.samples.max-artifact-lag`: how many artifacts a rollout can lag behind the served one and
   still train ([`SAOSettings`](samples.py); 0 by default, 18 in the example).
 - `recipe.algorithm`: the options of [`slime/algorithm.py`](slime/algorithm.py), such as `length-adaptive-lambda` and
-  `lambda-alpha`. Each is the Slime flag `sao-<name>`. The recipe refuses a `recipe.config.optimization` section.
+  `lambda-alpha`. Each is the Slime flag `sao-<name>`.
 
 Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
 
@@ -84,7 +84,7 @@ sao/
   __init__.py            exports the recipe and its stages
   recipe.py              SAORecipe: the four classes (the report, the samples, the algorithm, the evaluation) and the jobs class
   samples.py             samples service: SAOSamples (one scored rollout, one sample) and SAOSettings
-  jobs.py                control: SAOJobData, the data of a job (a job holds the samples as they come)
+  jobs.py                control: SAOJobData, the jobs class (a job holds the samples as they come)
   slime/
     algorithm.py         training service: SaoAlgorithm (the critic beside the actor), SaoSchedule, the --sao-* flags
     rows.py              training service: the row that a sample becomes

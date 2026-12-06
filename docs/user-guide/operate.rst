@@ -2,7 +2,8 @@ Operate a deployment
 ====================
 
 This runbook has one section for each task on a running deployment, with the command and the result to check.
-No task restarts Reef.
+Each task runs while Reef runs, except one: on Slime, to continue from another deployment's checkpoint, you start a
+new deployment (`Train from an artifact`_).
 
 - **You will:** check a deployment, change what a scenario trains and serves, and recover after a restart.
 - **You need:** a running deployment (`Use Reef <use-reef.rst>`__), and a terminal with ``REEF_URL`` and
@@ -95,13 +96,60 @@ Result: after the next job, the new artifact has ``active: false`` in the artifa
 - ``always`` (default): each new version serves at once. Its config ``review_kinds`` lists kinds of harness file,
   such as ``[skill]``: a new harness version that changes one of them waits until you serve it.
 - ``never``: you `set what the scenario serves <#set-what-a-scenario-serves>`__.
-- ``evaluated``: a version serves when its evaluation mean score reaches ``min_mean_score``. It needs the scenario's
-  automatic evaluation: ``artifact_evaluation`` in
-  `POST .../update <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__, with the fields of
-  an evaluation request.
+- ``evaluated``: a version serves when its evaluation mean score reaches ``min_mean_score``. It needs the
+  evaluation of the next section.
 
 See `The activation section <../reference/configuration-recipe.rst#the-activation-section>`__ for each rule's
 config.
+
+Serve only evaluated versions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With ``evaluated``, Reef evaluates each new version before it serves. The evaluation runs the Harbor tasks of the
+scenario's ``eval`` split.
+
+Reef evaluates model versions only, and only on a runtime that answers from any version, such as Tinker
+(`HTTP API: evaluation <../reference/http-api-evaluation.rst>`__). On other runtimes, such as Slime with SGLang,
+Reef refuses ``artifact_evaluation``: use ``never`` there.
+
+Two steps make it work:
+
+#. **The tasks.** Pack Harbor task directories (each with its ``task.toml``) into one archive, and upload it with
+   `POST /reef/namespaces/{owner}/data/tasks <../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-tasks>`__.
+   The ``metadata`` assigns each task to the ``eval`` split of ``demo``; the owner is the scenario's name. An
+   ``eval`` assignment works with any recipe:
+
+   .. code:: bash
+
+      COPYFILE_DISABLE=1 tar czf eval-tasks.tar.gz task-a task-b   # COPYFILE_DISABLE: no macOS ._ files
+      curl -sS -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/gzip" \
+        --data-binary @eval-tasks.tar.gz \
+        --url-query 'metadata={"kind": "task", "scenarios": {"demo": "eval"}}' \
+        "$REEF_URL/reef/namespaces/demo/data/tasks"
+
+   ``GET /reef/scenarios/demo/tasks`` then lists each task with ``"split": "eval"``.
+
+#. **How to run them.** Set ``artifact_evaluation`` with
+   `POST .../update <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__. It takes the keys
+   of an `evaluation request <../reference/http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__
+   without ``artifact_id``. ``harness`` is the agent that runs each task with the new version, such as the Harbor
+   agent ``terminus-2``:
+
+   .. code:: bash
+
+      curl -sS -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+        -d '{"artifact_evaluation": {"harness": {"name": "terminus-2"}, "rollouts_per_task": 2},
+             "activation": {"module": "evaluated", "config": {"min_mean_score": 0.8}}}' \
+        "$REEF_URL/reef/scenarios/demo/update"
+
+Result: after the next job, ``GET /reef/scenarios/demo/evaluations`` lists the evaluation of the new version. The
+version serves when its ``mean_score`` reaches ``min_mean_score``.
+
+.. warning::
+
+   Without ``artifact_evaluation``, no new version serves. ``POST .../update`` refuses ``evaluated`` without it, with
+   400. A mounted recipe file with ``activation: {module: evaluated}`` is not refused: Reef only logs a warning, and
+   each new version stays inactive.
 
 Set what a scenario serves
 --------------------------
@@ -120,9 +168,10 @@ Result: Reef answers before the engines start. Poll
 
 Runtime limits:
 
-- Tinker serves any number of artifacts per scenario; an adapter engine serves one.
-- Full weights need one remote component per checkpoint (``inference.remote.url`` and
-  ``inference.remote.slot-urls``).
+- How many versions a scenario serves at once: any number on Tinker, and one on an engine of this host's GPUs.
+- On a remote GPU host, each version of full weights needs its own engine: ``inference.remote.url`` serves one, and
+  each URL of ``inference.remote.slot-urls`` serves one more
+  (`Inference serving <../reference/configuration-inference.rst>`__).
 - A removed artifact's route stops ``inference.timeout-s`` plus 5 seconds (305 by default) after the new routes
   publish, or later if serving work or a release fails.
 - No API reports free slots. If a replacement fails, wait and send it again.
@@ -178,8 +227,12 @@ Restart and recovery
 --------------------
 
 Keep the `stores and checkpoints <production.rst#back-up-a-deployment>`__ on persistent storage. After a restart,
-training resumes from the last save, and unsaved work runs again. When a scenario's ``artifact_head_sync.state`` is
-``conflict``, later commits wait and the earlier commit stays. Read ``/reef/status`` to check recovery. See also
+training resumes from the last save, and unsaved work runs again. Read ``/reef/status`` to check recovery.
+
+In ``/reef/status``, each scenario's ``artifact_head_sync`` says whether the artifact repository holds the latest
+commit: ``synchronized``, ``pending`` (the next commit tries again), or ``conflict`` (the repository head moved, for
+example because another process wrote to it).
+With ``conflict``, later commits wait and the earlier commit stays; ``error`` gives the cause. See also
 `control failover <production.rst#restart-a-service>`__ and the
 `commit order <../concepts/state-model.rst#commit-ordering>`__.
 
@@ -226,8 +279,10 @@ A report does not train
 A harness does not change
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
-- A tie or an unchanged tree publishes nothing: read the step page. Check the model's tool-call support and the
-  evaluation timeouts.
+- A tie or an unchanged tree publishes nothing. Read the step's page: an HTML page with the step's request, patch,
+  metrics and result (`GET /reef/harness/artifacts/{step}/page
+  <../reference/http-api-harness.rst#get-reef-harness-artifacts-step-page>`__). Check the model's tool-call support
+  and the evaluation timeouts.
 - **No receipts:** a receipt is the record ID of a model call, which a report names
   (`A coding agent <connect-an-agent.rst#a-coding-agent>`__ finds the last one). When the agent's calls give none,
   upgrade ``reef-client``.

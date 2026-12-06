@@ -4,24 +4,27 @@ Quickstart: your first record in five minutes
 Run Reef on a laptop, send it one model call and one report, and read what it recorded. You need no GPU.
 
 - **You will:** see Reef store a model call and your feedback on it, linked by a receipt.
-- **You need:** Python 3.12 or newer, ``git-lfs``, and an OpenAI API key, or `Ollama <https://ollama.com>`__ with a
-  model pulled.
+- **You need:** `uv <https://docs.astral.sh/uv/>`__, ``git-lfs``, and an OpenAI API key, or
+  `Ollama <https://ollama.com>`__ with a model pulled. ``uv`` downloads Python 3.12 if the host does not have it.
 - **Time:** about five minutes, most of it the install.
 
 .. container:: steps
 
-   #. Install Reef from a checkout, and start it in front of OpenAI:
+   #. Install Reef from a checkout, in a virtual environment with Python 3.12, and start it in front of OpenAI:
 
       .. code:: bash
 
          git lfs install
          git clone https://github.com/Human-Agent-Society/reef.git && cd reef
-         pip install -e .
+         uv venv --python 3.12
+         source .venv/bin/activate
+         uv pip install -e .
          export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
          reef serve --model openai/gpt-4o-mini
 
       With Ollama, run ``reef serve --model ollama/<model>`` instead; it needs no key. ``reef serve`` stays in the
       foreground. Run the next steps in a second terminal, with the same ``REEF_TOKEN``.
+      `Install Reef <installation.rst#install-reef-on-a-laptop>`__ gives the other install options.
 
    #. Create a scenario, ``hello``. A scenario keeps the records of one workload:
 
