@@ -304,7 +304,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
 def scenario_report_type(recipe: Recipe) -> type[Report] | None:
     """The report contract that the ingress of a scenario of ``recipe`` checks; ``None`` keeps ingress open.
 
-    It is the contract of the report types that the deployment's recipes declare
+    It is the contract of the report types that the scenario's recipes declare
     (``reef.core.reports.shared_report_type`` over ``component_recipes``): a recipe's own ``report_type``, and
     for a composite the one that its components share, or a contract that a payload meets when any component's
     parses it. Each trainer parses reports with its own component's contract, so a weight recipe with a strict
@@ -356,12 +356,13 @@ def read_trainer_specs(recipe: Recipe, live: LiveObjects) -> TrainerSpec | Compo
 
 
 class RecipeLoader(ABC):
-    """Turns the recipe that a scenario mounts (``ScenarioSettings.recipe``) into a ``Recipe``.
+    """Gives each scenario its recipe: the recipe that it mounts (``ScenarioSettings.recipe``), or the recipe of a
+    scenario that mounts none.
 
     Purpose: the service assembly makes one from the deployment's settings
     (``reef.api.assembly.server.DeploymentRecipes``), which loads a mounted recipe with the deployment's other
-    settings, such as its model path, so equal recipe objects give equal recipes. The scenario factory loads each
-    mounted recipe with it (``ScenarioFactory.mounted_recipe``).
+    settings, such as its model path, so equal recipe objects give equal recipes. The scenario factory asks it for
+    the recipe of each scenario (``ScenarioFactory.scenario_recipe``).
     """
 
     @abstractmethod
@@ -369,21 +370,41 @@ class RecipeLoader(ABC):
         """The recipe of ``recipe``, a ``ScenarioSettings.recipe``. Raise ``ValueError`` for one that does not
         load."""
 
+    def unmounted(self) -> Recipe:
+        """The recipe of a scenario that mounts none: the record-only ``Recipe``, which keeps the records and
+        trains nothing."""
+        return Recipe()
+
+
+@dataclass(frozen=True)
+class FixedRecipe(RecipeLoader):
+    """Gives each scenario that mounts no recipe the recipe object ``recipe``, and loads no mounted recipe.
+
+    Values: ``recipe`` is any recipe object. Purpose: a program that runs one recipe object in process, such as an
+    embedding driver of the cookbook or a test, passes it as ``recipes`` to the ``Dispatcher``.
+    """
+
+    recipe: Recipe
+
+    def load(self, recipe: Mapping[str, Any]) -> Recipe:
+        raise ValueError("a FixedRecipe loads no mounted recipe")
+
+    def unmounted(self) -> Recipe:
+        return self.recipe
+
 
 #: Why a scenario cannot mount a harness or a composite recipe, or mount a recipe on a deployment of one.
 class ScenarioFactory:
     """Register, assemble, and recover complete scenario instances.
 
     Inference loads each selected snapshot. ``served_models`` supplies the actual serving artifact for training.
-    ``live`` holds the runtime, the job components and the data store that the scenarios of ``recipe`` use; the
-    default has none, which fits a recipe that only reads records. ``recipe`` is the deployment's recipe. A scenario
-    that mounts a recipe of its own runs that recipe instead (``scenario_recipe``), which ``recipes`` loads; None
-    loads no mounted recipe.
+    ``live`` holds the runtime, the job components and the data store that the scenarios use; the default has none,
+    which fits a recipe that only reads records. ``recipes`` gives each scenario its recipe (``scenario_recipe``);
+    None loads no mounted recipe, so each scenario runs the record-only ``Recipe``.
     """
 
     def __init__(
         self,
-        recipe: Recipe,
         backend_factory: RepositoryBackendFactory,
         *,
         live: LiveObjects | None = None,
@@ -395,7 +416,6 @@ class ScenarioFactory:
         training_requests: TrainingRequestQueue | None = None,
         recipes: RecipeLoader | None = None,
     ) -> None:
-        self._recipe = recipe
         self.recipes = recipes
         #: The checked recipe that each scenario mounts, with the stored setting it was loaded from, as JSON.
         self._mounted: dict[str, tuple[str, Recipe]] = {}
@@ -413,10 +433,10 @@ class ScenarioFactory:
 
     def scenario_recipe(self, scenario: str, settings: ScenarioSettings) -> Recipe:
         """The recipe that ``scenario`` with ``settings`` runs: the recipe that it mounts (``mounted_recipe``), else
-        the deployment's recipe. A recipe is loaded and checked once for each stored setting: settings reads and
-        reloads reuse it, and a changed setting loads again."""
+        the recipe of a scenario that mounts none (``RecipeLoader.unmounted``). A mounted recipe is loaded and checked
+        once for each stored setting: settings reads and reloads reuse it, and a changed setting loads again."""
         if settings.recipe is None:
-            return self._recipe
+            return Recipe() if self.recipes is None else self.recipes.unmounted()
         setting = json.dumps(settings.recipe, sort_keys=True)
         cached = self._mounted.get(scenario)
         if cached is not None and cached[0] == setting:

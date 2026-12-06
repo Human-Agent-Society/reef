@@ -184,7 +184,7 @@ def build_trainers(
     Raise ``ValueError`` when one ``TrainerSpec`` is given for a scenario that serves several components.
 
     Purpose: the scenario factory calls it once for each scenario that it recovers, with the specs that it reads
-    from the deployment's recipe (``reef.control.scenario.factory.read_trainer_specs``).
+    from the scenario's recipe (``reef.control.scenario.factory.read_trainer_specs``).
     """
     if isinstance(specs, ComponentTrainerSpecs):
         trainers = []

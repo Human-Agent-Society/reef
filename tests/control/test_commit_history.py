@@ -31,6 +31,7 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from reef.artifact import InMemoryRepositoryBackend, SnapshotRef
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario import Scenario
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.workers import training as training_workers
 from reef.core import AgentRecord, RequestType
@@ -350,13 +351,13 @@ def build_training_dispatcher(
     hold_local_cycles=False,
 ):
     return Dispatcher(
-        TestPolicyRecipe(),
         backend_factory,
         live=live_objects(component),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(agent_record_dir),
         hold_local_cycles=hold_local_cycles,
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
 
 
@@ -549,12 +550,12 @@ def test_recovery_resumes_record_progress_without_retraining(tmp_path) -> None:
 
     def build(component):
         return Dispatcher(
-            ProtectAllRecipe(),
             backend_factory,
             live=live_objects(component),
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=SQLiteScenarioStorage(agent_record_dir),
             coordination=memory_coordination(),
+            recipes=FixedRecipe(ProtectAllRecipe()),
         )
 
     first_component = SourceRecordingComponent(tmp_path / "first")
@@ -789,12 +790,12 @@ def build_harness_evolve_dispatcher(
     """A dispatcher over a pi harness recipe; these tests need an artifact-producing recipe, not its semantics."""
     recipe, live = harness_recipe(tmp_path, method)
     return Dispatcher(
-        recipe,
         backend_factory,
         live=live,
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(agent_record_dir),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
 
 

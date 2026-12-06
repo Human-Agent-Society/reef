@@ -19,6 +19,7 @@ from reef.artifact import DefaultStart, InMemoryRepositoryBackend, SnapshotRef
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario import Scenario
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core import AgentRecord, RequestType
 from reef.evaluation.activation import activation_reference
@@ -38,6 +39,7 @@ from reef.train.service.worker import CHECKS_QUEUE, JobQueueComponent
 
 WEIGHTS = "weights"
 HARNESS = "harness"
+
 from reef.execution.workers import SERVICE_NAMES
 from reef.train.types import TrainingCommit
 
@@ -472,7 +474,6 @@ def _dispatcher(
     records = tmp_path / "records" if records_dir is None else records_dir
     storage = data_storage(records)
     dispatcher = Dispatcher(
-        recipe,
         repository,
         live=replace(live, data_store=storage.data),
         local_artifact_dir=tmp_path / "staged",
@@ -483,6 +484,7 @@ def _dispatcher(
         # The work queues live beside the records, so a restarted dispatcher finds the running job, as in a deployment.
         coordination=open_coordination("sqlite", agent_record_dir=str(records), record_database_url=None),
         components=components,
+        recipes=FixedRecipe(recipe),
     )
     return dispatcher, built
 

@@ -271,7 +271,8 @@ def test_imported_reports_follow_the_recipes_report_schema(tmp_path):
 
 
 def test_batch_admission_is_atomic_and_ordered(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, LearningRecipe())
+    recipe = LearningRecipe()
+    dispatcher = dispatcher_for(tmp_path, recipe)
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher, tokens="import-test-token"))) as client:
@@ -331,7 +332,7 @@ def test_batch_admission_is_atomic_and_ordered(tmp_path):
             )
             assert response.status == 413
             assert scenario.records.read("s", "large") is None
-            assert not dispatcher.recipe.batches
+            assert not recipe.batches
 
     try:
         asyncio.run(run())

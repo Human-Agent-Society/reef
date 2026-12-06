@@ -42,8 +42,8 @@ from reef.api.assembly.server import (
     composes_components,
     default_served_url,
     deployment_adapter,
+    deployment_objects,
     harness_components,
-    load_deployment,
     open_scenario_storage,
     open_service_coordination,
 )
@@ -85,10 +85,10 @@ class InferenceApp(ServiceApp):
     """The inference service owns runtime startup and serves requests from published routes.
 
     It runs no training job, so it builds no training component: it reads the backend's facts
-    (``load_deployment``)."""
+    (``deployment_objects``)."""
 
     def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
-        recipe, live = load_deployment(settings, environ, runs_training=False)
+        live = deployment_objects(settings, environ, runs_training=False)
         runtime = live.runtime
         coordination = open_service_coordination(settings)
         try:
@@ -121,7 +121,6 @@ class InferenceApp(ServiceApp):
                 add_replica_routing(
                     app,
                     settings,
-                    recipe,
                     live,
                     ReplicaRecords(ServedModelsCache(coordination.served_models), storage),
                     environ,
@@ -136,7 +135,6 @@ class InferenceApp(ServiceApp):
         worker = None
         if backends is not None:
             worker = ServingWorker(
-                recipe,
                 live,
                 backends,
                 coordination,
@@ -202,7 +200,7 @@ class TrainingApp(ServiceApp):
     """
 
     def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
-        recipe, live = load_deployment(settings, environ, runs_training=True)
+        live = deployment_objects(settings, environ, runs_training=True)
         if composes_components(settings):
             live = replace(
                 live,
@@ -213,7 +211,7 @@ class TrainingApp(ServiceApp):
         runtime = live.runtime
         try:
             # The harness training component reads the served endpoint, so it is built after ``live`` has it.
-            live = harness_components(recipe, live, settings, environ, runs_training=True)
+            live = harness_components(live, settings, environ, runs_training=True)
         except BaseException:
             close_runtimes(live.job_components(), runtime)
             raise

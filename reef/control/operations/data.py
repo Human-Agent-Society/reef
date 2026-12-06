@@ -75,7 +75,7 @@ class DataAccess:
 
     Values: ``store`` is the deployment's data store, or None for a deployment without one; ``queue`` is the work
     queue that carries the data syncs and transfers; ``scenarios`` checks the scenarios that the items name;
-    ``refuses_images`` is whether the deployment refuses image content (``reef.recipe.deployment.refuses_images``).
+    ``refuses_images`` is whether the deployment refuses image content (``reef.control.scenario.live_objects.refuses_images``).
 
     Purpose: the data routes and the data service make one from their dispatcher (``of``); the functions of this
     module and of ``reef.control.operations.data_transfer`` read it, and no other part of the dispatcher.
@@ -276,9 +276,7 @@ def store_items(data: DataAccess, owner: str, items: Sequence[NewItem], *, wait:
                 and isinstance(content, Mapping)
                 and has_image_content(content)
             ):
-                raise ValueError(
-                    f"item {item.item_id!r} holds an image, and the deployment's recipe does not train on images"
-                )
+                raise ValueError(f"item {item.item_id!r} holds an image, and the deployment does not train on images")
     for checked in created:
         for scenario, split in checked["scenarios"].items():
             uses.setdefault(scenario, []).append(new_use(checked["kind"], split))

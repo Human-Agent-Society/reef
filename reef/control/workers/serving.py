@@ -30,7 +30,6 @@ from reef.inference.startup import (
     reporting_startup,
     serving_work,
 )
-from reef.recipe.base import Recipe
 from reef.storage.coordination.served_models import (
     INFERENCE_OWNER_QUEUE,
     REPLACED,
@@ -112,9 +111,8 @@ class QueueStartupReporter(StartupReporter):
 class ServingWorker(QueueWorker):
     """Start queued artifacts and retire unused endpoints in the inference service.
 
-    ``live`` supplies the runtime, and ``recipe`` with ``live`` each scenario's components. ``recipe`` is the
-    deployment's recipe: a recipe that a scenario mounts declares the same components (``ScenarioFactory.mounted_recipe``),
-    so the worker reads no scenario's settings. ``backends`` resolves durable snapshots.
+    ``live`` supplies the runtime and each scenario's components, which the deployment declares
+    (``scenario_components``), so the worker reads no scenario's settings. ``backends`` resolves durable snapshots.
     ``coordination`` owns requests and routes. ``local_artifact_dir`` holds materialized snapshots, or uses the repository default.
     A long-lived work lease gives one worker runtime ownership, including health checks and idle periods.
     Other replicas only read routes. The owner recovers completed selections before it takes new work: it queues
@@ -137,7 +135,6 @@ class ServingWorker(QueueWorker):
 
     def __init__(
         self,
-        recipe: Recipe,
         live: LiveObjects,
         backends: RepositoryBackendFactory,
         coordination: Coordination,
@@ -153,7 +150,6 @@ class ServingWorker(QueueWorker):
             worker_id=worker_id,
             slots=1 if runtime is None else runtime.serving_slots,
         )
-        self.recipe = recipe
         self.live = live
         self.backends = backends
         self.routes = coordination.served_models

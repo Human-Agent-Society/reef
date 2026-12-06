@@ -79,6 +79,7 @@ from reef.api.inference.service import (
     conversation_bucket,
 )
 from reef.artifact import Artifact, InMemoryRepositoryBackend
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.records_types import ROLLOUT_HEADER, SCENARIO_HEADER, AgentRecord
 from reef.core.served_models import ACTIVE, CACHE_SECONDS, ScenarioModel, ScheduledStop, ServedArtifact
@@ -2602,12 +2603,12 @@ async def public_app(
 
     coordination = memory_coordination()
     dispatcher = Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(directory=phase / "repository"),
         live=live,
         scenario_storage=SQLiteScenarioStorage(phase / "records"),
         coordination=coordination,
         local_artifact_dir=phase / "staged",
+        recipes=FixedRecipe(recipe),
     )
     try:
         app = create_app(dispatcher, tokens=run.credentials.service)

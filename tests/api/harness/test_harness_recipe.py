@@ -60,6 +60,7 @@ from tests.support.trajectories import recorded_trajectory
 from reef.api.app import create_app
 from reef.artifact import Artifact
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, harness_models, harness_served_model
 from reef.control.trainers.trainer import Trainer
 from reef.core.activation import MadeArtifact
@@ -1176,13 +1177,13 @@ def test_a_restart_without_a_durable_log_keeps_a_held_tree_inactive(tmp_path: Pa
 
     def open_dispatcher() -> Dispatcher:
         return Dispatcher(
-            built,
             factory,
             live=live,
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=SQLiteScenarioStorage(),
             hold_local_cycles=True,
             coordination=memory_coordination(),
+            recipes=FixedRecipe(built),
         )
 
     dispatcher = open_dispatcher()
@@ -1288,13 +1289,13 @@ def test_a_harness_trainer_evolves_the_tree_it_was_told_to_train_from(tmp_path: 
 
     def open_dispatcher(built: HarnessEvolutionRecipe, live: LiveObjects) -> Dispatcher:
         return Dispatcher(
-            built,
             factory,
             live=live,
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
             hold_local_cycles=True,
             coordination=memory_coordination(),
+            recipes=FixedRecipe(built),
         )
 
     def rules_of(scenario, artifact_id: str) -> str:
@@ -1369,13 +1370,13 @@ def test_a_sync_serves_at_once_and_is_the_training_start_after_a_restart(tmp_pat
 
     def open_dispatcher(built: HarnessEvolutionRecipe, live: LiveObjects) -> Dispatcher:
         return Dispatcher(
-            built,
             factory,
             live=live,
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
             hold_local_cycles=True,
             coordination=memory_coordination(),
+            recipes=FixedRecipe(built),
         )
 
     first_recipe = recipe("r1")
@@ -1487,13 +1488,13 @@ def test_a_keyed_candidate_leaves_no_key_material_in_the_commit_history(tmp_path
         # Each process makes its own harness component, as each service process builds its recipe.
         recipe, rebuilt_live = rebuilt_recipe(built, live)
         return Dispatcher(
-            recipe,
             repository,
             live=rebuilt_live,
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=SQLiteScenarioStorage(agent_record_dir),
             hold_local_cycles=True,
             coordination=memory_coordination(),
+            recipes=FixedRecipe(recipe),
         )
 
     first = dispatcher()

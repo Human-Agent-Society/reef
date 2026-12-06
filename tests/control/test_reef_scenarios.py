@@ -13,7 +13,7 @@ from tests.support.serving import wait_for_serving
 
 from reef.artifact import Artifact, DefaultStart, DirectorySource, InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
-from reef.control.scenario.factory import ItemStart
+from reef.control.scenario.factory import FixedRecipe, ItemStart
 from reef.control.scenario.registry import InstanceState
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core import AgentRecord, RequestType
@@ -450,12 +450,12 @@ def weights_dispatcher(tmp_path, backend_factory, model: str) -> Dispatcher:
     """A dispatcher of the test policy recipe whose training component's default start is the model ``model``."""
     component = _RootImportingComponent(model)
     return Dispatcher(
-        TestPolicyRecipe(),
         backend_factory,
         live=live_objects(component, StubInferenceRuntime(shared_by_training_scenarios=True)),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
 
 
@@ -579,11 +579,11 @@ def test_composite_item_roots_are_checked_before_registration(
         component,
     )
     dispatcher = Dispatcher(
-        recipe,
         backend_factory,
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
     try:
         if accepts_item:
@@ -639,11 +639,11 @@ def test_an_item_root_is_checked_by_the_layout_and_the_training_start_before_it_
 
     component = _NoArtifactStarts("base-model")
     pinned = Dispatcher(
-        TestPolicyRecipe(),
         InMemoryRepositoryBackend.factory(),
         live=live_objects(component, StubInferenceRuntime(shared_by_training_scenarios=True)),
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
     try:
         with pytest.raises(ValueError, match="trains only its configured weights"):
@@ -659,10 +659,10 @@ def test_a_stage_that_refuses_its_config_fails_the_scenario_with_a_recipe_config
     of the recipe's config."""
     stages = PipelineSettings(samples=PluginReference(NoSamples, {"typo": 1}), jobs=PluginReference(NoJobData, {}))
     dispatcher = Dispatcher(
-        Recipe(pipeline_stages=stages),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(Recipe(pipeline_stages=stages)),
     )
     try:
         with pytest.raises(RecipeConfigError, match="typo"):

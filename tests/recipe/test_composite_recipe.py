@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.component_trainers import checked_commit
-from tests.support.harness_jobs import TEST_METHOD, evolution_config, harness_recipe
+from tests.support.harness_jobs import TEST_METHOD, evolution_config
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import (
     DeclaredFacts,
@@ -37,7 +37,7 @@ from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.composite import compose_snapshot
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
-from reef.control.scenario.factory import read_trainer_specs, scenario_report_type, with_samples_configs
+from reef.control.scenario.factory import FixedRecipe, read_trainer_specs, scenario_report_type, with_samples_configs
 from reef.control.scenario.live_objects import (
     LiveObjects,
     ServedEndpoint,
@@ -214,7 +214,6 @@ def _serve(
     """A dispatcher over ``recipe`` and the objects of ``live``, with a data store of its own."""
     storage = data_storage(tmp_path / "records")
     return Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=replace(live, data_store=storage.data),
         local_artifact_dir=tmp_path / "staged",
@@ -222,6 +221,7 @@ def _serve(
         record_storage=storage.inner,
         coordination=memory_coordination(),
         hold_local_cycles=hold_local_cycles,
+        recipes=FixedRecipe(recipe),
     )
 
 
@@ -787,12 +787,12 @@ def test_a_flat_scenario_without_a_durable_log_still_serves_its_head(tmp_path: P
     tree.mkdir()
     (tree / "rules.md").write_text("seed")
     dispatcher = Dispatcher(
-        _TreeRecipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(harness_facts=tree_facts({"rules.md": "seed"})),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(None),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(_TreeRecipe()),
     )
     try:
         scenario = dispatcher.get_or_create_scenario("agent")
@@ -927,12 +927,12 @@ def test_only_a_deployment_of_several_components_evaluates_through_the_service(
 
     built: dict[str, Any] = {}
 
-    def dispatcher(recipe: Recipe, *args: Any, **kwargs: Any) -> SimpleNamespace:
+    def dispatcher(*args: Any, **kwargs: Any) -> SimpleNamespace:
         built.update(live=kwargs["live"], hold=kwargs["hold_local_cycles"])
         return SimpleNamespace(services=ServiceSet.of(kwargs["components"]))
 
-    monkeypatch.setattr(assembly, "load_deployment", lambda *args, **kwargs: (Recipe(), LiveObjects()))
-    monkeypatch.setattr(assembly, "harness_components", lambda recipe, live, *args, **kwargs: live)
+    monkeypatch.setattr(assembly, "deployment_objects", lambda *args, **kwargs: LiveObjects())
+    monkeypatch.setattr(assembly, "harness_components", lambda live, *args, **kwargs: live)
     monkeypatch.setattr(assembly, "Dispatcher", dispatcher)
     monkeypatch.setattr(GitLFSRepositoryBackendFactory, "from_config", lambda *args, **kwargs: lambda name: object())
     settings = ServiceSettings(
@@ -952,16 +952,14 @@ def test_only_a_deployment_of_several_components_evaluates_through_the_service(
 
 
 @pytest.mark.unit
-def test_a_composite_names_its_harness_component_in_its_served_endpoint(tmp_path: Path) -> None:
-    harness, _ = harness_recipe(tmp_path, lambda workspace, services: None)
+def test_a_deployment_of_weights_and_a_harness_names_its_harness_component_in_its_served_endpoint() -> None:
     live = LiveObjects(
         runtime=StubInferenceRuntime(),
         training_facts=config_facts(),
         served_endpoint=ServedEndpoint("http://127.0.0.1:8900", token="t"),
     )
-    composite = CompositeRecipe(components={"harness": harness, "weights": _ConfigRecipe()})
     # The service builds the deployment's harness models with the name of the harness component.
-    built = with_harness_components(composite, live, HarnessDeploymentSettings(), {}, runs_training=False)
+    built = with_harness_components(live, HarnessDeploymentSettings(), {}, runs_training=False)
     served = harness_served_model(built, "agent", "harness")
     assert harness_served_model(built, "agent", "weights") is None
     # The evaluation calls of the harness go to the service's route that names the component.

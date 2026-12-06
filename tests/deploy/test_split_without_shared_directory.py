@@ -43,7 +43,7 @@ from reef.artifact.sources import REFERENCE_FILE, DirectorySource, HuggingFaceRe
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_import, harness_manifest, harness_step_records, step_progress
 from reef.control.operations.scenario_files import artifact_directory
-from reef.control.scenario.factory import ItemStart
+from reef.control.scenario.factory import FixedRecipe, ItemStart
 from reef.control.scenario.live_objects import LiveObjects, deployment_checks
 from reef.control.workers.scenario_deletes import DELETES_QUEUE
 from reef.control.workers.work_retention import EndedWorkSweeper
@@ -189,7 +189,6 @@ def split(
         if apart
     }
     control = Dispatcher(
-        recipe,
         git_backends(tmp_path / "control"),
         live=replace(live, training_component=None, harness_component=None, data_store=storage.data),
         local_artifact_dir=tmp_path / "control" / "staged",
@@ -197,12 +196,12 @@ def split(
         record_storage=storage.inner,
         coordination=coordination,
         components=frozenset(SERVICE_NAMES) - {"training"} - names,
+        recipes=FixedRecipe(recipe),
     )
     apart: dict[str, Dispatcher] = {} if services is None else services
     for name in sorted(names):
         service_storage = data_storage(tmp_path / "records")
         apart[name] = Dispatcher(
-            recipe,
             git_backends(tmp_path / name),
             live=replace(live, training_component=None, harness_component=None, data_store=service_storage.data),
             local_artifact_dir=tmp_path / name / "staged",
@@ -212,6 +211,7 @@ def split(
                 "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
             ),
             components=frozenset({name}),
+            recipes=FixedRecipe(recipe),
         )
     training_backends = git_backends(tmp_path / "training")
     workers: list[TrainingJobWorker | TrainingCheckWorker] = []
@@ -699,12 +699,12 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
     recipe = Recipe()
     storage = data_storage(tmp_path / "records")
     control = Dispatcher(
-        recipe,
         git_backends(tmp_path / "control"),
         live=LiveObjects(data_store=storage.data),
         scenario_storage=storage,
         record_storage=storage.inner,
         coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None),
+        recipes=FixedRecipe(recipe),
     )
     try:
         assert control.get_or_create_scenario("demo") is not None
@@ -720,7 +720,6 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
 
         service_storage = data_storage(tmp_path / "records")
         service = Dispatcher(
-            recipe,
             git_backends(tmp_path / "data"),
             live=LiveObjects(data_store=service_storage.data),
             scenario_storage=service_storage,
@@ -729,6 +728,7 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
                 "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
             ),
             components=frozenset({"data"}),
+            recipes=FixedRecipe(recipe),
         )
         try:
             wait_until(

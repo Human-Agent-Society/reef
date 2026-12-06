@@ -57,6 +57,7 @@ from reef.api.app import create_app
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.loading import load_config
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.records_types import SCENARIO_HEADER, RequestType
@@ -248,12 +249,12 @@ class RunService:
         self.port = port
         self.base_url = f"http://127.0.0.1:{port}"
         self.dispatcher = Dispatcher(
-            recipe,
             InMemoryRepositoryBackend.factory(directory=run_dir / "artifacts"),
             live=live,
             local_artifact_dir=run_dir / "staged",
             scenario_storage=SQLiteScenarioStorage(run_dir / "reef-data"),
             coordination=memory_coordination(),
+            recipes=FixedRecipe(recipe),
         )
         self.app = create_app(
             self.dispatcher,

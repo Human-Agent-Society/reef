@@ -29,7 +29,7 @@ from reef.artifact.repository import StoredFiles
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.scenario.binding import activate_snapshot
-from reef.control.scenario.factory import ScenarioFactory
+from reef.control.scenario.factory import FixedRecipe, ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents, snapshot_components
@@ -279,12 +279,12 @@ def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp
     runtime = StubInferenceRuntime()
     recipe = two_component_recipe()
     dispatcher = Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=two_component_live(runtime),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
     try:
         scenario = dispatcher.get_or_create_scenario("agent")
@@ -434,12 +434,12 @@ def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: P
     repositories = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     with closing(SQLiteScenarioStorage(tmp_path / "store")) as storage:
         factory = ScenarioFactory(
-            two_component_recipe(),
             repositories,
             live=two_component_live(),
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=storage,
             experiment_tracker=NullExperimentTracker(),
+            recipes=FixedRecipe(two_component_recipe()),
         )
         with closing(factory.load_or_create("agent")) as scenario:
             initial = {name: state["active"] for name, state in scenario.artifact_status().items()}
@@ -519,11 +519,11 @@ def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: P
         shutil.rmtree(tmp_path / "staged")
         with closing(SQLiteScenarioStorage(tmp_path / "empty-store")) as empty_storage:
             checkpoint_factory = ScenarioFactory(
-                two_component_recipe(),
                 repositories,
                 live=two_component_live(),
                 scenario_storage=empty_storage,
                 experiment_tracker=NullExperimentTracker(),
+                recipes=FixedRecipe(two_component_recipe()),
             )
             with closing(checkpoint_factory.load_or_create("agent")) as recovered:
                 assert recovered.current_snapshot() == active
@@ -595,12 +595,11 @@ def test_restoring_a_selection_does_not_readmit_unchanged_component_artifacts(tm
 
     with closing(SQLiteScenarioStorage(tmp_path / "store")) as storage:
         factory = ScenarioFactory(
-            # The unchanged default weights do not pass training admission.
-            two_component_recipe(),
             InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
             live=two_component_live(weights=ComponentSpec(validator=TrainedWeights())),
             scenario_storage=storage,
             experiment_tracker=NullExperimentTracker(),
+            recipes=FixedRecipe(two_component_recipe()),
         )
         with closing(factory.load_or_create("agent")) as scenario:
             for step in (1, 2):
@@ -623,11 +622,11 @@ def test_selection_recovers_after_record_append_before_head_movement(tmp_path: P
     repositories = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     with closing(SQLiteScenarioStorage(tmp_path / "store")) as storage:
         factory = ScenarioFactory(
-            two_component_recipe(),
             repositories,
             live=two_component_live(),
             scenario_storage=storage,
             experiment_tracker=NullExperimentTracker(),
+            recipes=FixedRecipe(two_component_recipe()),
         )
         with closing(factory.load_or_create("agent")) as scenario:
             scenario.commit(
@@ -665,12 +664,12 @@ def test_selection_recovers_after_record_append_before_head_movement(tmp_path: P
 def test_a_held_artifact_activates_without_the_manifest_of_its_parent(tmp_path: Path) -> None:
     """An activation reads the active selection and the artifact's snapshot only: the creation's bytes may be gone."""
     dispatcher = Dispatcher(
-        two_component_recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=two_component_live(),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(two_component_recipe()),
     )
     try:
         scenario = dispatcher.get_or_create_scenario("agent")
@@ -702,12 +701,12 @@ def test_a_held_artifact_activates_without_the_manifest_of_its_parent(tmp_path: 
 def test_an_activation_after_a_rejected_harness_step_adds_no_harness_artifact(tmp_path: Path) -> None:
     """The tree a rejected step served is the last one named; activating the served artifact changes nothing."""
     dispatcher = Dispatcher(
-        two_component_recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=two_component_live(),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(two_component_recipe()),
     )
     try:
         scenario = dispatcher.get_or_create_scenario("agent")
@@ -742,12 +741,12 @@ def test_an_activation_and_a_restore_run_no_check(tmp_path: Path, monkeypatch: A
     """A stored artifact was admitted when it was stored and does not change, so selecting it checks nothing: no
     process fetches files to check them again."""
     dispatcher = Dispatcher(
-        two_component_recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=two_component_live(),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(two_component_recipe()),
     )
     try:
         scenario = dispatcher.get_or_create_scenario("agent")

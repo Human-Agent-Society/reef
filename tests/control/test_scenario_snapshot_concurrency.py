@@ -20,6 +20,7 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from reef.artifact import Artifact, ArtifactPublicationError, DefaultStart, InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario import Scenario
+from reef.control.scenario.factory import FixedRecipe
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import CommitPendingError
 from reef.recipe.stages import PipelineSpec
@@ -80,7 +81,6 @@ def local_scenario(tmp_path):
     _BlockingJobData.started = Event()
     _BlockingJobData.resume = Event()
     dispatcher = Dispatcher(
-        _LocalRecipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(backend),
         local_artifact_dir=tmp_path / "staged",
@@ -89,6 +89,7 @@ def local_scenario(tmp_path):
         # Control's local training workers run no cycle: a woken worker would prepare and commit the same result as
         # the test.
         hold_local_cycles=True,
+        recipes=FixedRecipe(_LocalRecipe()),
     )
     # The test makes the samples and commits each step itself: no samples worker makes them.
     without_samples_worker(dispatcher)

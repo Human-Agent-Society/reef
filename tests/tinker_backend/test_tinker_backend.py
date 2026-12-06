@@ -25,7 +25,7 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
 from reef.cli import main
-from reef.control.scenario.factory import RecipeLoader
+from reef.control.scenario.factory import FixedRecipe, RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import RuntimeConfigError, UpstreamStatusError
@@ -964,12 +964,12 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
         component.start_jobs()
         inference = TinkerInferenceRuntime(client, base_model=MODEL)
         dispatcher = Dispatcher(
-            PolicyRecipe(pipeline_stages=job_sized_stages(PolicyRecipe.pipeline_spec())),
             factory,
             live=LiveObjects(runtime=inference, training_component=component, training_facts=component.facts),
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             coordination=memory_coordination(),
+            recipes=FixedRecipe(PolicyRecipe(pipeline_stages=job_sized_stages(PolicyRecipe.pipeline_spec()))),
         )
         return dispatcher, component, inference
 
@@ -1096,7 +1096,6 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
             return TTTDRecipe(pipeline_stages=step_grid)
 
     dispatcher = Dispatcher(
-        Recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(runtime=inference, training_component=component, training_facts=component.facts),
         local_artifact_dir=tmp_path / "staged",

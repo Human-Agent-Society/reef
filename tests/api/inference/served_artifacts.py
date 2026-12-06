@@ -8,6 +8,7 @@ from tests.support.runtime_stubs import live_objects
 
 from reef.artifact import InMemoryRepositoryBackend, RepositoryBackendFactory
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.inference.interfaces import InferenceHandler
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -58,12 +59,12 @@ def serving_dispatcher(
     component = NamedComponent(tmp_path / "exported", inference_type)
     backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     value = Dispatcher(
-        TestPolicyRecipe(),
         backend_factory,
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
     return value, component, backend_factory
 

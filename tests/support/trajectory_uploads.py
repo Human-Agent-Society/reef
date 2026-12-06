@@ -24,6 +24,7 @@ from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_service import DataWorker, data_jobs
 from reef.control.operations.data_transfer import ArchiveWriters
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.recipe import Recipe
 from reef.recipe.base import WeightTrainingRecipe
@@ -174,12 +175,12 @@ def dispatcher_for(
     coordination = memory_coordination()
     storage = SQLiteScenarioStorage(tmp_path / "records", task_files=task_files, data=data)
     dispatcher = Dispatcher(
-        recipe,
         factory or InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(data_store=data) if live is None else replace(live, data_store=data),
         scenario_storage=DataScenarioStorage(storage, data),
         record_storage=storage,
         coordination=coordination,
+        recipes=FixedRecipe(recipe),
     )
     # The data service runs the data jobs, as assembly runs it.
     dispatcher.workers.add(

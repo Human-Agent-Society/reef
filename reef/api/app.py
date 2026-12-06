@@ -41,7 +41,6 @@ from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.scenario.live_objects import harness_adapter
 from reef.inference.interfaces import InferenceHandler
-from reef.recipe import Recipe
 from reef.routing.manifest import RoutingAdapter, RoutingRequestError, RoutingSnapshot, check_policy_change
 from reef.routing.preview import PreviewSettings, RoutingPreviewClient
 from reef.storage.scenario.records import RecordRetention
@@ -302,8 +301,10 @@ def create_app(
     if routing is not None:
         if not accepted_tokens:
             raise ValueError("routing requires a service token")
-        if type(dispatcher.recipe) is not Recipe or dispatcher.live.training_component is not None:
-            raise ValueError("routing requires the base record-only Recipe")
+        if dispatcher.live.training_facts is not None or dispatcher.live.harness_facts is not None:
+            raise ValueError(
+                "routing requires a deployment that trains nothing: no training.backend and no harness section"
+            )
         if preview is None:
             raise ValueError("routing requires the Semantic Router preview settings")
     elif preview is not None:

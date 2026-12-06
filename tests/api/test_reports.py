@@ -18,6 +18,7 @@ from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTT
 from reef.api.request_handling import normalize_request_payload
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.reports import Report, ReportValidationError, ScoredRolloutReport, TeacherContextReport
@@ -365,10 +366,10 @@ def test_json_schema_agrees_with_control_for_each_shipped_report_type() -> None:
 def _dispatcher(recipe: Recipe, name: str, *, record_dir: Path | None = None) -> Dispatcher:
     root = Path(tempfile.mkdtemp(prefix="reef-artifacts-"))
     return Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(directory=root / "repository"),
         scenario_storage=SQLiteScenarioStorage(record_dir),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
 
 

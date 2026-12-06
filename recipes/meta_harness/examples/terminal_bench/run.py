@@ -13,11 +13,13 @@ from pathlib import Path
 from typing import Any
 
 from harness import benchmark
+
 from recipes.meta_harness.population import search_population
 from recipes.meta_harness.recipe import MetaHarnessRecipe
 from reef.artifact import GitLFSRepositoryBackend
 from reef.config.loading import load_config
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
@@ -104,7 +106,6 @@ def open_campaign(recipe: HarnessEvolutionRecipe, live: LiveObjects, directory: 
     cycle would commit the same step a second time.
     """
     return Dispatcher(
-        recipe,
         GitLFSRepositoryBackend.factory(
             directory / "artifacts.git",
             work_dir=directory / "artifact-work",
@@ -117,6 +118,7 @@ def open_campaign(recipe: HarnessEvolutionRecipe, live: LiveObjects, directory: 
         coordination=open_coordination(
             "sqlite", agent_record_dir=str(directory / "reef-data"), record_database_url=None
         ),
+        recipes=FixedRecipe(recipe),
     )
 
 

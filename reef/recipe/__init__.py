@@ -3,17 +3,16 @@
 A recipe is *how records and their feedback become a new version of the
 weights or the harness*. This package holds everything a method binds to:
 
-- ``base`` — ``Recipe`` (the default record-only recipe and base contract:
+- ``base`` — ``Recipe`` (the record-only recipe of a scenario that mounts none, and the base contract:
   its stages, its report type and ``trained_component``) and
   ``WeightTrainingRecipe``, with its default job parameters.
 - ``stages`` — ``PipelineSettings``, the samples class and the jobs class of a
-  recipe with their configs, read from the deployment's ``pipeline`` section.
+  recipe with their configs, read from the recipe file's ``pipeline`` section.
 - ``harness`` — ``HarnessEvolutionRecipe``, the configuration of every harness
   evolution method; ``reef.train.harness_backend`` builds itself from it.
 - ``composite`` — ``CompositeRecipe`` maps each snapshot component's name to
-  its recipe, and ``component_recipes`` gives the recipes of any deployment;
+  its recipe, and ``component_recipes`` gives the recipes of any recipe;
   the scenario runs their trainers side by side.
-- ``deployment`` — the harness recipe among the recipes of a composite.
 - ``loading`` — the one loader: ``load_recipe`` makes the recipe value of a
   class from its config, and ``build_recipe`` from a class reference. A recipe
   class declares its configuration and does not load itself.

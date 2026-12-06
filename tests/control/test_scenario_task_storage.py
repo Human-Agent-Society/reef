@@ -15,7 +15,6 @@ from reef.artifact.components import ScenarioComponents
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import read_trainer_specs
 from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers
-from reef.recipe import Recipe
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -25,7 +24,6 @@ def test_a_scenario_pipeline_opens_the_task_stores_of_its_session(tmp_path: Path
     initial.mkdir()
     (initial / "model.txt").write_text("initial", encoding="utf-8")
     dispatcher = Dispatcher(
-        Recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),

@@ -16,6 +16,7 @@ from reef.api.app import create_app
 from reef.artifact import Artifact, ArtifactPublicationError, InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.operational_metrics import OperationalMetrics
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, ReefError, RequestType
 from reef.core.trajectory.atif import source_record_id
@@ -148,13 +149,13 @@ def start_dispatcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         component = DurableComponent(tmp_path / "checkpoints", **component_options)
         factory = (backend_type or InMemoryRepositoryBackend).factory(directory=tmp_path / "repository")
         dispatcher = Dispatcher(
-            TestPolicyRecipe(max_artifact_lag=max_artifact_lag),
             factory,
             live=live_objects(component, component.inference),
             local_artifact_dir=tmp_path / "staged",
             experiment_tracker=experiment_tracker,
             scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
             coordination=memory_coordination(),
+            recipes=FixedRecipe(TestPolicyRecipe(max_artifact_lag=max_artifact_lag)),
         )
         opened.append((component, dispatcher))
         return component, dispatcher

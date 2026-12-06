@@ -15,6 +15,7 @@ from tests.support.samples import made_task
 
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.reports import ScoredRolloutReport
 from reef.recipe.base import WeightTrainingRecipe
@@ -90,9 +91,9 @@ def dispatcher_for(tmp_path, recipe, live=None):
             training_facts=StubFacts(component),
         )
     return Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
