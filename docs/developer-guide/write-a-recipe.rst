@@ -127,8 +127,14 @@ The samples wait in the sample store. When enough samples wait, control makes on
 file sets how many: ``recipe.jobs.job-samples``. By default the job takes the samples as they come, so ``minimal``
 writes nothing for this step.
 
+The job's data is a ``JobData``: an ID, ``data_id``, and the samples that the job trains, in order. Control gives
+each job its ID. A job that control starts when enough samples wait has the ID ``<scenario>:data:<number>``, where
+the number counts the jobs of the scenario. A job that a training request starts has the ID
+``<scenario>:request:<request id>``. The training service and the job's records use this ID.
+
 A recipe that must arrange the samples of a job names a ``Jobs`` class in the attribute ``jobs``. Its
-``make_job_data(samples, data_id)`` gets the waiting samples, oldest first, and returns the job's data. For example,
+``make_job_data(samples, data_id)`` gets the waiting samples, oldest first, and the ID that control chose. It returns
+a ``JobData`` with that same ID and the samples in the order to train them. For example,
 TTT-Discover arranges one step as groups of rollouts (`jobs.py <../../recipes/tttd/jobs.py>`__), and GEPA makes each
 job one minibatch (`jobs.py <../../recipes/gepa/jobs.py>`__).
 
@@ -140,8 +146,25 @@ runs once for each job, before the training. It gets all the samples of the job 
 whether the job trains, and optionally one advantage for each sample. The loss runs at each optimizer step, on the
 training backend, where the model is.
 
-``minimal`` uses ``"sft"``, an algorithm that Reef has. Every job trains, and the loss is the cross-entropy on each
-reply of the model. Most recipes start this way.
+``minimal`` names ``"sft"``, an algorithm that Reef has. On Slime, the name selects this class
+(`sft.py <../../reef/train/slime_backend/objectives/sft.py>`__):
+
+.. code:: python
+
+   class SftAlgorithm(SlimeAlgorithm):
+       """Train each response token that the loss mask selects, with the same weight. Rollout log probs are not necessary."""
+
+       name = "sft"
+       loss_type = "sft_loss"
+       advantages = "forbidden"
+       # The target is fixed and the loss reads no old-policy log probs. Thus each pass trains the same loss.
+       supports_multiple_epochs = True
+
+``name`` is the name that a recipe writes in ``algorithm``. ``loss_type`` selects Slime's own ``sft_loss``: the
+cross-entropy on each token of the model's replies. The class keeps the default ``prepare_job``, so every job trains.
+``advantages = "forbidden"`` fails a job whose ``prepare_job`` returns advantages, because this loss would ignore
+them. On
+Tinker, the same name selects a cross-entropy loss of Tinker. Most recipes start with ``"sft"``.
 
 A recipe with its own loss writes a class for its training backend. SDFT's class subclasses ``SlimeAlgorithm``. It
 keeps the default ``prepare_job`` and names two functions that run on the GPU workers

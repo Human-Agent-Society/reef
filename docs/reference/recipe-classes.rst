@@ -144,6 +144,8 @@ Jobs
 
 - ``samples`` are the samples of the job, oldest first. The job uses up every one of them, also one that the result
   leaves out.
+- ``data_id`` is the ID that control gives the job: ``<scenario>:data:<number>`` for a job that starts when enough
+  samples wait, and ``<scenario>:request:<request id>`` for a job of a training request.
 - The result has the ID ``data_id``. Its ``samples`` are the samples that the job trains, in training order.
 - The default holds the samples as they come (`distill.py <../../reef/train/jobs/distill.py>`__).
 - ``recipe.jobs.job-samples`` sets how many samples start a job.
