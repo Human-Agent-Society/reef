@@ -389,8 +389,9 @@ Rules
 Test it
 -------
 
-- ``prepare_job``: ``OfflinePipeline(recipe, backend=...).prepare(job)``, with the backend that your class
-  subclasses, as in `The smallest algorithm`_.
+- ``prepare_job``: ``OfflinePipeline.from_deployment(serve, recipe).prepare(job)``, with a deployment file of the
+  backend that your class subclasses, as in `The smallest algorithm`_. ``OfflinePipeline(recipe, backend=...)``
+  takes a recipe object and the backend's name instead.
 - The loss on small CPU tensors, as `test_sdft_worker.py <../../tests/recipes/sdft/test_sdft_worker.py>`__ does.
 - A Slime algorithm's conventions: add its name to
   `test_slime_algorithm_contract.py <../../tests/slime_backend/test_slime_algorithm_contract.py>`__.

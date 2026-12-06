@@ -395,17 +395,12 @@ def test_readme_quickstart_runs_twice_on_one_reef_server(provider_service):
     # The second run repeats the scenario creation of the first run.
     for name in ("README.md", "README.zh.md"):
         blocks = re.findall(r"^```bash\n(.*?)^```$", (root / name).read_text(encoding="utf-8"), re.M | re.S)
-        [call] = [block for block in blocks if "/v1/chat/completions" in block]
-        [report] = [block for block in blocks if "/reef/report" in block]
-        # The report block runs in the terminal of the call block, which sets H in its first line.
-        header = call.splitlines()[0]
-        assert header.startswith("H="), name
-        deadline = time.monotonic() + 15
-        # Until the scenario's inference is ready, the call answers inference_starting, as the README says.
-        while (receipt := re.search(r"^x-reef-agent-record-id: (\S+)", run(call), re.M | re.I)) is None:
-            assert time.monotonic() < deadline, log_path.read_text()
-            time.sleep(0.1)
-        assert '"request_type": "report"' in run(f"{header}\n{report.replace('<the receipt>', receipt[1])}"), name
+        # The blocks of the second terminal: H of the first one, the wait for ready, the call that keeps RECEIPT, the
+        # report on RECEIPT and the records. They run in one shell, as in the terminal.
+        terminal = [block for block in blocks if '"$H"' in block]
+        assert terminal[0].startswith("H="), name
+        assert ["/inference/status" in block for block in terminal] == [True, False, False], name
+        assert '"request_type": "report"' in run("\n".join(terminal)), name
     forwarded = [(path, key, payload["model"]) for path, key, payload in requests]
     assert forwarded == [("/v1/chat/completions", "Bearer test-upstream-key", "demo")] * 2
     headers = {"Authorization": "Bearer test-token"}

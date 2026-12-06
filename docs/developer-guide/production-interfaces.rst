@@ -610,6 +610,9 @@ when a person activates it. Control calls it at two moments:
 #. An evaluation of a version finishes: control calls ``activates_evaluated(artifact_id, evaluation)``, and
    activates the version when the answer is true.
 
+A plain ``Evaluation`` answers in ``accepts`` instead. `When control asks
+<../reference/recipe-classes.rst#when-control-asks>`__ compares the two kinds of class.
+
 **Base class.** ``ActivationRule`` (`reef/core/activation.py <../../reef/core/activation.py>`__; the built-in rules
 are in `reef/evaluation/activation.py <../../reef/evaluation/activation.py>`__).
 
@@ -645,9 +648,10 @@ the rule that decides is, in order (`Who decides <write-a-recipe.rst#who-decides
 #. else the recipe class's ``evaluation`` (`Recipe classes <../reference/recipe-classes.rst#evaluation>`__). Its
    default is ``always``.
 
-An activation rule is an ``Evaluation`` that can take a config. A recipe class builds its ``evaluation`` without
-config, so a rule that needs config, such as ``evaluated``, goes in the recipe file's section. For one recipe's own
-decision, write a plain ``Evaluation`` instead (`Write a recipe <write-a-recipe.rst#the-evaluation>`__). This block is from
+An activation rule subclasses ``Evaluation`` and can take a config. For a weight recipe, control never calls its
+``accepts``. A recipe class builds its ``evaluation`` without config, so a rule that needs config, such as
+``evaluated``, goes in the recipe file's section. For one recipe's own decision, write a plain ``Evaluation``
+instead (`Write a recipe <write-a-recipe.rst#the-evaluation>`__). This block is from
 `recipe-demo.yaml <../../recipes/beta/reefine/examples/configs/recipe-demo.yaml>`__:
 
 .. code:: yaml

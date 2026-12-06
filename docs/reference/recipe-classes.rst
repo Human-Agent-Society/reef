@@ -32,7 +32,8 @@ and the classes that Reef has. To learn how the classes fit together, read
    * - ``evaluation``
      - ``Evaluation``
      - control
-     - Once for each new version: when training publishes it, or when its evaluation finishes
+     - When training publishes a new version, or when its evaluation finishes
+       (`When control asks`_)
 
 Report
 ------
@@ -220,7 +221,8 @@ backend runs. ``recipe.algorithm`` of the recipe file sets its options, which ea
 **Classes that Reef has.** ``sft`` on both backends: cross-entropy on each reply of the model. ``slime_dataset`` on
 Slime: Slime's own rollouts and loss on a prompt dataset.
 
-`Write an algorithm <../developer-guide/write-an-algorithm.rst>`__ lists every member of the three classes.
+`Write an algorithm <../developer-guide/write-an-algorithm.rst>`__ lists every member of ``WeightAlgorithm``,
+``SlimeAlgorithm`` and ``TinkerAlgorithm``.
 
 Harness algorithm
 ~~~~~~~~~~~~~~~~~
@@ -265,12 +267,48 @@ Evaluation
   tasks with each side. With ``()``, no task runs.
 - Only a harness recipe can compare with the current version. A weight recipe scores only the new version: a weight
   recipe whose ``evaluation`` names the side ``current`` raises ``TypeError`` when Python defines the recipe class.
-- For a weight recipe, control asks when a training step publishes the version (``sides = ()``), or when the
-  evaluation of the version finishes. The evaluation runs the tasks of the scenario's ``eval`` split, as the
+- For a weight recipe, control asks when a training step publishes the version, or when an evaluation of the
+  version finishes (`When control asks`_). The evaluation runs the tasks of the scenario's ``eval`` split, as the
   scenario's ``artifact_evaluation`` setting sets. Without ``artifact_evaluation``, a class that reads scores lets no
   version serve (`Write a recipe <../developer-guide/write-a-recipe.rst#the-evaluation>`__).
 - For a weight recipe, the recipe file's ``activation`` section replaces the class, and a scenario's ``activation``
   setting replaces both (`Who decides <../developer-guide/write-a-recipe.rst#who-decides>`__).
+
+When control asks
+~~~~~~~~~~~~~~~~~
+
+For a weight recipe, control asks the class that decides (`Who decides
+<../developer-guide/write-a-recipe.rst#who-decides>`__) at two moments. The method that it calls depends on the
+kind of class:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Class that decides
+     - When a training step publishes a version
+     - When an evaluation of the version finishes
+   * - ``Evaluation`` with ``sides = ()``
+     - ``accepts(VersionScores())``, with empty scores. True: the version serves at once
+     - Nothing
+   * - ``Evaluation`` with ``sides = ("candidate",)``, such as ``PassingVersions`` of `Write a recipe
+       <../developer-guide/write-a-recipe.rst#the-evaluation>`__
+     - Nothing: the version does not serve yet
+     - ``accepts(scores)``, with the new version's scores in ``scores.candidate``. True: the version serves
+   * - ``ActivationRule``, such as ``always``, ``never`` and ``evaluated``
+     - ``activates(made)``. True: the version serves at once
+     - ``activates_evaluated(artifact_id, evaluation)``, with the scores in ``evaluation.scores``, a
+       ``PolicyEvaluation``. True: the version serves. The default returns False
+
+Control calls the method of the second column after each evaluation of the version: the one that
+``artifact_evaluation`` starts, and one that a client asks for. For a weight recipe, control never calls ``accepts``
+of an ``ActivationRule``. The inherited ``accepts`` answers as ``activates`` for empty scores, and False for any
+scores. So a rule that reads scores decides in ``activates_evaluated``, and overrides ``accepts`` only where
+something else calls it, such as a test with ``VersionScores``. The contract of a rule is in `Activation rule
+<../developer-guide/production-interfaces.rst#activation-rule>`__.
+
+A harness recipe's training job calls ``accepts(scores)`` of the recipe's ``evaluation`` once, right after the
+method, and keeps the tree when it returns True. The activation rule then decides, as in the last row, whether the
+kept version serves.
 
 ``VersionScores`` (`evaluation.py <../../reef/core/evaluation.py>`__):
 

@@ -114,8 +114,8 @@ with ``null``. A new recipe applies from the next decision:
 - The training start, the version that the next job trains from, stays. So the next job continues from the current
   weights or the current harness tree (`Train from an artifact <../user-guide/operate.rst#train-from-an-artifact>`__).
 
-A scenario's ``samples_config`` and ``activation`` settings apply over the mounted recipe
-(`Scenario updates <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__).
+A scenario's ``samples_config`` setting (its changes to ``recipe.samples``) and its ``activation`` setting apply over
+the mounted recipe (`Scenario updates <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__).
 
 The recipe section
 ------------------
@@ -159,7 +159,9 @@ This recipe file (``recipe.yaml``) trains with SDFT:
        divergence: forward
 
 Each key names the recipe's attribute that it configures (`Write a recipe <../developer-guide/write-a-recipe.rst>`__).
-For backend job parameters, see `Job parameters <recipe-classes.rst#jobs>`__.
+To send backend parameters with every job, such as ``save_interval``, set ``recipe.config.job-parameters``
+(`settings reference <configuration-settings.rst#recipe>`__; an example is in `Task jobs on Slime
+<configuration-training.rst#task-jobs-on-slime>`__).
 
 Choose the implementation
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -168,9 +170,14 @@ Choose the implementation
 
 - ``recipe``: the record-only recipe. It records requests and reports, and trains nothing. A scenario that mounts no
   recipe does the same. The value is the word ``recipe``; it names no class.
-- A class, such as ``my_pkg.method:MyRecipe``. Reef loads it from an installed package, or from the ``recipes``
-  package at the project root above the deployment file: the nearest directory with a ``pyproject.toml``, such as a
-  Reef source checkout. Existing ``PYTHONPATH`` entries take priority.
+- A class, such as ``my_pkg.method:MyRecipe``. Reef imports it from the import path of its processes: first the
+  entries already on it, such as ``PYTHONPATH`` and the installed packages, and then the cookbook root. The
+  cookbook root is the nearest directory above the deployment file with a ``pyproject.toml`` and a
+  ``recipes/__init__.py``, such as a Reef source checkout.
+
+Python imports only the first package named ``recipes`` that it finds. So a recipe inside a Reef checkout goes in
+``recipes/<name>/``, and a recipe outside it has its own top-level package, such as ``my_recipes.<name>``, installed
+or on ``PYTHONPATH`` (`Where the package can be <../developer-guide/write-a-recipe.rst#where-the-package-can-be>`__).
 
 Only a class accepts ``samples``, ``jobs``, ``report`` and the ``pipeline`` and ``activation`` sections.
 
@@ -269,8 +276,9 @@ Without this section:
   (`Recipe classes <recipe-classes.rst#evaluation>`__). Its default is ``always``.
 - Every other recipe activates each new artifact at once.
 
-An activation rule (``ActivationRule``) is an ``Evaluation`` that a recipe file names with a config. So the section
-replaces the weight recipe's ``evaluation`` class.
+An activation rule (``ActivationRule``) subclasses ``Evaluation`` and gets its config from this section. The section
+replaces the weight recipe's ``evaluation`` class. Control asks a rule with other methods than a plain
+``Evaluation`` (`When control asks <recipe-classes.rst#when-control-asks>`__).
 
 The rules:
 
@@ -285,7 +293,9 @@ The rules:
        kinds that the adapter supports.
    * - ``evaluated``
      - Activates an artifact once its evaluation reaches ``min_mean_score``. It needs the scenario setting
-       ``artifact_evaluation`` (below). Without it, Reef logs a warning and leaves new artifacts inactive.
+       ``artifact_evaluation`` (below). Without it, Reef logs a warning and leaves new artifacts inactive. It works
+       only on a runtime that answers from any version, such as Tinker. On Slime with SGLang, Reef refuses
+       ``artifact_evaluation``: use ``never``.
    * - ``never``
      - Keeps new artifacts inactive. It takes no config.
    * - A custom ``ActivationRule``

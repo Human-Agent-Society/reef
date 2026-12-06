@@ -2,8 +2,7 @@ Operate a deployment
 ====================
 
 This runbook has one section for each task on a running deployment, with the command and the result to check.
-Each task runs while Reef runs, except one: on Slime, to continue from another deployment's checkpoint, you start a
-new deployment (`Train from an artifact`_).
+Start with `Check health and status`_.
 
 - **You will:** check a deployment, change what a scenario trains and serves, and recover after a restart.
 - **You need:** a running deployment (`Use Reef <use-reef.rst>`__), and a terminal with ``REEF_URL`` and
@@ -93,8 +92,10 @@ Mount the file again. Or set the rule of one scenario with ``POST .../update``:
 
 Result: after the next job, the new artifact has ``active: false`` in the artifact list.
 
-- ``always`` (default): each new version serves at once. Its config ``review_kinds`` lists kinds of harness file,
-  such as ``[skill]``: a new harness version that changes one of them waits until you serve it.
+- ``always``: each new version serves at once. Its config ``review_kinds`` lists kinds of harness file, such as
+  ``[skill]``: a new harness version that changes one of them waits until you serve it. Without an ``activation``
+  section, the recipe decides the rule, and ``always`` is its default
+  (`The activation section <../reference/configuration-recipe.rst#the-activation-section>`__).
 - ``never``: you `set what the scenario serves <#set-what-a-scenario-serves>`__.
 - ``evaluated``: a version serves when its evaluation mean score reaches ``min_mean_score``. It needs the
   evaluation of the next section.
@@ -201,8 +202,25 @@ Set the checkpoint cadence
 --------------------------
 
 Choose how often a job saves: set ``save_interval`` in ``recipe.config.job-parameters`` of the recipe file, and
-mount it again. Recipe file keys use hyphens; the keys inside ``job-parameters`` and inside ``activation.config``
-use underscores:
+mount it again. Note the spelling of the keys:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Keys
+     - Spelling
+     - Example
+   * - The keys of the recipe file
+     - Hyphens
+     - ``job-samples``, ``training-mode``, ``job-parameters``
+   * - The keys inside ``recipe.config.job-parameters``
+     - Underscores
+     - ``save_interval``
+   * - The keys inside ``activation.config``
+     - Underscores
+     - ``min_mean_score``
+
+This part of ``recipe.yaml`` sets it to 2:
 
 .. code:: yaml
 

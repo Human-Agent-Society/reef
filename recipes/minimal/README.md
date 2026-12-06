@@ -1,8 +1,9 @@
 # Minimal recipe
 
 The smallest complete recipe. It fine-tunes the served model on the agent runs that pass your own check, such as a
-test suite. Copy it to start a new recipe: [Write a recipe](../../docs/developer-guide/write-a-recipe.rst) explains
-it step by step.
+test suite. [Write a recipe](../../docs/developer-guide/write-a-recipe.rst) explains it step by step. To start a new
+recipe, copy it and rename every `minimal` as
+[Start your own recipe](../../docs/developer-guide/write-a-recipe.rst#start-your-own-recipe) lists.
 
 - **You will:** send runs until four pass, and see Reef train and serve a new version of the model.
 - **You need** one of these, from a Reef checkout:
@@ -87,7 +88,8 @@ minimal/
 
 The tests are in [`tests/recipes/minimal/`](../../tests/recipes/minimal/):
 
-- [`test_recipe.py`](../../tests/recipes/minimal/test_recipe.py): the template to copy for a new recipe's test.
+- [`test_recipe.py`](../../tests/recipes/minimal/test_recipe.py): the template to copy for a new recipe's test. It
+  checks which runs became samples, so it fails when the samples rule is wrong.
   [Write a recipe](../../docs/developer-guide/write-a-recipe.rst#write-the-test) explains it.
 - [`test_evaluation.py`](../../tests/recipes/minimal/test_evaluation.py) and
   [`test_algorithm.py`](../../tests/recipes/minimal/test_algorithm.py): templates for a test of an evaluation class

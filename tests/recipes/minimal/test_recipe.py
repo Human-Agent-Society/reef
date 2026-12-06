@@ -20,18 +20,23 @@ def pipeline(monkeypatch, tmp_path):
 
 
 @pytest.mark.unit
-def test_runs_that_pass_make_one_job(pipeline):
-    for run in range(5):
-        receipt = pipeline.call([{"role": "user", "content": f"What is {run} + 2?"}], str(run + 2))
-        # The last run fails its check.
-        pipeline.report([receipt], score=1.0 if run < 4 else 0.0)
+def test_only_the_runs_that_pass_train(pipeline):
+    # Five runs. The first one fails its check, and the other four pass.
+    questions = [f"What is {run} + 2?" for run in range(5)]
+    for run, question in enumerate(questions):
+        receipt = pipeline.call([{"role": "user", "content": question}], str(run + 2))
+        pipeline.report([receipt], score=0.0 if run == 0 else 1.0)
 
-    # The run that failed made no sample. Four samples make one job of the built-in sft algorithm.
-    assert len(pipeline.samples()) == 4
+    # The next job takes the first four samples (job-samples: 4). The run that failed made no sample, so they are
+    # the four runs that passed. A samples class that trained every run would give the first four runs.
+    trained = [sample.trajectory["steps"][0]["message"] for sample in pipeline.samples()]
+    assert trained == questions[1:]
     job = pipeline.next_job()
     assert job is not None and len(job.data.samples) == 4
+    # The job trains the built-in sft algorithm, and no samples wait after it.
     assert job.parameters == {"objective": "sft"}
     assert pipeline.prepare(job).action == "train"
+    assert pipeline.next_job() is None
 
     # Control refuses a report without a score, as RunReport requires one.
     with pytest.raises(ReportValidationError, match="score is required"):

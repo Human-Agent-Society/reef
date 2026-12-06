@@ -9,7 +9,8 @@ Slime, or install the client only to call a Reef server from your agent.
 
   - For the Reef server: Python 3.12 or newer, `uv <https://docs.astral.sh/uv/>`__, and Git LFS. The default artifact
     repository uses Git LFS.
-  - For the GPU image: Docker with GPU access (``docker run --gpus``), and the GPUs that your example names.
+  - For the GPU image: Docker with GPU access (``docker run --gpus``), and the GPUs that your example names. The
+    example of `Use Reef <../user-guide/use-reef.rst>`__ needs two GPUs.
   - For the client only: Python 3.10 or newer.
 
 .. list-table::
@@ -42,7 +43,8 @@ does not have it:
 To check the install, run ``reef serve --help``.
 
 - Activate the environment (``source .venv/bin/activate``) in each new terminal that runs ``reef`` or ``python``.
-- To train on Tinker, also install its extra: ``uv pip install -e '.[tinker]'``.
+- To train on Tinker, also install its extra: ``uv pip install -e '.[tinker]'``. The extra installs PyTorch, a large
+  download: on Linux, PyTorch brings its CUDA libraries, several GB.
 - The guides run the recipes and examples of the checkout. The PyPI release, ``uv pip install reef-infra``, predates
   these docs and has no examples.
 
@@ -60,12 +62,11 @@ From the checkout root, build the image:
 
 To check the build, run ``docker image ls reef``.
 
-Download the model on the host, such as the model of `Use Reef <../user-guide/use-reef.rst>`__, with ``hf`` from
-Reef's install. Then start a shell in the image, from the checkout root:
+Start a shell in the image, from the checkout root:
 
 .. code:: bash
 
-   hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ~/models/Qwen2.5-1.5B-Instruct
+   mkdir -p ~/models
    docker run --gpus all --network host --ipc host --shm-size 32g -it --name reef-gpu \
      -v ~/models:/root/models \
      -v "$PWD":/workspace/Reef \
@@ -78,6 +79,13 @@ Reef's install. Then start a shell in the image, from the checkout root:
 - Run every ``reef`` and ``python`` command of the guides in this shell. The image needs no virtual environment.
 - When a guide says "in a second terminal", open a second shell in the same container:
   ``docker exec -it reef-gpu bash``.
+
+In the image's shell, download the model, such as the model of `Use Reef <../user-guide/use-reef.rst>`__. The image has the
+``hf`` command, so the host needs only Docker. The model lands in ``~/models`` of the host:
+
+.. code:: bash
+
+   hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir /root/models/Qwen2.5-1.5B-Instruct
 
 The `GPU image notes <../../docker/README.md>`__ explain the image's patches and build options. The `development
 guide <../contributing/development.rst#setup>`__ sets up a checkout for changes to Reef.

@@ -33,9 +33,6 @@ Before you start, you need one of these:
 - A Tinker API key, on a host without GPUs, and `Reef from a checkout
   <../getting-started/installation.rst#install-reef-on-a-laptop>`__. Step 1 gives the commands that differ.
 
-On Slime, one deployment trains one scenario. A second scenario that trains needs a second deployment, on other
-ports.
-
 To improve an agent's harness (its rules and skills) instead of its weights, you need no GPU: see
 `Evolve a harness <evolve-your-harness.rst>`__.
 
@@ -65,7 +62,9 @@ the recipe file on the scenario ``demo``:
    reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
 
 ``reef scenario mount`` sends the token of ``$REEF_TOKEN``. The mount creates the scenario and stores the recipe.
-This is the recipe file (`recipe.yaml <../../recipes/minimal/examples/slime/recipe.yaml>`__):
+This is the recipe file (`recipe.yaml <../../recipes/minimal/examples/slime/recipe.yaml>`__). Its last comment names
+``training.config.global_batch_size``, a key of ``serve.yaml``: on Slime it is also 4, so one job of four runs is one
+optimizer step.
 
 .. code:: yaml
 
@@ -80,9 +79,6 @@ This is the recipe file (`recipe.yaml <../../recipes/minimal/examples/slime/reci
 
 ``implementation`` names the recipe class as ``<module>:<class>``. Reef checks the recipe before it stores it, and
 refuses a recipe that fails a check. A scenario without a recipe keeps its records and trains nothing.
-
-The comment names a key of the deployment file: on Slime, ``training.config.global_batch_size`` in ``serve.yaml`` is
-also 4, so one job of four runs is one optimizer step.
 
 On Tinker, start the Tinker files instead. Every later step is the same. In the first terminal, from the checkout
 root:
@@ -161,7 +157,8 @@ four have passed, and then waits until the new version serves:
 
 ``ask`` is the call of step 2, and ``report`` is the report of step 3. Then Reef trains one job on the four runs,
 commits the new version and serves it. The client waits for that version: ``trained_version`` reads the scenario's
-commits.
+commits (`How Reef works <../getting-started/concepts.rst#the-five-ideas>`__, idea 5), and returns the commit of a
+training step whose version serves.
 
 .. code:: python
 
@@ -197,8 +194,8 @@ purpose: it shows the loop, not a gain. `Recipes <recipes.rst>`__ gives measured
 ------------------------------
 
 Reef keeps every version as an artifact, so you can go back to an earlier one at any time. The example
-`versions.py <../../recipes/minimal/examples/versions.py>`__ lists the versions, newest first, and serves the first
-one again:
+`versions.py <../../recipes/minimal/examples/versions.py>`__ lists the versions, newest first, and serves the start
+version again:
 
 .. code:: python
 
@@ -206,7 +203,8 @@ one again:
    for artifact in artifacts:
        print(artifact["artifact_id"], artifact["operation"], "active" if artifact["active"] else "not active")
 
-Then it serves the first version again. The first version takes 100 percent of the scenario's traffic:
+Then it serves the start version, the last one of the list, again. It takes 100 percent of the scenario's
+traffic:
 
 .. code:: python
 
@@ -236,7 +234,8 @@ header ``x-reef-artifact-id``.
 
 To hold new versions back instead of serving each one at once, add an ``activation`` section to the recipe file and
 mount it again. ``never`` waits for you, and ``evaluated`` serves a version when its evaluation score reaches your
-minimum. `Operate a deployment <operate.rst>`__ explains both.
+minimum. Of the two backends of this page, ``evaluated`` works on Tinker only: on Slime, use ``never``.
+`Operate a deployment <operate.rst>`__ explains both.
 
 Use it for your own workload
 ----------------------------
@@ -332,8 +331,8 @@ Common tasks
    * - Go back to an earlier version
      - `Set what the scenario serves <operate.rst#set-what-a-scenario-serves>`__, as in step 5
    * - Run a second workload
-     - ``reef scenario mount <scenario> recipe.yaml``. On Slime, a second scenario that trains needs a second
-       deployment
+     - ``reef scenario mount <scenario> recipe.yaml``. On Slime, read the
+       `limit of the scenario <../getting-started/concepts.rst#the-five-ideas>`__ first
    * - Keep the records in PostgreSQL
      - `Keep the state <production.rst#keep-the-state>`__
    * - Run the services on several hosts

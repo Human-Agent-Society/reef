@@ -51,21 +51,31 @@ export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
 reef serve --model openai/gpt-4o-mini
 ```
 
-In a second terminal, with the same `REEF_TOKEN`, create a scenario and call the model through Reef:
+In a second terminal, with the same `REEF_TOKEN`, create a scenario and wait until it serves:
 
 ```bash
 H="Authorization: Bearer $REEF_TOKEN"
 curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" -d '{"name": "hello"}'
-curl -i http://127.0.0.1:8900/v1/chat/completions -H "$H" -H "x-reef-scenario: hello" \
-  -H "content-type: application/json" -d '{"model": "active", "messages": [{"role": "user", "content": "Hi"}]}'
+until curl -fsS http://127.0.0.1:8900/reef/scenarios/hello/inference/status -H "$H" | grep -q '"state": "ready"'
+do sleep 1; done
 ```
 
-The response header `x-reef-agent-record-id` is the **receipt** of the call. If the answer is `inference_starting`,
-send the call again a second later. Report on the call with its receipt, and read what Reef recorded:
+If the wait does not end, run the status request alone: with `"state": "failed"`, `error` says why.
+
+Call the model through Reef. The command shows the response and keeps its header `x-reef-agent-record-id`, the
+**receipt** of the call, in `RECEIPT`:
+
+```bash
+RECEIPT=$(curl -sS -i http://127.0.0.1:8900/v1/chat/completions -H "$H" -H "x-reef-scenario: hello" \
+  -H "content-type: application/json" -d '{"model": "active", "messages": [{"role": "user", "content": "Hi"}]}' \
+  | tee /dev/stderr | awk 'tolower($1) == "x-reef-agent-record-id:" {print $2}' | tr -d '\r')
+```
+
+Report on the call with its receipt, and read what Reef recorded:
 
 ```bash
 curl http://127.0.0.1:8900/reef/report -H "$H" -H "x-reef-scenario: hello" \
-  -H "content-type: application/json" -d '{"score": 1.0, "references": ["<the receipt>"]}'
+  -H "content-type: application/json" -d "{\"score\": 1.0, \"references\": [\"$RECEIPT\"]}"
 curl http://127.0.0.1:8900/reef/scenarios/hello/records -H "$H"
 ```
 
@@ -164,10 +174,20 @@ while Reef runs. [How Reef works](docs/getting-started/concepts.rst) explains th
 
 The smallest example is the `minimal` recipe, in
 [`recipes/minimal/examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml) and
-[`recipe.yaml`](recipes/minimal/examples/slime/recipe.yaml). After `reef serve -c` starts the deployment and
-`/healthz` answers, this command mounts the recipe on the scenario `demo`:
+[`recipe.yaml`](recipes/minimal/examples/slime/recipe.yaml). On two GPUs, in the
+[Reef GPU image](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training), start the
+deployment. `REEF_MINIMAL_STATE_DIR` is the directory of its state, logs and checkpoints:
 
 ```bash
+export REEF_TOKEN=reef-local
+export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
+reef serve -c recipes/minimal/examples/slime/serve.yaml
+```
+
+In a second terminal, when `/healthz` answers, mount the recipe on the scenario `demo`:
+
+```bash
+export REEF_TOKEN=reef-local
 curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
 reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
 ```

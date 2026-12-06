@@ -48,21 +48,30 @@ export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
 reef serve --model openai/gpt-4o-mini
 ```
 
-在第二个终端中，使用同一个 `REEF_TOKEN`，创建一个 scenario，并通过 Reef 调用模型：
+在第二个终端中，使用同一个 `REEF_TOKEN`，创建一个 scenario，并等待它开始 serve：
 
 ```bash
 H="Authorization: Bearer $REEF_TOKEN"
 curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" -d '{"name": "hello"}'
-curl -i http://127.0.0.1:8900/v1/chat/completions -H "$H" -H "x-reef-scenario: hello" \
-  -H "content-type: application/json" -d '{"model": "active", "messages": [{"role": "user", "content": "Hi"}]}'
+until curl -fsS http://127.0.0.1:8900/reef/scenarios/hello/inference/status -H "$H" | grep -q '"state": "ready"'
+do sleep 1; done
 ```
 
-响应头 `x-reef-agent-record-id` 是这次调用的**回执**。如果返回 `inference_starting`，请一秒后再发一次。用回执对这次调用发送
-report，然后查看 Reef 记录的内容：
+如果等待一直不结束，请单独运行状态请求：`"state": "failed"` 时，`error` 会给出原因。
+
+通过 Reef 调用模型。该命令会显示响应，并把响应头 `x-reef-agent-record-id`，即这次调用的**回执**，保存到 `RECEIPT` 中：
+
+```bash
+RECEIPT=$(curl -sS -i http://127.0.0.1:8900/v1/chat/completions -H "$H" -H "x-reef-scenario: hello" \
+  -H "content-type: application/json" -d '{"model": "active", "messages": [{"role": "user", "content": "Hi"}]}' \
+  | tee /dev/stderr | awk 'tolower($1) == "x-reef-agent-record-id:" {print $2}' | tr -d '\r')
+```
+
+用回执对这次调用发送 report，然后查看 Reef 记录的内容：
 
 ```bash
 curl http://127.0.0.1:8900/reef/report -H "$H" -H "x-reef-scenario: hello" \
-  -H "content-type: application/json" -d '{"score": 1.0, "references": ["<the receipt>"]}'
+  -H "content-type: application/json" -d "{\"score\": 1.0, \"references\": [\"$RECEIPT\"]}"
 curl http://127.0.0.1:8900/reef/scenarios/hello/records -H "$H"
 ```
 
@@ -156,10 +165,20 @@ python3 -c "import reef; print(reef.__version__)"
 
 最小的示例是 `minimal` recipe，见
 [`recipes/minimal/examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml) 和
-[`recipe.yaml`](recipes/minimal/examples/slime/recipe.yaml)。用 `reef serve -c` 启动部署、`/healthz` 有响应后，下面的命令把该
-recipe 挂载到 scenario `demo` 上：
+[`recipe.yaml`](recipes/minimal/examples/slime/recipe.yaml)。在两张 GPU 上，于
+[Reef GPU 镜像](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training)中启动该部署。
+`REEF_MINIMAL_STATE_DIR` 是它的状态、日志和 checkpoint 所在的目录：
 
 ```bash
+export REEF_TOKEN=reef-local
+export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
+reef serve -c recipes/minimal/examples/slime/serve.yaml
+```
+
+在第二个终端中，`/healthz` 有响应后，把该 recipe 挂载到 scenario `demo` 上：
+
+```bash
+export REEF_TOKEN=reef-local
 curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
 reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
 ```

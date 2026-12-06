@@ -31,8 +31,9 @@ A file reads an environment variable only through ``${VAR}``. So with a file tha
 ``reef.tokens``, a Reef on ``127.0.0.1`` takes requests without a token, even when ``REEF_TOKEN`` is set. Without a
 file, Reef reads ``REEF_TOKEN`` (`How Reef reads values`_).
 
-Without a file, ``reef serve --model openai/gpt-4o-mini`` starts the same server
-(`Quickstart <../getting-started/quickstart.rst>`__).
+Without a file, ``reef serve --model openai/gpt-4o-mini`` starts an equivalent server
+(`Quickstart <../getting-started/quickstart.rst>`__). It serves ``gpt-4o-mini``, and takes its token from
+``REEF_TOKEN`` when that variable is set.
 
 For local inference, remove the upstream keys and set ``inference.model-path``. Local inference needs the engine
 and GPU-enabled PyTorch.
