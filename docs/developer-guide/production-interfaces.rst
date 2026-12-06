@@ -3,20 +3,23 @@ Production interfaces
 
 A deployment plugs its own infrastructure into Reef at seven points: the client, the serving runtime, the training
 backend, the activation rule, the sandbox, the harness adapter and the storage.
-This page gives the contract of each point in one form. It says what is built in, how a deployment selects it, and
-which base class a class of your own extends.
+This page gives the contract of each point in one form. It says what is built in, which setting selects it, and
+which base class a class of your own extends. The deployment file (``serve.yaml``,
+`The deployment file <../reference/configuration.rst>`__) holds the setting of each point, except one: the
+activation rule is set in the recipe file that a scenario mounts
+(`The recipe file <../reference/configuration-recipe.rst>`__), so each scenario can have its own rule.
 `Write a recipe <write-a-recipe.rst>`__ covers what belongs to a recipe, and
 `Run Reef in production <../user-guide/production.rst>`__ is the task guide for the same choices.
 
 .. figure:: ../assets/production-interfaces-light.svg
-   :alt: The plug points of a Reef deployment around its six services. Any client calls inference with POST /v1/chat/completions and control with POST /reef/report. A coding agent connects to the harness service with reef-client harness connect. Each plug point has a setting and a base class. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: harness.executor, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Every service reads and writes the stores: storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
+   :alt: The plug points of a Reef deployment around its six services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, each plug point has a setting and a base class. The deployment file holds each setting, except activation: the recipe file that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: harness.executor, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
 
 .. list-table::
    :header-rows: 1
 
    * - Interface
      - Service that calls it
-     - Setting that selects it
+     - Setting that selects it, in the deployment file unless marked
      - Built in
      - Base class to write your own
    * - `The client contract <#the-client-contract-http>`__
@@ -36,7 +39,7 @@ which base class a class of your own extends.
      - ``TrainingDeployment``
    * - `Activation rule <#activation-rule>`__
      - control
-     - ``activation``
+     - ``activation``, set in the recipe file
      - ``always``, ``never``, ``evaluated``
      - ``ActivationRule``
    * - `Sandbox <#sandbox>`__
@@ -62,19 +65,21 @@ How to read each section
 Each section has the same six parts, in this order: what it is, who calls it, select it, built in, write your own,
 limits and open gaps.
 
-**How a deployment names a class.** A setting that takes a class of your own has one of these forms:
+**How a setting names a class.** A setting that takes a class of your own has one of these forms:
 
 - A built-in name, such as ``training.backend: tinker``.
 - A reference ``package.module:ClassName``. The module must import in every Reef process: install its package, or
   put its directory on ``PYTHONPATH``.
 - A mapping with ``module``, the reference, and ``config``. Reef gives ``config`` to the class method
-  ``from_config`` of the class. The ``activation`` section and the ``storage`` settings take this form.
+  ``from_config`` of the class. The ``activation`` section of the recipe file and the ``storage`` settings of the
+  deployment file take this form.
 - The name of an installed entry point, for the two settings that have an entry point group:
   ``training.backend`` (``reef.training_backends``) and the harness adapter (``reef.harness_adapters``).
 
 Reef imports the class when it starts, and checks that it inherits the base class. A reference that does not
 import, an abstract class, and a class of another kind each stop ``reef serve`` with a message that names the
-setting.
+setting. Reef imports an activation rule when a scenario mounts the recipe, and refuses the mount (400) for the
+same faults.
 
 **The column "Tested by".** It says what the tests of this repository run:
 
@@ -95,7 +100,8 @@ record, and returns the record's ID: the receipt. Control answers each report, a
 `split deployment <../user-guide/production.rst#split-the-services>`__ the two services have their own addresses.
 
 **Select it.** The client sets its base URL to Reef's address and its API key to a token of the deployment. The
-deployment sets the address and the tokens (`external-provider.yaml <../../recipes/basic/external-provider.yaml>`__):
+deployment file sets the address and the tokens
+(`external-provider.yaml <../../recipes/basic/external-provider.yaml>`__):
 
 .. code:: yaml
 
@@ -239,7 +245,7 @@ control activates it.
 inference service opens it. One inference process, the engine owner, calls ``activate_checkpoint`` before traffic
 goes to a version, and every inference process answers requests through the runtime's handler.
 
-**Select it.** The ``inference`` section selects the runtime
+**Select it.** The ``inference`` section of the deployment file selects the runtime
 (`local-sglang.yaml <../../recipes/basic/local-sglang.yaml>`__):
 
 .. code:: yaml
@@ -404,7 +410,7 @@ A small factory, the test double of the repository
        def __call__(self, config, model_path, recipe_config, environ):
            return StubInferenceRuntime(model_path=model_path)
 
-A deployment names the factory by its reference
+The deployment file names the factory by its reference
 (`weights.yaml <../../tests/contributing/data/production_interfaces/weights.yaml>`__):
 
 .. code:: yaml
@@ -438,8 +444,8 @@ checkpoints that become versions.
 training service builds the training component, and for each job it calls ``check_job``, then ``submit``, and
 then ``status`` until the job ends. The other services read only the backend's facts.
 
-**Select it.** ``training.backend`` names the backend, and ``training.options`` holds the options of that backend
-(`tutorials/tinker/serve.yaml <../../tutorials/tinker/serve.yaml>`__):
+**Select it.** In the deployment file, ``training.backend`` names the backend, and ``training.options`` holds the
+options of that backend (`tutorials/tinker/serve.yaml <../../tutorials/tinker/serve.yaml>`__):
 
 .. code:: yaml
 
@@ -462,7 +468,7 @@ then ``status`` until the job ends. The other services read only the backend's f
      - Credentials (environment variables)
      - Limits
      - Tested by
-   * - ``slime`` (default)
+   * - ``slime``
      - Your GPUs, on the Ray cluster that Reef starts or on yours at ``training.ray-address``
      - The `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__,
        with ``reef-infra[slime]``
@@ -476,7 +482,8 @@ then ``status`` until the job ends. The other services read only the backend's f
      - ``reef-infra[tinker]``
      - ``TINKER_API_KEY``
      - LoRA only. A recipe trains on it when its algorithm has a Tinker class: the built-in ``sft``, and
-       TTT-Discover. Refuses a job with ``algorithm_options``, so a deployment sets no ``recipe.algorithm``.
+       TTT-Discover. Refuses a job with ``algorithm_options``, so a recipe file for it sets no
+       ``recipe.algorithm``.
      - Fake: `tests/tinker_backend/ <../../tests/tinker_backend>`__ replaces the Tinker SDK. Real, opt-in:
        `tutorials/tinker/smoke.py <../../tutorials/tinker/smoke.py>`__ trains one step, and costs Tinker credits.
    * - ``spindle_full``
@@ -593,7 +600,7 @@ Its deployment class:
        def trainer_serving_config(self, settings):
            return {"type": LocalServingFactory.kind}
 
-A deployment names the deployment class by its reference, or by the name of an entry point of the group
+The deployment file names the deployment class by its reference, or by the name of an entry point of the group
 ``reef.training_backends`` (`weights.yaml <../../tests/contributing/data/production_interfaces/weights.yaml>`__):
 
 .. code:: yaml
@@ -637,7 +644,7 @@ recipe with a wrong section.
 (`Write a recipe <write-a-recipe.rst#the-evaluation-evaluation>`__); the default is ``always``. An activation rule
 is an ``Evaluation``. The ``activation``
 section of the recipe file names another rule in its place, for every scenario that mounts the recipe
-(`deployment.recipe.yaml <../../recipes/beta/reefine/examples/configs/deployment.recipe.yaml>`__):
+(`recipe-demo.yaml <../../recipes/beta/reefine/examples/configs/recipe-demo.yaml>`__):
 
 .. code:: yaml
 
@@ -781,8 +788,8 @@ the program of a harness run.
   of a harness method (``harness.agent.sandbox``) on a program executor.
 
 **Select it.** An evaluation names its environment in the request: ``"environment": "e2b"`` in the body of
-``POST /reef/scenarios/{scenario}/evaluations``; the default is ``docker``. A harness recipe names its executor in
-the deployment file, with the executor's options in ``sandbox``
+``POST /reef/scenarios/{scenario}/evaluations``; the default is ``docker``. The ``harness`` section of the
+deployment file names the executor of the harness runs, with the executor's options in ``sandbox``
 (`harness.yaml <../../tests/contributing/data/production_interfaces/harness.yaml>`__):
 
 .. code:: yaml
@@ -972,8 +979,8 @@ agent reaches the model, how a run starts it, and where it writes its sessions.
 **Who calls it, and when.** The training and evaluation services render the harness tree for the agent, and run
 the agent on each task. The harness service gives the rendered tree to the clients that connect.
 
-**Select it.** ``harness.adapter`` names the adapter; the default is ``pi``
-(`gepa.yaml <../../recipes/gepa/examples/aime/gepa.yaml>`__):
+**Select it.** ``harness.adapter`` in the deployment file names the adapter; the default is ``pi``
+(`serve.yaml <../../recipes/gepa/examples/aime/serve.yaml>`__):
 
 .. code:: yaml
 
@@ -1176,7 +1183,7 @@ the data items, and the files of trajectories and tasks.
 section. The services never call each other: they share the stores, so the processes of a deployment on several
 hosts must all reach the same ones.
 
-**Select it.** Each store has one key of ``storage``
+**Select it.** Each store has one key of the deployment file's ``storage`` section
 (`weights.yaml <../../tests/contributing/data/production_interfaces/weights.yaml>`__):
 
 .. code:: yaml
@@ -1469,5 +1476,5 @@ Next steps
 
 - `Run Reef in production <../user-guide/production.rst>`__: the choices of a deployment, as tasks.
 - `Write a recipe <write-a-recipe.rst>`__: the classes that belong to the method.
-- `Settings <../reference/configuration-settings.rst>`__: every key of the deployment file.
+- `Settings <../reference/configuration-settings.rst>`__: every key of the deployment file and of the recipe file.
 - `Services <../reference/services.rst>`__: the routes and the work queues of each service.

@@ -25,7 +25,7 @@ SERVICE_CONFIGS = (
     "recipes/tttd/examples/tttd/serve.yaml",
     "recipes/tttd/examples/guidance_ttt/serve.yaml",
     "recipes/beta/reefine/examples/configs/serve.yaml",
-    "recipes/beta/reefine/examples/configs/deployment.yaml",
+    "recipes/beta/reefine/examples/configs/serve-demo.yaml",
 )
 TRAINING_CONFIGS = (
     "recipes/sao/examples/imo_answerbench/serve.yaml",
@@ -97,7 +97,7 @@ def test_examples_select_service_executors_from_resources_and_slime_workers_on_r
 
 
 def test_gepa_allows_backend_selection_without_default_resource_boilerplate():
-    config = yaml.safe_load((ROOT / "recipes/gepa/examples/aime/gepa.yaml").read_text())
+    config = yaml.safe_load((ROOT / "recipes/gepa/examples/aime/serve.yaml").read_text())
     execution = config["execution"]["evolution"]
     assert set(execution) == {"backend", "workers"}
     assert execution["backend"] == "${REEF_GEPA_EXECUTOR}"

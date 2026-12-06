@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Keep ``docs/reference/configuration-settings.rst`` equal to the settings that the code declares.
 
-The page lists every setting of a deployment config: its key, type, default and the ``help`` text of its
-declaration. This script writes the page from the declarations, so the page cannot differ from the code.
+The page lists every setting of the deployment file and of the recipe file, in two parts: its key, type, default
+and the ``help`` text of its declaration. This script writes the page from the declarations, so the page cannot
+differ from the code.
 
 Run ``python .github/scripts/check_settings_reference.py --write`` after you add or change a setting.
 Without ``--write``, the script fails when the page is stale, or when a settings class under ``reef`` is
@@ -90,7 +91,7 @@ class Table:
 
 @dataclass(frozen=True)
 class Section:
-    """One section of the page: the top-level keys whose first segment is in ``names``, then ``tables``."""
+    """One section of a part of the page: the top-level keys whose first segment is in ``names``, then ``tables``."""
 
     title: str
     names: tuple[str, ...]
@@ -98,12 +99,21 @@ class Section:
     tables: tuple[Table, ...] = ()
 
 
+@dataclass(frozen=True)
+class Part:
+    """One part of the page: the settings of one file, ``title``, in ``sections``. ``intro`` says what the file is."""
+
+    title: str
+    intro: str
+    sections: tuple[Section, ...]
+
+
 MANAGED_TIMEOUTS = {
     "inference_timeout_s": "Reef fills it from inference.timeout-s",
     "train_timeout_s": "Reef fills it from training.timeout-s",
 }
 
-SECTIONS = (
+DEPLOYMENT_FILE_SECTIONS = (
     Section(
         "Server",
         ("reef",),
@@ -171,49 +181,12 @@ SECTIONS = (
         ),
     ),
     Section(
-        "Recipe",
-        ("recipe", "activation", "pipeline"),
-        "Recipe selection, artifact activation and pipeline stages.",
-        (
-            Table("recipe.config", WeightTrainingRecipe, "Every recipe has ``training-mode``."),
-            Table(
-                "recipe.jobs",
-                JobsSettings,
-                "Every built-in jobs class that trains on records.",
-            ),
-            Table(
-                "recipe.jobs",
-                TraceJobDataSettings,
-                "The jobs classes ``TraceJobData`` and ``TrainTaskJobData`` of harness evolution.",
-                own_fields_only=True,
-            ),
-            Table("recipe.samples", TrajectorySettings, "The samples class ``TrajectorySamples``."),
-            Table("recipe.samples", DistillSamplesSettings, "The samples class ``DistillSamples``."),
-            Table("recipe.samples", SFTSettings, "The samples class ``SFTSamples``."),
-            Table("recipe.samples", GeneratedTaskSettings, "The samples class ``GeneratedTaskSamples``."),
-        ),
-    ),
-    Section(
         "Harness",
         ("harness",),
-        "The harness that the deployment's harness recipes evolve: the adapter, the models, where tasks run and the "
-        "coding agent. A training service builds the harness training component from this section.",
+        "The harness that every scenario of the deployment evolves: the adapter, the models, where tasks run and the "
+        "coding agent. With this section, the deployment has a harness component, and a training service builds "
+        "the harness training component from it.",
         (Table("harness", HarnessDeploymentSettings),),
-    ),
-    Section(
-        "Harness evolution",
-        (),
-        "The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvolutionRecipe``: what each job "
-        "of the recipe runs with.",
-        (
-            Table("recipe.config.evolution", EvolutionSettings),
-            Table("recipe.config.evolution.evaluation", EvaluationSettings),
-            Table(
-                "recipe.config.evolution.method.config",
-                AgentMethodSettings,
-                "With ``method.module: reef.train.harness_backend.agent:AgentMethod``.",
-            ),
-        ),
     ),
     Section(
         "Evaluation",
@@ -251,6 +224,64 @@ SECTIONS = (
             Table("observability.wandb", WandbSettings, "These keys take underscores only.", underscores=True),
             Table("observability.tracing", TracingSettings, "These keys take underscores only.", underscores=True),
         ),
+    ),
+)
+
+RECIPE_FILE_SECTIONS = (
+    Section(
+        "Recipe",
+        ("recipe", "activation", "pipeline"),
+        "Recipe selection, artifact activation and pipeline stages.",
+        (
+            Table("recipe.config", WeightTrainingRecipe, "Every recipe has ``training-mode``."),
+            Table(
+                "recipe.jobs",
+                JobsSettings,
+                "Every built-in jobs class that trains on records.",
+            ),
+            Table(
+                "recipe.jobs",
+                TraceJobDataSettings,
+                "The jobs classes ``TraceJobData`` and ``TrainTaskJobData`` of harness evolution.",
+                own_fields_only=True,
+            ),
+            Table("recipe.samples", TrajectorySettings, "The samples class ``TrajectorySamples``."),
+            Table("recipe.samples", DistillSamplesSettings, "The samples class ``DistillSamples``."),
+            Table("recipe.samples", SFTSettings, "The samples class ``SFTSamples``."),
+            Table("recipe.samples", GeneratedTaskSettings, "The samples class ``GeneratedTaskSamples``."),
+        ),
+    ),
+    Section(
+        "Harness evolution",
+        (),
+        "The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvolutionRecipe``: what each job "
+        "of the recipe runs with. The deployment file's ``harness`` section gives the harness that the recipe evolves.",
+        (
+            Table("recipe.config.evolution", EvolutionSettings),
+            Table("recipe.config.evolution.evaluation", EvaluationSettings),
+            Table(
+                "recipe.config.evolution.method.config",
+                AgentMethodSettings,
+                "With ``method.module: reef.train.harness_backend.agent:AgentMethod``.",
+            ),
+        ),
+    ),
+)
+
+PARTS = (
+    Part(
+        "Deployment file",
+        "The settings of the deployment file, such as ``serve.yaml``, which ``reef serve`` reads once at startup. "
+        "A ``reef serve`` flag uses the same path, such as ``--inference.model-path``. See `The deployment file "
+        "<configuration.rst>`__ for the sections and the value syntax.",
+        DEPLOYMENT_FILE_SECTIONS,
+    ),
+    Part(
+        "Recipe file",
+        "The settings of the recipe file, such as ``recipe.yaml``, which a scenario mounts with ``reef scenario "
+        "mount``. A ``reef serve`` flag does not set them. See `The recipe file <configuration-recipe.rst>`__ for "
+        "the sections and for mounting.",
+        RECIPE_FILE_SECTIONS,
     ),
 )
 
@@ -385,7 +416,7 @@ def top_level_rows() -> dict[str, list[str]]:
 
 def render() -> str:
     top_level = top_level_rows()
-    unlisted = set(top_level) - {name for section in SECTIONS for name in section.names}
+    unlisted = set(top_level) - {name for part in PARTS for section in part.sections for name in section.names}
     if unlisted:
         raise SettingsReferenceError(f"no section lists the top-level keys of: {', '.join(sorted(unlisted))}")
     lines = [
@@ -395,9 +426,10 @@ def render() -> str:
         "Settings reference",
         "==================",
         "",
-        "Deployment settings, types and defaults. Use each path as a ``reef serve`` flag, "
-        "such as ``--inference.model-path``. See `Configure a deployment <configuration.rst>`__ "
-        "for file layout and value syntax.",
+        (
+            "The settings of the two configuration files, with their types and defaults. The deployment file "
+            "configures Reef itself; the recipe file configures how one scenario learns."
+        ),
         "",
         "Keys accept hyphens or underscores unless stated otherwise.",
         "",
@@ -406,14 +438,16 @@ def render() -> str:
         "- ``plugin``: a built-in name, ``package.module:ClassName``, or an object with ``module`` and ``config``.",
         "",
     ]
-    for section in SECTIONS:
-        lines += [section.title, "-" * len(section.title), "", section.intro, ""]
-        section_rows = [line for name in section.names for line in top_level.get(name, [])]
-        if section_rows:
-            lines += [".. container:: config", "", *section_rows]
-        for table in section.tables:
-            label = f"**{table.prefix}.** {table.condition}".rstrip()
-            lines += [label, "", ".. container:: config", "", *table_rows(table)]
+    for part in PARTS:
+        lines += [part.title, "-" * len(part.title), "", part.intro, ""]
+        for section in part.sections:
+            lines += [section.title, "~" * len(section.title), "", section.intro, ""]
+            section_rows = [line for name in section.names for line in top_level.get(name, [])]
+            if section_rows:
+                lines += [".. container:: config", "", *section_rows]
+            for table in section.tables:
+                label = f"**{table.prefix}.** {table.condition}".rstrip()
+                lines += [label, "", ".. container:: config", "", *table_rows(table)]
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -437,13 +471,13 @@ def declared_settings_classes() -> set[str]:
 
 def check_coverage() -> None:
     listed = set()
-    for section in SECTIONS:
+    for section in (section for part in PARTS for section in part.sections):
         for table in section.tables:
             listed.add(f"{table.settings_type.__module__}.{table.settings_type.__name__}")
     missing = declared_settings_classes() - listed - set(EXCLUDED)
     if missing:
         raise SettingsReferenceError(
-            "these settings classes are not on the settings reference page; add a Table to SECTIONS, "
+            "these settings classes are not on the settings reference page; add a Table to a Section of PARTS, "
             f"or a reason to EXCLUDED: {', '.join(sorted(missing))}"
         )
 

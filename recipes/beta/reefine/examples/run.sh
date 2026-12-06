@@ -1,7 +1,7 @@
 #!/bin/bash
 # Reefine on pi, end to end. Usage: ./run.sh bugfix | research | measure [--n N]
-# Starts reef serve on configs/deployment.yaml, waits for /healthz, mounts
-# configs/deployment.recipe.yaml on the demo's scenario, installs the served
+# Starts reef serve on configs/serve-demo.yaml, waits for /healthz, mounts
+# configs/recipe-demo.yaml on the demo's scenario, installs the served
 # tree under work/harness, runs run.py <mode>, stops the service.
 # State and logs go to ./work. Setup (once): see README.
 set -e
@@ -32,15 +32,15 @@ REPO="$(cd ../../../.. && pwd)"
 # reef serve and run.py run from this checkout.
 export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
 
-# deployment.yaml listens on 8901; a reef already there would answer for another deployment.
+# serve-demo.yaml listens on 8901; a reef already there would answer for another deployment.
 if curl -sf http://127.0.0.1:8901/healthz > /dev/null 2>&1; then
     echo "a reef already answers on 127.0.0.1:8901; stop it first" >&2
     exit 1
 fi
 
-# Start Reef from the repository root, where deployment.yaml's state directories are relative to,
+# Start Reef from the repository root, where serve-demo.yaml's state directories are relative to,
 # and stop it again when this script exits.
-(cd "$REPO" && exec python3 -m reef serve -c "$TUTORIAL/configs/deployment.yaml") > work/reef.log 2>&1 &
+(cd "$REPO" && exec python3 -m reef serve -c "$TUTORIAL/configs/serve-demo.yaml") > work/reef.log 2>&1 &
 SERVE_PID=$!
 trap 'kill "$SERVE_PID" 2>/dev/null' EXIT
 
@@ -50,8 +50,8 @@ while ! curl -sf http://127.0.0.1:8901/healthz > /dev/null; do
     sleep 1
 done
 
-# The demo's scenario (run.py's SCENARIO) runs the Reefine recipe; the token is deployment.yaml's.
-python3 -m reef scenario mount reefine-demo "$TUTORIAL/configs/deployment.recipe.yaml" \
+# The demo's scenario (run.py's SCENARIO) runs the Reefine recipe; the token is serve-demo.yaml's.
+python3 -m reef scenario mount reefine-demo "$TUTORIAL/configs/recipe-demo.yaml" \
     --url http://127.0.0.1:8901 --token reef-local
 
 # The served tree, rendered for pi with a binding at this Reef, and its snapshot file land under work/harness.

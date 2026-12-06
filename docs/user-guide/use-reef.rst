@@ -9,7 +9,7 @@ model on that feedback, and serves the new version on the same endpoint.
 
 This page takes one workload through the whole loop. You will:
 
-#. start Reef with a recipe;
+#. start Reef with a deployment file, and mount a recipe file on a scenario;
 #. call the model through Reef;
 #. report on the call;
 #. run the whole loop, and watch Reef train and serve a new version;
@@ -106,10 +106,10 @@ The client is the other side of the loop. Its core is two calls:
 
 Reef does the rest: it trains the model on the reported runs, and serves the new version.
 
-1. Start Reef with a recipe
----------------------------
+1. Start Reef and mount the recipe
+----------------------------------
 
-Start Reef with the deployment file of the example. It names a model and the training backend:
+Start Reef with the deployment file of the example, ``serve.yaml``. It names a model and the training backend:
 
 .. code:: bash
 
@@ -129,20 +129,28 @@ terminal, check that Reef answers:
 
    {"ok": true}
 
-Then mount the recipe file on the client's scenario, ``demo``. The command creates the scenario:
+Then mount the recipe file of the example, ``recipe.yaml``, on the client's scenario, ``demo``. The command
+creates the scenario. Reef checks the recipe before it stores it, and refuses a recipe that fails a check:
 
 .. code:: bash
 
    reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
 
-Each section of the deployment file is for one part of Reef:
+The two files have different jobs:
 
-- ``reef``: the address and the token of the Reef server.
-- ``inference``: the model, and the engine that serves it. Here one SGLang engine on one GPU.
-- ``training``: the backend that trains, and its options. Here Slime on the other GPU.
-- ``storage``: where Reef keeps the records and the versions.
+- The **deployment file** is what Reef runs. Reef reads it once, when it starts, and it does not change while Reef
+  runs (`The deployment file <../reference/configuration.rst>`__). Each section is for one part of Reef:
 
-**On Tinker**, install the Tinker extra, give the key, and start the other deployment file of the recipe.
+  - ``reef``: the address and the token of the Reef server.
+  - ``inference``: the model, and the engine that serves it. Here one SGLang engine on one GPU.
+  - ``training``: the backend that trains, and its options. Here Slime on the other GPU.
+  - ``storage``: where Reef keeps the records and the versions.
+
+- The **recipe file** is how one scenario trains: the recipe and its settings
+  (`The recipe file <../reference/configuration-recipe.rst>`__). Each scenario mounts its own recipe file, and you
+  can mount another one while Reef runs. A scenario that mounts no recipe keeps its records and trains nothing.
+
+**On Tinker**, install the Tinker extra, give the key, and start the Tinker deployment file of the example.
 Mount ``examples/tinker/recipe.yaml`` in place of ``examples/slime/recipe.yaml``. Every later step is the same:
 
 .. code:: bash
@@ -158,7 +166,8 @@ Mount ``examples/tinker/recipe.yaml`` in place of ``examples/slime/recipe.yaml``
 
 Steps 2 and 3 show the two calls that a client makes. Step 4 runs them in one script.
 
-A client first makes a **scenario**: one workload, with its own records, samples and versions.
+A client first makes a **scenario**: one workload, with its own records, samples and versions. Here the mount of
+step 1 made ``demo`` already, so this call changes nothing.
 
 .. code:: python
 
@@ -198,7 +207,7 @@ A **report** tells Reef how a run went. It is one call, with the receipt and you
 4. Run the whole loop
 ---------------------
 
-One call and one report do not train yet. In this deployment a job trains four runs
+One call and one report do not train yet. The recipe file sets the size of a job to four runs
 (``recipe.jobs.job-samples``), and the ``minimal`` recipe trains only the runs that score 1.
 So the client sends runs until four have scored 1. This loop is the core of
 `client.py <../../recipes/minimal/examples/client.py>`__:
@@ -305,61 +314,68 @@ Run the script after the client:
 The first two lines are the versions: the one that training made, which serves, and the one that the scenario
 started with. The last two lines show the change: the first version serves again, and it answers the next call.
 
-By default every new version serves at once. To hold new versions back, set an activation rule in the deployment file:
-``never`` waits for you. With ``evaluated``, the evaluation service scores each new version on tasks, and control
-activates the version when its score reaches the minimum that you set (step 7 of the figure).
+By default every new version serves at once. To hold new versions back, add an ``activation`` section to the recipe
+file, and mount the file again: ``never`` waits for you. With ``evaluated``, the evaluation service scores each
+new version on tasks, and control activates the version when its score reaches the minimum that you set (step 7
+of the figure).
 `Operate a deployment <operate.rst>`__ has these tasks, and the ones for checkpoints and recovery.
 
 6. Change the settings
 ----------------------
 
-Reef runs as seven `services <../reference/services.rst>`__. Each one reads its own part of the deployment file.
-A part that you leave out keeps its default.
+Reef runs as seven `services <../reference/services.rst>`__. Each one reads its part of the deployment file,
+``serve.yaml``, when Reef starts. Control, samples and training also read the recipe file that a scenario mounts,
+``recipe.yaml``, for the jobs of that scenario. A part that you leave out keeps its default.
 
 .. list-table::
    :header-rows: 1
 
    * - Service
      - What it does
-     - You set
-     - Default
+     - The deployment file sets
+     - The recipe file sets
    * - inference
      - Serves the model, and stores each call
-     - ``inference``: the model and its engine
-     - An SGLang engine on this host's GPUs
+     - ``inference``: the model and its engine, such as an SGLang engine on this host's GPUs
+     - Nothing
    * - control
      - Checks each report, makes a job when enough samples wait, and decides whether a new version serves
-     - ``recipe.jobs`` (``job-samples``), ``recipe.config`` (``training-mode``), ``activation``
-     - Jobs start by themselves, and every new version serves. A weight recipe has no default ``job-samples``.
+     - Nothing
+     - ``recipe.jobs`` (``job-samples``; a weight recipe has no default), ``recipe.config`` (``training-mode``; by
+       default jobs start by themselves) and ``activation`` (by default every new version serves)
    * - samples
      - Turns each report into training samples
-     - ``recipe.samples``: the settings of the recipe's sample stage
-     - The recipe's defaults
+     - Nothing
+     - ``recipe.samples``: the settings of the recipe's samples class. Unset keys keep the recipe's defaults.
    * - training
      - Trains each job and saves a checkpoint
-     - ``training``: the backend and its options. ``recipe.algorithm``: the options of the recipe's algorithm
-     - The Slime backend
+     - ``training``: the backend and its options. Without ``training.backend``, no weights train.
+     - ``recipe.algorithm``: the options of a weight recipe's algorithm. ``recipe.config.evolution``: the method
+       and the evaluation of a harness recipe.
    * - evaluation
      - Scores a version on tasks, when you start an evaluation
-     - ``evaluation``
-     - No evaluation runs
+     - ``evaluation``. Without it, no evaluation runs.
+     - Nothing
    * - data
      - Stores the data that you upload, such as trajectories and tasks
-     - ``storage``
-     - SQLite and local directories under ``.reef/``
+     - ``storage``. By default, SQLite and local directories under ``.reef/``.
+     - Nothing
    * - harness
-     - Gives agents the harness of a harness recipe
-     - ``recipe.config.evolution``
-     - Not used by a weight recipe
+     - Gives agents the current harness tree, and takes the trees that they send back
+     - ``harness``: the adapter, the models and the executor. Without it, the deployment has no harness.
+     - Nothing
 
-Check a file before you start it. The command prints each setting with its source, and starts no process:
+Check a deployment file before you start it. The command prints each setting with its source, and starts no
+process:
 
 .. code:: bash
 
    reef serve -c recipes/minimal/examples/slime/serve.yaml --print-config
 
-`Recipe configuration <../reference/configuration-recipe.rst>`__ gives the keys of the ``recipe`` section, and the
-`settings reference <../reference/configuration-settings.rst>`__ gives every key.
+Reef checks a recipe file when you mount it, and answers 400 with the failed check.
+`The deployment file <../reference/configuration.rst>`__ and `The recipe file <../reference/configuration-recipe.rst>`__
+give the sections of each file, and the `settings reference <../reference/configuration-settings.rst>`__ gives every
+key.
 
 7. Use it for your own workload
 -------------------------------
@@ -409,12 +425,16 @@ before you start it.
 Use another recipe
 ~~~~~~~~~~~~~~~~~~
 
-A recipe decides what your agent reports. Change three things together:
+A recipe decides what your agent reports. To use another recipe:
 
-#. ``recipe.implementation``: the recipe's class.
-#. The recipe's own sections of the deployment file: ``recipe.samples``, ``recipe.jobs`` and
-   ``recipe.algorithm``. Copy them from the recipe's example file.
-#. The report that your agent sends.
+#. Write its recipe file, ``recipe.yaml``. Start from the recipe file of the recipe's example: it sets
+   ``recipe.implementation``, the recipe's class, and the recipe's own settings in ``recipe.samples``,
+   ``recipe.jobs`` and ``recipe.algorithm``.
+#. Check that the deployment file has what the recipe needs: ``training.backend`` for a weight recipe, and a
+   ``harness`` section for a harness recipe (`Recipes <recipes.rst>`__).
+#. Mount the file on the scenario again: ``reef scenario mount demo recipe.yaml``. The new recipe applies from the
+   next decision of control. A job that runs finishes, and the scenario keeps its training start.
+#. Change the report that your agent sends.
 
 .. list-table::
    :header-rows: 1
@@ -446,20 +466,21 @@ Common tasks
      - ``GET /reef/status``: the scenario's ``pipeline`` gives the samples that wait (``ready_samples``) and the
        size of a job (``job_samples``). A report that the recipe skipped made no sample.
    * - Change the size of a job
-     - ``recipe.jobs.job-samples``. On Slime, set it to the batch of one optimizer step, ``global_batch_size``,
-       as the example file does.
+     - Edit ``recipe.jobs.job-samples`` in ``recipe.yaml``, and mount the file again. On Slime, set it to the batch
+       of one optimizer step, ``global_batch_size``, as the example file does.
    * - Train only when you ask
-     - ``recipe.config.training-mode: manual``, then
+     - Set ``recipe.config.training-mode: manual`` in ``recipe.yaml``, and mount the file again. Then send
        `POST /reef/train <../reference/http-api-training.rst#post-reef-train>`__.
    * - Hold each new version back until you choose it
-     - The activation rule ``never``, then `set what the scenario serves <operate.rst#set-what-a-scenario-serves>`__.
+     - The activation rule ``never`` in ``recipe.yaml``, then
+       `set what the scenario serves <operate.rst#set-what-a-scenario-serves>`__.
    * - Serve a new version only when it passes an evaluation
-     - The activation rule ``evaluated`` (`activation rule <operate.rst#activation-rule>`__).
+     - The activation rule ``evaluated`` in ``recipe.yaml`` (`activation rule <operate.rst#activation-rule>`__).
    * - Go back to an earlier version
      - `Set what the scenario serves <operate.rst#set-what-a-scenario-serves>`__ to its artifact ID, as in step 5.
    * - Run a second workload
-     - Make a second scenario: ``POST /reef/scenarios``. Slime trains one scenario for each deployment, so a
-       second workload on Slime is a second deployment.
+     - Mount a recipe file on a second scenario: ``reef scenario mount <scenario> recipe.yaml``. Slime trains one
+       scenario for each deployment, so a second workload on Slime is a second deployment.
    * - Keep the records in PostgreSQL
      - `Storage <production.rst#keep-the-state>`__.
    * - Run the services on several hosts

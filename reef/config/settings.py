@@ -54,8 +54,8 @@ class ServiceSettings:
         "recipe",
         public_path=("recipe", "implementation"),
         help=(
-            "The recipe of a recipe object that a scenario mounts: recipe (records only) or a "
-            "package.module:ClassName. A deployment file holds no recipe, so its value is recipe."
+            "The recipe class of a recipe file: recipe, which only records, or a package.module:ClassName. A "
+            "scenario that mounts no recipe runs recipe."
         ),
     )
     host: str = config_option("0.0.0.0", public_path=("reef", "host"), help="HTTP bind address.")
@@ -108,8 +108,8 @@ class ServiceSettings:
         None,
         public_path=("reef", "routing_manifest"),
         help=(
-            "Path of the manifest that routes requests among external targets, for a record-only "
-            "recipe. Unset turns routing off; reef.routing-deployment holds the router's settings."
+            "Path of the manifest that routes requests among external targets, for a deployment that trains "
+            "nothing. Unset turns routing off; reef.routing-deployment holds the router's settings."
         ),
     )
     routing_deployment: RoutingDeploymentSettings = field(default_factory=RoutingDeploymentSettings)
@@ -257,7 +257,7 @@ class ServiceSettings:
             (
                 "Options of the recipe's algorithm, by name. The recipe puts them in the parameters of each job "
                 "that trains its algorithm, as algorithm_options. On Slime, each option is the flag "
-                "<loss_family>-<name> of the job's loss family. Other backends refuse a job with algorithm "
+                "<algorithm>-<name> of the job's algorithm. Other backends refuse a job with algorithm "
                 "options."
             ),
             public_path=("recipe", "algorithm"),
@@ -661,7 +661,8 @@ class ServiceSettings:
             (
                 "Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated"
                 " or a package.module:ClassName) and config (review_kinds for always, min_mean_score for "
-                "evaluated). Omitted is always."
+                "evaluated). A recipe file without it activates each new artifact at once, unless the evaluation "
+                "class of a weight recipe decides otherwise."
             ),
             path=("activation",),
         ),

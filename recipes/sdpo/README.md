@@ -44,6 +44,8 @@ the test split every five steps. `SDPO_STEPS=2 ./run.sh` checks the stack.
 
 ## Configuration
 
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+
 - `recipe.samples.groups-per-step` and `rollouts-per-group`: the grid (32 by 8 by default).
   The harness must send the same grid.
 - `recipe.samples.max-teacher-tokens` and `max-teacher-prompt-tokens`: fit them to the trainer's
@@ -56,7 +58,14 @@ the test split every five steps. `SDPO_STEPS=2 ./run.sh` checks the stack.
   [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py), each the Slime flag `sdpo-<name>`.
   SDPO's method is `teacher: self` with `top-k-source: student` and `top-k-distribution: tail`. With another
   value of these, or a `top-k` of 0, the workers run the general hooks of the distillation base.
-- `training.options`: `attention-dropout: 0` and `hidden-dropout: 0`. The recipe refuses an `optimization` section.
+- The recipe refuses a `recipe.config.optimization` section.
+
+Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
+
+- `training.options.global-batch-size`: groups times rollouts. The example sets it from
+  `training.config.global_batch_size`.
+- `training.options.seq-length`: the longest sequence that trains.
+- `training.options`: `attention-dropout: 0` and `hidden-dropout: 0`.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the other keys.
 

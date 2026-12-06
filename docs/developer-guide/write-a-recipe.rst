@@ -188,8 +188,8 @@ trajectory, in which each reply of the model is a step that trains.
            # The default sample: the run's calls as one trajectory, in which each reply of the model is a trained step.
            return super().make_sample(context)
 
-``min_score`` is a setting of the class. The dataclass ``PassedRunsSettings`` in the same file declares it, and a
-deployment sets it as ``recipe.samples.min-score``.
+``min_score`` is a setting of the class. The dataclass ``PassedRunsSettings`` in the same file declares it, and the
+recipe file sets it as ``recipe.samples.min-score``.
 
 **Classes that Reef has.** ``ReportSamples`` itself makes one trajectory sample of each report. A recipe that names
 no ``samples`` makes no sample of a report. A class that makes samples without reports subclasses another base of
@@ -200,7 +200,7 @@ only the samples class, not a stage.
 The data of a job
 ~~~~~~~~~~~~~~~~~
 
-The samples wait until a job starts. A job starts when enough samples wait, and the deployment sets that number,
+The samples wait until a job starts. A job starts when enough samples wait, and the recipe file sets that number,
 ``recipe.jobs.job-samples``. By default a job holds its samples as they come, and a recipe writes nothing for this
 step (`distill.py <../../reef/train/jobs/distill.py>`__):
 
@@ -342,14 +342,14 @@ A recipe names its algorithm in one of three ways:
 Each job of the recipe names its algorithm in its ``objective`` parameter. For a name, the ``objective`` is that
 name. For a class, the ``objective`` is the ``package.module:Class`` reference of the class for the deployment's
 training backend, for example ``recipes.sdft.slime.algorithm:SdftAlgorithm``. The training backend imports that
-class, so the class must be importable where the backend runs. Reef refuses to start a deployment whose backend
-has no class of the recipe: for example, SDFT on Tinker.
+class, so the class must be importable where the backend runs. When the deployment's training backend has no class
+of the recipe, Reef refuses to mount the recipe on a scenario (400): for example, SDFT on Tinker.
 
 `Write an algorithm <write-an-algorithm.rst>`__ lists every member of ``WeightAlgorithm`` and of its classes for
 Slime and Tinker.
 
 **Classes that Reef has.** ``sft`` on both backends, and ``slime_dataset`` on Slime: Slime's own rollouts and loss
-on a prompt dataset or on tasks. A deployment sets the options of the recipe's algorithm under
+on a prompt dataset or on tasks. The recipe file sets the options of the recipe's algorithm under
 ``recipe.algorithm``. The recipe puts them in the parameters of each job of its algorithm, as
 ``algorithm_options``, and the training backend applies them to that job. A recipe whose ``algorithm`` is
 ``None`` refuses them.
@@ -418,7 +418,7 @@ One base class serves both kinds of recipe. What an accepted version is, and whe
    * - Harness
      - Is kept as a new version of the tree
      - Is dropped
-     - ``evolution.evaluation`` of the deployment. The job runs them, after the method
+     - ``recipe.config.evolution.evaluation`` of the recipe file. The job runs them, after the method
 
 **The example.** ``minimal`` names ``AlwaysActivate``, a class that Reef has: it has no sides, and it accepts
 every version. So every version serves at once, and no task runs.
@@ -532,25 +532,33 @@ GPU (`test_minimal_recipe.py <../../tests/recipes/minimal/test_minimal_recipe.py
 
    python -m pytest tests/recipes/minimal -q
 
-Then check the deployment file, start it, and mount the recipe file on a scenario as
-`Use Reef <../user-guide/use-reef.rst>`__ does from step 1. The first command prints each setting of the deployment
-file with its source, and starts no process:
+Then run the recipe as `Use Reef <../user-guide/use-reef.rst>`__ does from step 1. The recipe runs in a
+deployment. The deployment file (``serve.yaml``) holds where the recipe runs: the training backend, the engine that
+serves the model and the stores (`The deployment file <../reference/configuration.rst>`__). It holds no recipe.
+This command prints each setting of the deployment file with its source, and starts no process:
 
 .. code:: bash
 
    reef serve -c serve.yaml --print-config
 
-The deployment file also holds where the recipe runs: the training backend, the engine that serves the model and
-the stores (`Run Reef in production <../user-guide/production.rst>`__).
+Start the deployment with ``reef serve -c serve.yaml``. Then mount the recipe file on the scenario that the client
+uses. The command creates the scenario when it does not exist:
 
-A running deployment can also try another weight recipe on one scenario, without a restart. Send the same sections
-as a JSON object in ``recipe`` of a scenario update, with the service token, as ``reef scenario mount`` does. The
-scenario runs the recipe from its next job, and other scenarios keep their recipes
+.. code:: bash
+
+   reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
+
+Reef checks the recipe at the mount, and answers 400 for a recipe that fails a check: for example, a recipe whose
+algorithm the training backend cannot run. A scenario that mounts no recipe keeps its records and trains nothing.
+
+To change the recipe of a scenario, mount another recipe on it. Reef does not restart. The scenario runs the new
+recipe from its next job, a running job finishes, and other scenarios keep their recipes. Over HTTP, send the
+sections of the recipe file as a JSON object in ``recipe`` of a scenario update, with the service token
 (`Mount a recipe on a scenario <../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__):
 
 .. code:: bash
 
-   curl -sS -X POST http://127.0.0.1:8900/reef/scenarios/hello-reef/update \
+   curl -sS -X POST http://127.0.0.1:8900/reef/scenarios/demo/update \
      -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
      -d '{"recipe": {"implementation": "recipes.minimal.recipe:MinimalRecipe",
                      "samples": {"min-score": 1.0}, "jobs": {"job-samples": 4}}}'
@@ -589,7 +597,8 @@ kept. The training service runs both in one job: first the method, then the eval
      - None: the recipe names it
    * - ``evaluation``
      - ``Evaluation``
-     - The class that the deployment's ``evolution.evaluation.policy`` names: ``compare``, ``floor`` or ``none``
+     - The class that the recipe file's ``recipe.config.evolution.evaluation.policy`` names: ``compare``,
+       ``floor`` or ``none``
 
 **The algorithm of a harness recipe** is a ``HarnessAlgorithm``:
 
@@ -625,8 +634,9 @@ kept. The training service runs both in one job: first the method, then the eval
 ``evolution.evaluation`` settings in ``setting_defaults``
 (`policy.py <../../reef/evaluation/harness/policy.py>`__).
 
-A tree that the job keeps is a new version. The deployment's ``activation`` section then decides whether the
-version serves, as for weights. A tree that changes a part that the adapter marks for review waits for a person.
+A tree that the job keeps is a new version. The rule of the recipe file's ``activation`` section then decides
+whether the version serves, as for weights. A tree that changes a part that the adapter marks for review waits for
+a person.
 
 `Evolve a harness <../user-guide/evolve-your-harness.rst>`__ writes a harness recipe in full, GEPA, and
 `its memory example <../user-guide/evolve-your-harness-memory.rst>`__ writes ReasoningBank. To test a method, call
@@ -645,18 +655,19 @@ Less common parts of a recipe
   (`trajectories.py <../../reef/samples/trajectories.py>`__) for one sample of each trajectory.
 - **Components.** The deployment declares the components of a version: ``weights`` with a training backend, and
   ``harness`` with a ``harness`` section. A recipe names the one that it trains in ``trained_component``; a
-  ``CompositeRecipe`` binds one recipe to each.
+  ``CompositeRecipe`` binds one recipe to each. Reef refuses to mount a recipe that trains a component that the
+  deployment does not declare.
 - **A task generator.** The recipe ``reef.recipe.generated_tasks:GeneratedTaskRecipe`` trains on tasks that a
   ``TaskGenerator`` makes (`generator.py <../../reef/samples/generated_tasks/generator.py>`__;
   `Generated tasks <../reference/configuration-generated-tasks.rst>`__).
   `SPADE <../../recipes/beta/spade/README.md>`__ is an example.
-- **A method without a recipe class.** A deployment selects ``reef.recipe.harness:HarnessEvolutionRecipe`` and
+- **A method without a recipe class.** A recipe file selects ``reef.recipe.harness:HarnessEvolutionRecipe`` and
   names the method in ``recipe.config.evolution.method``. A method that is only prompts uses ``AgentMethod`` and
   its `agent protocol <../../reef/train/harness_backend/agent/protocol.md>`__.
 - **A task scorer and a task collector** of a harness recipe. ``TaskScorer.score(task, result)`` scores each
   evaluation run (`scoring.py <../../reef/evaluation/harness/scoring.py>`__), and
   ``TaskCollector.collect(samples)`` chooses the trace prompts that become evaluation tasks
-  (`tasks.py <../../reef/evaluation/harness/tasks.py>`__). A deployment selects them under
+  (`tasks.py <../../reef/evaluation/harness/tasks.py>`__). A recipe file selects them under
   ``recipe.config.evolution.evaluation``.
 
 Package the recipe
@@ -678,13 +689,15 @@ A recipe is a package with this layout. Only ``README.md``, ``__init__.py`` and 
      tinker.py            training on Tinker: the algorithm class
      evaluation.py        evaluation: the evaluation class
      examples/<example>/
-       serve.yaml         a deployment of the recipe
+       serve.yaml         the deployment file: where the recipe runs
+       recipe.yaml        the recipe file that the example's scenario mounts
+       run.sh             starts reef serve, waits for /healthz, then mounts recipe.yaml
    tests/recipes/<name>/  the recipe's tests
 
 A file exists only when the recipe writes that class itself. A beta recipe is under ``recipes/beta/<name>/``.
 The Reef wheel does not include ``recipes/``.
-`test_sao_configs.py <../../tests/recipes/sao/test_sao_configs.py>`__ checks each deployment file under ``recipes/``;
-add a new deployment file to its list of examples.
+`test_sao_configs.py <../../tests/recipes/sao/test_sao_configs.py>`__ checks each deployment file under ``recipes/``,
+with the recipe file beside it mounted as a scenario mounts it. Add a new deployment file to its list of examples.
 
 Next steps
 ----------
@@ -696,5 +709,6 @@ Next steps
   and Tinker.
 - `Production interfaces <production-interfaces.rst>`__: the contract of the training backend, the serving runtime,
   the sandbox, the stores and the harness adapter.
-- `Recipe configuration <../reference/configuration-recipe.rst>`__: the keys of the ``recipe`` section.
+- `The recipe file <../reference/configuration-recipe.rst>`__: the keys of the ``recipe`` section, and how a
+  scenario mounts the file.
 - `The recipes that ship <../user-guide/recipes.rst>`__: what each one trains.

@@ -82,9 +82,9 @@ Then start one process for each service, with the same deployment file:
 
 .. code:: bash
 
-   reef serve -c deploy.yaml --service control --reef.port 8900
-   reef serve -c deploy.yaml --service inference --reef.port 8902
-   reef serve -c deploy.yaml --service training --reef.port 8904
+   reef serve -c serve.yaml --service control --reef.port 8900
+   reef serve -c serve.yaml --service inference --reef.port 8902
+   reef serve -c serve.yaml --service training --reef.port 8904
 
 Check each process with ``curl -f http://<host>:<port>/healthz``. Model calls go to the inference process, and
 scenarios and reports go to control (`Route the requests <#route-the-requests>`__).
@@ -102,8 +102,8 @@ inference up while control restarts, run one process for each service:
 
 .. code:: bash
 
-   reef serve -c deploy.yaml --service control --reef.port 8900
-   reef serve -c deploy.yaml --service inference --reef.port 8902
+   reef serve -c serve.yaml --service control --reef.port 8900
+   reef serve -c serve.yaml --service inference --reef.port 8902
 
 Every process needs the same Reef version, the same deployment file, the same ``REEF_TOKEN``, and the shared state
 of the next section. Each process has its own port, ``storage.artifact-work-dir`` and ``storage.artifact-cache-dir``.
@@ -250,7 +250,9 @@ or schema and create the scenarios again. Reef leaves the old data. To check it,
 Train
 -----
 
-``training.backend`` selects where the jobs train. The recipe stays the same.
+``training.backend`` in the deployment file selects where the jobs of a weight recipe train. The recipe file stays
+the same. The deployment trains weights only when it sets ``training.backend``: there is no default backend, and
+Reef refuses to mount a weight recipe on a deployment without one.
 
 .. list-table::
    :header-rows: 1
@@ -259,7 +261,7 @@ Train
      - Trains
      - Install
      - Credentials
-   * - ``slime`` (default)
+   * - ``slime``
      - All parameters or LoRA, on your GPUs
      - The `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__
      - None
@@ -344,9 +346,10 @@ To check it, ``GET /reef/scenarios/{scenario}/artifacts`` lists a new artifact a
 
 **Jobs, checkpoints and recovery.**
 
-A new scenario serves the base model. A job restores weights and optimizer state, saves at its end, and saves every
-``recipe.config.job_parameters.save_interval`` optimizer steps when set. The next job, and a restart, continue from
-the last save, served or not (`train-from <operate.rst#train-from-an-artifact>`__ changes this).
+A new scenario serves the base model. A job restores weights and optimizer state, and saves at its end. When the
+recipe file sets ``recipe.config.job_parameters.save_interval``, the job also saves at that interval of optimizer
+steps. The next job, and a restart, continue from the last save, served or not
+(`train-from <operate.rst#train-from-an-artifact>`__ changes this).
 
 An artifact references a remote checkpoint: keep the account, project, service and checkpoints. Reef never deletes
 them and rejects checkpoints of another service. An API call with an unknown result can cost credits or leave a
@@ -427,7 +430,7 @@ Serve
        Reef's tests cover that only with a stub engine.
    * - An upstream provider
      - ``inference.upstream-url``, ``inference.upstream-model``
-     - For a recipe that trains no weights: Reef records the calls, or evolves a harness.
+     - For a deployment without ``training.backend``: Reef records the calls, or evolves a harness.
    * - Your own runtime
      - ``inference.serving: package.module:Factory``
      - `Serving runtimes <../developer-guide/production-interfaces.rst#serving-runtime>`__
@@ -474,9 +477,9 @@ The evaluation service runs ``evaluation.max-sandboxes`` sandboxes at once (4 by
 quota divided by the number of evaluation processes. With the activation rule ``evaluated``, a version serves when
 its evaluation reaches ``min_mean_score`` (`Evaluation <../reference/http-api-evaluation.rst>`__).
 
-**A harness recipe** names its provider in the deployment file: ``harness.executor`` takes ``local``,
-``sandbox``, ``e2b`` or ``modal``. E2B and Modal refuse ``egress_hosts`` and ``limits``
-(`Harness settings <../reference/configuration-harness.rst>`__).
+**The runs of a harness recipe** use the provider that the deployment file names in its ``harness`` section:
+``harness.executor`` takes ``local``, ``sandbox``, ``e2b`` or ``modal``. E2B and Modal refuse ``egress_hosts`` and
+``limits`` (`Harness settings <../reference/configuration-harness.rst>`__).
 
 For another provider, write a ``RemoteExecutor`` (`Sandboxes <../developer-guide/production-interfaces.rst#sandbox>`__).
 

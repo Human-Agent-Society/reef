@@ -46,8 +46,8 @@ The recipe class names the four classes
 
 .. code:: python
 
-   # control: what a report holds. The method needs no report: it learns from the recorded model calls. A
-   # deployment whose clients report a score for each run names reef.samples.traces:TraceSamples in
+   # control: what a report holds. The method needs no report: it learns from the recorded model calls. When
+   # the clients report a score for each run, the recipe file names reef.samples.traces:TraceSamples in
    # pipeline.samples; a report then holds the score of the run that its references name.
    report = ScoredRolloutReport
    # samples: what the traffic becomes. RunSamples.make_samples makes one unscored trace sample of each model
@@ -77,8 +77,8 @@ that Reef has.
 (`definition <../developer-guide/write-a-recipe.rst#the-report-control>`__).
 
 ReasoningBank learns from the model calls of a run. The agent calls the model through Reef, and inference stores
-each call. The example sends no report. The recipe keeps the report class of ``HarnessEvolutionRecipe`` for a
-deployment whose clients report a score for each run
+each call. The example sends no report. The recipe keeps the report class of ``HarnessEvolutionRecipe`` for
+clients that report a score for each run
 (`Configuration <../../recipes/reasoning_bank/README.md#configuration>`__).
 
 2. The samples (control): one run, one sample
@@ -207,7 +207,7 @@ has.
 
 The paper adds new items to the memory with "a simple addition operation". So ReasoningBank names the policy that
 keeps every tree that passed validation. The training service calls the policy in the same job, after ``run``
-returns. No task runs, so the deployment needs no evaluation tasks and no scorer.
+returns. No task runs, so the recipe file needs no evaluation tasks and no scorer.
 
 Control commits the tree as a new version. With the default activation rule the version serves, and a connected
 client installs it at the start of its next session.
@@ -227,7 +227,7 @@ Run it
 The example learns from the live sessions of pi clients. It needs:
 
 - an OpenAI-compatible model endpoint. The example expects ``qwen3-8b`` at ``http://127.0.0.1:8000``, with its key
-  in ``REEF_UPSTREAM_API_KEY``. Edit the ``inference`` section of the file for another model;
+  in ``REEF_UPSTREAM_API_KEY``. Edit the ``inference`` section of the deployment file for another model;
 - the pi harness on the host of each client.
 
 The recipe file selects the recipe and sets the options of the method
@@ -243,7 +243,7 @@ the file names none of them:
          method:
            config:
              # The served model judges and extracts, as in the paper. To use another model, declare it under
-             # harness.models (url, model, api_key_env) and give its name here.
+             # harness.models of serve.yaml (url, model, api_key_env) and give its name here.
              judge_model: served
              extract_model: served
              max_items_per_trace: 3

@@ -1,9 +1,10 @@
 Scenario routing between students and teachers
 ==============================================
 
-Set ``reef.routing-manifest`` to a version 2 `routing manifest <../../tutorials/semantic-router/manifest.example.yaml>`__.
-Use the record-only recipe (``recipe.implementation: recipe``) and set ``reef.tokens``.
-Start each model endpoint before starting Reef.
+In the deployment file, set ``reef.routing-manifest`` to a version 2 `routing manifest
+<../../tutorials/semantic-router/manifest.example.yaml>`__, and set ``reef.tokens``. Leave ``training.backend``
+unset. The routed scenarios mount no recipe: they keep their records and train nothing. Start each model endpoint
+before starting Reef.
 
 In the manifest:
 
@@ -21,8 +22,8 @@ Give each deployment a unique ``reef.routing-deployment.deployment-id`` per user
 
 .. code:: bash
 
-   python -m reef.deploy.routing.cli validate --config reef.yaml
-   reef serve -c reef.yaml
+   python -m reef.deploy.routing.cli validate --config serve.yaml
+   reef serve -c serve.yaml
 
 Reef starts Semantic Router. To change targets or rules, keep the old endpoints available and send ``SIGHUP`` to Reef.
 New requests receive 503 while admitted requests drain. Image, classifier and deployment changes require a restart.
@@ -39,8 +40,8 @@ Each inference replica needs its own router on loopback.
 
    .. code:: bash
 
-      python -m reef.deploy.routing.cli render --config reef.yaml --output /app/config/config.yaml
+      python -m reef.deploy.routing.cli render --config serve.yaml --output /app/config/config.yaml
 
-#. Start ``reef serve -c reef.yaml --service inference``. Wait for ``GET /readyz`` to return 200 before sending requests.
+#. Start ``reef serve -c serve.yaml --service inference``. Wait for ``GET /readyz`` to return 200 before sending requests.
 
 Replace replicas to change policy. Each record's ``snapshot_version`` identifies the policy that served it.

@@ -53,14 +53,20 @@ runtime. `coral validate task/` checks the task package.
 
 ## Configuration
 
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+
 - `recipe.samples.group-size`: the scored attempts of one parent that make a group; 4 by default,
   2 in the example ([`CoralSettings`](samples.py)).
 - `recipe.samples.accept-multi-turn-policy-samples`: train all calls of an attempt as one sample;
   on by default in this recipe.
 - `recipe.jobs.job-samples`: the samples of one job; 4 in the example, equal to `global-batch-size`.
-- `training.options`: the Slime options, such as the LoRA rank and `lr`; `n-samples-per-prompt` follows
-  `group-size`.
-- `run.py` flags: `--agents`, `--max-attempts`, `--runtime` and `--model`.
+
+Deployment file (`serve.yaml`, [the deployment file](../../../docs/reference/configuration.rst)):
+
+- `training.options`: the Slime options, such as `global-batch-size`, the LoRA rank and `lr`. Set
+  `n-samples-per-prompt` to `group-size`.
+
+The example's `run.py` flags: `--agents`, `--max-attempts`, `--runtime` and `--model`.
 
 See the [settings reference](../../../docs/reference/configuration-settings.rst) for the shared settings.
 

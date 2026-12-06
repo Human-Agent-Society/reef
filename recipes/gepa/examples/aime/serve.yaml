@@ -1,5 +1,5 @@
 # The deployment the AIME driver boots: run.py loads this file and the recipe
-# file beside it, gepa.recipe.yaml, fills the recipe's
+# file beside it, recipe.yaml, fills the recipe's
 # evolution.evaluation.tasks with the pinned validation split, builds the
 # recipe, and serves it from its own embedded Reef server. The Pi runs the
 # driver runs point at that service, so the problems it solves are recorded

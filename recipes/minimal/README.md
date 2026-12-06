@@ -51,10 +51,16 @@ The client sends runs until four have scored 1, and prints `a new version serves
 
 ## Configuration
 
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+
 - `recipe.samples.min-score`: the lowest score of a run that trains (1.0).
 - `recipe.jobs.job-samples`: the runs of one job (4 in the example).
-- `training.options`: the Tinker options, such as `batch-size` and `learning-rate`
-  (see [Train with Tinker](../../docs/user-guide/production.rst#train-with-tinker)).
+
+Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
+
+- `training.backend`: `slime` or `tinker`, one in each example directory.
+- `training.options`: the backend's options. On Slime, `global-batch-size` equals `job-samples`. On Tinker, they
+  include `batch-size` and `learning-rate` (see [Train with Tinker](../../docs/user-guide/production.rst#train-with-tinker)).
 
 ## Results
 

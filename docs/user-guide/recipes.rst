@@ -1,9 +1,9 @@
 Recipes
 =======
 
-A recipe is a training method. One deployment runs one recipe, and all its scenarios use it.
-`Use Reef <use-reef.rst>`__ runs one from start to finish, and `Write a recipe <../developer-guide/write-a-recipe.rst>`__
-defines your own.
+A recipe is a training method. Each scenario mounts its own recipe file, so the scenarios of one deployment can use
+different recipes. `Use Reef <use-reef.rst>`__ runs one from start to finish, and
+`Write a recipe <../developer-guide/write-a-recipe.rst>`__ defines your own.
 
 .. list-table::
    :header-rows: 1
@@ -84,15 +84,34 @@ defines your own.
 Choose by what you train and the feedback you have. Weights need `Slime with GPUs <evolve-your-model.rst>`__ or
 `Tinker <production.rst#train-with-tinker>`__. A harness needs only a model endpoint. Beta recipes have no complete learning results yet.
 
-A deployment selects its recipe in the ``recipe`` section (`settings <../reference/configuration-settings.rst>`__):
+A recipe file, ``recipe.yaml``, selects the recipe in its ``recipe`` section. A scenario of a running Reef mounts it
+with ``reef scenario mount SCENARIO recipe.yaml``
+(`The recipe file <../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__). A scenario that mounts
+no recipe keeps its records and trains nothing.
 
-- **Weight recipe**: ``recipe.implementation``, such as ``recipes.sao.recipe:SAORecipe``.
-- **Harness recipe**: ``recipe.implementation``, such as ``recipes.gepa.recipe:GEPARecipe``, with the method's own
-  settings in ``recipe.config.evolution.method.config``. A method without a recipe class runs with
-  ``reef.recipe.harness:HarnessEvolutionRecipe`` and the method in ``recipe.config.evolution.method``.
-- **Task generator** (AutoEnvScaling, continual environments, SPADE):
-  ``recipe.implementation: reef.recipe.generated_tasks:GeneratedTaskRecipe``, with the generator in
-  ``recipe.samples.generator``.
+A recipe trains only what the deployment file, ``serve.yaml``, declares
+(`The deployment file <../reference/configuration.rst>`__): weights when it sets ``training.backend``, and a
+harness when it has a ``harness`` section. Reef refuses with 400 to mount a recipe that trains a part that the
+deployment file does not declare:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Recipe
+     - The recipe file sets
+     - The deployment file needs
+   * - Weight recipe
+     - ``recipe.implementation``, such as ``recipes.sao.recipe:SAORecipe``
+     - ``training.backend``
+   * - Harness recipe
+     - ``recipe.implementation``, such as ``recipes.gepa.recipe:GEPARecipe``, with the method's own settings in
+       ``recipe.config.evolution.method.config``. A method without a recipe class runs with
+       ``reef.recipe.harness:HarnessEvolutionRecipe`` and the method in ``recipe.config.evolution.method``.
+     - A ``harness`` section: the adapter, the models and the executor
+   * - Task generator (AutoEnvScaling, continual environments, SPADE)
+     - ``recipe.implementation: reef.recipe.generated_tasks:GeneratedTaskRecipe``, with the generator in
+       ``recipe.samples.generator``
+     - ``training.backend``. Its ``generator`` section starts the generator process that the recipe calls.
 
 ``reef.recipe.sft:SFTRecipe`` ships in the wheel. The others are in ``recipes/`` of a checkout.
-Do not share an artifact repository between recipes.
+Do not share an artifact repository between deployments: the scenarios of one deployment share its repository, whatever recipes they mount.

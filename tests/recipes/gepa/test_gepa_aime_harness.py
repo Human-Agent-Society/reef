@@ -130,13 +130,13 @@ def test_scorer_snapshot_and_feedback_survive_serialization_without_registry(aim
 
 
 def test_the_example_config_loads_the_gepa_recipe(load):
-    """gepa.recipe.yaml names the recipe class, and no method class, policy, statistic or job size: the class gives
+    """recipe.yaml names the recipe class, and no method class, policy, statistic or job size: the class gives
     them."""
     import yaml
 
     from recipes.gepa import GEPA, GEPARecipe, MinibatchJobData, ValidationMeanPolicy
 
-    section = yaml.safe_load((EXAMPLE_DIR / "gepa.recipe.yaml").read_text(encoding="utf-8"))["recipe"]
+    section = yaml.safe_load((EXAMPLE_DIR / "recipe.yaml").read_text(encoding="utf-8"))["recipe"]
     assert section["implementation"] == "recipes.gepa.recipe:GEPARecipe" and "jobs" not in section
     evolution = section["config"]["evolution"]
     assert set(evolution["method"]) == {"config"} and set(evolution["evaluation"]) == {"tasks", "scorer"}
@@ -155,10 +155,10 @@ def test_the_example_config_loads_the_gepa_recipe(load):
 
 def test_driver_preserves_executor_profiles(load, monkeypatch, tmp_path):
     driver = load("run")
-    config = driver.load_config(EXAMPLE_DIR / "gepa.yaml")
+    config = driver.load_config(EXAMPLE_DIR / "serve.yaml")
     config["executors"] = {"cpu-pool": {"backend": "mp", "workers": 2}}
     config["execution"] = {"evolution": "cpu-pool"}
-    read_in_place(monkeypatch, driver, {"gepa.yaml": config})
+    read_in_place(monkeypatch, driver, {"serve.yaml": config})
     _, _, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
     assert driver.harness_component(live).worker_executor.backend == "mp"
     # One --seed drives both draws, and the method plans over the training split.
@@ -170,10 +170,10 @@ def test_default_driver_pool_uses_a_stable_answer_snapshot(load, monkeypatch, tm
 
     driver = load("run")
     driver.aime.register([{"input": "problem", "answer": "### 17"}])
-    config = driver.load_config(EXAMPLE_DIR / "gepa.yaml")
+    config = driver.load_config(EXAMPLE_DIR / "serve.yaml")
     assert config["execution"]["evolution"]["backend"] == "auto"
     config["execution"]["evolution"]["workers"] = 1
-    read_in_place(monkeypatch, driver, {"gepa.yaml": config})
+    read_in_place(monkeypatch, driver, {"serve.yaml": config})
     monkeypatch.setattr("reef.evaluation.harness.runner.run_task", lambda *args, **kwargs: pi_run("### 17"))
     _, recipe, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
     records = memory_records("test")
@@ -255,11 +255,11 @@ def test_driver_binds_the_example_hooks_to_one_snapshot_and_keeps_other_hooks(lo
         isinstance(objects_of(component).scorer, driver.aime.AIMEScorer)
         and objects_of(component).method.feedback is objects_of(component).scorer
     )
-    recipe_file = driver.load_config(EXAMPLE_DIR / "gepa.recipe.yaml")
+    recipe_file = driver.load_config(EXAMPLE_DIR / "recipe.yaml")
     evolution = recipe_file["recipe"]["config"]["evolution"]
     evolution["evaluation"]["scorer"] = "reef.evaluation.harness:VerifierRewardScorer"
     evolution["method"]["config"]["feedback"] = "recipes.gepa:ScoreFeedback"
-    read_in_place(monkeypatch, driver, {"gepa.recipe.yaml": recipe_file})
+    read_in_place(monkeypatch, driver, {"recipe.yaml": recipe_file})
     _, _, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
     component = driver.harness_component(live)
     assert isinstance(objects_of(component).scorer, VerifierRewardScorer) and isinstance(
@@ -352,7 +352,7 @@ def test_the_pins_a_report_names_stay_exact(aime):
 def test_the_seed_tree_carries_the_quickstart_envelope():
     import yaml
 
-    evolution = yaml.safe_load((EXAMPLE_DIR / "gepa.recipe.yaml").read_text(encoding="utf-8"))["recipe"]["config"][
+    evolution = yaml.safe_load((EXAMPLE_DIR / "recipe.yaml").read_text(encoding="utf-8"))["recipe"]["config"][
         "evolution"
     ]
     seed = HarnessTree.read(EXAMPLE_DIR / evolution["seed"])

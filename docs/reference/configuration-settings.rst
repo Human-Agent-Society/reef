@@ -4,7 +4,7 @@
 Settings reference
 ==================
 
-Deployment settings, types and defaults. Use each path as a ``reef serve`` flag, such as ``--inference.model-path``. See `Configure a deployment <configuration.rst>`__ for file layout and value syntax.
+The settings of the two configuration files, with their types and defaults. The deployment file configures Reef itself; the recipe file configures how one scenario learns.
 
 Keys accept hyphens or underscores unless stated otherwise.
 
@@ -12,8 +12,13 @@ Keys accept hyphens or underscores unless stated otherwise.
 - ``object``: nested keys or backend options.
 - ``plugin``: a built-in name, ``package.module:ClassName``, or an object with ``module`` and ``config``.
 
+Deployment file
+---------------
+
+The settings of the deployment file, such as ``serve.yaml``, which ``reef serve`` reads once at startup. A ``reef serve`` flag uses the same path, such as ``--inference.model-path``. See `The deployment file <configuration.rst>`__ for the sections and the value syntax.
+
 Server
-------
+~~~~~~
 
 The Reef server: its address, authentication and scenario limits.
 
@@ -38,7 +43,7 @@ The Reef server: its address, authentication and scenario limits.
        Exact HTTP(S) origins of the browser consoles that may call the Reef server, as a JSON/YAML list, with no path or wildcard. Empty allows no console.
 
    ``reef.routing-manifest`` : string : unset
-       Path of the manifest that routes requests among external targets, for a record-only recipe. Unset turns routing off; reef.routing-deployment holds the router's settings.
+       Path of the manifest that routes requests among external targets, for a deployment that trains nothing. Unset turns routing off; reef.routing-deployment holds the router's settings.
 
    ``reef.allow-implicit-scenario-creation`` : boolean : true
        Let a report or a record import create a scenario that does not exist yet. When false, such a request gets HTTP 404.
@@ -117,7 +122,7 @@ The Reef server: its address, authentication and scenario limits.
        Semantic Router container memory limit in bytes.
 
 Storage
--------
+~~~~~~~
 
 Deployment storage. Select a built-in backend name or a plugin with ``module`` and ``config``.
 
@@ -221,7 +226,7 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
        An S3-compatible endpoint; unset is AWS S3.
 
 Inference
----------
+~~~~~~~~~
 
 Request providers and engines that serve trained weights.
 
@@ -360,7 +365,7 @@ Request providers and engines that serve trained weights.
        lora: each snapshot is a LoRA's manifest; full: Spindle's full-parameter snapshots.
 
 Training
---------
+~~~~~~~~
 
 Training backend and teacher engine.
 
@@ -480,24 +485,268 @@ Training backend and teacher engine.
    ``training.options.score-centering-weight-high`` : number : 1
        Upper bound of the score-centered token weight clamp(p / q).
 
+Harness
+~~~~~~~
+
+The harness that every scenario of the deployment evolves: the adapter, the models, where tasks run and the coding agent. With this section, the deployment has a harness component, and a training service builds the harness training component from it.
+
+.. container:: config
+
+   ``harness.inference-url`` : string : unset
+       URL at which clients reach the inference service: a client's harness layer sends its model calls there (default: the address the client gave). Set it when the inference service has its own address.
+
+   ``harness`` : object : unset
+       The harness section as a JSON/YAML object on the command line; its keys are listed below.
+
+**harness.**
+
+.. container:: config
+
+   ``harness.adapter`` : string : pi
+       The harness adapter the trees render for: pi, opencode, claude, codex, dsh, hermes, native, python, or an adapter of the reef.harness_adapters entry point.
+
+   ``harness.binary`` : string : unset
+       The harness binary; none installs the adapter's pinned one.
+
+   ``harness.models`` : object : {}
+       The methods' own models by name: url, model, optional api (openai, responses or anthropic), timeout_s, and api_key or api_key_env. The name served is refused.
+
+   ``harness.model-metadata`` : object : {}
+       Model metadata by exact model name: context_window, a positive token count, and reasoning, a boolean. Reef binds it only for an adapter whose model binding writes {model_metadata}, such as codex. Without an entry for the model, such an adapter's binding reads the provider's /models.
+
+   ``harness.state-dir`` : string : .reef/harness
+       The directory of each scenario's history and job records. A relative path resolves against the working directory of the Reef process.
+
+   ``harness.executor`` : string : local
+       Where tasks run: local, sandbox, e2b, modal, or the package.module:ClassName of another cloud sandbox provider (a RemoteExecutor subclass).
+
+   ``harness.sandbox`` : object : unset
+       The sandbox settings of the run executor: egress_hosts, limits and env_from for sandbox; the provider's options, forward_ports and env_from for a cloud sandbox.
+
+   ``harness.agent`` : object : unset
+       The coding agent a method runs: adapter, binary, sandbox and timeout_s. sandbox is bwrap or seatbelt (the host's local sandbox), none, e2b, modal or a package.module:ClassName as for executor. An agent on the harness's own adapter without a binary runs on harness.binary. Unset runs no agent, and a job whose method needs one fails its check.
+
+Evaluation
+~~~~~~~~~~
+
+Evaluation service and Harbor task imports.
+
+.. container:: config
+
+   ``evaluation.agent-host`` : string : host.docker.internal
+       The address at which a task's container reaches this host, for an evaluation with a harness tree on docker. Other environments do not use it.
+
+   ``evaluation.max-sandboxes`` : integer : 4
+       The task sandboxes that one process of the evaluation service holds at once, across all evaluations: one for each rollout. Set it to the provider's quota divided by the evaluation processes.
+
+   ``evaluation.on-stop`` : string : requeue
+       requeue or finish: what a stopping evaluation process does with the rollouts that it runs. requeue cancels them and gives them back to the queue; finish takes no new rollout and lets them end.
+
+   ``evaluation.finish-timeout-s`` : number : unset
+       With evaluation.on-stop finish, the seconds that a stopping evaluation process lets its rollouts finish before it requeues the rest; unset is no limit.
+
+   ``evaluation.trial-observer`` : plugin : unset
+       A TrialObserver plugin reference that reads each evaluation trial before its directory is removed.
+
+   ``evaluation.task-template-builder`` : plugin : unset
+       A TaskTemplateBuilder plugin reference that makes the sandbox templates of each task of an e2b evaluation. Unset builds them from the task's Dockerfiles.
+
+   ``evaluation.require-prepared-templates`` : boolean : false
+       Run each e2b evaluation rollout only from the templates that its task's template item prepared; a trial then builds no template. A rollout whose template item failed reports that error and runs no trial.
+
+   ``evaluation.pin-task-files`` : boolean : false
+       Use the task files selected at evaluation acceptance for all attempts of that evaluation.
+
+   ``task-import.manifest`` : string : unset
+       Split manifest of the Harbor tasks that each scenario imports into its samples. Set it together with task-import.tasks-root.
+
+   ``task-import.tasks-root`` : string : unset
+       Directory that holds a Harbor task directory for each task name of task-import.manifest. Set both keys or neither.
+
+Generator
+~~~~~~~~~
+
+The generator process, which writes, checks and runs Harbor tasks.
+
+.. container:: config
+
+   ``generator`` : object : unset
+       The generator, as a JSON/YAML object. With this section, reef serve starts the generator before the Reef server.
+
+**generator.**
+
+.. container:: config
+
+   ``generator.tasks-root`` : string : required
+       The directory generated tasks and Harbor job files live under.
+
+   ``generator.host`` : string : 127.0.0.1
+       The generator's bind address.
+
+   ``generator.port`` : integer : 8910
+       The generator's bind port.
+
+   ``generator.work-dir`` : string : unset
+       Where the rollout runner keeps trials; <tasks-root>/.rollouts by default.
+
+   ``generator.agent`` : object : unset
+       The Harbor agent each rollout runs, with {model}, {base_url} and {api_key} placeholders; terminus-2 by default.
+
+   ``generator.agent-host`` : string : unset
+       An address of this host the task container can reach, for an agent that runs inside it.
+
+   ``generator.harbor`` : string : unset
+       The harbor command line for the oracle check; found on PATH by default.
+
+   ``generator.environment`` : string : docker
+       The Harbor environment of the checks and rollouts: docker, or e2b or modal on a host without Docker.
+
+   ``generator.concurrency`` : integer : 2
+       Rollouts in flight across all rollout requests.
+
+   ``generator.designer-url`` : string : unset
+       A Reef server the designer calls go to instead of this deployment's.
+
+   ``generator.designer-token`` : string : unset
+       The token for designer-url.
+
+   ``generator.designer-model`` : string : unset
+       The served model the designer asks for; the deployment's by default.
+
+   ``generator.designer-timeout-s`` : number : 1800
+       Seconds one designer call may take; inference.timeout-s must allow it too.
+
+   ``generator.designer-api`` : string : unset
+       The API the designer asks through: openai (Chat Completions) or responses. By default responses when designer calls go to this deployment and its inference.upstream-api is responses, openai otherwise.
+
+   ``generator.designer-options`` : object : unset
+       Extra fields of the designer's request, e.g. {"reasoning_effort": "none"}; with designer-api responses, Responses fields such as {"reasoning": {"effort": "low"}}.
+
+   ``generator.ready-timeout`` : integer : 60
+       Seconds reef serve waits for the generator to answer.
+
+Executors
+~~~~~~~~~
+
+``execution.<role>`` selects a worker executor:
+
+- ``services``: the Reef server and the other processes that ``reef serve`` starts, except the generator.
+- ``training``: Slime training workers.
+- ``rollout``: serving engines.
+- ``generator``: the generator process.
+- ``evolution``: harness evaluation workers.
+
+Select a backend name, ``package.module:ClassName``, a profile under ``executors``, or an object with the keys below. Profiles accept the same keys.
+
+**execution.<role>.**
+
+.. container:: config
+
+   ``execution.<role>.backend`` : string : auto
+       Built-in executor (auto, uni, mp or ray) or package.module:ClassName. With Slime, execution.training refuses uni and mp.
+
+   ``execution.<role>.options`` : object : {}
+       Backend-owned executor options.
+
+   ``execution.<role>.workers`` : integer : unset
+       Number of workers, a positive integer; omitted uses the component requirement. Only execution.evolution takes more than 1: training and rollout refuse it.
+
+**execution.<role>.resources.**
+
+.. container:: config
+
+   ``execution.<role>.resources.cpus-per-worker`` : number : unset
+       CPU allocation per worker, a finite number of at least 0. Omitted keeps the component's default, normally 1.
+
+   ``execution.<role>.resources.gpus-per-worker`` : number : unset
+       GPU allocation per worker, a finite number of at least 0 and not below the component's declared need. Omitted keeps the component's default, normally 0.
+
+Observability
+~~~~~~~~~~~~~
+
+Experiment tracking and record tracing.
+
+.. container:: config
+
+   ``observability.wandb`` : object : {}
+       W&B experiment tracking, as a JSON/YAML object.
+
+   ``observability.tracing`` : object : {}
+       Record tracing over OpenTelemetry, as a JSON/YAML object.
+
+**observability.wandb.** These keys take underscores only.
+
+.. container:: config
+
+   ``observability.wandb.enabled`` : boolean : false
+       Turn on W&B experiment tracking.
+
+   ``observability.wandb.project`` : string : reef
+       W&B project of the runs.
+
+   ``observability.wandb.entity`` : string : unset
+       W&B entity (user or team) of the runs. Reef needs it to give the URL of an offline run.
+
+   ``observability.wandb.group_prefix`` : string : unset
+       Prefix of each scenario's W&B group. The group is <group_prefix>/<scenario>; without a prefix it is the scenario name.
+
+   ``observability.wandb.name_prefix`` : string : unset
+       Start of each run name in place of the scenario name. A run is named <name_prefix>-segment-<N>.
+
+   ``observability.wandb.tags`` : list : []
+       W&B tags of every run.
+
+   ``observability.wandb.mode`` : string : disabled
+       W&B mode: online, offline (local files for a later wandb sync) or disabled. A section without it is online when enabled is true.
+
+   ``observability.wandb.directory`` : string : unset
+       Directory of the local W&B run files. Reef creates it.
+
+   ``observability.wandb.upload_checkpoints`` : boolean : false
+       Upload the files of each committed checkpoint as a W&B artifact.
+
+**observability.tracing.** These keys take underscores only.
+
+.. container:: config
+
+   ``observability.tracing.enabled`` : boolean : false
+       Turn on record tracing over OTLP/HTTP.
+
+   ``observability.tracing.endpoint`` : string : unset
+       Complete OTLP/HTTP traces URL. When unset, the exporter reads the standard OTEL_EXPORTER_OTLP_ENDPOINT variable.
+
+   ``observability.tracing.authorization`` : string : unset
+       Value of the Authorization header that the tracing backend expects, such as Bearer <token>. The startup report masks it. Environment fallback: ``REEF_TRACING_AUTHORIZATION``.
+
+   ``observability.tracing.headers`` : object : unset
+       Other request headers for the tracing backend, as a mapping of strings. Authorization is refused here; use observability.tracing.authorization.
+
+   ``observability.tracing.service_name`` : string : reef
+       The service.name resource attribute of the spans.
+
+Recipe file
+-----------
+
+The settings of the recipe file, such as ``recipe.yaml``, which a scenario mounts with ``reef scenario mount``. A ``reef serve`` flag does not set them. See `The recipe file <configuration-recipe.rst>`__ for the sections and for mounting.
+
 Recipe
-------
+~~~~~~
 
 Recipe selection, artifact activation and pipeline stages.
 
 .. container:: config
 
    ``recipe.implementation`` : string : recipe
-       The recipe of a recipe object that a scenario mounts: recipe (records only) or a package.module:ClassName. A deployment file holds no recipe, so its value is recipe.
+       The recipe class of a recipe file: recipe, which only records, or a package.module:ClassName. A scenario that mounts no recipe runs recipe.
 
    ``recipe.algorithm`` : object : {}
-       Options of the recipe's algorithm, by name. The recipe puts them in the parameters of each job that trains its algorithm, as algorithm_options. On Slime, each option is the flag <loss_family>-<name> of the job's loss family. Other backends refuse a job with algorithm options.
+       Options of the recipe's algorithm, by name. The recipe puts them in the parameters of each job that trains its algorithm, as algorithm_options. On Slime, each option is the flag <algorithm>-<name> of the job's algorithm. Other backends refuse a job with algorithm options.
 
    ``recipe.report`` : string : unset
        The report type of the recipe, a package.module:ClassName of a Report class. Omitted is the recipe's own report type. A composite recipe sets it on each component.
 
    ``activation`` : object : unset
-       Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated or a package.module:ClassName) and config (review_kinds for always, min_mean_score for evaluated). Omitted is always.
+       Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated or a package.module:ClassName) and config (review_kinds for always, min_mean_score for evaluated). A recipe file without it activates each new artifact at once, unless the evaluation class of a weight recipe decides otherwise.
 
    ``pipeline`` : object : unset
        The recipe's samples class and jobs class as a JSON/YAML object: samples and jobs, each with an optional module, a package.module:ClassName. Without module, the class is the recipe's own. A file sets their config in recipe.samples and recipe.jobs.
@@ -635,51 +884,10 @@ Recipe selection, artifact activation and pipeline stages.
    ``recipe.samples.review-min-reward-std`` : number : unset
        A review retires a task whose rewards have a smaller population standard deviation; 0 turns this off; default 0.
 
-Harness
--------
-
-The harness that the deployment's harness recipes evolve: the adapter, the models, where tasks run and the coding agent. A training service builds the harness training component from this section.
-
-.. container:: config
-
-   ``harness.inference-url`` : string : unset
-       URL at which clients reach the inference service: a client's harness layer sends its model calls there (default: the address the client gave). Set it when the inference service has its own address.
-
-   ``harness`` : object : unset
-       The harness section as a JSON/YAML object on the command line; its keys are listed below.
-
-**harness.**
-
-.. container:: config
-
-   ``harness.adapter`` : string : pi
-       The harness adapter the trees render for: pi, opencode, claude, codex, dsh, hermes, native, python, or an adapter of the reef.harness_adapters entry point.
-
-   ``harness.binary`` : string : unset
-       The harness binary; none installs the adapter's pinned one.
-
-   ``harness.models`` : object : {}
-       The methods' own models by name: url, model, optional api (openai, responses or anthropic), timeout_s, and api_key or api_key_env. The name served is refused.
-
-   ``harness.model-metadata`` : object : {}
-       Model metadata by exact model name: context_window, a positive token count, and reasoning, a boolean. Reef binds it only for an adapter whose model binding writes {model_metadata}, such as codex. Without an entry for the model, such an adapter's binding reads the provider's /models.
-
-   ``harness.state-dir`` : string : .reef/harness
-       The directory of each scenario's history and job records. A relative path resolves against the working directory of the Reef process.
-
-   ``harness.executor`` : string : local
-       Where tasks run: local, sandbox, e2b, modal, or the package.module:ClassName of another cloud sandbox provider (a RemoteExecutor subclass).
-
-   ``harness.sandbox`` : object : unset
-       The sandbox settings of the run executor: egress_hosts, limits and env_from for sandbox; the provider's options, forward_ports and env_from for a cloud sandbox.
-
-   ``harness.agent`` : object : unset
-       The coding agent a method runs: adapter, binary, sandbox and timeout_s. sandbox is bwrap or seatbelt (the host's local sandbox), none, e2b, modal or a package.module:ClassName as for executor. An agent on the harness's own adapter without a binary runs on harness.binary. Unset runs no agent, and a job whose method needs one fails its check.
-
 Harness evolution
------------------
+~~~~~~~~~~~~~~~~~
 
-The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvolutionRecipe``: what each job of the recipe runs with.
+The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvolutionRecipe``: what each job of the recipe runs with. The deployment file's ``harness`` section gives the harness that the recipe evolves.
 
 **recipe.config.evolution.**
 
@@ -767,201 +975,3 @@ The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvoluti
 
    ``recipe.config.evolution.method.config.model`` : string : served
        The model the agent runs on: served, or an harness.models name.
-
-Evaluation
-----------
-
-Evaluation service and Harbor task imports.
-
-.. container:: config
-
-   ``evaluation.agent-host`` : string : host.docker.internal
-       The address at which a task's container reaches this host, for an evaluation with a harness tree on docker. Other environments do not use it.
-
-   ``evaluation.max-sandboxes`` : integer : 4
-       The task sandboxes that one process of the evaluation service holds at once, across all evaluations: one for each rollout. Set it to the provider's quota divided by the evaluation processes.
-
-   ``evaluation.on-stop`` : string : requeue
-       requeue or finish: what a stopping evaluation process does with the rollouts that it runs. requeue cancels them and gives them back to the queue; finish takes no new rollout and lets them end.
-
-   ``evaluation.finish-timeout-s`` : number : unset
-       With evaluation.on-stop finish, the seconds that a stopping evaluation process lets its rollouts finish before it requeues the rest; unset is no limit.
-
-   ``evaluation.trial-observer`` : plugin : unset
-       A TrialObserver plugin reference that reads each evaluation trial before its directory is removed.
-
-   ``evaluation.task-template-builder`` : plugin : unset
-       A TaskTemplateBuilder plugin reference that makes the sandbox templates of each task of an e2b evaluation. Unset builds them from the task's Dockerfiles.
-
-   ``evaluation.require-prepared-templates`` : boolean : false
-       Run each e2b evaluation rollout only from the templates that its task's template item prepared; a trial then builds no template. A rollout whose template item failed reports that error and runs no trial.
-
-   ``evaluation.pin-task-files`` : boolean : false
-       Use the task files selected at evaluation acceptance for all attempts of that evaluation.
-
-   ``task-import.manifest`` : string : unset
-       Split manifest of the Harbor tasks that each scenario imports into its samples. Set it together with task-import.tasks-root.
-
-   ``task-import.tasks-root`` : string : unset
-       Directory that holds a Harbor task directory for each task name of task-import.manifest. Set both keys or neither.
-
-Generator
----------
-
-The generator process, which writes, checks and runs Harbor tasks.
-
-.. container:: config
-
-   ``generator`` : object : unset
-       The generator, as a JSON/YAML object. With this section, reef serve starts the generator before the Reef server.
-
-**generator.**
-
-.. container:: config
-
-   ``generator.tasks-root`` : string : required
-       The directory generated tasks and Harbor job files live under.
-
-   ``generator.host`` : string : 127.0.0.1
-       The generator's bind address.
-
-   ``generator.port`` : integer : 8910
-       The generator's bind port.
-
-   ``generator.work-dir`` : string : unset
-       Where the rollout runner keeps trials; <tasks-root>/.rollouts by default.
-
-   ``generator.agent`` : object : unset
-       The Harbor agent each rollout runs, with {model}, {base_url} and {api_key} placeholders; terminus-2 by default.
-
-   ``generator.agent-host`` : string : unset
-       An address of this host the task container can reach, for an agent that runs inside it.
-
-   ``generator.harbor`` : string : unset
-       The harbor command line for the oracle check; found on PATH by default.
-
-   ``generator.environment`` : string : docker
-       The Harbor environment of the checks and rollouts: docker, or e2b or modal on a host without Docker.
-
-   ``generator.concurrency`` : integer : 2
-       Rollouts in flight across all rollout requests.
-
-   ``generator.designer-url`` : string : unset
-       A Reef server the designer calls go to instead of this deployment's.
-
-   ``generator.designer-token`` : string : unset
-       The token for designer-url.
-
-   ``generator.designer-model`` : string : unset
-       The served model the designer asks for; the deployment's by default.
-
-   ``generator.designer-timeout-s`` : number : 1800
-       Seconds one designer call may take; inference.timeout-s must allow it too.
-
-   ``generator.designer-api`` : string : unset
-       The API the designer asks through: openai (Chat Completions) or responses. By default responses when designer calls go to this deployment and its inference.upstream-api is responses, openai otherwise.
-
-   ``generator.designer-options`` : object : unset
-       Extra fields of the designer's request, e.g. {"reasoning_effort": "none"}; with designer-api responses, Responses fields such as {"reasoning": {"effort": "low"}}.
-
-   ``generator.ready-timeout`` : integer : 60
-       Seconds reef serve waits for the generator to answer.
-
-Executors
----------
-
-``execution.<role>`` selects a worker executor:
-
-- ``services``: the Reef server and the other processes that ``reef serve`` starts, except the generator.
-- ``training``: Slime training workers.
-- ``rollout``: serving engines.
-- ``generator``: the generator process.
-- ``evolution``: harness evaluation workers.
-
-Select a backend name, ``package.module:ClassName``, a profile under ``executors``, or an object with the keys below. Profiles accept the same keys.
-
-**execution.<role>.**
-
-.. container:: config
-
-   ``execution.<role>.backend`` : string : auto
-       Built-in executor (auto, uni, mp or ray) or package.module:ClassName. With Slime, execution.training refuses uni and mp.
-
-   ``execution.<role>.options`` : object : {}
-       Backend-owned executor options.
-
-   ``execution.<role>.workers`` : integer : unset
-       Number of workers, a positive integer; omitted uses the component requirement. Only execution.evolution takes more than 1: training and rollout refuse it.
-
-**execution.<role>.resources.**
-
-.. container:: config
-
-   ``execution.<role>.resources.cpus-per-worker`` : number : unset
-       CPU allocation per worker, a finite number of at least 0. Omitted keeps the component's default, normally 1.
-
-   ``execution.<role>.resources.gpus-per-worker`` : number : unset
-       GPU allocation per worker, a finite number of at least 0 and not below the component's declared need. Omitted keeps the component's default, normally 0.
-
-Observability
--------------
-
-Experiment tracking and record tracing.
-
-.. container:: config
-
-   ``observability.wandb`` : object : {}
-       W&B experiment tracking, as a JSON/YAML object.
-
-   ``observability.tracing`` : object : {}
-       Record tracing over OpenTelemetry, as a JSON/YAML object.
-
-**observability.wandb.** These keys take underscores only.
-
-.. container:: config
-
-   ``observability.wandb.enabled`` : boolean : false
-       Turn on W&B experiment tracking.
-
-   ``observability.wandb.project`` : string : reef
-       W&B project of the runs.
-
-   ``observability.wandb.entity`` : string : unset
-       W&B entity (user or team) of the runs. Reef needs it to give the URL of an offline run.
-
-   ``observability.wandb.group_prefix`` : string : unset
-       Prefix of each scenario's W&B group. The group is <group_prefix>/<scenario>; without a prefix it is the scenario name.
-
-   ``observability.wandb.name_prefix`` : string : unset
-       Start of each run name in place of the scenario name. A run is named <name_prefix>-segment-<N>.
-
-   ``observability.wandb.tags`` : list : []
-       W&B tags of every run.
-
-   ``observability.wandb.mode`` : string : disabled
-       W&B mode: online, offline (local files for a later wandb sync) or disabled. A section without it is online when enabled is true.
-
-   ``observability.wandb.directory`` : string : unset
-       Directory of the local W&B run files. Reef creates it.
-
-   ``observability.wandb.upload_checkpoints`` : boolean : false
-       Upload the files of each committed checkpoint as a W&B artifact.
-
-**observability.tracing.** These keys take underscores only.
-
-.. container:: config
-
-   ``observability.tracing.enabled`` : boolean : false
-       Turn on record tracing over OTLP/HTTP.
-
-   ``observability.tracing.endpoint`` : string : unset
-       Complete OTLP/HTTP traces URL. When unset, the exporter reads the standard OTEL_EXPORTER_OTLP_ENDPOINT variable.
-
-   ``observability.tracing.authorization`` : string : unset
-       Value of the Authorization header that the tracing backend expects, such as Bearer <token>. The startup report masks it. Environment fallback: ``REEF_TRACING_AUTHORIZATION``.
-
-   ``observability.tracing.headers`` : object : unset
-       Other request headers for the tracing backend, as a mapping of strings. Authorization is refused here; use observability.tracing.authorization.
-
-   ``observability.tracing.service_name`` : string : reef
-       The service.name resource attribute of the spans.

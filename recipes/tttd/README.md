@@ -49,11 +49,18 @@ executor writes the programs.
 
 ## Configuration
 
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+
 - `recipe.samples.groups-per-step` and `rollouts-per-group`: the grid (8 by 64 by default,
   [`TTTDSettings`](samples.py)). A report must announce the same grid. Use at least three rollouts per
   group: with two different scores, the winner's advantage can approach one trillion.
-- `recipe.jobs.job-samples`: set it to groups times rollouts. On Slime, set `global-batch-size` to
-  the same product; on Tinker, `batch-size` must not exceed it.
+- `recipe.jobs.job-samples`: set it to groups times rollouts.
+
+Deployment file (`serve.yaml` or `serve-tinker.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
+
+- On Slime, `training.options.global-batch-size`: groups times rollouts. Set `rollout-batch-size` to the groups and
+  `n-samples-per-prompt` to the rollouts per group.
+- On Tinker, `training.options.batch-size`: at most groups times rollouts.
 - `training.options`: the LoRA flags (`megatron-lora-rank`, `megatron-lora-alpha`) and `kl-coef` on Slime.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the other keys. Track the best

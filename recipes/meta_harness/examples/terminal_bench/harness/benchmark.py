@@ -56,7 +56,7 @@ def evaluate(task: str, result: TaskResult) -> float:
 
 
 class VerifierScorer(TaskScorer):
-    """:func:`evaluate` as the ``evolution.evaluation.scorer`` plugin terminal_bench.recipe.yaml names."""
+    """:func:`evaluate` as the ``evolution.evaluation.scorer`` plugin recipe.yaml names."""
 
     def score(self, task: str, result: TaskResult) -> float:
         return evaluate(task, result)

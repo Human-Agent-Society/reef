@@ -172,8 +172,8 @@ are in three layers. Most algorithms write only the first:
    * - The contract
      - ``settings_type``
      - The algorithm's options: a frozen dataclass. Each field ``name`` is the flag ``--<algorithm>-<name>``.
-       A deployment sets the options under ``recipe.algorithm``, and each job of the algorithm carries them in its
-       ``algorithm_options`` parameter. A ``bool`` field is a switch, another field takes one value of its type.
+       The recipe file sets the options under ``recipe.algorithm``, and each job of the algorithm carries them in
+       its ``algorithm_options`` parameter. A ``bool`` field is a switch, another field takes one value of its type.
        The driver of a job gives the job's options to the workers as these flags. The base class parses the flags,
        checks the type of ``bind``'s config, and writes each value on Slime's arguments as ``<algorithm>_<name>``,
        where the worker functions read it.
@@ -281,15 +281,16 @@ Rules
 - The class has a constructor without arguments: each process that needs it builds it from its reference.
 - The training backend imports the class by the reference in each job's ``objective``. Install the class's
   package, or put it on ``PYTHONPATH``, where the training service runs. On Slime, the GPU workers import it too.
-- On Slime, name the algorithm's own flags ``--<name>-<option>``. A deployment sets a flag in one section only,
-  ``recipe.algorithm`` or ``training.options``. The training service refuses a job whose ``algorithm_options``
-  set a flag that ``training.options`` also sets.
-- A ``loss-type`` that a deployment sets must agree with the algorithm's ``loss_type``, or the training service
-  refuses a job of the algorithm.
-- The jobs of one deployment can name different algorithms. On Slime, the driver of each job starts the workers
-  with the job's algorithm and the job's ``algorithm_options``. The recipe's options go only to the jobs of the
-  recipe's algorithm. The training service refuses a job whose algorithm cannot run with the deployment's
-  options, for example an algorithm that needs a critic when the deployment starts none.
+- On Slime, name the algorithm's own flags ``--<name>-<option>``. Two files can set a flag: the recipe file in
+  ``recipe.algorithm``, and the deployment file in ``training.options``. Set each flag in one of them only. The
+  training service refuses a job whose ``algorithm_options`` set a flag that ``training.options`` also sets.
+- A ``loss-type`` that the deployment file sets in ``training.options`` must agree with the algorithm's
+  ``loss_type``, or the training service refuses a job of the algorithm.
+- The jobs of one deployment can name different algorithms, because each scenario mounts its own recipe. On Slime,
+  the driver of each job starts the workers with the job's algorithm and the job's ``algorithm_options``. The
+  recipe's options go only to the jobs of the recipe's algorithm. The training service refuses a job whose
+  algorithm cannot run with the deployment's options, for example an algorithm that needs a critic when the
+  deployment starts none.
 - An algorithm supports `score centering <../../reef/train/slime_backend/objectives/score_centering/__init__.py>`__ only
   when it declares ``policy_gradient_weight``.
 

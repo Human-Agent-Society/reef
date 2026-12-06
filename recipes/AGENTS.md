@@ -34,7 +34,17 @@ The commands that start the example, and what the reader sees when it works.
 
 ## Configuration
 
-The settings that a deployment of the recipe sets or changes, each with one line. Link to the settings reference.
+The settings that a reader sets or changes, each with one line, in two lists:
+
+Recipe file (`recipe.yaml`): the keys that a scenario mounts, such as `recipe.samples`, `recipe.jobs`,
+`recipe.algorithm`, `recipe.config`, `pipeline` and `activation`.
+
+Deployment file (`serve.yaml`): the keys that `reef serve` reads, such as `training.options`, `teacher`,
+`inference` and `harness`.
+
+Leave out a list that has no keys. Link each list to its owner page: the recipe file to
+configuration-recipe.rst#mount-a-recipe-on-a-scenario, the deployment file to configuration.rst. Link to the
+settings reference.
 
 ## Results
 
@@ -68,8 +78,8 @@ my_example/
     __init__.py           lazily exports HarborAgent
     agent.py              HarborAgent(BaseAgent) — the agent logic
     report.py             optional: post a trainable verifier reward to Reef
-  my_example.yaml         Reef config (inference, training, HTTP settings)
-  recipe.yaml             the recipe that the scenario mounts (none for a record-only example)
+  serve.yaml              the deployment file: Reef config (inference, training, HTTP settings)
+  recipe.yaml             the recipe file that the scenario mounts (none for a record-only example)
   run.sh                  starts reef serve, mounts the recipe, then runs reef-eval with the harness
   pyproject.toml          makes harness/ importable by reef-eval
   README.md               what the example demonstrates and how to run it
@@ -152,10 +162,11 @@ Only use this path when the recipe consumes the verifier reward. A terminal
 evaluation that is explicitly ineligible for training belongs in Harbor's
 trial result, not in the training scenario's report contract.
 
-## `my_example.yaml`
+## `serve.yaml`
 
-Reef server config: the deployment file. It holds no recipe; a scenario that
-mounts none only records. The minimal record-only config (no training stack) is:
+The deployment file: the Reef server config that `reef serve -c serve.yaml`
+reads. It holds no recipe; a scenario that mounts none only records. The
+minimal record-only config (no training stack) is:
 
 ```yaml
 reef:
@@ -184,8 +195,16 @@ task files retain their own schemas.
 
 ## `recipe.yaml`
 
-The recipe file beside the deployment file (`recipe-<name>.yaml` beside
-`serve-<name>.yaml` when their recipes differ). It holds the `recipe` section
+The recipe file beside the deployment file. Name the files of an example by
+this rule:
+
+- The main pair is `serve.yaml` (the deployment file) and `recipe.yaml` (the
+  recipe file).
+- A variant pairs `serve-<name>.yaml` with `recipe-<name>.yaml`, such as SAO's
+  `serve-30b.yaml` and `recipe-30b.yaml`. A variant that mounts the same recipe
+  as the main pair has no recipe file of its own and uses `recipe.yaml`.
+
+The recipe file holds the `recipe` section
 and, optionally, `activation` and `pipeline`, nothing else. The settings of the
 recipe's classes go in `recipe.samples`, `recipe.jobs` and `recipe.algorithm`;
 recipe fields and owned sections go under `recipe.config`. Only `${ENV_VAR}`
@@ -196,7 +215,7 @@ sets, such as its global batch size, as literals. `reef scenario mount
 ## `run.sh`
 
 1. Set environment variables (port, token, scenario, work dir).
-2. Start `reef serve -c <yaml>` in the background; wait for `/healthz`.
+2. Start `reef serve -c serve.yaml` in the background; wait for `/healthz`.
    `reef serve` finds the `recipes/` package beside the YAML and puts it on
    the `PYTHONPATH` of every process it starts; the script does not set it.
    Then mount the recipe file on the scenario that the harness uses:

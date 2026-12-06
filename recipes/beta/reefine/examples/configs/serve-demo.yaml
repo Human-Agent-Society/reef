@@ -1,8 +1,8 @@
 # Run from the repository root:
-# reef serve -c recipes/beta/reefine/examples/configs/deployment.yaml
-# reef scenario mount reefine-demo recipes/beta/reefine/examples/configs/deployment.recipe.yaml \
+# reef serve -c recipes/beta/reefine/examples/configs/serve-demo.yaml
+# reef scenario mount reefine-demo recipes/beta/reefine/examples/configs/recipe-demo.yaml \
 #   --url http://127.0.0.1:8901 --token reef-local
-# The Reefine recipe (beta) of deployment.recipe.yaml, with its state under recipes/beta/reefine/examples/work/,
+# The Reefine recipe (beta) of recipe-demo.yaml, with its state under recipes/beta/reefine/examples/work/,
 # training_mode manual and the recipe's floor evaluation. ./run.sh starts it, mounts the recipe on the demo's
 # scenario, installs the served tree and runs run.py <demo>.
 reef:

@@ -118,7 +118,7 @@ Sandbox `egress_hosts` enables networking, not hostname filtering; see the
 SQLite storage, and Git LFS artifacts without an HTTP listener. Terminus calls
 the model endpoint directly.
 
-`terminal_bench.recipe.yaml` names `MetaHarnessRecipe`, which trains in `manual`
+`recipe.yaml` names `MetaHarnessRecipe`, which trains in `manual`
 mode, so a training request starts
 each step, as `POST /reef/train` does in a deployment. For each step,
 `run.py` queues one request with the dispatcher's `accept_request`, the
@@ -143,8 +143,8 @@ in place of the failed one costs extra.
 `reef_terminus/` is this campaign's adapter for Harbor's Terminus 2. Reef does
 not bundle it. `pip install -e .` in this directory registers it as
 `terminus` on the `reef.harness_adapters` entry point group, and installs the
-`reef-terminus` runner that its runs launch. A deployment then names it
-with `harness.adapter: terminus`, as `terminal_bench.yaml` does. The runner
+`reef-terminus` runner that its runs launch. A deployment file then names it
+with `harness.adapter: terminus`, as `serve.yaml` does. The runner
 writes one trial file per run, and `reef_terminus.trajectory.TrialReader`,
 the adapter's `sessions` reader, reads it back.
 

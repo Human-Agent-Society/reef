@@ -63,31 +63,38 @@ use the change, and the review. A tree that changes an extension stays inactive 
 ## Configuration
 
 The [settings reference](../../../docs/reference/configuration-settings.rst#harness-evolution) describes the
-`recipe.config.evolution` keys. The recipe file and the deployment file set:
+`recipe.config.evolution` keys.
+
+Recipe file ([`configs/recipe.yaml`](examples/configs/recipe.yaml),
+[mounted on a scenario](../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.implementation`: `recipes.beta.reefine.recipe:ReefineRecipe`, whose classes and defaults are in
   [`recipe.py`](recipe.py). `reef.recipe.harness:HarnessEvolutionRecipe` with
   `evolution.method: recipes.beta.reefine:ReefineMethod` runs the method without them.
 - `recipe.config.training-mode`: `manual` (the default) runs one job per request. `auto` also runs one job per
   report, which learns one skill from it. The method reads every report as a failure, so report failures only.
-- `harness.adapter`: `pi` in the example. Serve `claude` with `--inference.upstream-api anthropic` and `codex` with
-  `responses`. `terminus` needs `pip install -e recipes/meta_harness/examples/terminal_bench`.
-  [`harness_facts/`](harness_facts/) holds what the prompts say about each adapter other than pi.
-- `harness.agent`: `sandbox` and `timeout_s` (1800 s) of the agent, as
-  [`agent_settings`](../../../reef/train/harness_backend/agent/settings.py) reads them. `null` answers in text, as
-  [`configs/deployment.yaml`](examples/configs/deployment.yaml) does. The other keys here are in the recipe file,
-  [`configs/recipe.yaml`](examples/configs/recipe.yaml).
 - `evolution.method.config`: `trial_timeout_s` (300 s) and `multimodal` (`preset`, `url`, `api_key` or
   `api_key_env`; see [`multimodal.py`](multimodal.py)).
 - `evolution.evaluation`: `tasks` is required, and the example names the health task. The `floor` policy and the
   health task's scorer are the defaults. Set your own `tasks`, a `scorer` and `policy: compare` to require a better
   score on your own tasks.
 - `evolution.max_model_calls_per_step`: the most model calls of one request. The agent makes one per turn.
+- `activation`: by default, a person activates each tree that changes an `extension` file.
+
+Deployment file ([`configs/serve.yaml`](examples/configs/serve.yaml),
+[the deployment file](../../../docs/reference/configuration.rst)):
+
+- `harness.adapter`: `pi` in the example. Serve `claude` with `--inference.upstream-api anthropic` and `codex` with
+  `responses`. `terminus` needs `pip install -e recipes/meta_harness/examples/terminal_bench`.
+  [`harness_facts/`](harness_facts/) holds what the prompts say about each adapter other than pi.
+- `harness.agent`: `sandbox` and `timeout_s` (1800 s) of the agent, as
+  [`agent_settings`](../../../reef/train/harness_backend/agent/settings.py) reads them. `null` answers in text, as
+  [`configs/serve-demo.yaml`](examples/configs/serve-demo.yaml) does.
 - `harness.state_dir`: with `sandbox: none`, keep it outside every directory with an `AGENTS.md` or `CLAUDE.md`
   above it, because pi reads them.
-- `activation`: by default, a person activates each tree that changes an `extension` file.
-- `REEF_REEFINE_CALL_TIMEOUT_S`, `REEF_REEFINE_CALL_MAX_TOKENS`: the time and reply tokens of each model call that the
-  method makes itself.
+
+The method reads two environment variables: `REEF_REEFINE_CALL_TIMEOUT_S` and
+`REEF_REEFINE_CALL_MAX_TOKENS`, the time and reply tokens of each model call that the method makes itself.
 
 ## Results
 

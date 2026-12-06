@@ -1,6 +1,6 @@
-# The Reefine recipe (beta) of deployment.yaml beside this file: the demo's floor evaluation, training_mode manual.
+# The Reefine recipe (beta) of serve-demo.yaml beside this file: the demo's floor evaluation, training_mode manual.
 # ./run.sh mounts it on the demo's scenario once Reef serves:
-#   reef scenario mount reefine-demo recipes/beta/reefine/examples/configs/deployment.recipe.yaml \
+#   reef scenario mount reefine-demo recipes/beta/reefine/examples/configs/recipe-demo.yaml \
 #     --url http://127.0.0.1:8901 --token reef-local
 recipe:
   implementation: recipes.beta.reefine.recipe:ReefineRecipe

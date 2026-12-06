@@ -129,7 +129,7 @@ uv pip install -e .
 export REEF_UPSTREAM_URL=http://127.0.0.1:11434  # No /v1 suffix.
 export REEF_UPSTREAM_MODEL=gemma4:26b
 export REEF_UPSTREAM_API_KEY=dummy
-export REEF_TOKEN=reef-local                  # Matches configs/deployment.yaml.
+export REEF_TOKEN=reef-local                  # Matches configs/serve-demo.yaml.
 
 ./run.sh bugfix
 ./run.sh research
@@ -165,11 +165,13 @@ failing test before editing `adder.py`, then fix the code and run the test
 again. A published snapshot alone does not establish that the request was
 followed. If the behavior is incomplete, submit a more specific request.
 
-The [scripted deployment](configs/deployment.yaml) answers requests in text,
-with no agent, and stores state under `work/`; `run.sh` mounts its recipe,
-[configs/deployment.recipe.yaml](configs/deployment.recipe.yaml), on the demo's scenario. The
-[configuration](configs/serve.yaml) used above runs the agent where the host
-can isolate it. Both use manual training and a health evaluation. The script
+The demo's deployment file,
+[configs/serve-demo.yaml](configs/serve-demo.yaml), answers requests in
+text, with no agent, and stores state under `work/`. `run.sh` mounts its
+recipe file, [configs/recipe-demo.yaml](configs/recipe-demo.yaml), on the
+demo's scenario. The deployment file used above,
+[configs/serve.yaml](configs/serve.yaml), runs the agent where the host can
+isolate it. Both recipe files use manual training and a health evaluation. The script
 sets model call limits of 900 seconds and 16,384 tokens by default.
 
 Measurement submits up to 12 fixed skill and rule requests, one at a time.

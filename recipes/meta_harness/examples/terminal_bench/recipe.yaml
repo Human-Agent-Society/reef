@@ -1,4 +1,4 @@
-# The recipe of the Terminal-Bench search, which run.py loads with terminal_bench.yaml beside this file.
+# The recipe of the Terminal-Bench search, which run.py loads with serve.yaml beside this file.
 # The recipe class fixes the method, the request-started steps (training_mode: manual) and the selection on mean scores.
 recipe:
   implementation: recipes.meta_harness.recipe:MetaHarnessRecipe

@@ -8,8 +8,9 @@ declared dependencies, including `reef-client` and, where used,
 pip install -e .
 ```
 
-Then `./run.sh` — it starts Reef (the example's stack YAML) and runs the loop
-(`run.py`).
+Then `./run.sh`. It starts Reef from the example's deployment file
+(`serve.yaml`), mounts the example's recipe file (`recipe.yaml`) on the
+example's scenario, and runs the loop (`run.py`).
 
 The catalog below groups recipes by the **task type** they serve and by
 **what they evolve**, model weights or the agent harness. Weight recipes need
@@ -107,8 +108,8 @@ recipe reads it out of the traffic it already serves.
 | Recipe | Evolves | Code | Docs | Example |
 |---|---|---|---|---|
 | OpenClaw-RL | model weights | [`recipes/openclawrl/`](openclawrl/) | [OpenClaw-RL](openclawrl/README.md) | [OpenClaw-RL on the GSM8K homework stream](openclawrl/examples/openclawrl/README.md) |
-| ACE | harness rules: a playbook of lessons | [`recipes/ace/`](ace/) | [ACE](ace/README.md) | [online deployment](ace/examples/serve.yaml) |
-| ReasoningBank | harness skills: memory items | [`recipes/reasoning_bank/`](reasoning_bank/) | [ReasoningBank](reasoning_bank/README.md) | [online deployment](reasoning_bank/examples/serve.yaml) |
+| ACE | harness rules: a playbook of lessons | [`recipes/ace/`](ace/) | [ACE](ace/README.md) | [online example](ace/examples/): `serve.yaml` and `recipe.yaml` |
+| ReasoningBank | harness skills: memory items | [`recipes/reasoning_bank/`](reasoning_bank/) | [ReasoningBank](reasoning_bank/README.md) | [online example](reasoning_bank/examples/): `serve.yaml` and `recipe.yaml` |
 
 [OpenClaw-RL](openclawrl/examples/openclawrl/README.md) runs the paper's
 personal-agent experiment as a reef-eval task stream: a simulated student brings
@@ -126,10 +127,10 @@ Agent Skill per memory item, which the harness's skill list retrieves.
 
 ## Basic
 
-[Basic](basic/) is everything on the core, record-only `recipe` — the
-deployment that learns nothing, and the smallest complete loop around it.
-Its two stack files are where a deployment starts before it picks a method,
-and what the quickstart serves:
+[Basic](basic/) is the smallest complete loop around a scenario that mounts
+no recipe: Reef records its traffic and trains nothing. Its two deployment
+files are where a deployment starts before it picks a method, and what the
+quickstart serves:
 
 - `external-provider.yaml` — no GPU, no local model: one Reef process
   proxying to an HTTP provider (`reef serve -c recipes/basic/external-provider.yaml`).
@@ -193,8 +194,8 @@ under `recipes/beta/spade/`: one policy plays an Environment Designer that
 writes executable environments and a Reasoning Agent that learns in them.
 Reef knows one task format, Harbor, and the Designer writes it directly: an
 instruction, a container, a verifier and a reference solution, a task any
-Harbor agent can run. SPADE is a task generator. The deployment selects it as
-the generator of the generated-task stages in its `pipeline` section, and the
+Harbor agent can run. SPADE is a task generator. The recipe file selects it as
+the generator of the generated-task stage (`recipe.samples.generator`), and the
 built-in generated-task recipe runs the tasks and trains on them. Writing, checking and running tasks is Reef's
 (`reef.samples.generator`, the generator `reef serve` starts beside the
 Reef server). The package holds the method: the Designer's adversarial
@@ -209,8 +210,8 @@ repository the session changed. It runs the task's oracle and nop check itself
 through the generator, and revises until the check passes. A model call
 reviews each task's tests and refuses a task whose tests check what its
 instruction does not state. A pass-rate band marks the tasks the Reasoning Agent
-can reach. The deployment selects it as the generator of the generated-task
-stages in its `pipeline` section, and the built-in generated-task recipe runs
+can reach. The recipe file selects it as the generator of the generated-task
+stage (`recipe.samples.generator`), and the built-in generated-task recipe runs
 the tasks and trains on them. With `designer: prompt`, the generator's
 one-reply prompt Designer rebuilds the same sessions as the baseline.
 
@@ -230,6 +231,8 @@ host can isolate it, proposes the change. The evaluation checks only that the
 changed harness still works on a health task, and code extensions wait for a
 promote before they are served. Reefine does not ship with `reef-infra`; start
 it from a checkout with
-`reef serve -c recipes/beta/reefine/examples/configs/serve.yaml`. Its
+`reef serve -c recipes/beta/reefine/examples/configs/serve.yaml`, then mount
+`recipes/beta/reefine/examples/configs/recipe.yaml` on a scenario with
+`reef scenario mount`. Its
 [example](beta/reefine/examples/README.md) records a bug-fix flow, a research
 loop, and which requests passed the checks.

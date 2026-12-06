@@ -20,7 +20,7 @@ tree's.
 
 Difference from upstream: upstream's proposer is a coding agent that reads the search as files. `MetaHarness` runs
 no coding agent: it makes one model call per job with an excerpt of the history. [`agent/`](agent/README.md) runs
-the upstream form on the deployment's coding agent, as a deployment of Reef's `AgentMethod`.
+the upstream form on the deployment's coding agent, as a recipe of Reef's `AgentMethod`.
 
 ## When to use it
 
@@ -59,17 +59,24 @@ none of them: the method class; `training_mode: manual`, so each `POST /reef/tra
 ([manual training](../../docs/reference/http-api-training.rst#post-reef-train)); and the evaluation policy
 `compare` with `statistic: mean`. The
 [settings reference](../../docs/reference/configuration-settings.rst#harness-evolution) describes the
-`recipe.config.evolution` keys. The recipe file and the deployment file (`harness`) set:
+`recipe.config.evolution` keys.
+
+Recipe file ([`recipe.yaml`](examples/terminal_bench/recipe.yaml),
+[mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
 
 - `evolution.method.config`: the fields of `MetaHarnessSettings` in [`algorithm.py`](algorithm.py): `mode`,
   `model`, `components`, `max_files`, `max_runs` and `run_chars`.
-- `harness.models.proposer`: the proposer. The method refuses the served model, and the recipe refuses a
-  deployment that does not declare the proposer.
 - `evolution.evaluation`: fixed `tasks` and a `scorer`. Keep the tasks fixed (no task collection), so that the
   scores of all candidates stay comparable.
-- To evolve Terminus 2 code: `adapter: terminus`, `executor: sandbox` and `components: [extension]`, as in
-  [`terminal_bench.yaml`](examples/terminal_bench/terminal_bench.yaml) and its recipe file,
-  [`terminal_bench.recipe.yaml`](examples/terminal_bench/terminal_bench.recipe.yaml).
+
+Deployment file ([`serve.yaml`](examples/terminal_bench/serve.yaml),
+[the deployment file](../../docs/reference/configuration.rst)):
+
+- `harness.models.proposer`: the proposer. The method refuses the served model, and the recipe refuses a
+  deployment that does not declare the proposer.
+
+To evolve Terminus 2 code, set `harness.adapter: terminus` and `harness.executor: sandbox` in the deployment file,
+and `components: [extension]` in the recipe file, as the example does.
 
 ## Results
 
