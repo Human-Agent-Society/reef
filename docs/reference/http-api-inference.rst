@@ -27,8 +27,8 @@ Answers an OpenAI Chat Completions request and stores its record.
 
 **Served by:** `inference <services.rst#inference>`__
 
-**Request:** headers ``x-reef-scenario``, and optionally ``x-reef-session-key``, ``x-reef-tag-*`` and
-``x-reef-rollout`` (`Headers <http-api.rst#headers>`__). Reef reads these keys of the provider body:
+**Request:** headers ``x-reef-scenario``, and optionally ``x-reef-session-key``, ``x-reef-tag-*``,
+``x-reef-parent`` and ``x-reef-rollout`` (`Headers <http-api.rst#headers>`__). Reef reads these keys of the provider body:
 
 .. container:: config
 

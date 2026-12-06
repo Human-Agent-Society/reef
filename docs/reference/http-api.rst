@@ -93,6 +93,12 @@ Headers
        Stored in ``metadata.tags`` of an inference record; Reef does not read it. ``x-reef-tag-artifact_id`` names
        the client's harness.
 
+   ``x-reef-parent`` : request
+       The receipt of the earlier call of the same scenario that this model call follows. Stored in
+       ``metadata.parent`` of the inference record. Reef links the call to that call when the call's messages continue
+       it; otherwise Reef links it by its messages, as without the header. A recipe can read it as the order of the
+       turns, also when the messages do not continue, such as after an agent rewrote its transcript.
+
    ``x-reef-rollout`` : request
        ``1`` or ``true``: a call of Reef's own rollouts, without a record; a stream returns 400.
 
