@@ -1,9 +1,10 @@
 # Guidance-TTT on four discovery tasks
 
 Guidance-TTT trains a guidance model while a frozen executor writes the candidate programs. The guidance model reads
-the task and the summary and score of a parent program, and writes guidance. The executor turns the parent program
-and that guidance into a new program, and the task judge scores it. Only the guidance receipt reaches Reef, which trains with the
-[TTT-Discover recipe](../../README.md).
+the task and the summary and score of a parent program, and writes guidance.
+
+The executor turns the parent program and that guidance into a new program, and the task judge scores it. Only the
+guidance receipt reaches Reef, which trains with the [TTT-Discover recipe](../../README.md).
 
 - **You will:** prepare one task, start its judge, and run one training update of the guidance model.
 - **You need:** Linux, Docker, the supported Reef GPU environment with four GPUs, a judge for the task, and a frozen

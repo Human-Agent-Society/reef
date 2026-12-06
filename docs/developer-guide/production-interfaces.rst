@@ -78,9 +78,14 @@ A setting that takes a class of your own takes one of these forms:
 - The name of an installed entry point, for the two settings that have an entry point group:
   ``training.backend`` (``reef.training_backends``) and the harness adapter (``reef.harness_adapters``).
 
-Reef imports the class when it starts, and checks that it inherits the base class. A reference that does not import,
-an abstract class, and a class of another kind each stop ``reef serve`` with a message that names the setting. Reef
-imports an activation rule when a scenario mounts the recipe, and refuses the mount (400) for the same faults.
+Reef imports the class when it starts, and checks that it inherits the base class. These faults stop ``reef serve``
+with a message that names the setting:
+
+- a reference that does not import;
+- an abstract class;
+- a class of another kind.
+
+Reef imports an activation rule when a scenario mounts the recipe, and refuses the mount (400) for the same faults.
 
 The column "Tested by" of each built-in table says what the tests of this repository run:
 
@@ -93,8 +98,10 @@ The client contract (HTTP)
 --------------------------
 
 **What it does.** Two HTTP calls make any agent or application a client of Reef: a model call, and a report on the
-run that the call belongs to. The inference service answers each model call, stores it as a record, and returns the
-record's ID: the receipt. Control answers each report, and checks it with the recipe's
+run that the call belongs to.
+
+The inference service answers each model call, stores it as a record, and returns the record's ID: the receipt.
+Control answers each report, and checks it with the recipe's
 `report type <write-a-recipe.rst#the-report-control>`__. In a
 `split deployment <../user-guide/production.rst#split-the-services>`__ the two services have their own addresses.
 
@@ -406,9 +413,12 @@ Training backend
 ----------------
 
 **What it does.** It runs each training job on a framework or a hosted service, and saves the checkpoints that
-become versions. ``reef serve`` calls the deployment class once, before it starts a process. The training service
-builds the training component. For each job it calls ``check_job``, then ``submit``, and then ``status`` until the
-job ends. The other services read only the backend's facts.
+become versions.
+
+- ``reef serve`` calls the deployment class once, before it starts a process.
+- The training service builds the training component. For each job it calls ``check_job``, then ``submit``, and
+  then ``status`` until the job ends.
+- The other services read only the backend's facts.
 
 **Base class.** A backend is three classes: the deployment class that ``training.backend`` names
 (`reef/train/deployment.py <../../reef/train/deployment.py>`__), a factory, and the training component that the
@@ -920,7 +930,9 @@ Harness adapter
 ---------------
 
 **What it does.** It describes one coding agent for a harness recipe: which files Reef may evolve, how the agent
-reaches the model, how a run starts it, and where it writes its sessions. The training and evaluation services render
+reaches the model, how a run starts it, and where it writes its sessions.
+
+The training and evaluation services render
 the harness tree for the agent, and run the agent on each task. The harness service gives the rendered tree to the
 clients that connect.
 
@@ -986,7 +998,9 @@ its keys can name optional classes.
 
 Reef installs the pinned version of each agent on the host that runs the runs, unless ``harness.binary`` names a
 binary. No adapter needs an install extra of Reef, and none needs credentials: Reef writes the model endpoint and its
-key into the agent's config. The workflow ``harness-smoke`` runs the tests of the six real agents when a pull request
+key into the agent's config.
+
+The workflow ``harness-smoke`` runs the tests of the six real agents when a pull request
 changes the harness code.
 
 .. list-table::
@@ -1107,7 +1121,9 @@ Storage
 
 **What it does.** The stores keep the state of a deployment: the records and the work queues, the versions, the data
 items, and the files of trajectories and tasks. Each Reef process builds the stores at startup, from the ``storage``
-section. The services never call each other: they share the stores. So the processes of a deployment on several
+section.
+
+The services never call each other: they share the stores. So the processes of a deployment on several
 hosts must all reach the same ones.
 
 **Base class.** Each store has one base class. Reef builds each class with its ``from_config``:

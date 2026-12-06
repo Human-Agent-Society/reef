@@ -18,9 +18,11 @@ English | [中文](README.zh.md)
 
 <div align="left">
 
-Reef sits between your agent and its model. It records each model call and the feedback on it, such as a test
-result, a grader score or a user rating. From that feedback it trains a new version of the model weights or of the
-agent's harness (its prompts, rules and skills), and serves the version you choose while the agent keeps running.
+Reef sits between your agent and its model. It records each model call and the feedback on it, such as a test result, a
+grader score or a user rating.
+
+From that feedback it trains a new version of the model weights or of the agent's harness (its prompts, rules and
+skills), and serves the version you choose while the agent keeps running.
 
 **Who it is for:** people who build or study agents and want them to improve from their own use. Train weights on
 your GPUs with Slime and SGLang or on Tinker, or evolve a harness with only a model API.
@@ -246,9 +248,11 @@ Reef loads it as the new version. Later calls get the new version, without a res
 
 ### Evolve a harness instead
 
-To improve a coding agent's skills and rules with a model API and no GPU, use a harness recipe. It keeps the
-harness as a tree of text files. Each step edits a copy of the tree from the step's runs, and runs the real agent on
-tasks to evaluate the candidate. A candidate that wins becomes a version that any client can pull.
+To improve a coding agent's skills and rules with a model API and no GPU, use a harness recipe. It keeps the harness as
+a tree of text files.
+
+Each step edits a copy of the tree from the step's runs, and runs the real agent on tasks to evaluate the candidate. A
+candidate that wins becomes a version that any client can pull.
 
 [Evolve a harness](docs/user-guide/evolve-your-harness.rst) explains the GEPA recipe. Its example evolves the system
 prompt of a pi agent on AIME problems, and needs the pi harness and an OpenAI API key:
@@ -264,10 +268,12 @@ REEF_PI_BINARY=/path/to/pi ./run.sh
 The dry run checks the pi version and the pinned AIME splits, and makes no model calls. The
 [example's README](recipes/gepa/examples/aime/README.md) describes the run and its output.
 
-`GET /reef/harness` serves the published tree for the deployment's adapter. The files hold no endpoint, key or
-model: a client writes them where the agent reads them, and points the agent's model at Reef
-([Connect an agent](docs/user-guide/connect-an-agent.rst)). Write the tree outside the agent's project: a session can
-write files in its project, so a tree there could change what the next session runs.
+`GET /reef/harness` serves the published tree for the deployment's adapter. The files hold no endpoint, key or model: a
+client writes them where the agent reads them, and points the agent's model at Reef ([Connect an
+agent](docs/user-guide/connect-an-agent.rst)).
+
+Write the tree outside the agent's project: a session can write files in its project, so a tree there could change what
+the next session runs.
 
 ## 📚 Recipes and examples
 

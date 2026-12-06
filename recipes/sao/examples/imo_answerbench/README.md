@@ -108,10 +108,11 @@ To keep them for each committed step, set `observability.wandb.enabled: true` in
 
 ### The harness
 
-`HarborAgent` gets one problem per Harbor trial as its `instruction`, looks up the gold answer, and makes six
-attempts (`ROLLOUTS`). Each attempt is one chat request at `temperature=1.0, top_p=1.0` with a 2048-token generation
-window. The agent extracts the last `\boxed{}` of the completion and compares it with the gold answer. The reward is
-1.0 for a correct answer and 0.0 otherwise.
+`HarborAgent` gets one problem per Harbor trial as its `instruction`, looks up the gold answer, and makes six attempts
+(`ROLLOUTS`). Each attempt is one chat request at `temperature=1.0, top_p=1.0` with a 2048-token generation window.
+
+The agent extracts the last `\boxed{}` of the completion and compares it with the gold answer. The reward is 1.0 for a
+correct answer and 0.0 otherwise.
 
 The comparison uses the strict rule of the Harbor verifier: an exact match after whitespace and `$` are removed, or
 a numeric evaluation of simple LaTeX (fractions, roots, π) within a relative tolerance of `1e-6`.
@@ -190,8 +191,10 @@ The integration reproduces:
   built by skip-observation GAE in the training backend, so the Reef payload carries no advantages;
 - the DIS per-token loss with the reasoning-domain mask bounds 0.3 and 5.0. The ratio is computed against the
   old-policy log-probabilities that the actor computes with the weights at the start of the job, not against the
-  engine's log-probabilities: Slime refuses `--use-rollout-logprobs`. With `max_artifact_lag: 0` the two policies
-  are the same weights. Above 0, the ratio does not measure the gap to the weights that sampled the rollout;
+  engine's log-probabilities: Slime refuses `--use-rollout-logprobs`.
+
+  With `max_artifact_lag: 0` the two policies are the same weights. Above 0, the ratio does not measure the gap to the
+  weights that sampled the rollout;
 - sampling at `temperature=1.0, top_p=1.0`, a constant policy learning rate of `1e-6`, and no entropy bonus.
 
 ### Batch size is not group size
@@ -266,13 +269,25 @@ group of each prompt reported together. The Results tables record its configurat
 
 ## Results
 
-In this setting, with no tools, the public checkpoint, the DeepMath pool, and 128 rollouts per step, SAO trained stably. At step 80 it was 5 to 13 points above GRPO(+DIS) on the three held-out sets, and by step 140 GRPO(+DIS) had fallen to 9.6% AIME, 5.4% HMMT and 9.9% IMO-AnswerBench, because it shortened its answers until held-out accuracy collapsed. Against the untrained model, SAO gained 2 to 4 points on AIME and IMO and was flat on HMMT, within the per-checkpoint intervals. The paper’s absolute numbers, obtained with a Python tool, an SFT initialisation, and about 1,000 steps, are not reachable here; the Limitations subsection explains why.
+In this setting, with no tools, the public checkpoint, the DeepMath pool, and 128 rollouts per step, SAO trained
+stably. At step 80 it was 5 to 13 points above GRPO(+DIS) on the three held-out sets, and by step 140 GRPO(+DIS) had
+fallen to 9.6% AIME, 5.4% HMMT and 9.9% IMO-AnswerBench, because it shortened its answers until held-out accuracy
+collapsed.
+
+Against the untrained model, SAO gained 2 to 4 points on AIME and IMO and was flat on HMMT, within the per-checkpoint
+intervals. The paper’s absolute numbers, obtained with a Python tool, an SFT initialisation, and about 1,000 steps, are
+not reachable here; the Limitations subsection explains why.
 
 ### Setup and evaluation
 
 We started from the public Qwen3-30B-A3B-Thinking-2507 checkpoint, without additional SFT. Training and evaluation used plain chain of thought, no tools, and a final answer in `\boxed{}`.
 
-The main training set, called the mid-pass pool, contains 1,107 DeepMath-103K problems with difficulty ≥ 7 and integer answers. Selection used estimated base pass rates in [0.125, 0.75], from at least three earlier samples per problem at a 24k window. That estimate averaged 0.51. At the 32k training window, we measured about 0.70 at step 0 because the earlier estimate counted truncations as failures.
+The main training set, called the mid-pass pool, contains 1,107 DeepMath-103K problems with difficulty ≥ 7 and integer
+answers. Selection used estimated base pass rates in [0.125, 0.75], from at least three earlier samples per problem at
+a 24k window.
+
+That estimate averaged 0.51. At the 32k training window, we measured about 0.70 at step 0 because the earlier estimate
+counted truncations as failures.
 
 Both objectives used the paper’s settings where applicable:
 
@@ -290,7 +305,12 @@ Both objectives used the paper’s settings where applicable:
 | Topology | Actor tensor-parallel 8 with `SAO_TRAIN_NODES=4`; critic on the actor GPUs; serving engines tensor-parallel 4 |
 | Driver and step time | `stream.py`; about 10 minutes per SAO step and 3 minutes per GRPO step |
 
-Held-out accuracy measures strict boxed-answer equivalence, without an LLM judge. Evaluation used a 128k generation window, temperature 1.0, and top-p 1.0. AIME 2025 and HMMT February 2025 each contain 30 problems evaluated with eight samples per problem. IMO-AnswerBench contains 400 problems evaluated with two samples each. We kept SAO checkpoints every 20 optimizer steps and GRPO(+DIS) checkpoints at steps 40 and 80.
+Held-out accuracy measures strict boxed-answer equivalence, without an LLM judge. Evaluation used a 128k generation
+window, temperature 1.0, and top-p 1.0. AIME 2025 and HMMT February 2025 each contain 30 problems evaluated with eight
+samples per problem.
+
+IMO-AnswerBench contains 400 problems evaluated with two samples each. We kept SAO checkpoints every 20 optimizer steps
+and GRPO(+DIS) checkpoints at steps 40 and 80.
 
 ### Observed held-out results
 
@@ -320,13 +340,25 @@ All accuracies below are percentages.
 | GRPO(+DIS), rerun | 140 | 9.6 | 5.4 | 9.9 |
 | Pooled, eight SAO checkpoints (both seeds, steps 20 to 99) | | 82.9 | 66.2 | 50.8 |
 
-SAO seed 0 and the first GRPO(+DIS) run each completed 99 steps before failing during step-100 artifact publication; with publication disabled, the GRPO(+DIS) rerun (same pool, same seed and prompt order) ran 144 steps and was stopped, with checkpoints every 20 steps. We continued from seed 0’s saved step-99 weights with a fresh critic and optimizer, including 10 critic-only warmup steps. The continuation uses a +99 plotting offset. Seed 1 ended at step 61. Seeds differ only in prompt order, with the same order for a given seed value.
+SAO seed 0 and the first GRPO(+DIS) run each completed 99 steps before failing during step-100 artifact publication;
+with publication disabled, the GRPO(+DIS) rerun (same pool, same seed and prompt order) ran 144 steps and was stopped,
+with checkpoints every 20 steps.
+
+We continued from seed 0’s saved step-99 weights with a fresh critic and optimizer, including 10 critic-only warmup
+steps. The continuation uses a +99 plotting offset. Seed 1 ended at step 61. Seeds differ only in prompt order, with
+the same order for a given seed value.
 
 Several SAO checkpoints gained 2 to 4 points over base on AIME and IMO. HMMT fluctuated around base, including below-base checkpoints. The pooled scores suggest the same overall pattern, but checkpoints are correlated and are not independent measurements.
 
 After the restart with a fresh critic and optimizer, the continuation drifted, with training reward falling from 0.83 to about 0.80 and response length and truncation rising over its 47 steps; its held-out points at steps 119 and 139 sit near the base rate, and we stopped it without reading it as a result for or against SAO.
 
-GRPO(+DIS) matches SAO through step 40 in both of its runs (the two runs agree within about 4 points at their shared steps 40 and 80), then falls below SAO on all three sets by step 80: 5 to 13 points below, depending on the run and the set. The rerun reaches 9.6 / 5.4 / 9.9 by step 140, between a tenth and a fifth of the base rate, with its mean response length under 1k tokens. Its training reward on the pool also falls after step 100, from about 0.90 to between 0.55 and 0.75.
+GRPO(+DIS) matches SAO through step 40 in both of its runs (the two runs agree within about 4 points at their shared
+steps 40 and 80), then falls below SAO on all three sets by step 80: 5 to 13 points below, depending on the run and the
+set.
+
+The rerun reaches 9.6 / 5.4 / 9.9 by step 140, between a tenth and a fifth of the base rate, with its mean response
+length under 1k tokens. Its training reward on the pool also falls after step 100, from about 0.90 to between 0.55 and
+0.75.
 
 ### Training observations and interpretation
 Training metrics are per-step means over 128 rollouts, smoothed over four steps. On the mid-pass pool, SAO reward rose from 0.70 at step 0 to 0.83 at step 99. Mean response length stayed between 15k and 18k tokens, and truncation fell from 5% to 2%. Both seeds showed the same pattern over their observed runs.
@@ -378,7 +410,13 @@ We ran two SAO seeds and two GRPO(+DIS) runs of one seed on the mid-pass pool. T
 
 The GRPO(+DIS) collapse belongs to this setting; the proposed mechanism remains a hypothesis. The paper’s GRPO(+DIS) stays stable and finishes four IMO points behind SAO. Its vanilla GRPO collapses around step 160.
 
-Three of four runs ended in engine watchdog kills. Two followed publication pauses exceeding the SGLang scheduler's 300-second watchdog; seed 1 failed after a weight update at step 61, with cause unresolved. Checkpoints use shared storage with a retention cap. `serve-30b-multi.yaml` now sets `save-interval` and `critic-save-interval` very large. The component does not read `save-interval`: it saves and publishes the actor after every job. The large `critic-save-interval` keeps the critic from saving. The weight-update path in this configuration has not been hardened.
+Three of four runs ended in engine watchdog kills. Two followed publication pauses exceeding the SGLang scheduler's
+300-second watchdog; seed 1 failed after a weight update at step 61, with cause unresolved. Checkpoints use shared
+storage with a retention cap.
+
+`serve-30b-multi.yaml` now sets `save-interval` and `critic-save-interval` very large. The component does not read
+`save-interval`: it saves and publishes the actor after every job. The large `critic-save-interval` keeps the critic
+from saving. The weight-update path in this configuration has not been hardened.
 
 Both 30B configurations keep `no-save-optim`. Each job's driver then rebuilds the fp32 master weights from the saved bf16 weights and starts Adam again. With one optimizer step per job at lr 1e-6, most actor weights do not change ([#1624](https://github.com/Human-Agent-Society/reef/issues/1624)). These configurations train as intended only when the optimizer state carries from job to job ([#1663](https://github.com/Human-Agent-Society/reef/issues/1663)).
 

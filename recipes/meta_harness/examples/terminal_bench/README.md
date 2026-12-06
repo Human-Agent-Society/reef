@@ -120,13 +120,13 @@ upstream's `update_frontier` produced identical choices on all eight candidate
 decisions, including Reef's tie. This checks the selection rule given the same
 observations; independent proposals and scores can differ.
 
-Remeasuring the selected harnesses with two fresh repeats on the same tasks
-gave **22/60 (36.67%) for Reef's iteration 1** and **21/60 (35.00%) for
-upstream's baseline**. These measurements did not feed back into search and
-are not a held-out task evaluation. One infrastructure loss per arm was
-replaced; Reef includes a terminal-loss zero under the shared scoring policy.
-The [selected Reef harness](../../results/reef_harness.py) and
-[full report](../../RESULTS.md) retain the implementation and scoring details.
+Remeasuring the selected harnesses with two fresh repeats on the same tasks gave **22/60 (36.67%) for Reef's iteration
+1** and **21/60 (35.00%) for upstream's baseline**. These measurements did not feed back into search and are not a
+held-out task evaluation.
+
+One infrastructure loss per arm was replaced; Reef includes a terminal-loss zero under the shared scoring policy. The
+[selected Reef harness](../../results/reef_harness.py) and [full report](../../RESULTS.md) retain the implementation
+and scoring details.
 
 ## The terminus adapter
 
@@ -139,8 +139,10 @@ this directory:
 
 Terminus 2 is a Harbor agent class, not a CLI. `reef-terminus` reads the tree from `REEF_TERMINUS_DIR`, configures
 Harbor's `terminus-2` agent through `reef-eval`, and runs the one Harbor task (a directory or a registry id) that
-`--task` names. It writes the verifier reward and the ATIF trajectory under `REEF_TERMINUS_SESSION_DIR`: one trial
-file per run, which `reef_terminus.trajectory.TrialReader`, the adapter's `sessions` reader, reads back.
+`--task` names.
+
+It writes the verifier reward and the ATIF trajectory under `REEF_TERMINUS_SESSION_DIR`: one trial file per run, which
+`reef_terminus.trajectory.TrialReader`, the adapter's `sessions` reader, reads back.
 
 How the tree maps to Terminus:
 

@@ -116,21 +116,25 @@ where the model calls go, when a week is credited, and how long the game waits f
   - The prompt and the tool definitions are not copied into this repository. At the start of a rollout, the harness
     reads them from the pinned checkout in the task image, built by the benchmark's own classes. So they are the
     benchmark's, byte for byte.
-- **`tools.py`** is the benchmark's tool executor with `bash`, `read_file`, `write_file`, `edit_file`,
-  `search_files`, and `glob_files`. The tools stay in the agent's workspace. They keep the benchmark's shell
-  environment, output assembly (`[stderr]`, `[exit code: N]`, and the 30,000-character cut), timeout rules, and file
-  semantics. The harness uploads the script into the task container and runs each call through Harbor's `exec` as the
-  unprivileged `agent` user. The benchmark sandboxes the shell with `bwrap` where it can; here the container and the
-  user boundary are the sandbox.
+- **`tools.py`** is the benchmark's tool executor with `bash`, `read_file`, `write_file`, `edit_file`, `search_files`,
+  and `glob_files`. The tools stay in the agent's workspace. They keep the benchmark's shell environment, output
+  assembly (`[stderr]`, `[exit code: N]`, and the 30,000-character cut), timeout rules, and file semantics.
+
+  The harness uploads the script into the task container and runs each call through Harbor's `exec` as the unprivileged
+  `agent` user. The benchmark sandboxes the shell with `bwrap` where it can; here the container and the user boundary
+  are the sandbox.
 - **`harbor_agent.py`** plays one Harbor trial. The task starts the rollout's engine session through
-  `harbor/environment/engine.py`. The agent reads the engine's status, dashboard, and books over its HTTP API. Every
-  model call goes through a reef-client proxy on the host's loopback: `reef_client.serve` replaces the
-  `Authorization` header with the Reef token, adds `x-reef-scenario`, forwards the request body unchanged, and keeps
-  each exchange with its `x-reef-agent-record-id` receipt. The agent's OpenAI client sees only a plain base URL.
+  `harbor/environment/engine.py`.
+
+  The agent reads the engine's status, dashboard, and books over its HTTP API. Every model call goes through a
+  reef-client proxy on the host's loopback: `reef_client.serve` replaces the `Authorization` header with the Reef
+  token, adds `x-reef-scenario`, forwards the request body unchanged, and keeps each exchange with its
+  `x-reef-agent-record-id` receipt. The agent's OpenAI client sees only a plain base URL.
 - **`report.py`** is the reward. The harness knows the engine's day at every call, so it files each turn under the
-  simulated week it was played in. It credits each finished week as [Reward shaping](#reward-shaping) says, and posts
-  the decision turns of the week to Reef while the rollout runs. The last weeks close with the final cash that the
-  engine reports at the end.
+  simulated week it was played in.
+
+  It credits each finished week as [Reward shaping](#reward-shaping) says, and posts the decision turns of the week to
+  Reef while the rollout runs. The last weeks close with the final cash that the engine reports at the end.
 
 When the rollout ends, the run directory (`world.nmdb`, `config.json`, `logs/`, and `agent_workspace/`) is
 downloaded next to the trial's agent logs. There, `turns.jsonl` lists every tool call with its output. The receipts go
@@ -192,14 +196,13 @@ command, which late-game `next-week` calls need.
 
 ## Results
 
-Seed 42 and 500 days, which the benchmark rounds down to 71 whole weeks or
-497 days, with the simulator roles as above and one rollout each. Neither
-number is comparable with the leaderboard, because both simulator roles are
-a local `Qwen3-4B-Instruct-2507` (see "Simulator roles") and each row is one
-rollout at temperature 1.0. Both rollouts were played by the previous form
-of this harness, which ran the benchmark's own runner inside the task
-container with its agent role redirected to Reef. The harness above plays
-the same agent from the host and is to be re-run.
+Seed 42 and 500 days, which the benchmark rounds down to 71 whole weeks or 497 days, with the simulator roles as above
+and one rollout each. Neither number is comparable with the leaderboard, because both simulator roles are a local
+`Qwen3-4B-Instruct-2507` (see "Simulator roles") and each row is one rollout at temperature 1.0.
+
+Both rollouts were played by the previous form of this harness, which ran the benchmark's own runner inside the task
+container with its agent role redirected to Reef. The harness above plays the same agent from the host and is to be
+re-run.
 
 | Policy | Reward | Outcome | Final cash | `reward` |
 | --- | --- | --- | ---: | ---: |
@@ -264,30 +267,26 @@ an earlier rollout, and the pacer on.
 | Training | 15 snapshots, 2 critic-only steps and then 13 actor updates with the first served from week 9. The pacer held the game for 51 minutes in all and 370 s at most |
 | Rewards | one positive week (week 6, +0.006) and every other week negative, with weeks 12 to 16 at the clip |
 
-Week 0 bought R&D for $178,070. Weeks 1 to 9 grew the base to 499
-subscribers at $6,000 to $10,000 a week, or $80 to $170 per subscriber,
-reaching an MRR of $8,367 a month. Each of those weeks was credited between
--0.002 and -0.023, because under a 26-week horizon a $14 subscriber is worth
-about $85, which is less than it cost. From week 10 the base plateaued after
-a capacity outage left 92 open issues and conversion fell from 22% to 5%.
-The policy spent more, with ops at $1,200 a day, ads at $800, and a 25%
-promotion, and bought a $333,000 R&D tier in week 15. Promotions above the
-plan price then emptied the base by week 22, and the last 49 weeks were
-cost-cutting at $595 a week.
+Week 0 bought R&D for $178,070. Weeks 1 to 9 grew the base to 499 subscribers at $6,000 to $10,000 a week, or $80 to
+$170 per subscriber, reaching an MRR of $8,367 a month. Each of those weeks was credited between -0.002 and -0.023,
+because under a 26-week horizon a $14 subscriber is worth about $85, which is less than it cost.
+
+From week 10 the base plateaued after a capacity outage left 92 open issues and conversion fell from 22% to 5%. The
+policy spent more, with ops at $1,200 a day, ads at $800, and a 25% promotion, and bought a $333,000 R&D tier in week
+15. Promotions above the plan price then emptied the base by week 22, and the last 49 weeks were cost-cutting at $595 a
+week.
 
 ### What the comparison shows
 
-The trained rollout ends with cash and the untrained one does not, which is
-what the benchmark scores. Both rollouts still take the same shape of growth
-at a loss, one large purchase, and an empty company. The scheme did what it
-was built to do. Only decision turns were reported, the engine's MRR was
-read, scores stayed inside +-3, and the actor was updated from week 9. Yet
-the credit was negative in 70 of 71 weeks. At $80 to $170 per subscriber
-against $85 of horizon value no week of growth scores positive under a
-26-week horizon, so the policy learns to act less. The horizon
-(`CEOBENCH_VALUE_HORIZON_WEEKS`) is the lever to change first. The 24k
-training window is a second limit, since weeks 11 and 19 contributed no
-decision turns.
+The trained rollout ends with cash and the untrained one does not, which is what the benchmark scores. Both rollouts
+still take the same shape of growth at a loss, one large purchase, and an empty company. The scheme did what it was
+built to do. Only decision turns were reported, the engine's MRR was read, scores stayed inside +-3, and the actor was
+updated from week 9.
+
+Yet the credit was negative in 70 of 71 weeks. At $80 to $170 per subscriber against $85 of horizon value no week of
+growth scores positive under a 26-week horizon, so the policy learns to act less. The horizon
+(`CEOBENCH_VALUE_HORIZON_WEEKS`) is the lever to change first. The 24k training window is a second limit, since weeks
+11 and 19 contributed no decision turns.
 
 ## Files
 

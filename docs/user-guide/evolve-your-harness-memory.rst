@@ -2,6 +2,7 @@ Evolve a harness: the ReasoningBank example (memory)
 ===================================================
 
 This page gives a coding agent a memory that it builds from its own work, with no GPU and no scores from you.
+
 After each run, a model judges whether the run succeeded and writes short notes: strategies from a success,
 lessons from a failure. Reef saves each note as a skill of the agent's harness, and the agent reads the skills
 that fit its next task. The method is `ReasoningBank <https://arxiv.org/abs/2509.25140>`__.

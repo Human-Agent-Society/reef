@@ -666,13 +666,16 @@ it mounted.
 Less common parts of a recipe
 -----------------------------
 
-- **Other shapes of sample.** Override the samples class's ``make_grouping`` for reports that train together,
-  such as the rollouts of one prompt (`reports.py <../../reef/samples/reports.py>`__). Subclass ``JudgedSamples``
-  to ask a model judge (`judging.py <../../reef/samples/judging.py>`__). For samples without a report, subclass
-  ``InferenceSamples`` (`traces.py <../../reef/samples/traces.py>`__), as
-  `ReasoningBank <../user-guide/evolve-your-harness-memory.rst>`__ does, or ``TrajectorySamples`` for one sample of
-  each trajectory (`trajectories.py <../../reef/samples/trajectories.py>`__). Reef runs the stage of each base
-  around the class; a recipe writes only the samples class.
+- **Other shapes of sample.** Reef runs the stage of each base around the class; a recipe writes only the samples
+  class.
+
+  - Reports that train together, such as the rollouts of one prompt: override ``make_grouping``
+    (`reports.py <../../reef/samples/reports.py>`__).
+  - A model judge: subclass ``JudgedSamples`` (`judging.py <../../reef/samples/judging.py>`__).
+  - Samples without a report: subclass ``InferenceSamples`` (`traces.py <../../reef/samples/traces.py>`__), as
+    `ReasoningBank <../user-guide/evolve-your-harness-memory.rst>`__ does.
+  - One sample of each trajectory: subclass ``TrajectorySamples``
+    (`trajectories.py <../../reef/samples/trajectories.py>`__).
 - **Components.** A deployment declares ``weights`` with a training backend and ``harness`` with a ``harness``
   section. A recipe names the one it trains in ``trained_component``; a ``CompositeRecipe`` binds one recipe to
   each. The mount fails for a component that the deployment does not declare.

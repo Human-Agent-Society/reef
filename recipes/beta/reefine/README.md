@@ -2,8 +2,10 @@
 
 Reefine changes a coding harness from plain-language requests, such as "reproduce a bug with a failing test first".
 Each request becomes a new harness tree with a design and a review that a person reads, and a person activates each
-tree that changes an extension. The recipe is beta: it stays in `recipes/beta/` until it has complete, reproducible
-results ([RFC #938](https://github.com/Human-Agent-Society/reef/issues/938)).
+tree that changes an extension.
+
+The recipe is beta: it stays in `recipes/beta/` until it has complete, reproducible results ([RFC
+#938](https://github.com/Human-Agent-Society/reef/issues/938)).
 
 - **You will:** send a request over HTTP, read its result on the request's page, and serve the new tree.
 - **You need:**

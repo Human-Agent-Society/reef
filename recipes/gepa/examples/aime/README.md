@@ -137,12 +137,11 @@ Everything under `./work`, and a rerun resumes from it:
 
 ## The validation contract
 
-Four runs on 2026-09-02, two of the upstream optimizer and two of this method,
-across two seeds, with the models, split, budget, scorer, and worker count
-held fixed. Every run produced four candidates and consumed 198 metric calls.
-The runs pair by seed: at a given seed both arms reflect on the same training
-problems in the same order. The method's two runs predate the current driver;
-a fresh run on it is pending.
+Four runs on 2026-09-02, two of the upstream optimizer and two of this method, across two seeds, with the models,
+split, budget, scorer, and worker count held fixed. Every run produced four candidates and consumed 198 metric calls.
+
+The runs pair by seed: at a given seed both arms reflect on the same training problems in the same order. The method's
+two runs predate the current driver; a fresh run on it is pending.
 
 | seed | arm | frozen | selected | improvement |
 | ---: | --- | ---: | ---: | ---: |
@@ -153,24 +152,21 @@ a fresh run on it is pending.
 | | upstream mean | | | +12.67 pp |
 | | this method mean | | | +16.00 pp |
 
-The means are across seeds because one run of this search has no stable number
-to report. GEPA is a stochastic optimization: the reflection model writes a
-different prompt each time, and the task model scores a given prompt
-differently from run to run. This method is 8.67 points above upstream at seed
-0 and 2.00 below it at seed 1, and a difference that changes sign between seeds
-is sampling. The frozen column is the yardstick, being the same seed prompt in
-all four runs, and it scores between 36 and 47 of 150. The records are in
-[`results/`](results/).
+The means are across seeds because one run of this search has no stable number to report. GEPA is a stochastic
+optimization: the reflection model writes a different prompt each time, and the task model scores a given prompt
+differently from run to run.
 
-The deterministic half of the contract is `tests/recipes/gepa/test_gepa_aime_harness.py`,
-which runs with no model and no Pi binary: the scorer, the feedback wording,
-the dataset drift refusal, and the driver's record lookup and report against a
-real embedded service with a stubbed inference backend. Where the upstream
-package is installed, `tests/recipes/gepa/test_gepa_fidelity.py` drives
-`gepa.optimize` and this method side by side on a synthetic task from the
-same seed, the method through whole steps on the real backend, and requires
-the same candidates, parents, minibatches, and validation means at every
-iteration.
+This method is 8.67 points above upstream at seed 0 and 2.00 below it at seed 1, and a difference that changes sign
+between seeds is sampling. The frozen column is the yardstick, being the same seed prompt in all four runs, and it
+scores between 36 and 47 of 150. The records are in [`results/`](results/).
+
+The deterministic half of the contract is `tests/recipes/gepa/test_gepa_aime_harness.py`, which runs with no model and
+no Pi binary: the scorer, the feedback wording, the dataset drift refusal, and the driver's record lookup and report
+against a real embedded service with a stubbed inference backend.
+
+Where the upstream package is installed, `tests/recipes/gepa/test_gepa_fidelity.py` drives `gepa.optimize` and this
+method side by side on a synthetic task from the same seed, the method through whole steps on the real backend, and
+requires the same candidates, parents, minibatches, and validation means at every iteration.
 
 ## Deviations
 

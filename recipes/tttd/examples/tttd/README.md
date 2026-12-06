@@ -246,13 +246,12 @@ the inference backend, Reef renders the prompt once and calls SGLang `/generate`
 
 ## Earlier Erdős 50-step experiment
 
-We ran a result-level reproduction of the Qwen3-8B Erdős experiment from
-[Learning to Discover at Test Time](https://test-time-training.github.io/discover.pdf).
-The run used 50 optimizer steps, Qwen3-8B thinking, the two-phase completion
-policy, a 26,000-token phase-one budget, the grouped entropic objective,
-rank-32 LoRA, and the paper's Adam learning rate. It used eight groups of 32
-rollouts on one four-B200 node. The paper's experiment used 64 rollouts per
-group, so this run used half of its rollout budget.
+We ran a result-level reproduction of the Qwen3-8B Erdős experiment from [Learning to Discover at Test
+Time](https://test-time-training.github.io/discover.pdf).
+
+The run used 50 optimizer steps, Qwen3-8B thinking, the two-phase completion policy, a 26,000-token phase-one budget,
+the grouped entropic objective, rank-32 LoRA, and the paper's Adam learning rate. It used eight groups of 32 rollouts
+on one four-B200 node. The paper's experiment used 64 rollouts per group, so this run used half of its rollout budget.
 
 ### Setup
 
@@ -332,12 +331,12 @@ and pairwise non-overlap.
 
 ![Verified circle-packing configurations](results/formal-8x64-v3-packing/packing_configurations.png)
 
-W&B recorded 50 committed rows for each packing task. The mean rollout reward
-reached its maximum at step 18 for Packing 26 and step 17 for Packing 32. The
-best archived Packing 26 result was found at iteration 13. Packing 32 reached
-`2.9395727712072386` at iteration 18 and its final value at iteration 24. The
-last change was about `2.5e-13`. Sampled-policy KL increased from about `0.0006`
-at step 20 to `0.0491` for Packing 26 and `0.0430` for Packing 32 at step 50.
+W&B recorded 50 committed rows for each packing task. The mean rollout reward reached its maximum at step 18 for
+Packing 26 and step 17 for Packing 32. The best archived Packing 26 result was found at iteration 13.
+
+Packing 32 reached `2.9395727712072386` at iteration 18 and its final value at iteration 24. The last change was about
+`2.5e-13`. Sampled-policy KL increased from about `0.0006` at step 20 to `0.0491` for Packing 26 and `0.0430` for
+Packing 32 at step 50.
 
 ![W&B metrics from the two packing runs](results/formal-8x64-v3-packing/wandb_training_metrics.png)
 

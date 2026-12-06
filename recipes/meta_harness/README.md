@@ -28,11 +28,12 @@ each candidate's parent, outcome and scores.
 
 ## What it trains
 
-The harness: the files of the parts of its tree that `evolution.method.config.components` names. With no
-`components`, a proposal may change every part of the adapter's tree: on pi the rules, the skills, the commands, the
-extensions (code) and the config files. Each proposal is one complete tree, and the job refuses a tree that changes a
-file of another part. The Terminal-Bench example sets `components: [extension]`, so the search rewrites only the
-agent's code.
+The harness: the files of the parts of its tree that `evolution.method.config.components` names. With no `components`,
+a proposal may change every part of the adapter's tree: on pi the rules, the skills, the commands, the extensions
+(code) and the config files.
+
+Each proposal is one complete tree, and the job refuses a tree that changes a file of another part. The Terminal-Bench
+example sets `components: [extension]`, so the search rewrites only the agent's code.
 
 A training request starts each job:
 

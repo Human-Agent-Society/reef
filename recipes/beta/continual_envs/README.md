@@ -103,8 +103,10 @@ The recipe file also sets the stage's keys in `recipe.samples`:
 
 **Starts.** Each start carries a request ID that follows from the generator, the generation's window of sessions and
 the generation's attempt. After a lost answer or a restart, the generator sends the same start again and gets the same
-run. A run that ends before it publishes a task ends the attempt, and the next attempt starts a new run. A run keeps
-the build stage that it started with, also after `stage` changes.
+run.
+
+A run that ends before it publishes a task ends the attempt, and the next attempt starts a new run. A run keeps the
+build stage that it started with, also after `stage` changes.
 
 **Changed settings.** If `spec`, `params` or `targets` change after a start whose answer was lost, the service refuses
 the start again (409). That ends the attempt, and the next attempt starts a new run; the run of the lost answer is not

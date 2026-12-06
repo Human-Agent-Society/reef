@@ -3,8 +3,9 @@ Reef: continual learning for AI agents
 
 Reef sits between an agent and its model. It records each model call and the feedback on it, such as a test
 result, a grader score or a user rating. From that feedback it trains a new version of the model weights or of the
-agent's harness (its rules, prompts, skills and code). Reef evaluates each version, serves the one you choose, and
-records which version gave each response.
+agent's harness (its rules, prompts, skills and code).
+
+Reef evaluates each version, serves the one you choose, and records which version gave each response.
 
 .. figure:: ../assets/reef-overview-light.svg
    :alt: The harness sends requests and feedback through Reef. Reef returns model responses and publishes new versions.

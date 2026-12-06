@@ -19,9 +19,10 @@ own records, its own training and its own versions. One deployment serves many s
 scenario in the header ``x-reef-scenario``.
 
 **3. The recipe.** A recipe is how a scenario learns: which feedback to use, how to turn it into training data, which
-algorithm trains, and when a new version serves. You write it in the **recipe file**, ``recipe.yaml``. A scenario
-*mounts* a recipe file while Reef runs, with ``reef scenario mount``. You can mount another recipe at any time. A
-scenario that mounts no recipe keeps its records and trains nothing.
+algorithm trains, and when a new version serves. You write it in the **recipe file**, ``recipe.yaml``.
+
+A scenario *mounts* a recipe file while Reef runs, with ``reef scenario mount``. You can mount another recipe at any
+time. A scenario that mounts no recipe keeps its records and trains nothing.
 
 **4. Records and reports.** Each model call through Reef is stored as a **record**. Reef returns its ID, the
 **receipt**, in the response header ``x-reef-agent-record-id``. Your code then sends a **report** on the run, with

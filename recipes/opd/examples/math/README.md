@@ -78,14 +78,15 @@ budget, prompt and scorer. The teacher control below was measured that way.
 
 ## The protocol
 
-- Student: [`seomh/Qwen3-8B-Base-OpenThoughts3Math-SFT-step750-lr5e-6`](https://huggingface.co/seomh/Qwen3-8B-Base-OpenThoughts3Math-SFT-step750-lr5e-6):
+- Student:
+  [`seomh/Qwen3-8B-Base-OpenThoughts3Math-SFT-step750-lr5e-6`](https://huggingface.co/seomh/Qwen3-8B-Base-OpenThoughts3Math-SFT-step750-lr5e-6):
   Qwen3-8B-Base after 750 steps of batch 255 on the 103,760 complete solutions of
-  `knowledge-distillation/openthoughts3_math` at learning rate 5e-6. The
-  weights are used as published, and OPD trains a fresh rank/alpha 128 adapter
-  on every attention and MLP projection, the adapter shape of the reference
-  recipe. The checkpoint ships a plain ChatML template without thinking tags.
-  The setup below replaces it with the teacher's Qwen3 template, which renders
-  a single-turn prompt identically, so student and teacher read the same ids.
+  `knowledge-distillation/openthoughts3_math` at learning rate 5e-6.
+
+  The weights are used as published, and OPD trains a fresh rank/alpha 128 adapter on every attention and MLP
+  projection, the adapter shape of the reference recipe. The checkpoint ships a plain ChatML template without thinking
+  tags. The setup below replaces it with the teacher's Qwen3 template, which renders a single-turn prompt identically,
+  so student and teacher read the same ids.
 - Teacher: [`Qwen/Qwen3-32B`](https://huggingface.co/Qwen/Qwen3-32B), frozen on
   its own TP2 SGLang engine. It scores the student's prompt and response ids,
   which the training component renders with the student's chat template. The
@@ -97,15 +98,14 @@ budget, prompt and scorer. The teacher control below was measured that way.
   limit, 55 optimizer updates at learning rate 5e-5, the sampled-token reverse
   KL (`recipe.algorithm.top-k: 1`) with no importance-sampling correction: one on-policy update
   per job. No answer labels, correctness rewards or teacher-only context.
-- Evaluation: the 30 AIME'24 questions, 16 samples per question at seeds 0
-  through 15, temperature 1, top-p 1, top-k disabled, a 30720-output-token
-  budget (the student's 32768-token window less the prompt), the same
-  boxed-answer instruction and scorer at update 0 and every five updates. The
-  metric is mean accuracy over the 16 samples, not pass@16, and a response that
-  hits the budget counts as wrong. Evaluation receipts are never reported for
-  training. The scorer accepts the final boxed integer and does not convert
-  symbolic equivalents. SGLang deterministic inference is enabled because the
-  pinned runtime otherwise ignores per-request seeds.
+- Evaluation: the 30 AIME'24 questions, 16 samples per question at seeds 0 through 15, temperature 1, top-p 1, top-k
+  disabled, a 30720-output-token budget (the student's 32768-token window less the prompt), the same boxed-answer
+  instruction and scorer at update 0 and every five updates.
+
+  The metric is mean accuracy over the 16 samples, not pass@16, and a response that hits the budget counts as wrong.
+  Evaluation receipts are never reported for training. The scorer accepts the final boxed integer and does not convert
+  symbolic equivalents. SGLang deterministic inference is enabled because the pinned runtime otherwise ignores
+  per-request seeds.
 - Control: the teacher evaluated under the same protocol scores 385/480, 80.2%.
 
 ## Results
@@ -121,13 +121,12 @@ and ends at 52.1% at update 55. The teacher scores 80.2%. Adjacent evaluations
 exchange about 60 correct responses in each direction, so a two-point
 difference between them is noise.
 
-The training loss, the sampled-token reverse KL between student and teacher,
-falls from 0.454 at update 1 to 0.216 at update 5 and to 0.18 by update 30,
-where it stays, while the gradient norm falls from 5.7 to about 0.07. Loss and
-accuracy agree: as the student matches the teacher more closely, it answers
-more AIME'24 questions. No training response reaches the 16384-token limit.
-The evaluation responses that hit the 30720-token budget go from 30 at the
-checkpoint to 191 at update 5 and stay between 70 and 118 from update 20 on.
+The training loss, the sampled-token reverse KL between student and teacher, falls from 0.454 at update 1 to 0.216 at
+update 5 and to 0.18 by update 30, where it stays, while the gradient norm falls from 5.7 to about 0.07.
+
+Loss and accuracy agree: as the student matches the teacher more closely, it answers more AIME'24 questions. No
+training response reaches the 16384-token limit. The evaluation responses that hit the 30720-token budget go from 30 at
+the checkpoint to 191 at update 5 and stay between 70 and 118 from update 20 on.
 
 ## Files
 
