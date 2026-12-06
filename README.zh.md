@@ -37,25 +37,47 @@ Reef 根据这些反馈训练模型权重或 Agent harness（提示词、规则�
 
 ## ⚡ 五分钟看到效果
 
-你需要 Python 3.12 或更新版本、[uv](https://docs.astral.sh/uv/)、`git-lfs` 和一个 OpenAI API key，不需要 GPU。从源码检出启动 Reef，放在 OpenAI 前面：
+你需要 [uv](https://docs.astral.sh/uv/)（需要时它会下载 Python 3.12）、`git-lfs`（`brew install git-lfs` 或
+`apt install git-lfs`），以及一个 OpenAI API key 或
+[Ollama](https://ollama.com)（`--model ollama/<model>`，不需要 key）。不需要 GPU。把 Reef 启动在模型前面：
 
 ```bash
+git lfs install
 git clone https://github.com/Human-Agent-Society/reef.git && cd reef
-uv venv && source .venv/bin/activate && uv pip install -e .
+uv venv --python 3.12 && source .venv/bin/activate && uv pip install -e .
 export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
 reef serve --model openai/gpt-4o-mini
 ```
 
-在第二个终端中，把下文“使用 Reef”第 3 步的 Python 客户端保存为 `client.py`。运行它，然后查看 Reef 记录的内容：
+在第二个终端中，使用同一个 `REEF_TOKEN`，创建一个 scenario，并等待它开始 serve：
 
 ```bash
-export REEF_TOKEN=reef-local MODEL_PATH=gpt-4o-mini
-python client.py          # one model call through Reef, and one report on it
-curl -H "Authorization: Bearer $REEF_TOKEN" http://127.0.0.1:8900/reef/scenarios/hello-reef/records
+H="Authorization: Bearer $REEF_TOKEN"
+curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" -d '{"name": "hello"}'
+until curl -fsS http://127.0.0.1:8900/reef/scenarios/hello/inference/status -H "$H" | grep -q '"state": "ready"'
+do sleep 1; done
 ```
 
-你会看到两条记录：模型调用和你的 report，二者通过这次调用的回执关联。该 scenario 没有挂载 recipe，所以 Reef
-暂时不训练。如需训练，请继续阅读“使用 Reef”。
+如果等待一直不结束，请单独运行状态请求：`"state": "failed"` 时，`error` 会给出原因。
+
+通过 Reef 调用模型。该命令会显示响应，并把响应头 `x-reef-agent-record-id`，即这次调用的**回执**，保存到 `RECEIPT` 中：
+
+```bash
+RECEIPT=$(curl -sS -i http://127.0.0.1:8900/v1/chat/completions -H "$H" -H "x-reef-scenario: hello" \
+  -H "content-type: application/json" -d '{"model": "active", "messages": [{"role": "user", "content": "Hi"}]}' \
+  | tee /dev/stderr | awk 'tolower($1) == "x-reef-agent-record-id:" {print $2}' | tr -d '\r')
+```
+
+用回执对这次调用发送 report，然后查看 Reef 记录的内容：
+
+```bash
+curl http://127.0.0.1:8900/reef/report -H "$H" -H "x-reef-scenario: hello" \
+  -H "content-type: application/json" -d "{\"score\": 1.0, \"references\": [\"$RECEIPT\"]}"
+curl http://127.0.0.1:8900/reef/scenarios/hello/records -H "$H"
+```
+
+你会看到两条记录：这次调用，以及通过回执关联到它的 report。该 scenario 没有挂载 recipe，所以 Reef 暂时不训练。
+[Quickstart](docs/getting-started/quickstart.rst) 逐步解释每一步；如需训练，请继续阅读[使用 Reef](docs/user-guide/use-reef.rst)。
 
 ## 📰 最新动态
 
@@ -111,129 +133,59 @@ curl -H "Authorization: Bearer $REEF_TOKEN" http://127.0.0.1:8900/reef/scenarios
 
 推荐使用 [uv](https://docs.astral.sh/uv/)，下文命令均基于 uv。
 
-### 通过 PyPI 安装
-
-```bash
-uv venv && source .venv/bin/activate
-uv pip install reef-infra
-python3 -c "import reef; print(reef.__version__)"
-```
-
 ### 通过源码安装
 
-开发或运行下文的训练示例时，请使用源码安装。
+从源码目录安装 Reef。文档和下文的示例都运行源码目录中的 recipe。如果主机没有 Python 3.12，`uv` 会自动下载。
 
 ```bash
 git lfs install
 git clone https://github.com/Human-Agent-Society/reef.git
 cd reef
-uv venv && source .venv/bin/activate
+uv venv --python 3.12 && source .venv/bin/activate
 uv pip install -e .
+python3 -c "import reef; print(reef.__version__)"
+```
+
+在每个运行 `reef` 或 `python` 的新终端中，先激活环境（`source .venv/bin/activate`）。如需用 Slime 训练权重，请使用
+[Reef GPU 镜像](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training)。
+
+### 通过 PyPI 安装
+
+PyPI 上的版本早于这些文档，且不含 recipe 和示例。
+
+```bash
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install reef-infra
 python3 -c "import reef; print(reef.__version__)"
 ```
 
 ## 🔧 使用 Reef
 
-你启动一个部署，在 scenario 上挂载 recipe，通过 Reef 调用模型，并为每次运行发送 report。随后 Reef 训练新版本并上线。
-[Reef 如何工作](docs/getting-started/concepts.rst)用五分钟讲清这些概念。
+训练时，Reef 还要读取两个文件。部署文件（`serve.yaml`）设置 Reef 运行什么：模型、训练后端和存储。recipe 文件（`recipe.yaml`）
+设置一个 scenario 如何学习；你在 Reef 运行时把它挂载到 scenario 上。[Reef 如何工作](docs/getting-started/concepts.rst)用五分钟讲清这些概念。
 
-本示例用 SAO recipe（arXiv:2607.07508）训练模型权重。请在 Reef 源码目录下运行，并使用
-[进化模型](docs/user-guide/evolve-your-model.rst)中列出的 GPU。
-
-### 1. 启动部署
-
-部署文件（`serve.yaml`）设置模型、训练后端和存储。`reef serve` 在启动时读取它一次。
+最小的示例是 `minimal` recipe，见
+[`recipes/minimal/examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml) 和
+[`recipe.yaml`](recipes/minimal/examples/slime/recipe.yaml)。在两张 GPU 上，于
+[Reef GPU 镜像](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training)中启动该部署。
+`REEF_MINIMAL_STATE_DIR` 是它的状态、日志和 checkpoint 所在的目录：
 
 ```bash
-uv pip install -e ".[slime]" && uv pip install --no-deps --group runtime
+export REEF_TOKEN=reef-local
+export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
+reef serve -c recipes/minimal/examples/slime/serve.yaml
+```
 
-export MODEL_PATH="Qwen/Qwen2.5-1.5B-Instruct"
-export REEF_TOKEN="reef-local"
+在第二个终端中，`/healthz` 有响应后，把该 recipe 挂载到 scenario `demo` 上：
 
-reef serve -c recipes/sao/examples/imo_answerbench/serve.yaml \
-  --inference.model-path "$MODEL_PATH" \
-  --reef.port "8900"
-
+```bash
+export REEF_TOKEN=reef-local
 curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
+reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
 ```
 
-### 2. 挂载 recipe
-
-recipe 文件（`recipe.yaml`）设置一个 scenario 如何学习。下面的命令创建 scenario `hello-reef`，并在其上挂载 SAO recipe。
-没有挂载 recipe 的 scenario 只保存记录、不训练。
-
-```bash
-reef scenario mount hello-reef recipes/sao/examples/imo_answerbench/recipe.yaml
-```
-
-### 3. 调用模型并发送 report
-
-像调用模型提供商一样，通过 Reef 发送模型调用。`/v1/chat/completions`、`/v1/responses` 和 `/v1/messages`
-直接接收相应提供商的请求体。每个请求在 `x-reef-scenario` 请求头中指明它的 scenario。
-
-Reef 会添加响应头 `x-reef-agent-record-id`，其值是这次调用的**回执**。你的 report 指明它评估的回执，并带有数值
-`score`、文本或结构化的 `feedback`，或者两者都有。SAO recipe 对每条符合条件的带分运行训练一步。
-
-下面的客户端等待该 scenario 的模型可用，发送一次调用，检查答案并发送 report：
-
-```python
-import os
-import time
-
-import httpx
-
-scenario = "hello-reef"
-reef = httpx.Client(
-    base_url="http://127.0.0.1:8900",
-    headers={"Authorization": f"Bearer {os.environ['REEF_TOKEN']}", "x-reef-scenario": scenario},
-    timeout=300,
-)
-
-# Create the scenario; a repeated request returns the existing scenario
-reef.post("/reef/scenarios", json={"name": scenario}).raise_for_status()
-
-# Wait until inference is ready for the scenario
-deadline = time.monotonic() + 1800
-while True:
-    startup = reef.get(f"/reef/scenarios/{scenario}/inference/status")
-    startup.raise_for_status()
-    status = startup.json()
-    if status["state"] == "ready":
-        break
-    if status["state"] == "failed":
-        raise RuntimeError(f"Inference startup failed: {status['error']}")
-    if time.monotonic() > deadline:
-        raise TimeoutError(f"Inference is still {status['state']} after 30 minutes; read the Reef logs")
-    time.sleep(1)
-
-# Send a provider-compatible inference request
-response = reef.post(
-    "/v1/chat/completions",
-    json={
-        "model": os.environ["MODEL_PATH"],
-        "messages": [{"role": "user", "content": "Return exactly: reef is ready"}],
-    },
-)
-
-response.raise_for_status()
-receipt = response.headers["x-reef-agent-record-id"]
-answer = response.json()["choices"][0]["message"]["content"]
-
-# Sending report about the inference
-matched = answer.strip() == "reef is ready"
-
-reef.post(
-    "/reef/report",
-    json={"score": float(matched), "feedback": "matched" if matched else "wrong answer", "references": [receipt]},
-).raise_for_status()
-```
-
-Reef 按 recipe 的**上报 schema** 校验每条 report（[`reef/core/reports/`](reef/core/reports)）。
-
-### 4. 观察学习
-
-recipe 收到足够的 report 后，Reef 提交一个训练任务。任务的检查点通过评估后，Reef 将其作为新版本加载。之后的调用直接使用新版本，
-无需重启 Reef。响应头 `x-reef-artifact-id` 指明回答所用的版本。
+[使用 Reef](docs/user-guide/use-reef.rst) 用这个示例走完整个循环，使用两张 GPU 或一个 Tinker key：启动 Reef、挂载
+recipe、调用模型、为每次运行发送 report，并看到新版本上线。
 
 ### 改为进化 harness
 

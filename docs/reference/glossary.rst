@@ -23,6 +23,14 @@ Artifact
 A stored version of a component, identified by ``artifact_id``. Reef never changes an artifact, and keeps every one.
 See `HTTP API: artifacts <http-api-artifacts.rst>`__.
 
+Commit
+------
+
+One numbered entry in a scenario's history. It holds one change, such as a training step, an activation or an
+import. The commit of a training step names the artifact that the step made, and ``activated`` says whether that
+artifact serves. See `GET /reef/scenarios/{scenario}/operations
+<http-api-records.rst#get-reef-scenarios-scenario-operations>`__.
+
 Component
 ---------
 

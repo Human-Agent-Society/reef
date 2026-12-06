@@ -10,7 +10,7 @@ import time
 from reef_client import ReefClient
 
 SCENARIO = "demo"
-RUNS_OF_A_JOB = 4  # recipe.jobs.job-samples of the deployment file
+RUNS_OF_A_JOB = 4  # recipe.jobs.job-samples of the recipe file
 client = ReefClient("http://127.0.0.1:8900", token=os.environ["REEF_TOKEN"], timeout_s=600)
 
 

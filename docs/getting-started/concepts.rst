@@ -16,7 +16,8 @@ where it keeps its data. You write it in the **deployment file**, ``serve.yaml``
 
 **2. The scenario.** A scenario is one workload, such as one agent or one product feature. Each scenario has its
 own records, its own training and its own versions. One deployment serves many scenarios. A request names its
-scenario in the header ``x-reef-scenario``.
+scenario in the header ``x-reef-scenario``. On Slime, a deployment trains the weights of one scenario only: a
+second scenario that trains needs a second deployment, on other ports.
 
 **3. The recipe.** A recipe is how a scenario learns: which feedback to use, how to turn it into training data, which
 algorithm trains, and when a new version serves. You write it in the **recipe file**, ``recipe.yaml``.
@@ -32,6 +33,10 @@ the receipt and your feedback: a score, a correction or a demonstration. The rec
 or of the agent's harness. Reef keeps every version (an **artifact**). The **activation rule** decides when a new
 version serves: at once, after an evaluation, or when you choose it. Each response names the version that answered,
 in the header ``x-reef-artifact-id``.
+
+Reef writes each change of a scenario's versions as a **commit**: one numbered entry in the scenario's history, such
+as a training step or an activation. The commit of a training step names the version that the step made, and says
+whether that version serves.
 
 What goes where
 ---------------
@@ -75,7 +80,8 @@ The smallest complete example
 The ``minimal`` recipe fine-tunes a model on the runs that pass your own check. Its two files are in
 `recipes/minimal/examples/slime/ <../../recipes/minimal/examples/slime/>`__.
 
-The deployment file names the model, the training backend and the storage. These are its main lines:
+The deployment file names the model, the training backend and the storage. These are its main lines.
+``REEF_MINIMAL_STATE_DIR`` is an environment variable that you set to a directory for Reef's state:
 
 .. code:: yaml
 
@@ -85,7 +91,7 @@ The deployment file names the model, the training backend and the storage. These
    training:
      backend: slime
    storage:
-     artifact-repository: ${REEF_MINIMAL_STATE_DIR}/artifacts.git
+     artifact-repository: ${REEF_MINIMAL_STATE_DIR:?}/artifacts.git
 
 The recipe file names the recipe class and two of its settings. This is the whole file:
 
@@ -99,17 +105,9 @@ The recipe file names the recipe class and two of its settings. This is the whol
      jobs:
        job-samples: 4  # four such runs make one training job
 
-Three commands start the loop, on a host with two GPUs:
-
-.. code:: bash
-
-   export REEF_TOKEN=reef-local REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
-   reef serve -c recipes/minimal/examples/slime/serve.yaml                      # 1. start the deployment
-   reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml          # 2. mount the recipe on "demo"
-   python recipes/minimal/examples/client.py                                    # 3. call the model and report
-
-The client calls the model through Reef, checks each answer, and reports a score. After four runs that pass, Reef
-trains a new version and serves it. `Use Reef <../user-guide/use-reef.rst>`__ runs this example step by step.
+`Use Reef <../user-guide/use-reef.rst>`__ starts this deployment, mounts this recipe, and runs the client that calls
+the model and reports. After four runs that pass, Reef trains a new version and serves it. The example needs two GPUs
+or a Tinker key.
 
 Next
 ----

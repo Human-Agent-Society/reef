@@ -40,27 +40,49 @@ your GPUs with Slime and SGLang or on Tinker, or evolve a harness with only a mo
 
 ## ⚡ See it work in five minutes
 
-You need Python 3.12 or newer, [uv](https://docs.astral.sh/uv/), `git-lfs` and an OpenAI API key. No GPU. Start Reef
-in front of OpenAI, from a source checkout:
+You need [uv](https://docs.astral.sh/uv/) (it downloads Python 3.12 if needed), `git-lfs` (`brew install git-lfs`
+or `apt install git-lfs`), and an OpenAI API key or [Ollama](https://ollama.com) (`--model ollama/<model>`, no key).
+No GPU. Start Reef in front of the model:
 
 ```bash
+git lfs install
 git clone https://github.com/Human-Agent-Society/reef.git && cd reef
-uv venv && source .venv/bin/activate && uv pip install -e .
+uv venv --python 3.12 && source .venv/bin/activate && uv pip install -e .
 export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
 reef serve --model openai/gpt-4o-mini
 ```
 
-In a second terminal, save the Python client of step 3 of Using Reef (below) as `client.py`. Run it, then read what
-Reef recorded:
+In a second terminal, with the same `REEF_TOKEN`, create a scenario and wait until it serves:
 
 ```bash
-export REEF_TOKEN=reef-local MODEL_PATH=gpt-4o-mini
-python client.py          # one model call through Reef, and one report on it
-curl -H "Authorization: Bearer $REEF_TOKEN" http://127.0.0.1:8900/reef/scenarios/hello-reef/records
+H="Authorization: Bearer $REEF_TOKEN"
+curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" -d '{"name": "hello"}'
+until curl -fsS http://127.0.0.1:8900/reef/scenarios/hello/inference/status -H "$H" | grep -q '"state": "ready"'
+do sleep 1; done
 ```
 
-You see two records: the model call and your report, linked by the call's receipt. The scenario mounts no recipe, so
-Reef trains nothing yet. To train, continue with Using Reef.
+If the wait does not end, run the status request alone: with `"state": "failed"`, `error` says why.
+
+Call the model through Reef. The command shows the response and keeps its header `x-reef-agent-record-id`, the
+**receipt** of the call, in `RECEIPT`:
+
+```bash
+RECEIPT=$(curl -sS -i http://127.0.0.1:8900/v1/chat/completions -H "$H" -H "x-reef-scenario: hello" \
+  -H "content-type: application/json" -d '{"model": "active", "messages": [{"role": "user", "content": "Hi"}]}' \
+  | tee /dev/stderr | awk 'tolower($1) == "x-reef-agent-record-id:" {print $2}' | tr -d '\r')
+```
+
+Report on the call with its receipt, and read what Reef recorded:
+
+```bash
+curl http://127.0.0.1:8900/reef/report -H "$H" -H "x-reef-scenario: hello" \
+  -H "content-type: application/json" -d "{\"score\": 1.0, \"references\": [\"$RECEIPT\"]}"
+curl http://127.0.0.1:8900/reef/scenarios/hello/records -H "$H"
+```
+
+You see two records: the call, and your report linked to it by the receipt. The scenario mounts no recipe, so Reef
+trains nothing yet. [Quickstart](docs/getting-started/quickstart.rst) explains each step; to train, continue with
+[Use Reef](docs/user-guide/use-reef.rst).
 
 ## 📰 News
 
@@ -117,134 +139,62 @@ Each learning cycle has four steps:
 
 We recommend [uv](https://docs.astral.sh/uv/). The commands below use it.
 
-### From PyPI
-
-```bash
-uv venv && source .venv/bin/activate
-uv pip install reef-infra
-python3 -c "import reef; print(reef.__version__)"
-```
-
 ### From source
 
-Use a source checkout for development and for the training examples below.
+Install Reef from a checkout. The docs and the examples below run the recipes of the checkout. `uv` downloads Python
+3.12 if the host does not have it.
 
 ```bash
 git lfs install
 git clone https://github.com/Human-Agent-Society/reef.git
 cd reef
-uv venv && source .venv/bin/activate
+uv venv --python 3.12 && source .venv/bin/activate
 uv pip install -e .
+python3 -c "import reef; print(reef.__version__)"
+```
+
+Activate the environment (`source .venv/bin/activate`) in each new terminal that runs `reef` or `python`. To train
+weights with Slime, use the
+[Reef GPU image](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training).
+
+### From PyPI
+
+The PyPI release predates these docs, and has no recipes or examples.
+
+```bash
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install reef-infra
 python3 -c "import reef; print(reef.__version__)"
 ```
 
 ## 🔧 Using Reef
 
-You start a deployment, mount a recipe on a scenario, call the model through Reef and report on each run. Reef then
-trains a new version and serves it. [How Reef works](docs/getting-started/concepts.rst) explains these ideas in five
-minutes.
+To train, Reef reads two more files. The deployment file (`serve.yaml`) says what Reef runs: the model, the training
+backend and the storage. The recipe file (`recipe.yaml`) says how one scenario learns, and you mount it on a scenario
+while Reef runs. [How Reef works](docs/getting-started/concepts.rst) explains these ideas in five minutes.
 
-This walkthrough trains model weights with the SAO recipe (arXiv:2607.07508). Run it from a Reef checkout, on the
-GPUs that [Evolve a model](docs/user-guide/evolve-your-model.rst) lists.
-
-### 1. Start a deployment
-
-The deployment file (`serve.yaml`) sets the model, the training backend and the storage. `reef serve` reads it once,
-at startup.
+The smallest example is the `minimal` recipe, in
+[`recipes/minimal/examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml) and
+[`recipe.yaml`](recipes/minimal/examples/slime/recipe.yaml). On two GPUs, in the
+[Reef GPU image](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training), start the
+deployment. `REEF_MINIMAL_STATE_DIR` is the directory of its state, logs and checkpoints:
 
 ```bash
-uv pip install -e ".[slime]" && uv pip install --no-deps --group runtime
+export REEF_TOKEN=reef-local
+export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
+reef serve -c recipes/minimal/examples/slime/serve.yaml
+```
 
-export MODEL_PATH="Qwen/Qwen2.5-1.5B-Instruct"
-export REEF_TOKEN="reef-local"
+In a second terminal, when `/healthz` answers, mount the recipe on the scenario `demo`:
 
-reef serve -c recipes/sao/examples/imo_answerbench/serve.yaml \
-  --inference.model-path "$MODEL_PATH" \
-  --reef.port "8900"
-
+```bash
+export REEF_TOKEN=reef-local
 curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
+reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
 ```
 
-### 2. Mount a recipe
-
-The recipe file (`recipe.yaml`) sets how one scenario learns. This command creates the scenario `hello-reef` and
-mounts the SAO recipe on it. A scenario that mounts no recipe keeps its records and trains nothing.
-
-```bash
-reef scenario mount hello-reef recipes/sao/examples/imo_answerbench/recipe.yaml
-```
-
-### 3. Call the model and report
-
-Send model calls through Reef as you would to the provider. `/v1/chat/completions`, `/v1/responses` and
-`/v1/messages` take the provider's own request body. Each request names its scenario in the `x-reef-scenario`
-header.
-
-Reef adds the response header `x-reef-agent-record-id`. Its value is the **receipt** of the call. Your report names
-the receipts it grades, with a numeric `score`, a text or structured `feedback`, or both. The SAO recipe trains one
-step on each eligible scored run.
-
-This client waits until the scenario's model serves, makes one call, checks the answer and reports on it:
-
-```python
-import os
-import time
-
-import httpx
-
-scenario = "hello-reef"
-reef = httpx.Client(
-    base_url="http://127.0.0.1:8900",
-    headers={"Authorization": f"Bearer {os.environ['REEF_TOKEN']}", "x-reef-scenario": scenario},
-    timeout=300,
-)
-
-# Create the scenario; a repeated request returns the existing scenario
-reef.post("/reef/scenarios", json={"name": scenario}).raise_for_status()
-
-# Wait until inference is ready for the scenario
-deadline = time.monotonic() + 1800
-while True:
-    startup = reef.get(f"/reef/scenarios/{scenario}/inference/status")
-    startup.raise_for_status()
-    status = startup.json()
-    if status["state"] == "ready":
-        break
-    if status["state"] == "failed":
-        raise RuntimeError(f"Inference startup failed: {status['error']}")
-    if time.monotonic() > deadline:
-        raise TimeoutError(f"Inference is still {status['state']} after 30 minutes; read the Reef logs")
-    time.sleep(1)
-
-# Send a provider-compatible inference request
-response = reef.post(
-    "/v1/chat/completions",
-    json={
-        "model": os.environ["MODEL_PATH"],
-        "messages": [{"role": "user", "content": "Return exactly: reef is ready"}],
-    },
-)
-
-response.raise_for_status()
-receipt = response.headers["x-reef-agent-record-id"]
-answer = response.json()["choices"][0]["message"]["content"]
-
-# Sending report about the inference
-matched = answer.strip() == "reef is ready"
-
-reef.post(
-    "/reef/report",
-    json={"score": float(matched), "feedback": "matched" if matched else "wrong answer", "references": [receipt]},
-).raise_for_status()
-```
-
-Reef checks each report against the recipe's **report schema** ([`reef/core/reports/`](reef/core/reports)).
-
-### 4. Watch it learn
-
-When the recipe has enough reports, Reef submits a training job. When a checkpoint of the job passes evaluation,
-Reef loads it as the new version. Later calls get the new version, without a restart of Reef. The response header
-`x-reef-artifact-id` names the version that answered.
+[Use Reef](docs/user-guide/use-reef.rst) runs this example through the whole loop, on two GPUs or with a Tinker key:
+start Reef, mount the recipe, call the model, report on each run, and see a new version serve.
 
 ### Evolve a harness instead
 

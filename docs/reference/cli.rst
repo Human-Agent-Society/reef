@@ -110,7 +110,7 @@ creates the scenario when it does not exist (`Mount a recipe on a scenario
        file <configuration-recipe.rst>`__). The command expands its ``${VAR}`` references from the environment.
      - Required
    * - ``--url URL``
-     - The Reef server.
+     - The Reef server. The command does not read ``REEF_URL``: pass ``--url "$REEF_URL"`` for another server.
      - ``http://127.0.0.1:8900``
    * - ``--token TOKEN``
      - The service token.

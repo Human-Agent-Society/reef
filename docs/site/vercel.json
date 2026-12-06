@@ -591,16 +591,6 @@
       "permanent": true
     },
     {
-      "source": "/docs/getting-started/quickstart",
-      "destination": "/docs/user-guide/connect-an-agent",
-      "permanent": true
-    },
-    {
-      "source": "/docs/getting-started/quickstart/",
-      "destination": "/docs/user-guide/connect-an-agent/",
-      "permanent": true
-    },
-    {
       "source": "/docs/getting-started/harness-tutorial",
       "destination": "/docs/user-guide/evolve-your-harness",
       "permanent": true

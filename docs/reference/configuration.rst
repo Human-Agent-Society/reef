@@ -8,21 +8,32 @@ its values. The `settings reference <configuration-settings.rst>`__ lists every 
 A minimal file
 --------------
 
-This deployment file (``serve.yaml``) connects a local Reef server to a hosted model:
+This deployment file (``serve.yaml``) connects a local Reef server to a hosted model, and requires a token on each
+request:
 
 .. code:: yaml
 
+   reef:
+     token: ${REEF_TOKEN:?}
    inference:
      upstream-url: https://api.openai.com
      upstream-api-key: ${REEF_UPSTREAM_API_KEY:?}
-     upstream-model: gpt-4o
+     upstream-model: gpt-4o-mini
 
-Set your provider key and start Reef:
+Set the token and your provider key, and start Reef:
 
 .. code:: bash
 
-   export REEF_UPSTREAM_API_KEY=sk-...
+   export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...
    reef serve -c serve.yaml
+
+A file reads an environment variable only through ``${VAR}``. So with a file that has no ``reef.token`` or
+``reef.tokens``, a Reef on ``127.0.0.1`` takes requests without a token, even when ``REEF_TOKEN`` is set. Without a
+file, Reef reads ``REEF_TOKEN`` (`How Reef reads values`_).
+
+Without a file, ``reef serve --model openai/gpt-4o-mini`` starts an equivalent server
+(`Quickstart <../getting-started/quickstart.rst>`__). It serves ``gpt-4o-mini``, and takes its token from
+``REEF_TOKEN`` when that variable is set.
 
 For local inference, remove the upstream keys and set ``inference.model-path``. Local inference needs the engine
 and GPU-enabled PyTorch.
@@ -95,8 +106,12 @@ Reef takes each value from the first source that sets it:
 #. an environment fallback;
 #. the default.
 
-Without a file, Reef reads ``REEF_UPSTREAM_URL``, ``REEF_UPSTREAM_MODEL``, ``REEF_UPSTREAM_API_KEY`` and
-``REEF_TOKEN``.
+The environment fallbacks apply only when Reef starts without a file (no ``-c``). Then Reef reads
+``REEF_UPSTREAM_URL``, ``REEF_UPSTREAM_MODEL``, ``REEF_UPSTREAM_API_KEY`` and ``REEF_TOKEN``. With a file, name each
+variable in the file with ``${VAR}``.
+
+One flag is the exception: ``--model openai/<model>`` always reads ``REEF_UPSTREAM_API_KEY``, also with a file. It
+fails when the variable is empty, unless ``--inference.upstream-api-key`` gives the key.
 
 Rules for values:
 
@@ -116,7 +131,8 @@ processes:
 .. code:: text
 
    resolved settings:
-     reef.port = 8900  (file)
+     reef.port = 8900  (default)
+     reef.token = ****  (file)
      inference.upstream-url = https://api.openai.com  (file)
      inference.upstream-api-key = ****  (file)
      training.backend = null  (default)
