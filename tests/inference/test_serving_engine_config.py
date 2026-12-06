@@ -135,6 +135,8 @@ def test_router_options_configure_the_router_and_router_port_binds_it():
     assert config.options["context_length"] == 4096
     assert not [name for name in config.options if name.startswith("router")]
     assert engine_input()["router_port"] is None
+    # A deployment file quotes the port, as it quotes the other options.
+    assert engine_input(options={"router-port": "23000"})["router_port"] == 23000
 
 
 def test_another_engine_name_gets_the_sglang_input():
