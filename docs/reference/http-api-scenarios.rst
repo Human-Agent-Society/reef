@@ -125,7 +125,7 @@ Changes one or more settings.
 
    ``recipe`` : object or null
        The recipe that the scenario mounts in place of the deployment's: ``implementation`` and the other keys of a
-       deployment file's ``recipe`` section, and ``activation``
+       deployment file's ``recipe`` section, and ``pipeline`` and ``activation``
        (`Mount a recipe on a scenario <configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__). null unmounts it,
        and the scenario runs the deployment's recipe. A running job goes on. The trainers reload and replay the
        records that no job consumed; the training start stays. Only the service token sets it.

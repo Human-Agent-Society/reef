@@ -19,7 +19,8 @@ from reef.config.layout import (
     translate_references,
 )
 from reef.config.loading import DeployConfigError, load_config
-from reef.config.parsing import normalize_service_config, service_config_from_mapping
+from reef.config.parsing import mounted_recipe_settings, normalize_service_config, service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.core.activation import ActivationRule
 from reef.core.reports import report_class_for
 from reef.deploy import orchestrator
@@ -292,6 +293,34 @@ def test_the_older_key_recipe_objective_is_refused(tmp_path):
     }
     with pytest.raises(DeployConfigError, match=r"recipe\.objective"):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+
+
+def mounted(recipe):
+    """The settings of a deployment of the model ``/models/demo`` that mounts the recipe object ``recipe``."""
+    return mounted_recipe_settings(ServiceSettings(recipe="recipe", model_path="/models/demo"), recipe)
+
+
+def test_a_mounted_recipe_takes_the_pipeline_section():
+    recipe = {
+        "implementation": "recipes.sao.recipe:SAORecipe",
+        "jobs": {"job-samples": 4},
+        "pipeline": {"samples": {"module": "recipes.sao.samples:SAOSamples", "config": {"max-artifact-lag": 2}}},
+    }
+    # The pipeline section names the samples class; the recipe's jobs stage keeps its own class.
+    assert mounted(recipe).pipeline_settings == {
+        "samples": {"module": "recipes.sao.samples:SAOSamples", "config": {"max-artifact-lag": 2}},
+        "jobs": {"module": "recipes.sao.jobs:SAOJobData", "config": {"job-samples": 4}},
+    }
+
+    recipe["pipeline"] = {"jobs": {"config": {"job-samples": 2}}}
+    with pytest.raises(DeployConfigError, match=r"recipe\.jobs and pipeline\.jobs\.config both set"):
+        mounted(recipe)
+
+
+def test_a_mounted_recipe_refuses_null_for_a_field_that_takes_no_null():
+    recipe = {"implementation": "reef.recipe.sft:SFTRecipe", "config": {"training-mode": None}}
+    with pytest.raises(DeployConfigError, match="does not accept null"):
+        mounted(recipe)
 
 
 @pytest.mark.parametrize(

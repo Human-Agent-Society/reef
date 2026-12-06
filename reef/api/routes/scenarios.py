@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 
 from aiohttp import web
 
@@ -155,7 +156,9 @@ def register_scenario_writes(
                 imports.create_from_item, dispatcher, name, owner or name, target, item_id, serves=serves
             )
         else:
-            scenario, created = await asyncio.to_thread(dispatcher.create_scenario, name, serves=serves)
+            scenario, created = await asyncio.to_thread(
+                functools.partial(dispatcher.create_scenario, name, serves=serves, recipe=payload.get("recipe"))
+            )
         if owner is not None:
             # The default owner is the scenario's own name. A new owner loads the scenario again.
             await asyncio.to_thread(dispatcher.set_scenario_owner, name, owner)
