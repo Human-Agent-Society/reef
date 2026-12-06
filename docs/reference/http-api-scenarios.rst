@@ -90,9 +90,9 @@ Reads the settings of a scenario.
 **Response:** 200 with ``Cache-Control: no-store``: the stored ``training_mode``, ``artifact_evaluation``,
 ``activation``, ``serving_config``, ``samples_config`` and
 ``recipe`` (null when the scenario mounts none);
-``effective_activation`` and
-``effective_serving_config`` with the deployment's values filled in (default activation ``{"module": "always",
-"config": {}}``), from the scenario's recipe; ``served``, each component's served artifacts and weights; and
+``effective_activation``, the rule that applies: the stored ``activation``, else the rule of the scenario's
+recipe (``{"module": "always", "config": {}}`` for a scenario that mounts no recipe);
+``effective_serving_config``, the serving fields with the deployment's values filled in; ``served``, each component's served artifacts and weights; and
 ``job_parameters``, the parameters of a training job by sample kind, which a request's ``parameters`` merge into:
 the scenario's recipe's parameters over the training backend's own defaults.
 
@@ -142,7 +142,8 @@ Changes one or more settings.
        Which new artifacts become active: ``{"module": "always", "config": {"review_kinds": [...]}}`` (all but
        changes of the review kinds), ``{"module": "never"}``, or ``{"module": "evaluated", "config":
        {"min_mean_score": <n>}}`` after an automatic evaluation reaches the score; ``evaluated`` needs
-       ``artifact_evaluation``. null restores the deployment's rule. A change applies to later artifacts and
+       ``artifact_evaluation``. null restores the rule of the scenario's recipe (`The activation section
+       <configuration-recipe.rst#the-activation-section>`__). A change applies to later artifacts and
        evaluations.
 
    ``serving_config`` : object
@@ -152,8 +153,8 @@ Changes one or more settings.
        the next requests, engine fields to running engines, within seconds.
 
    ``samples_config`` : object
-       ``{<component>: {...}}`` over ``recipe.samples``. It replaces the stored mapping; ``{}``
-       restores the deployment's. The stages reload and replay the records after the committed progress.
+       ``{<component>: {...}}`` over ``recipe.samples`` of the scenario's recipe. It replaces the stored mapping;
+       ``{}`` restores the recipe's own ``recipe.samples``. The stages reload and replay the records after the committed progress.
 
    ``served`` : object
        ``{<artifact_id>: <weight>}`` of one component: integers 0 to 100 that sum to 100. The largest weight (the

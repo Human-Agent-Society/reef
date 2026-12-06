@@ -22,7 +22,8 @@ This page has one section for each way to connect:
      - ``pip install reef-client``. It works with any recipe.
    * - Claude Code, Codex, OpenCode or pi
      - `reef-client harness connect <#a-coding-agent>`__
-     - A deployment of a harness recipe whose adapter is the agent
+     - A deployment whose ``harness`` section names the agent's adapter, and a scenario that mounts a harness
+       recipe
    * - Another coding agent
      - `Write an adapter <#write-an-adapter>`__
      - An ``adapter.yaml`` in a Python package
@@ -54,7 +55,7 @@ Without a deployment file, ``reef serve`` puts Reef in front of a hosted model. 
    reef serve --inference.upstream-url https://api.openai.com --inference.upstream-model gpt-4o
 
 Reef listens on ``http://127.0.0.1:8900`` and stays in the foreground. It stores each call and each report, and it
-trains nothing: the default recipe only stores records.
+trains nothing: a scenario that mounts no recipe only keeps its records.
 
 .. list-table::
    :header-rows: 1
@@ -317,8 +318,9 @@ A harness recipe changes this tree from your reports, and serves each new versio
 What it needs
 ~~~~~~~~~~~~~
 
-- A deployment of a harness recipe. ``harness.adapter`` names the agent of the deployment, and the
-  default is ``pi`` (`gepa.yaml <../../recipes/gepa/examples/aime/gepa.yaml>`__):
+- A deployment file with a ``harness`` section, and a scenario that mounts a harness recipe
+  (`Recipes <recipes.rst>`__). ``harness.adapter`` names the agent, and the default is ``pi``
+  (`serve.yaml <../../recipes/gepa/examples/aime/serve.yaml>`__):
 
   .. code:: yaml
 
@@ -329,8 +331,8 @@ What it needs
 - On your machine: Linux or macOS, Python 3.10 or later, and ``reef-client``. ``connect`` installs a missing agent
   with npm, so it then needs Node.js.
 
-With another recipe, ``reef-client harness connect`` answers that the scenario serves no files. A coding agent
-can still send its calls through Reef: set its own provider settings as for
+On a scenario without a harness recipe, ``reef-client harness connect`` answers that the scenario serves no
+files. A coding agent can still send its calls through Reef: set its own provider settings as for
 `any OpenAI-compatible client <#any-openai-compatible-client>`__, with the scenario in the path. Reef then records
 the calls, and gives no harness.
 
@@ -447,8 +449,8 @@ the version that Reef keeps (`Evolve your harness <evolve-your-harness.rst>`__).
 The adapters
 ------------
 
-An **adapter** describes one agent to Reef. A deployment of a harness recipe has one adapter, and Reef ships
-eight:
+An **adapter** describes one agent to Reef. The ``harness`` section of a deployment file names one adapter, and
+Reef ships eight:
 
 .. list-table::
    :header-rows: 1
@@ -724,7 +726,7 @@ Meta-Harness recipe registers its adapter ``terminus`` this way
    [project.entry-points."reef.harness_adapters"]
    terminus = "reef_terminus:descriptor"
 
-A deployment selects the adapter by its name: ``harness.adapter: terminus``. Reef refuses to start
+The deployment file selects the adapter by its name: ``harness.adapter: terminus``. Reef refuses to start
 with a name that it cannot load, and the message lists the names that it knows.
 
 Rules for an adapter

@@ -13,7 +13,7 @@ The served model's weights, on tasks that the served model writes. Each round of
 is one SPADE generation: the Designer writes `count` tasks through the
 [generator](../../../docs/reference/configuration-generated-tasks.rst), and Harbor's oracle and nop agents
 check each one. The recipe trains the policy on the rollouts of the train tasks, with their verifier rewards, and the
-algorithm that the deployment names. Then the generator plays each task with its hint and reports each proposal's
+algorithm that the recipe file names (`recipe.config.job_parameters.objective`). Then the generator plays each task with its hint and reports each proposal's
 regret, the hint reward minus the plain reward (0 for a refused proposal), against the Designer's call. The next
 generation's prompt lists the tasks of the last generation by regret: the frontier, the mastered and the out of reach.
 [`generator.py`](generator.py) and [`generation.py`](generation.py) give the details.
@@ -63,7 +63,9 @@ Designer may read, then `validate`.
 
 ## Configuration
 
-The generator's keys, in `recipe.samples.generator.config`:
+The recipe file (`recipe.yaml`,
+[mounted on a scenario](../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)) sets the
+generator's keys, in `recipe.samples.generator.config`:
 
 - `generator_url` (required): the generator of the deployment's `generator` section, `http://127.0.0.1:8910` at its
   default host and port.

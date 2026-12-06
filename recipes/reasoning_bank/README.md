@@ -40,7 +40,7 @@ To keep the lessons in one file that every session reads, with helpful and harmf
 
 - A Reef checkout (`recipes/` is not in the wheel) and an OpenAI-compatible model endpoint. No GPU.
 - The pi harness on each client's host. The example runs no task, so Reef installs no pi: it installs its pinned pi
-  only for the task runs of a deployment that sets `evolution.evaluation.scorer`.
+  only for the task runs of a recipe that sets `evolution.evaluation.scorer`.
 
 ## Run the example
 
@@ -64,14 +64,15 @@ score. Each published snapshot carries the bank as `skills/rb-*`.
 ## Configuration
 
 The [settings reference](../../docs/reference/configuration-settings.rst#harness-evolution) describes the
-`recipe.config.evolution` keys. The recipe file sets:
+`recipe.config.evolution` keys.
+
+Recipe file ([`recipe.yaml`](examples/recipe.yaml),
+[mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.implementation`: `recipes.reasoning_bank.recipe:ReasoningBankRecipe`. The class names the method, so a
   recipe file sets no `evolution.method.module`.
 - `evolution.method.config`: the fields of `ReasoningBankSettings` in [`algorithm.py`](algorithm.py): `judge_model`,
   `extract_model`, `success_score`, `max_items_per_trace`, `max_items` and `max_traces_per_step`.
-- `harness.models`: a stronger judge or extractor, named in `judge_model` or `extract_model`. The default is the
-  served model, as in the paper.
 - `evolution.max_model_calls_per_step`: unset in the example, which sets no limit. A job makes at most two calls for
   each run: one to the judge for a run without a score, and one to the extractor. A job past the limit fails.
 - `evolution.evaluation.policy`: `none` is the recipe's default. With `compare` or `floor`, the bank keeps every item
@@ -80,6 +81,11 @@ The [settings reference](../../docs/reference/configuration-settings.rst#harness
 - `pipeline.samples.module`: unset, the recipe learns from the recorded model calls. Set it to
   `reef.samples.traces:TraceSamples` when clients report a score for each run (`POST /reef/report`); the score then
   sets the outcome of the run.
+
+Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):
+
+- `harness.models`: a stronger judge or extractor, named in `judge_model` or `extract_model`. The default is the
+  served model, as in the paper.
 
 ## Results
 

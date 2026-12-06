@@ -451,7 +451,8 @@ class ScenarioRegistry:
 
     def set_recipe(self, scenario: str, recipe: Mapping[str, Any] | None) -> Scenario:
         """Store ``recipe`` as the ``ScenarioSettings.recipe`` of an existing scenario, and load the scenario again,
-        so that it runs that recipe; None unmounts the scenario's recipe, and the scenario runs the deployment's.
+        so that it runs that recipe; None unmounts the scenario's recipe, and the scenario runs the record-only
+        recipe.
 
         The recipe is checked first (``check_recipe``). The new instance recovers as a restart does: a running job
         goes on, and each trainer reads the records after its committed progress again, so the new recipe makes the

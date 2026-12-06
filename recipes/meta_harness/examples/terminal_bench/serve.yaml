@@ -1,5 +1,5 @@
 # The deployment of the Terminal-Bench search. run.py loads it with the recipe file beside it,
-# terminal_bench.recipe.yaml, embeds the recipe in a durable Reef scenario and sends one training request per step.
+# recipe.yaml, embeds the recipe in a durable Reef scenario and sends one training request per step.
 
 harness:
   adapter: terminus

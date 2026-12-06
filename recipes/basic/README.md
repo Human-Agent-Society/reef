@@ -5,8 +5,8 @@ reward. Copy it to start a new example ([How to write a new recipe or example](.
 
 The task asks for `17 * 23` in `/workspace/answer.txt`; the verifier writes reward 1 for `391`, else 0. The harness
 sends the task to Reef's `/v1/chat/completions` in the scenario `basic-arithmetic`, writes the answer, and posts the
-reward as a report that references the receipt. The deployment is record-only (`recipe.implementation: recipe`):
-Reef records the call and the report, and trains nothing.
+reward as a report that references the receipt. The example mounts no recipe on its scenario, so the scenario is
+record-only: Reef records the call and the report, and trains nothing.
 
 ## Run it
 

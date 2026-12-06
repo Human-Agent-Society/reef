@@ -74,7 +74,7 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     monkeypatch.setenv("REEF_UPSTREAM_API_KEY", "dummy")
     monkeypatch.setenv("REEF_PYTHON", sys.executable)
     monkeypatch.setenv("PWD", str(REPO_ROOT))
-    path = TUTORIAL / "configs" / "deployment.yaml"
+    path = TUTORIAL / "configs" / "serve-demo.yaml"
     config = load_config(path)
     section = config["evolution"]
     # A person activates a tree that changes an extension; every other passing tree serves at once.
@@ -106,9 +106,9 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     assert config["harness"]["state_dir"].startswith("recipes/beta/reefine/examples/work/")
     assert config["reef"]["port"] == 8901 and config["reef"]["token"] == "reef-local"
 
-    # run.sh mounts deployment.recipe.yaml on the demo's scenario; the scenario loads it with the deployment's settings.
+    # run.sh mounts recipe-demo.yaml on the demo's scenario; the scenario loads it with the deployment's settings.
     service = service_config_from_mapping(load_deployment(path))
-    built = DeploymentRecipes(service, os.environ).load(recipe_object(TUTORIAL / "configs" / "deployment.recipe.yaml"))
+    built = DeploymentRecipes(service, os.environ).load(recipe_object(TUTORIAL / "configs" / "recipe-demo.yaml"))
     runtime = deployment_objects(service, os.environ, runs_training=False).runtime
     assert isinstance(built, ReefineRecipe) and built.adapter == "pi"
     rule = built.activation_rule()
@@ -326,7 +326,7 @@ def test_the_example_is_listed_with_the_beta_recipes() -> None:
         "run.sh",
         "run.py",
         "pyproject.toml",
-        "configs/deployment.yaml",
+        "configs/serve-demo.yaml",
         "demos/bugfix.md",
         "demos/research.md",
     ):

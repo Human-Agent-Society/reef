@@ -300,8 +300,9 @@ Reads the startup state of a served artifact. The read starts nothing.
 Routed deployments
 ------------------
 
-With ``reef.routing-manifest`` (`Scenario routing <configuration-routing.rst>`__), a deployment of the base
-record-only recipe with a service token sends ``POST /v1/chat/completions`` to external targets.
+With ``reef.routing-manifest`` (`Scenario routing <configuration-routing.rst>`__), a deployment that trains nothing
+and has a service token sends ``POST /v1/chat/completions`` to external targets. Its scenarios mount no recipe: they
+keep their records.
 
 - When ``reef serve`` runs the router, Reef serves only that route, ``POST /reef/report`` and ``GET /healthz``; other
   routes return 404. A `managed deployment <configuration-routing.rst#managed-routing-lifecycle>`__ returns 503 to

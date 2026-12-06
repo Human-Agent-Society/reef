@@ -49,8 +49,10 @@ The example distils Qwen3-32B into a Qwen3-8B-Base SFT student for 55 updates. I
 
 ## Configuration
 
-- `teacher.model-path` and `teacher.num-gpus`: the teacher engine. Set `recipe.algorithm.teacher: separate`
-  with it. The engine takes the place of `recipe.algorithm.teacher-checkpoint`: set only one of the two.
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+
+- `recipe.algorithm.teacher`: `separate` with a teacher engine (the deployment file's `teacher` section). The engine
+  takes the place of `recipe.algorithm.teacher-checkpoint`: set only one of the two.
 - `recipe.jobs.job-samples`: set it to Slime's `global-batch-size`. Sample the next batch after the
   new artifact serves.
 - `recipe.samples.max-teacher-tokens`: the longest teacher sequence that trains (0, no limit, by
@@ -61,6 +63,12 @@ The example distils Qwen3-32B into a Qwen3-8B-Base SFT student for 55 updates. I
   the workers then run the general hooks of the distillation base.
   `advantage-clip: 1.0` bounds the teacher-student log-prob difference in the gradient to `[-1, 1]`; it needs the
   default `top-k-distribution: renormalized`.
+
+Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
+
+- `teacher.model-path` and `teacher.num-gpus`: the teacher engine.
+- `training.options.global-batch-size`: the samples of one optimizer step. The example sets it from
+  `training.config.global_batch_size`.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the `teacher` section and the
 other keys.

@@ -41,8 +41,8 @@ DEPLOYMENT_FILES = (
     EXAMPLES / "slime" / "recipe.yaml",
     REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart" / "serve.yaml",
     REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart" / "recipe.yaml",
-    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "gepa.yaml",
-    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "gepa.recipe.yaml",
+    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "serve.yaml",
+    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "recipe.yaml",
     REPO_ROOT / "recipes" / "reasoning_bank" / "examples" / "serve.yaml",
     REPO_ROOT / "recipes" / "reasoning_bank" / "examples" / "recipe.yaml",
 )

@@ -32,16 +32,16 @@ class ReasoningBankRecipe(HarnessEvolutionRecipe):
     """ReasoningBank: the agent's finished runs become memory items, which the harness tree serves as skills.
 
     Values: the fields of ``HarnessEvolutionRecipe``; the recipe adds none. The classes below are the defaults of
-    the deployment's sections: ``evolution.method`` is ``ReasoningBank``, and ``evolution.evaluation.policy`` is
+    the recipe file's sections: ``evolution.method`` is ``ReasoningBank``, and ``evolution.evaluation.policy`` is
     ``none``.
-    Purpose: a deployment selects it as ``recipes.reasoning_bank.recipe:ReasoningBankRecipe``. Each model call
+    Purpose: a recipe file selects it as ``recipes.reasoning_bank.recipe:ReasoningBankRecipe``. Each model call
     that ends a run becomes one sample, each sample starts one job, and each job publishes the bank as the skills
-    ``skills/rb-<slug>/SKILL.md``. A deployment sets the method's options under ``evolution.method.config``
+    ``skills/rb-<slug>/SKILL.md``. The recipe file sets the method's options under ``evolution.method.config``
     (``ReasoningBankSettings``).
     """
 
-    # control: what a report holds. The method needs no report: it learns from the recorded model calls. A
-    # deployment whose clients report a score for each run names reef.samples.traces:TraceSamples in
+    # control: what a report holds. The method needs no report: it learns from the recorded model calls. When
+    # the clients report a score for each run, the recipe file names reef.samples.traces:TraceSamples in
     # pipeline.samples; a report then holds the score of the run that its references name.
     report = ScoredRolloutReport
     # samples: what the traffic becomes. RunSamples.make_samples makes one unscored trace sample of each model

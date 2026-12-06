@@ -161,7 +161,7 @@ SDFT trains on Slime, so the class is a ``SlimeAlgorithm``. It has two parts.
 
 The class writes no ``prepare_job``. The default trains every job without advantages: the signal of a sample is
 its teacher's distribution, which the loss computes. ``settings_type`` holds the options of the loss, such as
-``divergence``, which a deployment sets under ``recipe.algorithm``.
+``divergence``, which the recipe file sets under ``recipe.algorithm``.
 
 ``before_train`` and ``loss`` each name a function as ``package.module:function``. The training service never
 imports the module, which imports torch: it reads the module's source file and checks that it defines both
@@ -235,7 +235,7 @@ Each numbered step is a function of the distillation library that SDFT shares wi
 
 The class accepts every version without scores. So every version that a job trains serves at once, and no
 evaluation task runs. To serve a version only after it passes tasks, name the rule ``evaluated`` in the
-deployment's ``activation`` section, or write an ``Evaluation`` that reads the scores of the new version.
+recipe file's ``activation`` section, or write an ``Evaluation`` that reads the scores of the new version.
 
 Run it
 ------
@@ -245,7 +245,10 @@ one to serve the model and one to train it, inside the
 `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__, with
 ``Qwen/Qwen2.5-1.5B-Instruct`` in ``~/models/``.
 
-The recipe file selects the recipe and sets the settings of its classes:
+The example has two files. The deployment file,
+`serve.yaml <../../recipes/sdft/examples/quickstart/serve.yaml>`__, names the model and trains with Slime. The recipe
+file, `recipe.yaml <../../recipes/sdft/examples/quickstart/recipe.yaml>`__, selects the recipe and sets the settings
+of its classes:
 
 .. code:: yaml
 
@@ -262,7 +265,8 @@ The recipe file selects the recipe and sets the settings of its classes:
        # SDFT's own loss: KL(teacher || student) over the whole vocabulary.
        divergence: forward
 
-Start Reef. In a second terminal, mount the recipe file on the client's scenario, and run the client:
+Start Reef with the deployment file. In a second terminal, mount the recipe file on the client's scenario, and run
+the client:
 
 .. code:: bash
 
@@ -326,12 +330,13 @@ tensors on a CPU (`test_sdft_worker.py <../../tests/recipes/sdft/test_sdft_worke
 Use your own model and workload
 -------------------------------
 
-`Choose a recipe <recipes.rst>`__ and start from its configuration; keep its GPU layout, loss flags and batch sizes.
+`Choose a recipe <recipes.rst>`__ and start from the two files of its example; keep their GPU layout, loss flags and
+batch sizes.
 
-- Set ``inference.model-path`` and persistent checkpoint paths.
-- Set ``recipe.jobs.job-samples``, the stored samples per job.
+- In the deployment file, ``serve.yaml``, set ``inference.model-path`` and persistent checkpoint paths.
+- In the recipe file, ``recipe.yaml``, set ``recipe.jobs.job-samples``, the stored samples per job, and the
+  `checkpoint cadence <operate.rst#set-the-checkpoint-cadence>`__. Mount the file again after each change.
 - Use one chat template for training and serving: a sample that does not render does not train.
-- Set the `checkpoint cadence <operate.rst#set-the-checkpoint-cadence>`__.
 
 Slime trains one scenario per stack. Each job continues from the latest saved checkpoint, served or not; to train from
 another artifact, use `train-from <operate.rst#train-from-an-artifact>`__.

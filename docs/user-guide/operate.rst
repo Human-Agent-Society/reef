@@ -1,8 +1,9 @@
 Operate a deployment
 ====================
 
-Use these tasks on a running deployment: check it, choose what serves and where training starts, set how often
-training saves, and recover after a restart.
+Use these tasks on a running deployment: check it, mount a recipe on a scenario, choose what serves and where
+training starts, set how often training saves, and recover after a restart. The deployment file, ``serve.yaml``, is
+fixed while Reef runs. Each scenario's recipe file, ``recipe.yaml``, can change.
 
 Before you start
 ----------------
@@ -31,6 +32,34 @@ Read the artifacts
 A new scenario starts from the base model or harness seed (``operation: creation``); see the
 `artifact API <../reference/http-api-artifacts.rst>`__.
 
+Mount or replace the recipe of a scenario
+-----------------------------------------
+
+.. code:: bash
+
+   reef scenario mount code-repair recipe.yaml
+
+The command reads the recipe file, expands its ``${VAR}`` references from the environment, and mounts the recipe on
+the scenario. It creates the scenario when it does not exist. Only the service token mounts a recipe (``--token``,
+by default ``$REEF_TOKEN``). Over HTTP, send the recipe as a JSON object in ``recipe`` of
+`POST .../update <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__:
+
+.. code:: bash
+
+   curl -sS -X POST -H "Authorization: Bearer $REEF_TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"recipe": {"implementation": "recipes.minimal.recipe:MinimalRecipe", "jobs": {"job-samples": 4}}}' \
+     "$REEF_URL/reef/scenarios/code-repair/update"
+
+- Reef checks the recipe before it stores it, and answers 400 with the failed check. For example, a weight recipe
+  needs ``training.backend`` in the deployment file, and a harness recipe needs a ``harness`` section.
+- The new recipe applies from the next decision of control. A job that runs finishes, and the training start stays.
+- ``{"recipe": null}`` unmounts the recipe. The scenario then keeps its records and trains nothing.
+
+To check it, ``GET /reef/scenarios/code-repair/settings`` shows the mounted recipe in ``recipe``.
+`The recipe file <../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__ has the keys of a recipe file
+and every check.
+
 Set what a scenario serves
 --------------------------
 
@@ -52,9 +81,11 @@ To check it, poll ``GET /reef/scenarios/code-repair/inference/status?model=<id>`
 Activation rule
 ---------------
 
-``activation.module`` decides whether a new artifact serves: ``always`` (default), ``never``, or ``evaluated``
-(`activation section <../reference/configuration-recipe.rst#the-activation-section>`__). Under ``always``,
-``review_kinds`` holds back the listed harness changes. To check it, read ``active`` in the artifact list after a job.
+The ``activation`` section of the recipe file decides whether a new artifact serves. ``activation.module`` is
+``always`` (default), ``never``, or ``evaluated``
+(`activation section <../reference/configuration-recipe.rst#the-activation-section>`__). To change it, edit the
+recipe file and mount it again. Under ``always``, ``review_kinds`` holds back the listed harness changes. To check
+it, read ``active`` in the artifact list after a job.
 
 Train from an artifact
 ----------------------
@@ -72,15 +103,16 @@ use `manual train_from <../reference/http-api-training.rst#post-reef-train>`__; 
 ``parent_artifact_id`` is ``<id>``.
 
 Slime cannot train from another deployment's artifact. To continue from its checkpoint, create a new deployment and
-scenario with new ``save`` and ``save-hf`` directories, and set ``training.options.load`` to the old directory and
-``ckpt-step`` to the rollout.
+scenario. In the new deployment file, set new ``save`` and ``save-hf`` directories, and set ``training.options.load``
+to the old directory and ``ckpt-step`` to the rollout.
 
 Set the checkpoint cadence
 --------------------------
 
-Set ``recipe.config.job_parameters.save_interval`` (units in `job parameters
-<../reference/http-api-training.rst#post-reef-train>`__; Tinker counts optimizer steps). Every job also saves at its end.
-Megatron also needs its own ``save-interval`` when ``save`` is set.
+Set ``recipe.config.job_parameters.save_interval`` in the recipe file, and mount the file again (units in
+`job parameters <../reference/http-api-training.rst#post-reef-train>`__; Tinker counts optimizer steps). Every job
+also saves at its end. On Slime, Megatron also needs its own ``save-interval`` in ``training.options`` of the
+deployment file when ``save`` is set.
 
 Slime retention keeps the next job's start, and a job fails when its checkpoint does not fit.
 ``training.options.reef-checkpoint-max-storage`` and ``reef-checkpoint-min-free-space`` set absolute limits. Retention
@@ -105,8 +137,8 @@ Find the symptom, then apply its fix.
 Reef does not start
 ~~~~~~~~~~~~~~~~~~~
 
-``reef serve -c deploy.yaml --print-config`` shows each setting and its source. Flags override the file, and the file
-reads environment variables only through ``${VAR}``. Paths are relative to the working directory. When readiness
+``reef serve -c serve.yaml --print-config`` shows each setting of the deployment file and its source. Flags
+override the file, and the file reads environment variables only through ``${VAR}``. Paths are relative to the working directory. When readiness
 fails, check model downloads, GPUs and ``inference.log``.
 
 A request fails
@@ -119,6 +151,10 @@ A request fails
 A report does not train
 ~~~~~~~~~~~~~~~~~~~~~~~
 
+- **No recipe:** a scenario that mounts no recipe keeps its records and trains nothing.
+  `Mount a recipe <#mount-or-replace-the-recipe-of-a-scenario>`__.
+- **The scenario does not load after a change of the deployment file:** its recipe no longer fits the deployment.
+  `Mount a recipe <#mount-or-replace-the-recipe-of-a-scenario>`__ that fits; the mount loads the scenario again.
 - **No job:** check ``job_data_ready`` and ``pipeline`` in the status, and whether the group is complete. Consumed or
   stale samples do not train again.
 - **400:** the body names the failed check. **409:** send the same content again, or use another ``agent_record_id``.

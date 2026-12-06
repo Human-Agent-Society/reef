@@ -40,8 +40,11 @@ simulated student. Each session's result is in `~/reef-run/lab/trials/gsm8k-sNNN
 
 ## Configuration
 
-- The `x-reef-tag-session` request header: the agent sends one value for each conversation, unique in the
-  scenario. Without it, the stage matches transcripts; identical histories or compaction can break the match.
+The agent sends the `x-reef-tag-session` request header: one value for each conversation, unique in the
+scenario. Without it, the stage matches transcripts; identical histories or compaction can break the match.
+
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+
 - `recipe.samples.prm-url` and `prm-tokenizer-path`: the judge. With an empty `prm-url` the stage
   rebuilds sessions and trains nothing.
 - `recipe.samples`: the judge's limits and `session-ttl-s`
@@ -50,6 +53,11 @@ simulated student. Each session's result is in `~/reef-run/lab/trials/gsm8k-sNNN
 - `recipe.jobs.prm-record-file`: a JSON line of the judged turns for each job.
 - `recipe.algorithm`: the options of [`slime/algorithm.py`](slime/algorithm.py), each the Slime flag
   `openclawrl-<name>`. Serving and training use one chat template.
+
+Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
+
+- `training.options.global-batch-size`: the turns of one optimizer step. The example sets it from
+  `training.config.global_batch_size`.
 
 A turn trains when the judge scores it +1 or -1 or accepts a hint. The
 [settings reference](../../docs/reference/configuration-settings.rst) describes the other keys.

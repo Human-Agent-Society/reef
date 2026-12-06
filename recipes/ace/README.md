@@ -21,7 +21,7 @@ Differences from the paper:
 - The Reflector answers once per run. Reef does not run the agent again.
 - Only a bullet with the text of another bullet, compared without case and spacing, is dropped (no embedding
   de-duplication). Counts and `max_bullets`, not a token budget, limit the playbook.
-- Each playbook that passes the tree check is published. A deployment that sets an evaluation policy selects the
+- Each playbook that passes the tree check is published. A recipe file that sets an evaluation policy selects the
   published playbook on its own tasks; no offline epochs run.
 - Bullets with the shape of a credential or of an instruction override are refused.
 
@@ -65,10 +65,14 @@ job's record is under `recipes/ace/work/harness/<scenario>/harness/steps/<step>/
 `recipe.implementation: recipes.ace.recipe:ACERecipe` selects the recipe. [`ACERecipe`](recipe.py) names the
 class of each service, so the recipe file sets no method class and no evaluation policy. The
 [settings reference](../../docs/reference/configuration-settings.rst#harness-evolution) describes the
-`recipe.config.evolution` keys. The recipe file sets or changes:
+`recipe.config.evolution` keys.
+
+Recipe file ([`recipe.yaml`](examples/recipe.yaml),
+[mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
 
 - `evolution.method.config`: the fields of `ACESettings` in [`algorithm.py`](algorithm.py):
-  - `model`: the Reflector's and the Curator's model, `served` (the default, as in the paper) or an `harness.models` name.
+  - `model`: the Reflector's and the Curator's model, `served` (the default, as in the paper) or a name in the
+    deployment file's `harness.models`.
   - `sections`: the playbook's sections.
   - `max_bullets`: the most bullets that the playbook keeps (100).
   - `prune_margin`: remove a bullet when its harmful count exceeds its helpful count by this many or more (2).

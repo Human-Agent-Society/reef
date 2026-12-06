@@ -19,7 +19,7 @@ recipe:
       method:
         config:
           # The served model judges and extracts, as in the paper. To use another model, declare it under
-          # harness.models (url, model, api_key_env) and give its name here.
+          # harness.models of serve.yaml (url, model, api_key_env) and give its name here.
           judge_model: served
           extract_model: served
           max_items_per_trace: 3

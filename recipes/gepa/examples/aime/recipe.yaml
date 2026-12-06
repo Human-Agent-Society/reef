@@ -1,4 +1,4 @@
-# The recipe the AIME driver boots with gepa.yaml beside this file: run.py
+# The recipe the AIME driver boots with serve.yaml beside this file: run.py
 # loads both files, as reef serve and reef scenario mount would.
 #
 # The GEPA recipe names the class of each part of a GEPA iteration: one job is

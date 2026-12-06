@@ -1,6 +1,6 @@
 """The AIME driver: one embedded Reef server, GEPA's search, two sealed test passes.
 
-The method is the recipe (``gepa.recipe.yaml``); this file is only the benchmark
+The method is the recipe (``recipe.yaml``); this file is only the benchmark
 around it. It owns the Reef server in process, so every problem it
 solves is real recorded traffic against the served tree and the method
 reflects on transcripts it actually produced.
@@ -80,7 +80,7 @@ from reef.train.harness_backend.state import HarnessState
 
 HERE = Path(__file__).resolve().parent
 # run.sh exports these; the defaults repeat here so the module imports (and
-# the dry run works) without it. gepa.yaml interpolates REEF_WORK, so it has
+# the dry run works) without it. serve.yaml interpolates REEF_WORK, so it has
 # to be set before load_recipe reads the file, not before this import block.
 os.environ.setdefault("REEF_WORK", str(HERE / "work"))
 os.environ.setdefault("REEF_MODEL", "gpt-4.1-mini-2025-04-14")
@@ -99,7 +99,7 @@ COMPONENTS = ["rules", "skill"] if MULTI else ["rules"]
 # rendered models.json inside the run root.
 EMBEDDED_KEY = "reef-embedded"
 RUN_TIMEOUT_S = 600.0
-# Runs are independent: the evaluation's validation pass (gepa.yaml's
+# Runs are independent: the evaluation's validation pass (serve.yaml's
 # execution.evolution.workers), the driver's minibatch, and the test passes all run this
 # many at once. It only changes wall time, never sampling or scoring.
 WORKERS = int(os.environ["REEF_GEPA_WORKERS"])
@@ -110,15 +110,15 @@ RESULTS = HERE / "results" / "quickstart-seed-0-2026-09-01" / "manifest.json"
 def load_recipe(
     tasks: list[str], *, api_key: str, seed: int = 0, trainset_size: int
 ) -> tuple[str, GEPARecipe, LiveObjects]:
-    """The name of the recipe gepa.recipe.yaml declares, the recipe with the validation split filled in, and the
-    live objects that run it: the runtime and the harness training component, from gepa.yaml's harness section.
+    """The name of the recipe recipe.yaml declares, the recipe with the validation split filled in, and the
+    live objects that run it: the runtime and the harness training component, from serve.yaml's harness section.
 
     This driver is the deployment: it owns the provider endpoint and holds it
     as the runtime, the way ``reef.upstream_url`` does in a served
     deployment. The method never sees the endpoint or the key.
     """
-    config = load_config(HERE / "gepa.yaml")
-    sections = recipe_config_from_file_layout(load_config(HERE / "gepa.recipe.yaml"))
+    config = load_config(HERE / "serve.yaml")
+    sections = recipe_config_from_file_layout(load_config(HERE / "recipe.yaml"))
     evolution = dict(sections["evolution"])
     evolution["evaluation"] = {**evolution["evaluation"], "tasks": tasks}
     # One --seed drives both random draws, the parent sampling and the minibatch order, which the method plans
@@ -145,7 +145,7 @@ def load_recipe(
     sections["harness"] = dict(config["harness"])
     recipe = build_recipe(str(sections["implementation"]), config=sections)
     if not isinstance(recipe, GEPARecipe):
-        raise SystemExit("gepa.recipe.yaml must name the GEPA recipe, recipes.gepa.recipe:GEPARecipe")
+        raise SystemExit("recipe.yaml must name the GEPA recipe, recipes.gepa.recipe:GEPARecipe")
     # The deployment's harness section builds the component; the component builds the method and the scorer of
     # each job from the recipe's job settings. The method is GEPA: the recipe class names it.
     deployment = HarnessDeploymentSettings.from_config(config["harness"], setting="harness")
@@ -525,7 +525,7 @@ def main() -> None:
     trainset, valset, testset = aime.load_aime_splits()
     tasks = [str(example["input"]) for example in valset]
     if args.dry_run:
-        # A dry run proves the recipe boots from gepa.recipe.yaml with the real
+        # A dry run proves the recipe boots from recipe.yaml with the real
         # validation set; the placeholder credential is never sent anywhere.
         recipe_name, _, _ = load_recipe(tasks, api_key="dry-run", seed=args.seed, trainset_size=len(trainset))
         plan = {

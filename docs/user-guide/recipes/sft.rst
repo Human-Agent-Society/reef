@@ -23,7 +23,7 @@ for serving and training.
 Run the example
 ---------------
 
-The deployment file trains with Slime:
+The deployment file, ``serve.yaml``, trains with Slime:
 
 .. code:: yaml
 
@@ -33,7 +33,8 @@ The deployment file trains with Slime:
        global-batch-size: 64
        disable-compute-advantages-and-returns: true
 
-The recipe file selects SFT, and a scenario mounts it with ``reef scenario mount SCENARIO recipe.yaml``
+The recipe file, ``recipe.yaml``, selects SFT. Mount it on the scenario with
+``reef scenario mount my-agent recipe.yaml``
 (`Mount a recipe on a scenario <../../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__):
 
 .. code:: yaml
@@ -62,6 +63,8 @@ A job starts when ``job-samples`` reports are ready. To train again, import with
 
 Configuration
 -------------
+
+These keys are in the recipe file:
 
 - ``recipe.samples.target``: ``demonstration`` (default) or ``response``. A report references exactly one request.
 - ``recipe.samples.max_tokens``: the longest rendered segment, prompt included, that trains; 0 sets no limit.

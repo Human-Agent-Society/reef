@@ -138,7 +138,8 @@ constructor gives that one size to ``TraceJobData`` twice, as the most traces th
        context, job_samples, job_samples, max_job_samples=max_job_samples, evaluation_split=evaluation_split
    )
 
-A deployment sets the size once, as ``minibatch_size`` in the method's config. The default is 3.
+The recipe file sets the size once, as ``minibatch_size`` in ``recipe.config.evolution.method.config``. The
+default is 3.
 ``GEPARecipe.stages`` gives that value to the jobs class as ``job_samples``.
 
 3. The algorithm (training): one GEPA iteration
@@ -219,8 +220,8 @@ the traces are the parent's minibatch, and the job starts no run. Another parent
    task_runs = services.evaluate(candidate_tree(head, archive.candidates[parent].texts), tasks)
    archive.charge(len(task_runs))
 
-``services.evaluate`` is Reef's: it runs a tree on tasks with the worker pool and the scorer of the deployment's
-evaluation.
+``services.evaluate`` is Reef's: it runs a tree on tasks with the worker pool of the deployment file
+(``execution.evolution``) and the scorer of the recipe file (``recipe.config.evolution.evaluation.scorer``).
 
 **Step 5: the reflective mutation.** The method takes one text of the parent: a file of the tree with rules, a
 skill or a command. The texts of a candidate take turns. A reflection model reads that text and one record for
@@ -233,7 +234,7 @@ each example of the minibatch, and writes a new text:
    reply = reflection.chat([{"role": "user", "content": prompt}])
    new_text = extract_new_text(reply)
 
-The reflection model is the model that the deployment declares as ``harness.models.reflection``. Without it,
+The reflection model is the model that the deployment file declares as ``harness.models.reflection``. Without it,
 the served model reflects. The prompt is GEPA's own
 (`reflection_prompt.md <../../recipes/gepa/reflection_prompt.md>`__). A record holds the task, the reply and a
 feedback text (`feedback.py <../../recipes/gepa/feedback.py>`__):
@@ -250,8 +251,8 @@ feedback text (`feedback.py <../../recipes/gepa/feedback.py>`__):
    ]
 
 The feedback text is the whole signal that reflection gets. The default ``Feedback`` class only restates the
-score. A deployment that can say why an answer is wrong names its own class in
-``evolution.method.config.feedback``.
+score. When you can say why an answer is wrong, name your own class in
+``recipe.config.evolution.method.config.feedback`` of the recipe file.
 
 The child is the served tree with the child's texts in place of its own:
 
@@ -354,10 +355,12 @@ of a pi agent, ``rules.md``. It needs no GPU. It needs:
 - network access to Hugging Face, where the driver loads the AIME problems.
 
 The driver, `run.py <../../recipes/gepa/examples/aime/run.py>`__, takes the place of ``reef serve``. It loads the
-deployment file and the recipe file, and starts a Reef server in its own process. The driver is also the client: it runs each minibatch
-as pi runs through that server, and reports each score.
+deployment file, `serve.yaml <../../recipes/gepa/examples/aime/serve.yaml>`__, and the recipe file beside it, and
+starts a Reef server in its own process. The deployment file has the ``harness`` section: the pi adapter and the
+reflection model. The driver is also the client: it runs each minibatch as pi runs through that server, and
+reports each score.
 
-The recipe file (`gepa.recipe.yaml <../../recipes/gepa/examples/aime/gepa.recipe.yaml>`__) selects the recipe. The
+The recipe file (`recipe.yaml <../../recipes/gepa/examples/aime/recipe.yaml>`__) selects the recipe. The
 recipe class names the method, the jobs class and the policy:
 
 .. code:: yaml
@@ -380,8 +383,9 @@ The file gives the settings of the method under ``recipe.config.evolution.method
    # records, in the harness/ package.
    feedback: harness.aime:AIMEFeedback
 
-``evolution.evaluation.scorer`` names the scorer of the example. ``evolution.evaluation.tasks`` is empty in the
-file: the driver fills it with the 45 validation problems.
+``recipe.config.evolution.evaluation.scorer`` names the scorer of the example.
+``recipe.config.evolution.evaluation.tasks`` is empty in the file: the driver fills it with the 45 validation
+problems.
 
 Check the setup first. The dry run checks the pi version and the pinned problems, loads the recipe from the
 recipe file, and prints its plan as JSON. It calls no model:
@@ -462,17 +466,19 @@ Other sources of runs
 
 Every harness recipe can also take its runs from these two sources.
 
-**Unscored traffic.** Set ``pipeline.samples.module: reef.samples.traces:InferenceSamples``: each model call
-becomes one trace without a score. To give explicit instructions, send a
-`manual training request <../reference/http-api-training.rst#post-reef-train>`__.
+**Unscored traffic.** In the recipe file, set ``pipeline.samples.module: reef.samples.traces:InferenceSamples``,
+and mount the file again. Each model call then becomes one trace without a score. To give explicit instructions,
+send a `manual training request <../reference/http-api-training.rst#post-reef-train>`__.
 
-**Uploaded tasks.** To train and evaluate on Harbor task directories, set
-``recipe.config.evolution.evaluation.imported_tasks: true`` with the scorer
-``reef.evaluation.harness:VerifierRewardScorer``, and name the jobs class
-``reef.train.jobs.traces:TrainTaskJobData`` in ``pipeline.jobs.module``.
-`Upload the task directories <../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-tasks>`__
+**Uploaded tasks.** To train and evaluate on Harbor task directories, set these keys in the recipe file:
+
+- ``recipe.config.evolution.evaluation.imported_tasks: true``;
+- ``recipe.config.evolution.evaluation.scorer: reef.evaluation.harness:VerifierRewardScorer``;
+- ``pipeline.jobs.module: reef.train.jobs.traces:TrainTaskJobData``.
+
+Then `upload the task directories <../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-tasks>`__
 with a ``train`` or ``eval`` assignment, evaluation tasks first. Reef runs each train task once, in upload order.
-Task directories need Docker and ``harness.executor: local``.
+Task directories need Docker and ``harness.executor: local`` in the deployment file.
 
 To check either source, ``GET /reef/harness/artifacts`` has a row for each job, and the page of a job shows its
 request, patch, metrics and result.
@@ -481,9 +487,10 @@ Review a tree before it serves
 ------------------------------
 
 The code of a tree runs with your privileges. To review each new version first, set ``activation.module: never``
-and `activate the versions that you accept <operate.rst#set-what-a-scenario-serves>`__. A version that does not
-serve shows ``active: false`` in ``GET /reef/scenarios/{scenario}/artifacts``. ``harness.state_dir`` holds the
-history of each scenario, with the runs and the traces of clients: protect it.
+in the recipe file, and `activate the versions that you accept <operate.rst#set-what-a-scenario-serves>`__. A
+version that does not serve shows ``active: false`` in ``GET /reef/scenarios/{scenario}/artifacts``.
+``harness.state_dir`` of the deployment file holds the history of each scenario, with the runs and the traces of
+clients: protect it.
 
 Limits
 ------
@@ -495,7 +502,7 @@ Limits
   when one more job runs.
 - **One policy and one job size.** ``GEPARecipe`` accepts only the policy ``compare`` with the statistic ``mean``,
   and only ``minibatch_size`` as the job size. For another policy or job size, use
-  ``reef.recipe.harness:HarnessEvolutionRecipe`` with ``evolution.method: recipes.gepa:GEPA``.
+  ``reef.recipe.harness:HarnessEvolutionRecipe`` with ``recipe.config.evolution.method: recipes.gepa:GEPA``.
 - **Traces that you trust.** The reflection prompt holds the text of the traces as it is. Use traffic that you
   trust, or the ``never`` activation rule, so that a person activates each version.
 

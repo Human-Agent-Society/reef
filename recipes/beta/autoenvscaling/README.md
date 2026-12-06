@@ -90,7 +90,9 @@ service of a deployment that trains nothing. Then mount the example's recipe fil
 
 ## Configuration
 
-The generator's keys, in `recipe.samples.generator.config`; a mode `off` may be a bare YAML `off`:
+The recipe file (`recipe.yaml` or `recipe-tinker.yaml`,
+[mounted on a scenario](../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)) sets the
+generator's keys, in `recipe.samples.generator.config`; a mode `off` may be a bare YAML `off`:
 
 - `generator_url` (required): the generator of the deployment's `generator` section, `http://127.0.0.1:8910` at its
   default host and port.
@@ -115,14 +117,19 @@ The generator's keys, in `recipe.samples.generator.config`; a mode `off` may be 
   solver's rollouts in `validate`.
 - `adaptive` (false), `variant_share` (0.5): vary tasks outside the band, in at most this share of the slots.
 
-In `recipe.samples`:
+The recipe file also sets, in `recipe.samples`:
 
 - Leave `source-records-per-round` at 0.
 - Raise `generation-deadline-seconds` (1800) to cover the Designer and the calibration; the examples set 21600.
-  With the calibration on, raise `validation-concurrency` and `generator.concurrency` together.
+  With the calibration on, raise `validation-concurrency` and the deployment file's `generator.concurrency`
+  together.
 - AutoEnvScaling's training pool: `pool-capacity: 32`, `review-interval: 16`, `review-window: 4`,
   `review-min-reward-std: 0.1`, and `review-band-low` and `review-band-high` equal to the generator's band.
 - Keep `eval-fraction` and `split-seed` fixed for the life of a scenario.
+
+The deployment file (`serve.yaml` or `serve-tinker.yaml`, [the deployment file](../../../docs/reference/configuration.rst))
+starts the generator process in its `generator` section: `tasks-root`, `environment`, `concurrency` (the calibration
+rollouts in flight) and the `agent` of the calibration rollouts.
 
 The examples' YAML explains their agent settings. With compaction on, set `model_info.max_input_tokens` well under the
 context window. See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst) and the

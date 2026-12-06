@@ -534,7 +534,8 @@ def production_choices(theme: str, fonts) -> str:
 
 
 # The plug points of a deployment: the clients that call Reef, Reef's services, the classes that the services call,
-# and the stores below.
+# and the stores below. The deployment file selects each plug point, except the activation rule: the recipe file that
+# a scenario mounts selects it.
 INTERFACES_WIDTH, INTERFACES_HEIGHT = 920, 866
 # The left column: the clients. (title, lines, the indexes of the services that it calls) A line that starts with a
 # backquote is code.
@@ -542,15 +543,17 @@ CLIENTS = [
     ("Any client", ["`POST /v1/chat/completions", "`POST /reef/report", "the client contract (HTTP)"], (0, 1)),
     ("A coding agent", ["Claude Code · Codex", "OpenCode · pi", "`reef-client harness connect"], (5,)),
 ]
-# The right column: the plug points. (palette key, title, the setting, the base class, the index of the service
-# that calls it)
+# The right column: the plug points. (palette key, title, the setting, the file of the setting, the base class, the
+# index of the service that calls it)
 PLUG_POINTS = [
-    ("inference", "Serving runtime", "inference.serving", "RuntimeFactory", 0),
-    ("control", "Activation rule", "activation", "ActivationRule", 1),
-    ("training", "Training backend", "training.backend", "TrainingDeployment", 2),
-    ("evaluation", "Sandbox", "harness.executor", "RemoteExecutor", 3),
-    ("harness", "Harness adapter", "harness.adapter", "AdapterDescriptor", 5),
+    ("inference", "Serving runtime", "inference.serving", "deployment file", "RuntimeFactory", 0),
+    ("control", "Activation rule", "activation", "recipe file", "ActivationRule", 1),
+    ("training", "Training backend", "training.backend", "deployment file", "TrainingDeployment", 2),
+    ("evaluation", "Sandbox", "harness.executor", "deployment file", "RemoteExecutor", 3),
+    ("harness", "Harness adapter", "harness.adapter", "deployment file", "AdapterDescriptor", 5),
 ]
+# The advance of one DM Mono character, in pixels, at the size of a card's setting (12 px): 0.6 em.
+MONO_ADVANCE_12 = 7.2
 # The band under the three columns: the stores. (name, the setting, the base class)
 STORES = [
     ("Records, commits, settings", "storage.record-backend", "ScenarioStorage"),
@@ -571,13 +574,15 @@ def production_interfaces(theme: str, fonts) -> str:
         "The plug points of a Reef deployment around its six services. On the left, any client calls inference "
         "with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent "
         "connects to the harness service with reef-client harness connect. On the right, each plug point has a "
-        "setting and a base class. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control "
-        "calls the activation rule: activation, ActivationRule. Training calls the training backend: "
-        "training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: harness.executor, "
-        "RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, "
-        "AdapterDescriptor. Below, every service reads and writes the stores: storage.record-backend, "
-        "ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, "
-        "DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.",
+        "setting and a base class. The deployment file holds each setting, except activation: the recipe file "
+        "that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. "
+        "Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the "
+        "training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: "
+        "harness.executor, RemoteExecutor. The harness service gives the tree of the harness adapter: "
+        "harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: "
+        "storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; "
+        "storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, "
+        "TaskFileStore.",
         "The production interfaces",
         "Each card is one plug point: the setting that selects it, and the base class of a class of your own.",
     )
@@ -640,7 +645,7 @@ def production_interfaces(theme: str, fonts) -> str:
     # Right: the plug points. Each card sits beside the service that calls it, in the color of that service.
     out.append(cap(right, top + 44, "what Reef calls", palette["muted"], size=12))
     card_height, card_gap, bottom = 86, 14, top + 62
-    for kind, name, setting, base, service in PLUG_POINTS:
+    for kind, name, setting, setting_file, base, service in PLUG_POINTS:
         y = max(bottom, service_y[service] - card_height / 2)
         bottom = y + card_height + card_gap
         out.append(
@@ -649,6 +654,9 @@ def production_interfaces(theme: str, fonts) -> str:
         )
         out.append(write(right + 16, y + 28, name, 16, palette[kind], 600))
         out.append(write(right + 16, y + 50, setting, 12, palette["ink"], mono=True))
+        if setting_file == "recipe file":
+            setting_end = right + 16 + MONO_ADVANCE_12 * len(setting)
+            out.append(write(setting_end + 6, y + 50, "in the recipe file", 12, palette[kind], 600))
         out.append(write(right + 16, y + 70, base, 12, palette["muted"], mono=True))
         start_y, target, elbow = y + card_height / 2, service_y[service], right - 20
         out.append(

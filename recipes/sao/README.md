@@ -45,14 +45,21 @@ makes one job and one snapshot. The first ten steps train only the critic. The s
 
 ## Configuration
 
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+
 - `recipe.jobs.job-samples`: the rollouts of one job. Set it to Slime's `global-batch-size`
   (the paper uses 128, the smoke example 1).
 - `recipe.samples.max-artifact-lag`: how many artifacts a rollout may lag behind the served one and
   still train ([`SAOSettings`](samples.py); 0 by default, 18 in the example).
 - `recipe.algorithm`: the options of [`slime/algorithm.py`](slime/algorithm.py), such as `length-adaptive-lambda` and
-  `lambda-alpha`, each the Slime flag `sao-<name>`.
+  `lambda-alpha`, each the Slime flag `sao-<name>`. The recipe refuses a `recipe.config.optimization` section.
+
+Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
+
+- `training.options.global-batch-size`: the rollouts of one optimizer step. The examples set it from
+  `training.config.global_batch_size`.
 - `training.options`: the objective's Slime flags: `use-critic`, `eps-clip` and `eps-clip-high` (the DIS mask),
-  `critic-lr`, `critic-steps-per-actor` and `num-critic-only-steps`. The recipe refuses an `optimization` section.
+  `critic-lr`, `critic-steps-per-actor` and `num-critic-only-steps`.
 - `training.options` model flags, such as `padded-vocab-size` and `add-qkv-bias`: match them to the model family.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the other keys.

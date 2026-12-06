@@ -115,19 +115,23 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     ],
   },
   {
-    title: "Configuration Reference",
+    // The deployment file: what reef serve reads once.
+    title: "Deployment Reference",
     files: [
       "reference/cli.rst",
       "reference/configuration.rst",
-      "reference/configuration-settings.rst",
       "reference/configuration-inference.rst",
       "reference/configuration-training.rst",
-      "reference/configuration-recipe.rst",
       "reference/configuration-harness.rst",
-      "reference/configuration-generated-tasks.rst",
       "reference/configuration-routing.rst",
       "reference/configuration-observability.rst",
+      "reference/configuration-settings.rst",
     ],
+  },
+  {
+    // The recipe file: what a scenario mounts.
+    title: "Recipe Reference",
+    files: ["reference/configuration-recipe.rst", "reference/configuration-generated-tasks.rst"],
   },
   {
     title: "API Reference",

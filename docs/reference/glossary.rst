@@ -24,6 +24,13 @@ Component
 
 A part of a scenario, such as model weights or a harness, with its own artifact selection.
 
+Deployment file
+---------------
+
+The YAML file, such as ``serve.yaml``, that ``reef serve`` reads once at startup. It declares the server, the
+model, the training backend, the harness and storage, and holds no recipe. See `The deployment file
+<configuration.rst>`__.
+
 Feedback
 --------
 
@@ -39,6 +46,13 @@ Job
 
 One training run with starting weights or harness files, job data and recipe parameters.
 
+Mount
+-----
+
+To attach a recipe to a scenario while Reef runs, with ``reef scenario mount`` or the ``recipe`` key of a scenario
+request. A scenario that mounts no recipe keeps its records and trains nothing. See `Mount a recipe on a scenario
+<configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__.
+
 OpenClaw-RL
 -----------
 
@@ -52,12 +66,19 @@ The ID of a recorded inference exchange. A report uses receipts to identify the 
 Recipe
 ------
 
-The choice of learning stages, objective and components for a scenario. The default recipe only records exchanges.
+The choice of learning stages, objective and components for a scenario. A scenario mounts its recipe from a
+recipe file. A scenario that mounts no recipe only records exchanges.
+
+Recipe file
+-----------
+
+The YAML file, such as ``recipe.yaml``, with the ``recipe`` section and optional ``activation`` and ``pipeline``
+sections. A scenario mounts it. See `The recipe file <configuration-recipe.rst>`__.
 
 Recipe reference
 ----------------
 
-The value of ``recipe.implementation``, such as ``reef.recipe.sft:SFTRecipe``. See `Recipe configuration <configuration-recipe.rst>`__.
+The value of ``recipe.implementation``, such as ``reef.recipe.sft:SFTRecipe``. See `The recipe file <configuration-recipe.rst>`__.
 
 Report
 ------

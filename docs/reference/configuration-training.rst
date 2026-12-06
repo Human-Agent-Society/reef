@@ -3,6 +3,10 @@ Slime training options and jobs
 
 For backend selection and GPU sizing, see `Evolve your model <../user-guide/evolve-your-model.rst>`__.
 
+Slime's options are deployment content: set them under ``training.options`` in the deployment file (``serve.yaml``).
+The job parameters, the job size and the training mode are recipe content: set them in the recipe file
+(``recipe.yaml``) that a scenario mounts (`The recipe file <configuration-recipe.rst>`__).
+
 Slime's training options
 ------------------------
 
@@ -26,7 +30,8 @@ Set ``inference.backend: none`` for supervised fine-tuning on uploaded trajector
 Use the `trajectory upload <http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__ or import records with ``POST /reef/records``.
 The trainer uses the GPUs named by ``training.options.actor-*``. Inference routes return 404.
 
-Use ``inference.model-path`` for the starting weights. Omit inference engine settings, teacher, generator and composite recipes.
+Use ``inference.model-path`` for the starting weights. Leave the inference engine settings, the ``teacher`` section and
+the ``generator`` section out of the deployment file. Mount no composite recipe on its scenarios.
 
 Task jobs on Slime
 ------------------
@@ -38,7 +43,7 @@ Reef excludes a rollout when a model call returns HTTP 401 or 402, or when its f
 If the agent sent requests that declared tools, Reef checks those requests. When the trial reports an error, Reef also checks its final request.
 Verifier timeouts are unscored by default. Set ``harbor.verifier_timeout_reward`` to a number to score them.
 
-Use these training and recipe options:
+Set Slime's options in the deployment file (``serve.yaml``):
 
 .. code:: yaml
 
@@ -53,7 +58,14 @@ Use these training and recipe options:
        n-samples-per-prompt: 4
        global-batch-size: 16
        rollout-max-response-len: 2048
+
+Set the job parameters in the recipe file (``recipe.yaml``) that the scenario mounts, here of a
+`generated-task recipe <configuration-generated-tasks.rst>`__:
+
+.. code:: yaml
+
    recipe:
+     implementation: reef.recipe.generated_tasks:GeneratedTaskRecipe
      config:
        job-parameters:
          objective: slime_dataset
@@ -63,7 +75,7 @@ Use these training and recipe options:
            concurrency: 8
 
 - Set ``rollout-num-gpus`` for separate GPUs or ``colocate`` to share training GPUs. LoRA actors cannot use rollout engines.
-- Use the built-in algorithm ``slime_dataset`` for the deployment's jobs. It accepts task and dataset jobs.
+- Name the built-in algorithm ``slime_dataset`` as the ``objective`` of the recipe's jobs. It accepts task and dataset jobs.
   Both require an estimator without a critic, such as ``grpo``. They refuse ``advantage-estimator: ppo`` and ``use-critic``.
   With Slime's built-in rollout function, ``global-batch-size`` must divide ``rollout-batch-size * n-samples-per-prompt``, or startup fails.
   Otherwise Slime would drop the samples after the last full optimizer step.
@@ -86,7 +98,15 @@ Leave task generation and scoring to Reef. Custom data sources and generation fu
 Dataset jobs on Slime
 ---------------------
 
-Select ``reef.recipe.dataset:DatasetRecipe`` with ``recipe.config.training-mode: manual``.
+Mount a recipe file (``recipe.yaml``) that selects ``DatasetRecipe`` and trains only on request:
+
+.. code:: yaml
+
+   recipe:
+     implementation: reef.recipe.dataset:DatasetRecipe
+     config:
+       training-mode: manual
+
 Send ``POST /reef/train`` with a Slime prompt dataset:
 
 .. code:: json
@@ -98,6 +118,6 @@ Use an absolute ``dataset.path`` on the Ray cluster. Each epoch budgets one roll
 Reef checks the prompt count after Slime applies its length limit. Choose a batch size that divides that count.
 An incompatible dataset fails before generation. Oversampling and rollout filters can change which prompts contribute to training.
 ``save_interval`` counts rollout iterations. Omit it to save only at job end.
-Set Slime's dataset and reward plugin options under ``training.options``. Reef sets ``data-source-path`` from the request.
+Set Slime's dataset and reward plugin options under ``training.options`` in the deployment file. Reef sets ``data-source-path`` from the request.
 A custom ``rollout-function-path`` can return any number of samples, so startup cannot check it.
 When Slime drops samples of such a rollout after the last full optimizer step, the worker logs the planned and converted sample counts.

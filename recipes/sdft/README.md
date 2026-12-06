@@ -44,6 +44,8 @@ every ten steps. `SDFT_STEPS=2 ./run.sh --stream smoke` checks the stack.
 
 ## Configuration
 
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+
 - `recipe.jobs.job-samples`: the samples of one job. Set it to Slime's `global-batch-size`.
   Sample again after the new artifact serves: an older response does not train.
 - `recipe.samples.max-teacher-tokens`: set it to the trainer's `seq-length`.
@@ -55,10 +57,16 @@ every ten steps. `SDFT_STEPS=2 ./run.sh --stream smoke` checks the stack.
   the steps of one job. The skill stream sets `teacher-update-rate: 0`; its runs with a moving teacher collapsed.
   SDFT's method is `teacher: self` with `top-k: 0`. With `teacher: separate` or a `top-k` above 0, the workers
   run the general functions of the distillation base.
-  The recipe refuses an `optimization` section.
-  With Slime's `calculate-per-token-loss`, keep `skip-response-tokens` at 0: training refuses the combination.
   The importance weight (`importance-sampling-cap`) compares the trainer with the sampler when every sample records
   the sampler's log-probabilities, and with the job's start weights otherwise.
+- The recipe refuses a `recipe.config.optimization` section.
+
+Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
+
+- `training.options.global-batch-size` and `seq-length`: the samples of one optimizer step and the longest sequence.
+  The examples set the batch size from `training.config.global_batch_size`.
+- `training.options.calculate-per-token-loss`: training refuses it with a `recipe.algorithm.skip-response-tokens`
+  above 0.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the keys of `DistillSamples`
 and the other keys.
