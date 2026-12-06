@@ -12,15 +12,22 @@ from __future__ import annotations
 import tempfile
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 from typing import Literal
 
 import pytest
+from tests.support.component_trainers import harness_recipe as component_harness_recipe
 from tests.support.policy_recipe import TestPolicyRecipe
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, job_sized_stages, live_objects
+from tests.support.runtime_stubs import (
+    DeclaredFacts,
+    StubInferenceRuntime,
+    StubTrainingComponent,
+    job_sized_stages,
+    live_objects,
+)
 from tests.support.samples import made_task
 from tests.support.threshold_pipeline import ThresholdJobData
 
@@ -222,14 +229,13 @@ def test_status_reports_the_adapter_residency_that_the_runtime_of_the_weights_re
     resident = live_objects(runtime=ResidencyRuntime(residency))
 
     assert serving_status(weights, resident, tmp_path) == {"test_policy": {"adapters": residency}}
-    # A composite holds the block under the name of its weight component.
-    composite = CompositeRecipe(components={"records": Recipe(), "policy": weights})
-    assert serving_status(composite, resident, tmp_path) == {"composite": {"policy": {"adapters": residency}}}
-    # A runtime that reports no residency, and a recipe that trains no weights, add nothing.
+    # A composite holds the block under the name of the weight component.
+    with_harness = replace(resident, harness_facts=DeclaredFacts(name="harness"))
+    composite = CompositeRecipe(components={"weights": weights, "harness": component_harness_recipe()})
+    assert serving_status(composite, with_harness, tmp_path) == {"composite": {"weights": {"adapters": residency}}}
+    # A runtime that reports no residency, and a deployment that trains no weights, add nothing.
     assert serving_status(TestPolicyRecipe(), live_objects(), tmp_path) == {}
     assert serving_status(Recipe(), LiveObjects(runtime=ResidencyRuntime(residency)), tmp_path) == {}
-    no_weights = CompositeRecipe(components={"records": Recipe(), "other": Recipe()})
-    assert serving_status(no_weights, LiveObjects(), tmp_path) == {}
     # A runtime that cannot answer leaves the rest of the status readable.
     failing = live_objects(runtime=ResidencyRuntime(failure=RuntimeError("engines are down")))
     assert serving_status(TestPolicyRecipe(), failing, tmp_path) == {

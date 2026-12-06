@@ -33,7 +33,7 @@ from typing import Any, Literal, cast
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import base_root_of
-from reef.artifact.components import ArtifactLayout
+from reef.artifact.components import ArtifactLayout, ComponentSpec
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.repository import DefaultStart
 from reef.core.config import ConfiguredFactory
@@ -409,6 +409,13 @@ class TrainingBackendFacts(ABC):
         (``reef.artifact.sources.REFERENCE_FILE``), and no weight file. The backend's component starts a
         scenario's first job from a root that holds these files (``TrainingComponent.root_start``).
         """
+
+    def component_spec(self) -> ComponentSpec:
+        """The scenario component that the backend's jobs train, as the facts alone declare it: its files, its
+        kind and its import layout. The default declares none of these; the deployment's live objects add what
+        only they know, such as the kind of the weights that the runtime serves
+        (``reef.control.scenario.live_objects.scenario_components``)."""
+        return ComponentSpec()
 
     @abstractmethod
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:

@@ -23,9 +23,8 @@ from reef.core.model_metadata import ModelMetadata
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding
 from reef.inference.interfaces import InferenceRuntime
-from reef.recipe.base import WEIGHTS_COMPONENT, Recipe, WeightTrainingRecipe, every_check
-from reef.recipe.composite import CompositeRecipe, component_recipes
-from reef.recipe.deployment import harness_recipe
+from reef.recipe.base import WEIGHTS_COMPONENT, Recipe, WeightTrainingRecipe
+from reef.recipe.composite import component_recipes
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.storage.data.store import DataStore
@@ -36,6 +35,7 @@ from reef.train.component import (
     TrainingComponent,
     component_root,
 )
+from reef.train.harness_backend.facts import HARNESS_COMPONENT, HarnessFacts
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 
@@ -169,14 +169,31 @@ def close_runtimes(
     return errors
 
 
-def weight_component_name(recipe: Recipe) -> str | None:
-    """The name of the scenario component whose weights ``recipe`` trains: ``weights`` for a weight recipe, the
-    name of the one weight recipe among a composite's components, and ``None`` for a recipe that trains no weights."""
-    # A composite binds at most one weight component.
-    for component, child in component_recipes(recipe):
-        if isinstance(child, WeightTrainingRecipe):
-            return WEIGHTS_COMPONENT if component is None else component
-    return None
+def weight_component_name(live: LiveObjects) -> str | None:
+    """The name of the scenario component whose weights the deployment trains: ``weights`` when ``live`` holds
+    the facts of a training backend, else ``None``."""
+    return None if live.training_facts is None else WEIGHTS_COMPONENT
+
+
+def harness_component_name(live: LiveObjects) -> str | None:
+    """The name of the deployment's harness component: ``harness`` when ``live`` holds the facts of the harness
+    backend, else ``None``."""
+    return None if live.harness_facts is None else HARNESS_COMPONENT
+
+
+def harness_adapter(live: LiveObjects) -> str | None:
+    """The adapter that the deployment's harness artifacts render for, as ``GET /reef/harness`` serves them: the
+    deployment's ``harness.adapter``; ``None`` for a deployment that evolves no harness.
+
+    Every scenario of the process shares it, so the scenario list names it before a scenario loads.
+    """
+    facts = live.harness_facts
+    return facts.descriptor.name if isinstance(facts, HarnessFacts) else None
+
+
+def refuses_images(live: LiveObjects) -> bool:
+    """Whether the deployment trains weights. Weight training currently supports text only."""
+    return live.training_facts is not None
 
 
 def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
@@ -229,94 +246,113 @@ def check_harness_objects(recipe: Recipe, live: LiveObjects) -> None:
         one.job_settings()
 
 
-def declared_components(recipe: Recipe, scenario: str) -> ScenarioComponents:
-    """The components that every snapshot of ``scenario`` binds, as the configuration of ``recipe`` declares them.
-
-    A recipe other than a composite gives its own declaration (``Recipe.build_components``). A composite gives
-    each child's one declared component under the name that the composite binds the child to; a child that
-    declares no component gives an empty ``ComponentSpec``. Raise ``RecipeConfigError`` for a child of a composite
-    that declares several components.
-    """
-    if not isinstance(recipe, CompositeRecipe):
-        return recipe.build_components(scenario)
-    specs: dict[str, ComponentSpec] = {}
-    for component, child in recipe.components.items():
-        declared = child.build_components(scenario)
-        if len(declared.components) > 1:
-            raise RecipeConfigError(f"component {component!r} serves several components of its own")
-        served = next(iter(declared.components.values()), ComponentSpec())
-        # A recipe's own snapshot check (a recipe serving no component admits its whole snapshot with one) admits
-        # this component here: inside the composite, the component is that recipe's snapshot.
-        checks = every_check(declared.validator, served.validator)
-        specs[component] = served if checks is served.validator else replace(served, validator=checks)
-    return ScenarioComponents(specs)
+def check_recipe_components(recipe: Recipe, live: LiveObjects) -> None:
+    """Check that the deployment declares each component that ``recipe`` trains (``Recipe.trained_component``) and
+    each component that a composite binds: ``weights`` needs a training backend, and ``harness`` a ``harness``
+    section. A recipe that trains no component fits every deployment. Raise ``RecipeConfigError`` otherwise."""
+    declared = scenario_components(live).names
+    for component, child in component_recipes(recipe):
+        if component is not None and component not in declared:
+            raise RecipeConfigError(
+                f"the composite binds the component {component!r}, which the deployment does not declare: it "
+                f"declares {list(declared)}"
+            )
+        trained = child.trained_component
+        if trained is not None and trained not in declared:
+            section = "a training backend" if trained == WEIGHTS_COMPONENT else "a harness section"
+            raise RecipeConfigError(
+                f"{type(child).__name__} trains the {trained} component, which the deployment does not declare: it "
+                f"needs {section}"
+            )
 
 
 @dataclass(frozen=True)
-class RecipeChecks(ComponentChecks):
-    """The admission checks that ``recipe`` declares for each scenario (``declared_components``).
+class DeploymentChecks(ComponentChecks):
+    """The admission checks of the deployment's components (``scenario_components``), the same for each scenario.
 
-    Values: ``recipe`` is the deployment's recipe. A recipe that a scenario mounts declares the same components, with
-    the same checks (``reef.control.scenario.factory.ScenarioFactory.mounted_recipe``), so the checks of the
-    deployment's recipe apply to every scenario. ``validate(scenario, component, artifact)`` runs
-    ``declared_components(recipe, scenario).validate(directory, component)``.
+    Values: ``components`` are the components that the deployment declares. ``validate(scenario, component,
+    directory)`` runs ``components.validate(directory, component)``.
 
     Purpose: the training service gives it to each job worker, which checks every checkpoint with it before it
     stores the checkpoint (``reef.train.service.worker.TrainingJobWorker``).
     """
 
-    recipe: Recipe
+    components: ScenarioComponents
 
     def __post_init__(self) -> None:
-        if not isinstance(self.recipe, Recipe):
-            raise TypeError(f"recipe must be a Recipe, got {type(self.recipe).__name__}")
+        if not isinstance(self.components, ScenarioComponents):
+            raise TypeError(f"components must be ScenarioComponents, got {type(self.components).__name__}")
 
     def validate(self, scenario: str, component: str | None, directory: Path) -> None:
-        declared_components(self.recipe, scenario).validate(directory, component)
+        self.components.validate(directory, component)
 
 
-def scenario_components(recipe: Recipe, live: LiveObjects, scenario: str) -> ScenarioComponents:
-    """The components that every snapshot of ``scenario`` binds in this deployment.
+def deployment_checks(live: LiveObjects) -> DeploymentChecks:
+    """The admission checks of the components that the deployment declares, as the facts of each component's
+    backend declare them (``TrainingBackendFacts.component_spec``): what a process without a runtime, such as the
+    training service, checks a checkpoint with."""
+    return DeploymentChecks(
+        ScenarioComponents({name: facts.component_spec() for name, facts in component_facts(live).items()})
+    )
 
-    The result is what the recipe declares from its configuration (``declared_components``), with the facts of
-    the weight component that only live objects know: its kind is the runtime's ``served_weight_kind``, and its
-    layout is that of the training backend (``TrainingArtifactLayout``): the facts check an import's files, and
-    the training component of ``live`` answers what they leave to the backend's service. A recipe that
-    trains no weights gets its declaration unchanged. Raise ``RecipeConfigError`` when the recipe trains weights
-    and ``live`` has no runtime or no facts of the training backend.
+
+def scenario_components(live: LiveObjects) -> ScenarioComponents:
+    """The components that every snapshot of every scenario binds in this deployment.
+
+    - ``weights``, when ``live`` holds the facts of a training backend: its kind is the runtime's
+      ``served_weight_kind``, and its layout is that of the training backend (``TrainingArtifactLayout``): the
+      facts check an import's files, and the training component of ``live`` answers what they leave to the
+      backend's service.
+    - ``harness``, when ``live`` holds the facts of the harness backend: what the facts declare
+      (``TrainingBackendFacts.component_spec``), the adapter's files and its import layout.
+
+    A deployment with neither binds no component: its scenarios record traffic only. Raise ``RecipeConfigError``
+    when ``live`` holds the facts of a training backend and no runtime.
     """
-    declared = declared_components(recipe, scenario)
-    name = weight_component_name(recipe)
-    if name is None:
-        return declared
-    if live.training_facts is None:
-        raise RecipeConfigError(f"{type(recipe).__name__} requires the facts of its training backend")
-    layout = TrainingArtifactLayout(live.training_facts, live.training_component)
-    if live.runtime is None:
-        raise RecipeConfigError("weight recipes require an independent inference runtime")
-    weights = replace(declared.components[name], kind=live.runtime.served_weight_kind, layout=layout)
-    return ScenarioComponents({**declared.components, name: weights}, declared.validator)
+    specs: dict[str, ComponentSpec] = {}
+    if live.training_facts is not None:
+        if live.runtime is None:
+            raise RecipeConfigError("weight training requires an independent inference runtime")
+        layout = TrainingArtifactLayout(live.training_facts, live.training_component)
+        specs[WEIGHTS_COMPONENT] = replace(
+            live.training_facts.component_spec(), kind=live.runtime.served_weight_kind, layout=layout
+        )
+    if live.harness_facts is not None:
+        specs[HARNESS_COMPONENT] = live.harness_facts.component_spec()
+    return ScenarioComponents(specs)
+
+
+def component_facts(live: LiveObjects) -> dict[str, TrainingBackendFacts]:
+    """The facts of the backend of each component that the deployment declares (``scenario_components``), by the
+    component's name."""
+    facts: dict[str, TrainingBackendFacts] = {}
+    if live.training_facts is not None:
+        facts[WEIGHTS_COMPONENT] = live.training_facts
+    if live.harness_facts is not None:
+        facts[HARNESS_COMPONENT] = live.harness_facts
+    return facts
 
 
 def default_start(recipe: Recipe, live: LiveObjects) -> DefaultStart:
     """The content of a new scenario's root snapshot when no artifact item starts the scenario.
 
-    - A weight recipe starts from what the training backend's facts write from the configuration
-      (``TrainingBackendFacts.default_start``): a base root or a reference to the base model. No training
-      component makes it.
-    - A composite starts from each component's default start under that component's directory. The files of a
-      component go under its name, and each input is named ``<component>.<input>``.
-    - Any other recipe starts from what its configuration gives (``Recipe.default_start``).
-
-    Raise ``RecipeConfigError`` when the recipe trains weights and ``live`` has no facts of the training backend.
+    Each component that the deployment declares starts from the default start of the recipe that trains it, when
+    that recipe has one of its own: a harness recipe's seed tree (``HarnessEvolutionRecipe.default_start``). Any
+    other component starts from what its backend's facts write from the configuration
+    (``TrainingBackendFacts.default_start``): a base root or a reference to the base model for the weights, the
+    empty tree for a harness. A deployment with one component gives that start as it is; one with several gives
+    the files of each component under its name, and each input as ``<component>.<input>``. A deployment with no
+    component starts empty.
     """
-    if isinstance(recipe, WeightTrainingRecipe):
-        if live.training_facts is None:
-            raise RecipeConfigError(f"{type(recipe).__name__} requires the facts of its training backend")
-        return live.training_facts.default_start()
-    if not isinstance(recipe, CompositeRecipe):
-        return recipe.default_start()
-    sources = {component: default_start(child, live) for component, child in recipe.components.items()}
+    recipes = {child.trained_component: child for _, child in component_recipes(recipe)}
+    sources: dict[str, DefaultStart] = {}
+    for component, facts in component_facts(live).items():
+        trainer = recipes.get(component)
+        sources[component] = (
+            trainer.default_start() if isinstance(trainer, HarnessEvolutionRecipe) else facts.default_start()
+        )
+    if len(sources) <= 1:
+        return next(iter(sources.values()), DefaultStart())
     return DefaultStart(
         files={
             f"{component}/{path}": text for component, source in sources.items() for path, text in source.files.items()
@@ -329,21 +365,17 @@ def default_start(recipe: Recipe, live: LiveObjects) -> DefaultStart:
     )
 
 
-def check_root_start(recipe: Recipe, live: LiveObjects, root: ScenarioRoot) -> None:
+def check_root_start(live: LiveObjects, root: ScenarioRoot) -> None:
     """Check that training can start from ``root`` before an item start is registered.
 
-    Each recipe of the deployment (``component_recipes``) has its root checked by the facts of its backend
-    (``TrainingBackendFacts.check_root_start``), which write nothing: ``training_facts`` for a weight recipe and
-    ``harness_facts`` for a harness recipe. A recipe of a composite has its own component's view of the root
-    checked (``component_root``); a recipe on its own has ``root`` checked. Nothing is checked for a recipe that
-    submits no job, and for one whose facts ``live`` does not hold. Raise ``ValueError`` on refusal.
+    The facts of the backend of each component that the deployment declares check that component's view of the
+    root (``TrainingBackendFacts.check_root_start``), and write nothing: the whole root when the deployment has
+    one component, else the component's directory (``component_root``). Raise ``ValueError`` on refusal.
     """
-    for component, child in component_recipes(recipe):
-        view = root if component is None else component_root(root, component)
-        if isinstance(child, WeightTrainingRecipe) and live.training_facts is not None:
-            live.training_facts.check_root_start(view)
-        if isinstance(child, HarnessEvolutionRecipe) and live.harness_facts is not None:
-            live.harness_facts.check_root_start(view)
+    facts = component_facts(live)
+    for component, component_facts_of in facts.items():
+        view = root if len(facts) == 1 else component_root(root, component)
+        component_facts_of.check_root_start(view)
 
 
 def harness_models(
@@ -379,16 +411,14 @@ def harness_models(
     )
 
 
-def harness_served_model(recipe: Recipe, live: LiveObjects, scenario: str, component: str) -> ModelBinding | None:
+def harness_served_model(live: LiveObjects, scenario: str, component: str) -> ModelBinding | None:
     """The model that ``component``'s harness in ``scenario`` calls: a client's layer asks Reef for this model by
     name and dialect (``HarnessModels.served``).
 
-    ``None`` when the recipe evolves no harness in ``component``: a recipe other than a harness recipe, or a
-    composite whose component of that name is none. Raise ``RecipeConfigError`` when ``live`` has no runtime or no
-    harness models.
+    ``None`` when ``component`` is not the deployment's harness component. Raise ``RecipeConfigError`` when
+    ``live`` has no harness models or no runtime.
     """
-    harness = harness_recipe(recipe)
-    if harness is None or harness[0] not in (None, component):
+    if component != harness_component_name(live):
         return None
     if live.harness_models is None:
         raise RecipeConfigError("the deployment's harness models are not built: the deployment has no harness section")
@@ -399,17 +429,22 @@ def harness_served_model(recipe: Recipe, live: LiveObjects, scenario: str, compo
 
 
 __all__ = [
+    "DeploymentChecks",
     "LiveObjects",
-    "RecipeChecks",
     "ServedEndpoint",
     "check_harness_objects",
+    "check_recipe_components",
     "check_recipe_objects",
     "check_root_start",
     "close_runtimes",
-    "declared_components",
+    "component_facts",
     "default_start",
+    "deployment_checks",
+    "harness_adapter",
+    "harness_component_name",
     "harness_models",
     "harness_served_model",
+    "refuses_images",
     "scenario_components",
     "weight_component_name",
 ]

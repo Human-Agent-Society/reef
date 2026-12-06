@@ -16,7 +16,7 @@ from tests.support.samples import data_storage
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.artifact import DefaultStart, InMemoryRepositoryBackend, SnapshotRef
-from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
+from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario import Scenario
 from reef.control.scenario.live_objects import LiveObjects
@@ -256,9 +256,9 @@ class WeightsRecipe(WeightTrainingRecipe):
 
 @dataclass(frozen=True)
 class TextHarnessRecipe(HarnessEvolutionRecipe):
-    """A harness recipe whose component is a tree of text files, with no adapter layout: its trainer submits each
-    job to the deployment's harness component. It takes any report, and a new scenario starts from what the
-    harness component's facts write, as a weight recipe's does. Its stages are ``pipeline_stages``, by default
+    """A harness recipe of a deployment whose harness component is a tree of text files, with no adapter layout
+    (``two_trainer_live``): its trainer submits each job to the deployment's harness component. It takes any
+    report, and a new scenario starts from ``start``. Its stages are ``pipeline_stages``, by default
     ``component_stages()``."""
 
     start: DefaultStart = field(default_factory=DefaultStart, kw_only=True)
@@ -272,9 +272,6 @@ class TextHarnessRecipe(HarnessEvolutionRecipe):
     @property
     def report_type(self) -> None:  # type: ignore[override]
         return None
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        return ScenarioComponents({HARNESS: ComponentSpec(files=TextFileTree())})
 
     def default_start(self) -> DefaultStart:
         return self.start
@@ -319,17 +316,24 @@ def two_trainer_recipe(
     )
 
 
-def two_trainer_live(backends: Mapping[str, StubTrainingComponent]) -> LiveObjects:
+def two_trainer_live(
+    backends: Mapping[str, StubTrainingComponent], *, harness_spec: ComponentSpec | None = None
+) -> LiveObjects:
     """The live objects of a deployment of the two trainer recipe: ``backends[WEIGHTS]`` as the training component
     and ``backends[HARNESS]`` as the harness component, each with its facts (``StubFacts``), and a stub runtime
-    that serves the weights. A component that ``backends`` does not name is left out."""
+    that serves the weights. A component that ``backends`` does not name is left out. The harness facts declare
+    ``harness_spec``, by default a tree of text files."""
     training, harness = backends.get(WEIGHTS), backends.get(HARNESS)
     return LiveObjects(
         runtime=StubInferenceRuntime(),
         training_component=training,
         training_facts=None if training is None else StubFacts(training),
         harness_component=harness,
-        harness_facts=None if harness is None else StubFacts(harness),
+        harness_facts=(
+            None
+            if harness is None
+            else StubFacts(harness, ComponentSpec(files=TextFileTree()) if harness_spec is None else harness_spec)
+        ),
     )
 
 
@@ -447,13 +451,14 @@ def _dispatcher(
     hold_local_cycles: bool = False,
     components: frozenset[str] = frozenset(SERVICE_NAMES),
     live: LiveObjects | None = None,
+    harness_spec: ComponentSpec | None = None,
 ) -> tuple[Dispatcher, dict[str, Any]]:
     """A dispatcher over the two trainer recipe, or over ``recipe`` when one is given, and the training components
     of its deployment by scenario component.
 
     ``backends`` gives the training component of ``WEIGHTS`` and the harness component of ``HARNESS``; each one
     that it leaves out is a ``ComponentJobs``. ``training`` is another way to give the component of ``WEIGHTS``.
-    ``live`` replaces the live objects that ``backends`` give (``two_trainer_live``). The dispatcher's own training
+    ``live`` replaces the live objects that ``backends`` and ``harness_spec`` give (``two_trainer_live``). The dispatcher's own training
     worker runs the jobs of both components from the jobs queue. ``components`` are the services that it runs;
     without ``samples``, only the test makes samples (``make_samples``)."""
     repository = _repository(tmp_path) if backend_factory is None else backend_factory
@@ -464,7 +469,7 @@ def _dispatcher(
     }
     if recipe is None:
         recipe = two_trainer_recipe(auto_only_components=auto_only_components)
-    live = two_trainer_live(built) if live is None else live
+    live = two_trainer_live(built, harness_spec=harness_spec) if live is None else live
     records = tmp_path / "records" if records_dir is None else records_dir
     storage = data_storage(records)
     dispatcher = Dispatcher(

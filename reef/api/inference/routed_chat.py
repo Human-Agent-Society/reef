@@ -13,10 +13,10 @@ from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
 from reef.api.routed_inference import RoutedAttempt, RoutedInference
 from reef.api.streaming import receipt_sse_events, stream_record
+from reef.control.scenario.live_objects import harness_adapter
 from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.core.records_types import ROLLOUT_HEADER
 from reef.inference.interfaces import InferenceStream
-from reef.recipe.deployment import harness_adapter
 from reef.routing.manifest import RoutingAdapter, RoutingRequestError
 
 logger = logging.getLogger(__name__)
@@ -127,7 +127,7 @@ def register_routed_chat(app: web.Application, *, request_handling: RequestHandl
             # Before the upload: a managed deployment already captured its adapter when it admitted this request.
             request.get(ADMITTED_ROUTING, request_handling.routing),
             request_handling.routed,
-            for_codex=harness_adapter(request_handling.dispatcher.recipe) == "codex",
+            for_codex=harness_adapter(request_handling.dispatcher.live) == "codex",
         )
 
     app.router.add_post("/v1/chat/completions", chat)

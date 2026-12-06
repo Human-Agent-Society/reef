@@ -40,6 +40,7 @@ from reef.api.assembly.server import (
     build_dispatcher,
     build_task_files,
     default_served_url,
+    deployment_adapter,
     harness_components,
     load_deployment,
     open_scenario_storage,
@@ -50,12 +51,11 @@ from reef.api.inference.routed import ReplicaRecords, add_replica_routing
 from reef.api.inference.service import ServedModelsCache, add_inference_routes, deployment_replica
 from reef.api.web import service_application
 from reef.config.settings import ServiceSettings
-from reef.control.scenario.live_objects import RecipeChecks, ServedEndpoint, close_runtimes
+from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, deployment_checks, harness_adapter
 from reef.control.workers.serving import ServingWorker
 from reef.execution.workers import SERVICE_NAMES
 from reef.observability import build_record_observer
 from reef.recipe.composite import CompositeRecipe
-from reef.recipe.deployment import harness_adapter
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
@@ -112,7 +112,7 @@ class InferenceApp(ServiceApp):
                 runtime,
                 upstream_api_key=settings.upstream_api_key,
                 inference_timeout_s=settings.inference_timeout_s,
-                for_codex=harness_adapter(recipe) == "codex",
+                for_codex=deployment_adapter(settings, recipe) == "codex",
                 connection_limit=settings.inference_connection_limit,
             ),
         )
@@ -177,7 +177,7 @@ class HarnessApp(ServiceApp):
 
     def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
         dispatcher = build_dispatcher(settings, environ=environ, components=frozenset({"harness"}))
-        if harness_adapter(dispatcher.recipe) is None:
+        if harness_adapter(dispatcher.live) is None:
             dispatcher.close()
             raise ValueError(f"recipe {settings.recipe!r} evolves no harness, so it has no harness service")
         return create_harness_app(
@@ -268,7 +268,7 @@ class TrainingApp(ServiceApp):
                     coordination.work_queue,
                     data_store,
                     backends,
-                    checks=RecipeChecks(recipe),
+                    checks=deployment_checks(live),
                     worker_id=instance_id(f"training-{component.name}"),
                     local_artifact_dir=local_artifact_dir,
                     slots=settings.training_max_jobs,

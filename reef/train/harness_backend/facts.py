@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Self
 
 from reef.artifact.artifact import Artifact
-from reef.artifact.components import TextFileTree
+from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.repository import DefaultStart
 from reef.core.errors import ConfigError
@@ -20,6 +20,7 @@ from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError
+from reef.harness.sync import HarnessFiles, HarnessLayout
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.storage.data.job_data import JobDataKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
@@ -91,6 +92,13 @@ class HarnessFacts(TrainingBackendFacts):
 
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
         return None
+
+    def component_spec(self) -> ComponentSpec:
+        """The harness component: the adapter's files of a tree (``HarnessFiles``), of kind ``harness_plugin``, and
+        an import that is a valid tree of the adapter (``HarnessLayout``)."""
+        return ComponentSpec(
+            files=HarnessFiles(self.descriptor), kind="harness_plugin", layout=HarnessLayout(self.descriptor)
+        )
 
     def check_tree(self, tree: HarnessTree) -> None:
         """Raise ``ValueError`` for a tree that fails validation for the deployment's adapter."""

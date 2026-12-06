@@ -143,7 +143,7 @@ class TrainingStatus:
         result is empty for a recipe that trains no weights and for a runtime that reports no residency. A
         runtime that raises gives ``{"error": text}``.
         """
-        component = weight_component_name(self.recipe)
+        component = weight_component_name(self.live)
         runtime = self.live.runtime
         if component is None or runtime is None:
             return {}

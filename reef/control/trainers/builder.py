@@ -36,7 +36,8 @@ class TrainerSpec:
     Values from the recipe: ``name`` is the recipe's name, for error messages. ``stages`` is the pipeline's stage
     classes and their configs. ``report_type`` is the report contract, or None for any report. ``training_mode`` is
     ``auto`` or ``manual``. ``job_parameters`` is the parameters of each job by the kind of its samples; None gives
-    every kind empty parameters.
+    every kind empty parameters. ``component`` is the scenario component that the recipe trains
+    (``Recipe.trained_component``), None for a recipe that trains none.
 
     Live objects from their holder: ``job_component`` runs the trainer's jobs; None is a trainer that only reads
     records. ``data_store`` keeps the data directory of each job; None keeps them in a temporary directory
@@ -51,6 +52,7 @@ class TrainerSpec:
     report_type: type[Report] | None = None
     training_mode: str = "auto"
     job_parameters: Mapping[SampleKind, Mapping[str, Any]] | None = None
+    component: str | None = None
     job_component: TrainingComponent | None = None
     data_store: DataStore | None = None
 
@@ -137,6 +139,17 @@ def build_trainer(
     )
 
 
+def trainer_component(trained: str | None, components: ScenarioComponents) -> str:
+    """The component that the one trainer of a recipe that is no composite binds in a scenario that serves
+    ``components``: the component that the recipe trains (``trained``) when the scenario serves it, else the one
+    component of a scenario that serves one, else the records component (``RECORDS_COMPONENT``)."""
+    if trained is not None and trained in components.names:
+        return trained
+    if components.single and components.names:
+        return components.names[0]
+    return RECORDS_COMPONENT
+
+
 def build_trainers(
     specs: TrainerSpec | ComponentTrainerSpecs,
     scenario: str,
@@ -191,12 +204,7 @@ def build_trainers(
             trainer.admit_reports_of(specs.report_type)
             trainers.append(ComponentTrainer(component, trainer))
         return tuple(trainers)
-    if len(components.names) > 1:
-        raise ValueError(
-            f"recipe {specs.name!r} serves components {list(components.names)}: only a composite recipe binds "
-            "one trainer per component"
-        )
-    component = components.names[0] if components.names else RECORDS_COMPONENT
+    component = trainer_component(specs.component, components)
     trainer = build_trainer(
         specs,
         scenario,
@@ -206,6 +214,10 @@ def build_trainers(
         task_storage=task_storage,
         artifacts=None if artifacts is None else ComponentArtifacts(artifacts, component),
         samples=None if samples is None else samples.for_trainer(""),
-        root=root,
+        root=(
+            root
+            if root is None or components.single or component not in components.names
+            else component_root(root, component)
+        ),
     )
     return (ComponentTrainer(component, trainer),)

@@ -39,9 +39,9 @@ from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
+from reef.control.scenario.live_objects import harness_adapter
 from reef.inference.interfaces import InferenceHandler
 from reef.recipe import Recipe
-from reef.recipe.deployment import harness_adapter
 from reef.routing.manifest import RoutingAdapter, RoutingRequestError, RoutingSnapshot, check_policy_change
 from reef.routing.preview import PreviewSettings, RoutingPreviewClient
 from reef.storage.scenario.records import RecordRetention
@@ -375,7 +375,7 @@ def create_app(
                     dispatcher.live.runtime,
                     upstream_api_key=upstream_api_key,
                     inference_timeout_s=inference_timeout_s,
-                    for_codex=harness_adapter(dispatcher.recipe) == "codex",
+                    for_codex=harness_adapter(dispatcher.live) == "codex",
                     inference_handler=inference_handler,
                     connection_limit=inference_connection_limit,
                 )

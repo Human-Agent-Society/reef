@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,6 @@ from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingCompon
 from tests.support.serving import wait_for_serving
 
 from reef.artifact import Artifact, DefaultStart, DirectorySource, InMemoryRepositoryBackend
-from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.factory import ItemStart
 from reef.control.scenario.registry import InstanceState
@@ -20,15 +20,14 @@ from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginReference
 from reef.core.snapshot import ItemIdentity, RootSource
 from reef.harness.adapters import get_adapter
-from reef.harness.sync import HARNESS_COMPONENT, HarnessFiles
-from reef.recipe import CompositeRecipe, Recipe, RecipeConfigError
-from reef.recipe.harness import HarnessLayout
+from reef.recipe import Recipe, RecipeConfigError
 from reef.recipe.stages import PipelineSettings
 from reef.samples import NoSamples
 from reef.storage.scenario.commits import SCENARIO_METADATA_KEY
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingComponent
+from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.jobs import NoJobData
 
 
@@ -552,23 +551,6 @@ class _NoArtifactStarts(_RootImportingComponent):
         return self.base_start
 
 
-class ItemTreeRecipe(Recipe):
-    """A recipe with Recipe's fields that serves an importable pi harness and runs no training jobs.
-
-    Scenario creation tests use its fixed default tree and harness layout as a composite's second component.
-    """
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        descriptor = get_adapter("pi")
-        harness = ComponentSpec(
-            files=HarnessFiles(descriptor), kind="harness_plugin", layout=HarnessLayout(descriptor)
-        )
-        return ScenarioComponents({HARNESS_COMPONENT: harness})
-
-    def default_start(self) -> DefaultStart:
-        return DefaultStart(files={"rules.md": "default rules"})
-
-
 @pytest.mark.unit
 @pytest.mark.parametrize("component", ["weights", "harness"])
 @pytest.mark.parametrize("accepts_item", [False, True])
@@ -576,8 +558,12 @@ def test_composite_item_roots_are_checked_before_registration(
     tmp_path: Path, component: str, accepts_item: bool
 ) -> None:
     training = _RootImportingComponent("base-model") if accepts_item else _NoArtifactStarts("base-model")
-    live = live_objects(training, StubInferenceRuntime(shared_by_training_scenarios=True))
-    recipe = CompositeRecipe(components={"weights": TestPolicyRecipe(), "harness": ItemTreeRecipe()})
+    # The deployment declares a pi harness beside the weights, which no job trains.
+    live = replace(
+        live_objects(training, StubInferenceRuntime(shared_by_training_scenarios=True)),
+        harness_facts=HarnessFacts(get_adapter("pi")),
+    )
+    recipe = TestPolicyRecipe()
     backend_factory = InMemoryRepositoryBackend.factory()
     directory = tmp_path / "item"
     directory.mkdir()

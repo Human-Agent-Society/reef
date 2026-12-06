@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Self
 
 from reef.artifact.artifact import Artifact, ArtifactValidator
-from reef.artifact.components import AcceptAnyArtifact, ComponentSpec, ScenarioComponents
+from reef.artifact.components import AcceptAnyArtifact
 from reef.artifact.repository import DefaultStart
 from reef.core.activation import ActivationRule
 from reef.core.config import Settings
@@ -66,11 +66,17 @@ class Recipe:
     for what a report becomes, and, in ``WeightTrainingRecipe`` and ``HarnessEvolutionRecipe``, ``algorithm`` for
     how a job trains and ``evaluation`` for the decision on each version that training makes. :attr:`jobs`, the
     data of one job, belongs to the samples and has a default. :attr:`report_type` and
-    :meth:`pipeline_spec` read them. A subclass also overrides :meth:`build_components` and :meth:`default_start`.
+    :meth:`pipeline_spec` read them. :attr:`trained_component` names the scenario component that the recipe
+    trains, which the deployment declares (``reef.control.scenario.live_objects.scenario_components``). A subclass
+    may override :meth:`default_start`.
     It declares its settings as ``config_field`` fields, and its config sections with the class attributes
     ``config_sections``, ``refused_sections`` and ``section_defaults``. The deployment's ``activation`` section
     gives :meth:`activation_rule`.
     """
+
+    trained_component: ClassVar[str | None] = None
+    """The name of the scenario component that the recipe's jobs train: ``weights`` for a weight recipe,
+    ``harness`` for a harness recipe, None for a recipe that trains none. The deployment declares the component."""
 
     report: ClassVar[type[Report] | None] = None
     """Control: the type of the reports that the recipe accepts, or None to check only the score and the references
@@ -166,20 +172,6 @@ class Recipe:
         """
         return type(self).report if self.configured_report is None else self.configured_report
 
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        """The components that every snapshot of the named scenario binds, as the recipe's configuration declares
-        them.
-
-        Each ``ComponentSpec`` gives the component's kind, the admission check
-        run before an artifact of it is stored, its import layout and the
-        files a client pulls. The default declares none: the scenario records
-        traffic only. Most recipes ignore ``scenario``. The value is a function
-        of the recipe's configuration fields alone; the deployment's components are
-        ``reef.control.scenario.live_objects.scenario_components``, which adds the facts that live objects know.
-        A recipe that is not a ``CompositeRecipe`` has one trainer, so it declares at most one component.
-        """
-        return ScenarioComponents()
-
     def default_start(self) -> DefaultStart:
         """The content of a new scenario's root snapshot when no artifact item starts the scenario, as the recipe's
         configuration gives it; empty by default. The deployment's default start is
@@ -246,6 +238,7 @@ class WeightTrainingRecipe(Recipe):
     algorithm_options: Mapping[str, object] = reader_field(AlgorithmOptionsReader(), default_factory=dict)
 
     jobs: ClassVar[type[Jobs]] = DistillJobData
+    trained_component: ClassVar[str | None] = WEIGHTS_COMPONENT
     """The data of one job: the samples as they come, unless the recipe names another class (``Recipe.jobs``)."""
 
     trains_task_jobs: ClassVar[bool] = False
@@ -379,8 +372,3 @@ class WeightTrainingRecipe(Recipe):
             )
             for kind, values in parameters.items()
         }
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        """One component, ``weights``. Its kind and its layout are not configuration yet: the runtime and the
-        training component give them (``reef.control.scenario.live_objects.scenario_components``)."""
-        return ScenarioComponents({WEIGHTS_COMPONENT: ComponentSpec()})

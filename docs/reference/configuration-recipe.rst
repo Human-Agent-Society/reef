@@ -64,12 +64,14 @@ For backend job parameters see `Job parameters <../developer-guide/write-a-recip
 Composite recipes
 -----------------
 
-Use ``reef.recipe.composite:CompositeRecipe`` for two or more components in one scenario.
-Each entry in ``recipe.config.components`` needs an ``implementation`` and ``config``.
-Put its ``pipeline`` inside that component's config, and its ``report`` beside its ``implementation``.
+The deployment declares the components of a scenario: ``weights`` when it has a training backend, and ``harness``
+when it has a ``harness`` section. Use ``reef.recipe.composite:CompositeRecipe`` to train both in one scenario.
+Each entry in ``recipe.config.components`` is named after its component and needs an ``implementation`` and
+``config``: a weight recipe under ``weights``, a harness recipe under ``harness``, or the record-only ``recipe``,
+whose trainer only reads records. Put its ``pipeline`` inside that component's config, and its ``report`` beside
+its ``implementation``.
 
-All components share a model and training mode. At most one can train weights and one can evolve a harness.
-Set ``training.backend`` if a component trains weights. Otherwise set ``inference.upstream-model`` and omit ``training``.
+All components share a model and training mode.
 
 The ``activation`` section
 --------------------------

@@ -25,7 +25,7 @@ import subprocess
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 
@@ -38,20 +38,19 @@ from tests.support.runtime_stubs import VERSION_FILE, StubFacts, StubInferenceRu
 from tests.support.samples import data_storage
 
 from reef.artifact import Artifact, ArtifactValidator, GitLFSRepositoryBackend, RepositoryBackendFactory
-from reef.artifact.components import ComponentSpec, ScenarioComponents
+from reef.artifact.components import ComponentSpec
 from reef.artifact.sources import REFERENCE_FILE, DirectorySource, HuggingFaceRevision
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_import, harness_manifest, harness_step_records, step_progress
 from reef.control.operations.scenario_files import artifact_directory
 from reef.control.scenario.factory import ItemStart
-from reef.control.scenario.live_objects import LiveObjects, RecipeChecks
+from reef.control.scenario.live_objects import LiveObjects, deployment_checks
 from reef.control.workers.scenario_deletes import DELETES_QUEUE
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.snapshot import ItemIdentity
 from reef.execution.workers import SERVICE_NAMES
 from reef.harness.tree import TreePatch
 from reef.recipe import Recipe
-from reef.recipe.base import WEIGHTS_COMPONENT
 from reef.recipe.composite import CompositeRecipe
 from reef.samples.service.worker import SAMPLES_QUEUE
 from reef.storage.sql.coordination.store import open_coordination
@@ -107,16 +106,6 @@ class SentinelCheck(ArtifactValidator):
         self.directories.append(directory)
         if any(REFUSED in path.read_bytes() for path in directory.rglob("*") if path.is_file()):
             raise ValueError("the check refused the weights")
-
-
-@dataclass(frozen=True)
-class CheckedPolicyRecipe(TestPolicyRecipe):
-    """The policy recipe whose weights ``check`` admits."""
-
-    check: SentinelCheck = field(default_factory=SentinelCheck, compare=False)
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        return ScenarioComponents({WEIGHTS_COMPONENT: ComponentSpec(validator=self.check)})
 
 
 class PinnedWeights(DirectorySource):
@@ -233,7 +222,7 @@ def split(
                 coordination.work_queue,
                 control.job_directory_store,
                 training_backends,
-                checks=RecipeChecks(recipe),
+                checks=deployment_checks(live),
                 worker_id=f"split-training-jobs-{component.name}",
                 local_artifact_dir=tmp_path / "training" / "staged",
                 poll_seconds=0.02,
@@ -340,8 +329,12 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
     directory would be one that control fetched; after each operation, none is there. A refusal still refuses: a
     refused checkpoint fails its job, and a refused import raises the check's ``ValueError``, as before."""
     component = SentinelWeights(tmp_path / "training" / "checkpoints")
-    live = LiveObjects(runtime=StubInferenceRuntime(), training_facts=StubFacts(component))
-    recipe = CheckedPolicyRecipe(max_artifact_lag=4)
+    # The facts of the training backend declare the weights that ``check`` admits.
+    check = SentinelCheck()
+    live = LiveObjects(
+        runtime=StubInferenceRuntime(), training_facts=StubFacts(component, ComponentSpec(validator=check))
+    )
+    recipe = TestPolicyRecipe(max_artifact_lag=4)
     control_directory = tmp_path / "control"
     done: list[str] = []
 
@@ -359,7 +352,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         assert trained != root
         after_training = scenario.commit_number
         # The check read the checkpoint in the training service's own directory.
-        assert [path.is_relative_to(tmp_path / "training") for path in recipe.check.directories] == [True]
+        assert [path.is_relative_to(tmp_path / "training") for path in check.directories] == [True]
         checked("a training commit")
 
         component.marker = REFUSED
@@ -387,7 +380,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
             directory=control_directory / "import-work",
         )
         # Control checked what it stored: the reference, in its own import directory.
-        assert recipe.check.directories[-1] == control_directory / "import-work"
+        assert check.directories[-1] == control_directory / "import-work"
         checked("an import")
         with pytest.raises(ValueError, match="the check refused the weights"):
             control.import_artifact(
@@ -399,7 +392,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
             )
         checked("a refused import")
 
-        checks = len(recipe.check.directories)
+        checks = len(check.directories)
         control.serving.activate("math", imported.artifact_id)
         checked("activate the import")
         control.serving.activate("math", root)
@@ -407,7 +400,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         assert control.serving.restore("math", after_training) == {"weights": trained}
         checked("restore")
         # A selection checks nothing: each artifact was admitted when it was stored.
-        assert len(recipe.check.directories) == checks
+        assert len(check.directories) == checks
         # The facts' start check of a train-from reads only the files that the facts name, and the stub's none.
         control.train_from("math", trained)
         checked("train from an earlier commit")

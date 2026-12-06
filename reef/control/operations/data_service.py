@@ -20,9 +20,9 @@ from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data import MAX_ITEMS_PER_CREATE, DataAccess, DataStoreUnavailableError
 from reef.control.operations.data_transfer import ArchiveWriters, run_export, run_import
+from reef.control.scenario.live_objects import harness_adapter
 from reef.core.messages import Message
 from reef.execution.workers import QueueWorker
-from reef.recipe.deployment import harness_adapter
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkQueue
 from reef.storage.data.artifact_items import artifact_item
 from reef.storage.data.queue import (
@@ -67,7 +67,7 @@ def copy_scenario_artifacts(dispatcher: Dispatcher, scenario: str) -> int:
             # has no kind.
             declared = components.components.get(row["component"])
             kind = None if declared is None else declared.kind
-            missing.append(artifact_item(scenario, row, kind, uri, harness_adapter(dispatcher.recipe)))
+            missing.append(artifact_item(scenario, row, kind, uri, harness_adapter(dispatcher.live)))
     for start in range(0, len(missing), MAX_ITEMS_PER_CREATE):
         store.create(owner, missing[start : start + MAX_ITEMS_PER_CREATE])
     return len(missing)

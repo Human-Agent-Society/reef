@@ -5,11 +5,10 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, TextHarnessRecipe, WeightsJobComponent
+from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, WeightsJobComponent
 from tests.support.component_trainers import _dispatcher as two_trainer_dispatcher
 from tests.support.component_trainers import _records
 from tests.support.component_trainers import _scenario as two_trainer_scenario
@@ -18,25 +17,20 @@ from tests.support.component_trainers import (
     component_files,
     component_id,
     finish_job,
-    seeded_start,
-    two_trainer_recipe,
     wait_for_job_check,
 )
-from tests.support.harness_jobs import TEST_METHOD
 from tests.support.runtime_stubs import StubInferenceRuntime
 from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving
 
-from reef.artifact.components import ArtifactLayout, ComponentSpec, ScenarioComponents, TextFileTree
+from reef.artifact.components import ArtifactLayout, ComponentSpec, TextFileTree
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.sources import REFERENCE_FILE, DirectorySource, HuggingFaceRevision
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario import Scenario
 from reef.control.training_errors import local_error_source
 from reef.core.errors import CommitPendingError, ReefError, TrainingStartRefusedError
-from reef.evaluation.harness import EvaluationSettings
 from reef.recipe import CompositeRecipe
-from reef.train.harness_backend.settings import EvolutionSettings
 
 
 class RefusingImports(WeightsJobComponent):
@@ -47,14 +41,19 @@ class RefusingImports(WeightsJobComponent):
 
 
 def _dispatcher(
-    tmp_path: Path, recipe: CompositeRecipe | None = None, backends: Mapping[str, ComponentJobs] | None = None
+    tmp_path: Path,
+    recipe: CompositeRecipe | None = None,
+    backends: Mapping[str, ComponentJobs] | None = None,
+    harness_spec: ComponentSpec | None = None,
 ) -> Dispatcher:
     """A dispatcher over the two trainer recipe, or over ``recipe``, whose weights load into a stub runtime; the
-    inference worker serves each selection. ``backends`` replace the components' ``ComponentJobs``."""
+    inference worker serves each selection. ``backends`` replace the components' ``ComponentJobs``, and
+    ``harness_spec`` is the deployment's harness component."""
     dispatcher, _ = two_trainer_dispatcher(
         tmp_path,
         recipe=recipe,
         backends=backends,
+        harness_spec=harness_spec,
         # Loading a scenario wakes its workers: held, they leave every step to the test.
         hold_local_cycles=True,
     )
@@ -304,22 +303,9 @@ class HarnessText(ArtifactLayout):
             raise ValueError(f"a harness artifact holds only {HARNESS}.txt")
 
 
-@dataclass(frozen=True)
-class _ImportingHarnessRecipe(TextHarnessRecipe):
-    """The text harness recipe whose component takes imports in the layout ``HarnessText``."""
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        return ScenarioComponents({HARNESS: ComponentSpec(files=TextFileTree(), layout=HarnessText())})
-
-
-def importing_recipe() -> CompositeRecipe:
-    """The two trainer recipe whose harness takes imports; its weights take none."""
-    harness = _ImportingHarnessRecipe(
-        evolution=EvolutionSettings(method=TEST_METHOD),
-        evaluation_settings=EvaluationSettings(policy="none"),
-        start=seeded_start(HARNESS),
-    )
-    return two_trainer_recipe(harness=harness)
+#: The harness component of a deployment whose harness takes imports in the layout ``HarnessText``; its weights
+#: take none.
+IMPORTING_HARNESS = ComponentSpec(files=TextFileTree(), layout=HarnessText())
 
 
 class PinnedSource(DirectorySource):
@@ -332,7 +318,7 @@ class PinnedSource(DirectorySource):
 
 @pytest.mark.unit
 def test_a_component_whose_readers_resolve_no_reference_imports_a_copy(tmp_path: Path) -> None:
-    dispatcher = _dispatcher(tmp_path, importing_recipe())
+    dispatcher = _dispatcher(tmp_path, harness_spec=IMPORTING_HARNESS)
     imported_dir = tmp_path / "imported"
     imported_dir.mkdir()
     (imported_dir / f"{HARNESS}.txt").write_text("harness imported", encoding="utf-8")
@@ -355,7 +341,7 @@ def test_a_component_whose_readers_resolve_no_reference_imports_a_copy(tmp_path:
 
 @pytest.mark.unit
 def test_an_import_binds_one_component_on_the_active_selection_and_activates_nothing(tmp_path: Path) -> None:
-    dispatcher = _dispatcher(tmp_path, importing_recipe())
+    dispatcher = _dispatcher(tmp_path, harness_spec=IMPORTING_HARNESS)
     imported_dir = tmp_path / "imported"
     imported_dir.mkdir()
     (imported_dir / f"{HARNESS}.txt").write_text("harness imported", encoding="utf-8")

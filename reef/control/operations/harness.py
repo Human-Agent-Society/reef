@@ -91,7 +91,6 @@ def harness_manifest(
     if form == "client" and service_url is not None and root is not None:
         descriptor = harness_descriptor(scenario)
         served = harness_served_model(
-            dispatcher.recipe,
             dispatcher.live,
             scenario.name,
             str(scenario.components.files_component),

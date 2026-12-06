@@ -22,6 +22,7 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
 from tests.support.runtime_stubs import (
     VERSION_FILE,
+    DeclaredFacts,
     StubFacts,
     StubInferenceRuntime,
     StubTrainingComponent,
@@ -46,7 +47,12 @@ from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.scenario_files import artifact_directory
-from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects, scenario_components
+from reef.control.scenario.live_objects import (
+    LiveObjects,
+    check_recipe_components,
+    check_recipe_objects,
+    scenario_components,
+)
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.workers.data_sync import DataSyncWorker
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
@@ -228,9 +234,10 @@ def test_the_training_service_keeps_composite_harness_evaluation_on_the_served_e
     # The training service builds the harness training component from the recipe's settings, after the live
     # objects have the served endpoint.
     harness = load_recipe(HarnessEvolutionRecipe, evolution_config(state_dir=str(tmp_path / "harness")), {})
+    # The deployment also declares weights, which no job trains: each component keeps its own directory.
     deployment = (
-        CompositeRecipe(components={"harness": harness, "records": Recipe()}),
-        LiveObjects(runtime=runtime()),
+        CompositeRecipe(components={"harness": harness, "weights": Recipe()}),
+        LiveObjects(runtime=runtime(), training_facts=DeclaredFacts(name="weights")),
     )
     monkeypatch.setattr(assembly, "_load_deployment", lambda selected, settings, environ, runs_training: deployment)
     bindings = []
@@ -570,13 +577,13 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
     with pytest.raises(RecipeConfigError, match=r"SAORecipe cannot train on the tinker training backend"):
         assembly.load_deployment(weight_settings(tmp_path, training, inference), {}, runs_training=False)
     deployment = weight_settings(tmp_path, training, inference, recipe="recipes.tttd.recipe:TTTDRecipe")
-    recipe, live = assembly.load_deployment(deployment, {}, runs_training=False)
+    _, live = assembly.load_deployment(deployment, {}, runs_training=False)
     try:
         assert built == [] and live.training_component is None
         assert isinstance(live.training_facts, TinkerFacts)
         # Tinker's snapshots hold no weight files, so the engines load what the deployment's weights plugin fetches.
         assert isinstance(live.runtime, AdapterServingRuntime)
-        weights = scenario_components(recipe, live, "math").components["weights"]
+        weights = scenario_components(live).components["weights"]
         assert weights.loaded and isinstance(weights.layout, TrainingArtifactLayout)
         assert not weights.layout.resolves_references
         # The facts refuse files that are no Tinker artifact; nothing here asks the training service.
@@ -598,14 +605,15 @@ def test_live_objects_hold_the_facts_of_the_training_backend_with_or_without_its
     with pytest.raises(TypeError, match="training_facts"):
         LiveObjects(training_facts=StubTrainingComponent())
     recipe = TestPolicyRecipe()
-    with pytest.raises(RecipeConfigError, match="requires the facts of its training backend"):
-        scenario_components(recipe, LiveObjects(runtime=runtime()), "math")
+    # A deployment without the facts of a training backend declares no weights, which a weight recipe trains.
+    with pytest.raises(RecipeConfigError, match="trains the weights component, which the deployment does not declare"):
+        check_recipe_components(recipe, LiveObjects(runtime=runtime()))
     with pytest.raises(RecipeConfigError, match="inference runtime"):
-        scenario_components(recipe, LiveObjects(training_facts=LocalFacts()), "math")
+        scenario_components(LiveObjects(training_facts=LocalFacts()))
     with pytest.raises(RecipeConfigError, match="inference runtime"):
         check_recipe_objects(recipe, LiveObjects(training_facts=LocalFacts()))
-    from_facts = scenario_components(recipe, LiveObjects(runtime=runtime(), training_facts=LocalFacts()), "math")
-    from_component = scenario_components(recipe, live_objects(), "math")
+    from_facts = scenario_components(LiveObjects(runtime=runtime(), training_facts=LocalFacts()))
+    from_component = scenario_components(live_objects())
     assert from_facts.loaded_component == from_component.loaded_component == "weights"
     assert from_facts.components["weights"].kind == from_component.components["weights"].kind
     # Full weights resolve a reference in both.

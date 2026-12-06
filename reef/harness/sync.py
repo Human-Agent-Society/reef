@@ -47,16 +47,37 @@ from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 
 from reef.artifact.artifact import Artifact
-from reef.artifact.components import FileTree, TextFileTree
+from reef.artifact.components import ArtifactLayout, FileTree, TextFileTree
+from reef.artifact.files import ArtifactFiles
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.adapters.parts import Format, TreeLayout
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree import HarnessTree, render_tree, validate_tree
 
 #: The component name of a harness evolution recipe's harness.
 HARNESS_COMPONENT = "harness"
 #: The text a client puts its Reef token in place of, in the files and variables ``layer_install`` makes.
 TOKEN_PLACEHOLDER = "REEF_TOKEN_PLACEHOLDER"
+
+
+@dataclass(frozen=True)
+class HarnessLayout(ArtifactLayout):
+    """The layout of a harness artifact for the adapter ``descriptor``, which an import must meet (RFC #980).
+
+    A directory meets it when its files, read as UTF-8 text, form a
+    ``HarnessTree`` that passes ``validate_tree`` for ``descriptor``: the
+    files a snapshot of the harness component stores.
+    Purpose: the harness facts declare it on the harness component (``HarnessFacts.component_spec``); the
+    committer checks an imported harness with it.
+    """
+
+    descriptor: AdapterDescriptor
+
+    def check(self, files: ArtifactFiles) -> None:
+        tree = HarnessTree({relative: files.read_bytes(relative).decode("utf-8") for relative in files.paths()})
+        validation = validate_tree(tree, self.descriptor)
+        if not validation.passed:
+            raise ValueError(f"the harness tree fails validation: {validation.message()}")
 
 
 @dataclass(frozen=True)
@@ -266,6 +287,7 @@ __all__ = [
     "HARNESS_COMPONENT",
     "TOKEN_PLACEHOLDER",
     "HarnessFiles",
+    "HarnessLayout",
     "ImportedTree",
     "LayerInstall",
     "TreeMerge",

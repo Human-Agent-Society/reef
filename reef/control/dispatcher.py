@@ -23,7 +23,14 @@ from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.committer import ComponentArtifact
 from reef.control.scenario.factory import ItemStart, RecipeLoader
-from reef.control.scenario.live_objects import LiveObjects, RecipeChecks, check_recipe_objects, close_runtimes
+from reef.control.scenario.live_objects import (
+    LiveObjects,
+    check_recipe_components,
+    check_recipe_objects,
+    close_runtimes,
+    deployment_checks,
+    refuses_images,
+)
 from reef.control.scenario.registry import CommitFollower, InstanceState, ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
@@ -50,7 +57,6 @@ from reef.core.values import deep_merge
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.recipe.base import Recipe
-from reef.recipe.deployment import refuses_images
 from reef.samples.service import SamplesWorker, request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
@@ -218,6 +224,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         #: The store of the job data directories of the training jobs.
         live = LiveObjects() if live is None else live
         check_recipe_objects(recipe, live)
+        check_recipe_components(recipe, live)
         data_store = live.data_store
         self.job_directory_store: DataStore = (
             MemoryDataStore(LocalTaskFileStore()) if data_store is None else data_store
@@ -233,7 +240,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                         self.queue,
                         self.job_directory_store,
                         backend_factory,
-                        checks=RecipeChecks(recipe),
+                        checks=deployment_checks(live),
                         worker_id=instance_id(f"training-{component.name}"),
                         local_artifact_dir=local_artifact_dir,
                         slots=training_max_jobs,
@@ -869,7 +876,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
     def check_record_images(self, items: Sequence[AgentRecord]) -> None:
         """Raise ``ValueError`` for an inference record that holds an image (``has_image_content``) when the
         deployment refuses image content (``reef.recipe.deployment.refuses_images``), before any record is stored."""
-        if not refuses_images(self.recipe):
+        if not refuses_images(self.live):
             return
         for item in items:
             if item.request_type is RequestType.INFERENCE and has_image_content(item.payload):

@@ -8,7 +8,7 @@ so no recipe class answers for another recipe. The questions that also need a li
 
 from __future__ import annotations
 
-from reef.recipe.base import Recipe, WeightTrainingRecipe
+from reef.recipe.base import Recipe
 from reef.recipe.composite import component_recipes
 from reef.recipe.harness import HarnessEvolutionRecipe
 
@@ -25,20 +25,4 @@ def harness_recipe(recipe: Recipe) -> tuple[str | None, HarnessEvolutionRecipe] 
     return None
 
 
-def harness_adapter(recipe: Recipe) -> str | None:
-    """The adapter that the deployment's harness artifacts render for, as ``GET /reef/harness`` serves them: the
-    ``harness.adapter`` of the deployment, which its harness recipe reads; ``None`` for a deployment that evolves no
-    harness.
-
-    Every scenario of the process shares it, so the scenario list names it before a scenario loads.
-    """
-    harness = harness_recipe(recipe)
-    return None if harness is None else harness[1].adapter
-
-
-def refuses_images(recipe: Recipe) -> bool:
-    """Whether any deployment component trains weights. Weight training currently supports text only."""
-    return any(isinstance(child, WeightTrainingRecipe) for _, child in component_recipes(recipe))
-
-
-__all__ = ["harness_adapter", "harness_recipe", "refuses_images"]
+__all__ = ["harness_recipe"]

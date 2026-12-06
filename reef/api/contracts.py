@@ -123,7 +123,7 @@ SERVICES: tuple[ServiceContract, ...] = (
             "scenario storage: appends records",
             "artifact repository: stages snapshots in ``storage.artifact-cache-dir``",
         ),
-        recipe="The artifact components (``Recipe.build_components``): what a version holds and how to load it.",
+        recipe="The artifact components (``reef.control.scenario.live_objects.scenario_components``): what a version holds and how to load it.",
         lease="No control lease. One replica holds the ``inference-owner`` item and starts the engines.",
         scaling=(
             "Any number of replicas answer requests. One of them owns the engines; when it stops, another replica "

@@ -21,9 +21,10 @@ from reef.artifact import (
     GitLFSRepositoryBackendFactory,
     InMemoryRepositoryBackend,
 )
+from reef.artifact.components import ScenarioComponents
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.admission import ScenarioLimits
-from reef.control.scenario.live_objects import LiveObjects, RecipeChecks
+from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.workers.scenario_deletes import DELETES_QUEUE, request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
@@ -352,7 +353,7 @@ def test_the_records_that_an_orphan_job_stores_while_its_scenario_is_deleted_do_
         value.queue,
         value.job_directory_store,
         factory,
-        checks=RecipeChecks(Recipe()),
+        checks=DeploymentChecks(ScenarioComponents()),
         worker_id="training-1",
     )
     try:

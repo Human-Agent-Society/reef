@@ -79,7 +79,7 @@ Starts the engines for the versions that each scenario serves, answers model req
   - scenario storage: appends records
   - artifact repository: stages snapshots in ``storage.artifact-cache-dir``
 
-- **What a recipe adds:** The artifact components (``Recipe.build_components``): what a version holds and how to load it.
+- **What a recipe adds:** The artifact components (``reef.control.scenario.live_objects.scenario_components``): what a version holds and how to load it.
 - **Control lease:** No control lease. One replica holds the ``inference-owner`` item and starts the engines.
 - **Scaling:** Any number of replicas answer requests. One of them owns the engines; when it stops, another replica takes the ``inference-owner`` item and starts the engines of each scenario again.
 

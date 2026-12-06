@@ -14,6 +14,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import (
+    DeclaredFacts,
     RunningEngines,
     StubFacts,
     StubInferenceRuntime,
@@ -26,6 +27,7 @@ from reef.api.app import create_app
 from reef.api.inference.service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
 from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import Artifact, SnapshotRef
+from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers import serving
@@ -212,9 +214,14 @@ def test_full_weight_worker_restores_its_component_after_a_failed_load_and_takeo
     engines = Engines()
     runtime = FullWeightServingRuntime(RunningEngines(engines), Answer(), model_path="test-model")
     weights = TestPolicyRecipe()
-    recipe = CompositeRecipe(components={"weights": weights, "records": Recipe()}) if composite else weights
-    # Control and inference hold the facts of the training backend, and no training component.
-    live = LiveObjects(runtime=runtime, training_facts=StubFacts(StubTrainingComponent()))
+    recipe = CompositeRecipe(components={"weights": weights, "harness": Recipe()}) if composite else weights
+    # Control and inference hold the facts of the training backend, and no training component. A composite's
+    # deployment also declares a harness, which no job trains.
+    live = LiveObjects(
+        runtime=runtime,
+        training_facts=StubFacts(StubTrainingComponent()),
+        harness_facts=DeclaredFacts(ComponentSpec(files=TextFileTree()), name="harness") if composite else None,
+    )
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = memory_coordination()
     control = Dispatcher(

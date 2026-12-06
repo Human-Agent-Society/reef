@@ -40,10 +40,9 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from reef.core.components import validate_component_name
-from reef.recipe.base import Recipe, WeightTrainingRecipe
+from reef.recipe.base import Recipe
 from reef.recipe.config import recipe_config_from_section
 from reef.recipe.errors import RecipeConfigError
-from reef.recipe.harness import HarnessEvolutionRecipe
 
 #: Metric prefixes experiment tracking keeps for itself; a component's metrics are prefixed with its name.
 RESERVED_COMPONENT_NAMES = ("train", "step", "reef", "operations")
@@ -88,12 +87,13 @@ class CompositeRecipe(Recipe):
       ``RESERVED_COMPONENT_NAMES``.
     - Each value is a ``Recipe`` and is no ``CompositeRecipe``.
     - Each value's ``training_mode`` equals the composite's.
-    - At most one value is a ``WeightTrainingRecipe``: a snapshot loads one component into a runtime.
-    - At most one value is a ``HarnessEvolutionRecipe``: a process has one harness training component
-      (``reef.control.scenario.live_objects.LiveObjects.harness_component``).
+    - Each name is the component that its value trains (``Recipe.trained_component``), or its value trains no
+      component and its trainer only reads records: a weight recipe is bound to ``weights`` and a harness recipe
+      to ``harness``. The deployment declares each name as a component
+      (``reef.control.scenario.live_objects.check_recipe_components``).
 
     The other fields are ``Recipe``'s: ``name``, ``training_mode`` and ``activation`` are the deployment's own
-    values. The composite computes nothing from its children. ``report_type``, ``build_components``,
+    values. The composite computes nothing from its children. ``report_type``, ``trained_component``,
     ``default_start`` and ``stages`` are the inherited defaults of ``Recipe`` and say nothing about the children;
     a reader iterates the children (``component_recipes``) and asks each one.
 
@@ -126,21 +126,13 @@ class CompositeRecipe(Recipe):
                     f"component {component!r} runs training_mode {recipe.training_mode!r}, "
                     f"the composite recipe {self.training_mode!r}: every component shares one mode"
                 )
-        weight_components = [
-            name for name, recipe in self.components.items() if isinstance(recipe, WeightTrainingRecipe)
-        ]
-        if len(weight_components) > 1:
-            raise RecipeConfigError(
-                f"components {weight_components} all train weights; a snapshot loads one component"
-            )
-        harness_components = [
-            name for name, recipe in self.components.items() if isinstance(recipe, HarnessEvolutionRecipe)
-        ]
-        if len(harness_components) > 1:
-            raise RecipeConfigError(
-                f"components {harness_components} each evolve a harness; a composite evolves one, because a process "
-                "has one harness training component"
-            )
+        for component, recipe in self.components.items():
+            if recipe.trained_component not in (None, component):
+                raise RecipeConfigError(
+                    f"component {component!r} binds a {type(recipe).__name__}, which trains "
+                    f"{recipe.trained_component}: a composite binds each recipe to the component that it trains, a "
+                    "weight recipe to weights and a harness recipe to harness"
+                )
         object.__setattr__(self, "components", dict(self.components))
 
 

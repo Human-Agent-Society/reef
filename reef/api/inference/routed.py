@@ -21,12 +21,11 @@ from reef.api.inference.service import ServedModelsCache
 from reef.api.lifecycle import PendingWrites
 from reef.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
 from reef.config.settings import ServiceSettings
-from reef.control.scenario.live_objects import LiveObjects
+from reef.control.scenario.live_objects import LiveObjects, harness_adapter
 from reef.core.records_types import SCENARIO_HEADER, AgentRecord
 from reef.inference.interfaces import ProviderConnections
 from reef.observability.operations import OperationMetrics
 from reef.recipe import Recipe
-from reef.recipe.deployment import harness_adapter
 from reef.routing.managed.policy import RouterManagementClient, RouterPolicyError
 from reef.routing.managed.renderer import EXTERNAL_IMAGE_MESSAGE, MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV
 from reef.routing.manifest import RoutingAdapter, RoutingRequestError, RoutingSnapshot, is_router_config_hash
@@ -180,7 +179,7 @@ def add_replica_routing(
         selector,
         RouterManagementClient(policy.sr_management_port, environment[MANAGEMENT_TOKEN_ENV]),
     )
-    for_codex = harness_adapter(recipe) == "codex"
+    for_codex = harness_adapter(live) == "codex"
 
     @web.middleware
     async def route_manifest_scenarios(request: web.Request, handler: Handler) -> web.StreamResponse:

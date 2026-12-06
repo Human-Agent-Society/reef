@@ -39,6 +39,7 @@ from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.live_objects import (
     LiveObjects,
     check_harness_objects,
+    check_recipe_components,
     check_recipe_objects,
     check_root_start,
     default_start,
@@ -46,7 +47,7 @@ from reef.control.scenario.live_objects import (
 )
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
-from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers
+from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers, trainer_component
 from reef.control.trainers.trainer import ComponentTrainer
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, RECORDS_COMPONENT, SnapshotComponents, snapshot_components
@@ -56,7 +57,7 @@ from reef.core.reports import Report, shared_report_type
 from reef.core.snapshot import SELECTION_VIEW_PREFIX, ItemIdentity, RootSource
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import CommitExperimentObserver, ExperimentReportQueue, training_starts
-from reef.recipe.base import Recipe, WeightTrainingRecipe
+from reef.recipe.base import WEIGHTS_COMPONENT, Recipe, WeightTrainingRecipe
 from reef.recipe.composite import CompositeRecipe, component_recipes
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.harness import HarnessEvolutionRecipe
@@ -208,12 +209,13 @@ class RecoveredTrainerState:
 
 
 def recovered_trainer_states(
-    store: ScenarioStore, scenario: str, head_record: CommitRecord | None, components: ScenarioComponents
+    store: ScenarioStore, scenario: str, head_record: CommitRecord | None, trainers: tuple[str, ...]
 ) -> dict[str, RecoveredTrainerState]:
-    """What each component's trainer recovers from its own commits.
+    """What each trainer of the scenario recovers from its own commits, by the component that the trainer binds
+    (``trainers``: one name for each trainer).
 
-    The only trainer of a one-component (or record-only) scenario owns every
-    training commit, which names no component.
+    The only trainer of a recipe that is no composite owns every training commit, whichever component it binds and
+    whether the commit names it or no component.
     Activations and new training starts carry no trainer state, so no
     trainer recovers from them. The records that a trainer's stored samples
     consumed (``TrainingState.consumed_record_ids``) count as consumed too, so a
@@ -229,15 +231,11 @@ def recovered_trainer_states(
     consumed_by_component: dict[str | None, set[str]] = {}
     for record in records:
         consumed_by_component.setdefault(record.component, set()).update(record.consumed_ids)
-    names = components.names or (RECORDS_COMPONENT,)
-    alone = len(names) == 1
+    alone = len(trainers) == 1
     states: dict[str, RecoveredTrainerState] = {}
-    for component in names:
+    for component in trainers:
         own = tuple(
-            record
-            for record in records
-            if record.operation == "training"
-            and (record.component == component or (alone and record.component is None))
+            record for record in records if record.operation == "training" and (alone or record.component == component)
         )
         last = own[-1] if own else None
         # The records that the trainer's stages consumed: its key is "" when it is alone.
@@ -297,6 +295,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
         report_type=recipe.report_type,
         training_mode=recipe.training_mode,
         job_parameters=job_parameters,
+        component=recipe.trained_component,
         job_component=job_component,
         data_store=live.data_store,
     )
@@ -324,8 +323,7 @@ def with_samples_configs(
 
     ``components`` is what the scenario serves. Empty ``configs`` return ``recipe``. A composite gives each child
     the keys under the child's component name. Any other recipe takes the keys of the one component that its
-    trainer binds, which is the records component for a scenario with no component; it raises
-    ``RecipeConfigError`` when the scenario serves several components.
+    trainer binds (``reef.control.trainers.builder.trainer_component``).
     """
     if not configs:
         return recipe
@@ -337,13 +335,7 @@ def with_samples_configs(
                 for component, child in recipe.components.items()
             },
         )
-    if len(components.names) > 1:
-        raise RecipeConfigError(
-            f"{type(recipe).__name__} serves components {list(components.names)}: only a composite recipe gives "
-            "each trainer its own samples config"
-        )
-    component = components.names[0] if components.names else RECORDS_COMPONENT
-    return recipe.with_samples_config(configs.get(component, {}))
+    return recipe.with_samples_config(configs.get(trainer_component(recipe.trained_component, components), {}))
 
 
 def read_trainer_specs(recipe: Recipe, live: LiveObjects) -> TrainerSpec | ComponentTrainerSpecs:
@@ -436,9 +428,8 @@ class ScenarioFactory:
     def mounted_recipe(self, scenario: str, recipe: Mapping[str, Any]) -> Recipe:
         """The recipe that ``scenario`` mounts as ``recipe`` (``ScenarioSettings.recipe``), checked.
 
-        The checks: ``recipes`` loads the recipe; the recipe declares the same components as the deployment's recipe
-        (``scenario_components``), so every service can keep the deployment's components; and ``live`` has the
-        objects that the recipe needs (``check_recipe_objects``, ``check_harness_objects``), such as an algorithm
+        The checks: ``recipes`` loads the recipe; the deployment declares each component that the recipe trains
+        (``check_recipe_components``); and ``live`` has the objects that the recipe needs (``check_recipe_objects``, ``check_harness_objects``), such as an algorithm
         with a class for the training backend, or the facts of the deployment's harness for a harness recipe. ``live`` holds no component here, as
         in control of a split deployment: the training service checks each job when control submits it, such as the
         parameters of a task job or the method of a harness job. Raise ``RecipeConfigError`` for a recipe that fails
@@ -454,12 +445,8 @@ class ScenarioFactory:
             raise
         except ValueError as exc:
             raise RecipeConfigError(f"the recipe does not load: {exc}") from exc
-        if scenario_components(mounted, self.live, scenario) != scenario_components(self._recipe, self.live, scenario):
-            raise RecipeConfigError(
-                f"{type(mounted).__name__} declares other components than the deployment's recipe "
-                f"{type(self._recipe).__name__}: a mounted recipe trains the components that the deployment serves"
-            )
         live = replace(self.live, training_component=None, harness_component=None)
+        check_recipe_components(mounted, live)
         check_recipe_objects(mounted, live)
         check_harness_objects(mounted, live)
         return mounted
@@ -485,9 +472,8 @@ class ScenarioFactory:
             )
         metadata = backend.metadata()
         registration = None if metadata is None else metadata.get(SCENARIO_METADATA_KEY)
-        # A mounted recipe declares the deployment's components (``mounted_recipe``), so the deployment's recipe gives
-        # the components, the default start and the check of an item start of every scenario.
-        components = scenario_components(self._recipe, self.live, scenario)
+        # The deployment declares the components of every scenario.
+        components = scenario_components(self.live)
         if registration is None:
             if isinstance(self._backend_factory, CachedRepositoryBackendFactory) and (
                 self._backend_factory.has_archived_registration(scenario)
@@ -528,7 +514,7 @@ class ScenarioFactory:
         with tempfile.TemporaryDirectory(prefix="reef-root-", dir=self._local_artifact_dir) as work:
             root, source = self.root_snapshot(components, start, Path(work))
             if start is not None:
-                check_root_start(self._recipe, self.live, ScenarioRoot(root, source))
+                check_root_start(self.live, ScenarioRoot(root, source))
             registration_metadata: dict[str, object] = {
                 SCENARIO_METADATA_KEY: scenario_metadata_for(name=scenario, source=source)
             }
@@ -599,7 +585,7 @@ class ScenarioFactory:
             # the whole flat tree into every component.
             if registered_components is None:
                 raise ReefError(
-                    f"scenario {name!r} was registered without a component manifest; a recipe serving components "
+                    f"scenario {name!r} was registered without a component manifest; a deployment serving components "
                     f"{list(components.names)} needs a scenario registered with that layout"
                 )
             missing = [component for component in components.names if component not in registered_components.entries]
@@ -621,7 +607,7 @@ class ScenarioFactory:
             # step would publish a head without the other components.
             raise ReefError(
                 f"scenario {name!r} was registered with components {list(registered_components.names)}; "
-                "a recipe serving one component cannot reopen it"
+                "a deployment that serves one component cannot reopen it"
             )
         checkpoint_head = backend.current()
         registered_name, start_artifact, root_source, checkpoint = parse_scenario_metadata(
@@ -647,7 +633,12 @@ class ScenarioFactory:
         try:
             head_record = store.recover(checkpoint=checkpoint)
             commit_number = 0 if head_record is None else head_record.commit_number
-            recovered_states = recovered_trainer_states(store, name, head_record, components)
+            trainer_names = (
+                tuple(recipe.components)
+                if isinstance(recipe, CompositeRecipe)
+                else (trainer_component(recipe.trained_component, components),)
+            )
+            recovered_states = recovered_trainer_states(store, name, head_record, trainer_names)
 
             # Publication stages durable bytes before the commit record is durable, while
             # the backend's head is only a post-commit mirror. A crash between the
@@ -742,7 +733,13 @@ class ScenarioFactory:
                 binding=ScenarioBinding(
                     components=components,
                     runtime=runtime,
-                    training_component=self.live.training_component,
+                    # The training component that the scenario's weight trainer submits to, when its recipe trains
+                    # weights; a scenario whose recipe trains none binds no training of the deployment.
+                    training_component=(
+                        self.live.training_component
+                        if any(child.trained_component == WEIGHTS_COMPONENT for _, child in component_recipes(recipe))
+                        else None
+                    ),
                     activation_rule=recipe.activation_rule(),
                     served_models=self.served_models,
                     # The deployment's contract, not the first trainer's: the components of a composite

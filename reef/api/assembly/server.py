@@ -43,6 +43,7 @@ from reef.control.scenario.live_objects import (
     ServedEndpoint,
     check_recipe_objects,
     close_runtimes,
+    harness_adapter,
     harness_models,
 )
 from reef.control.workers.served_models import wait_for_control_lease
@@ -61,7 +62,7 @@ from reef.recipe import Recipe, WeightTrainingRecipe
 from reef.recipe.base import ALGORITHM_SECTION
 from reef.recipe.composite import CompositeRecipe
 from reef.recipe.config_fields import resolve_config_field_values
-from reef.recipe.deployment import harness_adapter, harness_recipe
+from reef.recipe.deployment import harness_recipe
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import build_recipe, load_recipe, named_recipe_config, weight_training_selection
 from reef.recipe.registry import recipe_class_for
@@ -81,7 +82,7 @@ from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import build_training_component, training_backend_facts
 from reef.train.harness_backend.component import HarnessTrainingComponent
-from reef.train.harness_backend.facts import HarnessFacts
+from reef.train.harness_backend.facts import HARNESS_COMPONENT, HarnessFacts
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 from reef.train.manager import TrainingManager
 
@@ -293,6 +294,14 @@ def deployment_harness(settings: ServiceSettings, recipe: Recipe) -> HarnessDepl
         raise ConfigError(str(exc)) from exc
 
 
+def deployment_adapter(settings: ServiceSettings, recipe: Recipe) -> str | None:
+    """The adapter of the deployment's harness (``deployment_harness``), or ``None`` for a deployment that evolves
+    no harness: what a process that builds no harness objects knows of the harness, such as the inference
+    service."""
+    harness = deployment_harness(settings, recipe)
+    return None if harness is None else harness.adapter
+
+
 def with_harness_components(
     recipe: Recipe,
     live: LiveObjects,
@@ -324,9 +333,10 @@ def with_harness_components(
     if harness is None:
         return live
     found = harness_recipe(recipe)
-    models = harness_models(
-        harness, live, environ, model_name=model_name, component=None if found is None else found[0]
-    )
+    # A deployment that also trains weights keeps each component in its own directory: the evaluation calls name
+    # the harness component, so that the snapshot's hooks for it stay out.
+    component = None if live.training_facts is None else HARNESS_COMPONENT
+    models = harness_models(harness, live, environ, model_name=model_name, component=component)
     built = (
         HarnessTrainingComponent.from_settings(harness, models, environ=environ, worker_executor=worker_executor)
         if runs_training
@@ -832,7 +842,7 @@ def build_dispatcher(
         if (
             dispatcher.services.runs_control
             and not dispatcher.services.runs_harness
-            and harness_adapter(recipe) is not None
+            and harness_adapter(live) is not None
         ):
             # The harness service runs in another process: it sends each import here to commit.
             dispatcher.workers.add(
