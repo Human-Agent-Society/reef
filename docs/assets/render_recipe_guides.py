@@ -99,7 +99,7 @@ GEPA_CARDS = [
     (0, 7, None, "Pulls the tree", ["then steps 1 to 4:", "the next minibatch"]),
     (1, 0, 1, "Stores the call", ["nothing to write"]),
     (2, 1, 2, "A scored run", ["the default", "report type"]),
-    (3, 2, 3, "One trace", ["`TraceSamples", "the run, its score"]),
+    (3, 2, 3, "One trace", ["`ReportSamples", "the run, its score"]),
     (2, 3, 4, "One minibatch", ["`jobs.py", "is one job"]),
     (4, 4, 5, "Reflects, accepts", ["`GEPA.run", "on the minibatch"]),
     (5, 5, 6, "Validation pass", ["`evaluation.py", "keeps by mean"]),
@@ -356,7 +356,7 @@ def example_gepa(theme: str, fonts) -> str:
         GEPA_CARDS,
         "The ideas of GEPA at the steps of the loop, from top to bottom. The agent runs a task with the served "
         "tree, and inference stores the call. The agent reports the run with its score. Control: the report is the "
-        "default report type, a scored run. Samples: TraceSamples makes one trace of the run and its score. "
+        "default report type, a scored run. Samples: ReportSamples makes one trace of the run and its score. "
         "Control: jobs.py makes one job of one minibatch. Training, in job N: GEPA.run reflects on the minibatch "
         "and accepts a child that beats its parent on the minibatch. Evaluation, in the same job N: evaluation.py "
         "runs the validation pass and keeps the child by the mean score. Control commits the tree when it is "

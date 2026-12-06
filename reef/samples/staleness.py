@@ -22,8 +22,9 @@ class ServedArtifacts:
     any. A commit number never recurs, so it names one point of the served history. All are empty or 0 for a scenario
     that serves no artifact of its own. The constructor refuses equal neighbors and a negative or non-int
     ``commit_number``.
-    Purpose: ``Scenario.served_artifacts`` makes it. The samples service gives it to ``Samples.is_stale`` and
-    stores ``commit_number`` when its judgment is done; control waits for that before an automatic job.
+    Purpose: ``Scenario.served_artifacts`` makes it. The samples service judges the samples against it
+    (``lags_behind``) and stores ``commit_number`` when its judgment is done; control waits for that before an
+    automatic job.
     """
 
     artifact_ids: tuple[str, ...] = ()
@@ -56,16 +57,17 @@ def lags_behind(samples: Sequence[Sample], served: ServedArtifacts, max_artifact
 
     A ``TrajectorySample`` lags when the artifact that produced it (``TrajectorySample.artifact_id``) is unknown, is
     not in ``served.artifact_ids``, or has more than ``max_artifact_lag`` artifacts after its last position there. A
-    trajectory of an artifact that the scenario serves beside its active selection does not lag. A ``TaskSample``
-    never lags: the algorithm rolls it out with the weights that it trains. With an empty ``served.artifact_ids``
-    no sample lags.
+    trajectory of an artifact that the scenario serves beside its active selection does not lag, nor does one whose
+    turns no model sampled (``TrajectorySample.policy_sampled``), such as a demonstration. A ``TaskSample`` never
+    lags: the algorithm rolls it out with the weights that it trains. With an empty ``served.artifact_ids`` no
+    sample lags.
     """
     if not served.artifact_ids:
         return False
     newest_position = len(served.artifact_ids) - 1
     positions = {artifact_id: position for position, artifact_id in enumerate(served.artifact_ids)}
     for sample in samples:
-        if not isinstance(sample, TrajectorySample):
+        if not isinstance(sample, TrajectorySample) or not sample.policy_sampled:
             continue
         produced = sample.artifact_id
         if produced is not None and produced in served.beside_artifact_ids:

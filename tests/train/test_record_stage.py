@@ -43,7 +43,6 @@ from reef.samples import (
 )
 from reef.samples.service import Selection
 from reef.samples.staleness import ServedArtifacts
-from reef.samples.traces import TraceSamples
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.job_data import job_data_key
 from reef.storage.data.store import MAX_QUERY_LIMIT, NewItem
@@ -410,14 +409,16 @@ def test_a_samples_step_whose_worker_lost_its_lease_writes_nothing() -> None:
 
 
 @pytest.mark.unit
-def test_a_stage_that_never_goes_stale_is_judged_without_reading_the_store(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_pipeline_without_a_bound_is_judged_without_reading_the_store(monkeypatch: pytest.MonkeyPatch) -> None:
     context = PipelineContext("s")
-    processor = TrainingPipeline(context, samples=TraceSamples(context), jobs=UploadJobData(context, 1, None))
+    processor = TrainingPipeline(
+        context, samples=ReportSamples(context), jobs=UploadJobData(context, 1, None), max_artifact_lag=None
+    )
     processor.push(inference("i1", version="e:1"))
     processor.push(report("r1", "i1"))
 
     def refused(*args: object, **kwargs: object) -> None:
-        raise AssertionError("a stage that never goes stale reads no listing")
+        raise AssertionError("a pipeline that judges no sample stale reads no listing")
 
     monkeypatch.setattr(SampleStore, "listing", refused)
     assert processor.mark_stale(ServedArtifacts(("e:1", "e:2"), commit_number=1))

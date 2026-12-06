@@ -9,7 +9,7 @@ that trains nothing.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Self
@@ -20,7 +20,6 @@ from reef.core.plugins import NoSettings, Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet, RecordSetUnit, SingleRecordSet, SingleSetUnit
-from reef.samples.staleness import ServedArtifacts, lags_behind
 
 
 class SampleStatus(Enum):
@@ -60,17 +59,17 @@ class SampleResult:
 
 
 class Samples(ABC, Plugin):
-    """What a recipe writes to turn records into samples: the samples of one record set, and when they go stale.
+    """What a recipe writes to turn records into samples: the samples of one record set.
 
     A recipe subclasses one of Reef's bases and implements its hook: ``ReportSamples.make_sample`` for a report,
     ``JudgedSamples.make_sample`` for a judged record, or ``make_samples`` for a set of another base. Each base names
     the stage that forms its record sets (``make_stage``); a recipe does not write a stage. ``make_samples`` runs on
     the trainer thread and must not block on network or model calls. Raise on a broken training contract.
 
-    The class also decides when its stored samples are stale (``is_stale``). No other part of Reef checks how far
-    training data lags behind the weights. The samples service asks it about each group of stored samples that no
-    job trained, against the artifacts that the scenario served (``TrainingPipeline.mark_stale``), and marks the
-    stale ones in the store. Control's automatic jobs leave them out.
+    A sample records where its data came from: the artifact that sampled it (``TrajectorySample.artifact_id``), and
+    whether a model sampled it at all (``TrajectorySample.policy_sampled``). Whether it is too old to train is the
+    algorithm's decision (``WeightAlgorithm.max_artifact_lag``), which the samples service applies
+    (``TrainingPipeline.mark_stale``).
 
     It renders an uploaded trajectory into its training sample (``uploaded_sample``).
 
@@ -97,26 +96,6 @@ class Samples(ABC, Plugin):
     @abstractmethod
     def make_samples(self, record_set: RecordSet) -> SampleResult:
         """Return the samples of ``record_set``, a set that the stage formed, or a skip."""
-
-    # ------------------------------------------------------------- staleness
-
-    #: Whether the samples of the class can go stale. A class whose samples do not depend on the artifact that
-    #: produced them, such as fixed SFT targets, harness traces or generated tasks, sets it to False: the samples
-    #: service then never asks ``is_stale`` and never reads the stored samples to judge them.
-    goes_stale: bool = True
-
-    def is_stale(self, samples: Sequence[Sample], served: ServedArtifacts) -> bool:
-        """Whether ``samples``, the stored samples of one group that no job trained, may no longer train now that the
-        scenario serves ``served``.
-
-        The samples service calls it only when ``goes_stale`` is True, and marks every sample of a stale group in the
-        store. The default is on-policy: the samples are stale when the data of one of them is of an artifact other
-        than the one that the scenario serves now, or one that it serves beside it (``lags_behind(samples, served,
-        0)``). A task never goes stale. A class whose method accepts a bounded lag passes its own bound to
-        ``lags_behind``. The result may depend on the class's config: the samples service judges again when the
-        config changes.
-        """
-        return lags_behind(samples, served, 0)
 
     def uploaded_sample(self, trajectory: TrajectorySample) -> TrajectorySample:
         """The training sample of an uploaded ATIF trajectory; the default is the trajectory as it was uploaded.
@@ -316,8 +295,6 @@ class NoSamples(Samples):
     Its stage reads each record and keeps nothing. The pipeline then makes no job data, and the records stay stored
     for audit.
     """
-
-    goes_stale = False
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:

@@ -14,7 +14,7 @@ A method's recipe is a subclass that names one class for each service::
 
     class MyRecipe(HarnessEvolutionRecipe):
         report = ScoredRolloutReport     # control: what a report holds
-        samples = TraceSamples           # samples: what a reported run becomes
+        samples = ReportSamples          # samples: what a reported run becomes
         jobs = TraceJobData              # control: the runs of one step
         algorithm = MyMethod             # training: the HarnessAlgorithm that makes the step's tree
         evaluation = ComparePolicy       # evaluation: the Evaluation that says whether the step's tree is kept
@@ -59,7 +59,7 @@ from reef.recipe.config_fields import ConfigReader, reader_field, section_field
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.stages import PipelineSettings
 from reef.samples.base import Samples
-from reef.samples.traces import TraceSamples
+from reef.samples.reports import ReportSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.harness_backend.settings import (
     EvolutionSettings,
@@ -145,8 +145,8 @@ class HarnessEvolutionRecipe(Recipe):
 
     # control: a report holds the run's score, and names the run by its references.
     report: ClassVar[type[Report] | None] = ScoredRolloutReport
-    # samples: one reported run becomes one trace sample.
-    samples: ClassVar[type[Samples]] = TraceSamples
+    # samples: one reported run becomes one trace sample, with its score and the task that it names.
+    samples: ClassVar[type[Samples]] = ReportSamples
     # control: the data of one job is the runs of one step of the method.
     jobs: ClassVar[type[Jobs]] = TraceJobData
 

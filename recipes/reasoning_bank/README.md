@@ -74,7 +74,7 @@ Recipe file ([`recipe.yaml`](examples/recipe.yaml),
   keeps every item that it learned, also from a rejected job, and each job proposes the whole bank again.
 - `recipe.jobs.job-samples`: the runs of one job. The default is 1.
 - `pipeline.samples.module`: unset, the recipe learns from the recorded model calls. Set it to
-  `reef.samples.traces:TraceSamples` when clients report a score for each run (`POST /reef/report`); the score then
+  `reef.samples.reports:ReportSamples` when clients report a score for each run (`POST /reef/report`); the score then
   sets the outcome of the run.
 
 Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):

@@ -484,7 +484,6 @@ class GeneratedTaskSamples(ReportSamples):
     samples of a scenario session (``ValueError``).
     """
 
-    goes_stale = False
     settings_type = GeneratedTaskSettings
     settings: GeneratedTaskSettings
     # A terminal report owns its sources.

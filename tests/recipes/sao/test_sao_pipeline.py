@@ -191,7 +191,6 @@ def test_sao_recipe_refuses_batch_size_in_the_recipe_config(key: str) -> None:
         ({"jobs": {"config": {"buffer_size": 0}}}, "buffer_size must be None or a positive int"),
         ({"jobs": {"config": {"groups_per_step": 2}}}, "groups_per_step"),
         ({"samples": {"config": {"batch_size": 2}}}, "SAOSamples: unknown config fields: batch_size"),
-        ({"samples": {"config": {"max_artifact_lag": -1}}}, "max_artifact_lag must be a non-negative int"),
     ],
 )
 def test_sao_recipe_refuses_a_bad_stage_config_when_the_pipeline_builds(

@@ -21,10 +21,10 @@ Entry point: ``Samples`` in ``base.py``.
 * Before sample creation, ``form`` rejects any set containing an incomplete inference
   (``reef.core.errors.inference_incomplete``): an engine abort, or a stream whose delivery did not complete. This
   includes report references. Replay applies the same check; stored response data stays unchanged.
-* Every samples class decides when its stored samples go stale (``Samples.is_stale``). It is the only place where
-  Reef compares the artifact that produced training data with the artifacts that the scenario served. The samples
-  service asks it and marks the stale samples in the store; control's automatic jobs leave them out. The default
-  is on-policy; a class whose method accepts a bounded lag, or none, overrides it.
+* A sample records where its data came from (``TrajectorySample.artifact_id``, ``policy_sampled``). How old a sample
+  may be is the recipe's algorithm's decision (``WeightAlgorithm.max_artifact_lag``): the samples service compares
+  each stored sample with the artifacts that the scenario served (``staleness.lags_behind``) and marks the stale
+  ones; control's automatic jobs leave them out. A recipe that trains no weights judges no sample stale.
 
 Samples classes, each with its stage:
 
@@ -40,8 +40,8 @@ Samples classes, each with its stage:
 * ``JudgedSamples`` (``judging.py``, ``JudgedStage``): records that a model judges on a background worker after later traffic
   completes them, one sample each. A recipe's ``RecordJudging`` holds the correlation and the judge.
 * ``InferenceRecordSamples`` (``base.py``, ``InferenceRecordStage``): one set per inference record.
-* ``TraceSamples`` and ``InferenceSamples`` (``traces.py``): the requests a session sent, as served, into one trace
-  sample for harness evolution, with the reported score or unscored.
+* ``InferenceSamples`` (``traces.py``): each recorded request, as served, into one unscored trace sample, for harness
+  evolution without reports.
 * ``DistillSamples`` (``distill.py``): one report into one distillation sample, the student's sample plus the
   teacher sequence. ``TeacherRenderer`` renders the teacher's request with the served model's chat template.
 * ``SFTSamples`` (``sft.py``): the samples class of the built-in SFT recipe (``reef.recipe.sft``): one report into

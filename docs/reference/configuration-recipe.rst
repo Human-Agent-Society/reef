@@ -78,9 +78,8 @@ model.
 
    {
      "implementation": "recipes.sao.recipe:SAORecipe",
-     "samples": {"max-artifact-lag": 18},
      "jobs": {"job-samples": 128},
-     "algorithm": {"length-adaptive-lambda": true, "lambda-alpha": "1.5"}
+     "algorithm": {"max-artifact-lag": 18, "length-adaptive-lambda": true, "lambda-alpha": "1.5"}
    }
 
 What Reef checks
@@ -189,7 +188,14 @@ The ``algorithm`` options belong to the recipe's `algorithm <../developer-guide/
 - The recipe puts them in the parameters of each job that trains its algorithm, as ``algorithm_options``.
 - A training request that names another objective does not get them. The request can give its own
   ``algorithm_options``.
-- A recipe that names no algorithm refuses ``algorithm`` options.
+- A recipe that names no algorithm refuses ``algorithm`` options, except ``max-artifact-lag``.
+
+``max-artifact-lag`` is the one option that control reads itself, and jobs do not carry it. It says how many
+artifacts a sample may lag behind the served one and still train. ``0`` trains only the data of the served artifact.
+Without it, the algorithm class's ``max_artifact_lag`` applies: ``0`` unless the class says otherwise
+(`Recipe classes <recipe-classes.rst#algorithm>`__). A sample whose training turns no model sampled, such as an SFT
+demonstration, and a task never go stale. A recipe that trains no weights judges no sample stale. Reef also reads the
+older key ``recipe.samples.max-artifact-lag``.
 
 On Slime, the driver of each job, the process that runs the job on the GPU workers, gives each option ``name`` to the
 workers as the flag ``--<algorithm>-<name>`` of
@@ -327,9 +333,9 @@ Omit ``pipeline`` to use the recipe's classes. To replace the samples class or t
 ``pipeline.samples.module`` or ``pipeline.jobs.module`` to a ``package.module:ClassName``. Their settings stay in
 ``recipe.samples`` or ``recipe.jobs``.
 
-The recipe's samples class decides which untrained samples are stale, and stale samples do not train. Reef refuses a
-``max-staleness`` key in ``recipe.samples``. A samples class can take its own limit, such as ``max-artifact-lag`` of
-`SAO <../../recipes/sao/README.md>`__.
+The recipe's algorithm decides which untrained samples are stale, and stale samples do not train
+(``recipe.algorithm.max-artifact-lag``, `Algorithm options`_). Reef refuses a ``max-staleness`` key in
+``recipe.samples``.
 
 See also `job size <recipe-classes.rst#jobs>`__ and
 `per-scenario overrides <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.

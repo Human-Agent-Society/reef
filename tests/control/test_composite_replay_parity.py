@@ -12,7 +12,7 @@ train the same and keep the same rows.
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -53,7 +53,6 @@ from reef.execution.jobs import SupportsReceipt
 from reef.recipe.stages import PipelineSettings
 from reef.samples import GroupDecision, JudgedSamples, RecordJudging, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
-from reef.samples.staleness import ServedArtifacts, lags_behind
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.types import JobData, Sample
 
@@ -91,9 +90,6 @@ class _SessionSamples(JudgedSamples):
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
         return cls(_SessionJudging(), JudgedAtOnce())
 
-    def is_stale(self, samples: Sequence[Sample], served: ServedArtifacts) -> bool:
-        return lags_behind(samples, served, MAX_ARTIFACT_LAG)
-
     def make_sample(self, record: AgentRecord, judgment: Judgment) -> Any:
         if record.payload.get("declined"):
             return None
@@ -116,7 +112,7 @@ class SessionJobData(ThresholdJobData):
 
 def session_stages() -> PipelineSettings:
     """Trains the judged turns of ``_SessionJudging``; a turn marked declined is unusable."""
-    return component_stages(_SessionSamples, SessionJobData, samples_config={})
+    return component_stages(_SessionSamples, SessionJobData, samples_config={"max_artifact_lag": MAX_ARTIFACT_LAG})
 
 
 class _StepGrouping(ReportGrouping):
@@ -154,16 +150,13 @@ def step_stages() -> PipelineSettings:
 
 def tttd_stages() -> PipelineSettings:
     """The TTTD recipe's stages, one group of three rollouts per step."""
-    config = {"groups_per_step": 1, "rollouts_per_group": 3}
+    config = {"groups_per_step": 1, "rollouts_per_group": 3, "max_artifact_lag": MAX_ARTIFACT_LAG}
     return component_stages(LaggingTTTDSamples, TTTDJobData, samples_config=config)
 
 
 class LaggingTTTDSamples(TTTDSamples):
-    """The TTTD stage, whose samples train up to ``MAX_ARTIFACT_LAG`` artifacts behind the served one, as the other
-    stages of these tests do."""
-
-    def is_stale(self, samples: Sequence[Sample], served: ServedArtifacts) -> bool:
-        return lags_behind(samples, served, MAX_ARTIFACT_LAG)
+    """The TTTD stage; its trainer's samples train up to ``MAX_ARTIFACT_LAG`` artifacts behind the served one
+    (``tttd_stages``), as the other stages of these tests do."""
 
 
 @dataclass(frozen=True)

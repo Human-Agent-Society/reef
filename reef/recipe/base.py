@@ -23,10 +23,10 @@ from reef.core.reports import Report
 from reef.evaluation.activation import AlwaysActivate, EvaluationActivation, build_activation_rule
 from reef.recipe.config_fields import ConfigReader, config_field, reader_field
 from reef.recipe.errors import RecipeConfigError
-from reef.recipe.stages import PipelineSettings, PipelineSpec
+from reef.recipe.stages import PipelineSettings, PipelineSpec, check_max_artifact_lag
 from reef.samples import NoSamples, Samples
 from reef.train.jobs import DistillJobData, Jobs, NoJobData
-from reef.train.objectives import AlgorithmDeclaration, declared_classes, job_objective
+from reef.train.objectives import AlgorithmDeclaration, declared_classes, declared_max_artifact_lag, job_objective
 
 
 @dataclass(frozen=True)
@@ -144,12 +144,22 @@ class Recipe:
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
 
+    @property
+    def max_artifact_lag(self) -> int | None:
+        """How many artifacts a sample of the recipe may lag behind the served one before it is stale, or None for a
+        sample of any age. A recipe that trains no weights judges no sample stale: a harness method reads what the
+        served system did, whatever weights served it."""
+        return None
+
     def stages(self) -> PipelineSettings:
-        """The pipeline's stage classes and their configs."""
-        if self.pipeline_stages is not None:
-            return self.pipeline_stages
+        """The pipeline's stage classes and their configs, with the recipe's staleness bound
+        (:attr:`max_artifact_lag`, ``PipelineSettings.with_max_artifact_lag``)."""
         try:
-            return PipelineSettings.from_setting(None, spec=type(self).pipeline_spec(), environ={})
+            if self.pipeline_stages is not None:
+                stages = self.pipeline_stages
+            else:
+                stages = PipelineSettings.from_setting(None, spec=type(self).pipeline_spec(), environ={})
+            return stages.with_max_artifact_lag(self.max_artifact_lag)
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
 
@@ -183,6 +193,15 @@ class Recipe:
 WEIGHTS_COMPONENT = "weights"
 #: The config section that holds a weight recipe's ``algorithm_options``.
 ALGORITHM_SECTION = "algorithm"
+#: The option of the ``algorithm`` section that control reads itself: the algorithm's staleness bound
+#: (``WeightAlgorithm.max_artifact_lag``). Jobs do not carry it.
+MAX_ARTIFACT_LAG_OPTION = "max-artifact-lag"
+
+
+def job_algorithm_options(options: Mapping[str, object]) -> dict[str, object]:
+    """The options of the ``algorithm`` section that each job carries to its training component: all but the ones
+    that control reads itself (``MAX_ARTIFACT_LAG_OPTION``). On Slime, each becomes a flag of the job's driver."""
+    return {name: value for name, value in options.items() if name != MAX_ARTIFACT_LAG_OPTION}
 
 
 class AlgorithmOptionsReader(ConfigReader):
@@ -295,7 +314,7 @@ class WeightTrainingRecipe(Recipe):
             raise RecipeConfigError(
                 "recipe.algorithm maps each option name of the recipe's algorithm to a string, a number or a boolean"
             )
-        if options and type(self).algorithm is None:
+        if set(options) - {MAX_ARTIFACT_LAG_OPTION} and type(self).algorithm is None:
             raise RecipeConfigError(
                 f"{type(self).__name__} names no algorithm, so recipe.algorithm has no algorithm to configure: "
                 "remove recipe.algorithm, or give the options in each request's algorithm_options"
@@ -345,6 +364,20 @@ class WeightTrainingRecipe(Recipe):
         defaults = cls.default_parameters(algorithm_backend)
         return {kind: {**defaults.get(kind, {}), **(job_parameters or {})} for kind in SAMPLE_KINDS}
 
+    @property
+    def max_artifact_lag(self) -> int | None:
+        """The bound of the ``algorithm`` section (``max-artifact-lag``), else the bound that the recipe's algorithm
+        declares (``declared_max_artifact_lag``). A recipe whose every job is a task job has none: a task rolls out
+        with the weights that train it, so no sample of it lags. ``PluginConfigError``: the option is not a
+        non-negative int."""
+        if type(self).trains_task_jobs:
+            return None
+        if MAX_ARTIFACT_LAG_OPTION in self.algorithm_options:
+            return check_max_artifact_lag(
+                self.algorithm_options[MAX_ARTIFACT_LAG_OPTION], f"recipe.algorithm.{MAX_ARTIFACT_LAG_OPTION}"
+            )
+        return declared_max_artifact_lag(type(self).algorithm)
+
     def parameters_by_kind(self, algorithm_backend: str | None) -> Mapping[SampleKind, Mapping[str, Any]]:
         """This recipe's ``configured_parameters`` on a backend whose ``algorithm_backend`` is ``algorithm_backend``,
         with ``algorithm_options`` in each kind that trains the recipe's :attr:`algorithm`.
@@ -361,14 +394,11 @@ class WeightTrainingRecipe(Recipe):
         result must be the same at every call: it is part of each job's identity.
         """
         parameters = type(self).configured_parameters(self.job_parameters, algorithm_backend)
-        if not self.algorithm_options:
+        options = job_algorithm_options(self.algorithm_options)
+        if not options:
             return parameters
         objective = job_objective(type(self).algorithm, algorithm_backend)
         return {
-            kind: (
-                {"algorithm_options": dict(self.algorithm_options), **values}
-                if values.get("objective") == objective
-                else values
-            )
+            kind: ({"algorithm_options": options, **values} if values.get("objective") == objective else values)
             for kind, values in parameters.items()
         }

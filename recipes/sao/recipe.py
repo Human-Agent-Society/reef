@@ -40,12 +40,12 @@ class SAORecipe(WeightTrainingRecipe):
     Slime's ``--global-batch-size`` rollouts, from as many prompts, form one optimizer step. The paper trains 128
     (§4.1): the critic needs that many samples in a step to learn. A batch size of 1, one step for each rollout,
     is a smoke setting and not the paper's estimator.
-    A deployment sets the options of the samples under ``recipe.samples`` (``SAOSettings``), the size of a job
-    under ``recipe.jobs`` (``job-samples``), and the options of the algorithm under ``recipe.algorithm``
-    (``SaoSettings``, the ``--sao-*`` flags of Slime). Slime's own settings stay in ``training.options``: the
-    critic (``use-critic``, ``critic-lr``), the schedule (``critic-steps-per-actor``,
-    ``num-critic-only-steps``), the bounds of the importance ratio (``eps-clip``, ``eps-clip-high``) and the GAE
-    parameters (``gamma``, ``lambd``).
+    A deployment sets the options of the samples under ``recipe.samples`` (``SampleAssemblySettings``), the size of a
+    job under ``recipe.jobs`` (``job-samples``), and the options of the algorithm under ``recipe.algorithm``: how far
+    a rollout may lag (``max-artifact-lag``), and ``SaoSettings``, the ``--sao-*`` flags of Slime. Slime's own
+    settings stay in ``training.options``: the critic (``use-critic``, ``critic-lr``), the schedule
+    (``critic-steps-per-actor``, ``num-critic-only-steps``), the bounds of the importance ratio (``eps-clip``,
+    ``eps-clip-high``) and the GAE parameters (``gamma``, ``lambd``).
     """
 
     name: str = "sao"
@@ -57,8 +57,8 @@ class SAORecipe(WeightTrainingRecipe):
     # call, and the score is the reward of the whole rollout.
     report = ScoredRolloutReport
     # samples: what a report becomes. SAOSamples.make_sample makes the rollout one trajectory sample with the
-    # score as its reward. Each rollout trains by itself, and a rollout that lags more than max_artifact_lag
-    # artifacts behind the served one does not train.
+    # score as its reward. Each rollout trains by itself. A rollout that lags more than the algorithm's
+    # max_artifact_lag artifacts behind the served one does not train.
     samples = SAOSamples
     # samples, the data of one job: SAOJobData holds the samples as they come: job_samples single rollouts,
     # with no comparison group.

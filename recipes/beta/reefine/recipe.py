@@ -43,7 +43,7 @@ from reef.harness.adapters.descriptor import DescriptorError
 from reef.recipe.config_fields import config_field
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.samples.traces import TraceSamples
+from reef.samples import ReportSamples
 from reef.train.objectives import class_reference
 
 #: The first tree of a new Reefine scenario: the starter skill.
@@ -74,11 +74,11 @@ class ReefineRecipe(HarnessEvolutionRecipe):
     # control: what a report holds. A client reports a run with its score and, when it has one, feedback text;
     # the report's references name the requests of the run. Reefine needs no report to answer a request.
     report = ScoredRolloutReport
-    # samples: what one reported run becomes. TraceSamples makes one trace: the requests as Reef served them, with
+    # samples: what one reported run becomes. ReportSamples makes one trace: the requests as Reef served them, with
     # the reported score and feedback. The method shows the traces beside a request, and learns a skill from them.
     # A job holds the request of a person and the traces that the request names, possibly none. With training_mode
     # auto, each report also starts a job with its one trace.
-    samples = TraceSamples
+    samples = ReportSamples
     # training: ReefineMethod.run makes the tree of the job. It answers the request with a change to the tree:
     # the coding agent on pi, else the served model in text. A job without a request learns one skill.
     algorithm = ReefineMethod

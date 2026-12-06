@@ -2,37 +2,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping
 from typing import Any, Self
 
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core.config import config_option
 from reef.samples import ReportContext, ReportGrouping, ReportSamples, Samples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.context import PipelineContext
-from reef.samples.staleness import ServedArtifacts, lags_behind
 from reef.train.jobs import Jobs, JobsSettings
 from reef.train.types import JobData, Sample, TrajectorySample
 
 
-@dataclass(frozen=True)
-class ThresholdSettings(SampleAssemblySettings):
-    """The config of ``ThresholdSamples``: the sample assembly, and ``max_artifact_lag``, a non-negative int: the
-    artifacts that the scenario may have served after the one that made a sample, for the sample to train."""
-
-    max_artifact_lag: int = config_option(0, help="The artifacts that a sample may lag behind the served one.")
+#: The config of ``ThresholdSamples``: the sample assembly. A recipe file's ``recipe.samples.max-artifact-lag``, the
+#: older place of the staleness bound, reaches the pipeline as its bound, not this class.
+ThresholdSettings = SampleAssemblySettings
 
 
 class ThresholdSamples(ReportSamples):
-    """One report becomes one sample, with no score filtering; every report by itself, or in ``grouping``'s groups.
-    A sample goes stale when it lags more than ``max_artifact_lag`` artifacts behind the served one."""
+    """One report becomes one sample, with no score filtering; every report by itself, or in ``grouping``'s groups."""
 
     settings_type = ThresholdSettings
     settings: ThresholdSettings
-
-    def is_stale(self, samples: Sequence[Sample], served: ServedArtifacts) -> bool:
-        return lags_behind(samples, served, self.settings.max_artifact_lag)
 
     def make_sample(self, context: ReportContext) -> TrajectorySample:
         return SampleAssembly(self.settings).build(context, context.require_score())
@@ -72,11 +62,12 @@ def threshold_pipeline(
     ``jobs``). ``samples`` replaces the ``ThresholdSamples`` class.
 
     ``job_samples`` is the job size of the default jobs class, and
-    ``max_artifact_lag`` is the lag bound of the default stage.
+    ``max_artifact_lag`` is the pipeline's staleness bound.
     """
-    settings = ThresholdSettings(accept_multi_turn_policy_samples=accept_multi_turn, max_artifact_lag=max_artifact_lag)
+    settings = ThresholdSettings(accept_multi_turn_policy_samples=accept_multi_turn)
     return TrainingPipeline(
         context,
         samples=(ThresholdSamples(context, settings, grouping=grouping) if samples is None else samples),
         jobs=ThresholdJobData(context, buffer_size, job_samples) if jobs is None else jobs,
+        max_artifact_lag=max_artifact_lag,
     )

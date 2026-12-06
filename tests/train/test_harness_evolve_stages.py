@@ -25,7 +25,8 @@ from reef.core.reports import ReportValidationError
 from reef.core.tasks import write_harbor_task
 from reef.core.trajectory.atif import recorded_payload, recorded_payloads, source_record_id
 from reef.samples.context import PipelineContext
-from reef.samples.traces import InferenceSamples, TraceSamples
+from reef.samples.reports import ReportSamples
+from reef.samples.traces import InferenceSamples
 from reef.storage.data.store import NewItem
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id
@@ -60,7 +61,7 @@ def _processor() -> TrainingPipeline:
 
 def test_the_default_stages_train_reports_and_the_inference_stages_train_records() -> None:
     reported = TrainingPipeline.of(harness_stages(buffer_size=6, job_samples=2), PipelineContext("s"))
-    assert (type(reported.samples), type(reported.jobs)) == (TraceSamples, TraceJobData)
+    assert (type(reported.samples), type(reported.jobs)) == (ReportSamples, TraceJobData)
     assert reported.buffer_size == 6
     recorded = TrainingPipeline.of(harness_stages(inference=True, job_samples=2), PipelineContext("s"))
     assert (type(recorded.samples), type(recorded.jobs)) == (InferenceSamples, TraceJobData)
@@ -158,12 +159,12 @@ def test_trace_processor_rejects_a_report_without_references() -> None:
 
 
 def test_trace_processor_has_no_judge_hook() -> None:
-    for stage in (TrainingPipeline, TraceSamples, TraceJobData):
+    for stage in (TrainingPipeline, ReportSamples, TraceJobData):
         assert not hasattr(stage, "judge")
 
 
 def test_trace_processor_has_no_training_preparation_hook() -> None:
-    for stage in (TrainingPipeline, TraceSamples, TraceJobData):
+    for stage in (TrainingPipeline, ReportSamples, TraceJobData):
         assert not hasattr(stage, "next_commit")
         assert not hasattr(stage, "prepare")
 
@@ -285,7 +286,7 @@ def test_one_job_holds_traces_or_train_tasks_never_both(tmp_path: Path) -> None:
     context = PipelineContext("s", samples=samples.for_trainer(""))
     pipeline = TrainingPipeline(
         context,
-        samples=TraceSamples(context),
+        samples=ReportSamples(context),
         jobs=TrainTaskJobData(context, 4, 1),
     )
     pipeline.push(_inference("inf-1", {"messages": []}))

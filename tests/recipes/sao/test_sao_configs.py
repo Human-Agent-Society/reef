@@ -299,6 +299,7 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     from reef.config.layout import selected_weight_training
     from reef.config.parsing import recipe_settings_from_mapping, service_config_from_mapping
     from reef.execution.executor.arguments import native_arguments
+    from reef.recipe.base import job_algorithm_options
     from reef.recipe.registry import recipe_class_for
     from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, slime_arguments, teacher_options
     from reef.train.slime_backend.objectives import resolve_objective
@@ -324,7 +325,7 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     # Reef server as an environment variable once its service is up.
     environ = {TEACHER_URL_ENV: "http://127.0.0.1:30010"}
     arguments = slime_arguments(runtime["settings"])
-    algorithm_options = recipe_settings_from_mapping(config).algorithm_options
+    algorithm_options = job_algorithm_options(recipe_settings_from_mapping(config).algorithm_options)
     options = {**algorithm_options, **teacher_options(runtime["settings"], environ)}
     flags = native_arguments({f"{loss_family}-{name}": value for name, value in options.items()})
     written = any(argument.startswith("--loss-type") for argument in arguments)

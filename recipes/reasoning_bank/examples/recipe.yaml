@@ -8,7 +8,7 @@
 #
 #   pipeline:
 #     samples:
-#       module: reef.samples.traces:TraceSamples
+#       module: reef.samples.reports:ReportSamples
 #
 # Each trace is then a scored run, and its score decides the outcome instead of the judge.
 

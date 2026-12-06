@@ -172,6 +172,7 @@ A weight recipe's algorithm subclasses the class of its training backend: ``Slim
 
    class WeightAlgorithm:                         # reef/train/objectives.py
        name: str
+       max_artifact_lag: int | None = 0           # how old a sample may be; None: any age
        def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal
        # and the loss, in the form of the backend
 
@@ -179,6 +180,18 @@ A weight recipe's algorithm subclasses the class of its training backend: ``Slim
   trains every job without advantages.
 - ``prepare_job`` changes neither argument, and reads no model and no GPU.
 - ``state`` is the ``next_algorithm_state`` of the job before, empty for the first job.
+
+**How old a sample may be.** A sample records the artifact that sampled it (``TrajectorySample.artifact_id``), and
+whether a model sampled its training turns at all (``TrajectorySample.policy_sampled``). The algorithm decides how old
+its data may be:
+
+- ``max_artifact_lag`` is how many artifacts a sample may lag behind the served one. ``0``, the default, trains only
+  the data of the served artifact: an on-policy loss. ``None`` trains data of any age.
+- ``recipe.algorithm.max-artifact-lag`` of the recipe file sets another bound.
+- The samples service applies the bound when it stores a sample and when the served artifact changes. It marks the
+  older samples stale, and no automatic job takes them.
+- A sample whose training turns no model sampled, such as an SFT demonstration, and a ``TaskSample`` never go stale.
+  A recipe that trains no weights, such as a harness recipe, judges no sample stale.
 
 ``TrainingSignal`` (`objectives.py <../../reef/train/objectives.py>`__):
 

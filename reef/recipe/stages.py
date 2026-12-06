@@ -7,8 +7,10 @@ builds a trainer's pipeline from them (``reef.control.trainers.pipeline.Training
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -17,9 +19,30 @@ from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.samples import NoSamples, Samples
 from reef.train.jobs import Jobs, NoJobData
 
+logger = logging.getLogger(__name__)
+
 #: The keys of the deployment's ``pipeline`` section, one for each stage: the recipe's samples class and its jobs
 #: class.
 PIPELINE_STAGES = ("samples", "jobs")
+#: The older place of the staleness bound: a key of the samples class's config (``recipe.samples.max-artifact-lag``,
+#: or a scenario's ``samples_config``). ``PipelineSettings.with_max_artifact_lag`` reads it as the bound.
+OLDER_LAG_KEYS = ("max_artifact_lag", "max-artifact-lag")
+
+
+@functools.cache
+def warn_older_lag_key() -> None:
+    """Log once in a process that a recipe still sets the staleness bound under its older key."""
+    logger.warning("recipe.samples.max-artifact-lag moved to recipe.algorithm.max-artifact-lag; Reef reads it there")
+
+
+def check_max_artifact_lag(value: object, setting: str) -> int:
+    """``value`` as a staleness bound: a non-negative int, or a string of digits as a recipe file can give it.
+    ``PluginConfigError`` names ``setting`` for any other value."""
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise PluginConfigError(f"{setting} must be a non-negative int, got {value!r}")
+    return value
 
 
 @dataclass(frozen=True)
@@ -35,7 +58,8 @@ class PipelineSettings:
     """The two stages of a recipe's pipeline: each stage's class and its config.
 
     Values: ``samples`` names a ``Samples`` class and ``jobs`` a ``Jobs`` class, each
-    with the config that the class parses. ``environ`` is the environment that the stages read. The constructor
+    with the config that the class parses. ``environ`` is the environment that the stages read.
+    ``max_artifact_lag`` is a non-negative int or None (``WeightAlgorithm.max_artifact_lag``). The constructor
     refuses a reference to another class, and a samples config that sets the removed
     ``max_staleness``, with ``PluginConfigError``.
 
@@ -50,16 +74,21 @@ class PipelineSettings:
     samples: PluginReference
     jobs: PluginReference
     environ: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
+    #: How many artifacts a sample may lag behind the served one before it is stale; None judges no sample stale. The
+    #: recipe gives it from its algorithm (``Recipe.stages``).
+    max_artifact_lag: int | None = 0
 
     def __post_init__(self) -> None:
         Samples.referenced_class(self.samples)
         Jobs.referenced_class(self.jobs)
+        lag = self.max_artifact_lag
+        if lag is not None and (isinstance(lag, bool) or not isinstance(lag, int) or lag < 0):
+            raise PluginConfigError(f"max_artifact_lag must be a non-negative int or None, got {lag!r}")
         if {"max_staleness", "max-staleness"} & set(self.samples.config):
             raise PluginConfigError(
-                "recipe.samples.max_staleness was removed: the samples service asks the "
-                "samples class which samples are stale. Remove the key from the deployment file, or from a "
-                "scenario's samples_config with POST /reef/scenarios/{scenario}/update. On-policy stages train "
-                "only data of the served artifact; an SAO stage takes its lag bound as max_artifact_lag."
+                "recipe.samples.max_staleness was removed: the recipe's algorithm says how old a sample may be. "
+                "Remove the key from the recipe file, or from a scenario's samples_config with "
+                "POST /reef/scenarios/{scenario}/update, and set recipe.algorithm.max-artifact-lag."
             )
 
     @classmethod
@@ -77,6 +106,17 @@ class PipelineSettings:
     def with_samples_config(self, config: Mapping[str, Any]) -> PipelineSettings:
         """The same stages, with each key of ``config`` in place of that key of the samples class's config."""
         return replace(self, samples=replace(self.samples, config={**self.samples.config, **config}))
+
+    def with_max_artifact_lag(self, bound: int | None) -> PipelineSettings:
+        """The same stages with the staleness bound ``bound``. A samples config that still holds the bound under its
+        older key (``OLDER_LAG_KEYS``) gives the bound instead, and loses the key, so the samples class does not
+        parse it."""
+        config = dict(self.samples.config)
+        older = [config.pop(key) for key in OLDER_LAG_KEYS if key in config]
+        if older:
+            warn_older_lag_key()
+            bound = check_max_artifact_lag(older[-1], "recipe.samples.max-artifact-lag")
+        return replace(self, samples=replace(self.samples, config=config), max_artifact_lag=bound)
 
 
 def pipeline_section(value: object) -> dict[str, Any]:
@@ -96,12 +136,16 @@ def pipeline_section(value: object) -> dict[str, Any]:
     return dict(value)
 
 
-def staleness_rule(stage: PluginReference) -> str:
-    """The name of the staleness rule of a samples class: a digest of its class and its config as
-    canonical JSON. Two stages with one name judge the same samples alike (``Samples.is_stale``)."""
-    stage_class = stage.plugin_class
+def staleness_rule(stages: PipelineSettings) -> str:
+    """The name of the staleness rule of a pipeline: a digest of its samples class, the class's config and the
+    staleness bound, as canonical JSON. Two pipelines with one name judge the same samples alike."""
+    stage_class = stages.samples.plugin_class
     text = json.dumps(
-        {"class": f"{stage_class.__module__}:{stage_class.__qualname__}", "config": stage.config},
+        {
+            "class": f"{stage_class.__module__}:{stage_class.__qualname__}",
+            "config": stages.samples.config,
+            "max_artifact_lag": stages.max_artifact_lag,
+        },
         sort_keys=True,
         default=str,
     )

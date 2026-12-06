@@ -27,7 +27,7 @@ from reef.inference.http import InferenceProxyRuntime
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import build_recipe, load_recipe
 from reef.recipe.registry import recipe_class_for
-from reef.samples.traces import TraceSamples
+from reef.samples.reports import ReportSamples
 from reef.train.jobs.traces import TraceJobData
 
 HEALTH = "[health] Run `echo reef-ok` and reply with its output."
@@ -53,7 +53,7 @@ def test_the_recipe_class_names_one_class_for_each_service() -> None:
         ReefineRecipe.algorithm,
         ReefineRecipe.evaluation,
     )
-    assert declared == (ScoredRolloutReport, TraceSamples, TraceJobData, ReefineMethod, FloorPolicy)
+    assert declared == (ScoredRolloutReport, ReportSamples, TraceJobData, ReefineMethod, FloorPolicy)
     # The four classes of a recipe are written in the class itself, also one that keeps the base class's value.
     # The data of a job is the default of the base class, so the recipe does not name it.
     assert {"report", "samples", "algorithm", "evaluation"} <= set(vars(ReefineRecipe))
@@ -67,7 +67,7 @@ def test_the_recipe_class_names_one_class_for_each_service() -> None:
     built = load_recipe(ReefineRecipe, config(), {})
     assert isinstance(built, ReefineRecipe) and built.report_type is ScoredRolloutReport
     stages = built.stages()
-    assert (stages.samples.plugin_class, stages.jobs.plugin_class) == (TraceSamples, TraceJobData)
+    assert (stages.samples.plugin_class, stages.jobs.plugin_class) == (ReportSamples, TraceJobData)
     assert isinstance(configured_objects(built).method, ReefineMethod)
     assert built.publication_policy() is FloorPolicy
     # The policy is a default: a deployment that sets compare gets Reef's compare policy, with Reefine's scorer.

@@ -1,17 +1,12 @@
-"""Trace samples for harness evolution: recorded requests as served, with a reported score or unscored.
+"""Trace samples for harness evolution without reports: each recorded request, as served, as one unscored trace.
 
-A harness proposer reads traces, not training rows: each sample is the
-trajectory of the requests a session sent, exactly as Reef served them.
-``TraceSamples`` carries the reported score; ``InferenceSamples`` makes one
-sample per inference record and lets a deployment without reports evolve on
-recorded traffic alone.
+A harness proposer reads traces, not training rows: each sample is the trajectory of the requests a session sent,
+exactly as Reef served them. With reports, a harness recipe uses ``ReportSamples``, whose sample is the reported run
+with its score. ``InferenceSamples`` makes one sample per inference record and lets a deployment without reports
+evolve on recorded traffic alone.
 
-A trace never goes stale (``Samples.is_stale``). The proposer reads what
-the served system did and proposes an edit; it computes no ratio against the
-weights that sampled the trace. A trace of weights that the scenario no longer
-serves is still a true record of the served harness, and in a composite the
-weights train from the same records, so a trace that went stale with each
-weights step would leave the harness nothing to read.
+A trace never goes stale: a recipe that trains no weights judges no sample stale (``Recipe.max_artifact_lag``).
+``TraceSamples`` is the older name of ``ReportSamples`` that recipe files can still name.
 """
 
 from __future__ import annotations
@@ -19,39 +14,18 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Self
 
-from reef.core.job_data import TrajectorySample
 from reef.core.plugins import NoSettings
 from reef.core.trajectory.atif import make_trajectory
-from reef.samples.assembly import reported_task
 from reef.samples.base import InferenceRecordSamples, SampleResult
 from reef.samples.context import PipelineContext
-from reef.samples.reports import ReportContext, ReportSamples
+from reef.samples.reports import ReportSamples
 from reef.samples.sets import RecordSet, SingleRecordSet
-
-
-class TraceSamples(ReportSamples):
-    """One report's referenced requests, as served, as one trace sample with the reported score.
-
-    Several references become one trajectory sample. Requests are recorded
-    post-transform, so a trace shows exactly what the backend served. Every
-    valid report trains by itself. A deployment without outcome reports names
-    ``InferenceSamples`` instead, to evolve on recorded traffic alone; a
-    measured result beats model self judgment, so a deployment with reports
-    keeps this stage. It takes no config, and its samples never go stale.
-    """
-
-    goes_stale = False
-
-    def make_sample(self, context: ReportContext) -> TrajectorySample:
-        sample = make_trajectory(context.inferences, context.require_score(), context.report.payload.get("feedback"))
-        task = reported_task(context.report.payload.get("metadata"))
-        return sample if task is None else sample.with_metadata(task=task)
 
 
 class InferenceSamples(InferenceRecordSamples):
     """One recorded inference as one unscored trace sample.
 
-    The proposer contract requires handling unscored samples. It takes no config, and its samples never go stale.
+    The proposer contract requires handling unscored samples. It takes no config.
     """
 
     @classmethod
@@ -65,8 +39,6 @@ class InferenceSamples(InferenceRecordSamples):
         NoSettings.parse(config, plugin_class=cls)
         return cls()
 
-    goes_stale = False
-
     def make_samples(self, record_set: RecordSet) -> SampleResult:
         if not isinstance(record_set, SingleRecordSet):
             raise TypeError(
@@ -74,5 +46,8 @@ class InferenceSamples(InferenceRecordSamples):
             )
         return SampleResult.ready((make_trajectory((record_set.record,)),))
 
+
+#: The older name of ``ReportSamples``: a recipe file that names ``reef.samples.traces:TraceSamples`` gets it.
+TraceSamples = ReportSamples
 
 __all__ = ["InferenceSamples", "TraceSamples"]

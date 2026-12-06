@@ -65,7 +65,7 @@ from reef.evaluation.harness import ComparePolicy
 from reef.harness.tree import HarnessTree
 from reef.recipe import RecipeConfigError
 from reef.recipe.loading import build_recipe
-from reef.samples.traces import TraceSamples
+from reef.samples.reports import ReportSamples
 from reef.train.backend import ComponentArtifacts
 from reef.train.harness_backend import AgentMethod
 from reef.train.harness_backend.backend import HarnessBackend
@@ -417,7 +417,7 @@ def test_the_recipe_class_names_one_class_for_each_service_and_a_training_reques
         "manual",
     )
     stages = recipe.stages()
-    assert (stages.samples.plugin_class, stages.jobs.plugin_class) == (TraceSamples, TraceJobData)
+    assert (stages.samples.plugin_class, stages.jobs.plugin_class) == (ReportSamples, TraceJobData)
     # evaluation: the recipe's policy class, which compares means unless the deployment sets the statistic.
     assert MetaHarnessRecipe.evaluation is KeepHigherMean and recipe.publication_policy() is KeepHigherMean
     assert (recipe.evaluation_settings.policy, recipe.evaluation_settings.statistic) == ("compare", "mean")

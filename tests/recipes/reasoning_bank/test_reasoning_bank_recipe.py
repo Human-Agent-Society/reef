@@ -28,7 +28,7 @@ from reef.recipe.loading import load_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.recipe.stages import PipelineSettings
 from reef.samples.context import PipelineContext
-from reef.samples.traces import TraceSamples
+from reef.samples.reports import ReportSamples
 from reef.train.harness_backend import Workspace
 from reef.train.jobs.traces import TraceJobData
 
@@ -86,9 +86,9 @@ def test_the_recipe_names_one_class_for_each_service_and_the_example_names_only_
 
 def test_a_deployment_may_name_the_stage_of_reported_runs_and_no_other_method() -> None:
     reported = recipe_config_from_file_layout(
-        {**example_file(), "pipeline": {"samples": {"module": "reef.samples.traces:TraceSamples"}}}
+        {**example_file(), "pipeline": {"samples": {"module": "reef.samples.reports:ReportSamples"}}}
     )
-    assert load_recipe(ReasoningBankRecipe, reported, {}).stages().samples.plugin_class is TraceSamples
+    assert load_recipe(ReasoningBankRecipe, reported, {}).stages().samples.plugin_class is ReportSamples
     # The method keeps its name in the package, so a deployment may still name it.
     named = recipe_config_from_file_layout(example_file())
     named["evolution"]["method"]["module"] = "recipes.reasoning_bank:ReasoningBank"

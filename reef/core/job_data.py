@@ -77,6 +77,13 @@ class TrajectorySample:
         return metadata
 
     @property
+    def policy_sampled(self) -> bool:
+        """Whether a model sampled the turns that train: False when ``extra.reef.policy_sampled`` is false, as for a
+        fixed target such as a demonstration, else True. A sample that a model did not sample never goes stale
+        (``reef.samples.staleness.lags_behind``)."""
+        return self.metadata.get("policy_sampled", True) is not False
+
+    @property
     def training(self) -> Mapping[str, Any]:
         """The training fields: the tokens and the loss mask once the sample is rendered or rolled out, and the
         fields that a recipe adds. A task rollout of a training component also carries ``rollout_log_probs`` and
