@@ -1,6 +1,6 @@
 """Samples: what the reports of one SDPO sampling step become, one sample for each attempt.
 
-Control gives ``SDPOSamples`` each stored report with the model call that it references. Two classes
+The samples service gives ``SDPOSamples`` each stored report with the model call that it references. Two classes
 of this module run there:
 
 - ``SDPOGrouping`` holds the reports of one sampling step together until the step's grid is complete. SDPO needs

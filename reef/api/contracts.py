@@ -1,6 +1,6 @@
 """The service contracts of Reef: every service, every work queue between them, and what a recipe adds to each.
 
-A deployment runs six services (``reef.execution.workers.SERVICE_NAMES``). ``reef serve`` runs all of them in one
+A deployment runs seven services (``reef.execution.workers.SERVICE_NAMES``). ``reef serve`` runs all of them in one
 process; ``reef serve --service NAME`` runs one (``reef.api.assembly.services``). Services never call each other: they share
 one store, and a service asks another for work by adding an item to a work queue of that store. ``SERVICES`` says
 what each service does, which HTTP routes it answers, which stores it uses and what a recipe adds to it. ``QUEUES``
@@ -82,9 +82,8 @@ SERVICES: tuple[ServiceContract, ...] = (
     ServiceContract(
         name="control",
         summary=(
-            "Owns the scenarios and runs their recipes: it accepts records and reports, turns new records into "
-            "samples, runs the trainers that turn samples into training jobs, commits new versions, decides which "
-            "version serves, and queues work for the other services."
+            "Owns the scenarios: it accepts records and reports, runs the trainers that turn samples into training "
+            "jobs, commits new versions, decides which version serves, and queues work for the other services."
         ),
         http=(
             "The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status "
@@ -93,13 +92,12 @@ SERVICES: tuple[ServiceContract, ...] = (
         ),
         stores=(
             "scenario storage: records, commits and settings",
-            "data store: writes samples, and training job data",
+            "data store: samples and training job data",
             "artifact repository: commits and activation",
             "coordination store: served models, the control lease and the work queues",
         ),
         recipe=(
-            "The report type (``Recipe.report``), the class that makes the samples (``Recipe.samples``) with the "
-            "task generator of a generated-task recipe, and the class that makes the data of a job (``Recipe.jobs``). "
+            "The report type (``Recipe.report``) and the class that makes the data of a job (``Recipe.jobs``). "
             "The scenario's activation rule, from its recipe, decides whether a new version serves."
         ),
         lease="Needs the control lease. Standbys wait for it; an instance that loses it stops.",
@@ -129,6 +127,15 @@ SERVICES: tuple[ServiceContract, ...] = (
             "Any number of replicas answer requests. One of them owns the engines; when it stops, another replica "
             "takes the ``inference-owner`` item and starts the engines of each scenario again."
         ),
+    ),
+    ServiceContract(
+        name="samples",
+        summary="Reads new records and turns them into training samples with the recipe's samples class.",
+        http="None besides ``GET /healthz``.",
+        stores=("scenario storage: reads records", "data store: writes samples"),
+        recipe="The class that makes the samples (``Recipe.samples``), and the task generator of a generated-task recipe.",
+        lease="No control lease.",
+        scaling="Any number of replicas. Each trainer of a scenario has one selection at a time.",
     ),
     ServiceContract(
         name="training",

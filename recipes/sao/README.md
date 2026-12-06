@@ -78,7 +78,7 @@ The [settings reference](../../docs/reference/configuration-settings.rst) descri
 sao/
   __init__.py            exports the recipe and its stages
   recipe.py              SAORecipe: the four classes (the report, the samples, the algorithm, the evaluation) and the jobs class
-  samples.py             control: SAOSamples (one scored rollout, one sample) and SAOSettings
+  samples.py             samples service: SAOSamples (one scored rollout, one sample) and SAOSettings
   jobs.py                samples, the data of a job: SAOJobData (a job holds the samples as they come)
   slime/
     algorithm.py         training service: SaoAlgorithm (the critic beside the actor), SaoSchedule, the --sao-* flags

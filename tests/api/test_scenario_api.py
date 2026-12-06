@@ -464,7 +464,7 @@ def test_scenario_limits_answer_409_and_503_over_http(tmp_path) -> None:
 def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_no_sample(
     tmp_path, monkeypatch, swept_by_the_test
 ) -> None:
-    """The samples worker read the scenario's records and is about to write their samples when a delete marks the
+    """The samples service read the scenario's records and is about to write their samples when a delete marks the
     scenario. The write checks the mark and stores nothing. Control's sweep, which runs meanwhile, archives the
     storage only after the selection ended, so a write that passed its check before the mark would be archived too."""
     component = StubTrainingComponent()
@@ -599,7 +599,7 @@ def test_the_cleanup_ends_only_after_the_training_service_archived_and_a_failed_
     taken = value.queue.take(CHECKS_QUEUE, "training", [archive.kind])
     value.queue.finish(CHECKS_QUEUE, taken.id, "training", {"refusal": None})
     # The short wait made the two sweeps above fail fast. This sweep must also wait for the delete selection
-    # of control's samples worker, which a busy machine can start later than 0.2 s: wait as a deployment does.
+    # of the samples service, which a busy machine can start later than 0.2 s: wait as a deployment does.
     # The sweep returns as soon as the selection ends.
     value.sweeper.deletions.answer_seconds = 30.0
     value.sweeper.sweep()

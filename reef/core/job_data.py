@@ -91,7 +91,7 @@ class TrajectorySample:
     def artifact_id(self) -> str | None:
         """The artifact that produced the trajectory: ``training.artifact_id``, which a rollout of a training component
         names, else the ``artifact_id`` of the last call that the trajectory recorded (``extra.reef.records``), or
-        None when it names none, as an upload does. The staleness check of control's samples worker reads it
+        None when it names none, as an upload does. The staleness check of the samples service reads it
         (``reef.samples.staleness.lags_behind``)."""
         named = self.training.get("artifact_id")
         if isinstance(named, str) and named:
@@ -402,7 +402,7 @@ class JobOutcome:
     ``finished`` or ``failed``; ``metrics`` is the component's telemetry for the whole job, a mapping that
     encodes as JSON and that Reef records without reading, such as a task job's ``rollout_rewards``;
     ``error`` is a non-empty string exactly when ``event`` is ``failed``. Purpose: the weight trainer's job
-    loop makes it when it commits a job's end and keeps the last one in its state; control's samples worker gives it to the
+    loop makes it when it commits a job's end and keeps the last one in its state; the samples service gives it to the
     samples class's stage (``SampleStage.job_ended``).
     """
 

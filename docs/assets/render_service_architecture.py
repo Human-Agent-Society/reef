@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rebuild the service diagrams: python3 docs/assets/render_service_architecture.py
 
-Writes services-light.svg and services-dark.svg: the six services of a
+Writes services-light.svg and services-dark.svg: the seven services of a
 deployment (``reef serve --service NAME``) around the shared store that they
 read and write, and the queues between them. The drawing is static. It embeds
 the fonts of render_architecture.py.
@@ -28,6 +28,7 @@ THEMES = {
         "tint": "#efedea",
         "control": "#0d6b62",
         "inference": "#2f62c4",
+        "samples": "#9a5f0b",
         "training": "#8f3168",
         "evaluation": "#3a7428",
         "data": "#6a4fb0",
@@ -42,6 +43,7 @@ THEMES = {
         "tint": "#2a2723",
         "control": "#4fc0b2",
         "inference": "#86a8f0",
+        "samples": "#e0a54b",
         "training": "#e07fb6",
         "evaluation": "#8fcb72",
         "data": "#b3a1f2",
@@ -79,8 +81,7 @@ CONTROL = (
     "control",
     "one active + N standby · control lease",
     [
-        "runs each scenario's recipe:",
-        "record_selection → samples",
+        "new records → record_selection",
         "trainers: samples → a job → jobs",
         "checkpoints → commits",
         "candidates → evaluations",
@@ -89,7 +90,7 @@ CONTROL = (
         "training_requests, scenario_deletes",
         "`calls no engine and no service",
     ],
-    292,
+    268,
 )
 RIGHT = [
     (
@@ -100,6 +101,7 @@ RIGHT = [
         132,
     ),
     ("harness", "harness", "N replicas · no lease", ["routes of harness clients", "control commits each import"], 112),
+    ("samples", "samples", "N workers", ["takes record_selection", "runs the samples class"], 112),
     (
         "training",
         "training",
@@ -110,17 +112,17 @@ RIGHT = [
     ("evaluation", "evaluation", "N workers", ["takes evaluation_rollout", "serve_artifact → serving"], 112),
 ]
 # The label of each right-hand service's edge to the store.
-RIGHT_EDGES = ["items", "imports", "checkpoints", "scores"]
+RIGHT_EDGES = ["items", "imports", "samples", "checkpoints", "scores"]
 
 # The store's rows: (title, who writes and reads).
 STORE_ROWS = [
     ("served_models", "inference owner writes · replicas read"),
-    ("records", "inference appends · control, data read"),
+    ("records", "inference appends · samples, data read"),
     ("data items", "uploads · samples · record, artifact items"),
     ("commit history · control lease", "control writes"),
     ("artifact repository", "Git LFS · S3 · Hugging Face"),
     ("serving · inference-owner", "control, evaluation, inference → inference"),
-    ("samples", "control → control"),
+    ("samples", "control, samples → samples"),
     ("jobs · training_checks · evaluations", "control → training, evaluation"),
     ("data", "control, data → data"),
     ("data_sync · harness_sync", "data, harness → control"),
@@ -193,12 +195,12 @@ def render(theme: str, fonts: list[tuple[str, int, bytes]]) -> str:
     elements = [
         (
             f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}" viewBox="0 0 {WIDTH} {HEIGHT}" role="img" '
-            'aria-label="The six services of a Reef deployment around the shared store. Inference reads '
+            'aria-label="The seven services of a Reef deployment around the shared store. Inference reads '
             "served_models, forwards each request to the engine and appends its record; one inference worker owns "
-            "the engines and takes the serving queue. Control, one active instance with standbys, runs each scenario's recipe "
-            "and its trainers, commits and queues work for the other services, and takes data_sync, harness_sync, training_requests "
+            "the engines and takes the serving queue. Control, one active instance with standbys, runs the trainers, "
+            "commits and queues work for the other services, and takes data_sync, harness_sync, training_requests "
             "and scenario_deletes. Data, "
-            "harness, training and evaluation take work from their queues and write their results back "
+            "harness, samples, training and evaluation take work from their queues and write their results back "
             'to the store. No service calls another.">'
         ),
         f"<style>\n{faces}</style>",

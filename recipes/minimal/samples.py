@@ -1,6 +1,6 @@
 """Samples: what a report becomes in the minimal recipe.
 
-Control calls ``make_sample`` once for each stored report, with the report and the model calls of its
+The samples service calls ``make_sample`` once for each stored report, with the report and the model calls of its
 runs. It returns the training sample of the report, or ``SkippedReport`` for a report that trains nothing.
 """
 

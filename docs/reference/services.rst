@@ -1,10 +1,10 @@
 Services
 ========
 
-A Reef deployment runs six services. ``reef serve`` runs all of them in one process, and ``reef serve --service NAME`` runs one (`Split the services <../user-guide/production.rst#split-the-services>`__). The services never call each other. They share one store, and a service asks another for work by adding an item to a work queue in that store. The other service runs the item and stores a result.
+A Reef deployment runs seven services. ``reef serve`` runs all of them in one process, and ``reef serve --service NAME`` runs one (`Split the services <../user-guide/production.rst#split-the-services>`__). The services never call each other. They share one store, and a service asks another for work by adding an item to a work queue in that store. The other service runs the item and stores a result.
 
 .. figure:: ../assets/services-light.svg
-   :alt: The six services around the shared store and the queues between them. Clients call inference, which forwards each call to the engine and appends its record. Control runs each scenario's recipe and its trainers, commits versions and adds the work of the other services to their queues. Training and evaluation take work from their queues; data and harness answer their routes and ask control to commit. No service calls another.
+   :alt: The seven services around the shared store and the queues between them. Clients call inference, which forwards each call to the engine and appends its record. Control runs the trainers, commits versions and adds the work of the other services to their queues. Samples, training and evaluation take work from their queues; data and harness answer their routes and ask control to commit. No service calls another.
 
 ``reef serve`` also starts processes that are not services: a local inference engine, the processes of a training backend, and the generator of a ``generator`` section. They have no contract here.
 
@@ -19,13 +19,17 @@ This page is generated from ``reef/api/contracts.py`` (``python .github/scripts/
      - Takes work from
      - Adds work to
    * - `control`_
-     - Owns the scenarios and runs their recipes: it accepts records and reports, turns new records into samples, runs the trainers that turn samples into training jobs, commits new versions, decides which version serves, and queues work for the other services.
-     - `samples`_, `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
+     - Owns the scenarios: it accepts records and reports, runs the trainers that turn samples into training jobs, commits new versions, decides which version serves, and queues work for the other services.
+     - `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
      - `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `scenario_deletes`_
    * - `inference`_
      - Starts the engines for the versions that each scenario serves, answers model requests, and appends a record for each request.
      - `serving`_, `inference-owner`_
      - `serving`_, `inference-owner`_
+   * - `samples`_
+     - Reads new records and turns them into training samples with the recipe's samples class.
+     - `samples`_
+     - `samples`_
    * - `training`_
      - Runs training jobs and the checks before them on the training backend, and saves checkpoints.
      - `jobs`_, `training_checks`_
@@ -49,19 +53,19 @@ The services
 control
 ~~~~~~~
 
-Owns the scenarios and runs their recipes: it accepts records and reports, turns new records into samples, runs the trainers that turn samples into training jobs, commits new versions, decides which version serves, and queues work for the other services.
+Owns the scenarios: it accepts records and reports, runs the trainers that turn samples into training jobs, commits new versions, decides which version serves, and queues work for the other services.
 
 - **HTTP:** The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status (HTTP API reference), and the harness routes. In one process with other services, it also answers their routes.
-- **Takes work from:** `samples`_, `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
+- **Takes work from:** `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
 - **Adds work to:** `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `scenario_deletes`_
 - **Stores:**
 
   - scenario storage: records, commits and settings
-  - data store: writes samples, and training job data
+  - data store: samples and training job data
   - artifact repository: commits and activation
   - coordination store: served models, the control lease and the work queues
 
-- **What a recipe adds:** The report type (``Recipe.report``), the class that makes the samples (``Recipe.samples``) with the task generator of a generated-task recipe, and the class that makes the data of a job (``Recipe.jobs``). The scenario's activation rule, from its recipe, decides whether a new version serves.
+- **What a recipe adds:** The report type (``Recipe.report``) and the class that makes the data of a job (``Recipe.jobs``). The scenario's activation rule, from its recipe, decides whether a new version serves.
 - **Control lease:** Needs the control lease. Standbys wait for it; an instance that loses it stops.
 - **Scaling:** One active instance and any number of standbys. A standby takes over within 10 seconds after a normal stop, and after a crash when the 30-second control lease runs out.
 
@@ -82,6 +86,23 @@ Starts the engines for the versions that each scenario serves, answers model req
 - **What a recipe adds:** The artifact components (``reef.control.scenario.live_objects.scenario_components``): what a version holds and how to load it.
 - **Control lease:** No control lease. One replica holds the ``inference-owner`` item and starts the engines.
 - **Scaling:** Any number of replicas answer requests. One of them owns the engines; when it stops, another replica takes the ``inference-owner`` item and starts the engines of each scenario again.
+
+samples
+~~~~~~~
+
+Reads new records and turns them into training samples with the recipe's samples class.
+
+- **HTTP:** None besides ``GET /healthz``.
+- **Takes work from:** `samples`_
+- **Adds work to:** `samples`_
+- **Stores:**
+
+  - scenario storage: reads records
+  - data store: writes samples
+
+- **What a recipe adds:** The class that makes the samples (``Recipe.samples``), and the task generator of a generated-task recipe.
+- **Control lease:** No control lease.
+- **Scaling:** Any number of replicas. Each trainer of a scenario has one selection at a time.
 
 training
 ~~~~~~~~
@@ -266,8 +287,8 @@ Hold the inference runtime: only the inference worker that holds this item start
 
 The record selections of each trainer, one at a time per trainer; each turns new records into samples.
 
-- **Added by:** `control`_
-- **Run by:** `control`_
+- **Added by:** `control`_, `samples`_
+- **Run by:** `samples`_
 
 ``record_selection`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -290,7 +311,7 @@ Make samples of the records that one trainer has not used yet, and store them as
    ``changed`` : boolean
        whether the selection gave the trainer something new to build a job from: a new stored sample or a new training request. It is true when ``samples_created`` is more than 0.
    ``background`` : boolean
-       whether background work of the stages still runs, so that control's samples worker looks again later.
+       whether background work of the stages still runs, so that the samples service looks again later.
    ``records_read`` : integer or null
        the records that the attempt replayed, ignored records included, from 0; null when unavailable.
    ``samples_created`` : integer or null
@@ -302,7 +323,7 @@ Make samples of the records that one trainer has not used yet, and store them as
 
 Metadata keys:
 
-- ``trigger:<name>``: A number: when the trigger <name> (one of TRIGGERS) first asked for the selection, in seconds since the epoch. The sample processing pages list them, and control's samples worker drops a deleted scenario when the trigger delete asked.
+- ``trigger:<name>``: A number: when the trigger <name> (one of TRIGGERS) first asked for the selection, in seconds since the epoch. The sample processing pages list them, and the samples service drops a deleted scenario when the trigger delete asked.
 - ``progress``: A SelectionProgress: the counts so far of the attempt that runs. The sample processing pages show the counts of the current attempt.
 - ``background_poll_seconds``: A number: the seconds that the selection waited before it looked again at background work. The samples worker doubles it for the next look while nothing changes.
 
@@ -668,7 +689,7 @@ The syncs that the data service asks control for after each data write, one for 
 ``data_sync`` items
 ^^^^^^^^^^^^^^^^^^^
 
-Sync the item's scenario, when it is loaded and has the owner, with the owner's items: wake its trainers and ask control's samples worker for a selection.
+Sync the item's scenario, when it is loaded and has the owner, with the owner's items: wake its trainers and its samples service.
 
 **Payload**
 
@@ -723,7 +744,7 @@ The cleanups of deleted scenarios, one queued item for each scenario; every serv
 ``scenario_delete`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Remove what Reef keeps of the item's scenario once its delete marked it, ask the training service to remove what it keeps, and wait for the scenario's sample selections to end.
+Remove what Reef keeps of the item's scenario once its delete marked it, and ask the training and samples services to remove what they keep.
 
 **Payload**: an empty object, ``{}``.
 

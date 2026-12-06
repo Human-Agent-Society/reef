@@ -1,6 +1,6 @@
 """What a Meta-Harness prompt shows of the evaluation runs: which runs, and an excerpt of the records of each.
 
-Choosing what of a run a later step reads is the concern of the samples class in the standard form of a recipe.
+Choosing what of a run a later step reads is the concern of the samples service in the standard form of a recipe.
 These functions stay in the training service, and ``MetaHarness.run`` calls them, for a reason found in the code:
 the runs are evaluation runs of candidates, which the run workers of the evaluation make and the history keeps
 (``History.runs_of``, ``History.run_dir``). They are not reported runs, so no samples stage sees them. The choice

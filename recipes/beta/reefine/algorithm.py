@@ -11,7 +11,7 @@ harness, or learn one skill from the job's traces.
 3. Leave the changed tree in ``harness/`` and say what the job did in plain text: why nothing changed, the
    design with its How to use paragraph, and the review.
 
-The other services give the job its input and decide on its result. Control makes each trace from
+The other services give the job its input and decide on its result. The samples service makes each trace from
 one report, control puts the request and the traces into the job, and the publication policy decides whether
 the tree is kept (``recipes.beta.reefine.recipe.ReefineRecipe`` names the classes).
 """

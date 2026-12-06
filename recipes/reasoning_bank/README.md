@@ -97,7 +97,7 @@ No measured results.
 reasoning_bank/
   __init__.py            exports ReasoningBankRecipe, RunSamples and ReasoningBank
   recipe.py              ReasoningBankRecipe: the class of each Reef service
-  samples.py             control: RunSamples, one sample for each recorded run
+  samples.py             samples service: RunSamples, one sample for each recorded run
   algorithm.py           training service: ReasoningBank, the job step by step, and its settings
   memory.py              the memory item, the bank's file, and the skill of an item
   prompts/judge.md       the judge's prompt

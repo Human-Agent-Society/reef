@@ -80,8 +80,8 @@ class ScenarioCleanupResult(Message):
 #: A cleanup item: its payload is ``{}``, because the item's scenario names the deleted scenario.
 SCENARIO_DELETE_KIND_CONTRACT = WorkKind(
     DELETE_KIND,
-    "Remove what Reef keeps of the item's scenario once its delete marked it, ask the training "
-    "service to remove what it keeps, and wait for the scenario's sample selections to end.",
+    "Remove what Reef keeps of the item's scenario once its delete marked it, and ask the training and samples "
+    "services to remove what they keep.",
     EmptyMessage,
     ScenarioCleanupResult,
     EmptyMessage,
@@ -211,11 +211,11 @@ class DeletedScenarioCleanup:
         self.answer_seconds = answer_seconds
         #: Held for one whole ``clean_up``, so two calls at once run one after the other.
         self.lock = threading.Lock()
-        #: Set by ``stop``: the wait of the running ``clean_up`` for control's samples worker ends at once.
+        #: Set by ``stop``: the wait of the running ``clean_up`` for the samples service ends at once.
         self.stopping = threading.Event()
 
     def stop(self) -> None:
-        """End the wait of the running ``clean_up`` for control's samples worker; its item waits for the next call. The
+        """End the wait of the running ``clean_up`` for the samples service; its item waits for the next call. The
         sweep calls it when its process stops. The next ``clean_up`` waits again."""
         self.stopping.set()
 
@@ -261,7 +261,7 @@ class DeletedScenarioCleanup:
         - Each training service is asked to move aside what its component keeps for the scenario
           (``JobQueueComponent.archive_scenario``, item ``archive_item_id``). An archive item that failed is queued
           again, once in each call.
-        - Control's samples worker is asked, by a ``delete`` selection of each trainer that had a selection, to drop its
+        - The samples service is asked, by a ``delete`` selection of each trainer that had a selection, to drop its
           instance and its backend of the scenario (``LocalSampleProducers``). The selection runs after any
           selection of the trainer that runs now, so once every selection of the scenario has ended, no selection
           writes samples any more (``UndeletedSelection``). The cleanup waits for that.

@@ -1,6 +1,6 @@
 """Samples: what the recorded traffic becomes in ReasoningBank, one unscored trace sample for each finished run.
 
-ReasoningBank learns without ground truth, so control reads the model calls and no report. An agent
+ReasoningBank learns without ground truth, so the samples service reads the model calls and no report. An agent
 sends one model call for each turn of a run, and each call holds the transcript before it. The call that ends
 with a final reply thus holds the whole run, and a call that ends with a tool call is the middle of a run.
 ``RunSamples`` makes one sample of each call that ends a run, and none of the other calls. A job of

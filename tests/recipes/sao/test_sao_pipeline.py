@@ -592,7 +592,7 @@ def test_sao_recovers_its_job_state_from_the_commit_log_after_restart(tmp_path) 
 def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
     # Restore the job state and record progress as scenario recovery does;
     # retained records from the first rollout must not train again. The
-    # samples worker stores the samples of both rollouts before the first
+    # samples service stores the samples of both rollouts before the first
     # job, as items of the scenario, so the second one survives the
     # restart.
     component = _SAOComponent(tmp_path / "checkpoints")

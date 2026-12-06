@@ -2,7 +2,7 @@
 
 - ``recipe`` — ``SAORecipe``: the class of each step of the loop. Its report type is the shared
   :class:`reef.core.reports.ScoredRolloutReport`: the receipt of one rollout and its score.
-- ``samples`` — control: ``SAOSamples`` makes each scored rollout one sample, and decides how far a
+- ``samples`` — the samples service: ``SAOSamples`` makes each scored rollout one sample, and decides how far a
   rollout may lag behind the served model and still train.
 - ``jobs`` — control: ``SAOJobData`` puts the samples that wait into one job, as they come.
 - ``slime`` — the training service and its GPU workers: ``SaoAlgorithm`` (the critic beside the actor, and the

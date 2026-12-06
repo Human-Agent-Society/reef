@@ -118,7 +118,7 @@ class ACE(HarnessAlgorithm):
         playbook = Playbook.from_json(path.read_text(encoding="utf-8")) if path.is_file() else Playbook()
 
         # 2. Choose the runs that the job reads, in the order of the job's traces.
-        #    Which trace is a run is the concern of the samples class, and the cap is the concern of the jobs
+        #    Which trace is a run is the concern of the samples service, and the cap is the concern of the jobs
         #    stage. Both stay here. recipes/ace/traces.py gives the reason for the first. The cap is the method's
         #    own setting: it counts runs, and no later job reads the runs past it. The sizes of the jobs stage
         #    (job_samples, buffer_size) count samples, and leave the samples past them for the next job.

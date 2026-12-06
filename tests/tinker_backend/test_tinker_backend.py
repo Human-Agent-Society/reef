@@ -1010,7 +1010,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
                 agent_record_id="r1",
             )
         )
-        # The samples worker, the jobs queue and the training worker each take a turn: wait longer.
+        # The samples service, the jobs queue and the training worker each take a turn: wait longer.
         deadline = time.monotonic() + 30
         # Submission, the checkpoint's publication and the job's end each commit a step.
         while (loop_state(scenario).finished_jobs < 1) and time.monotonic() < deadline:

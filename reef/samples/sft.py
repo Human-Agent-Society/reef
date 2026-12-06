@@ -1,6 +1,6 @@
 """Samples: what a report becomes in SFT, one recorded request with its target response.
 
-Control's samples worker calls ``SFTSamples.make_sample`` once for each stored report, with the report and the model
+The samples service calls ``SFTSamples.make_sample`` once for each stored report, with the report and the model
 call that it references. The sample is the recorded request with the target as the final agent turn, an ATIF
 trajectory. The target is the report's demonstration (``teacher_context``) or the recorded response. Control
 calls ``uploaded_sample`` for each uploaded ATIF trajectory, which trains with every agent turn that is not copied

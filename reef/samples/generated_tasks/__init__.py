@@ -1,7 +1,7 @@
 """Generated tasks: the samples class of the generated-task recipe, which trains on the tasks that a generator makes.
 
 The recipe itself, with the jobs class that control runs, is ``reef.recipe.generated_tasks``. This package is the
-part that control's samples worker runs:
+part that the samples service runs:
 
 - ``generator``: the contract of the task generator: ``TaskGenerator``, its
   durable state ``GeneratorState``,

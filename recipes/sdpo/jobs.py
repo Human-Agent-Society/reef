@@ -1,6 +1,6 @@
 """Samples, the data of one SDPO job: one complete sampling step with the request that each teacher reads.
 
-Control calls ``SDPOJobData.make_job_data`` with the samples of one step, which control made
+Control calls ``SDPOJobData.make_job_data`` with the samples of one step, which the samples service made
 (``samples.py``). This is where SDPO's demonstration comes from. The attempts at one question are siblings, and
 the reply of the first correct sibling is the demonstration for the others. No client sends a demonstration.
 

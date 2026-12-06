@@ -56,7 +56,7 @@ class PipelineSettings:
         Jobs.referenced_class(self.jobs)
         if {"max_staleness", "max-staleness"} & set(self.samples.config):
             raise PluginConfigError(
-                "recipe.samples.max_staleness was removed: control's samples worker asks the "
+                "recipe.samples.max_staleness was removed: the samples service asks the "
                 "samples class which samples are stale. Remove the key from the deployment file, or from a "
                 "scenario's samples_config with POST /reef/scenarios/{scenario}/update. On-policy stages train "
                 "only data of the served artifact; an SAO stage takes its lag bound as max_artifact_lag."

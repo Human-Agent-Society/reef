@@ -2,7 +2,7 @@
 
 - ``recipe`` — ``OpenClawRLRecipe``: the class of each step of the loop. The recipe takes no report type: the
   feedback on a turn is the next state of its session.
-- ``samples`` — control: ``OpenClawRLSamples`` finds the session of each turn, gives each turn with
+- ``samples`` — the samples service: ``OpenClawRLSamples`` finds the session of each turn, gives each turn with
   its next state to the PRM judge, and makes one sample of each judged turn.
 - ``sessions`` / ``turns`` / ``prm`` — the parts that ``samples`` calls: how a session is recognized, what one
   turn's judgment gets and answers, and what one call of the PRM judge does.
