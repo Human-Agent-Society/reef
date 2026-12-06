@@ -142,7 +142,7 @@ class ReasoningBank(HarnessAlgorithm):
             text = trace_text(trace)
             try:
                 # 2. Label the run a success or a failure: by its score, else by the judge model. The label is the
-                #    samples service's concern; label() says why it stays in the method.
+                #    samples class's concern; label() says why it stays in the method.
                 outcome = self.label(trace, text, judge)
                 outcomes[outcome] += 1
                 # 3. Extract: the extractor model writes the memory items of the run, at most max_items_per_trace.

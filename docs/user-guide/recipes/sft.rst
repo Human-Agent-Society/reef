@@ -69,7 +69,7 @@ These keys are in the recipe file:
 - ``recipe.samples.target``: ``demonstration`` (default) or ``response``. A report references exactly one request.
 - ``recipe.samples.max_tokens``: the longest rendered segment, prompt included, that trains; 0 sets no limit.
 - ``recipe.jobs.job_samples`` (required); ``recipe.config.job_parameters``
-  (`job parameters <../../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__).
+  (`job parameters <../../developer-guide/write-a-recipe.rst#the-job-data>`__).
 - Whole conversations: `upload ATIF trajectories <../../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__.
   Agent turns train unless ``is_copied_context: true``; images are refused. A trajectory with a segment over ``max_tokens``
   does not train, and SFT skips untrainable ones with a warning.

@@ -67,27 +67,27 @@ The class subclasses ``HarnessEvolutionRecipe``. So the algorithm is a ``Harness
 evaluation, an ``Evaluation`` as for weights, decides whether the job keeps the edited tree
 (`A recipe that evolves a harness <../developer-guide/write-a-recipe.rst#a-recipe-that-evolves-a-harness>`__).
 
-1. The report (control): no report is needed
+1. Report: no report is needed
 --------------------------------------------
 
 **Class:** ``ScoredRolloutReport`` (`scored_rollout.py <../../reef/core/reports/scored_rollout.py>`__), a class
 that Reef has.
 
 **Implements:** the field ``score``
-(`definition <../developer-guide/write-a-recipe.rst#the-report-control>`__).
+(`definition <../developer-guide/write-a-recipe.rst#report>`__).
 
 ReasoningBank learns from the model calls of a run. The agent calls the model through Reef, and inference stores
 each call. The example sends no report. The recipe keeps the report class of ``HarnessEvolutionRecipe`` for
 clients that report a score for each run
 (`Configuration <../../recipes/reasoning_bank/README.md#configuration>`__).
 
-2. The samples (control): one run, one sample
+2. Samples: one run, one sample
 ---------------------------------------------
 
 **Class:** ``RunSamples`` (`samples.py <../../recipes/reasoning_bank/samples.py>`__), written by ReasoningBank.
 
 **Implements:** ``make_samples(record_set)``
-(`definition <../developer-guide/write-a-recipe.rst#the-samples-control>`__).
+(`definition <../developer-guide/write-a-recipe.rst#samples>`__).
 
 ReasoningBank needs one sample for each finished run. An agent sends one model call for each turn of a run, and
 each call holds the transcript before it. So the call that ends with a final reply holds the whole run, and a
@@ -108,7 +108,7 @@ one sample: the whole run. Every other call makes no sample. The sample has no s
 labels the run.
 
 **The data of a job.** The paper extracts the memory items when a task is completed. The recipe keeps the default
-of a harness recipe (`definition <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__): a job holds its
+of a harness recipe (`definition <../developer-guide/write-a-recipe.rst#the-job-data>`__): a job holds its
 samples as they come, and the default job size is 1. Each finished run thus starts one job. To learn from more
 runs in one job, set ``recipe.jobs.job-samples``.
 
@@ -203,7 +203,7 @@ header with the name and the description, then the title and the content:
 has.
 
 **Implements:** ``accepts(scores)``, with no sides
-(`definition <../developer-guide/write-a-recipe.rst#the-evaluation-evaluation>`__).
+(`definition <../developer-guide/write-a-recipe.rst#evaluation>`__).
 
 The paper adds new items to the memory with "a simple addition operation". So ReasoningBank names the policy that
 keeps every tree that passed validation. The training service calls the policy in the same job, after ``run``

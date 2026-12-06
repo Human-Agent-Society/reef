@@ -12,7 +12,7 @@ activation rule is set in the recipe file that a scenario mounts
 `Run Reef in production <../user-guide/production.rst>`__ is the task guide for the same choices.
 
 .. figure:: ../assets/production-interfaces-light.svg
-   :alt: The plug points of a Reef deployment around its six services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, each plug point has a setting and a base class. The deployment file holds each setting, except activation: the recipe file that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: harness.executor, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
+   :alt: The plug points of a Reef deployment around its seven services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, each plug point has a setting and a base class. The deployment file holds each setting, except activation: the recipe file that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: harness.executor, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
 
 .. list-table::
    :header-rows: 1
@@ -96,7 +96,7 @@ on the run that the call belongs to. A client needs no Reef package.
 
 **Who calls it, and when.** The client calls Reef. The inference service answers each model call, stores it as a
 record, and returns the record's ID: the receipt. Control answers each report, and checks it with the recipe's
-`report type <write-a-recipe.rst#the-report-control>`__. In a
+`report type <write-a-recipe.rst#report>`__. In a
 `split deployment <../user-guide/production.rst#split-the-services>`__ the two services have their own addresses.
 
 **Select it.** The client sets its base URL to Reef's address and its API key to a token of the deployment. The
@@ -621,7 +621,7 @@ each underscore. `Write a training backend <#training-backend>`__ has the rules 
 - No test of CI trains on a GPU or calls the Tinker service. The TTT-Discover recipe states that its Tinker
   backend has no measured results.
 - An algorithm with its own loss needs one class for each backend
-  (`Write a recipe <write-a-recipe.rst#the-algorithm-training>`__). The built-in ``sft`` algorithm has a class
+  (`Write a recipe <write-a-recipe.rst#algorithm>`__). The built-in ``sft`` algorithm has a class
   for Slime and a class for Tinker only.
 
 Activation rule
@@ -641,7 +641,7 @@ Reef builds the rule from the ``activation`` section of a recipe file when a sce
 recipe with a wrong section.
 
 **Select it.** A weight recipe names an ``Evaluation`` class in its attribute ``evaluation``
-(`Write a recipe <write-a-recipe.rst#the-evaluation-evaluation>`__); the default is ``always``. An activation rule
+(`Write a recipe <write-a-recipe.rst#evaluation>`__); the default is ``always``. An activation rule
 is an ``Evaluation``. The ``activation``
 section of the recipe file names another rule in its place, for every scenario that mounts the recipe
 (`recipe-demo.yaml <../../recipes/beta/reefine/examples/configs/recipe-demo.yaml>`__):

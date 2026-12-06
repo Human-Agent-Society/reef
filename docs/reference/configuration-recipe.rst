@@ -119,7 +119,7 @@ Choose a ``recipe.implementation``:
   source checkout. Existing ``PYTHONPATH`` entries take priority.
 
 Only dotted classes accept ``samples``, ``jobs``, ``report`` and the ``pipeline`` and ``activation`` sections.
-For backend job parameters see `Job parameters <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__.
+For backend job parameters see `Job parameters <../developer-guide/write-a-recipe.rst#the-job-data>`__.
 
 The ``algorithm`` options belong to the recipe's `algorithm <../developer-guide/write-an-algorithm.rst>`__. The
 recipe puts them in the parameters of each job that trains its algorithm, as ``algorithm_options``. A training
@@ -187,7 +187,7 @@ The ``activation`` section
 --------------------------
 
 Without this section, the ``evaluation`` class of a weight recipe, an ``Evaluation``, decides whether a new artifact activates
-(`Write a recipe <../developer-guide/write-a-recipe.rst#the-evaluation-evaluation>`__). Its default is ``always``.
+(`Write a recipe <../developer-guide/write-a-recipe.rst#evaluation>`__). Its default is ``always``.
 Every other recipe activates each new artifact at once. The section names another rule in its place. Use ``never``
 to keep new artifacts inactive. A scenario can override the rule through `scenario updates
 <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__. The scenario's settings show the rule that applies
@@ -213,6 +213,6 @@ Omit ``pipeline`` to use the recipe's classes. To replace the samples class or t
 ``pipeline.samples.module`` or ``pipeline.jobs.module`` to a ``package.module:ClassName``. Their settings stay in
 ``recipe.samples`` or ``recipe.jobs``.
 
-See `job size <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__,
-`staleness <../developer-guide/write-a-recipe.rst#the-samples-control>`__ and
+See `job size <../developer-guide/write-a-recipe.rst#the-job-data>`__,
+`staleness <../developer-guide/write-a-recipe.rst#samples>`__ and
 `per-scenario overrides <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.
