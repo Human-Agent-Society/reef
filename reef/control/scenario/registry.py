@@ -234,6 +234,7 @@ class ScenarioRegistry:
         *,
         allow_implicit_creation: bool | None = None,
         serves: bool = True,
+        recipe: Mapping[str, Any] | None = None,
     ) -> Scenario | None:
         """Resolve a scenario, creating it when allowed.
 
@@ -243,14 +244,18 @@ class ScenarioRegistry:
         created scenario's root snapshot holds the artifact item ``start``, or
         the recipe's default start when ``start`` is ``None``
         (``ScenarioFactory.load_or_create``). A created scenario serves its start when ``serves`` is true, and
-        nothing when it is false (``ScenarioSettings.serves``); an existing scenario ignores ``serves``.
+        nothing when it is false (``ScenarioSettings.serves``); an existing scenario ignores ``serves``. A created
+        scenario mounts ``recipe`` (``ScenarioSettings.recipe``) before its root is written, so the root holds the
+        default start of that recipe, such as a harness recipe's seed tree; when the first load with it fails, the
+        scenario keeps no recipe. An existing scenario ignores ``recipe``, which ``set_recipe`` mounts. The caller
+        checks ``recipe`` first (``check_recipe``).
         """
         if allow_implicit_creation is None:
             allow_implicit_creation = self._allow_implicit_creation
         with self.lock_for(scenario):
             if not allow_implicit_creation and not self.has(scenario):
                 return None
-            return self._resolve(scenario, start, serves)
+            return self._resolve(scenario, start, serves, recipe)
 
     def get_loaded(self, scenario: str) -> Scenario | None:
         """The loaded instance, or None: nothing is created or recovered, and the scenario's lock is not taken.
@@ -674,7 +679,9 @@ class ScenarioRegistry:
                 instance.name,
             )
 
-    def _resolve(self, scenario: str, start: ItemStart | None, serves: bool) -> Scenario:
+    def _resolve(
+        self, scenario: str, start: ItemStart | None, serves: bool, recipe: Mapping[str, Any] | None = None
+    ) -> Scenario:
         with self._lock:
             current = self._scenarios.get(scenario)
         if current is not None:
@@ -683,9 +690,19 @@ class ScenarioRegistry:
         created = not self._scenario_factory.has_registration(scenario)
         if created:
             self.check_creation(scenario)
+        mounted = created and recipe is not None
+        if created and recipe is not None:
+            # Stored before the root, so that the root holds the recipe's default start.
+            self._storage.write_settings(scenario, replace(self._storage.read_settings(scenario), recipe=dict(recipe)))
         self.take_load_slot(scenario)
         try:
-            current = self._scenario_factory.load_or_create(scenario, start)
+            try:
+                current = self._scenario_factory.load_or_create(scenario, start)
+            except BaseException:
+                if mounted:
+                    # A recipe that fails the first load is not kept: the scenario loads with no recipe of its own.
+                    self._storage.write_settings(scenario, replace(self._storage.read_settings(scenario), recipe=None))
+                raise
             if created and not serves:
                 # The setting is stored before control can see the instance, so control never asks for its engine.
                 self._storage.write_settings(scenario, replace(self._storage.read_settings(scenario), serves=False))

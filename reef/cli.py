@@ -9,21 +9,23 @@ a config's components and assembles their processes. Run `reef serve --help` for
 config options; the configuration reference documents the layout.
 
 Named recipe YAML is deployment data, not library data: point
-``REEF_RECIPE_CONFIG_DIR`` at your own directory.
+``REEF_RECIPE_CONFIG_DIR`` at your own directory. ``reef scenario mount`` mounts
+a recipe file on a scenario of a running Reef.
 """
 
 from __future__ import annotations
 
 import sys
 
-_COMMANDS = {"serve"}
+_COMMANDS = {"serve", "scenario"}
 
 
 def _help_text():
     return """\
 usage: reef <command> [options]
 
-  serve  Start inference, connect a provider, or run a configured stack
+  serve     Start inference, connect a provider, or run a configured stack
+  scenario  Mount a recipe file on a scenario of a running Reef
 
   -c CONFIG   Optional config file; omitted means configuration-free startup
   --version   Print the installed reef version
@@ -32,6 +34,7 @@ Examples:
   reef serve --inference.upstream-url http://localhost:8000 --inference.upstream-model my-model
   reef serve -c path/to/local-sglang.yaml
   reef serve -c path/to/external-provider.yaml
+  reef scenario mount demo path/to/recipe.yaml
 """
 
 
@@ -62,9 +65,13 @@ def main(argv=None):
 
     from reef.deploy import DeployConfigError, DeployStartupError
     from reef.deploy import main as _serve_main
+    from reef.deploy.scenario_cli import main as _scenario_main
 
     try:
-        _serve_main(rest)
+        if cmd == "scenario":
+            _scenario_main(rest)
+        else:
+            _serve_main(rest)
     except DeployConfigError as exc:
         # Deploy config errors are typed library errors; the CLI owns the exit.
         print(f"[reef] ERROR: {exc}", file=sys.stderr)

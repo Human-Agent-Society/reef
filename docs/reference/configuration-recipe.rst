@@ -120,10 +120,16 @@ A mounted recipe is a JSON object with these keys:
 
 - ``implementation`` (required): ``recipe`` or a ``package.module:ClassName``, as in the ``recipe`` section.
 - ``config``, ``samples``, ``jobs``, ``algorithm`` and ``report``: as in the ``recipe`` section.
-- ``activation``: as the ``activation`` section.
+- ``pipeline`` and ``activation``: as the sections of those names.
 
 Reef reads the object as it reads these sections of a deployment file, with the deployment's other settings, such
 as the model. The same sections give the same recipe. The object has no ``${...}`` references: give each value.
+
+``reef scenario mount SCENARIO FILE`` mounts a recipe file: a YAML file with a ``recipe`` section and, optionally,
+``pipeline`` and ``activation`` sections. The command expands the file's ``${VAR}`` references from the environment,
+and sends the sections as one object to ``POST /reef/scenarios`` with the service token (``--token``, by default
+``$REEF_TOKEN``). It creates the scenario when it does not exist. ``--url`` names the Reef server (by default
+``http://127.0.0.1:8900``).
 
 .. code:: json
 

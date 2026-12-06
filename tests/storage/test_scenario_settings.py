@@ -163,7 +163,7 @@ def test_reading_settings_of_an_unknown_scenario_creates_nothing(tmp_path):
         ([], "an object or null"),
         ({"config": {}}, "implementation must be a non-empty string"),
         ({"implementation": " "}, "implementation must be a non-empty string"),
-        ({"implementation": "recipe", "pipeline": {}}, "takes the keys"),
+        ({"implementation": "recipe", "runtime": {}}, "takes the keys"),
         ({"implementation": "recipe", "report": {}}, "report must be a string"),
         ({"implementation": "recipe", "jobs": [1]}, "jobs must be an object"),
         ({"implementation": "recipe", "config": {"limit": float("nan")}}, "encode as JSON"),

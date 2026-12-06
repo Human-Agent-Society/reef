@@ -18,6 +18,7 @@ from reef.config.layout import (
     name_recipe_classes,
     normalize_component_config,
     normalize_component_layout,
+    reject_null_settings,
     translate_layout,
 )
 from reef.config.loading import interpolate_config, interpolate_config_values
@@ -152,19 +153,23 @@ def mounted_recipe_settings(settings: ServiceSettings, recipe: Mapping[str, Any]
     """``settings`` with the recipe sections of ``recipe``, the recipe that a scenario mounts
     (``ScenarioSettings.recipe``), in place of the deployment's.
 
-    ``recipe`` holds a deployment file's ``recipe`` section and its ``activation`` section under ``activation``.
-    It goes through the steps that ``reef serve`` takes for a file: the layout translation, the check of the
-    values that the recipe class declares, and the naming of its stage classes, report type and activation rule
-    (``name_recipe_classes``). It has no references and no environment variables to expand. The result keeps the
-    deployment's other settings, such as the model path. Raise ``ValueError`` for a section that the translation
-    or the checks refuse.
+    ``recipe`` holds a recipe object: the keys of a ``recipe`` section, and the ``activation`` and ``pipeline``
+    sections under their names. It goes through the steps that ``reef serve`` takes for these sections of a file: the
+    layout translation, the check of the values that the recipe class declares, and the naming of its stage classes,
+    report type and activation rule (``name_recipe_classes``). It has no references and no environment variables to
+    expand. The result keeps the deployment's other settings, such as the model path. Raise ``ValueError`` for a
+    section that the translation or the checks refuse, and for a null value of a setting that takes none.
     """
-    public: dict[str, Any] = {"recipe": {key: value for key, value in recipe.items() if key != "activation"}}
-    if "activation" in recipe:
-        public["activation"] = recipe["activation"]
+    public: dict[str, Any] = {
+        "recipe": {key: value for key, value in recipe.items() if key not in ("activation", "pipeline")}
+    }
+    for section in ("activation", "pipeline"):
+        if section in recipe:
+            public[section] = recipe[section]
     config = translate_layout(public)
     arguments = component_config_arguments(config)
     config = normalize_component_layout(config, arguments)
+    reject_null_settings(config, arguments)
     config = name_recipe_classes(normalize_component_config(normalize_service_config(config), arguments))
     mounted = service_config_from_mapping(config)
     return dataclasses.replace(
