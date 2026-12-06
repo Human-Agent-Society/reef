@@ -9,13 +9,14 @@ repository, and does not ship in the Reef wheel: run it from a Reef checkout.
 
 ## Run an example
 
-Each example directory holds two files and a launcher:
+Each example directory holds two files, and optionally a launcher:
 
 - `serve.yaml`: the deployment file, which `reef serve` reads.
 - `recipe.yaml`: the recipe file, which the example's scenario mounts.
-- `run.sh`: starts Reef from `serve.yaml`, mounts `recipe.yaml` on the scenario, and runs the loop (`run.py`).
+- `run.sh` (optional): starts Reef from `serve.yaml`, mounts `recipe.yaml` on the scenario, and runs the loop
+  (`run.py`). An example without one, such as `minimal/`, has a client script or a README that gives the commands.
 
-Set up the example once, then run it:
+Set up an example that has a `run.sh` once, then run it:
 
 ```bash
 cd recipes/sao/examples/imo_answerbench
@@ -76,8 +77,10 @@ Copy a deployment file and adapt it. A flag overrides one key of the file, for e
 `reef serve -c recipes/basic/external-provider.yaml --reef.port 9000`
 ([The deployment file](../docs/reference/configuration.rst)).
 
-[`tests/api/test_training_server.py`](../tests/api/test_training_server.py) starts the Reef server from every
-deployment file of the cookbook.
+[`tests/recipes/sao/test_sao_configs.py`](../tests/recipes/sao/test_sao_configs.py) resolves every deployment file
+of the cookbook and loads its recipe file. Add a new deployment file to the expected set of
+`test_user_facing_example_deployments_are_discovered`, or the test fails. The module skips where `torch` is not
+installed, so run it where torch is, as CI does.
 
 ## Beta recipes
 

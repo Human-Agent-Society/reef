@@ -32,7 +32,7 @@ and the classes that Reef has. To learn how the classes fit together, read
    * - ``evaluation``
      - ``Evaluation``
      - control
-     - Once for each new version
+     - Once for each new version: when training publishes it, or when its evaluation finishes
 
 Report
 ------
@@ -255,6 +255,10 @@ Evaluation
   arguments.
 - ``sides`` is ``()``, ``("candidate",)`` or ``("candidate", "current")``. Before it asks, Reef runs the evaluation
   tasks with each side. With ``()``, no task runs. Only a harness recipe has the side ``current``.
+- For a weight recipe, control asks when a training step publishes the version (``sides = ()``), or when the
+  evaluation of the version on the scenario's ``artifact_evaluation`` tasks finishes. Without ``artifact_evaluation``,
+  a class that reads scores lets no version serve
+  (`Write a recipe <../developer-guide/write-a-recipe.rst#the-evaluation>`__).
 
 ``VersionScores`` (`evaluation.py <../../reef/core/evaluation.py>`__):
 
@@ -326,5 +330,7 @@ What an accepted version is:
      - Candidate and current
      - A tree that scores better than the current tree
 
-The ``activation`` section of the recipe file can name another class
+``AlwaysActivate``, ``NeverActivate`` and ``EvaluatedActivation`` are activation rules (``ActivationRule``):
+``Evaluation`` classes that the ``activation`` section of a recipe file names with a config. That section, or a
+scenario's ``activation`` setting, replaces the recipe's ``evaluation`` class
 (`the activation section <configuration-recipe.rst#the-activation-section>`__).

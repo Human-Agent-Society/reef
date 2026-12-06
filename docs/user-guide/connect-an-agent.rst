@@ -42,14 +42,20 @@ scenario ``demo``:
    export REEF_TOKEN=reef-local
 
 Any deployment works, such as the one of `Use Reef <use-reef.rst>`__. Without one, put Reef in front of a hosted
-model. This needs a `Reef checkout <../getting-started/installation.rst>`__, and no GPU and no recipe:
+model, as the `Quickstart <../getting-started/quickstart.rst>`__ does. This needs `Reef installed
+<../getting-started/installation.rst#install-reef-on-a-laptop>`__, and no GPU and no recipe. In its own terminal, with
+the environment active:
 
 .. code:: bash
 
-   export REEF_UPSTREAM_API_KEY=sk-...
-   reef serve --inference.upstream-url https://api.openai.com --inference.upstream-model gpt-4o
+   export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
+   reef serve --model openai/gpt-4o-mini
 
-Each setting is also a variable, such as ``REEF_UPSTREAM_URL``, and a key of a deployment file
+With `Ollama <https://ollama.com>`__, run ``reef serve --model ollama/<model>``; it needs no key. ``reef serve`` stays
+in the foreground: run the commands of this page in another terminal, with ``REEF_URL`` and ``REEF_TOKEN`` set.
+
+``--model openai/<model>`` sets ``inference.upstream-url`` and ``inference.upstream-model``, and takes the key from
+``REEF_UPSTREAM_API_KEY``. A deployment file sets the same keys
 (`recipes/basic/external-provider.yaml <../../recipes/basic/external-provider.yaml>`__).
 ``inference.upstream-api`` says which API Reef speaks when it calls the model itself: ``openai`` (the default),
 ``responses`` or ``anthropic``.
@@ -164,16 +170,34 @@ Use this way for Claude Code, Codex, OpenCode or pi, with a scenario that mounts
 connects the agent. From then on, the agent sends its model calls through Reef and loads the harness that the
 scenario serves.
 
-You need three things. The deployment file's ``harness.adapter`` names the agent (the default is ``pi``), and the
-scenario mounts a harness recipe (`serve.yaml <../../recipes/gepa/examples/aime/serve.yaml>`__). The model behind Reef
-answers the agent's API (`The adapters`_). The machine runs Linux or macOS, with Python 3.10 or later; ``connect``
-installs a missing agent with npm, so it also needs Node.js.
+You need three things:
+
+- A deployment with a ``harness`` section, whose ``harness.adapter`` names the agent (the default is ``pi``). The
+  ``--model`` server of `How a client talks to Reef`_ has none, so ``connect`` answers that the scenario serves no
+  files.
+- A scenario that mounts a harness recipe. The model behind Reef must answer the agent's API (`The adapters`_).
+- A machine with Linux or macOS, Python 3.10 or later, and Node.js: ``connect`` installs a missing agent with npm.
+
+The ReasoningBank example has both files (`Evolve a harness: ReasoningBank <evolve-your-harness-memory.rst>`__).
+Its deployment file expects ``qwen3-8b`` at ``http://127.0.0.1:8000``; ``--model`` puts Reef in front of OpenAI
+instead. In the first terminal, from the checkout root, with the environment active:
 
 .. code:: bash
 
-   pip install reef-client
+   export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
+   reef serve -c recipes/reasoning_bank/examples/serve.yaml --model openai/gpt-4o-mini
+
+In a second terminal, from the checkout root, with the environment active, mount the recipe on ``demo`` and connect
+pi:
+
+.. code:: bash
+
+   export REEF_URL=http://127.0.0.1:8900 REEF_TOKEN=reef-local
+   reef scenario mount demo recipes/reasoning_bank/examples/recipe.yaml
    reef-client harness connect demo --reef "$REEF_URL"
    # Done. Open a new terminal and run pi.
+
+On a machine without Reef, install the client first: ``pip install reef-client``.
 
 ``connect`` installs the harness in ``~/.local/share/reef-client/harness/<scenario>/``, with the token in a file that
 only you can read. It registers the harness with the agent's own plugin command, so your own configuration of the

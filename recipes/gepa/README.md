@@ -86,7 +86,7 @@ held-out gain of 16.00 points against 12.67 for upstream; the order changes betw
 
 - GEPA's merge of two candidates is not implemented: each child comes from one parent.
 - The reflection prompt is upstream's, word for word, so it holds trace text without a fence. Use traffic that you
-  trust, or an [`activation`](../../docs/reference/configuration-settings.rst#recipe) rule that lets a person activate
+  trust, or an [`activation`](../../docs/reference/configuration-recipe.rst#the-activation-section) rule that lets a person activate
   each tree.
 
 ## Files
@@ -95,7 +95,7 @@ held-out gain of 16.00 points against 12.67 for upstream; the order changes betw
 gepa/
   __init__.py           exports GEPARecipe, GEPA, GEPASettings, Feedback and ScoreFeedback
   recipe.py             GEPARecipe: the class of each part of an iteration, by the service that runs it
-  jobs.py               samples, the data of a job: MinibatchJobData, one job is one minibatch
+  jobs.py               control: MinibatchJobData, the data of a job; one job is one minibatch
   algorithm.py          training: GEPA, its settings, one proposal per job, and the archive update of the next job
   evaluation.py         evaluation: ValidationMeanPolicy, the validation pass that keeps a child by its mean score
   feedback.py           the minibatch examples and the Feedback hook that reflection reads

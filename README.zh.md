@@ -123,24 +123,29 @@ curl http://127.0.0.1:8900/reef/scenarios/hello/records -H "$H"
 
 推荐使用 [uv](https://docs.astral.sh/uv/)，下文命令均基于 uv。
 
-### 通过 PyPI 安装
-
-```bash
-uv venv && source .venv/bin/activate
-uv pip install reef-infra
-python3 -c "import reef; print(reef.__version__)"
-```
-
 ### 通过源码安装
 
-开发或运行下文的训练示例时，请使用源码安装。
+从源码目录安装 Reef。文档和下文的示例都运行源码目录中的 recipe。如果主机没有 Python 3.12，`uv` 会自动下载。
 
 ```bash
 git lfs install
 git clone https://github.com/Human-Agent-Society/reef.git
 cd reef
-uv venv && source .venv/bin/activate
+uv venv --python 3.12 && source .venv/bin/activate
 uv pip install -e .
+python3 -c "import reef; print(reef.__version__)"
+```
+
+在每个运行 `reef` 或 `python` 的新终端中，先激活环境（`source .venv/bin/activate`）。如需用 Slime 训练权重，请使用
+[Reef GPU 镜像](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training)。
+
+### 通过 PyPI 安装
+
+PyPI 上的版本早于这些文档，且不含 recipe 和示例。
+
+```bash
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install reef-infra
 python3 -c "import reef; print(reef.__version__)"
 ```
 
@@ -149,32 +154,34 @@ python3 -c "import reef; print(reef.__version__)"
 你启动一个部署，在 scenario 上挂载 recipe，通过 Reef 调用模型，并为每次运行发送 report。随后 Reef 训练新版本并上线。
 [Reef 如何工作](docs/getting-started/concepts.rst)用五分钟讲清这些概念。
 
-本示例用 SAO recipe（arXiv:2607.07508）训练模型权重。请在 Reef 源码目录下运行，并使用
-[进化模型](docs/user-guide/evolve-your-model.rst)中列出的 GPU。
+本示例用 SAO recipe（arXiv:2607.07508）训练模型权重，使用[进化模型](docs/user-guide/evolve-your-model.rst)中列出的 GPU。
+所有命令都在 [Reef GPU 镜像](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training)中运行。
 
 ### 1. 启动部署
 
-部署文件（`serve.yaml`）设置模型、训练后端和存储。`reef serve` 在启动时读取它一次。
+部署文件（`serve.yaml`）设置模型、训练后端和存储。`reef serve` 在启动时读取它一次。在第一个终端中启动 Reef，它会保持在前台运行：
 
 ```bash
-uv pip install -e ".[slime]" && uv pip install --no-deps --group runtime
-
 export MODEL_PATH="Qwen/Qwen2.5-1.5B-Instruct"
 export REEF_TOKEN="reef-local"
 
 reef serve -c recipes/sao/examples/imo_answerbench/serve.yaml \
   --inference.model-path "$MODEL_PATH" \
   --reef.port "8900"
-
-curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
 ```
 
 ### 2. 挂载 recipe
 
-recipe 文件（`recipe.yaml`）设置一个 scenario 如何学习。下面的命令创建 scenario `hello-reef`，并在其上挂载 SAO recipe。
-没有挂载 recipe 的 scenario 只保存记录、不训练。
+recipe 文件（`recipe.yaml`）设置一个 scenario 如何学习。没有挂载 recipe 的 scenario 只保存记录、不训练。
+
+在镜像中打开第二个终端（`docker exec -it reef-gpu bash`）。`/healthz` 有响应后，创建 scenario `hello-reef` 并在其上挂载
+SAO recipe：
 
 ```bash
+export MODEL_PATH="Qwen/Qwen2.5-1.5B-Instruct"
+export REEF_TOKEN="reef-local"
+
+curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
 reef scenario mount hello-reef recipes/sao/examples/imo_answerbench/recipe.yaml
 ```
 
@@ -239,6 +246,8 @@ reef.post(
     json={"score": float(matched), "feedback": "matched" if matched else "wrong answer", "references": [receipt]},
 ).raise_for_status()
 ```
+
+把它保存为 `client.py`，然后在第二个终端中运行 `python client.py`。
 
 Reef 按 recipe 的**上报 schema** 校验每条 report（[`reef/core/reports/`](reef/core/reports)）。
 

@@ -16,7 +16,8 @@ where it keeps its data. You write it in the **deployment file**, ``serve.yaml``
 
 **2. The scenario.** A scenario is one workload, such as one agent or one product feature. Each scenario has its
 own records, its own training and its own versions. One deployment serves many scenarios. A request names its
-scenario in the header ``x-reef-scenario``.
+scenario in the header ``x-reef-scenario``. On Slime, a deployment trains the weights of one scenario only: a
+second scenario that trains needs a second deployment.
 
 **3. The recipe.** A recipe is how a scenario learns: which feedback to use, how to turn it into training data, which
 algorithm trains, and when a new version serves. You write it in the **recipe file**, ``recipe.yaml``.
@@ -99,14 +100,23 @@ The recipe file names the recipe class and two of its settings. This is the whol
      jobs:
        job-samples: 4  # four such runs make one training job
 
-Three commands start the loop, on a host with two GPUs:
+Two terminals run the loop, on a host with two GPUs, inside the `Reef GPU image
+<installation.rst#build-the-gpu-image-for-weight-training>`__ with the model in ``~/models``. In the first terminal,
+start the deployment. ``reef serve`` stays in the foreground:
 
 .. code:: bash
 
    export REEF_TOKEN=reef-local REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
-   reef serve -c recipes/minimal/examples/slime/serve.yaml                      # 1. start the deployment
-   reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml          # 2. mount the recipe on "demo"
-   python recipes/minimal/examples/client.py                                    # 3. call the model and report
+   reef serve -c recipes/minimal/examples/slime/serve.yaml
+
+In a second terminal, when ``curl -f http://127.0.0.1:8900/healthz`` answers, mount the recipe on the scenario
+``demo`` and run the client:
+
+.. code:: bash
+
+   export REEF_TOKEN=reef-local
+   reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
+   python recipes/minimal/examples/client.py
 
 The client calls the model through Reef, checks each answer, and reports a score. After four runs that pass, Reef
 trains a new version and serves it. `Use Reef <../user-guide/use-reef.rst>`__ runs this example step by step.

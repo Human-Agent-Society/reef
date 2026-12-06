@@ -21,11 +21,16 @@ The example is the recipe ``minimal`` (`recipes/minimal/ <../../recipes/minimal/
 model on the runs that pass your own check. Each step below says what you do and why, gives the command, shows what
 you should see, and says where to read more.
 
-Before you start, you need a `Reef checkout <../getting-started/installation.rst>`__ and one of these:
+Before you start, you need one of these:
 
-- Two GPUs, as on this page: one serves the model, the other trains it. Use the
-  `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__.
-- A Tinker API key, on a host without GPUs. Step 1 gives the commands that differ.
+- Two GPUs, as on this page: one serves the model, the other trains it. Set up the
+  `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__, with
+  ``Qwen/Qwen2.5-1.5B-Instruct`` in ``~/models``, and run every command of this page in its shell.
+- A Tinker API key, on a host without GPUs, and `Reef from a checkout
+  <../getting-started/installation.rst#install-reef-on-a-laptop>`__. Step 1 gives the commands that differ.
+
+On Slime, one deployment trains one scenario. A second scenario that trains needs a second deployment, on other
+ports.
 
 To improve an agent's harness (its rules and skills) instead of its weights, you need no GPU: see
 `Evolve a harness <evolve-your-harness.rst>`__.
@@ -37,25 +42,26 @@ Reef reads two files. The deployment file says what Reef runs: the model, the tr
 reads it once, at start. The recipe file says how one workload learns. You mount it on a scenario, and you can change
 it while Reef runs. A scenario is one workload, with its own records, samples and versions.
 
-Download the model and start Reef with the deployment file of the example:
+In the first terminal, start Reef with the deployment file of the example:
 
 .. code:: bash
 
-   hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ~/models/Qwen2.5-1.5B-Instruct
    export REEF_TOKEN=reef-local
    export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
    reef serve -c recipes/minimal/examples/slime/serve.yaml
 
-``reef serve`` starts the inference engine and the Reef services in the foreground. In a second terminal, check
-that Reef answers, then mount the recipe file on the scenario ``demo``:
+``reef serve`` starts the inference engine and the Reef services, and stays in the foreground. Open a second
+terminal (in the GPU image: ``docker exec -it reef-gpu bash``). When ``/healthz`` answers ``{"ok": true}``, mount
+the recipe file on the scenario ``demo``:
 
 .. code:: bash
 
+   export REEF_TOKEN=reef-local
    curl -f http://127.0.0.1:8900/healthz
    reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
 
-``healthz`` answers ``{"ok": true}``. The mount creates the scenario and stores the recipe. This is the recipe file
-(`recipe.yaml <../../recipes/minimal/examples/slime/recipe.yaml>`__):
+``reef scenario mount`` sends the token of ``$REEF_TOKEN``. The mount creates the scenario and stores the recipe.
+This is the recipe file (`recipe.yaml <../../recipes/minimal/examples/slime/recipe.yaml>`__):
 
 .. code:: yaml
 
@@ -71,15 +77,27 @@ that Reef answers, then mount the recipe file on the scenario ``demo``:
 ``implementation`` names the recipe class as ``<module>:<class>``. Reef checks the recipe before it stores it, and
 refuses a recipe that fails a check. A scenario without a recipe keeps its records and trains nothing.
 
-On Tinker, start the Tinker files instead. Every later step is the same:
+The comment names a key of the deployment file: on Slime, ``training.config.global_batch_size`` in ``serve.yaml`` is
+also 4, so one job of four runs is one optimizer step.
+
+On Tinker, start the Tinker files instead. Every later step is the same. In the first terminal, from the checkout
+root:
 
 .. code:: bash
 
-   uv pip install -e '.[tinker]' -e ./third_party/reef-client
+   source .venv/bin/activate
+   uv pip install -e '.[tinker]'
    export TINKER_API_KEY="..."
    export REEF_TOKEN=reef-local
    export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
    reef serve -c recipes/minimal/examples/tinker/serve.yaml
+
+In a second terminal, from the checkout root, when ``/healthz`` answers:
+
+.. code:: bash
+
+   source .venv/bin/activate
+   export REEF_TOKEN=reef-local
    reef scenario mount demo recipes/minimal/examples/tinker/recipe.yaml
 
 `The deployment file <../reference/configuration.rst>`__ and `The recipe file
@@ -137,12 +155,16 @@ four have passed, and then waits until the new version serves:
        print(f"{left} + 2 -> {answer!r}: score {score}")
        passed, left = passed + int(score), left + 1
 
-   # 2. Reef trains one job on the four runs, commits the new version and serves it.
+``ask`` is the call of step 2, and ``report`` is the report of step 3. Then Reef trains one job on the four runs,
+commits the new version and serves it. The client waits for that version: ``trained_version`` reads the scenario's
+commits.
+
+.. code:: python
+
    while (commit := trained_version()) is None:
        time.sleep(10)
 
-``ask`` is the call of step 2, ``report`` is the report of step 3, and ``trained_version`` reads the scenario's
-commits. Run the client in the second terminal:
+Run the client in the second terminal (on Tinker, with the environment active):
 
 .. code:: bash
 
@@ -179,11 +201,14 @@ one again:
    for artifact in artifacts:
        print(artifact["artifact_id"], artifact["operation"], "active" if artifact["active"] else "not active")
 
-   # 2. Serve the first version again: it takes 100 percent of the scenario's traffic.
+Then it serves the first version again. The first version takes 100 percent of the scenario's traffic:
+
+.. code:: python
+
    first = artifacts[-1]["artifact_id"]
    body, _ = client.post(f"/reef/scenarios/{SCENARIO}/update", SCENARIO, {"served": {first: 100}})
 
-Run it:
+Run it in the second terminal:
 
 .. code:: bash
 
@@ -301,7 +326,8 @@ Common tasks
    * - Go back to an earlier version
      - `Set what the scenario serves <operate.rst#set-what-a-scenario-serves>`__, as in step 5
    * - Run a second workload
-     - ``reef scenario mount <scenario> recipe.yaml``. Slime trains one scenario per deployment
+     - ``reef scenario mount <scenario> recipe.yaml``. On Slime, a second scenario that trains needs a second
+       deployment
    * - Keep the records in PostgreSQL
      - `Keep the state <production.rst#keep-the-state>`__
    * - Run the services on several hosts

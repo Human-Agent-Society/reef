@@ -128,24 +128,31 @@ Each learning cycle has four steps:
 
 We recommend [uv](https://docs.astral.sh/uv/). The commands below use it.
 
-### From PyPI
-
-```bash
-uv venv && source .venv/bin/activate
-uv pip install reef-infra
-python3 -c "import reef; print(reef.__version__)"
-```
-
 ### From source
 
-Use a source checkout for development and for the training examples below.
+Install Reef from a checkout. The docs and the examples below run the recipes of the checkout. `uv` downloads Python
+3.12 if the host does not have it.
 
 ```bash
 git lfs install
 git clone https://github.com/Human-Agent-Society/reef.git
 cd reef
-uv venv && source .venv/bin/activate
+uv venv --python 3.12 && source .venv/bin/activate
 uv pip install -e .
+python3 -c "import reef; print(reef.__version__)"
+```
+
+Activate the environment (`source .venv/bin/activate`) in each new terminal that runs `reef` or `python`. To train
+weights with Slime, use the
+[Reef GPU image](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training).
+
+### From PyPI
+
+The PyPI release predates these docs, and has no recipes or examples.
+
+```bash
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install reef-infra
 python3 -c "import reef; print(reef.__version__)"
 ```
 
@@ -155,33 +162,37 @@ You start a deployment, mount a recipe on a scenario, call the model through Ree
 trains a new version and serves it. [How Reef works](docs/getting-started/concepts.rst) explains these ideas in five
 minutes.
 
-This walkthrough trains model weights with the SAO recipe (arXiv:2607.07508). Run it from a Reef checkout, on the
-GPUs that [Evolve a model](docs/user-guide/evolve-your-model.rst) lists.
+This walkthrough trains model weights with the SAO recipe (arXiv:2607.07508), on the GPUs that
+[Evolve a model](docs/user-guide/evolve-your-model.rst) lists. Run every command inside the
+[Reef GPU image](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training).
 
 ### 1. Start a deployment
 
 The deployment file (`serve.yaml`) sets the model, the training backend and the storage. `reef serve` reads it once,
-at startup.
+at startup. In the first terminal, start Reef. It stays in the foreground:
 
 ```bash
-uv pip install -e ".[slime]" && uv pip install --no-deps --group runtime
-
 export MODEL_PATH="Qwen/Qwen2.5-1.5B-Instruct"
 export REEF_TOKEN="reef-local"
 
 reef serve -c recipes/sao/examples/imo_answerbench/serve.yaml \
   --inference.model-path "$MODEL_PATH" \
   --reef.port "8900"
-
-curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
 ```
 
 ### 2. Mount a recipe
 
-The recipe file (`recipe.yaml`) sets how one scenario learns. This command creates the scenario `hello-reef` and
-mounts the SAO recipe on it. A scenario that mounts no recipe keeps its records and trains nothing.
+The recipe file (`recipe.yaml`) sets how one scenario learns. A scenario that mounts no recipe keeps its records
+and trains nothing.
+
+Open a second terminal in the image (`docker exec -it reef-gpu bash`). When `/healthz` answers, create the scenario
+`hello-reef` and mount the SAO recipe on it:
 
 ```bash
+export MODEL_PATH="Qwen/Qwen2.5-1.5B-Instruct"
+export REEF_TOKEN="reef-local"
+
+curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
 reef scenario mount hello-reef recipes/sao/examples/imo_answerbench/recipe.yaml
 ```
 
@@ -248,6 +259,8 @@ reef.post(
     json={"score": float(matched), "feedback": "matched" if matched else "wrong answer", "references": [receipt]},
 ).raise_for_status()
 ```
+
+Save it as `client.py`, and run `python client.py` in the second terminal.
 
 Reef checks each report against the recipe's **report schema** ([`reef/core/reports/`](reef/core/reports)).
 

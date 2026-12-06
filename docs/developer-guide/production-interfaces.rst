@@ -638,8 +638,10 @@ are in `reef/evaluation/activation.py <../../reef/evaluation/activation.py>`__).
 
 **Setting.** The ``activation`` section of the recipe file, ``recipe.yaml``, for every scenario that mounts it
 (`The activation section <../reference/configuration-recipe.rst#the-activation-section>`__). Without it, the weight
-recipe's ``Evaluation`` class decides (`Write a recipe <../reference/recipe-classes.rst#evaluation>`__); the default
-is ``always``. An activation rule is an ``Evaluation``. This block is from
+recipe's ``evaluation`` class decides (`Recipe classes <../reference/recipe-classes.rst#evaluation>`__); the default
+is ``always``. An activation rule is an ``Evaluation`` that a recipe file names with a config, so the section
+replaces that class. For one recipe's own decision, write a plain ``Evaluation`` instead
+(`Write a recipe <write-a-recipe.rst#the-evaluation>`__). This block is from
 `recipe-demo.yaml <../../recipes/beta/reefine/examples/configs/recipe-demo.yaml>`__:
 
 .. code:: yaml
