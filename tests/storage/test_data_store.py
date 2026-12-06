@@ -2103,7 +2103,7 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
             nodes = {index["name"] for index in tables.get_indexes("data_record_node", schema=schema)}
             assert "data_record_node_scenario_bytes" in nodes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(8,)]
+            assert versions.fetchall() == [(9,)]
         # A new use after the upgrade has its item's sequence too.
         store.create("acme", calls(3))
         assert read(store)[1] == ["coding/call-1", "coding/call-2", "coding/call-3"]
@@ -2169,13 +2169,43 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
                 assert not tables.has_table("data_item_scenario", schema=schema)
                 indexes = {index["name"] for index in tables.get_indexes("data_item", schema=schema)}
                 assert ("data_item_by_item_id" in indexes) == (connection.dialect.name == "postgresql")
-                assert "data_item_task_by_sequence" in indexes
+                assert "data_item_task_by_sequence" not in indexes
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(8,)]
+                assert versions.fetchall() == [(9,)]
     with closing(open_durable_store()) as store, store.transaction() as connection:
-        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 9")
+        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 10")
     with pytest.raises(ReefError, match="a later Reef wrote them"):
         open_durable_store()
+
+
+def test_a_store_drops_the_tables_of_the_task_digest_move(open_durable_store):
+    with closing(open_durable_store()) as store:
+        store.create("acme", [trajectory("t1")])
+        schema = store.uses_table.schema
+        prefix = "" if schema is None else f"{schema}."
+        with store.transaction() as connection:
+            # A database of version 8 that a Reef of the task digest move (RFC #1918) made.
+            connection.exec_driver_sql(
+                f"CREATE TABLE {prefix}data_task_digest_move (owner TEXT, item_id TEXT, older_digest VARCHAR(64),"
+                " digest VARCHAR(64), moved_at FLOAT, PRIMARY KEY (owner, item_id, older_digest))"
+            )
+            connection.exec_driver_sql(
+                f"CREATE TABLE {prefix}data_task_digest_cursor (id INTEGER PRIMARY KEY, through_sequence BIGINT)"
+            )
+            connection.exec_driver_sql(
+                f"CREATE INDEX data_item_task_by_sequence ON {prefix}data_item (sequence) WHERE kind = 'task'"
+            )
+            connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 8")
+    with closing(open_durable_store()) as store:
+        assert store.read("acme", "t1").item_id == "t1"
+        with store.transaction(read_only=True) as connection:
+            tables = sqlalchemy.inspect(connection)
+            assert not tables.has_table("data_task_digest_move", schema=schema)
+            assert not tables.has_table("data_task_digest_cursor", schema=schema)
+            indexes = {index["name"] for index in tables.get_indexes("data_item", schema=schema)}
+            assert "data_item_task_by_sequence" not in indexes
+            versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
+            assert versions.fetchall() == [(9,)]
 
 
 def test_sqlite_database_only_read_leaves_the_writer_slot_available(tmp_path):

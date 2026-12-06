@@ -585,9 +585,9 @@ class DeletedItems(SchemaStep):
 class TaskDigestMoves(SchemaStep):
     """Version 7 to 8 of the data tables: the step makes the partial index ``data_item_task_by_sequence`` of the task
     items. A Reef of RFC #1918 also made ``data_task_digest_move`` and ``data_task_digest_cursor``, and moved each task
-    item to the current digest of its files with them. The move ended, and no code reads the index or the tables now;
-    a later step drops them. An earlier Reef refuses the tables: it would give a moved task item's files under the
-    older digest again, and the data store would refuse its retried create."""
+    item to the current digest of its files with them. The move ended; ``DropTaskDigestMoves`` drops the index and the
+    tables. An earlier Reef refuses the tables: it would give a moved task item's files under the older digest again,
+    and the data store would refuse its retried create."""
 
     def apply(self, connection: Connection, schema: str | None) -> None:
         items = Table("data_item", MetaData(schema=schema), Column("sequence", BigInteger), Column("kind", String(16)))
@@ -595,6 +595,21 @@ class TaskDigestMoves(SchemaStep):
         Index("data_item_task_by_sequence", items.c.sequence, sqlite_where=is_task, postgresql_where=is_task).create(
             connection, checkfirst=True
         )
+
+
+class DropTaskDigestMoves(SchemaStep):
+    """Version 8 to 9 of the data tables: the step drops ``data_task_digest_move``, ``data_task_digest_cursor`` and
+    the index ``data_item_task_by_sequence``, each when it exists. The move of the task items to the current digest of
+    their files (RFC #1918) ended, and no Reef since that step reads them. A database that a Reef after the move made
+    at version 8 has the index and no tables. The version changes, so that a Reef of the move refuses the tables: its
+    ``maintain`` would read the dropped tables."""
+
+    def apply(self, connection: Connection, schema: str | None) -> None:
+        tables = MetaData(schema=schema)
+        items = Table("data_item", tables, Column("sequence", BigInteger))
+        Index("data_item_task_by_sequence", items.c.sequence).drop(connection, checkfirst=True)
+        for name in ("data_task_digest_move", "data_task_digest_cursor"):
+            Table(name, tables).drop(connection, checkfirst=True)
 
 
 #: The steps of the data tables, in the order of their versions: step ``n`` upgrades version ``n``.
@@ -606,6 +621,7 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     RetentionIndexes(),
     DeletedItems(),
     TaskDigestMoves(),
+    DropTaskDigestMoves(),
 )
 
 
