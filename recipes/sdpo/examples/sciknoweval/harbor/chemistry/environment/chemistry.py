@@ -43,9 +43,6 @@ SERVICE_URL = os.environ.get("REEF_SERVICE_URL", "http://host.docker.internal:28
 TOKEN = os.environ.get("REEF_TOKEN", "reef-local")
 SCENARIO = os.environ.get("REEF_SCENARIO", "sdpo-chemistry")
 
-#: The service is gone or rejecting requests; waiting cannot help.
-SERVICE_GONE = -1
-
 
 def load_split(split: str) -> list[dict[str, Any]]:
     """The reference's ``train`` or ``test`` split as plain dicts, in file order."""
@@ -160,34 +157,54 @@ def evaluate(client: ReefClient, rows: Sequence[dict[str, Any]], *, n: int, conc
     }
 
 
-def training_step_count() -> int | None:
-    """Training steps committed so far; ``None`` while the service is busy, 0 before the scenario exists."""
+def training_status() -> tuple[int, str | None] | None:
+    """The scenario's finished jobs, once its engines serve its active artifact, and the error of its last job.
+
+    ``None`` while the service is busy or the engines still load the active artifact, and ``(0, None)`` before the
+    scenario exists. Each step is one job, and a job writes several commits (its submission, its checkpoint and its
+    end), so the commit number is no step count. A checkpoint becomes the active artifact when it is committed, and
+    the engines load it after that. Until they serve it, a request runs on the weights before, or gets 503 while the
+    engines load. A job that fails also counts as finished, but it publishes no weights: the error is its error
+    (``last_training_commit.metrics.training_job``), and ``None`` when the last job finished. Raise
+    ``RuntimeError`` when the service is gone or rejects the scenario: waiting cannot help.
+    """
     request = urllib.request.Request(f"{SERVICE_URL}/reef/status", headers={"Authorization": f"Bearer {TOKEN}"})
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             payload = json.loads(response.read())
-    except urllib.error.HTTPError:
-        return SERVICE_GONE  # answered and rejected: not our deployment
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(f"the Reef service at {SERVICE_URL} rejects scenario {SCENARIO}: {error}") from error
     except urllib.error.URLError as error:
         if isinstance(error.reason, (ConnectionRefusedError, socket.gaierror)):
-            return SERVICE_GONE  # refused, or the container cannot name the host: waiting cannot help
+            # Refused, or the container cannot name the host.
+            raise RuntimeError(f"the Reef service at {SERVICE_URL} is gone: {error.reason}") from error
         return None  # stalled behind a train step; try again
     except TimeoutError:
         return None
-    # This run activates nothing and sets no training start, so each commit of the scenario is a training step.
     scenario = payload["scenarios"].get(SCENARIO)
-    return 0 if scenario is None else int(scenario["commit_number"])
+    if scenario is None:
+        return 0, None
+    if scenario["served_artifact_id"] != scenario["artifacts"]["weights"]["active"]:
+        return None  # the engines still load the active artifact; try again
+    last_commit = scenario.get("last_training_commit") or {}
+    job = (last_commit.get("metrics") or {}).get("training_job") or {}
+    failed_job_error = (job.get("error") or "the training job failed") if job.get("event") == "failed" else None
+    return int(scenario["finished_jobs"]), failed_job_error
 
 
 def wait_for_training(expected: int, timeout_s: float) -> int:
-    """Block until the scenario has committed ``expected`` training steps; return the count seen."""
+    """Block until ``expected`` training steps finished and the engines serve the last one; return the count seen.
+
+    For a step (``expected`` above 0), raise ``RuntimeError`` when the step's job failed: the step did not train.
+    """
     deadline = time.time() + timeout_s
     while True:
-        count = training_step_count()
-        if count == SERVICE_GONE:
-            raise RuntimeError(f"the Reef service at {SERVICE_URL} is gone or rejects scenario {SCENARIO}")
-        if count is not None and count >= expected:
-            return count
+        status = training_status()
+        if status is not None and status[0] >= expected:
+            finished_jobs, failed_job_error = status
+            if expected > 0 and failed_job_error is not None:
+                raise RuntimeError(f"training job {expected} of scenario {SCENARIO} failed: {failed_job_error}")
+            return finished_jobs
         if time.time() > deadline:
-            raise TimeoutError(f"training step {expected} did not commit within {timeout_s:.0f}s (seen: {count})")
+            raise TimeoutError(f"training step {expected} did not serve within {timeout_s:.0f}s (seen: {status})")
         time.sleep(5.0)
