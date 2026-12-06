@@ -142,14 +142,15 @@ def recipe_source_root(config_path: str | Path) -> Path | None:
     """The directory that the recipe cookbook (``COOKBOOK_PACKAGE``) imports from, found beside the deployment file.
 
     A scenario mounts a recipe such as ``recipes.sao.recipe:SAORecipe``, whose package is not pip-installed: the
-    ``recipes/`` cookbook ships with the source checkout, above the deployment file that serves it. Walk up from
-    the file to the nearest directory holding that package and return it, so ``reef serve`` can put it on the
-    import path of every process. ``None`` when no ancestor holds it; a mounted class then imports from the
+    ``recipes/`` cookbook ships with the Reef source checkout, beside its ``reef/`` package and above the deployment
+    file that serves it. Walk up from the file to the nearest directory holding both packages and return it, so
+    ``reef serve`` can put it on the import path of every process. Another ``recipes`` package, such as the one of
+    the test suite, is not the cookbook. ``None`` when no ancestor holds both; a mounted class then imports from the
     installed packages and ``PYTHONPATH`` alone.
     """
     config_dir = Path(config_path).resolve().parent
     for ancestor in (config_dir, *config_dir.parents):
-        if (ancestor / COOKBOOK_PACKAGE / "__init__.py").is_file():
+        if (ancestor / COOKBOOK_PACKAGE / "__init__.py").is_file() and (ancestor / "reef" / "__init__.py").is_file():
             return ancestor
     return None
 
