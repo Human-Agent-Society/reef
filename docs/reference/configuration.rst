@@ -18,7 +18,7 @@ request:
    inference:
      upstream-url: https://api.openai.com
      upstream-api-key: ${REEF_UPSTREAM_API_KEY:?}
-     upstream-model: gpt-4o
+     upstream-model: gpt-4o-mini
 
 Set the token and your provider key, and start Reef:
 

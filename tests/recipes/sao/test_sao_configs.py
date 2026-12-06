@@ -197,6 +197,7 @@ _CONFIG_ENV = {
     "OPD_RUN_DIR": "/tmp/reef-opd-config-test",
     "OPD_TEACHER_PATH": "/root/models/Qwen3-32B",
     "REEF_TOKEN": "config-test-token",
+    "REEF_MINIMAL_STATE_DIR": "/tmp/reef-config-test/minimal",
     "SDPO_MODEL_PATH": "/root/models/Qwen3-8B",
     "SDPO_RUN_DIR": "/tmp/reef-config-test/sdpo",
     "SDFT_LR_DECAY_ITERS": "252",

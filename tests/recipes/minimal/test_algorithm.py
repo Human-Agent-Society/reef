@@ -14,8 +14,8 @@ from reef.core.trajectory.atif import trajectory_reward
 from reef.recipe import WeightTrainingRecipe
 from reef.samples import ReportSamples
 from reef.testing import OfflinePipeline
+from reef.train.objectives import TrainingSignal
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
-from reef.train.tinker_backend.signals import TrainingSignal
 
 
 class ScoredRuns(ImportanceSamplingLoss):
@@ -28,7 +28,9 @@ class ScoredRuns(ImportanceSamplingLoss):
         jobs = int(state.get("jobs", 0)) + 1
         # One advantage for each trajectory of the job, in the order of the job's data.
         advantages = tuple(trajectory_reward(sample) for sample in trajectories(data))
-        return TrainingSignal("train", {"jobs": jobs}, {"jobs": jobs}, advantages)
+        return TrainingSignal(
+            action="train", next_algorithm_state={"jobs": jobs}, metrics={"jobs": jobs}, advantages=advantages
+        )
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -5,7 +5,7 @@
 reef:
   host: 127.0.0.1
   port: 8900
-  token: ${REEF_TOKEN}
+  token: ${REEF_TOKEN:?}
   # Tinker saves the first checkpoint and fetches the tokenizer before /healthz answers.
   ready-timeout: 600
 inference:
@@ -13,11 +13,11 @@ inference:
 training:
   backend: tinker
   options:
-    state-dir: ${REEF_MINIMAL_STATE_DIR}/tinker
+    state-dir: ${REEF_MINIMAL_STATE_DIR:?}/tinker
     # One optimizer step trains the four runs of a job.
     batch-size: 4
 storage:
-  artifact-repository: ${REEF_MINIMAL_STATE_DIR}/artifacts.git
-  artifact-work-dir: ${REEF_MINIMAL_STATE_DIR}/artifact-work
-  artifact-cache-dir: ${REEF_MINIMAL_STATE_DIR}/artifact-cache
-  agent-record-dir: ${REEF_MINIMAL_STATE_DIR}/agent-record
+  artifact-repository: ${REEF_MINIMAL_STATE_DIR:?}/artifacts.git
+  artifact-work-dir: ${REEF_MINIMAL_STATE_DIR:?}/artifact-work
+  artifact-cache-dir: ${REEF_MINIMAL_STATE_DIR:?}/artifact-cache
+  agent-record-dir: ${REEF_MINIMAL_STATE_DIR:?}/agent-record

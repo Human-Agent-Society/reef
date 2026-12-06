@@ -40,8 +40,9 @@ your GPUs with Slime and SGLang or on Tinker, or evolve a harness with only a mo
 
 ## ⚡ See it work in five minutes
 
-You need Python 3.12 or newer, [uv](https://docs.astral.sh/uv/), `git-lfs`, and an OpenAI API key or
-[Ollama](https://ollama.com) (`--model ollama/<model>`, no key). No GPU. Start Reef in front of the model:
+You need [uv](https://docs.astral.sh/uv/) (it downloads Python 3.12 if needed), `git-lfs` (`brew install git-lfs`
+or `apt install git-lfs`), and an OpenAI API key or [Ollama](https://ollama.com) (`--model ollama/<model>`, no key).
+No GPU. Start Reef in front of the model:
 
 ```bash
 git lfs install

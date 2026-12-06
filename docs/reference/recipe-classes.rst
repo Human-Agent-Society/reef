@@ -218,8 +218,14 @@ for it (400). Each job names its class as ``package.module:Class``, so the class
 backend runs. ``recipe.algorithm`` of the recipe file sets its options, which each job carries as
 ``algorithm_options``.
 
-**Classes that Reef has.** ``sft`` on both backends: cross-entropy on each reply of the model. ``slime_dataset`` on
-Slime: Slime's own rollouts and loss on a prompt dataset.
+**Classes that Reef has.**
+
+- ``sft`` on both backends: cross-entropy on each reply of the model.
+- ``slime_dataset`` on Slime: Slime's own rollouts and loss on a prompt dataset.
+- Base classes to subclass on Tinker (`losses.py <../../reef/train/tinker_backend/objectives/losses.py>`__):
+  ``ImportanceSamplingLoss`` (the trajectory's advantage on each trained token) and ``ScoreCenteredLoss``
+  (Spindle's ``cispo`` loss with score centering). ``TinkerCustomLoss``
+  (`base.py <../../reef/train/tinker_backend/objectives/base.py>`__) computes a loss on the Reef host, with torch.
 
 `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__ lists every member of ``WeightAlgorithm``,
 ``SlimeAlgorithm`` and ``TinkerAlgorithm``.

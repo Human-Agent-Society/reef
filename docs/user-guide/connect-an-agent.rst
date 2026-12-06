@@ -193,7 +193,7 @@ pi:
 .. code:: bash
 
    export REEF_URL=http://127.0.0.1:8900 REEF_TOKEN=reef-local
-   reef scenario mount demo recipes/reasoning_bank/examples/recipe.yaml
+   reef scenario mount demo recipes/reasoning_bank/examples/recipe.yaml --url "$REEF_URL"
    reef-client harness connect demo --reef "$REEF_URL"
    # Done. Open a new terminal and run pi.
 
@@ -221,8 +221,8 @@ recorded, right after the session and while no other client uses the scenario (t
      PAGE=$(curl -fsS -H "Authorization: Bearer $REEF_TOKEN" "$RECORDS&after_sequence=$AFTER")
      AFTER=$(jq '.next_after_sequence' <<< "$PAGE")
    done
-   LAST=$(jq -er '.records[-1].agent_record_id' <<< "$PAGE")
-   curl -fsS "$REEF_URL/reef/report" \
+   # jq -e fails when the scenario recorded no call, and then no report is sent.
+   LAST=$(jq -er '.records[-1].agent_record_id' <<< "$PAGE") && curl -fsS "$REEF_URL/reef/report" \
      -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: demo" -H 'Content-Type: application/json' \
      -d "{\"references\": [\"$LAST\"], \"score\": 0}"
 

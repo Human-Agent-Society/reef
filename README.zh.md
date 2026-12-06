@@ -37,7 +37,8 @@ Reef 根据这些反馈训练模型权重或 Agent harness（提示词、规则�
 
 ## ⚡ 五分钟看到效果
 
-你需要 Python 3.12 或更新版本、[uv](https://docs.astral.sh/uv/)、`git-lfs`，以及一个 OpenAI API key 或
+你需要 [uv](https://docs.astral.sh/uv/)（需要时它会下载 Python 3.12）、`git-lfs`（`brew install git-lfs` 或
+`apt install git-lfs`），以及一个 OpenAI API key 或
 [Ollama](https://ollama.com)（`--model ollama/<model>`，不需要 key）。不需要 GPU。把 Reef 启动在模型前面：
 
 ```bash

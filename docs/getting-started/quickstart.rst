@@ -4,7 +4,8 @@ Quickstart: your first record in five minutes
 Run Reef on a laptop, send it one model call and one report, and read what it recorded. You need no GPU.
 
 - **You will:** see Reef store a model call and your feedback on it, linked by a receipt.
-- **You need:** `uv <https://docs.astral.sh/uv/>`__, ``git-lfs``, and an OpenAI API key, or
+- **You need:** `uv <https://docs.astral.sh/uv/>`__, ``git-lfs`` (``brew install git-lfs`` or
+  ``apt install git-lfs``), and an OpenAI API key, or
   `Ollama <https://ollama.com>`__ with a model pulled. ``uv`` downloads Python 3.12 if the host does not have it.
 - **Time:** about five minutes, most of it the install.
 

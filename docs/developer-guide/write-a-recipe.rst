@@ -137,8 +137,12 @@ that report. ``context`` holds the report and the model calls of the runs that i
 
 - ``context.parsed_report`` is the report, parsed with your report class. ``context.score`` is its score.
 - ``context.inferences`` holds every model call of those runs, oldest first. In each call, ``payload["messages"]``
-  is the request and ``payload["response"]`` is the model's answer.
+  is the request and ``payload["response"]`` is the model's answer, in the form of the API that the client called
+  (Chat Completions, Responses or Messages).
 - ``context.ends`` holds the last call of each run. For a run of several calls, its request holds the whole run.
+- To read the text of a reply, use ``recorded_response(call.payload)`` from ``reef.samples.samples``: on Slime and
+  Tinker, Reef records the reply in one form, whatever API the client called. A rule on the replies of a run reads
+  every call, such as ``max(len(recorded_response(call.payload)) for call in context.inferences)``.
 
 The other members of ``context`` are in `Recipe classes <../reference/recipe-classes.rst#samples>`__.
 
@@ -309,7 +313,9 @@ an ``eval`` assignment.
 
 The scenario's ``artifact_evaluation`` setting sets how to run the tasks: the agent, the runs of each task, and
 optionally a subset of the tasks. Without it, no evaluation runs, and a class that reads scores never lets a version
-serve. Set it on the scenario, for example with Terminus 2 as the agent and two runs of each task:
+serve. Only a runtime that answers from any version can evaluate one, such as Tinker: on Slime with SGLang, Reef
+refuses ``artifact_evaluation``, so a Slime recipe uses a class that reads no scores, or the activation rule
+``never``. Set it on the scenario, for example with Terminus 2 as the agent and two runs of each task:
 
 .. code:: bash
 
@@ -394,6 +400,8 @@ root of the checkout, with the name of your recipe, a Python identifier such as 
       - ``name: str = "minimal"`` in ``recipe.py``: the name of your recipe.
       - ``"minimal"`` in ``EXAMPLE`` of ``tests/recipes/<name>/test_recipe.py``, so that the test reads your recipe
         files.
+      - ``REEF_MINIMAL_STATE_DIR`` in the two ``serve.yaml`` files and in the test, and the word "minimal" in the
+        docstrings.
 
       This command must then print nothing. It skips ``README.md``, which you rewrite in the last step:
 
@@ -518,7 +526,8 @@ every run would fail it. Your copy is ``tests/recipes/<name>/test_recipe.py`` (`
 
 A sample of ``minimal`` is a trajectory: its first step is the run's first message, so ``trained`` holds the
 question of each run that became a sample. For your own rule, put a run that the rule refuses before the runs that
-it accepts, and check the list.
+it accepts, and check the list. Test the boundary values too, such as a score just under and just at your minimum,
+and a run of several calls if your rule reads more than one.
 
 ``OfflinePipeline`` never asks the evaluation class. Test it on its own: build the ``VersionScores`` that Reef
 gives it, and call ``accepts`` (`test_evaluation.py <../../tests/recipes/minimal/test_evaluation.py>`__):

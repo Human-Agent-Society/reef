@@ -34,8 +34,8 @@ importance-sampling loss that Reef has, and writes only ``prepare_job``
    from reef.recipe import WeightTrainingRecipe
    from reef.samples import ReportSamples
    from reef.testing import OfflinePipeline
+   from reef.train.objectives import TrainingSignal
    from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
-   from reef.train.tinker_backend.signals import TrainingSignal
 
 
    class ScoredRuns(ImportanceSamplingLoss):
@@ -48,7 +48,9 @@ importance-sampling loss that Reef has, and writes only ``prepare_job``
            jobs = int(state.get("jobs", 0)) + 1
            # One advantage for each trajectory of the job, in the order of the job's data.
            advantages = tuple(trajectory_reward(sample) for sample in trajectories(data))
-           return TrainingSignal("train", {"jobs": jobs}, {"jobs": jobs}, advantages)
+           return TrainingSignal(
+               action="train", next_algorithm_state={"jobs": jobs}, metrics={"jobs": jobs}, advantages=advantages
+           )
 
 The recipe names the class in its attribute ``algorithm``. Each job of the recipe then names the class in its
 ``objective`` parameter, as ``package.module:ScoredRuns``:
@@ -63,7 +65,7 @@ The recipe names the class in its attribute ``algorithm``. Each job of the recip
        samples = ReportSamples
        algorithm = ScoredRuns
 
-The test loads the recipe as a scenario that mounts it loads it: from a recipe file, on a deployment file
+The test loads the recipe as a mount does: from a recipe file, on a deployment file
 (``OfflinePipeline.from_deployment``, as in `Write the test <write-a-recipe.rst#write-the-test>`__). The recipe file
 names the recipe class by its reference and sets ``recipe.jobs.job-samples``. The deployment file is the Tinker
 example of ``minimal``, so the jobs are for the ``tinker`` backend, as ``ScoredRuns`` is. Use a deployment file of
@@ -110,7 +112,11 @@ What the training service calls
 
 The base class is ``WeightAlgorithm`` (`objectives.py <../../reef/train/objectives.py>`__). The loss runs in the
 training backend, so an algorithm subclasses the class of its backend: ``TinkerAlgorithm`` (Tinker and Spindle) or
-``SlimeAlgorithm``. For both backends, write one class for each.
+``SlimeAlgorithm``. For both backends, write one class for each, and name them together:
+``algorithm = (MySlimeAlgorithm, MyTinkerAlgorithm)``, as TTT-Discover does
+(`recipe.py <../../recipes/tttd/recipe.py>`__). A recipe with a class for one backend only cannot run a deployment
+file of the other: delete the example directory of that backend from your recipe package, or the test of the
+example deployment files fails with ``the recipe's algorithm has a class for tinker (...), and none for slime``.
 
 .. code:: text
 

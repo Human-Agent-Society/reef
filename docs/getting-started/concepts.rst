@@ -91,7 +91,7 @@ The deployment file names the model, the training backend and the storage. These
    training:
      backend: slime
    storage:
-     artifact-repository: ${REEF_MINIMAL_STATE_DIR}/artifacts.git
+     artifact-repository: ${REEF_MINIMAL_STATE_DIR:?}/artifacts.git
 
 The recipe file names the recipe class and two of its settings. This is the whole file:
 
