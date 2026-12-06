@@ -29,6 +29,7 @@ from typing import Any
 import yaml
 
 from reef.config.layout import (
+    RECIPE_SECTIONS,
     component_config_arguments,
     normalize_component_config,
     normalize_component_layout,
@@ -449,11 +450,17 @@ def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, 
     """Resolve a public layout, its selected schemas, ``overrides`` and the environment of the file ``source``.
 
     It adds no process, starts nothing and downloads no model. Raise ``DeployConfigError`` for an invalid
-    configuration or an unknown override.
+    configuration, an unknown override, or an override of a recipe section.
     """
     resolved_config_path = Path(source).resolve()
     config = translate_layout(config)
     overrides = {translate_override_key(key): value for key, value in (overrides or {}).items()}
+    for key in overrides:
+        if key.partition(".")[0] in RECIPE_SECTIONS:
+            raise DeployConfigError(
+                f"--{key} sets a recipe, and the deployment file holds none: set it in a recipe file and mount it "
+                "with reef scenario mount (docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)"
+            )
     selected, source_root = _component_selection(config, overrides or {}, resolved_config_path)
     if source_root is not None:
         log_status(f"recipe package resolves from {source_root}")

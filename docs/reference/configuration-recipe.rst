@@ -52,8 +52,9 @@ Spindle backends refuse a job with ``algorithm_options``.
 Choose a ``recipe.implementation``:
 
 - ``recipe`` records requests and reports without training. A scenario that mounts no recipe does the same.
-- A class such as ``my_pkg.method:MyRecipe`` loads from an installed package, or from the ``recipes`` cookbook of
-  the Reef source checkout that holds the deployment file. Existing ``PYTHONPATH`` entries take priority.
+- A class such as ``my_pkg.method:MyRecipe`` loads from an installed package, or from the ``recipes`` package at
+  the project root above the deployment file: the nearest directory with a ``pyproject.toml``, such as a Reef
+  source checkout. Existing ``PYTHONPATH`` entries take priority.
 
 Only dotted classes accept ``samples``, ``jobs``, ``report`` and the ``pipeline`` and ``activation`` sections.
 Reef checks these settings and ``recipe.config.training-mode`` when a scenario mounts the recipe, and refuses a

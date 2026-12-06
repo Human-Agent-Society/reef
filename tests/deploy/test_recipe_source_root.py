@@ -24,11 +24,11 @@ from reef.deploy.process import ProcessWorker
 
 
 def _checkout(tmp_path: Path, package: str = "recipes") -> tuple[Path, Path]:
-    """A fake source checkout: ``<root>/reef/``, ``<root>/<package>/`` and a config three levels down."""
+    """A fake source checkout: ``<root>/pyproject.toml``, ``<root>/<package>/`` and a config three levels down."""
     root = tmp_path / "checkout"
-    for name in ("reef", package):
-        (root / name).mkdir(parents=True, exist_ok=True)
-        (root / name / "__init__.py").write_text("")
+    (root / package).mkdir(parents=True)
+    (root / package / "__init__.py").write_text("")
+    (root / "pyproject.toml").write_text("")
     config_path = root / package / "sao" / "examples" / "sao" / "serve.yaml"
     config_path.parent.mkdir(parents=True)
     config_path.write_text("")
@@ -57,7 +57,7 @@ def test_the_cookbook_resolves_to_the_nearest_ancestor_holding_its_package(
 
 
 @pytest.mark.unit
-def test_a_recipes_package_without_reef_beside_it_is_not_the_cookbook(tmp_path: Path) -> None:
+def test_a_recipes_package_below_the_project_root_is_not_the_cookbook(tmp_path: Path) -> None:
     # A deployment file under the test suite sees tests/recipes first; the cookbook is the checkout's.
     root, _ = _checkout(tmp_path)
     tests = root / "tests"
