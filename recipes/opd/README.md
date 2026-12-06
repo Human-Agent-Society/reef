@@ -1,9 +1,35 @@
 # OPD
 
 On-policy distillation ([Thinking Machines Lab](https://thinkingmachines.ai/blog/on-policy-distillation/)) trains a
-student on its own responses, scored token by token by a frozen teacher. The reference implementation is the
+student model on its own responses. A frozen teacher scores each token of each response, so the student moves toward
+the teacher without answer labels. The reference implementation is the
 [tinker-cookbook distillation recipe](https://github.com/thinking-machines-lab/tinker-cookbook/tree/dfe4d77e8e8c/tinker_cookbook/recipes/distillation)
 at `dfe4d77e8e8c`; Reef runs it on Slime.
+
+- **You will:** distil Qwen3-32B into a Qwen3-8B-Base SFT student on math prompts for 55 updates, and score AIME'24.
+- **You need:**
+  - The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
+  - Eight 80 GB GPUs for the example.
+  - One of two teachers:
+    - a teacher engine: the `teacher` section starts a frozen SGLang model on its own GPUs. It must use the student's
+      tokenizer, and Slime's `rollout-temperature` must be 1;
+    - a teacher checkpoint (`recipe.algorithm.teacher-checkpoint`) with the student's architecture, parallel layout and token ids.
+  - Sequences that fit the teacher's context. A scoring failure stops training before the step.
+
+## Run the example
+
+Download the models, write the chat template and prepare the data as
+[OPD on mathematical reasoning](examples/math/README.md#setup-once) says. Then:
+
+```bash
+export OPD_MODEL_PATH=/work/models/Qwen3-8B-Base-SFT
+export OPD_TEACHER_PATH=/work/models/Qwen3-32B
+export OPD_RUN_DIR=/work/opd
+recipes/opd/examples/math/run.sh
+```
+
+The example writes the AIME'24 scores to `$OPD_RUN_DIR/results`. To check the stack first, set
+`OPD_STEPS=1 OPD_EVAL_REPEATS=1`.
 
 ## What it trains
 
@@ -22,31 +48,6 @@ KL between student and teacher, with one optimizer step per batch. A reported sc
 
 To learn from demonstrations, use [SDFT](../sdft/README.md).
 
-## Requirements
-
-- The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
-- Eight 80 GB GPUs for the example.
-- One of two teachers:
-  - a teacher engine: the `teacher` section starts a frozen SGLang model on its own GPUs. It must use the student's
-    tokenizer, and Slime's `rollout-temperature` must be 1;
-  - a teacher checkpoint (`recipe.algorithm.teacher-checkpoint`) with the student's architecture, parallel layout and token ids.
-- Sequences that fit the teacher's context. A scoring failure stops training before the step.
-
-## Run the example
-
-Download the models, write the chat template and prepare the data as
-[OPD on mathematical reasoning](examples/math/README.md#setup-once) says. Then:
-
-```bash
-export OPD_MODEL_PATH=/work/models/Qwen3-8B-Base-SFT
-export OPD_TEACHER_PATH=/work/models/Qwen3-32B
-export OPD_RUN_DIR=/work/opd
-recipes/opd/examples/math/run.sh
-```
-
-The example distils Qwen3-32B into a Qwen3-8B-Base SFT student for 55 updates. It writes the AIME'24 scores to
-`$OPD_RUN_DIR/results`. `OPD_STEPS=1 OPD_EVAL_REPEATS=1` checks the stack.
-
 ## Configuration
 
 Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
@@ -58,11 +59,11 @@ Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configu
 - `recipe.samples.max-teacher-tokens`: the longest teacher sequence that trains (0, no limit, by
   default).
 - `recipe.algorithm`: the options of the
-  [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py), each the Slime flag `opd-<name>`. The
-  defaults are the method's ([`OpdSettings`](slime/algorithm.py)); another divergence changes the method, and
-  the workers then run the general hooks of the distillation base.
-  `advantage-clip: 1.0` bounds the teacher-student log-prob difference in the gradient to `[-1, 1]`; it needs the
-  default `top-k-distribution: renormalized`.
+  [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py). Each is the Slime flag
+  `opd-<name>`. The defaults are the method's ([`OpdSettings`](slime/algorithm.py)). Another divergence changes the
+  method, and the workers then run the general hooks of the distillation base.
+  - `advantage-clip: 1.0` bounds the teacher-student log-prob difference in the gradient to `[-1, 1]`. It needs the
+    default `top-k-distribution: renormalized`.
 
 Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
 

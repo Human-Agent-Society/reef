@@ -18,14 +18,15 @@
 
 <div align="left">
 
-Reef 是首个面向持续自我进化 Agent 的开源基础设施。它连接 Agent 推理、反馈、学习与
-版本化交付。你可以用它配合 Slime 和 SGLang 训练模型权重，也可以改进 Agent 的
-harness，包括提示词、规则和技能。
+Reef 位于你的 Agent 和它的模型之间。它记录每一次模型调用，以及对这次调用的反馈，例如测试结果、评分器打分或用户评价。
+Reef 根据这些反馈训练模型权重或 Agent harness（提示词、规则和技能）的新版本，并在 Agent 持续运行的同时上线你选择的版本。
 
+**适用人群：** 构建或研究 Agent、希望 Agent 从自身使用中不断改进的人。你可以在自己的 GPU 上用 Slime 和 SGLang
+或在 Tinker 上训练权重，也可以只用模型 API 进化 harness。
 
 </div>
 
-**🚀 [快速上手](docs/user-guide/use-reef.rst) |
+**🚀 [快速上手](docs/getting-started/intro.rst) |
 🗺️ [路线图](https://github.com/Human-Agent-Society/reef/issues/25) |
 🗓️ [Office Hours](https://github.com/Human-Agent-Society/reef/issues/818) |
 📣 [发布文章](https://x.com/ao_qu18465/status/2094867930081337730) |
@@ -34,6 +35,27 @@ harness，包括提示词、规则和技能。
 
 </div>
 
+## ⚡ 五分钟看到效果
+
+你需要 Python 3.12 或更新版本、[uv](https://docs.astral.sh/uv/)、`git-lfs` 和一个 OpenAI API key，不需要 GPU。从源码检出启动 Reef，放在 OpenAI 前面：
+
+```bash
+git clone https://github.com/Human-Agent-Society/reef.git && cd reef
+uv venv && source .venv/bin/activate && uv pip install -e .
+export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
+reef serve --model openai/gpt-4o-mini
+```
+
+在第二个终端中，把下文“使用 Reef”第 3 步的 Python 客户端保存为 `client.py`。运行它，然后查看 Reef 记录的内容：
+
+```bash
+export REEF_TOKEN=reef-local MODEL_PATH=gpt-4o-mini
+python client.py          # one model call through Reef, and one report on it
+curl -H "Authorization: Bearer $REEF_TOKEN" http://127.0.0.1:8900/reef/scenarios/hello-reef/records
+```
+
+你会看到两条记录：模型调用和你的 report，二者通过这次调用的回执关联。该 scenario 没有挂载 recipe，所以 Reef
+暂时不训练。如需训练，请继续阅读“使用 Reef”。
 
 ## 📰 最新动态
 
@@ -45,14 +67,13 @@ harness，包括提示词、规则和技能。
 
 ## 🎯 何时使用 Reef
 
-如果你希望 Agent 通过与你的日常交互不断学习、持续进化，就适合使用 Reef。
+如果你希望 Agent 从人们使用它的方式中不断改进，就适合使用 Reef。
 
 | 你的目标 | 学习路径 | 所需条件 |
 |---|---|---|
-| 持续获得更贴合自身需求的强大模型 | 模型权重训练 | 可训练模型、受支持的 GPU 栈，以及 recipe 可利用的反馈 |
-| 让 harness 自我进化 | Harness 优化 | 模型端点、有代表性的任务和评估器；无需本地训练 GPU |
-| 进行科学发现 | 测试时训练 | 执行环境、正确性检查器和可度量的目标 |
-
+| 一个在你的工作上越来越好的模型 | 模型权重训练 | 可训练模型、受支持的 GPU 栈或 Tinker，以及 recipe 可利用的反馈 |
+| 一个能自我改进的 harness | Harness 优化 | 模型端点、有代表性的任务和评估器；无需训练 GPU |
+| 科学发现 | 测试时训练 | 执行环境、正确性检查器和可度量的目标 |
 
 ## 🧩 Reef 在技术栈中的位置
 
@@ -64,7 +85,6 @@ harness，包括提示词、规则和技能。
 | 更新期间持续服务 | ❌ | ❌ | ✅ |
 | 可进化权重以外的部分（技能、harness） | ❌ | ❌ | ✅ |
 
-
 ## 🔄 工作原理
 
 <div align="center">
@@ -74,7 +94,7 @@ harness，包括提示词、规则和技能。
 </picture>
 </div>
 
-Reef 的每个学习周期分为四步，下表同时列出各步骤对应的模块。
+每个学习周期分为四步：
 
 | 步骤 | 说明 | 对应模块 |
 |---|---|---|
@@ -83,15 +103,13 @@ Reef 的每个学习周期分为四步，下表同时列出各步骤对应的模
 | **3&nbsp;·&nbsp;Train** | 用样本训练新的权重或新的 harness。 | [`recipe/`](reef/recipe) — recipe 接入<br>[`train/`](reef/train) — 训练管线、训练任务数据（job data）与训练任务 |
 | **4&nbsp;·&nbsp;Evaluate** | 决定新版本是否上线，并保留每个版本。 | [`evaluation/`](reef/evaluation) — 候选评估<br>[`artifact/`](reef/artifact) — 版本历史与 snapshot 组件 |
 
-
 ## 📦 安装
 
 > 💡 **注意**
 >
-> Reef 的 artifact 和 checkpoint 功能依赖系统的 `git-lfs` 包。Reef 会在本地为自身的
-> artifact 仓库初始化 Git LFS。
+> Reef 的 artifact 和 checkpoint 依赖系统的 `git-lfs` 包。Reef 会为自身的 artifact 仓库初始化 Git LFS。
 
-推荐使用 [uv](https://docs.astral.sh/uv/) 管理依赖，下文命令均基于 uv。
+推荐使用 [uv](https://docs.astral.sh/uv/)，下文命令均基于 uv。
 
 ### 通过 PyPI 安装
 
@@ -103,6 +121,8 @@ python3 -c "import reef; print(reef.__version__)"
 
 ### 通过源码安装
 
+开发或运行下文的训练示例时，请使用源码安装。
+
 ```bash
 git lfs install
 git clone https://github.com/Human-Agent-Society/reef.git
@@ -112,26 +132,17 @@ uv pip install -e .
 python3 -c "import reef; print(reef.__version__)"
 ```
 
-开发或运行下文的训练示例时，请使用源码安装。
-
-
 ## 🔧 使用 Reef
 
-Reef 支持两类学习载体：模型**权重**和 Agent 的 **harness**。部署声明它能更新哪些载体，
-scenario 挂载的 recipe 决定该 scenario 更新哪一种。
+你启动一个部署，在 scenario 上挂载 recipe，通过 Reef 调用模型，并为每次运行发送 report。随后 Reef 训练新版本并上线。
+[Reef 如何工作](docs/getting-started/concepts.rst)用五分钟讲清这些概念。
 
-作为最小示例，将 Reef 启动为纯推理服务。运行环境需要已安装 SGLang 和支持 GPU 的 PyTorch：
+本示例用 SAO recipe（arXiv:2607.07508）训练模型权重。请在 Reef 源码目录下运行，并使用
+[进化模型](docs/user-guide/evolve-your-model.rst)中列出的 GPU。
 
-```bash
-reef serve --inference.model-path Qwen/Qwen2.5-1.5B-Instruct
-```
+### 1. 启动部署
 
-### 模型权重训练部署
-
-#### 启动部署
-
-下面的示例启动 SAO（arXiv:2607.07508）示例部署。请在 Reef 源码目录下运行，并确保
-运行环境满足[进化你的模型](docs/user-guide/evolve-your-model.rst)中的 GPU 要求。
+部署文件（`serve.yaml`）设置模型、训练后端和存储。`reef serve` 在启动时读取它一次。
 
 ```bash
 uv pip install -e ".[slime]" && uv pip install --no-deps --group runtime
@@ -144,25 +155,26 @@ reef serve -c recipes/sao/examples/imo_answerbench/serve.yaml \
   --reef.port "8900"
 
 curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
+```
 
-# Create the scenario hello-reef and mount the SAO recipe on it
+### 2. 挂载 recipe
+
+recipe 文件（`recipe.yaml`）设置一个 scenario 如何学习。下面的命令创建 scenario `hello-reef`，并在其上挂载 SAO recipe。
+没有挂载 recipe 的 scenario 只保存记录、不训练。
+
+```bash
 reef scenario mount hello-reef recipes/sao/examples/imo_answerbench/recipe.yaml
 ```
 
-#### 发送推理请求并上报反馈
+### 3. 调用模型并发送 report
 
-将推理请求发送至 Reef，并为每个响应上报分数。SAO recipe 使用每条符合条件的带分
-rollout 执行一次训练。
+像调用模型提供商一样，通过 Reef 发送模型调用。`/v1/chat/completions`、`/v1/responses` 和 `/v1/messages`
+直接接收相应提供商的请求体。每个请求在 `x-reef-scenario` 请求头中指明它的 scenario。
 
-Reef 的推理端点兼容 OpenAI 和 Anthropic：`/v1/chat/completions`、`/v1/responses` 与 `/v1/messages`
-直接接收相应模型提供商的请求体。请求需包含 `x-reef-scenario` 请求头。推理请求不会创建 scenario，
-也不选择 recipe。上面的 `reef scenario mount` 已创建 scenario 并挂载了它的 recipe；没有挂载 recipe 的
-scenario 只保存记录、不训练。然后等待
-`GET /reef/scenarios/{scenario}/inference/status` 返回 `ready`。
+Reef 会添加响应头 `x-reef-agent-record-id`，其值是这次调用的**回执**。你的 report 指明它评估的回执，并带有数值
+`score`、文本或结构化的 `feedback`，或者两者都有。SAO recipe 对每条符合条件的带分运行训练一步。
 
-响应体使用模型提供商的 OpenAI 兼容格式。Reef 会添加 `x-reef-agent-record-id` 响应头，
-其值是后续报告用来标识本次交互的**回执**。报告可以包含数值 `score`、文本或结构化
-`feedback`，以及它所评估的回执。下面的示例同时上报分数和简短说明。
+下面的客户端等待该 scenario 的模型可用，发送一次调用，检查答案并发送 report：
 
 ```python
 import os
@@ -216,21 +228,20 @@ reef.post(
 ).raise_for_status()
 ```
 
-部分 recipe 需要的不止一个分数，`feedback` 用于承载更丰富的信号，可以是纯文本或
-结构化对象。端点会校验**上报 schema**（[`reef/core/reports/`](reef/core/reports)）。
+Reef 按 recipe 的**上报 schema** 校验每条 report（[`reef/core/reports/`](reef/core/reports)）。
 
+### 4. 观察学习
 
-#### 观察学习与进化
+recipe 收到足够的 report 后，Reef 提交一个训练任务。任务的检查点通过评估后，Reef 将其作为新版本加载。之后的调用直接使用新版本，
+无需重启 Reef。响应头 `x-reef-artifact-id` 指明回答所用的版本。
 
-反馈积累到一定数量后，Reef 会向训练组件提交一个训练任务。任务保存的检查点通过评估后，推理运行时会将其作为新版本加载。
-后续推理请求直接使用当前版本，无需重启 Reef。
+### 改为进化 harness
 
-### Harness 进化部署
+如果想只用模型 API、不用 GPU 改进编码 agent 的技能和规则，请使用 harness recipe。它把 harness 保存为一个文本文件 tree。
+每一步根据该步的运行记录修改 tree 的副本，并让真实的 agent 运行任务来评估候选版本。胜出的候选成为任何客户端都能拉取的版本。
 
-用模型 API（而非 GPU），根据打分反馈进化编码 agent 的 skills 和 rules。
-
-Harness recipe 把 agent 的 harness 保存为一个文本文件 tree。每一步，recipe 的 method 根据该步的运行记录修改这个 tree 的副本，评估用候选版本让真实的 agent 运行任务，胜出的候选版本发布为任何客户端都能拉取的版本。
-[进化 harness](docs/user-guide/evolve-your-harness.rst) 以 GEPA 这个 recipe 为例，逐个讲它的四个类。它的示例在 AIME 题目上进化一个 pi agent 的系统提示词，需要 pi harness 和 OpenAI API key：
+[进化 harness](docs/user-guide/evolve-your-harness.rst) 讲解 GEPA recipe。它的示例在 AIME 题目上进化一个 pi agent
+的系统提示词，需要 pi harness 和 OpenAI API key：
 
 ```bash
 cd recipes/gepa/examples/aime
@@ -240,22 +251,24 @@ export OPENAI_API_KEY=...
 REEF_PI_BINARY=/path/to/pi ./run.sh
 ```
 
-dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[示例的 README](recipes/gepa/examples/aime/README.md) 说明了运行过程和输出。
+dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[示例的 README](recipes/gepa/examples/aime/README.md)
+说明了运行过程和输出。
 
-`GET /reef/harness` 提供已发布的 tree，按部署的 adapter 渲染。这些文件不含端点、密钥或模型：客户端把它们写到 agent 读取的位置，并把 agent 的模型绑定到这个 Reef（见 [接入 agent](docs/user-guide/connect-an-agent.rst)）。请把 tree 写到 agent 工作项目之外：会话能写自己项目里的文件，放在项目里的 tree 可能改变下一次会话运行的内容。
+`GET /reef/harness` 提供按部署的 adapter 渲染的已发布 tree。这些文件不含端点、密钥或模型：客户端把它们写到 agent
+读取的位置，并把 agent 的模型指向 Reef（见[接入 agent](docs/user-guide/connect-an-agent.rst)）。请把 tree 写到 agent
+的项目之外：会话能写自己项目里的文件，放在项目里的 tree 可能改变下一次会话运行的内容。
 
 ## 📚 Recipes 与示例
 
-根据工作负载的**任务类型**和希望**进化的对象**（模型权重或 Agent 的 harness）来选择
-recipe。进化权重的 recipe 需要 GPU 训练栈，而 harness recipe 只需要一个模型端点。下表中每个
-recipe 链接到其指南，每个已测 benchmark 链接到其结果页，[Recipe 目录](https://reefinfra.ai/docs/user-guide/recipes/)
-还列出了每个 recipe 的代码和示例。[SFT](https://reefinfra.ai/docs/user-guide/recipes/sft/)
-随 `reef-infra` 内置提供，在 demonstration 或导入的样例上训练，适用于所有任务类型。
-其他实现位于本仓库的 `recipes/` cookbook 中，通过带点号的类路径指定，不随 Reef wheel 发布。
+根据工作负载的**任务类型**和**进化的对象**（模型权重或 Agent harness）选择 recipe。进化权重的 recipe 需要 GPU
+训练栈，harness recipe 只需要一个模型端点。
 
-如需编写自己的 recipe，请参阅
-[编写 recipe](docs/developer-guide/write-a-recipe.rst)。
-[`recipes/minimal/`](recipes/minimal/) 是最小的完整 recipe，可以从它开始编写。
+- [SFT](https://reefinfra.ai/docs/user-guide/recipes/sft/) 随 `reef-infra` 提供，在 demonstration 或导入的样例上训练，
+  适用于所有任务类型。
+- 其他 recipe 位于本仓库的 [`recipes/`](recipes/) cookbook 中，不随 wheel 发布。
+  [Recipe 目录](https://reefinfra.ai/docs/user-guide/recipes/)列出了每个 recipe 的代码和示例。
+- 如需编写自己的 recipe，请从 [`recipes/minimal/`](recipes/minimal/) 开始，并阅读
+  [编写 recipe](docs/developer-guide/write-a-recipe.rst)。
 
 | 任务类型 | 任务形状 | 进化模型 | 进化 harness | 标准 benchmark |
 |---|---|---|---|---|
@@ -263,10 +276,7 @@ recipe 链接到其指南，每个已测 benchmark 链接到其结果页，[Reci
 | 有已知答案的离线任务 | 来自固定集合的独立任务，每个都有参考答案 | [SAO](https://reefinfra.ai/docs/user-guide/recipes/sao/)、[SDFT](https://reefinfra.ai/docs/user-guide/recipes/sdft/)、[SDPO](https://reefinfra.ai/docs/user-guide/recipes/sdpo/)、[OPD](https://reefinfra.ai/docs/user-guide/recipes/opd/) | [GEPA](recipes/gepa/README.md)、[Meta-Harness](recipes/meta_harness/README.md) | 已测：[IMOAnswerBench](recipes/sao/examples/imo_answerbench/README.md#results)、[AIME 2024](recipes/opd/examples/math/README.md#results)、[AIME 2025](recipes/gepa/examples/aime/README.md#the-validation-contract)、[SciKnowEval](recipes/sdpo/examples/sciknoweval/README.md#results)、[ToolAlpaca](recipes/sdft/examples/skill_stream/README.md#results)、[Terminal-Bench](recipes/meta_harness/examples/terminal_bench/README.md#results)。 |
 | 从使用中在线学习 | 与用户的会话，交互本身就是信号 | [OpenClaw-RL](https://reefinfra.ai/docs/user-guide/recipes/openclawrl/) | [ACE](recipes/ace/README.md)、[ReasoningBank](recipes/reasoning_bank/README.md) | 已测：[GSM8K 与模拟学生用户](recipes/openclawrl/examples/openclawrl/README.md#results)。 |
 
-[`recipes/basic/`](recipes/basic/) 是只记录、不学习的起始栈，不在目录之内。如果想快速了解
-反馈、候选修改和发布流程，可以从[进化 harness](docs/user-guide/evolve-your-harness.rst)开始。
-每个结果页面都会说明任务、评估设置、测量结果和局限性。
-
+[`recipes/basic/`](recipes/basic/) 是只记录、不学习的起始栈，不在目录之内。每个结果页面都会说明任务、评估设置、测量结果和局限性。
 
 ## 📐 架构
 
@@ -279,7 +289,7 @@ recipe 链接到其指南，每个已测 benchmark 链接到其结果页，[Reci
 
 ## 📖 进一步了解
 
-六篇核心指南覆盖从第一次调用到生产部署：
+请先阅读 [Reef 如何工作](docs/getting-started/concepts.rst)。然后，六篇核心指南覆盖从第一次调用到生产部署：
 
 1. [使用 Reef](docs/user-guide/use-reef.rst)：一个工作负载走完整个循环，从一次模型调用到训练出并上线的新版本。
 2. [编写 recipe](docs/developer-guide/write-a-recipe.rst)：把你自己的训练方法定义为四个类，每个类有一个基类，基类规定要实现什么。

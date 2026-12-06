@@ -1,61 +1,106 @@
 Connect an agent
 ================
 
-To connect an agent, you put Reef between the agent and its model. The agent sends each model call to Reef. Reef
-stores the call as a record, and returns the record's ID: the **receipt**. The agent then sends one **report** for
-each run, with the receipt and your feedback. For a coding agent, Reef also gives the **harness**: the rules, the
-skills and the commands that the agent loads.
+This page connects your agent to Reef. The agent sends its model calls through Reef, and one report on each run.
+For a coding agent, Reef also serves the agent's harness.
 
-This page has one section for each way to connect:
+- **You will:** record your agent's calls and reports in a Reef scenario.
+- **You need:** a `Reef checkout <../getting-started/installation.rst>`__, or the address and a token of a running
+  Reef.
+- **You need:** a model endpoint, such as the key of a hosted provider.
+
+`How Reef works <../getting-started/concepts.rst>`__ explains scenarios, records, receipts and reports.
+
+Choose your client
+------------------
 
 .. list-table::
    :header-rows: 1
+   :widths: 34 26 40
 
    * - Your agent
-     - Way
-     - What it needs
-   * - A program or an agent framework that calls the OpenAI or the Anthropic API
+     - Read
+     - What you need
+   * - Any program or agent framework that calls the OpenAI or the Anthropic API
      - `Any OpenAI-compatible client <#any-openai-compatible-client>`__
      - The address of Reef, a token, and one header. It works with any recipe.
    * - A Python program
      - `reef-client <#reef-client-python>`__
      - ``pip install reef-client``. It works with any recipe.
    * - Claude Code, Codex, OpenCode or pi
-     - `reef-client harness connect <#a-coding-agent>`__
-     - A deployment whose ``harness`` section names the agent's adapter, and a scenario that mounts a harness
-       recipe
-   * - Another coding agent
+     - `A coding agent <#a-coding-agent>`__
+     - A deployment with a ``harness`` section, and a scenario that mounts a harness recipe
+   * - Another coding agent (for adapter authors)
      - `Write an adapter <#write-an-adapter>`__
      - An ``adapter.yaml`` in a Python package
 
-Before you start
-----------------
+No Reef yet? Start with the quickstart. It needs no GPU, no deployment file and no recipe.
 
-You need a Reef that runs, its address and a token. The examples read them from two variables, and use a scenario
-with the name ``demo``:
+Quickstart: one call and one report
+-----------------------------------
 
-.. code:: bash
+.. container:: steps
 
-   export REEF_URL=http://127.0.0.1:8900
-   export REEF_TOKEN=reef-local
+   #. Start Reef in front of a hosted model. Reef listens on ``http://127.0.0.1:8900`` and stays in the
+      foreground:
 
-The first two ways work with any deployment, such as the one of `Use Reef <use-reef.rst>`__. Without a deployment,
-start with the next section: it needs no GPU and no recipe.
+      .. code:: bash
 
-Start Reef in front of a model that you already use
----------------------------------------------------
+         export REEF_TOKEN=reef-local
+         export REEF_UPSTREAM_API_KEY=sk-...
+         reef serve --inference.upstream-url https://api.openai.com --inference.upstream-model gpt-4o
 
-Without a deployment file, ``reef serve`` puts Reef in front of a hosted model. You need a
-`Reef checkout <../getting-started/installation.rst>`__ and the key of the provider:
+   #. In a second terminal, make the scenario ``demo``, and read the state of its model:
 
-.. code:: bash
+      .. code:: bash
 
-   export REEF_TOKEN=reef-local
-   export REEF_UPSTREAM_API_KEY=sk-...
-   reef serve --inference.upstream-url https://api.openai.com --inference.upstream-model gpt-4o
+         export REEF_URL=http://127.0.0.1:8900
+         export REEF_TOKEN=reef-local
+         curl -fsS "$REEF_URL/reef/scenarios" \
+           -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/json' -d '{"name": "demo"}'
+         curl -fsS "$REEF_URL/reef/scenarios/demo/inference/status" -H "Authorization: Bearer $REEF_TOKEN"
 
-Reef listens on ``http://127.0.0.1:8900`` and stays in the foreground. It stores each call and each report, and it
-trains nothing: a scenario that mounts no recipe only keeps its records.
+      Repeat the second request until ``state`` is ``ready``. If ``state`` is ``failed``, ``error`` says why.
+
+   #. Send one call:
+
+      .. code:: bash
+
+         curl -sS -i "$REEF_URL/v1/chat/completions" \
+           -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: demo" -H 'Content-Type: application/json' \
+           -d '{"model": "active", "messages": [{"role": "user", "content": "What is 2 + 2?"}]}'
+
+      The response is the provider's response, with two more headers. ``x-reef-agent-record-id`` is the receipt:
+
+      .. code:: text
+
+         HTTP/1.1 200 OK
+         x-reef-artifact-id: artifact:ee34fb67...
+         x-reef-agent-record-id: 312c7577...
+
+   #. Send one report on the run, with the receipt:
+
+      .. code:: bash
+
+         curl -sS "$REEF_URL/reef/report" \
+           -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: demo" -H 'Content-Type: application/json' \
+           -d '{"references": ["<receipt>"], "score": 1.0}'
+
+      Reef answers with the ID of the stored report:
+
+      .. code:: text
+
+         {"agent_record_id": "83dda9e2...", "scenario": "demo", "request_type": "report"}
+
+Reef keeps the call and the report as records of ``demo``. It trains nothing: the scenario mounts no recipe. To
+train, `mount a recipe <../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__, or follow
+`Use Reef <use-reef.rst>`__.
+
+Use another provider
+~~~~~~~~~~~~~~~~~~~~
+
+Each setting is a ``reef serve`` flag, such as ``--inference.upstream-api anthropic``. Without the flag, Reef reads
+the variable.
 
 .. list-table::
    :header-rows: 1
@@ -80,36 +125,14 @@ trains nothing: a scenario that mounts no recipe only keeps its records.
      - ``REEF_TOKEN``
      - The token that a client sends to Reef
 
-Each setting is a flag of the same name, such as ``--inference.upstream-api anthropic``. Without the flag,
-``reef serve`` reads the variable. A deployment file holds the same settings
-(`recipes/basic/external-provider.yaml <../../recipes/basic/external-provider.yaml>`__):
-
-.. code:: yaml
-
-   # The OpenAI-compatible provider (no /v1 suffix), its credential, and model.
-   inference:
-     upstream-url: https://api.openai.com
-     upstream-api-key: ${REEF_UPSTREAM_API_KEY}
-     upstream-model: gpt-4o
-     timeout-s: 300
-
-In a second terminal, make a scenario, and read the state of its model:
-
-.. code:: bash
-
-   curl -fsS "$REEF_URL/reef/scenarios" \
-     -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/json' -d '{"name": "demo"}'
-   curl -fsS "$REEF_URL/reef/scenarios/demo/inference/status" -H "Authorization: Bearer $REEF_TOKEN"
-
-A **scenario** holds one workload: its records, its samples and its versions. Repeat the second request until
-``state`` is ``ready``. If ``state`` is ``failed``, ``error`` says why. Then send one call and one report, as the
-next section shows.
+A deployment file, ``serve.yaml``, can hold the same settings
+(`external-provider.yaml <../../recipes/basic/external-provider.yaml>`__).
 
 Any OpenAI-compatible client
 ----------------------------
 
-This way works with any recipe. Your agent does two things: it sends each model call to Reef, and it sends one
-report for each run.
+This way works with any recipe and any deployment. The examples use ``REEF_URL``, ``REEF_TOKEN`` and the scenario
+``demo`` of the quickstart.
 
 The model call
 ~~~~~~~~~~~~~~
@@ -133,7 +156,7 @@ Point the client at Reef:
      - ``active``: the version that the scenario serves now. The ID of a served version selects that version, and
        any other value means ``active``.
 
-Reef answers three provider APIs. The body of a request is the body of that API:
+Reef answers three provider APIs. The request body is the body of that API:
 
 .. list-table::
    :header-rows: 1
@@ -147,32 +170,22 @@ Reef answers three provider APIs. The body of a request is the body of that API:
    * - ``POST /v1/messages``, ``POST /v1/messages/count_tokens``
      - Anthropic Messages
 
-Reef sends the body to the same route of the model behind it, so that model decides which routes answer. A hosted
-provider answers the routes of its own API. A model that Reef serves on SGLang or vLLM answers
-``/v1/chat/completions`` and the two ``/v1/messages`` routes. Tinker answers ``/v1/chat/completions`` only.
+Reef sends the body to the same route of the model behind it. So the model decides which routes answer:
 
-One call:
+- A hosted provider: the routes of its own API.
+- A model that Reef serves on SGLang or vLLM: ``/v1/chat/completions`` and the two ``/v1/messages`` routes.
+- Tinker: ``/v1/chat/completions`` only.
 
-.. code:: bash
-
-   curl -sS -i "$REEF_URL/v1/chat/completions" \
-     -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: demo" -H 'Content-Type: application/json' \
-     -d '{"model": "active", "messages": [{"role": "user", "content": "What is 2 + 2?"}]}'
-
-The response is the provider's response, with two more headers:
-
-.. code:: text
-
-   HTTP/1.1 200 OK
-   x-reef-artifact-id: artifact:ee34fb67...
-   x-reef-agent-record-id: 312c7577...
+The response has two more headers:
 
 - ``x-reef-agent-record-id`` is the receipt. A stream has no such header: its receipt is the field
-  ``reef.agent_record_id`` of an event at the end of the stream.
+  ``reef.agent_record_id`` of an event at its end.
 - ``x-reef-artifact-id`` names the version that answered.
-- A client that cannot send a header puts the scenario in the path:
-  ``POST /reef/scenarios/<scenario>/v1/chat/completions``, and the same for the other routes. Its base URL is
-  ``http://<host of Reef>:8900/reef/scenarios/<scenario>/v1``.
+
+A client that cannot send a header puts the scenario in the path. Its base URL is then
+``http://<host of Reef>:8900/reef/scenarios/<scenario>/v1``.
+
+Errors:
 
 .. list-table::
    :header-rows: 1
@@ -192,34 +205,24 @@ The response is the provider's response, with two more headers:
 The report
 ~~~~~~~~~~
 
-A report is one call, with the receipt and your feedback:
+A report is one call to ``POST /reef/report``, as in step 4 of the
+`quickstart <#quickstart-one-call-and-one-report>`__.
 
-.. code:: bash
-
-   curl -sS "$REEF_URL/reef/report" \
-     -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: demo" -H 'Content-Type: application/json' \
-     -d '{"references": ["<receipt>"], "score": 1.0}'
-
-Reef answers with the ID of the stored report:
-
-.. code:: text
-
-   {"agent_record_id": "83dda9e2...", "scenario": "demo", "request_type": "report"}
-
-- ``references`` names the run by the receipt of its last model call.
-- The recipe decides what else a report holds, such as a ``score``. Reef answers 400, with the name of the field,
-  to a report that the recipe does not take. `Use Reef <use-reef.rst>`__ gives the report of each recipe.
+- ``references`` holds the receipt of the run's last model call.
+- The recipe decides the other fields, such as ``score``. `Use Reef <use-reef.rst>`__ lists them for each recipe.
+- Reef answers 400, and names the field, to a report that the recipe does not take. It also answers 400 when a
+  reference is not a call of the scenario, or is an earlier call of the same run.
 - The report has no path form: it needs the header ``x-reef-scenario``.
 
 `The client contract <../developer-guide/production-interfaces.rst#the-client-contract-http>`__ has every header
-and every field of the two calls.
+and field of the two calls.
 
 A run of several calls
 ~~~~~~~~~~~~~~~~~~~~~~
 
-A run of several calls gets one report, with the receipt of its last call. Reef finds the earlier calls of the run
-from the last one: the request of the last call holds the conversation of the run. This agent drafts an answer and
-then checks it (`recipes/minimal/examples/agent.py <../../recipes/minimal/examples/agent.py>`__):
+Send one report for the run, with the receipt of its last call. The last request holds the whole conversation, so
+Reef finds the earlier calls from it. This agent drafts an answer and then checks it
+(`agent.py <../../recipes/minimal/examples/agent.py>`__):
 
 .. code:: python
 
@@ -241,40 +244,25 @@ then checks it (`recipes/minimal/examples/agent.py <../../recipes/minimal/exampl
    # One report for the whole run: reference its last call only.
    client.report(SCENARIO, {"score": score}, references=[receipt])
 
-With the ``minimal`` recipe, both replies of such a run train: the sample of a run holds every reply of the served
-model in it.
+With the ``minimal`` recipe, both replies of this run train: the sample of a run holds every reply of the served
+model.
 
 reef-client (Python)
 --------------------
 
-``reef-client`` is a Python package without dependencies. ``ReefClient`` sends the token and the scenario header
-with each call, and returns the receipt. Each method is one of the HTTP calls above.
+``reef-client`` is a Python package without dependencies. ``ReefClient`` sends the token and the scenario header,
+and returns the receipt.
 
 .. code:: bash
 
    pip install reef-client
 
-The client of the ``minimal`` recipe makes every call of a run
-(`recipes/minimal/examples/client.py <../../recipes/minimal/examples/client.py>`__). It imports ``ReefClient``
-from ``reef_client``, and makes one client for the deployment:
+The client of the ``minimal`` recipe (`client.py <../../recipes/minimal/examples/client.py>`__) makes one
+``ReefClient`` for the deployment:
 
 .. code:: python
 
    client = ReefClient("http://127.0.0.1:8900", token=os.environ["REEF_TOKEN"], timeout_s=600)
-
-It makes the scenario, and waits until the model serves:
-
-.. code:: python
-
-   # A scenario holds one workload: its records, its samples and its versions.
-   client.post("/reef/scenarios", SCENARIO, {"name": SCENARIO})
-   wait_until_the_model_serves()
-
-.. code:: python
-
-   def wait_until_the_model_serves() -> None:
-       while client.get(f"/reef/scenarios/{SCENARIO}/inference/status")["state"] != "ready":
-           time.sleep(5)
 
 Then it calls the model, and reports on the run:
 
@@ -293,48 +281,40 @@ Then it calls the model, and reports on the run:
 
 - ``inference_with_record`` returns the response body and the receipt.
 - ``report`` adds ``references`` to the body, and sends ``POST /reef/report``.
-- ``post`` and ``get`` call any other route.
-- An answer with a status of 400 or more raises ``ReefClientError``, which has its ``status`` and its ``body``.
-- ``ReefClient`` reads the whole response of a call. For a stream, use the client of the provider.
+- ``post`` and ``get`` call any other route, such as
+  ``client.post("/reef/scenarios", SCENARIO, {"name": SCENARIO})``.
+- A status of 400 or more raises ``ReefClientError``, with its ``status`` and ``body``.
+- ``ReefClient`` reads the whole response. For a stream, use the client of the provider.
 
 `Use Reef <use-reef.rst>`__ runs this client through the whole loop.
 
 A coding agent
 --------------
 
-One command connects Claude Code, Codex, OpenCode or pi to a scenario of a harness recipe. The agent then loads the
-harness that Reef serves, and sends its model calls through Reef.
-
-The **harness** is a tree of files that the agent reads:
-
-- **rules**: the instructions that the agent reads at the start of every session;
-- **skills**: Agent Skills, which the agent loads when their description fits the task;
-- **commands**: prompt templates that a person runs as ``/name``;
-- **extensions**: code that the agent loads in its process.
-
-A harness recipe changes this tree from your reports, and serves each new version
+One command connects Claude Code, Codex, OpenCode or pi to a scenario. The agent then loads the harness that Reef
+serves, and sends its model calls through Reef. The **harness** is the tree of rules, skills, commands and
+extensions that the agent loads. A harness recipe changes it from your reports
 (`Evolve your harness <evolve-your-harness.rst>`__).
 
 What it needs
 ~~~~~~~~~~~~~
 
-- A deployment file with a ``harness`` section, and a scenario that mounts a harness recipe
-  (`Recipes <recipes.rst>`__). ``harness.adapter`` names the agent, and the default is ``pi``
-  (`serve.yaml <../../recipes/gepa/examples/aime/serve.yaml>`__):
+- A ``harness`` section in the deployment file, ``serve.yaml``. ``harness.adapter`` names the agent; the default
+  is ``pi`` (`serve.yaml <../../recipes/gepa/examples/aime/serve.yaml>`__):
 
   .. code:: yaml
 
      harness:
        adapter: pi
 
+- A scenario that mounts a harness recipe (`Recipes <recipes.rst>`__).
 - A model behind Reef that answers the API of the agent: see `The adapters <#the-adapters>`__.
-- On your machine: Linux or macOS, Python 3.10 or later, and ``reef-client``. ``connect`` installs a missing agent
-  with npm, so it then needs Node.js.
+- On your machine: Linux or macOS, Python 3.10 or later, and ``reef-client``. To install a missing agent,
+  ``connect`` uses npm, so it then needs Node.js.
 
-On a scenario without a harness recipe, ``reef-client harness connect`` answers that the scenario serves no
-files. A coding agent can still send its calls through Reef: set its own provider settings as for
-`any OpenAI-compatible client <#any-openai-compatible-client>`__, with the scenario in the path. Reef then records
-the calls, and gives no harness.
+Without a harness recipe, ``connect`` answers that the scenario serves no files. To only record the calls, set the
+agent's provider settings as for `any OpenAI-compatible client <#any-openai-compatible-client>`__, with the
+scenario in the path.
 
 Connect
 ~~~~~~~
@@ -344,24 +324,26 @@ Connect
    pip install reef-client
    reef-client harness connect my-agent --reef "$REEF_URL"
 
-The clients of one scenario share one harness. ``connect`` prints one line when it is done, here for pi:
+``connect`` prints one line when it is done, here for pi:
 
 .. code:: text
 
    Done. Open a new terminal and run pi.
 
+From now on, start the agent as before: ``pi``, ``claude``, ``codex`` or ``opencode``. All clients of one scenario
+share one harness.
+
 ``connect`` does these steps:
 
-#. It reads the address from ``--reef`` or ``REEF_URL``, and the token from ``REEF_TOKEN``. It asks for the token
-   when Reef answers 401. Without a scenario name, it takes the only scenario of the deployment, or asks.
-#. It makes the scenario when the scenario is new.
-#. It installs the harness that the scenario serves in ``~/.local/share/reef-client/harness/<scenario>/``, or
-   under ``$XDG_DATA_HOME`` when you set it. The directory also keeps the token, in a file that only you can read.
-#. It installs the agent with npm when your machine has none, at the version that Reef's own runs use.
-#. It runs the agent's own command that loads the harness as a plugin, so each session of the agent loads it.
-   ``reef-client`` does not edit your own configuration of the agent.
-#. It puts a command with the name of the agent in ``~/.local/share/reef-client/bin/``, and puts that directory
-   first on ``PATH`` in the startup file of zsh, bash or fish. For another shell, it prints the directory.
+#. It reads the address from ``--reef`` or ``REEF_URL``, and the token from ``REEF_TOKEN``. On a 401, it asks for
+   the token. Without a scenario name, it takes the only scenario, or asks.
+#. It makes the scenario if it is new.
+#. It installs the harness in ``~/.local/share/reef-client/harness/<scenario>/`` (or under ``$XDG_DATA_HOME``),
+   with the token in a file that only you can read.
+#. If the agent is missing, it installs it with npm, at the version that Reef's own runs use.
+#. It runs the agent's own plugin command (table below). It does not edit your configuration of the agent.
+#. It puts a command with the agent's name in ``~/.local/share/reef-client/bin/``, and puts that directory first on
+   ``PATH`` in the zsh, bash or fish startup file. For another shell, it prints the directory.
 
 .. list-table::
    :header-rows: 1
@@ -382,13 +364,12 @@ The clients of one scenario share one harness. ``connect`` prints one line when 
      - ``pi install <install>/plugin``
      - ``~/.pi/agent``
 
-From now on, start the agent as before: ``pi``, ``claude``, ``codex`` or ``opencode``. Each session does three
-things:
+What each session does
+~~~~~~~~~~~~~~~~~~~~~~
 
-#. Before the agent starts, it syncs: it sends the files that you changed, and installs the harness that the
-   scenario serves now. When Reef does not answer, the agent starts on the files that it has.
+#. Sync: it sends the files that you changed, and installs the harness that the scenario serves now. If Reef does
+   not answer, the agent starts on the files that it has.
 #. The agent sends its model calls to ``<address of Reef>/reef/scenarios/<scenario>/v1/...`` with your token.
-   Reef stores each call as a record.
 #. When the agent exits, a background process sends the harness files that the session changed, such as a new
    skill.
 
@@ -416,19 +397,22 @@ The commands
      - Removes the install, the plugin and the agent's command. It refuses while changes are not sent, unless you
        give ``--discard``.
 
-To change the harness yourself, edit a file of the install, such as
-``~/.local/share/reef-client/harness/my-agent/plugin/rules.md`` for pi. Then run ``reef-client harness sync``.
-Reef merges your change with its own: by line for rules, skills and commands, and by file for code. Sync refuses
-when you and Reef changed the same lines, or the same code file. Fix the file and sync again, or drop your change
-with ``sync --discard``. While a training step runs, Reef refuses the files, and they wait for the next session or
-the next sync.
+Change the harness yourself
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Edit a file of the install, such as ``~/.local/share/reef-client/harness/my-agent/plugin/rules.md`` for pi. Then run
+``reef-client harness sync``.
+
+- Reef merges your change with its own: by line for rules, skills and commands, and by file for code.
+- If you and Reef changed the same lines or the same code file, sync refuses. Fix the file and sync again, or run
+  ``sync --discard``.
+- While a training step runs, Reef refuses the files. They wait for the next sync.
 
 Report on a session
 ~~~~~~~~~~~~~~~~~~~
 
-A coding agent does not show the receipts of its calls. To report on a session, read the last call that the
-scenario recorded, and reference it. Run this right after the session, while no other client uses the scenario.
-It needs ``jq``:
+A coding agent does not show its receipts. So reference the last call that the scenario recorded. Run this right
+after the session, while no other client uses the scenario. It needs ``jq``:
 
 .. code:: bash
 
@@ -443,14 +427,12 @@ It needs ``jq``:
      -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: my-agent" -H 'Content-Type: application/json' \
      -d "{\"references\": [\"$LAST\"], \"score\": 0}"
 
-With a harness recipe, the reports start training steps. A step changes the harness, and the next session installs
-the version that Reef keeps (`Evolve your harness <evolve-your-harness.rst>`__).
+The reports start training steps. A step changes the harness, and the next session installs the new version.
 
 The adapters
 ------------
 
-An **adapter** describes one agent to Reef. The ``harness`` section of a deployment file names one adapter, and
-Reef ships eight:
+An **adapter** describes one agent to Reef. ``harness.adapter`` in the deployment file names it. Reef ships eight:
 
 .. list-table::
    :header-rows: 1
@@ -501,25 +483,39 @@ Reef ships eight:
      - No
      - Yes, with ``uv`` installed from PyPI
 
-- **Provider API** is the API that the agent speaks: ``openai`` is OpenAI Chat Completions, ``responses`` is OpenAI
-  Responses, and ``anthropic`` is Anthropic Messages. The model behind Reef must answer one of them. With an
-  upstream provider, set ``inference.upstream-api`` to that API. Its default is ``openai``, so a deployment for
-  ``claude`` sets ``anthropic``, and one for ``codex`` sets ``responses``.
-- **Reef runs it for evaluations**: a harness recipe runs the agent on tasks to score a new harness. Reef
-  installs the version that the adapter pins, on the host of the runs, unless ``harness.binary`` names a binary.
-- The adapter also lists the kinds of file that Reef may change. Most adapters take rules, skills, commands and
-  extensions. ``codex`` takes skills and commands only. ``native`` takes rules, skills, and the tools, hooks,
-  graphs, agents and loop code of the loop. ``python`` takes the modules of the program.
+- **Provider API**: ``openai`` is OpenAI Chat Completions, ``responses`` is OpenAI Responses, and ``anthropic`` is
+  Anthropic Messages. The model behind Reef must answer one of the agent's APIs.
+- With an upstream provider, set ``inference.upstream-api``. Its default is ``openai``, so set ``anthropic`` for
+  ``claude`` and ``responses`` for ``codex``.
+- **Reef runs it for evaluations**: a harness recipe runs the agent on tasks to score a new harness. Reef installs
+  the pinned version on the host of the runs, unless ``harness.binary`` names a binary.
+- **Files Reef may change**: rules, skills, commands and extensions for most adapters. ``codex``: skills and
+  commands. ``native``: rules, skills, and the tools, hooks, graphs, agents and code of the loop. ``python``: the
+  program's modules.
 
 ``GET /reef/harness/adapters`` lists the adapters that a deployment can load.
+
+Limits
+------
+
+- Every token opens every route. For per-user or per-scenario permissions, put a gateway in front of Reef.
+- Reef serves HTTP. Put a TLS proxy in front of it.
+- A stream that fails after its first event gives no receipt, so its run cannot be reported.
+- In a deployment with one process for each service, the model calls go to the inference service, and the report
+  goes to control (`Run Reef in production <production.rst>`__).
+- The command of one agent runs one scenario. A second ``connect`` for the same agent replaces the first.
+- OpenCode cannot remove a plugin. After ``disconnect``, its plugin entry stays, and OpenCode skips the missing
+  path.
 
 Write an adapter
 ----------------
 
-Write an adapter to connect another coding agent. An adapter is one file, ``adapter.yaml``, which Reef loads as an
-``AdapterDescriptor`` (`descriptor.py <../../reef/harness/adapters/descriptor.py>`__). The file says which files
-Reef may change, how the agent reaches the model, how a run starts the agent, and where the agent writes its
-sessions.
+**For adapter authors.** This section is for developers who add support for another coding agent. To use a
+built-in agent, see `A coding agent <#a-coding-agent>`__.
+
+An adapter is one file, ``adapter.yaml``, which Reef loads as an ``AdapterDescriptor``
+(`descriptor.py <../../reef/harness/adapters/descriptor.py>`__). It says which files Reef may change, how the agent
+reaches the model, how a run starts the agent, and where the agent writes its sessions.
 
 .. figure:: ../assets/harness-adapter-modes-light.svg
    :alt: One adapter.yaml, three ways an agent runs. Reef renders the harness tree with the adapter. In an evaluation run in Reef, the agent runs one task in a root that holds only the rendered tree. In a Harbor task, Reef installs the agent in the task's container and the task's tests give the score. On a person's machine, the agent's own command installs the tree as a plugin, and changed files go back to the tree.
@@ -531,8 +527,7 @@ sessions.
 What Reef does, and what the adapter does
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Reef's shared code does the same work for every adapter. The adapter supplies only data for it, and code only for
-what the data cannot state.
+The adapter supplies data, and code only for what the data cannot state:
 
 .. list-table::
    :header-rows: 1
@@ -554,8 +549,8 @@ what the data cannot state.
        model route, then ``finalize_render`` on all files
      - ``renderer``: code for what the file cannot state, such as a header that the agent needs on a skill
 
-Put a rule in the file when a check can state it. For example, Codex reads only the provider that the binding
-writes. ``adapter.yaml`` of ``codex`` states this as a check:
+Put a rule in the file when a check can state it. For example, ``codex`` states as a check that Codex reads only the
+binding's provider:
 
 .. code:: yaml
 
@@ -563,27 +558,13 @@ writes. ``adapter.yaml`` of ``codex`` states this as a check:
      match: Each(Key(Eq("reef")))
      reason: Reef's model binding chooses the model provider
 
-Claude Code can read a model from the frontmatter of a skill, and no check reads frontmatter. So the renderer of
-``claude`` refuses it in code, in a step of its ``ClaudeAdapterRenderer``
-(`render.py <../../reef/harness/adapters/claude/render.py>`__):
-
-.. code:: python
-
-   @staticmethod
-   def check_model_route(
-       configs: Mapping[str, Mapping[str, Any]], skills: Mapping[str, str], commands: Mapping[str, str]
-   ) -> None:
-       for path, text in {**skills, **commands}.items():
-           if frontmatter_chooses_model(text):
-               raise RenderError(
-                   f"claude {path} must not set model in its frontmatter: Reef's model binding chooses the model"
-               )
+No check reads skill frontmatter, so the ``claude`` renderer refuses a skill that chooses a model in code
+(`render.py <../../reef/harness/adapters/claude/render.py>`__).
 
 The file
 ~~~~~~~~
 
-The smallest built-in adapter is ``python``
-(`adapter.yaml <../../reef/harness/adapters/python/adapter.yaml>`__):
+The smallest built-in adapter is ``python`` (`adapter.yaml <../../reef/harness/adapters/python/adapter.yaml>`__):
 
 .. code:: yaml
 
@@ -660,9 +641,8 @@ The loader requires six keys, and refuses a key that it does not know:
      - No, but ``harness connect`` needs it
      - How a person's machine runs the agent
 
-The docstring of `descriptor.py <../../reef/harness/adapters/descriptor.py>`__ describes every key, with the other
-optional ones. `Harness adapter <../developer-guide/production-interfaces.rst#harness-adapter>`__ says when Reef
-reads each key.
+The docstring of ``descriptor.py`` describes every key.
+`Harness adapter <../developer-guide/production-interfaces.rst#harness-adapter>`__ says when Reef reads each key.
 
 ``run.layer`` of ``pi`` (`adapter.yaml <../../reef/harness/adapters/pi/adapter.yaml>`__):
 
@@ -676,18 +656,18 @@ reads each key.
      unregister:
        - ["remove", "{root}/plugin"]
 
-- ``args`` are arguments that each session adds to the agent's command. ``env`` holds variables of the session.
-- ``register`` are commands of the agent that the client runs after it installs the files. ``unregister`` are the
-  commands that ``disconnect`` runs to undo them.
-- ``{root}`` is the install directory, and ``{model}`` and ``{base_url}`` are those of the scenario. ``{token}`` is
-  the token of the client. Put it only in ``env``: other processes can read a command line.
+- ``args``: arguments that each session adds to the agent's command. ``env``: variables of the session.
+- ``register``: agent commands that the client runs after it installs the files. ``unregister``: the commands that
+  ``disconnect`` runs to undo them.
+- ``{root}`` is the install directory. ``{model}`` and ``{base_url}`` are the scenario's. ``{token}`` is the
+  client's token: put it only in ``env``, because other processes can read a command line.
 
 The kinds of file
 ~~~~~~~~~~~~~~~~~
 
-``evolve`` lists kinds of this table (`parts.py <../../reef/harness/adapters/parts.py>`__). The kind gives the path
-of the file in the tree, and how Reef merges your change of the file with its own. List only the kinds that the
-agent reads in each mode that the adapter supports.
+``evolve`` lists kinds from this table (`parts.py <../../reef/harness/adapters/parts.py>`__). The kind sets the
+file's path in the tree and how Reef merges a person's change. List only kinds that the agent reads in each mode
+that the adapter supports.
 
 .. list-table::
    :header-rows: 1
@@ -709,10 +689,9 @@ Register and select
 A built-in adapter is a directory ``reef/harness/adapters/<name>/`` with its ``adapter.yaml``, and a name in
 ``BUILTIN_ADAPTERS`` (`adapters/__init__.py <../../reef/harness/adapters/__init__.py>`__).
 
-An adapter of your own is in a Python package, which ships the ``adapter.yaml`` as package data. The package
-registers the adapter with an entry point of the group ``reef.harness_adapters``. The entry point names an
-``AdapterDescriptor``, or a function without arguments that returns one. The Terminal-Bench example of the
-Meta-Harness recipe registers its adapter ``terminus`` this way
+An adapter of your own is a Python package that ships ``adapter.yaml`` as package data. It registers an entry point
+in the group ``reef.harness_adapters``, which names an ``AdapterDescriptor`` or a function without arguments that
+returns one. The Meta-Harness Terminal-Bench example registers ``terminus`` this way
 (`reef_terminus <../../recipes/meta_harness/examples/terminal_bench/reef_terminus/__init__.py>`__):
 
 .. code:: python
@@ -726,22 +705,23 @@ Meta-Harness recipe registers its adapter ``terminus`` this way
    [project.entry-points."reef.harness_adapters"]
    terminus = "reef_terminus:descriptor"
 
-The deployment file selects the adapter by its name: ``harness.adapter: terminus``. Reef refuses to start
-with a name that it cannot load, and the message lists the names that it knows.
+The deployment file selects it by name: ``harness.adapter: terminus``. It takes a name, not a class reference, so
+the package must be installed. Reef refuses to start with a name that it cannot load, and lists the names that it
+knows.
 
 Rules for an adapter
 ~~~~~~~~~~~~~~~~~~~~
 
-- **Keep the model endpoint and its key out of the tree.** ``model`` writes them when Reef renders the tree for a
-  run. Name in ``checks`` each config key that selects a model, so that a tree cannot set another route. A refusal
-  names the key and the reason, never the value.
-- **Pin the version** of the agent in ``install``.
-- **Keep a renderer without state.** A ``renderer`` is an ``AdapterRenderer`` class, for the render steps that the
-  file cannot state. Each step is a static method, and raises ``RenderError`` to refuse a tree.
-- **Declare what a Harbor task gives the agent**: ``run.task.skills`` for the skills of a task, and
-  ``run.task.mcp`` for its MCP servers. Reef refuses a task that needs one that the adapter does not declare.
+- **Keep the model endpoint and its key out of the tree.** ``model`` writes them at render time. Name in ``checks``
+  each config key that selects a model, so that a tree cannot set another route. A refusal names the key and the
+  reason, never the value.
+- **Pin the agent's version** in ``install``.
+- **Keep the renderer without state.** A ``renderer`` is an ``AdapterRenderer`` class. Each step is a static
+  method, and raises ``RenderError`` to refuse a tree.
+- **Declare what a Harbor task gives the agent**: ``run.task.skills`` and ``run.task.mcp`` (MCP servers). Reef
+  refuses a task that needs one that the adapter does not declare.
 - **Take the token limits from Reef**: write ``{context_window}`` and ``{max_output_tokens}`` in ``model`` where
-  the agent sets token limits.
+  the agent sets them.
 
 Test it
 ~~~~~~~
@@ -772,28 +752,12 @@ Test the adapter as `tests/harness/ <../../tests/harness>`__ tests the built-in 
    * - `tests/smoke/ <../../tests/smoke>`__
      - The real agent runs one task against a stand-in model, and Reef reads its session log. A test runs only
        when a variable such as ``REEF_REAL_PI_BINARY`` names the program; the workflow ``harness-smoke`` sets it.
-
-Limits
-------
-
-- Every token opens every route. For the permissions of one user or one scenario, put a gateway in front of Reef.
-- Reef serves HTTP. Put a proxy that ends TLS in front of it.
-- A stream that fails after its first event gives no receipt, so its run cannot be reported.
-- In a deployment with one process for each service, the model calls go to the inference service, and the report
-  goes to control (`Run Reef in production <production.rst>`__).
-- ``reef-client harness`` runs on Linux and macOS. It installs a missing agent only with npm, and it changes the
-  startup file of zsh, bash and fish only.
-- The command of one agent runs one scenario. A second ``connect`` for the same agent replaces the first.
-- OpenCode has no command that removes a plugin. After ``disconnect``, its plugin entry stays, and OpenCode skips
-  the path that no longer exists.
-- ``harness.adapter`` takes a name, not a class reference: an adapter of your own needs an installed package.
-- The tests run each real agent against a stand-in model, not against the model of a provider.
+       These tests use a stand-in model, not the model of a provider.
 
 Next steps
 ----------
 
-- `Use Reef <use-reef.rst>`__: the whole loop, from the reports to a new version of the model.
-- `Evolve your harness <evolve-your-harness.rst>`__: a harness recipe that changes the rules of a coding agent.
-- `Run Reef in production <production.rst>`__: the processes, the state, the sandboxes and the tokens.
-- `Production interfaces <../developer-guide/production-interfaces.rst>`__: the full contract of the client and of
-  the harness adapter.
+- `Use Reef <use-reef.rst>`__: the whole loop, from reports to a new model version.
+- `Evolve your harness <evolve-your-harness.rst>`__: a harness recipe for a coding agent.
+- `Run Reef in production <production.rst>`__: processes, state, sandboxes and tokens.
+- `Production interfaces <../developer-guide/production-interfaces.rst>`__: the full client and adapter contracts.

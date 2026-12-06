@@ -3,15 +3,11 @@
 The smallest example: one Harbor task, a harness that asks Reef for the answer, and a report of the verifier's
 reward. Copy it to start a new example ([How to write a new recipe or example](../AGENTS.md#a-new-example)).
 
-The task asks for `17 * 23` in `/workspace/answer.txt`; the verifier writes reward 1 for `391`, else 0. The harness
-sends the task to Reef's `/v1/chat/completions` in the scenario `basic-arithmetic`, writes the answer, and posts the
-reward as a report that references the receipt. The example mounts no recipe on its scenario, so the scenario is
-record-only: Reef records the call and the report, and trains nothing.
+- **You will:** run one task through Reef, and see Reef record the model call and the report.
+- **You need:** the Reef environment of this checkout, Docker for Harbor's verifier, and a key for the provider in
+  `external-provider.yaml` (`gpt-4o` at `https://api.openai.com`; edit the file for another provider).
 
 ## Run it
-
-You need the Reef environment of this checkout, Docker for Harbor's verifier, and a key for the provider in
-`external-provider.yaml` (`gpt-4o` at `https://api.openai.com`; edit the file for another provider).
 
 ```bash
 pip install -e recipes/basic
@@ -24,6 +20,14 @@ recipes/basic/run.sh
 
 `reef serve -c recipes/basic/local-sglang.yaml` starts the same record-only deployment on a local SGLang engine with
 `Qwen/Qwen2.5-7B-Instruct`.
+
+## How it works
+
+The task asks for `17 * 23` in `/workspace/answer.txt`. The verifier writes reward 1 for `391`, else 0.
+
+The harness sends the task to Reef's `/v1/chat/completions` in the scenario `basic-arithmetic`, and writes the answer.
+Then it posts the reward as a report that references the receipt. The example mounts no recipe on its scenario, so
+the scenario only records: Reef keeps the call and the report, and trains nothing.
 
 ## Files
 

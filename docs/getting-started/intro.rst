@@ -1,31 +1,57 @@
 Reef: continual learning for AI agents
 ======================================
 
-Reef sits between an agent and its model. It records each model exchange and the feedback on it,
-such as a test result, a grader score or a user rating. A recipe turns that feedback into a new version of the
-model weights or of the agent's harness: its rules, prompts, skills and code. Reef evaluates and saves each version,
-decides which one serves, and records which version gave each response.
+Reef sits between an agent and its model. It records each model call and the feedback on it, such as a test
+result, a grader score or a user rating. From that feedback it trains a new version of the model weights or of the
+agent's harness (its rules, prompts, skills and code).
+
+Reef evaluates each version, serves the one you choose, and records which version gave each response.
 
 .. figure:: ../assets/reef-overview-light.svg
    :alt: The harness sends requests and feedback through Reef. Reef returns model responses and publishes new versions.
 
-Where to go
------------
+Your agent keeps its code. It sends its model calls to Reef in place of the model provider, and sends one report
+per run. You choose how Reef learns from those reports with a recipe.
 
-Six guides cover Reef from the first call to production:
+Start here
+----------
 
-#. `Use Reef <../user-guide/use-reef.rst>`__: one workload through the whole loop, from a model call to a trained
-   version that serves.
-#. `Write a recipe <../developer-guide/write-a-recipe.rst>`__: define your own training method as four classes,
-   each with a base class that says what to implement.
-#. `Evolve a model <../user-guide/evolve-your-model.rst>`__: the four classes of a weight recipe, with SDFT.
-#. `Evolve a harness <../user-guide/evolve-your-harness.rst>`__: the four classes of a harness recipe, with
-   GEPA.
-#. `Connect an agent <../user-guide/connect-an-agent.rst>`__: any OpenAI-compatible client, the Python client, or a
-   coding agent, and the adapters.
-#. `Run Reef in production <../user-guide/production.rst>`__: the processes, the state, the training, the serving
-   and the sandboxes.
+#. `Install Reef <installation.rst>`__. A laptop is enough to record calls; training weights needs GPUs or a
+   Tinker key.
+#. `How Reef works <concepts.rst>`__: the five ideas, and which file sets what. Five minutes.
+#. Choose your path:
 
-To look something up, use the `recipes <../user-guide/recipes.rst>`__, the
-`settings <../reference/configuration-settings.rst>`__, the `services <../reference/services.rst>`__ and the
-`HTTP API <../reference/http-api.rst>`__.
+.. list-table::
+   :header-rows: 1
+   :widths: 34 40 26
+
+   * - You want to
+     - Read
+     - You need
+   * - Record your agent's calls and feedback, and train nothing yet
+     - `Connect an agent <../user-guide/connect-an-agent.rst>`__
+     - A model endpoint
+   * - Train a model on the feedback, and serve each new version
+     - `Use Reef <../user-guide/use-reef.rst>`__, then `Evolve a model <../user-guide/evolve-your-model.rst>`__
+     - Two GPUs, or a Tinker key
+   * - Improve a coding agent's rules and skills, without GPUs
+     - `Evolve a harness <../user-guide/evolve-your-harness.rst>`__
+     - A model endpoint
+   * - Pick a ready-made training method
+     - `Recipes <../user-guide/recipes.rst>`__
+     - Depends on the recipe
+   * - Write your own training method
+     - `Write a recipe <../developer-guide/write-a-recipe.rst>`__
+     - Python
+   * - Run Reef for a team or a product
+     - `Run Reef in production <../user-guide/production.rst>`__, then `Operate <../user-guide/operate.rst>`__
+     - Servers or a cloud account
+
+Look things up
+--------------
+
+- `The deployment file <../reference/configuration.rst>`__ and `The recipe file <../reference/configuration-recipe.rst>`__:
+  what each file holds.
+- `Settings <../reference/configuration-settings.rst>`__: every key, with its type and default.
+- `HTTP API <../reference/http-api.rst>`__ and `Reef CLI <../reference/cli.rst>`__.
+- `Glossary <../reference/glossary.rst>`__: every term in one place.

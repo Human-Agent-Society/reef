@@ -1,8 +1,28 @@
 # SDFT
 
-Self-Distillation Fine-Tuning ([arXiv:2601.19897](https://arxiv.org/abs/2601.19897)) learns from demonstrations on
-the model's own responses. The reference implementation is
+Self-Distillation Fine-Tuning ([arXiv:2601.19897](https://arxiv.org/abs/2601.19897)) teaches the served model a new
+skill from demonstrations, and makes it forget less of its old skills than SFT does. The model trains on its own
+responses: the same model, with the demonstration in its prompt, is the teacher. The reference implementation is
 [idanshen/Self-Distillation](https://github.com/idanshen/Self-Distillation) at `d77573212fa0`.
+
+- **You will:** train Qwen2.5-7B-Instruct on Tool Use and then on Science Q&A, and score both skills every ten steps.
+- **You need:**
+  - The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst), as the `reef`
+    image (`docker/Dockerfile.reef`).
+  - Docker and `uv` on the host.
+  - Eight GPUs for the example: four train and four serve.
+  - One chat template for serving and training.
+
+## Run the example
+
+```bash
+hf download Qwen/Qwen2.5-7B-Instruct --local-dir ~/models/Qwen2.5-7B-Instruct
+cd recipes/sdft/examples/skill_stream
+./run.sh
+```
+
+`run.py` prints the rewards of each stage when it ends. To check the stack first, run
+`SDFT_STEPS=2 ./run.sh --stream smoke`. [SDFT on a skill stream](examples/skill_stream/README.md) gives the protocol.
 
 ## What it trains
 
@@ -20,27 +40,10 @@ teacher moves 1% toward the policy after each step. Scores do not enter the loss
 
 - You have demonstrations, and the model must learn a new skill and forget less of the old ones.
 
-To train directly on the demonstration tokens, use [SFT](../../docs/user-guide/recipes/sft.rst). To learn from
-scored attempts without demonstrations, use [SDPO](../sdpo/README.md).
+Use another recipe for other feedback:
 
-## Requirements
-
-- The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst), as the `reef`
-  image (`docker/Dockerfile.reef`).
-- Docker and `uv` on the host.
-- Eight GPUs for the example: four train and four serve.
-- One chat template for serving and training.
-
-## Run the example
-
-```bash
-hf download Qwen/Qwen2.5-7B-Instruct --local-dir ~/models/Qwen2.5-7B-Instruct
-cd recipes/sdft/examples/skill_stream
-./run.sh
-```
-
-[SDFT on a skill stream](examples/skill_stream/README.md) trains Tool Use, then Science Q&A, and scores both skills
-every ten steps. `SDFT_STEPS=2 ./run.sh --stream smoke` checks the stack.
+- To train directly on the demonstration tokens: [SFT](../../docs/user-guide/recipes/sft.rst).
+- To learn from scored attempts without demonstrations: [SDPO](../sdpo/README.md).
 
 ## Configuration
 
@@ -52,13 +55,14 @@ Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configu
 - `recipe.samples.context-template`: the demonstration block of the teacher prompt
   ([`SDFTSettings`](samples.py)).
 - `recipe.algorithm`: the options of the
-  [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py), each the Slime flag `sdft-<name>`.
-  The self-teacher is a copy of the weights that a job starts with, and `teacher-update-rate` moves it between
-  the steps of one job. The skill stream sets `teacher-update-rate: 0`; its runs with a moving teacher collapsed.
-  SDFT's method is `teacher: self` with `top-k: 0`. With `teacher: separate` or a `top-k` above 0, the workers
-  run the general functions of the distillation base.
-  The importance weight (`importance-sampling-cap`) compares the trainer with the sampler when every sample records
-  the sampler's log-probabilities, and with the job's start weights otherwise.
+  [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py). Each is the Slime flag
+  `sdft-<name>`.
+  - `teacher-update-rate`: the self-teacher is a copy of the weights that a job starts with, and this rate moves it
+    between the steps of one job. The skill stream sets 0: its runs with a moving teacher collapsed.
+  - `teacher` and `top-k`: SDFT's method is `teacher: self` with `top-k: 0`. With `teacher: separate` or a `top-k`
+    above 0, the workers run the general functions of the distillation base.
+  - `importance-sampling-cap`: the importance weight compares the trainer with the sampler when every sample records
+    the sampler's log-probabilities, and with the job's start weights otherwise.
 - The recipe refuses a `recipe.config.optimization` section.
 
 Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):

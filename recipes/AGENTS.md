@@ -14,7 +14,17 @@ repeating them. [`minimal/README.md`](minimal/README.md) follows the template.
 
 (The name as the paper or method writes it, such as SAO or ReasoningBank; the docs site uses it as the page title.)
 
-One or two sentences: what the recipe is, and the paper or method it follows, with a link.
+Two or three plain sentences: what the recipe trains on, what improves, and the paper or method it follows, with a
+link.
+
+- **You will:** the outcome of the example, in one line.
+- **You need:** the backend (Slime, Tinker or a model endpoint), GPUs, accounts, keys and installs, as sub-items.
+  Only a long list gets its own `## Requirements` section, which this line links.
+- **Time:** a measured time of the example, if there is one.
+
+## Run the example
+
+The commands that start the example, and what the reader sees when it works.
 
 ## What it trains
 
@@ -23,14 +33,6 @@ The weights or the harness, the feedback that it reads, and the algorithm.
 ## When to use it
 
 The tasks and the feedback that fit the recipe. Name the recipe to use instead when another fits better.
-
-## Requirements
-
-The install command, the backend (Slime, Tinker or a model endpoint), GPUs, accounts and keys.
-
-## Run the example
-
-The commands that start the example, and what the reader sees when it works.
 
 ## Configuration
 

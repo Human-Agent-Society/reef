@@ -1,7 +1,35 @@
 # TTT-Discover
 
 TTT-Discover ([Learning to Discover at Test Time, arXiv:2601.16175](https://arxiv.org/abs/2601.16175)) makes
-repeated attempts at one hard problem and trains the model while it searches.
+repeated attempts at one hard problem, and trains the model while it searches. Each attempt is a program with a
+measurable score, such as a packing or a bound to improve. The model specializes on that one problem while the
+search goes on.
+
+- **You will:** run one step of Erdős minimum overlap with Qwen3-8B: eight groups of 64 rollouts, then one LoRA
+  update.
+- **You need:**
+  - Linux, Docker and the Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
+  - Four GPUs for the example: two train and two serve. The example's README recommends at least 256 GiB of host
+    memory for the 8 by 64 grid.
+  - On [Tinker](../../docs/user-guide/production.rst#train-with-tinker) instead of Slime: a Tinker account and `TINKER_API_KEY`. Start with
+    the [Tinker smoke](../../tutorials/tinker/README.md).
+
+## Run the example
+
+```bash
+cd recipes/tttd/examples/tttd
+./run.sh
+```
+
+`run.sh` downloads Qwen3-8B on the first run. It runs one step of Erdős minimum overlap and exits when Reef has
+committed the step; `run.py` then prints `rollout reward: ...`.
+
+- `TTTD_TASK=circle_packing_26` or `circle_packing_32` runs a packing problem in its own scenario and state
+  directory.
+- [TTT-Discover on Reef](examples/tttd/README.md) covers the smaller grids, `serve-tinker.yaml`, the program contracts
+  and restarts.
+- [Guidance-TTT](examples/guidance_ttt/README.md) runs on this recipe. It trains a guidance model while a frozen
+  executor writes the programs.
 
 ## What it trains
 
@@ -21,31 +49,9 @@ runs on the new weights.
 
 - One problem with a measurable score and no known answer, such as a packing or a bound to improve.
 
-Use a new scenario for each problem: the model specializes on it. For several independent questions with a
-checker, use [SAO](../sao/README.md) or [SDPO](../sdpo/README.md).
+Use a new scenario for each problem: the model specializes on it.
 
-## Requirements
-
-- Linux, Docker and the Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
-- Four GPUs for the example: two train and two serve. The example's README recommends at least 256 GiB of host
-  memory for the 8 by 64 grid.
-- On [Tinker](../../docs/user-guide/production.rst#train-with-tinker) instead of Slime: a Tinker account and `TINKER_API_KEY`. Start with
-  the [Tinker smoke](../../tutorials/tinker/README.md).
-
-## Run the example
-
-```bash
-cd recipes/tttd/examples/tttd
-./run.sh
-```
-
-`run.sh` downloads Qwen3-8B on the first run. It runs one step of Erdős minimum overlap with eight groups of 64
-rollouts, and exits when Reef has committed the step. `TTTD_TASK=circle_packing_26` or `circle_packing_32` runs a
-packing problem in its own scenario and state directory. [TTT-Discover on Reef](examples/tttd/README.md) covers the
-smaller grids, `serve-tinker.yaml`, the program contracts and restarts.
-
-[Guidance-TTT](examples/guidance_ttt/README.md) runs on this recipe. It trains a guidance model while a frozen
-executor writes the programs.
+For several independent questions with a checker, use [SAO](../sao/README.md) or [SDPO](../sdpo/README.md).
 
 ## Configuration
 
