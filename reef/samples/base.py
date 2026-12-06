@@ -19,7 +19,7 @@ from reef.core.job_data import JobOutcome, Sample, TrajectorySample
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
-from reef.samples.sets import RecordSet, RecordSetUnit, SingleRecordSet, SingleSetUnit
+from reef.samples.sets import RecordSet, RecordSetUnit, SingleSetUnit
 
 
 class SampleStatus(Enum):
@@ -313,24 +313,3 @@ class NoStage(SampleStage):
 
     def push(self, record: AgentRecord) -> None:
         return
-
-
-class InferenceRecordSamples(Samples, ABC):
-    """Make the samples of each inference record by itself (``InferenceRecordStage``).
-
-    A subclass implements ``make_samples`` for a ``SingleRecordSet`` of one inference record.
-    """
-
-    def make_stage(self, context: PipelineContext) -> SampleStage:
-        return InferenceRecordStage(self)
-
-
-class InferenceRecordStage(SampleStage):
-    """Form each inference record as one set, in arrival order, and end every other record untouched."""
-
-    def push(self, record: AgentRecord) -> None:
-        # A record that is not an inference ends at once.
-        if record.request_type is not RequestType.INFERENCE:
-            self.terminal.add(record.agent_record_id)
-            return
-        self.form(SingleRecordSet(set_id=record.agent_record_id, record=record))
