@@ -16,8 +16,8 @@ where it keeps its data. You write it in the **deployment file**, ``serve.yaml``
 
 **2. The scenario.** A scenario is one workload, such as one agent or one product feature. Each scenario has its
 own records, its own training and its own versions. One deployment serves many scenarios. A request names its
-scenario in the header ``x-reef-scenario``. On Slime, a deployment trains the weights of one scenario only: a
-second scenario that trains needs a second deployment, on other ports.
+scenario in the header ``x-reef-scenario``. Scenarios that train weights take turns on the training GPUs, and each
+one serves its versions on engines of its own.
 
 **3. The recipe.** A recipe is how a scenario learns: which feedback to use, how to turn it into training data, which
 algorithm trains, and when a new version serves. You write it in the **recipe file**, ``recipe.yaml``.

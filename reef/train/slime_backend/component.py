@@ -23,11 +23,14 @@ and the workers. Reef's serving engines take no part; Reef serves the Hugging
 Face export (or, with LoRA, the PEFT adapter) of a checkpoint that passes
 evaluation.
 
-Training continues from Slime's latest checkpoint: every driver loads the
-latest Megatron checkpoint of one save root. A job therefore starts from the
-component's latest checkpoint. A new training start from another snapshot
-(``train-from``) is refused, as Slime cannot load a published snapshot back
-into its workers.
+Each scenario trains in a save root of its own (``scenario_save_root``), so
+that its checkpoints, its retention and its starts are its own: a job's driver
+gets the deployment's arguments with ``--save``, ``--save-hf``, ``--critic-save``
+and ``--load`` under that save root. The component runs one job at a time, so
+the scenarios of a deployment take turns on the training GPUs. A job continues a
+checkpoint of its scenario's save root, or the startup weights; a start from
+another scenario's checkpoints, or from another snapshot (``train-from``), is
+refused, as Slime cannot load a published snapshot back into its workers.
 
 A job's parameters are ``SlimeJobParameters``. Every job trains the loss family
 of its objective, with its own training hyperparameters (``options``), the
@@ -42,10 +45,13 @@ job's schedule when they receive the job's data.
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import logging
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -148,6 +154,14 @@ DRIVER_LOG = "driver.log"
 DRIVER_STOP_TIMEOUT_S = 60
 #: The output of the disposal of the component's Slime serving session, in the save root.
 SERVING_LOG = "reef-serving.log"
+#: How long the disposal of another scenario's serving session may take, in seconds.
+SERVING_DISPOSE_TIMEOUT_S = 120.0
+#: Under the component's save root, the save root of each scenario that trains from the startup weights.
+SCENARIO_ROOTS = "reef-scenarios"
+#: Under the component's save root, the save roots of deleted scenarios (``archive_scenario``).
+ARCHIVED_SCENARIO_ROOTS = "reef-scenarios-archive"
+#: In a save root, the name of the scenario whose jobs train there: ``{"scenario": <name>}``.
+SCENARIO_FILE = "reef-scenario.json"
 #: The loss family that leaves the training signal to Slime (``reef.train.slime_backend.objectives.native``).
 SLIME_NATIVE_FAMILY = "slime"
 #: The Slime option that starts no rollout engine, for a job that rolls nothing out.
@@ -215,6 +229,14 @@ class SlimeJobs(LocalJobComponent):
         """The facts of the arguments that the workers started with."""
         return SlimeFacts.from_parsed(self.args, lora=self.lora)
 
+    def check_start_root(self, job: TrainingJob) -> None:
+        """Raise ``ValueError`` unless the start of ``job`` is in this save root's starts."""
+        if Path(job.start).parent != self.starts_root:
+            raise ValueError(
+                f"the start {job.start} is not in {self.starts_root}: the workers train only from the checkpoints "
+                "of their own save root"
+            )
+
     @property
     def name(self) -> str:
         return SLIME_COMPONENT
@@ -275,11 +297,7 @@ class SlimeJobs(LocalJobComponent):
         ``training.options`` also sets is refused. A dataset job needs the ``slime``
         family, and a task job needs the conditions of ``check_task_jobs``.
         """
-        if Path(job.start).parent != self.starts_root:
-            raise ValueError(
-                f"the start {job.start} is not in {self.starts_root}: the workers train only from the checkpoints "
-                "of their own save root"
-            )
+        self.check_start_root(job)
         parameters = self.job_parameters(job.parameters)
         family = self.job_loss_family(parameters.objective)
         dataset_family = family.loss_family == SLIME_NATIVE_FAMILY
@@ -922,13 +940,19 @@ class SlimeTrainingComponent(SlimeJobs):
     the deployment's arguments (``loss_family_args``). It refuses to start when the options as written state other
     facts than the parsed arguments (``SlimeFacts``): then a service that reads the facts without the component
     would describe other snapshots than the workers save.
-    ``run`` writes the settings to the job's ``driver.json`` and starts
-    ``python -m reef.train.slime_backend.driver`` on the job's directory,
+    ``run`` writes the settings of the job's save root (``save_root_settings``) to the job's ``driver.json`` and
+    starts ``python -m reef.train.slime_backend.driver`` on the job's directory,
     with its output in ``driver.log``; the driver records the job's
     checkpoints there and its metrics in ``driver-result.json``. A cancel or
     ``close`` stops the driver (SIGTERM, then SIGKILL after
     ``DRIVER_STOP_TIMEOUT_S``); a closed job resumes in a new driver after a
-    restart. The next job continues the latest rollout that a driver saved.
+    restart.
+
+    The component's save root, ``root``, holds the jobs, the start of the startup weights and the serving session.
+    A job trains in the save root of its start (``save_root_of``): its scenario's save root under
+    ``SCENARIO_ROOTS`` for the startup weights, else the save root that holds the start's checkpoint, which is
+    ``root`` itself for a scenario that trained there before save roots were per scenario. Each save root names its
+    scenario (``SCENARIO_FILE``) once a job ran there, and a job of another scenario cannot train there.
     """
 
     def __init__(self, settings: SlimeSettings) -> None:
@@ -952,11 +976,85 @@ class SlimeTrainingComponent(SlimeJobs):
             )
         super().__init__(args, lora=lora)
 
+    @property
+    def shares_scenarios(self) -> bool:
+        """True: each scenario trains in a save root of its own (``SlimeFacts.shares_scenarios``)."""
+        return self.facts.shares_scenarios
+
     def check_start(self, job: TrainingJob, parameters: SlimeJobParameters) -> None:
         """A job's driver loads the checkpoint that the job continues: any rollout whose Megatron checkpoint
-        retention kept, or the startup weights (``check_start_checkpoint``)."""
-        rollout_id = continued_rollout_id(job, self.job_directory(job.job_id), Path(self.args.save))
-        check_start_checkpoint(self.args, rollout_id, parameters.load_optimizer_state)
+        retention kept in the job's save root, or the startup weights (``check_start_checkpoint``)."""
+        args = self.save_root_args(self.save_root_of(job))
+        rollout_id = continued_rollout_id(job, self.job_directory(job.job_id), Path(args.save))
+        check_start_checkpoint(args, rollout_id, parameters.load_optimizer_state)
+
+    def save_root_of(self, job: TrainingJob) -> Path:
+        """The save root that ``job`` trains in: its scenario's (``scenario_save_root``) for a start of the startup
+        weights (``base_start``), else the save root of the start's checkpoint, ``<save root>/reef-starts/<start>``."""
+        start = Path(job.start)
+        if start == self.base_start_dir:
+            return scenario_save_root(self.root, job.scenario)
+        return start.parent.parent
+
+    def check_start_root(self, job: TrainingJob) -> None:
+        """Raise ``ValueError`` unless ``job`` starts from the startup weights or from a start of a save root of this
+        component, ``root`` or one under ``SCENARIO_ROOTS``, which no other scenario trains in."""
+        start = Path(job.start)
+        root = self.save_root_of(job)
+        own = root == self.root or root.parent == self.root / SCENARIO_ROOTS
+        if start != self.base_start_dir and (not own or start.parent != root / "reef-starts"):
+            raise ValueError(
+                f"the start {job.start} is in no save root of {self.root}: the workers train only from the "
+                "checkpoints of the component's own save roots"
+            )
+        owner = save_root_scenario(root)
+        if owner is not None and owner != job.scenario:
+            raise ValueError(
+                f"the start {job.start} is a checkpoint of scenario {owner!r}: Slime trains a scenario only from its "
+                "own checkpoints or the startup weights"
+            )
+
+    def save_root_args(self, root: Path) -> SlimeArguments:
+        """The parsed arguments of a job in the save root ``root``: the deployment's, with each of ``--save``,
+        ``--save-hf``, ``--critic-save`` and ``--load`` that is a path under the component's ``root`` moved under
+        ``root``. A path elsewhere, such as a ``--load`` of converted startup weights, stays."""
+        if root == self.root:
+            return self.args
+
+        def moved(value: str) -> str:
+            path = Path(value).expanduser().resolve()
+            return str(root / path.relative_to(self.root)) if path.is_relative_to(self.root) else value
+
+        args = copy.copy(self.args)
+        args.save, args.save_hf = moved(args.save), moved(args.save_hf)
+        if args.critic_save is not None:
+            args.critic_save = moved(args.critic_save)
+        if args.load is not None:
+            args.load = moved(args.load)
+        return args
+
+    def save_root_settings(self, root: Path) -> SlimeSettings:
+        """The settings of a job's driver in the save root ``root``: the deployment's, followed by each flag whose
+        path ``save_root_args`` moved, which Slime's parser takes over the earlier one."""
+        args = self.save_root_args(root)
+        flags = (
+            ("save", args.save, self.args.save),
+            ("save-hf", args.save_hf, self.args.save_hf),
+            ("critic-save", args.critic_save, self.args.critic_save),
+            ("load", args.load, self.args.load),
+        )
+        moved = [f"--{flag}={value}" for flag, value, deployment in flags if value != deployment]
+        return replace(self.settings, arguments=(*self.settings.arguments, *moved))
+
+    def archive_scenario(self, scenario: str) -> None:
+        """Move the save root of ``scenario`` under ``ARCHIVED_SCENARIO_ROOTS``, so that a new scenario of that
+        name trains from the startup weights again. The component's own ``root`` stays where it is."""
+        root = scenario_save_root(self.root, scenario)
+        if not root.is_dir():
+            return
+        archive = self.root / ARCHIVED_SCENARIO_ROOTS
+        archive.mkdir(exist_ok=True)
+        root.rename(archive / f"{root.name}-{uuid.uuid4().hex[:8]}")
 
     def loss_family_args(self, family: SlimeAlgorithm, parameters: SlimeJobParameters) -> SlimeArguments:
         """The arguments that a job's driver gives the workers of ``family``, for a job whose parameters are
@@ -1009,7 +1107,13 @@ class SlimeTrainingComponent(SlimeJobs):
             subprocess.run(self.dispose_command(), cwd=self.root, stdout=log, stderr=subprocess.STDOUT, check=True)
 
     def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
-        write_json(directory / DRIVER_FILE, settings_to_json(self.settings))
+        root = self.save_root_of(job)
+        owner = save_root_scenario(root)
+        if owner is not None and owner != job.scenario:
+            raise RuntimeError(f"the save root {root} trains scenario {owner!r}, not {job.scenario!r}")
+        root.mkdir(parents=True, exist_ok=True)
+        write_json(root / SCENARIO_FILE, {"scenario": job.scenario})
+        write_json(directory / DRIVER_FILE, settings_to_json(self.save_root_settings(root)))
         (directory / DRIVER_RESULT_FILE).unlink(missing_ok=True)
         with open(directory / DRIVER_LOG, "ab") as log:
             # The job's directory as the working directory: ``python -m`` puts it first on the import path, where
@@ -1048,6 +1152,22 @@ def stop_driver(driver: subprocess.Popen[bytes]) -> None:
     except subprocess.TimeoutExpired:
         os.killpg(driver.pid, signal.SIGKILL)
         driver.wait()
+
+
+def scenario_save_root(root: Path, scenario: str) -> Path:
+    """The save root of ``scenario`` under the component's save root ``root``: ``SCENARIO_ROOTS/<name>-<digest>``.
+
+    ``<name>`` is the scenario with each character outside ``[A-Za-z0-9_.-]`` replaced by ``-``, at most 48 of them,
+    and ``<digest>`` the first 12 hexadecimal digits of the scenario's SHA-256, so no two scenarios share a root.
+    """
+    name = re.sub(r"[^A-Za-z0-9_.-]", "-", scenario)[:48]
+    return root / SCENARIO_ROOTS / f"{name}-{hashlib.sha256(scenario.encode()).hexdigest()[:12]}"
+
+
+def save_root_scenario(root: Path) -> str | None:
+    """The scenario that the save root ``root`` names (``SCENARIO_FILE``), or None before its first job."""
+    record = read_json(root / SCENARIO_FILE)
+    return None if record is None else str(record["scenario"])
 
 
 def settings_to_json(settings: SlimeSettings) -> dict[str, Any]:
@@ -1199,7 +1319,8 @@ def start_slime_runner(
         from reef.train.slime_backend.reef_adapters.megatron.train_actor import ReefMegatronTrainRayActor
 
         if with_engines:
-            rollout_group = SlimeRolloutGroup.start(args, serving_record(args, SlimeJobs.root_of(args)))
+            # The component's save root records its one serving session: the job's directory is in its jobs.
+            rollout_group = SlimeRolloutGroup.start(args, serving_record(args, directory.parent.parent))
             resources.adopt(rollout_group.placements)
         actor_group, critic_group = create_train_groups(
             args,
@@ -1233,13 +1354,18 @@ def start_slime_runner(
 def serving_record(args: SlimeArguments, root: Path) -> str:
     """The process lease of the serving session of ``args``: the recorded one while the session runs, else a new one.
 
-    A new lease is recorded in ``root``'s ``SERVING_FILE`` before the session starts, so the component disposes a
-    session whose driver failed while starting it.
+    ``root`` is the component's save root, whose ``SERVING_FILE`` records its one session. Each scenario's save root
+    has a session of its own, which holds the rollout engines' GPUs, so the session of another scenario that still
+    runs is disposed first. A new lease is recorded before the session starts, so the component disposes a session
+    whose driver failed while starting it.
     """
     session = serving_session(args)
     record = read_json(root / SERVING_FILE)
     if record is not None and record["session"] == session and serving_exists(session):
         return record["lease"]
+    if record is not None and record["session"] != session and serving_exists(record["session"]):
+        dispose_serving(record["session"], SERVING_DISPOSE_TIMEOUT_S)
+        retire_lease(record["lease"], [])
     lease = uuid.uuid4().hex
     write_json(root / SERVING_FILE, {"session": session, "lease": lease})
     return lease

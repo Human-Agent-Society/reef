@@ -83,9 +83,11 @@ class SlimeFacts(TrainingBackendFacts):
     that came from the default start of the same ``default_start_inputs``, and ``check_import_start`` refuses every
     snapshot. ``default_start`` is a base root of those
     inputs (``reef.artifact.base_root``): the workers make the startup weights themselves, the model and with LoRA
-    the adapter that Megatron initializes, so the root holds no weight file. A component holds one job's weights at
-    a time, so neither scenarios nor the jobs of one scenario share it. The backend runs the ``SlimeAlgorithm``
-    classes (``algorithm_backend`` is ``slime``).
+    the adapter that Megatron initializes, so the root holds no weight file. Each scenario trains in a save root of
+    its own, so a job's weights depend only on its start, data and parameters, and scenarios share the component
+    (``shares_scenarios``). The component runs one job at a time (``concurrent_jobs`` is False), so the scenarios
+    take turns on the training GPUs. The backend runs the ``SlimeAlgorithm`` classes (``algorithm_backend`` is
+    ``slime``).
 
     Purpose: ``SlimeComponentFactory.facts`` makes one from the deployment's options (``from_arguments``);
     ``SlimeJobs`` makes one from its parsed arguments (``from_parsed``) and answers from it.
@@ -166,7 +168,7 @@ class SlimeFacts(TrainingBackendFacts):
 
     @property
     def shares_scenarios(self) -> bool:
-        return False
+        return True
 
     @property
     def concurrent_jobs(self) -> bool:

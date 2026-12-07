@@ -91,6 +91,8 @@ def test_the_facts_of_a_config_answer_as_the_component_of_the_same_config(
     component = component_factory(config, MODEL, {})
     try:
         assert component.facts == facts
+        # Each scenario trains in its own save root, one job at a time: scenarios share the component and take turns.
+        assert facts.shares_scenarios and not facts.concurrent_jobs
         assert (facts.name, facts.artifact_format, facts.shares_scenarios, facts.concurrent_jobs) == (
             component.name,
             component.artifact_format,
