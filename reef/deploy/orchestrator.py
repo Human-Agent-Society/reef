@@ -49,6 +49,7 @@ from reef.config.loading import (
 )
 from reef.config.parsing import normalize_service_config, service_config_from_mapping, service_override
 from reef.config.settings import ServiceSettings, service_config_arguments
+from reef.control.recipe.errors import RecipeConfigError
 from reef.core.errors import InternalError, RuntimeConfigError
 from reef.deploy.cli import (
     InvalidOverrideError,
@@ -69,7 +70,6 @@ from reef.execution.executor.config import ExecutorSelection, role_executor_sett
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.ray_runtime import RayRuntimeLease, acquire_ray_runtime
 from reef.execution.listener import bind_listener, inherited_listener
-from reef.recipe.errors import RecipeConfigError
 from reef.routing.managed.containers import ContainerCommandError, DockerComposeRuntime
 from reef.routing.managed.deployment_controller import RoutingDeploymentController, RoutingDeploymentError
 from reef.routing.managed.policy import RouterPolicyError

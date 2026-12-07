@@ -8,12 +8,7 @@ from dataclasses import replace
 import pytest
 from tests.support.trajectories import recorded_trajectory
 
-from reef.core.activation import MadeArtifact
-from reef.core.evaluation import PolicyEvaluation, PolicyHarness, PolicyModel, RolloutScore, RolloutScores
-from reef.core.job_data import JobOutcome
-from reef.core.records_types import AgentRecord, RequestType
-from reef.core.training_request import TrainingRequest
-from reef.recipe.interface import (
+from reef.control.recipe.interface import (
     Activate,
     ArtifactEvaluated,
     ArtifactMade,
@@ -43,6 +38,11 @@ from reef.recipe.interface import (
     decision_from_json,
     event_from_json,
 )
+from reef.core.activation import MadeArtifact
+from reef.core.evaluation import PolicyEvaluation, PolicyHarness, PolicyModel, RolloutScore, RolloutScores
+from reef.core.job_data import JobOutcome
+from reef.core.records_types import AgentRecord, RequestType
+from reef.core.training_request import TrainingRequest
 from reef.samples.staleness import ServedArtifacts
 
 RECORD = AgentRecord.create(

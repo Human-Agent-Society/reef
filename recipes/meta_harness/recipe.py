@@ -21,12 +21,12 @@ from dataclasses import dataclass
 
 from recipes.meta_harness.algorithm import MetaHarness, MetaHarnessSettings
 from recipes.meta_harness.evaluation import KeepHigherMean
+from reef.control.recipe.config_fields import config_field
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
 from reef.harness.adapters import get_adapter
-from reef.recipe.config_fields import config_field
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.samples import ReportSamples
 from reef.train.harness_backend import HarnessAlgorithm
 

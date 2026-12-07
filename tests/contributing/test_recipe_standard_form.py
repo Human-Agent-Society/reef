@@ -11,9 +11,9 @@ from pathlib import Path
 
 import pytest
 
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.evaluation import Evaluation
-from reef.recipe.base import Recipe, WeightTrainingRecipe
-from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.train.jobs import DistillJobData
 from reef.train.jobs.traces import TraceJobData
 
@@ -21,9 +21,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 #: The built-in recipes are one module each; a cookbook recipe keeps its class in ``recipe.py``.
 RECIPE_MODULES = sorted(
     [
-        "reef.recipe.dataset",
-        "reef.recipe.generated_tasks",
-        "reef.recipe.sft",
+        "reef.control.recipe.dataset",
+        "reef.control.recipe.generated_tasks",
+        "reef.control.recipe.sft",
         *(
             ".".join(path.relative_to(REPO_ROOT).with_suffix("").parts)
             for path in (REPO_ROOT / "recipes").rglob("recipe.py")
@@ -34,7 +34,7 @@ RECIPE_MODULES = sorted(
 REPLACED_HOOKS = ("report_type", "pipeline_spec", "default_parameters")
 ALLOWED_OVERRIDES = {
     # SFT names its algorithm for trajectory jobs only: a task job takes its parameters from its request.
-    "reef.recipe.sft:SFTRecipe": {"default_parameters"},
+    "reef.control.recipe.sft:SFTRecipe": {"default_parameters"},
 }
 
 

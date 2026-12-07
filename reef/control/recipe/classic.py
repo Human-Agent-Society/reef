@@ -17,11 +17,8 @@ from dataclasses import replace
 from itertools import batched
 from typing import Any
 
-from reef.core.activation import ActivationRule
-from reef.core.job_data import SAMPLE_KINDS, JobData, Sample, TaskSample, TrajectorySample, WrittenSamples
-from reef.core.training_request import TrainingRequest
-from reef.recipe.base import Recipe
-from reef.recipe.interface import (
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.interface import (
     Activate,
     ArtifactEvaluated,
     ArtifactMade,
@@ -48,6 +45,9 @@ from reef.recipe.interface import (
     TimePassed,
     TrainingRequested,
 )
+from reef.core.activation import ActivationRule
+from reef.core.job_data import SAMPLE_KINDS, JobData, Sample, TaskSample, TrajectorySample, WrittenSamples
+from reef.core.training_request import TrainingRequest
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts, lags_behind

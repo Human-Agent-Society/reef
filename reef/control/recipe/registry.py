@@ -1,7 +1,7 @@
 """Recipe class references by public name.
 
 :func:`recipe_class_for` resolves the core record-only recipe or an explicit
-``package.module:ClassName`` reference. The loader (``reef.recipe.loading``)
+``package.module:ClassName`` reference. The loader (``reef.control.recipe.loading``)
 makes the recipe value of a class.
 """
 
@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import importlib
 
-from reef.recipe.base import Recipe
-from reef.recipe.errors import RecipeConfigError
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.errors import RecipeConfigError
 
 RecipeType = type[Recipe]
 

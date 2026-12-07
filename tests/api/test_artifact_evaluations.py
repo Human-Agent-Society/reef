@@ -49,6 +49,7 @@ from reef.control.operations.evaluation_results import (
     EvaluationResults,
     rollout_work,
 )
+from reef.control.recipe import Recipe
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.control.workers import work_retention
 from reef.core.artifact_selection import ArtifactSelection
@@ -88,7 +89,6 @@ from reef.harness.harbor.agent import TreeAgent
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.tree import HarnessTree
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
-from reef.recipe import Recipe
 from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkQueue
 from reef.storage.data.store import NewItem
 from reef.storage.data.tasks import files_digest

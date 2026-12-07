@@ -14,6 +14,9 @@ from typing import Any, ClassVar, Self
 from reef.artifact.artifact import Artifact, ArtifactValidator
 from reef.artifact.components import AcceptAnyArtifact
 from reef.artifact.repository import DefaultStart
+from reef.control.recipe.config_fields import ConfigReader, config_field, reader_field
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.stages import PipelineSettings, PipelineSpec, check_max_artifact_lag
 from reef.core.activation import ActivationRule
 from reef.core.config import Settings
 from reef.core.evaluation import Evaluation
@@ -21,9 +24,6 @@ from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports import Report
 from reef.evaluation.activation import AlwaysActivate, EvaluationActivation, build_activation_rule
-from reef.recipe.config_fields import ConfigReader, config_field, reader_field
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.stages import PipelineSettings, PipelineSpec, check_max_artifact_lag
 from reef.samples import NoSamples, Samples
 from reef.train.jobs import DistillJobData, Jobs, NoJobData
 from reef.train.objectives import AlgorithmDeclaration, declared_classes, declared_max_artifact_lag, job_objective
@@ -95,7 +95,7 @@ class Recipe:
 
     config_sections: ClassVar[tuple[str, ...]] = ()
     """The keys under ``recipe.config`` that the loader keeps as config sections, at the top of the flat recipe
-    config, instead of as fields under ``data`` (``reef.recipe.config.recipe_config_from_section``). A
+    config, instead of as fields under ``data`` (``reef.control.recipe.config.recipe_config_from_section``). A
     ``section_field`` or ``reader_field`` of the class reads each section: for example ``evolution`` of
     ``HarnessEvolutionRecipe``, or ``components`` of ``CompositeRecipe``, which its loader reads."""
 
@@ -242,9 +242,9 @@ class WeightTrainingRecipe(Recipe):
     :meth:`pipeline_spec` unless the section names another, and its config.
 
     Configuration is declared as fields: a config field (see
-    :mod:`reef.recipe.config_fields`) is simultaneously the YAML key, the
+    :mod:`reef.control.recipe.config_fields`) is simultaneously the YAML key, the
     environment fallback, and the type-aware parser. The loader
-    (``reef.recipe.loading.load_recipe``) and the training deployment
+    (``reef.control.recipe.loading.load_recipe``) and the training deployment
     (``reef.config.training.training_recipe_config``) derive everything from those fields, so a
     recipe never repeats a setting's name or type anywhere else.
     """

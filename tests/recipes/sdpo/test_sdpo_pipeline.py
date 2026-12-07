@@ -22,13 +22,13 @@ from recipes.sdpo.jobs import SDPODemonstrationSettings
 from recipes.sdpo.samples import SDPOGrouping, SDPOSettings
 from recipes.sdpo.slime.algorithm import SdpoAlgorithm, SdpoSettings
 from reef.config.training import training_recipe_config
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.loading import load_recipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.rendering import rendered_job_data
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.loading import load_recipe
 from reef.train import PipelineContext
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective

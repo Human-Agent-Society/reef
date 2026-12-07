@@ -3,7 +3,7 @@ SFT: supervised fine-tuning
 
 SFT trains the model's weights on target responses, with token cross-entropy. Use it for demonstrations, imported
 responses or uploaded conversations; for the model's own responses, use `SDFT <../../../recipes/sdft/README.md>`__.
-``reef.recipe.sft:SFTRecipe`` ships with Reef.
+``reef.control.recipe.sft:SFTRecipe`` ships with Reef.
 
 - **You need:** Slime (`Train model weights <../evolve-your-model.rst>`__) or
   `Tinker <../production.rst#train-with-tinker>`__.
@@ -27,7 +27,7 @@ The recipe file, ``recipe.yaml``, selects SFT and sets Slime's training hyperpar
 .. code:: yaml
 
    recipe:
-     implementation: reef.recipe.sft:SFTRecipe
+     implementation: reef.control.recipe.sft:SFTRecipe
      config:
        job-parameters:
          options:
@@ -85,5 +85,5 @@ To train on whole conversations,
 Results and code
 ----------------
 
-No measured results yet. Code: `reef/recipe/sft.py <../../../reef/recipe/sft.py>`__; tests:
-`tests/recipe/test_sft_recipe.py <../../../tests/recipe/test_sft_recipe.py>`__.
+No measured results yet. Code: `reef/control/recipe/sft.py <../../../reef/control/recipe/sft.py>`__; tests:
+`tests/control/recipe/test_sft_recipe.py <../../../tests/control/recipe/test_sft_recipe.py>`__.

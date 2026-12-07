@@ -21,16 +21,16 @@ from reef.api.auth import evaluation_token_for
 from reef.artifact import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
+from reef.control.recipe.sft import SFTRecipe
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.recipe.sft import SFTRecipe
 from reef.train.jobs.sft import SFTJobData
 from reef.train.tinker_backend.objectives import TinkerAlgorithm
 
 MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"
 TOKEN = "service-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
-SFT = "reef.recipe.sft:SFTRecipe"
-HARNESS = "reef.recipe.harness:HarnessEvolutionRecipe"
+SFT = "reef.control.recipe.sft:SFTRecipe"
+HARNESS = "reef.control.recipe.harness:HarnessEvolutionRecipe"
 #: A recipe that a scenario mounts: SFT with other job parameters, another training mode and another activation rule.
 MOUNTED = {
     "implementation": SFT,
@@ -183,7 +183,9 @@ CHECKED_REFUSALS = [
         "trains the harness component, which the deployment does not declare",
         id="harness-on-weights",
     ),
-    pytest.param({"implementation": "reef.recipe.composite:CompositeRecipe"}, "'components'", id="composite-empty"),
+    pytest.param(
+        {"implementation": "reef.control.recipe.composite:CompositeRecipe"}, "'components'", id="composite-empty"
+    ),
     pytest.param(
         {"implementation": f"{__name__}:TinkerOnlyRecipe", "jobs": {"job_samples": 1}},
         "cannot train on the stub training backend",
@@ -318,7 +320,10 @@ def composite_section(**evolution: Any) -> dict[str, Any]:
 @pytest.mark.unit
 def test_a_composite_deployment_mounts_a_composite_of_its_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     settings = harness_deployment(tmp_path, monkeypatch, weights=True)
-    mounted = {"implementation": "reef.recipe.composite:CompositeRecipe", "config": composite_section(max_steps=5)}
+    mounted = {
+        "implementation": "reef.control.recipe.composite:CompositeRecipe",
+        "config": composite_section(max_steps=5),
+    }
     with closing(assembly.build_dispatcher(settings, environ={})) as dispatcher:
         assert dispatcher.get_or_create_scenario("agents") is not None
         dispatcher.set_recipe("agents", mounted)
@@ -326,7 +331,7 @@ def test_a_composite_deployment_mounts_a_composite_of_its_own(tmp_path: Path, mo
         job_parameters = harness.pipeline.jobs.context.job_parameters
         assert job_parameters["trajectory"]["harness"]["limits"]["max_steps"] == 5
         # A composite of a component that the deployment does not declare does not mount.
-        other = {"implementation": "reef.recipe.composite:CompositeRecipe", "config": composite_section()}
+        other = {"implementation": "reef.control.recipe.composite:CompositeRecipe", "config": composite_section()}
         other["config"]["components"]["tools"] = {"implementation": "recipe"}
         with pytest.raises(ValueError, match="'tools', which the deployment does not declare"):
             dispatcher.check_recipe("agents", other)

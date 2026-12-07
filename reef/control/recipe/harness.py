@@ -39,6 +39,10 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from reef.artifact.repository import DefaultStart
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.config_fields import ConfigReader, reader_field, section_field
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.stages import PipelineSettings
 from reef.core.activation import ActivationRule
 from reef.core.config import Settings
 from reef.core.errors import ConfigError
@@ -54,10 +58,6 @@ from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError
 from reef.harness.harbor.agent import can_run_in_task_container
 from reef.harness.sync import HARNESS_COMPONENT
 from reef.harness.tree import HarnessTree, validate_tree
-from reef.recipe.base import Recipe
-from reef.recipe.config_fields import ConfigReader, reader_field, section_field
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.stages import PipelineSettings
 from reef.samples.base import Samples
 from reef.samples.reports import ReportSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm

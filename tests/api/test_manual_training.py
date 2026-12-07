@@ -49,6 +49,10 @@ from reef.api.app import create_app
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe import Recipe
+from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
@@ -58,10 +62,6 @@ from reef.core import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.atif import source_record_id
 from reef.harness.tree import TreePatch
-from reef.recipe import Recipe
-from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.stages import PipelineSpec
 from reef.samples.context import PipelineContext
 from reef.samples.traces import InferenceSamples
 from reef.storage.data.tasks import LocalTaskFileStore

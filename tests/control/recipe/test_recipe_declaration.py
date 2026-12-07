@@ -10,6 +10,10 @@ from typing import Any
 import pytest
 
 from reef.config.layout import default_activation
+from reef.control.recipe import Recipe, WeightTrainingRecipe, load_recipe
+from reef.control.recipe.config import stage_config_in_pipeline
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.stages import PipelineSpec
 from reef.core.activation import MadeArtifact
 from reef.core.config import config_option
 from reef.core.evaluation import (
@@ -25,10 +29,6 @@ from reef.core.job_data import JobData, Sample, SampleKind
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.reports import Report, TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
-from reef.recipe import Recipe, WeightTrainingRecipe, load_recipe
-from reef.recipe.config import stage_config_in_pipeline
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.stages import PipelineSpec
 from reef.samples import GroupDecision, NoSamples, ReportContext, ReportGrouping, ReportSamples, SkippedReport
 from reef.samples.context import PipelineContext
 from reef.testing import OfflinePipeline
@@ -205,7 +205,7 @@ def test_the_report_setting_replaces_the_declared_report_type() -> None:
     reference = "reef.core.reports:TeacherContextReport"
     assert load_recipe(DeclaredRecipe, {**settings, "report": reference}, {}).report_type is TeacherContextReport
     with pytest.raises(RecipeConfigError, match="must name a class that inherits Report"):
-        load_recipe(DeclaredRecipe, {**settings, "report": "reef.recipe:Recipe"}, {})
+        load_recipe(DeclaredRecipe, {**settings, "report": "reef.control.recipe:Recipe"}, {})
     with pytest.raises(RecipeConfigError, match=r"must be 'package\.module:ClassName'"):
         load_recipe(DeclaredRecipe, {**settings, "report": "TeacherContextReport"}, {})
 
@@ -261,7 +261,7 @@ def test_the_named_activation_of_a_weight_recipe_is_the_rule_of_its_evaluation_c
     named = default_activation(DeclaredRecipe)
     assert named == {
         "module": "reef.evaluation.activation:EvaluationActivation",
-        "config": {"evaluation": "tests.recipe.test_recipe_declaration:PassingVersions"},
+        "config": {"evaluation": "tests.control.recipe.test_recipe_declaration:PassingVersions"},
     }
     rule = load_recipe(DeclaredRecipe, {**settings, "activation": named}, {}).activation_rule()
     assert isinstance(rule, EvaluationActivation) and isinstance(rule.evaluation, PassingVersions)
@@ -270,7 +270,7 @@ def test_the_named_activation_of_a_weight_recipe_is_the_rule_of_its_evaluation_c
         EvaluationActivation.from_config({"evaluation": "reef.evaluation.activation:NeverActivate"})
     with pytest.raises(PluginConfigError, match="takes one key, evaluation"):
         EvaluationActivation.from_config(
-            {"evaluation": "tests.recipe.test_recipe_declaration:PassingVersions", "x": 1}
+            {"evaluation": "tests.control.recipe.test_recipe_declaration:PassingVersions", "x": 1}
         )
 
 

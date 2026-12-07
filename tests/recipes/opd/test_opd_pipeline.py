@@ -7,11 +7,11 @@ from tests.support.chat_templates import CharTemplate
 
 from recipes.opd import OPDRecipe, OPDSamples
 from recipes.opd.slime.algorithm import OpdAlgorithm, OpdSettings
+from reef.control.recipe.loading import build_recipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.reports import TeacherContextReport
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
-from reef.recipe.loading import build_recipe
 from reef.samples.context import PipelineContext
 from reef.samples.distill import DistillSamplesSettings
 from reef.train.jobs import DistillJobData

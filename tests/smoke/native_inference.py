@@ -79,6 +79,7 @@ from reef.api.inference.service import (
     conversation_bucket,
 )
 from reef.artifact import Artifact, InMemoryRepositoryBackend
+from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.records_types import ROLLOUT_HEADER, SCENARIO_HEADER, AgentRecord
@@ -110,7 +111,6 @@ from reef.inference.remote.config import (
 from reef.inference.remote.runtime import ComponentEngines, RemoteEngineGroupLauncher, serving_engine_config
 from reef.inference.remote.service import HEALTH_TIMEOUT_S, RemoteInferenceBackend, RemoteInferenceService
 from reef.inference.serving import HEALTH_INTERVAL_S, FullWeightServingRuntime
-from reef.recipe.base import WEIGHTS_COMPONENT, Recipe
 from reef.routing.manifest import (
     DEFAULT_RULE,
     RoutingAdapter,
@@ -2650,10 +2650,10 @@ async def qualify_lifecycle(run: Run) -> None:
     from tests.support.policy_recipe import TestPolicyRecipe
     from tests.support.runtime_stubs import StubFacts
 
+    from reef.control.recipe.harness import HarnessEvolutionRecipe
     from reef.evaluation.harness import EvaluationSettings
     from reef.harness.sync import HARNESS_COMPONENT
     from reef.harness.tree import HarnessTree
-    from reef.recipe.harness import HarnessEvolutionRecipe
     from reef.train.harness_backend.settings import EvolutionSettings
 
     native, provider = run.native, run.provider

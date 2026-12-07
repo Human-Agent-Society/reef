@@ -31,6 +31,8 @@ from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTT
 from reef.artifact import InMemoryRepositoryBackend, SnapshotRef
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe import WeightTrainingRecipe
+from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.builder import TrainerSpec, build_trainers
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
@@ -42,8 +44,6 @@ from reef.core.plugins import PluginConfigError
 from reef.core.reports import ReportValidationError
 from reef.core.trajectory.atif import call_summary, source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
-from reef.recipe import WeightTrainingRecipe
-from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.samples.service import ProducedSamples
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore

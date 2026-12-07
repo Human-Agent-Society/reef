@@ -16,6 +16,11 @@ from recipes.sao import SAOJobData, SAORecipe
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe
 from reef.api.assembly.server import DeploymentRecipes, deployment_objects
 from reef.config.parsing import service_config_from_mapping
+from reef.control.recipe import Recipe, RecipeConfigError, load_recipe_config
+from reef.control.recipe.config import recipe_config_from_mapping
+from reef.control.recipe.loading import build_recipe, load_recipe
+from reef.control.recipe.registry import recipe_class_for
+from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
@@ -23,11 +28,6 @@ from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.http import InferenceProxyRuntime
-from reef.recipe import Recipe, RecipeConfigError, load_recipe_config
-from reef.recipe.config import recipe_config_from_mapping
-from reef.recipe.loading import build_recipe, load_recipe
-from reef.recipe.registry import recipe_class_for
-from reef.recipe.stages import PipelineSettings
 from reef.samples.context import PipelineContext
 from reef.train.jobs import NoJobData
 from reef.train.slime_backend.objectives import resolve_objective
@@ -108,7 +108,7 @@ def test_cookbook_weight_training_recipe_loss_family_mappings() -> None:
 
 
 def test_dotted_reference_resolves_an_external_recipe_class() -> None:
-    assert recipe_class_for("reef.recipe.base:Recipe") is Recipe
+    assert recipe_class_for("reef.control.recipe.base:Recipe") is Recipe
     assert recipe_class_for("recipes.sao.recipe:SAORecipe") is SAORecipe
 
 
@@ -116,8 +116,8 @@ def test_dotted_reference_resolves_an_external_recipe_class() -> None:
     ("reference", "match"),
     [
         ("nowhere.to.be:Found", "cannot import recipe reference"),
-        ("reef.recipe.base:missing", "cannot import recipe reference"),
-        ("reef.recipe.base:config_field", "is not a Recipe class"),
+        ("reef.control.recipe.base:missing", "cannot import recipe reference"),
+        ("reef.control.recipe.base:config_field", "is not a Recipe class"),
         (":Recipe", "must be 'package.module:ClassName'"),
     ],
 )
@@ -186,7 +186,7 @@ def test_tttd_build_resolves_its_declared_objective_in_a_fresh_process() -> None
                 f"import sys; sys.path.insert(0, {str(Path(tests.__file__).parent.parent)!r})\n"
                 "from recipes.tttd import TTTDRecipe\n"
                 "from tests.support.records import memory_records\n"
-                "from reef.recipe.stages import PipelineSettings\n"
+                "from reef.control.recipe.stages import PipelineSettings\n"
                 "from tests.support.runtime_stubs import STUB_ROOT, live_objects\n"
                 "grid = {'samples': {'config': {'groups_per_step': 1, 'rollouts_per_group': 3}},"
                 " 'jobs': {'config': {'job_samples': 3}}}\n"
@@ -325,7 +325,7 @@ def test_training_recipe_requires_its_training_component() -> None:
         # A backend that runs only its built-in algorithms runs no class of a recipe.
         ("recipes.tttd.recipe:TTTDRecipe", None, "and none for a backend that runs only its built-in algorithms"),
         ("recipes.tttd.recipe:TTTDRecipe", "tinker", None),
-        ("reef.recipe.sft:SFTRecipe", None, None),
+        ("reef.control.recipe.sft:SFTRecipe", None, None),
     ],
 )
 def test_a_recipe_whose_algorithm_has_no_class_for_the_backend_is_refused_at_mount(

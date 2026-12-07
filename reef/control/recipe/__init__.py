@@ -1,4 +1,4 @@
-"""The recipe contract and its machinery — what a method implements.
+"""The recipe contract and its machinery — what a method implements and control runs.
 
 A recipe is *how records and their feedback become a new version of the
 weights or the harness*. This package holds everything a method binds to:
@@ -42,8 +42,8 @@ The built-in recipes are the modules ``sft``, ``dataset`` and ``generated_tasks`
 ``reef.samples`` and their jobs classes in ``reef.train.jobs``. Other learning methods live outside the core
 package. The repository's sibling
 ``recipes`` tree contains cookbook implementations, but Reef neither imports
-them at boot nor ships them in its wheel. Deployments select one explicitly by
-its dotted ``package.module:ClassName`` reference.
+them at boot nor ships them in its wheel. A scenario mounts one by its dotted
+``package.module:ClassName`` reference.
 
 The recipe decides; it does not execute or deliver. A recipe is configuration
 (RFC #1390): it has no runtime, no training component and no store, and it
@@ -59,16 +59,16 @@ consumes recipes. Recipes depend on ``train``, ``harness``, ``artifact`` and
 ``storage`` for the types of their values; none imports this package.
 """
 
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
+from reef.control.recipe.composite import CompositeRecipe
+from reef.control.recipe.config import load_recipe_config
+from reef.control.recipe.config_fields import config_field
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.loading import build_recipe, load_recipe
+from reef.control.recipe.registry import recipe_class_for
 from reef.core.activation import ActivationRule
 from reef.core.evaluation import Evaluation, VersionScores
 from reef.core.reports import Report
-from reef.recipe.base import Recipe, WeightTrainingRecipe
-from reef.recipe.composite import CompositeRecipe
-from reef.recipe.config import load_recipe_config
-from reef.recipe.config_fields import config_field
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.loading import build_recipe, load_recipe
-from reef.recipe.registry import recipe_class_for
 from reef.samples import ReportSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.jobs import Jobs

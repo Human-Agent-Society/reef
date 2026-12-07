@@ -8,13 +8,13 @@ from reef.artifact import Artifact, ArtifactNotFoundError, DefaultStart, InMemor
 from reef.artifact.components import ScenarioComponents
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
+from reef.control.recipe import Recipe
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, harness_adapter
 from reef.harness.adapters import get_adapter
 from reef.harness.tree import HarnessTree, render_tree
-from reef.recipe import Recipe
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.loading import load_recipe
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.facts import HarnessFacts

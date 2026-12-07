@@ -21,6 +21,8 @@ from reef.config.layout import (
 )
 from reef.config.loading import DeployConfigError, load_config
 from reef.config.parsing import mounted_recipe_settings, normalize_service_config, service_config_from_mapping
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
+from reef.control.recipe.stages import PipelineSettings
 from reef.core.activation import ActivationRule
 from reef.core.reports import report_class_for
 from reef.deploy import orchestrator
@@ -31,8 +33,6 @@ from reef.evaluation.activation import (
     activation_reference,
     build_activation_rule,
 )
-from reef.recipe.base import Recipe, WeightTrainingRecipe
-from reef.recipe.stages import PipelineSettings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 from reef.execution.executor.arguments import native_arguments
@@ -227,7 +227,7 @@ def mounted(recipe):
 
 
 def test_a_mounted_recipe_refuses_null_for_a_field_that_takes_no_null():
-    recipe = {"implementation": "reef.recipe.sft:SFTRecipe", "config": {"training-mode": None}}
+    recipe = {"implementation": "reef.control.recipe.sft:SFTRecipe", "config": {"training-mode": None}}
     with pytest.raises(DeployConfigError, match="does not accept null"):
         mounted(recipe)
 
@@ -414,7 +414,7 @@ def test_shipped_reef_yamls_use_the_public_layout():
 def test_declared_recipe_sections_support_leaf_overrides():
     config = {
         "reef": {
-            "recipe": "reef.recipe.harness:HarnessEvolutionRecipe",
+            "recipe": "reef.control.recipe.harness:HarnessEvolutionRecipe",
             "data": {"training_mode": "auto"},
             "evolution": {"adapter": "pi", "evaluation": {"tasks": ["one"], "repeats": 2}},
         }
@@ -610,10 +610,10 @@ def test_the_evaluation_section_requires_prepared_templates_only_when_it_says_so
 def recipe_classes_of_the_repository() -> list[type[Recipe]]:
     """The recipe classes of the built-in recipes and of each cookbook ``recipe.py``."""
     modules = [
-        "reef.recipe.dataset",
-        "reef.recipe.generated_tasks",
-        "reef.recipe.sft",
-        "reef.recipe.harness",
+        "reef.control.recipe.dataset",
+        "reef.control.recipe.generated_tasks",
+        "reef.control.recipe.sft",
+        "reef.control.recipe.harness",
         *(
             ".".join(path.relative_to(REPO_ROOT).with_suffix("").parts)
             for path in (REPO_ROOT / "recipes").rglob("recipe.py")
@@ -649,11 +649,11 @@ def test_the_named_classes_and_rule_are_the_ones_the_recipe_builds(recipe_type):
 
 def test_each_component_of_a_composite_names_its_stage_classes_and_a_deployment_names_none(tmp_path):
     recipe = {
-        "implementation": "reef.recipe.composite:CompositeRecipe",
+        "implementation": "reef.control.recipe.composite:CompositeRecipe",
         "config": {
             "components": {
                 "weights": {
-                    "implementation": "reef.recipe.sft:SFTRecipe",
+                    "implementation": "reef.control.recipe.sft:SFTRecipe",
                     "config": {"pipeline": {"jobs": {"config": {"job_samples": 8}}}},
                 },
                 "records": {"implementation": "recipe"},
@@ -679,5 +679,5 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_deployment_
 
 
 def test_recipe_report_names_the_report_type_that_replaces_the_recipe_s():
-    recipe = {"implementation": "reef.recipe.sft:SFTRecipe", "report": "reef.core.reports:ScoredRolloutReport"}
+    recipe = {"implementation": "reef.control.recipe.sft:SFTRecipe", "report": "reef.core.reports:ScoredRolloutReport"}
     assert mounted(recipe).report_setting == "reef.core.reports:ScoredRolloutReport"

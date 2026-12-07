@@ -25,6 +25,10 @@ from tests.support.trajectories import recorded_trajectory
 
 from reef.api.assembly.server import with_harness_components
 from reef.artifact.artifact import ArtifactNotFoundError
+from reef.control.recipe import Recipe
+from reef.control.recipe.composite import component_recipes
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.errors import ConfigError
 from reef.core.evaluation import CandidateEvaluationPlugin
@@ -40,10 +44,6 @@ from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
-from reef.recipe import Recipe
-from reef.recipe.composite import component_recipes
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.stages import PipelineSettings
 from reef.train.backend import ArtifactTextFiles, CommittedArtifacts
 from reef.train.harness_backend import AgentExecution, HarnessAlgorithm, HarnessJob, Workspace
 from reef.train.harness_backend.agent.settings import AgentSettings

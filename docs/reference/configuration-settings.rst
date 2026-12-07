@@ -894,7 +894,7 @@ Recipe selection, artifact activation and pipeline stages.
 Harness evolution
 ~~~~~~~~~~~~~~~~~
 
-The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvolutionRecipe``: what each job of the recipe runs with. The deployment file's ``harness`` section gives the harness that the recipe evolves.
+The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:HarnessEvolutionRecipe``: what each job of the recipe runs with. The deployment file's ``harness`` section gives the harness that the recipe evolves.
 
 **recipe.config.evolution.**
 

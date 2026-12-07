@@ -7,13 +7,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from reef.control.recipe.interface.decisions import RecipeDecision
+from reef.control.recipe.interface.events import RecipeEvent
 from reef.core.job_data import SAMPLE_KINDS, Sample, SampleKind
 from reef.core.records_types import AgentRecord
 from reef.core.values import JsonValue
-from reef.recipe.interface.decisions import RecipeDecision
-from reef.recipe.interface.events import RecipeEvent
 from reef.samples.staleness import ServedArtifacts
-
 
 #: Where an untrained sample came from: the recipe made it, a client uploaded the trajectory, or the scenario
 #: imported the task.

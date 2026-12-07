@@ -13,6 +13,7 @@ from functools import partial
 from typing import Any
 
 from reef.artifact.components import ScenarioComponents
+from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.job_loop import JobLoop
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
@@ -20,7 +21,6 @@ from reef.core.components import RECORDS_COMPONENT
 from reef.core.job_data import SampleKind
 from reef.core.reports import Report
 from reef.observability import ExperimentLogger
-from reef.recipe.stages import PipelineSettings
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskStorage, TaskStore
 from reef.storage.scenario.records import RecordStore

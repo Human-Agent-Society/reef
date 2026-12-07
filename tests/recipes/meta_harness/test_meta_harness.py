@@ -56,6 +56,8 @@ import recipes.meta_harness
 from recipes.meta_harness import MetaHarness, MetaHarnessRecipe, MetaHarnessSettings
 from recipes.meta_harness.evaluation import KeepHigherMean
 from recipes.meta_harness.proposal import parse_proposal
+from reef.control.recipe import RecipeConfigError
+from reef.control.recipe.loading import build_recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
@@ -63,8 +65,6 @@ from reef.core.reports import ScoredRolloutReport
 from reef.core.training_request import TrainingRequest
 from reef.evaluation.harness import ComparePolicy
 from reef.harness.tree import HarnessTree
-from reef.recipe import RecipeConfigError
-from reef.recipe.loading import build_recipe
 from reef.samples.reports import ReportSamples
 from reef.train.backend import ComponentArtifacts
 from reef.train.harness_backend import AgentMethod

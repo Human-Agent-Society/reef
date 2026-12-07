@@ -28,6 +28,8 @@ from reef.artifact.composite import compose_snapshot
 from reef.artifact.repository import StoredFiles
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.composite import CompositeRecipe
 from reef.control.scenario.binding import activate_snapshot
 from reef.control.scenario.factory import FixedRecipe, ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects
@@ -36,8 +38,6 @@ from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, Snapsh
 from reef.core.errors import ReefError
 from reef.evaluation.activation import activation_reference
 from reef.observability import NullExperimentTracker
-from reef.recipe.base import Recipe
-from reef.recipe.composite import CompositeRecipe
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.types import TrainingCommit

@@ -35,6 +35,11 @@ from reef.artifact.repository import (
     selection_digest,
 )
 from reef.artifact.sources import SourceFiles
+from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe, WeightTrainingRecipe
+from reef.control.recipe.composite import CompositeRecipe, component_recipes
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.registry import recipe_class_for
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.live_objects import (
     LiveObjects,
@@ -57,11 +62,6 @@ from reef.core.reports import Report, shared_report_type
 from reef.core.snapshot import SELECTION_VIEW_PREFIX, ItemIdentity, RootSource
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import CommitExperimentObserver, ExperimentReportQueue, training_starts
-from reef.recipe.base import WEIGHTS_COMPONENT, Recipe, WeightTrainingRecipe
-from reef.recipe.composite import CompositeRecipe, component_recipes
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.registry import recipe_class_for
 from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.commits import (
     SCENARIO_METADATA_KEY,

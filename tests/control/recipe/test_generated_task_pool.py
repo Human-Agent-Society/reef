@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.recipe.support import (
+from tests.control.recipe.support import (
     ScriptedGenerator,
     finished_job,
     generated,

@@ -54,7 +54,6 @@ from unittest.mock import patch
 
 import pytest
 import yaml
-
 from tests.support.config_helpers import load_deployment, mounted_deployment, recipe_file_of
 
 pytest.importorskip("torch")
@@ -298,9 +297,9 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     family (``loss_family_reference``)."""
     from reef.config.layout import selected_weight_training
     from reef.config.parsing import recipe_settings_from_mapping, service_config_from_mapping
+    from reef.control.recipe.base import job_algorithm_options
+    from reef.control.recipe.registry import recipe_class_for
     from reef.execution.executor.arguments import native_arguments
-    from reef.recipe.base import job_algorithm_options
-    from reef.recipe.registry import recipe_class_for
     from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, slime_arguments, teacher_options
     from reef.train.slime_backend.objectives import resolve_objective
     from reef.train.slime_backend.objectives.loss_families import loss_family_reference
@@ -499,9 +498,9 @@ def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
     from reef.api.assembly.server import DeploymentRecipes
     from reef.api.assembly.serving import inference_handler_factory_for
     from reef.config.parsing import service_config_from_mapping
+    from reef.control.recipe import WeightTrainingRecipe
     from reef.deploy.execution import validate_processes
     from reef.deploy.scenario_cli import recipe_object
-    from reef.recipe import WeightTrainingRecipe
 
     with patch.dict(os.environ, _CONFIG_ENV, clear=False):
         config = load_deployment(config_path)

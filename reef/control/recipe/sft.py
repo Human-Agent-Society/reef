@@ -1,6 +1,6 @@
 """The built-in supervised fine-tuning (SFT) recipe: train the served model on target responses.
 
-A deployment selects the recipe as ``reef.recipe.sft:SFTRecipe``. Its ``pipeline`` section configures the two
+A deployment selects the recipe as ``reef.control.recipe.sft:SFTRecipe``. Its ``pipeline`` section configures the two
 stages. Follow one report to one job in this order:
 
 1. ``reef.samples.sft`` — the report's recorded request and its target response become one sample.
@@ -18,10 +18,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.core.job_data import SampleKind
 from reef.core.reports import TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate
-from reef.recipe.base import WeightTrainingRecipe
 from reef.samples.sft import SFTSamples
 from reef.train.jobs.sft import SFTJobData
 
@@ -36,7 +36,7 @@ class SFTRecipe(WeightTrainingRecipe):
     two methods can train on the same reports.
 
     Values: the fields of ``WeightTrainingRecipe``; ``name`` is ``sft``.
-    Purpose: a deployment selects it as ``reef.recipe.sft:SFTRecipe``.
+    Purpose: a deployment selects it as ``reef.control.recipe.sft:SFTRecipe``.
 
     The recipe names the report type, the built-in ``sft`` algorithm, and its stages ``SFTSamples`` and
     ``SFTJobData``. ``SFTJobData`` also takes trajectory items (``POST /reef/namespaces/{owner}/data``), which train

@@ -12,19 +12,19 @@ import pytest
 from tests.support.interface_control import MemoryControl, StoredEntry
 from tests.support.trajectories import recorded_trajectory
 
+from reef.control.recipe import load_recipe
+from reef.control.recipe.classic import ClassicRecipe
+from reef.control.recipe.interface import ArtifactMade, RecordArrived, ServedChanged, TimePassed, TrainingRequested
+from reef.control.recipe.sft import SFTRecipe
 from reef.control.trainers.pipeline import grouped
 from reef.core.activation import MadeArtifact
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
-from reef.recipe import load_recipe
-from reef.recipe.classic import ClassicRecipe
-from reef.recipe.interface import ArtifactMade, RecordArrived, ServedChanged, TimePassed, TrainingRequested
-from reef.recipe.sft import SFTRecipe
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
 from reef.testing import OfflinePipeline
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 ENVIRONMENT = {"REEF_TOKEN": "test-token", "TINKER_API_KEY": "test-key", "REEF_MINIMAL_STATE_DIR": "/tmp/reef-minimal"}
 
 

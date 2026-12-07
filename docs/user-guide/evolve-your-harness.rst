@@ -319,7 +319,7 @@ the runs and traces of clients: protect it.
 GEPA has four limits. It rewrites only the text files of the tree. GEPA's merge of two candidates is not implemented,
 so each child comes from one parent. The archive is one job behind: the last child gets its validation scores only
 when one more job runs. And ``GEPARecipe`` takes only the policy ``compare`` with ``mean``, and only
-``minibatch_size`` as the job size; for another, use ``reef.recipe.harness:HarnessEvolutionRecipe`` with
+``minibatch_size`` as the job size; for another, use ``reef.control.recipe.harness:HarnessEvolutionRecipe`` with
 ``recipe.config.evolution.method: recipes.gepa:GEPA``.
 
 Next, `Evolve a model <evolve-your-model.rst>`__ trains weights with SDFT, and

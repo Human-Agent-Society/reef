@@ -8,9 +8,9 @@ from typing import Any
 
 import yaml
 
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.stages import pipeline_section
 from reef.core.plugins import PluginConfigError
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.stages import pipeline_section
 
 
 def load_recipe_config(path: str | Path) -> dict[str, Any]:
@@ -87,7 +87,7 @@ def recipe_config_from_section(section: Any, path: str, framework_sections: tupl
     to ``data`` unless the recipe class declares it in ``config_sections`` or
     the caller names it in ``framework_sections``.
     """
-    from reef.recipe.registry import recipe_class_for
+    from reef.control.recipe.registry import recipe_class_for
 
     implementation = section.get("implementation") if isinstance(section, Mapping) else None
     recipe_type = recipe_class_for(implementation) if isinstance(implementation, str) else None

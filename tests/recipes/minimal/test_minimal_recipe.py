@@ -60,7 +60,7 @@ def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
     """A Python block is a run of lines of a module, and a YAML block a run of lines of a deployment or recipe file."""
     modules = [
         path
-        for directory in ("recipes", "tests/recipes", "tests/recipe", "reef")
+        for directory in ("recipes", "tests/recipes", "tests/control/recipe", "reef")
         for path in (REPO_ROOT / directory).rglob("*.py")
     ]
     sources = {

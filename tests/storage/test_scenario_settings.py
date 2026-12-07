@@ -56,7 +56,7 @@ def test_settings_default_replace_and_stay_per_scenario(open_storage):
         serving_config=ServingConfig({"weights": {"temperature": 0.6, "min_replicas": 1}}),
         samples_config={"records": {"window": 2, "steps": [{"keep_score": {"min": 1.0}}]}},
         recipe={
-            "implementation": "reef.recipe.sft:SFTRecipe",
+            "implementation": "reef.control.recipe.sft:SFTRecipe",
             "config": {"job_parameters": {"marker": "mounted"}},
             "jobs": {"job_samples": 2},
             "activation": {"module": "never"},
@@ -114,6 +114,43 @@ def test_opening_a_postgres_schema_of_version_23_moves_the_older_samples_config_
         assert set(names) == {"samples_config"}
         assert connection.execute(sqlalchemy.text(f"SELECT version FROM {schema}.schema_version")).scalar() == 24
     engine.dispose()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+def test_opening_a_store_moves_the_older_recipe_references(backend, request, tmp_path):
+    # A Reef before the recipe package moved into reef.control stored its class references under reef.recipe.
+    if backend == "postgres":
+        url, schema = request.getfixturevalue("postgres_config")
+
+        def open_storage():
+            return PostgresScenarioStorage(url, tmp_path, schema=schema)
+
+    else:
+
+        def open_storage():
+            return SQLiteScenarioStorage(tmp_path)
+
+    def composite(prefix):
+        return {
+            "implementation": f"{prefix}composite:CompositeRecipe",
+            "config": {
+                "components": {
+                    "weights": {"implementation": f"{prefix}sft:SFTRecipe"},
+                    "harness": {"implementation": "recipes.gepa.recipe:GEPARecipe"},
+                },
+                "note": "made from reef.recipe.sft",
+            },
+        }
+
+    with closing(open_storage()) as storage:
+        storage.write_settings("math", ScenarioSettings(training_mode="manual", recipe=composite("reef.recipe.")))
+        storage.write_settings("code", ScenarioSettings(recipe=composite("reef.control.recipe.")))
+
+    with closing(open_storage()) as storage:
+        assert storage.read_settings("math") == ScenarioSettings(
+            training_mode="manual", recipe=composite("reef.control.recipe.")
+        )
+        assert storage.read_settings("code").recipe == composite("reef.control.recipe.")
 
 
 @pytest.mark.parametrize(

@@ -15,11 +15,11 @@ from tests.support.samples import made_task
 
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.reports import ScoredRolloutReport
-from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.stages import PipelineSpec
 from reef.samples import ReportSamples
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

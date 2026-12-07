@@ -3,7 +3,7 @@
 # the shell):
 #   reef scenario mount traffic recipes/beta/continual_envs/examples/terminalworld/recipe.yaml
 recipe:
-  implementation: reef.recipe.generated_tasks:GeneratedTaskRecipe
+  implementation: reef.control.recipe.generated_tasks:GeneratedTaskRecipe
   config:
     job_parameters:
       # Slime's own loop trains the rollouts: each task is one prompt group of n-samples-per-prompt rollouts.

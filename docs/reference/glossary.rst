@@ -112,7 +112,7 @@ sections. A scenario mounts it. See `The recipe file <configuration-recipe.rst>`
 Recipe reference
 ----------------
 
-The value of ``recipe.implementation``, such as ``reef.recipe.sft:SFTRecipe``. See `Choose the implementation
+The value of ``recipe.implementation``, such as ``reef.control.recipe.sft:SFTRecipe``. See `Choose the implementation
 <configuration-recipe.rst#choose-the-implementation>`__.
 
 Report

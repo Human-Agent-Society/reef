@@ -19,11 +19,11 @@ from dataclasses import dataclass, field, replace
 from recipes.gepa.algorithm import GEPA, GEPASettings
 from recipes.gepa.evaluation import ValidationMeanPolicy
 from recipes.gepa.jobs import MinibatchJobData
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.stages import PipelineSettings
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.stages import PipelineSettings
 from reef.samples import ReportSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.jobs.traces import TraceJobData, TraceJobDataSettings
@@ -42,7 +42,7 @@ class GEPARecipe(HarnessEvolutionRecipe):
     Purpose: a deployment selects it as ``recipes.gepa.recipe:GEPARecipe``. It gives the method's settings in
     ``evolution.method.config`` (``GEPASettings``), and sets the minibatch size there only: :meth:`stages` gives
     it to the job stage. A deployment that needs another publication policy or job size uses
-    ``reef.recipe.harness:HarnessEvolutionRecipe`` with ``evolution.method: recipes.gepa:GEPA``.
+    ``reef.control.recipe.harness:HarnessEvolutionRecipe`` with ``evolution.method: recipes.gepa:GEPA``.
     """
 
     name: str = field(default="gepa", kw_only=True)
@@ -71,7 +71,7 @@ class GEPARecipe(HarnessEvolutionRecipe):
                 f"GEPARecipe keeps a candidate by GEPA's validation pass: evolution.evaluation.policy must be "
                 f"{ValidationMeanPolicy.policy_name}, not {self.evaluation_settings.policy}. The archive reads the "
                 "validation scores of both trees from that evaluation. For another policy, use "
-                "reef.recipe.harness:HarnessEvolutionRecipe with evolution.method: recipes.gepa:GEPA"
+                "reef.control.recipe.harness:HarnessEvolutionRecipe with evolution.method: recipes.gepa:GEPA"
             )
         try:
             ValidationMeanPolicy.check_statistic(self.evaluation_settings.statistic)

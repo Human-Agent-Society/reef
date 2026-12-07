@@ -28,7 +28,7 @@ The recipe file of each scenario sets the hyperparameters of its jobs:
 .. code:: yaml
 
    recipe:
-     implementation: reef.recipe.sft:SFTRecipe
+     implementation: reef.control.recipe.sft:SFTRecipe
      config:
        job-parameters:
          options:
@@ -143,7 +143,7 @@ Set the job parameters in the recipe file (``recipe.yaml``) that the scenario mo
 .. code:: yaml
 
    recipe:
-     implementation: reef.recipe.generated_tasks:GeneratedTaskRecipe
+     implementation: reef.control.recipe.generated_tasks:GeneratedTaskRecipe
      config:
        job-parameters:
          objective: slime_dataset
@@ -227,7 +227,7 @@ A dataset job trains on a Slime prompt dataset, on request. Mount a recipe file 
 .. code:: yaml
 
    recipe:
-     implementation: reef.recipe.dataset:DatasetRecipe
+     implementation: reef.control.recipe.dataset:DatasetRecipe
      config:
        training-mode: manual
        job-parameters:

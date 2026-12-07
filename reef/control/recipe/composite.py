@@ -20,7 +20,7 @@ uses the deployment's model:
 .. code:: yaml
 
    recipe:
-     implementation: reef.recipe.composite:CompositeRecipe
+     implementation: reef.control.recipe.composite:CompositeRecipe
      config:
        components:
          weights:
@@ -28,7 +28,7 @@ uses the deployment's model:
            config:
              pipeline: {jobs: {config: {job_samples: 8, buffer_size: 32}}}
          harness:
-           implementation: reef.recipe.harness:HarnessEvolutionRecipe
+           implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
            config:
              evolution: {adapter: pi, ...}
 """
@@ -39,10 +39,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.config import recipe_config_from_section
+from reef.control.recipe.errors import RecipeConfigError
 from reef.core.components import validate_component_name
-from reef.recipe.base import Recipe
-from reef.recipe.config import recipe_config_from_section
-from reef.recipe.errors import RecipeConfigError
 
 #: Metric prefixes experiment tracking keeps for itself; a component's metrics are prefixed with its name.
 RESERVED_COMPONENT_NAMES = ("train", "step", "reef", "operations")
@@ -92,7 +92,7 @@ class CompositeRecipe(Recipe):
     ``default_start`` and ``stages`` are the inherited defaults of ``Recipe`` and say nothing about the children;
     a reader iterates the children (``component_recipes``) and asks each one.
 
-    Purpose: the loader makes it from the ``components`` section (``reef.recipe.loading.load_composite_recipe``).
+    Purpose: the loader makes it from the ``components`` section (``reef.control.recipe.loading.load_composite_recipe``).
     Each owner of a result reads the children with ``component_recipes``: the scenario's components, default start
     and root check (``reef.control.scenario.live_objects``), the trainers and the report contract
     (``reef.control.scenario.factory``).

@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy.exc
-from tests.recipe.support import (
+from tests.control.recipe.support import (
     DESCRIPTION,
     InlineWorker,
     ScriptedGenerator,
@@ -30,6 +30,10 @@ from tests.support.runtime_stubs import STUB_ROOT, StubFacts, StubTrainingCompon
 from tests.support.task_service_stubs import StandInGenerator, task_for
 
 from reef.artifact import SnapshotRef
+from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.generated_tasks import GeneratedTaskRecipe
+from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
 from reef.control.trainers.job_loop import JobLoop
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -42,10 +46,6 @@ from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import SupportsReceipt
 from reef.inference.http import InferenceProxyRuntime
-from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.generated_tasks import GeneratedTaskRecipe
-from reef.recipe.loading import load_recipe
 from reef.samples import NoSamples, NoStage, RecordSet, SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks import GeneratedTaskStage
@@ -77,9 +77,9 @@ from reef.storage.scenario.store import ScenarioStore
 from reef.train.component import TrainingComponent
 from reef.train.jobs.generated_tasks import GeneratedTaskJobData
 
-MODULE = "tests.recipe.test_generated_tasks"
+MODULE = "tests.control.recipe.test_generated_tasks"
 #: The module of the scripted generator that a pipeline section names.
-SUPPORT_MODULE = "tests.recipe.support"
+SUPPORT_MODULE = "tests.control.recipe.support"
 #: The ``rollout`` job parameter of the recipe's task jobs.
 ROLLOUT = {"rollouts_per_task": 2}
 
@@ -1216,7 +1216,7 @@ def test_a_pipeline_section_that_names_no_usable_stage_is_refused(pipeline: Mapp
     ("generator", "message"),
     [
         (f"{SUPPORT_MODULE}:ScriptedGenerator.missing", "cannot import recipe.samples.generator"),
-        ("reef.recipe.generated_tasks:GeneratedTaskRecipe", "must name a class that inherits TaskGenerator"),
+        ("reef.control.recipe.generated_tasks:GeneratedTaskRecipe", "must name a class that inherits TaskGenerator"),
         ("reef.samples.generated_tasks:TaskGenerator", "names an abstract class"),
     ],
 )

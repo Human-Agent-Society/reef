@@ -27,12 +27,12 @@ from reef.artifact import Artifact, GitLFSRepositoryBackendFactory, InMemoryRepo
 from reef.config.parsing import mounted_recipe_settings, recipe_settings_from_mapping
 from reef.config.settings import RecipeSettings, ServiceSettings
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.activation import NeverActivate
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.samples.context import PipelineContext
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -42,7 +42,7 @@ from reef.train.service.worker import JobQueueComponent
 
 OPENCLAWRL_RECIPE = "recipes.openclawrl.recipe:OpenClawRLRecipe"
 SAO_RECIPE = "recipes.sao.recipe:SAORecipe"
-GENERATED_TASK_RECIPE = "reef.recipe.generated_tasks:GeneratedTaskRecipe"
+GENERATED_TASK_RECIPE = "reef.control.recipe.generated_tasks:GeneratedTaskRecipe"
 
 
 def test_configured_handler_rejects_a_function() -> None:
@@ -309,7 +309,9 @@ def test_build_dispatcher_builds_the_training_component(monkeypatch, tmp_path) -
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("recipe", ["recipe", "reef.recipe.base:Recipe"], ids=["bare-name", "dotted-reference"])
+@pytest.mark.parametrize(
+    "recipe", ["recipe", "reef.control.recipe.base:Recipe"], ids=["bare-name", "dotted-reference"]
+)
 def test_a_recipe_that_trains_nothing_loads_under_the_recipe_name(recipe) -> None:
     assert load(recipe=recipe).name == "recipe"
 
@@ -323,7 +325,9 @@ def test_build_dispatcher_passes_recipe_settings_to_a_dotted_reference(stub_repo
     }
     dispatcher = build(tmp_path, **settings)
 
-    recipe = load(recipe="reef.recipe.harness:HarnessEvolutionRecipe", recipe_config=evolution_config(), **settings)
+    recipe = load(
+        recipe="reef.control.recipe.harness:HarnessEvolutionRecipe", recipe_config=evolution_config(), **settings
+    )
     assert isinstance(recipe, HarnessEvolutionRecipe) and recipe.adapter == "pi"
     # The dispatcher's live objects hold the jobs queue's view; the training workers hold the component that the
     # service built.
@@ -359,7 +363,7 @@ def test_a_jobs_batch_size_is_an_unknown_stage_key() -> None:
             ComponentRule,
         ),
         # A recipe that trains no weights reads the section too.
-        ("reef.recipe.base:Recipe", {"module": "never"}, NeverActivate),
+        ("reef.control.recipe.base:Recipe", {"module": "never"}, NeverActivate),
     ],
 )
 def test_the_activation_section_reaches_the_recipe(recipe, activation, rule_type) -> None:
@@ -368,7 +372,7 @@ def test_the_activation_section_reaches_the_recipe(recipe, activation, rule_type
 
 @pytest.mark.unit
 def test_the_pipeline_section_reaches_the_recipe() -> None:
-    generator = {"module": "tests.recipe.test_generated_tasks:ScriptedGenerator", "config": {"count": 1}}
+    generator = {"module": "tests.control.recipe.test_generated_tasks:ScriptedGenerator", "config": {"count": 1}}
     pipeline = {
         "samples": {
             "module": "reef.samples.generated_tasks:GeneratedTaskSamples",
@@ -394,11 +398,11 @@ def test_the_pipeline_section_reaches_the_recipe() -> None:
     [
         (OPENCLAWRL_RECIPE, RecipeConfigError, "must name a class that inherits Samples"),
         # A recipe that trains no weights reads the section too, and refuses the same mistake.
-        ("reef.recipe.base:Recipe", RecipeConfigError, "must name a class that inherits Samples"),
+        ("reef.control.recipe.base:Recipe", RecipeConfigError, "must name a class that inherits Samples"),
     ],
 )
 def test_a_recipe_rejects_a_pipeline_section_it_cannot_use(recipe, error, message) -> None:
-    pipeline = {"samples": {"module": "tests.recipe.test_generated_tasks:ScriptedGenerator"}}
+    pipeline = {"samples": {"module": "tests.control.recipe.test_generated_tasks:ScriptedGenerator"}}
     with pytest.raises(error, match=message):
         load(recipe=recipe, pipeline_settings=pipeline)
 

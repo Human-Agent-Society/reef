@@ -25,6 +25,7 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
 from reef.cli import main
+from reef.control.recipe import Recipe
 from reef.control.scenario.factory import FixedRecipe, RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoopState
@@ -38,7 +39,6 @@ from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.training import local_model_required
 from reef.inference.tinker import TINKER_URL, TinkerInferenceRuntime
 from reef.integration.tinker.checkpoint import MANIFEST
-from reef.recipe import Recipe
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingArtifactLayout, TrainingJob, job_id_for
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
@@ -941,9 +941,9 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
 
     from reef.artifact import InMemoryRepositoryBackend
     from reef.control.dispatcher import Dispatcher
+    from reef.control.recipe.base import WeightTrainingRecipe
+    from reef.control.recipe.stages import PipelineSpec
     from reef.core import AgentRecord, RequestType
-    from reef.recipe.base import WeightTrainingRecipe
-    from reef.recipe.stages import PipelineSpec
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
     @dataclass(frozen=True)
@@ -1066,7 +1066,7 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
     from reef.api.app import create_app
     from reef.artifact import InMemoryRepositoryBackend
     from reef.control.dispatcher import Dispatcher
-    from reef.recipe.stages import PipelineSettings
+    from reef.control.recipe.stages import PipelineSettings
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
     initial = tmp_path / "initial"

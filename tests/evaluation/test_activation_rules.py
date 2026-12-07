@@ -7,12 +7,12 @@ from tests.support.activation_rule_plugin import ComponentRule
 
 from recipes.sao import SAORecipe
 from reef.config.training import training_recipe_config
+from reef.control.recipe import RecipeConfigError
+from reef.control.recipe.loading import load_recipe
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation import PolicyEvaluation, PolicyHarness, PolicyModel, RolloutScore, RolloutScores
 from reef.evaluation import AlwaysActivate, EvaluatedActivation, NeverActivate
 from reef.evaluation.activation import activation_reference, build_activation_rule
-from reef.recipe import RecipeConfigError
-from reef.recipe.loading import load_recipe
 
 PLUGIN = "tests.support.activation_rule_plugin"
 

@@ -13,6 +13,7 @@ from reef.api.assembly.server import recipe_of
 from reef.api.request_handling import normalize_request_payload
 from reef.config.parsing import mounted_recipe_settings, service_config_from_mapping
 from reef.config.training import training_deployment_for
+from reef.control.recipe import Recipe, WeightTrainingRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.job_data import JobData, Sample
 from reef.core.records_types import AgentRecord, RequestType
@@ -20,7 +21,6 @@ from reef.core.reports import ReportValidationError, validate_report_payload
 from reef.core.trajectory.index import TrajectoryIndex
 from reef.deploy.orchestrator import load_deployment
 from reef.deploy.scenario_cli import recipe_object
-from reef.recipe import Recipe, WeightTrainingRecipe
 from reef.samples.context import PipelineContext
 from reef.train.component import training_backend_facts
 from reef.train.slime_backend import objectives as slime_objectives

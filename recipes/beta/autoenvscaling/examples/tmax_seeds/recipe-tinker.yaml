@@ -2,7 +2,7 @@
 # Reef serves, mount it on the scenario that trains (REEF_AUTOENVSCALING_SEEDS_PATH comes from the shell):
 #   reef scenario mount autoenvscaling recipes/beta/autoenvscaling/examples/tmax_seeds/recipe-tinker.yaml
 recipe:
-  implementation: reef.recipe.generated_tasks:GeneratedTaskRecipe
+  implementation: reef.control.recipe.generated_tasks:GeneratedTaskRecipe
   config:
     job_parameters:
       # AutoEnvScaling's Tinker algorithm (tinker.py): each rollout's reward minus its task's mean reward.

@@ -30,6 +30,7 @@ from reef.artifact.repository import (
     EnumerableRepositoryBackendFactory,
     RepositoryBackendFactory,
 )
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.scenario.admission import LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.factory import ItemStart, RecipeLoader, ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects, harness_adapter
@@ -40,7 +41,6 @@ from reef.core.plugins import PluginConfigError
 from reef.evaluation.activation import activation_setting, scenario_activation_reference
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import ExperimentReportQueue
-from reef.recipe.errors import RecipeConfigError
 from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, checked_recipe
 from reef.train.training_requests import TrainingRequestQueue

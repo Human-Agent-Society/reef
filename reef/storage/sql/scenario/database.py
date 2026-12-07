@@ -8,10 +8,11 @@ from abc import abstractmethod
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 
-from sqlalchemy import Table, delete, insert, select
+from sqlalchemy import Table, delete, insert, select, update
 from sqlalchemy.engine import Connection
 
 from reef.core.serving_config import ServingConfig
+from reef.core.values import JsonValue
 from reef.storage.scenario.commit_history import Closeable
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.tables import ScopedTable
@@ -36,6 +37,39 @@ def move_older_samples_config(connection: Connection, table: Table) -> None:
             continue
         connection.execute(insert(table).values({**row, "name": "samples_config"}))
     connection.execute(delete(table).where(table.c.name == OLDER_SAMPLES_CONFIG_NAME))
+
+
+#: The module prefix of a recipe class reference before the recipe package moved into ``reef.control``, and after.
+OLDER_RECIPE_MODULE_PREFIX = "reef.recipe."
+RECIPE_MODULE_PREFIX = "reef.control.recipe."
+
+
+def move_older_recipe_references(connection: Connection, table: Table) -> None:
+    """Rewrite each ``reef.recipe.`` class reference of the ``recipe`` rows of the settings ``table`` to
+    ``reef.control.recipe.``.
+
+    A reference is a string value of a row's JSON, at any depth, that starts with ``reef.recipe.``: the
+    ``implementation`` of the mounted recipe and of each component of a composite recipe. The rest of the string and
+    every other value stay. The call changes nothing when no such reference is left, so a store can run it each time
+    it opens its database. Remove it with the next record schema version.
+    """
+
+    def moved(value: JsonValue) -> JsonValue:
+        if isinstance(value, str) and value.startswith(OLDER_RECIPE_MODULE_PREFIX):
+            return RECIPE_MODULE_PREFIX + value.removeprefix(OLDER_RECIPE_MODULE_PREFIX)
+        if isinstance(value, list):
+            return [moved(item) for item in value]
+        if isinstance(value, dict):
+            return {key: moved(item) for key, item in value.items()}
+        return value
+
+    older = connection.execute(
+        select(table).where(table.c.name == "recipe", table.c.value_json.contains(f'"{OLDER_RECIPE_MODULE_PREFIX}'))
+    ).mappings()
+    for row in older.all():
+        key = [column == row[column.name] for column in table.primary_key.columns]
+        value_json = json.dumps(moved(json.loads(row["value_json"])), ensure_ascii=False)
+        connection.execute(update(table).where(*key).values(value_json=value_json))
 
 
 class SQLScenarioDatabase(Closeable):

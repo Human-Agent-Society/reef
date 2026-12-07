@@ -23,7 +23,7 @@ selects. The recipe file (`recipe.yaml`) sets both:
 ```yaml
 # The recipe file: the recipe section that a scenario mounts.
 recipe:
-  implementation: reef.recipe.harness:HarnessEvolutionRecipe
+  implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
   config:
     training-mode: manual        # each POST /reef/train runs one job
     evolution:

@@ -19,9 +19,9 @@ from typing import ClassVar
 
 from recipes.sdft.samples import SDFTSamples
 from recipes.sdft.slime.algorithm import SdftAlgorithm
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.core.reports import TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate
-from reef.recipe.base import WeightTrainingRecipe
 
 
 @dataclass(frozen=True, kw_only=True)

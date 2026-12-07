@@ -22,13 +22,13 @@ from recipes.reasoning_bank.algorithm import FOCUS
 from recipes.reasoning_bank.memory import slug_of
 from recipes.reasoning_bank.recipe import ReasoningBankRecipe
 from recipes.reasoning_bank.samples import RunSamples
+from reef.control.recipe.config import recipe_config_from_file_layout
+from reef.control.recipe.loading import load_recipe
 from reef.core.job_data import TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree import HarnessTree, TreePatch, validate_tree
-from reef.recipe.config import recipe_config_from_file_layout
-from reef.recipe.loading import load_recipe
 from reef.train.harness_backend import HarnessJob, Workspace
 from reef.train.harness_backend.workspace import JobOutput
 

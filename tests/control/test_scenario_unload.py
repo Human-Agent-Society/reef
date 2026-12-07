@@ -16,15 +16,15 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe import Recipe
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario import Scenario
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.factory import FixedRecipe
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import ScenarioCapacityFullError, ScenarioLimitReachedError
 from reef.evaluation.harness import EvaluationSettings
-from reef.recipe import Recipe
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.stages import PipelineSpec
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

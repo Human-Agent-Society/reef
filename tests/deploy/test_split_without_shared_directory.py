@@ -43,6 +43,8 @@ from reef.artifact.sources import REFERENCE_FILE, DirectorySource, HuggingFaceRe
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_import, harness_manifest, harness_step_records, step_progress
 from reef.control.operations.scenario_files import artifact_directory
+from reef.control.recipe import Recipe
+from reef.control.recipe.composite import CompositeRecipe
 from reef.control.scenario.factory import FixedRecipe, ItemStart
 from reef.control.scenario.live_objects import LiveObjects, deployment_checks
 from reef.control.workers.scenario_deletes import DELETES_QUEUE
@@ -50,8 +52,6 @@ from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.snapshot import ItemIdentity
 from reef.execution.workers import SERVICE_NAMES
 from reef.harness.tree import TreePatch
-from reef.recipe import Recipe
-from reef.recipe.composite import CompositeRecipe
 from reef.samples.service.worker import SAMPLES_QUEUE
 from reef.storage.sql.coordination.store import open_coordination
 from reef.train.component import SavedCheckpoint, TrainingComponent, TrainingJob

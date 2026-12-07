@@ -5,11 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.errors import RecipeConfigError
 from reef.core.config import config_arguments
 from reef.core.errors import DeployConfigError
 from reef.core.plugins import PluginConfigError, resolve_plugin_class
-from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.errors import RecipeConfigError
 from reef.train.deployment import TrainingDeployment
 
 #: The bundled training backends, as references so that reading the table imports no training dependency.
@@ -69,6 +69,6 @@ def training_recipe_config(
             f"the recipe would silently run with its defaults instead. "
             f"Settings {recipe_type.__name__} consumes: {known}. "
             f"A new setting is declared with config_field() on the recipe dataclass "
-            f"(see reef.recipe.config_fields)."
+            f"(see reef.control.recipe.config_fields)."
         )
     return {"data": data, "model": {"path": model_path}}

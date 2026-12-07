@@ -73,7 +73,7 @@ Deployment file ([`serve.yaml`](examples/aime/serve.yaml), [the deployment file]
 
 - `harness.models.reflection`: the reflection model. Without it, the served model reflects.
 
-A recipe file of `reef.recipe.harness:HarnessEvolutionRecipe` with `evolution.method: recipes.gepa:GEPA` also runs
+A recipe file of `reef.control.recipe.harness:HarnessEvolutionRecipe` with `evolution.method: recipes.gepa:GEPA` also runs
 the method. It must set `statistic: mean` and `recipe.jobs.job-samples` itself.
 
 ## Results

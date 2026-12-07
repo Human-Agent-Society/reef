@@ -131,7 +131,7 @@ On success, the command prints the scenario and the stored recipe as JSON, and e
 
    {
      "scenario": "my-scenario",
-     "recipe": {"implementation": "reef.recipe.sft:SFTRecipe", "jobs": {"job-samples": 4}}
+     "recipe": {"implementation": "reef.control.recipe.sft:SFTRecipe", "jobs": {"job-samples": 4}}
    }
 
 On failure, the command prints ``[reef] ERROR:`` with the reason, and exits with status 2:

@@ -9,8 +9,8 @@ from dataclasses import dataclass
 
 from recipes.minimal.report import RunReport
 from recipes.minimal.samples import PassedRuns
+from reef.control.recipe import WeightTrainingRecipe
 from reef.evaluation.activation import AlwaysActivate
-from reef.recipe import WeightTrainingRecipe
 
 
 @dataclass(frozen=True, kw_only=True)
