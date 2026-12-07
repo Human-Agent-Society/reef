@@ -101,8 +101,10 @@ from reef.inference.interfaces import (
 from reef.inference.registry import RuntimeRegistry
 from reef.inference.remote.config import (
     DEFAULT_CONTROL_TOKEN_ENV,
+    DEFAULT_ENGINE_GROUP,
     DEFAULT_INFERENCE_TOKEN_ENV,
     RemoteInferenceSettings,
+    engine_group_url,
 )
 from reef.inference.remote.runtime import ComponentEngines, serving_engine_config
 from reef.inference.remote.service import HEALTH_TIMEOUT_S, RemoteInferenceBackend, RemoteInferenceService
@@ -779,7 +781,7 @@ def native_runtime(
         BUILTIN_ENGINES[service.engine].handler, setting="inference handler"
     )
     handler = handler_class.from_config(
-        service.settings.url,
+        service.control.url,
         model_path=model_path,
         timeout_s=INFERENCE_TIMEOUT_S,
         request_headers=ProviderRequestHeaders(run.credentials.inference),
@@ -1526,7 +1528,7 @@ async def qualify_features(run: Run) -> None:
     artifact = Artifact.local(native.directory)
     load_id = await asyncio.to_thread(runtime.activate_checkpoint, artifact, scenario=SCENARIO)
     native_served = runtime.served_artifact(artifact.artifact_id, SCENARIO)
-    if native_served is None or native_served.url != engines.service.settings.url:
+    if native_served is None or native_served.url != engines.service.control.url:
         raise RuntimeError(f"the native activation established no component route: {native_served!r}")
     if parse_full_weight_name(native_served.model_name) != (str(native.directory), load_id):
         raise RuntimeError(f"the native route does not name its load: {native_served.model_name!r}")
@@ -1788,7 +1790,7 @@ class NativeSlot:
 
     @property
     def url(self) -> str:
-        """The base URL of the slot's component, as the slot's runtime names it."""
+        """The base URL of the slot's engine group on its component, as the slot's runtime names it."""
         return self.runtime.base_url
 
     @property
@@ -1869,7 +1871,8 @@ async def start_checkpoint_slots(run: Run) -> tuple[CheckpointSlotsRuntime, list
     }
     capacity = runtime.served_artifact_capacity
     assert capacity == len(SLOT_COMPONENTS), f"the runtime serves {capacity} artifacts at once, not one a component"
-    assert [slot.url for slot in slots] == urls, f"the runtime's slots are at {[slot.url for slot in slots]}"
+    group_urls = [engine_group_url(url, DEFAULT_ENGINE_GROUP) for url in urls]
+    assert [slot.url for slot in slots] == group_urls, f"the runtime's slots are at {[slot.url for slot in slots]}"
     engines_started = {slot.url: engine_urls(slot.log) for slot in slots}
     idle = not runtime.opened and not any(engines_started.values())
     assert idle, f"building the runtime opened it or started engines: {engines_started}"

@@ -379,7 +379,11 @@ def test_generated_processes_share_tokens_and_ray_cluster_and_clean_up(
 def test_local_inference_component_listens_on_loopback_and_records_its_address(tmp_path):
     config = {"reef": {}, "run_dir": str(tmp_path / "run")}
     settings = ServiceSettings(
-        port=8900, inference_backend="vllm", ray_address="10.0.0.1:6379", training_ready_timeout=77
+        port=8900,
+        inference_backend="vllm",
+        inference_num_gpus=2,
+        ray_address="10.0.0.1:6379",
+        training_ready_timeout=77,
     )
     service = local_inference_component(config, settings)
     port = int(service["command"][service["command"].index("--port") + 1])
@@ -397,6 +401,8 @@ def test_local_inference_component_listens_on_loopback_and_records_its_address(t
         str(port),
         "--work-dir",
         str(tmp_path / "run" / INFERENCE_COMPONENT_PROCESS),
+        "--num-gpus",
+        "2",
         "--shared-filesystem",
         "--ray-address",
         "10.0.0.1:6379",

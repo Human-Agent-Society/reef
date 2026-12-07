@@ -37,9 +37,9 @@ from reef.inference.interfaces import (
 )
 from reef.inference.registry import RuntimeRegistry, runtime_factory_for
 from reef.inference.remote import server as server_module
-from reef.inference.remote.config import RemoteInferenceSettings
+from reef.inference.remote.config import DEFAULT_ENGINE_GROUP, RemoteInferenceSettings, engine_group_url
 from reef.inference.remote.runtime import ComponentEngines, RemoteServingRuntimeFactory
-from reef.inference.remote.server import RemoteInferenceServer
+from reef.inference.remote.server import EngineGroup, RemoteInferenceServer
 from reef.inference.remote.service import RemoteControl, RemoteInferenceBackend, RemoteInferenceService
 from reef.inference.residency import AdapterCapacityExhaustedError, adapter_name
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime
@@ -283,8 +283,20 @@ def server(tmp_path, engine_name):
 
 def restart(server: RemoteInferenceServer) -> None:
     """Make ``server`` act as a new component process at the same URL: another instance, which runs no engines."""
-    server.stop_stack()
+    for group in server.groups.values():
+        group.stop_stack()
+        group.settle_reserved_gpus()
     server.instance_id = "restarted-process"
+
+
+def group_url(component_url: str) -> str:
+    """The URL of the default engine group, which a single-model runtime uses, on the component at ``component_url``."""
+    return engine_group_url(component_url, DEFAULT_ENGINE_GROUP)
+
+
+def default_group(server: RemoteInferenceServer) -> EngineGroup:
+    """The default engine group of ``server``; the first control route that names it makes it."""
+    return server.groups.setdefault(DEFAULT_ENGINE_GROUP, EngineGroup(DEFAULT_ENGINE_GROUP))
 
 
 @pytest.fixture
@@ -350,7 +362,7 @@ def pinned_request(url, engine, name, *, adapter=None, hold=False, **options):
     if adapter is not None:
         payload["lora_path"] = adapter
     request = urllib.request.Request(
-        url + path,
+        group_url(url) + path,
         data=json.dumps(payload).encode(),
         headers={
             "Authorization": f"Bearer {INFERENCE_TOKEN}",
@@ -450,12 +462,12 @@ def test_new_owner_fences_a_late_load_and_resume_before_replacing_the_stack(comp
         delayed = pool.submit(load_marker, backend, tmp_path, "A", "old:6")
         try:
             assert engine.entered_load.wait(5)
-            newer = RemoteControl(component[0], CONTROL_TOKEN)
+            newer = RemoteControl(group_url(component[0]), CONTROL_TOKEN)
             newer.owner_sequence = 2
             assert newer.call("GET", "health")["binding_uncertain"] is True
             with pytest.raises(RuntimeError, match="earlier control operation is still running"):
                 newer.call("POST", "resume")
-            assert server.lock.locked() and len(component[3]) == 1
+            assert default_group(server).lock.locked() and len(component[3]) == 1
         finally:
             engine.release_load.set()
         with pytest.raises(RuntimeError, match="superseded"):
@@ -479,12 +491,12 @@ def test_an_unpinned_start_cannot_disable_pinning_that_began_while_it_waited_for
     queued = threading.Semaphore(0)
     control_lock = server.control_lock
 
-    def announced(request):
+    def announced(request, group):
         # The handler takes its place in the lock's queue in the event-loop step that makes this call.
         queued.release()
-        return control_lock(request)
+        return control_lock(request, group)
 
-    late = RemoteControl(component[0], CONTROL_TOKEN)
+    late = RemoteControl(group_url(component[0]), CONTROL_TOKEN)
     late.owner_sequence = 1
     unpinned_start = {"backend": server.engine, "config": {"model_path": "toy"}, "num_gpus": 1}
     with ThreadPoolExecutor(3) as pool:
@@ -503,7 +515,7 @@ def test_an_unpinned_start_cannot_disable_pinning_that_began_while_it_waited_for
         pinned.result(timeout=5)
         with pytest.raises(RuntimeError, match="409: restart the component before disabling request pinning"):
             unpinned.result(timeout=5)
-    assert server.pins.enabled and len(component[3]) == 2
+    assert default_group(server).pins.enabled and len(component[3]) == 2
 
 
 @pytest.mark.parametrize("engine_name", ["sglang", "vllm"])
@@ -515,7 +527,7 @@ def test_pinned_components_require_a_pin_and_forward_only_generation(component, 
         pinned_request(component[0], server.engine, "")
     assert refused.value.code == 421
     request = urllib.request.Request(
-        component[0] + "/unsupported", headers={"Authorization": f"Bearer {INFERENCE_TOKEN}"}
+        group_url(component[0]) + "/unsupported", headers={"Authorization": f"Bearer {INFERENCE_TOKEN}"}
     )
     with pytest.raises(urllib.error.HTTPError) as refused:
         urllib.request.urlopen(request, timeout=5)
@@ -550,7 +562,7 @@ def test_disconnected_client_keeps_its_pin_until_native_generation_finishes(comp
             async with ClientSession() as client:
                 request = asyncio.create_task(
                     client.post(
-                        component[0] + "/generate",
+                        group_url(component[0]) + "/generate",
                         json={"contract": True, "hold": True},
                         headers={
                             "Authorization": f"Bearer {INFERENCE_TOKEN}",
@@ -565,10 +577,10 @@ def test_disconnected_client_keeps_its_pin_until_native_generation_finishes(comp
             pause = asyncio.create_task(asyncio.to_thread(backend.pause))
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(asyncio.shield(pause), 0.1)
-            assert server.pins.active and not engine.generation_done.is_set()
+            assert default_group(server).pins.active and not engine.generation_done.is_set()
             engine.release_generation.set()
             await asyncio.wait_for(pause, 5)
-            assert not server.pins.active
+            assert not default_group(server).pins.active
         finally:
             engine.release_generation.set()
 
@@ -584,7 +596,7 @@ def test_explicit_engine_refusals_do_not_invalidate_a_binding(component, server,
     load_marker(backend, tmp_path, "A", "owner:6")
     backend.resume()
     request = urllib.request.Request(
-        component[0] + "/generate",
+        group_url(component[0]) + "/generate",
         data=json.dumps({"refuse": refusal}).encode(),
         headers={
             "Authorization": f"Bearer {INFERENCE_TOKEN}",
@@ -600,7 +612,7 @@ def test_explicit_engine_refusals_do_not_invalidate_a_binding(component, server,
         with urllib.request.urlopen(request, timeout=5) as response:
             assert b"invalid sampling value" in response.read()
     service.check_health()
-    assert server.pins.uncertain is False
+    assert default_group(server).pins.uncertain is False
     assert pinned_request(component[0], server.engine, full_weight_name("toy", "owner:6"))["text"] == "AAA"
 
 
@@ -710,7 +722,7 @@ def test_owner_change_during_drain_prevents_the_old_adapter_unload(component, se
         try:
             with pytest.raises(TimeoutError):
                 unload.result(timeout=0.1)
-            new_owner = RemoteControl(component[0], CONTROL_TOKEN)
+            new_owner = RemoteControl(group_url(component[0]), CONTROL_TOKEN)
             new_owner.owner_sequence = 2
             new_owner.call("GET", "health")
         finally:
@@ -767,11 +779,11 @@ def test_pinned_runtime_recovers_without_repeating_a_broken_pause(
         # The route is still published, but admission stays closed until new engines replace the stack.
         with pytest.raises(urllib.error.HTTPError) as refused:
             answer()
-        assert refused.value.code == 421 and server.pins.uncertain
+        assert refused.value.code == 421 and default_group(server).pins.uncertain
         runtime.recover_engines()
         assert len(component[3]) == previous + 1
         assert answer() == "AAA"
-        assert not server.pins.uncertain
+        assert not default_group(server).pins.uncertain
     finally:
         runtime.shutdown()
 
@@ -813,8 +825,9 @@ def test_cancelled_control_call_holds_the_lock_until_its_thread_finishes(server)
 
     async def run():
         async def mutation(function):
-            async with server.lock:
-                await server.control_call(function)
+            group = default_group(server)
+            async with group.lock:
+                await server.control_call(group, function)
 
         first = asyncio.create_task(mutation(blocked))
         assert await asyncio.to_thread(entered.wait, 5)
@@ -856,7 +869,7 @@ def test_upload_from_a_superseded_owner_cannot_mutate_the_new_stack(component, s
         async with ClientSession() as client:
             upload = asyncio.create_task(
                 client.put(
-                    component[0] + "/reef/control/v1/weights?layout=full&runtime_load_id=old:6",
+                    group_url(component[0]) + "/reef/control/v1/weights?layout=full&runtime_load_id=old:6",
                     data=chunks(),
                     headers={"Authorization": f"Bearer {CONTROL_TOKEN}", "x-reef-owner-sequence": "1"},
                 )
@@ -963,7 +976,7 @@ def test_shared_qualification_checks_real_output_headers_and_records(
     )
     handler_type = SGLangInferenceHandler if server.engine == "sglang" else VLLMInferenceHandler
     handler = handler_type(
-        component[0],
+        group_url(component[0]),
         model_path="toy",
         tokenizer=MarkerTokenizer(),
         request_headers=ProviderRequestHeaders(INFERENCE_TOKEN),
@@ -1006,7 +1019,7 @@ def test_service_starts_engines_and_publishes_weight_files_through_the_component
     connection = InferenceConnection(None)
     backend = service.backend(connection)
     assert isinstance(backend, RemoteInferenceBackend)
-    assert backend.inference_url() == url
+    assert backend.inference_url() == group_url(url)
     backend.initialize_version("inc:1")
     assert backend.runtime_load_ids() == ["inc:1"]
     for operation in (backend.pause, backend.resume, backend.abort):
@@ -1058,15 +1071,17 @@ def test_service_starts_engines_and_publishes_weight_files_through_the_component
 def test_component_requires_its_tokens_and_running_engines(component):
     url, events, _, _ = component
     with pytest.raises(RuntimeError, match="401"):
-        RemoteControl(url, "wrong").call("GET", "health")
-    with pytest.raises(RuntimeError, match="409: no engines are running"):
-        RemoteControl(url, CONTROL_TOKEN).call("GET", "runtime-load-ids")
+        RemoteControl(group_url(url), "wrong").call("GET", "health")
+    with pytest.raises(RuntimeError, match="409: engine group 'default' runs no engines"):
+        RemoteControl(group_url(url), CONTROL_TOKEN).call("GET", "runtime-load-ids")
     with pytest.raises(RuntimeError, match="400"):
-        RemoteControl(url, CONTROL_TOKEN).call("PUT", "engines", payload={"backend": "sglang", "config": {}})
+        RemoteControl(group_url(url), CONTROL_TOKEN).call(
+            "PUT", "engines", payload={"backend": "sglang", "config": {}}
+        )
     started_service(url)
     started = list(events)
     for token in (None, CONTROL_TOKEN):
-        request = urllib.request.Request(f"{url}/generate", data=b"{}", method="POST")
+        request = urllib.request.Request(f"{group_url(url)}/generate", data=b"{}", method="POST")
         if token is not None:
             request.add_header("Authorization", f"Bearer {token}")
         with pytest.raises(urllib.error.HTTPError, match="401"):
@@ -1077,7 +1092,7 @@ def test_component_requires_its_tokens_and_running_engines(component):
 def test_component_starts_only_the_engine_its_operator_chose(component):
     url, events, _, services = component
     with pytest.raises(RuntimeError, match="400: this component starts only 'sglang' engines, not 'subprocess:run'"):
-        RemoteControl(url, CONTROL_TOKEN).call(
+        RemoteControl(group_url(url), CONTROL_TOKEN).call(
             "PUT", "engines", payload={"backend": "subprocess:run", "config": {"echo": 1}, "num_gpus": 1}
         )
     assert services == [] and events == []
@@ -1094,13 +1109,13 @@ def test_component_starts_only_the_engine_its_operator_chose(component):
 )
 def test_component_refuses_protected_engines_that_keep_kv_outside_them(component, server, config, option):
     url, events = component[:2]
-    control = RemoteControl(url, CONTROL_TOKEN)
+    control = RemoteControl(group_url(url), CONTROL_TOKEN)
     control.owner_sequence = 1
     payload = {"backend": server.engine, "config": {"model_path": "toy", **config}, "num_gpus": 1}
     # No pause clears that KV before a change of weights, so the component starts no engine.
     with pytest.raises(RuntimeError, match=f"400: .*cannot use these options: {option}$"):
         control.call("PUT", "engines", payload={**payload, "request_pinning": True})
-    assert events == [] and not server.pins.enabled
+    assert events == [] and not default_group(server).pins.enabled
     # Rollout engines and plain endpoints claim no binding to published weights: the same input starts them.
     control.call("PUT", "engines", payload=payload)
     assert events[0] == ("start", {"backend": server.engine, "model_path": "toy", **config}, "placement-1")
@@ -1132,7 +1147,7 @@ def test_health_reports_busy_engines_as_healthy_while_they_load_weights(componen
 
 def test_health_reports_the_component_process_and_whether_engines_run(component, server):
     url, _, _, _ = component
-    control = RemoteControl(url, CONTROL_TOKEN)
+    control = RemoteControl(group_url(url), CONTROL_TOKEN)
     assert control.call("GET", "health") == {"ok": True, "instance": server.instance_id, "engines": False}
     service = started_service(url)
     assert service.instance == server.instance_id
@@ -1141,6 +1156,65 @@ def test_health_reports_the_component_process_and_whether_engines_run(component,
     control.call("DELETE", "engines")
     # The component stopped the engines: the service has lost them although the process is the same.
     assert service.engines_lost()
+
+
+def test_engine_groups_share_the_components_gpus(component, server):
+    url = component[0]
+    server.num_gpus = 3
+
+    def group_service(group: str, num_gpus: int) -> RemoteInferenceService:
+        return RemoteInferenceService(
+            RemoteInferenceSettings(url=url, startup_timeout_s=30),
+            engine="sglang",
+            engine_config={"model_path": f"model-{group}"},
+            num_gpus=num_gpus,
+            control_token=CONTROL_TOKEN,
+            group=group,
+        )
+
+    def groups() -> list[tuple[str, int, bool]]:
+        listing = RemoteControl(url, CONTROL_TOKEN).call("GET", "groups")
+        assert listing["instance"] == server.instance_id and listing["num_gpus"] == 3
+        used = sum(group["num_gpus"] for group in listing["groups"])
+        assert listing["free_gpus"] == 3 - used
+        return [(group["name"], group["num_gpus"], group["engines"]) for group in listing["groups"]]
+
+    small, large = group_service("small", 1), group_service("large", 2)
+    small.start()
+    large.start()
+    assert groups() == [("large", 2, True), ("small", 1, True)]
+    # The running groups hold every GPU: another group cannot start, and the running groups keep their engines.
+    with pytest.raises(RuntimeError, match="409: engine group 'extra' cannot start: it needs 1 GPU"):
+        group_service("extra", 1).start()
+    assert not small.engines_lost() and not large.engines_lost()
+    # A restart of a group counts its own GPUs as free; a stopped group frees its GPUs for another group.
+    large.restart_engines()
+    large.close()
+    group_service("extra", 2).start()
+    assert groups() == [("extra", 2, True), ("large", 0, False), ("small", 1, True)]
+
+
+def test_inference_requests_reach_the_engines_of_the_group_that_their_path_names(component):
+    url = component[0]
+    started_service(url)
+
+    def generate(path: str) -> dict:
+        request = urllib.request.Request(
+            f"{url}{path}",
+            data=b'{"input_ids": [1]}',
+            headers={"Authorization": f"Bearer {INFERENCE_TOKEN}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read())
+
+    assert generate("/groups/default/generate")["payload"] == {"input_ids": [1]}
+    for path, status in (("/groups/other/generate", 503), ("/generate", 404)):
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            generate(path)
+        assert refused.value.code == status
+    with pytest.raises(RuntimeError, match="404"):
+        RemoteControl(f"{url}/groups/-bad", CONTROL_TOKEN).call("GET", "health")
 
 
 def test_recovery_after_a_component_restart_starts_the_engines_again_at_the_initial_version(component, server):
@@ -1169,14 +1243,16 @@ def test_component_forwards_requests_to_the_engines_without_its_token(component)
     url, _, _, _ = component
     started_service(url)
     request = urllib.request.Request(
-        f"{url}/generate",
+        f"{group_url(url)}/generate",
         data=json.dumps({"input_ids": [1, 2]}).encode(),
         headers={"Authorization": f"Bearer {INFERENCE_TOKEN}", "Content-Type": "application/json"},
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=30) as response:
         assert json.loads(response.read()) == {"payload": {"input_ids": [1, 2]}, "authorization": None}
-    request = urllib.request.Request(f"{url}/stream", headers={"Authorization": f"Bearer {INFERENCE_TOKEN}"})
+    request = urllib.request.Request(
+        f"{group_url(url)}/stream", headers={"Authorization": f"Bearer {INFERENCE_TOKEN}"}
+    )
     with urllib.request.urlopen(request, timeout=30) as response:
         assert response.headers["Content-Type"].startswith("text/event-stream")
         assert response.read() == b"data: 0\n\ndata: 1\n\ndata: 2\n\n"
@@ -1212,7 +1288,7 @@ def test_a_shared_filesystem_loads_full_weights_in_place_and_uploads_adapters(co
 def test_a_component_reads_a_path_only_with_a_shared_filesystem_and_for_full_weights(component, server, tmp_path):
     url, events, _, _ = component
     started_service(url)
-    control = RemoteControl(url, CONTROL_TOKEN)
+    control = RemoteControl(group_url(url), CONTROL_TOKEN)
     weights = tmp_path / "hf"
     weights.mkdir()
     with pytest.raises(RuntimeError, match=r"400.*--shared-filesystem"):
@@ -1241,7 +1317,7 @@ def test_component_refuses_an_archive_that_leaves_its_directory(component, tmp_p
     size = archive.tell()
     archive.seek(0)
     with pytest.raises(RuntimeError, match="500"):
-        RemoteControl(url, CONTROL_TOKEN).call(
+        RemoteControl(group_url(url), CONTROL_TOKEN).call(
             "PUT", "weights", upload=archive, upload_bytes=size, query={"layout": "full"}
         )
     assert not (work_dir / "escaped.txt").exists() and not (tmp_path / "escaped.txt").exists()
@@ -1451,7 +1527,7 @@ def test_adapter_runtime_starts_the_engines_and_loads_each_published_adapter_thr
     runtime.set_owner_sequence(1)
     runtime.open()
     # No setting asked for it: the factory always has the component keep each request on its weights.
-    assert server.pins.enabled
+    assert default_group(server).pins.enabled
     assert started_engines(events[0]) == ("sglang", "Qwen/Qwen3-8B", 1, 2, "placement-2")
     assert events[1:4] == ["health", "pause", "resume"]
     version = runtime.activate_checkpoint(Artifact.local(saved_adapter(tmp_path / "job-1")), scenario="math")
@@ -1468,7 +1544,7 @@ def test_adapter_runtime_starts_the_engines_and_loads_each_published_adapter_thr
         InferenceArtifact("artifact"), "/generate", {"input_ids": [1]}
     )
     assert (arguments["url"], arguments["headers"]["Authorization"]) == (
-        f"{url}/generate",
+        f"{group_url(url)}/generate",
         f"Bearer {INFERENCE_TOKEN}",
     )
     assert isinstance(runtime.inference_handler, SGLangInferenceHandler)
@@ -1489,7 +1565,7 @@ def test_full_weight_runtime_loads_a_published_checkpoint_through_the_component(
     )
     runtime.set_owner_sequence(1)
     runtime.open()
-    assert server.pins.enabled
+    assert default_group(server).pins.enabled
     assert started_engines(events[0]) == ("sglang", "Qwen/Qwen3-8B", 1, None, "placement-2")
     # Without prefix sharing the engines pause in place, which keeps no prefix cache.
     assert events[0][1]["pause_mode"] == "in_place"
@@ -1505,7 +1581,7 @@ def test_full_weight_runtime_loads_a_published_checkpoint_through_the_component(
     # The route names this load, and the component admits requests under that name only.
     served = runtime.served_artifact(artifact.artifact_id, "math")
     assert served is not None and served.model_name == full_weight_name("Qwen/Qwen3-8B", version)
-    assert server.pins.full_load_id == version
+    assert default_group(server).pins.full_load_id == version
     runtime.shutdown()
     assert "close" not in events
 
@@ -1535,7 +1611,7 @@ def test_a_base_root_reaches_the_component_as_the_base_models_files_or_as_no_loa
     # The base root binds the load of the base model's files, which the component admits.
     served = full.served_artifact(base.artifact_id, "math")
     assert served is not None and served.model_name == full_weight_name(str(model), version)
-    assert server.pins.full_load_id == version
+    assert default_group(server).pins.full_load_id == version
     full.shutdown()
 
     adapters = RuntimeRegistry().build(serving_config(url, adapter_capacity=2), model_path=str(model), environ=TOKENS)
@@ -1574,15 +1650,15 @@ def test_slot_urls_serve_one_full_weight_checkpoint_on_each_component(component,
         # Building the runtime touches no engine. Each URL has a slot of the same model, with its own handler.
         assert isinstance(runtime, CheckpointSlotsRuntime) and runtime.served_artifact_capacity == 2
         assert [(slot.base_url, slot.model_path) for slot in runtime.slots] == [
-            (url, "Qwen/Qwen3-8B"),
-            (other_url, "Qwen/Qwen3-8B"),
+            (group_url(url), "Qwen/Qwen3-8B"),
+            (group_url(other_url), "Qwen/Qwen3-8B"),
         ]
         for slot_url in (url, other_url):
-            handler = runtime.handler_for(slot_url)
+            handler = runtime.handler_for(group_url(slot_url))
             assert isinstance(handler, SGLangInferenceHandler)
             arguments = handler.post_arguments(InferenceArtifact("artifact"), "/generate", {"input_ids": [1]})
             assert (arguments["url"], arguments["headers"]["Authorization"]) == (
-                f"{slot_url}/generate",
+                f"{group_url(slot_url)}/generate",
                 f"Bearer {INFERENCE_TOKEN}",
             )
         assert events == [] and services == []
@@ -1592,7 +1668,7 @@ def test_slot_urls_serve_one_full_weight_checkpoint_on_each_component(component,
         starts = [event for event in events if isinstance(event, tuple) and event[0] == "start"]
         assert len(starts) == 2 and starts[0] == starts[1]
         assert started_engines(starts[0]) == ("sglang", "Qwen/Qwen3-8B", 1, None, "placement-2")
-        assert server.pins.enabled and other.pins.enabled
+        assert default_group(server).pins.enabled and default_group(other).pins.enabled
         # Two checkpoints serve at once: the first URL's component loads one and the second URL's the other.
         artifacts = []
         for name in ("first", "second"):
@@ -1602,12 +1678,12 @@ def test_slot_urls_serve_one_full_weight_checkpoint_on_each_component(component,
         version = runtime.activate_checkpoint(artifacts[0])
         beside = runtime.serve_artifact(artifacts[1], scenario="math", serving_config={})
         routes = [runtime.served_artifact(artifact.artifact_id, "math") for artifact in artifacts]
-        assert routes[1] == beside and [route.url for route in routes] == [url, other_url]
+        assert routes[1] == beside and [route.url for route in routes] == [group_url(url), group_url(other_url)]
         # Each route names the load of its own component, which admits requests under that name only.
         assert [route.model_name for route in routes] == [
-            full_weight_name("Qwen/Qwen3-8B", each.pins.full_load_id) for each in (server, other)
+            full_weight_name("Qwen/Qwen3-8B", default_group(each).pins.full_load_id) for each in (server, other)
         ]
-        assert server.pins.full_load_id == version != other.pins.full_load_id
+        assert default_group(server).pins.full_load_id == version != default_group(other).pins.full_load_id
         runtime.shutdown()
         assert "close" not in events
 

@@ -206,6 +206,7 @@ def inference_component(tmp_path):
 
     The client carries no serving-owner sequence. The receiver accepts its calls only until a control plane starts
     engines with request pinning; after that, the test gives the client the owner's sequence."""
+    from reef.inference.remote.config import DEFAULT_ENGINE_GROUP, engine_group_url
     from reef.inference.remote.service import RemoteControl
 
     log_path = tmp_path / "component.log"
@@ -229,7 +230,8 @@ def inference_component(tmp_path):
             time.sleep(0.05)
         assert int(listening[1]) != 0
         url = f"http://127.0.0.1:{listening[1]}"
-        control = RemoteControl(url, TOKENS["REEF_REMOTE_CONTROL_TOKEN"])
+        # The serving runtime controls and serves the component's default engine group.
+        control = RemoteControl(engine_group_url(url, DEFAULT_ENGINE_GROUP), TOKENS["REEF_REMOTE_CONTROL_TOKEN"])
         while True:
             assert component.poll() is None, log_path.read_text()[-4000:]
             try:
@@ -433,9 +435,11 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
             # The route of the base root names the base model under the load ID that the owner gave it. The receiver
             # admits a request only under such a bound name.
             assert inference.served_model_name(SCENARIO) == full_weight_name(MODEL, initial)
-            assert base_route == ServedArtifact(scenario.serving_artifact_id(), url, full_weight_name(MODEL, initial))
+            assert base_route == ServedArtifact(
+                scenario.serving_artifact_id(), control.url, full_weight_name(MODEL, initial)
+            )
             assert served_adapters(tmp_path) == []
-            assert inference.base_url == url
+            assert inference.base_url == control.url
             # The receiver pins requests, so it accepts a control call only with the owner's sequence.
             with pytest.raises(InferenceOwnerLostError):
                 control.call("GET", "runtime-load-ids")
@@ -447,14 +451,14 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
             # A request under the base route reaches the base model. A request without a bound name reaches nothing.
             answer = generate(inference, base_route)
             assert (answer["text"], answer["meta_info"]["weight_version"]) == (MODEL, initial)
-            assert refusal_status(inference, ServedArtifact(base_route.artifact_id, url, MODEL)) == 421
+            assert refusal_status(inference, ServedArtifact(base_route.artifact_id, control.url, MODEL)) == 421
             train_one_step(dispatcher, inference)
             adapter_route = wait_for_serving(dispatcher, inference)
             published = inference.serving_adapter_runtime_load_id(SCENARIO)
             assert published is not None and published != initial
             assert inference.served_model_name(SCENARIO) == adapter_name(SCENARIO, published)
             assert adapter_route == ServedArtifact(
-                scenario.serving_artifact_id(), url, adapter_name(SCENARIO, published)
+                scenario.serving_artifact_id(), control.url, adapter_name(SCENARIO, published)
             )
             assert adapter_route.artifact_id != base_route.artifact_id
             assert control.call("GET", "runtime-load-ids")["runtime_load_ids"] == [published] * 2
@@ -498,7 +502,9 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
             assert restored != published
             assert control.call("GET", "runtime-load-ids")["runtime_load_ids"] == [restored] * 2
             # The new route binds the same artifact under the new adapter name.
-            assert restored_route == ServedArtifact(adapter_route.artifact_id, url, adapter_name(SCENARIO, restored))
+            assert restored_route == ServedArtifact(
+                adapter_route.artifact_id, control.url, adapter_name(SCENARIO, restored)
+            )
             assert inference.served_model_name(SCENARIO) == adapter_name(SCENARIO, restored)
             (adapter,) = served_adapters(tmp_path)
             assert (adapter / "adapter_config.json").is_file()
