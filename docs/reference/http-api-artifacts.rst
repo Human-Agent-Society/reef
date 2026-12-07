@@ -6,12 +6,16 @@ An artifact is an immutable version of one component of a scenario, such as mode
 artifacts. Activation, serving and restore change selections without a new artifact; the `operation history
 <http-api-records.rst#get-reef-scenarios-scenario-operations>`__ records them.
 
-``GET /reef/scenarios/{scenario}/artifacts``
---------------------------------------------
+List artifacts
+--------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/artifacts``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 Lists the artifacts, newest first.
-
-**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 **Request:** no body.
 
@@ -44,12 +48,16 @@ Lists the artifacts, newest first.
        Imports: ``{uri, version}``, and ``item`` for an item import. Creation: ``{kind: "default", inputs}`` or
        ``{kind: "item", item, uri, version}``.
 
-``GET /reef/scenarios/{scenario}/artifacts/{artifact_id}/files``
-----------------------------------------------------------------
+List or download artifact files
+-------------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/artifacts/{artifact_id}/files``
+
+   **Served by:** `data <services.rst#data>`__
 
 Lists the files of an artifact, or downloads one.
-
-**Served by:** `data <services.rst#data>`__
 
 **Request:** query ``component`` (for several components), ``path`` (download that file), and ``signed=1`` with
 ``expires_in`` for a `signed URL <http-api-data-items.rst#get-reef-namespaces-owner-data-item-id-archive>`__ of the
@@ -61,15 +69,23 @@ none. With ``path``, the file; with ``signed=1``, ``{url, expires_at}``.
 
 **Errors:**
 
-- 400: a missing or unknown component, or no local files.
-- 404: a ``path`` that the artifact does not list.
+.. container:: errors
 
-``POST /reef/scenarios/{scenario}/artifacts``
----------------------------------------------
+   400
+       A missing or unknown component, or no local files.
+   404
+       A ``path`` that the artifact does not list.
+
+Import an artifact
+------------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/artifacts``
+
+   **Served by:** `control <services.rst#control>`__
 
 Imports a directory as a new artifact of a component. No selection changes and no activation rule runs.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** query ``component``, for several components; JSON body with one of:
 
@@ -104,20 +120,29 @@ copy the files.
 
 **Errors:**
 
-- 400: an invalid body, an unknown component or one without a layout (before Reef reads), an invalid URI or scheme, a
-  refused layout, a revision that does not resolve, or an item that is not an artifact or has no ``source_uri``.
-- 404: an unknown item.
-- 409: a training commit waits.
-- 503: the Hub or S3 failed, or there is no data store.
+.. container:: errors
+
+   400
+       An invalid body, an unknown component or one without a layout (before Reef reads), an invalid URI or scheme, a
+       refused layout, a revision that does not resolve, or an item that is not an artifact or has no ``source_uri``.
+   404
+       An unknown item.
+   409
+       A training commit waits.
+   503
+       The Hub or S3 failed, or there is no data store.
 
 **Example:**
 
-.. code:: bash
+.. container:: example
 
-   curl -sS -X POST http://127.0.0.1:8900/reef/scenarios/code-repair/artifacts \
-     -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-     -d '{"source": "s3://my-bucket/adapters/run-7/"}'
+   .. code:: bash
 
-.. code:: json
+      curl -sS -X POST http://127.0.0.1:8900/reef/scenarios/code-repair/artifacts \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+        -d '{"source": "s3://my-bucket/adapters/run-7/"}'
 
-   {"scenario": "code-repair", "component": "weights", "artifact_id": "b71e..."}
+   .. code:: json
+
+      {"scenario": "code-repair", "component": "weights", "artifact_id": "b71e..."}
+

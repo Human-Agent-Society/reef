@@ -6,12 +6,16 @@ components and runtime, and its settings survive restarts. A scenario runs the r
 record import create it (``reef.allow-implicit-scenario-creation``). ``reef.max-scenarios`` and
 ``reef.max-loaded-scenarios`` limit scenarios (`Server settings <configuration-settings.rst#server>`__).
 
-``POST /reef/scenarios``
-------------------------
+Create a scenario
+-----------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios``
+
+   **Served by:** `control <services.rst#control>`__
 
 Creates a scenario, or returns an existing one.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** JSON body:
 
@@ -46,44 +50,61 @@ scenario ignores ``artifact_id``, ``component`` and ``serves``, and applies ``ow
 **Errors:** Reef registers no scenario, except for a ``recipe`` that fails when the new scenario loads. The scenario
 then mounts no recipe.
 
-- 400: an unknown key or wrong type, an item that is not an artifact or has no ``source_uri``, an invalid layout, an
-  owner that cannot change, a refused ``recipe``, or a second scenario of a weight-training deployment that cannot
-  share training.
-- 403: ``recipe`` without the service token.
-- 404: an unknown item.
-- 409: ``reef.max-scenarios`` reached, or a deleted scenario's name.
-- 503: ``reef.max-loaded-scenarios`` reached with no idle scenario to unload, with ``Retry-After``.
+.. container:: errors
+
+   400
+       An unknown key or wrong type, an item that is not an artifact or has no ``source_uri``, an invalid layout, an
+       owner that cannot change, a refused ``recipe``, or a second scenario of a weight-training deployment that cannot
+       share training.
+   403
+       ``recipe`` without the service token.
+   404
+       An unknown item.
+   409
+       ``reef.max-scenarios`` reached, or a deleted scenario's name.
+   503
+       ``reef.max-loaded-scenarios`` reached with no idle scenario to unload, with ``Retry-After``.
 
 **Example:**
 
-.. code:: bash
+.. container:: example
 
-   curl -sS -X POST http://127.0.0.1:8900/reef/scenarios \
-     -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-     -d '{"name": "hello-reef"}'
+   .. code:: bash
 
-.. code:: json
+      curl -sS -X POST http://127.0.0.1:8900/reef/scenarios \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+        -d '{"name": "hello-reef"}'
 
-   {"scenario": "hello-reef", "owner": "hello-reef", "components": {"weights": "3f9c..."}, "artifact_id": "3f9c..."}
+   .. code:: json
 
-``GET /reef/scenarios``
------------------------
+      {"scenario": "hello-reef", "owner": "hello-reef", "components": {"weights": "3f9c..."}, "artifact_id": "3f9c..."}
+
+List scenarios
+--------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 Lists the scenarios.
-
-**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 **Request:** no body.
 
 **Response:** 200 with ``{scenarios}``. Each row has ``scenario``, ``loaded``, the active ``components`` when
 loaded, and the harness ``adapter`` when the recipe has a harness.
 
-``GET /reef/scenarios/{scenario}/settings``
--------------------------------------------
+Read settings
+-------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/settings``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 Reads the settings of a scenario.
-
-**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 **Request:** no body.
 
@@ -96,12 +117,16 @@ recipe (``{"module": "always", "config": {}}`` for a scenario that mounts no rec
 ``job_parameters``, the parameters of a training job by sample kind, which a request's ``parameters`` merge into:
 the scenario's recipe's parameters over the training backend's own defaults.
 
-``GET /reef/scenarios/{scenario}/contract``
--------------------------------------------
+Read the client contract
+------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/contract``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 Reads what the recipe needs from clients.
-
-**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 **Request:** no body.
 
@@ -111,12 +136,16 @@ training_mode, status, parameters_schema, report_schema}``. ``jobs`` names the r
 <http-api-records.rst#post-reef-report>`__ body that the recipe's report type takes, or null when the recipe has no
 report type. Reef can still refuse a valid body, for a rule between fields or for a reference.
 
-``POST /reef/scenarios/{scenario}/update``
-------------------------------------------
+Update settings
+---------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/update``
+
+   **Served by:** `control <services.rst#control>`__
 
 Changes one or more settings.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** JSON body with one or more of:
 
@@ -175,22 +204,32 @@ Changes one or more settings.
 
 **Errors:**
 
-- 400: an empty body, an unknown key, an invalid value, a refused ``recipe`` (also a recipe that does not implement
-  the scenario's ``training_mode``), a component without a trainer, a field
-  that the runtime refuses, ``served`` that the runtime cannot hold or whose bytes are missing, or a service without
-  control.
-- 403: ``recipe`` without the service token.
-- 404: an unknown artifact in ``served``.
-- 409: ``served`` while a training commit waits.
-- 501: a training mode that the pipeline does not support.
+.. container:: errors
 
-``POST /reef/scenarios/{scenario}/restore``
--------------------------------------------
+   400
+       An empty body, an unknown key, an invalid value, a refused ``recipe`` (also a recipe that does not implement the
+       scenario's ``training_mode``), a component without a trainer, a field that the runtime refuses, ``served`` that
+       the runtime cannot hold or whose bytes are missing, or a service without control.
+   403
+       ``recipe`` without the service token.
+   404
+       An unknown artifact in ``served``.
+   409
+       ``served`` while a training commit waits.
+   501
+       A training mode that the pipeline does not support.
+
+Restore a commit
+----------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/restore``
+
+   **Served by:** `control <services.rst#control>`__
 
 Makes each component's active artifact the one after a commit. Training starts, artifacts served beside and splits
 stay. Reef adds a ``restore`` row and makes no artifact.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** JSON body ``{"commit_number": <n>}``, a non-negative integer; 0 for the starting artifacts.
 
@@ -198,27 +237,39 @@ stay. Reef adds a ``restore`` row and makes no artifact.
 
 **Errors:**
 
-- 400: another body, an unknown commit, or one whose selection the kept history cannot rebuild.
-- 409: a training commit waits.
+.. container:: errors
 
-``POST /reef/scenarios/{scenario}/redeploy``
---------------------------------------------
+   400
+       Another body, an unknown commit, or one whose selection the kept history cannot rebuild.
+   409
+       A training commit waits.
+
+Redeploy serving
+----------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/redeploy``
+
+   **Served by:** `control <services.rst#control>`__
 
 Replaces the scenario's serving request and starts its engines again, with the same selections.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** no body.
 
 **Response:** 200 with ``{scenario}``.
 
-``DELETE /reef/scenarios/{scenario}``
--------------------------------------
+Archive a scenario
+------------------
+
+.. container:: endpoint
+
+   ``DELETE /reef/scenarios/{scenario}``
+
+   **Served by:** `control <services.rst#control>`__
 
 Archives a scenario. Running work cannot commit, training jobs end, and published snapshots stay under the archived
 ref. Afterwards, reads return 404 and the name returns 409.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** no body.
 
@@ -226,4 +277,7 @@ ref. Afterwards, reads return 404 and the name returns 409.
 
 **Errors:**
 
-- 501: an artifact repository that cannot archive, such as one that is not a local path. Nothing changes.
+.. container:: errors
+
+   501
+       An artifact repository that cannot archive, such as one that is not a local path. Nothing changes.

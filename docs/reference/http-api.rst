@@ -2,68 +2,53 @@ HTTP API
 ========
 
 Reef answers model requests in the OpenAI Chat Completions, OpenAI Responses and Anthropic Messages formats, and its
-own operations under ``/reef/*``. This page gives what all routes share; each resource page has one section per
-endpoint. The `quickstart <../user-guide/connect-an-agent.rst>`__ sends a first request.
+own operations under ``/reef/*``. This page gives what all endpoints share and where each one is documented. The
+`quickstart <../user-guide/connect-an-agent.rst>`__ sends a first request.
 
-Routes
-------
+Endpoints
+---------
 
-**Served by** names the `service <services.rst>`__ that answers a route when the services run apart; ``reef serve``
-runs them all in one process. Below, ``...`` is ``/reef/scenarios/{scenario}``, or ``/reef/namespaces/{owner}`` in the
-data rows.
+Each page holds the endpoints of one resource, one section per endpoint: its route, the services that answer it, then
+its request, response, errors and an example. ``reef serve`` runs every `service <services.rst>`__ in one process;
+**Served by** names the ones that answer when they run apart.
 
 .. list-table::
    :header-rows: 1
-   :widths: 50 20 14 16
+   :widths: 18 64 18
 
-   * - Routes
-     - For
+   * - Page
+     - What it covers
      - Served by
-     - Page
-   * - ``POST /v1/*``, ``.../v1/*``, ``.../evaluation/v1/*``, ``.../artifacts/{artifact_id}/v1/*``,
-       ``.../inference/*``
-     - Model requests
+   * - `Inference <http-api-inference.rst>`__
+     - Model calls in the OpenAI Chat Completions, OpenAI Responses and Anthropic Messages formats, and the calls of evaluation rollouts.
      - inference
-     - `Inference <http-api-inference.rst>`__
-   * - ``/reef/report``, ``/reef/records*``, ``.../records*``, ``.../operations``, ``.../commits``
-     - Feedback, history
+   * - `Records <http-api-records.rst>`__
+     - Reports about earlier calls, stored records and the operation history.
      - control, data
-     - `Records <http-api-records.rst>`__
-   * - ``/reef/scenarios``, ``.../settings``, ``.../contract``, ``.../update``, ``.../restore``, ``.../redeploy``
-     - Scenarios
+   * - `Scenarios <http-api-scenarios.rst>`__
+     - Create and list scenarios; read and update their settings; restore, redeploy and archive them.
      - control, data
-     - `Scenarios <http-api-scenarios.rst>`__
-   * - ``.../artifacts*``
-     - Artifacts
+   * - `Artifacts <http-api-artifacts.rst>`__
+     - List artifacts, read their files and import new ones.
      - control, data
-     - `Artifacts <http-api-artifacts.rst>`__
-   * - ``/reef/train``, ``.../jobs*``, ``.../requests/*``, ``.../train-from``, ``.../samples``, ``.../next-job``,
-       ``.../sample-processing*``
-     - Training
+   * - `Training <http-api-training.rst>`__
+     - Training requests, jobs, the training start, samples and sample processing.
      - control, data
-     - `Training <http-api-training.rst>`__
-   * - ``.../evaluations*``, ``.../evaluation-capabilities``
-     - Evaluation
+   * - `Evaluation <http-api-evaluation.rst>`__
+     - Start, read, cancel, retry and resume evaluations; read their rollouts, calls and trajectories.
      - control, data
-     - `Evaluation <http-api-evaluation.rst>`__
-   * - ``/reef/harness*``
-     - Harness
+   * - `Harness <http-api-harness.rst>`__
+     - Harness trees, harness artifacts and adapters, and the pages of steps and training requests.
      - harness, control
-     - `Harness <http-api-harness.rst>`__
-   * - ``.../data``, ``.../data/{item_id}*``, ``.../deleted-items*``, ``.../collections*``,
-       ``.../scenarios/{scenario}/*``, ``/reef/scenarios/{scenario}/tasks``
-     - Data items
+   * - `Data items <http-api-data-items.rst>`__
+     - Read, change and delete items; deleted items, collections and the sets that a scenario holds.
      - data
-     - `Data items <http-api-data-items.rst>`__
-   * - ``POST .../data``, ``.../data/trajectories``, ``.../data/tasks*``, ``.../data/imports*``,
-       ``.../data/exports*``
-     - Uploads
+   * - `Data uploads <http-api-data-upload.rst>`__
+     - Upload trajectories, tasks, records and artifacts; background imports and exports.
      - data
-     - `Data uploads <http-api-data-upload.rst>`__
-   * - ``/healthz``, ``/readyz``, ``/reef/status``
-     - Status
+   * - `Status <http-api-status.rst>`__
+     - Liveness, readiness and the state of the deployment.
      - all
-     - `Status <http-api-status.rst>`__
 
 Authentication
 --------------
@@ -75,7 +60,8 @@ authentication is off. Each token opens every route; a gateway in front of Reef 
 
 Three credentials open fewer routes; Reef never reads a token from a query:
 
-- **Evaluation token:** a recipe's own evaluation calls get it. It opens ``POST .../evaluation/v1/*`` only.
+- **Evaluation token:** a recipe's own evaluation calls get it. It opens
+  ``POST /reef/scenarios/{scenario}/evaluation/v1/*`` only.
 - **Page key:** the ``key`` of a returned ``page_path``. It opens the two harness pages of one scenario.
 - **Signed URL:** ``?signed=1`` on a download returns a URL that opens it until it expires
   (`archive <http-api-data-items.rst#get-reef-namespaces-owner-data-item-id-archive>`__).

@@ -1,6 +1,7 @@
 """The docs/reference/http-api*.rst pages match the routes of the code.
 
-Each public route has one section headed ````METHOD /path```` with the same fields, and each such heading names a
+Each public route has one section that opens with an endpoint block, ``.. container:: endpoint`` holding
+````METHOD /path````, under a readable title; every section has the same fields, and each endpoint block names a
 route. Its ``**Served by:**`` names the services whose app answers the route in a split deployment. The grid tables on these pages stay aligned: the docs site drops a short row's cell and reports nothing.
 """
 
@@ -27,8 +28,8 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 REPOSITORY = Path(__file__).parents[2]
 HTTP_API_PAGES = sorted((REPOSITORY / "docs" / "reference").glob("http-api*.rst"))
 
-#: A section heading that names one endpoint, such as ``POST /reef/train``, and the underline below it.
-ENDPOINT_HEADING = re.compile(r"^``(GET|POST|PUT|DELETE) (/[^`\s]*)``\n([-~^])\3+$", re.MULTILINE)
+#: The endpoint block that opens a section under its title, and the route that it names, such as ``POST /reef/train``.
+ENDPOINT_HEADING = re.compile(r"^\.\. container:: endpoint\n\n   ``(GET|POST|PUT|DELETE) (/[^`\s]*)``$", re.MULTILINE)
 
 #: The fields of every endpoint section, in this order.
 ENDPOINT_FIELDS = ("**Served by:**", "**Request:**", "**Response:**")
@@ -77,8 +78,8 @@ def test_every_route_has_one_section_and_every_section_names_a_route() -> None:
     assert {endpoint: pages for endpoint, pages in endpoints.items() if len(pages) > 1} == {}
 
 
-#: A section's ``**Served by:**`` paragraph, and the services that it links to.
-SERVED_BY = re.compile(r"^\*\*Served by:\*\*(.*?)(?:\n\n|\Z)", re.MULTILINE | re.DOTALL)
+#: A section's ``**Served by:**`` paragraph, in its endpoint block, and the services that it links to.
+SERVED_BY = re.compile(r"^ *\*\*Served by:\*\*(.*?)(?:\n\n|\Z)", re.MULTILINE | re.DOTALL)
 SERVICE_LINK = re.compile(r"services\.rst#(\w+)")
 
 
