@@ -726,13 +726,14 @@ def test_mode_selection_survives_a_reload_and_a_restart(tmp_path, open_dispatche
     loaded = restarted.get_or_create_scenario("s")
     assert loaded.commit_number == 2 and loaded.trainer.pipeline.training_mode == "manual"
     restarted.close()
-    # A recipe that takes no requests keeps its default, so a person can still select a mode. It is another
-    # deployment, with an artifact store of its own.
+    # The record-only recipe trains nothing: it runs its own mode, and the stored mode stays for the next recipe
+    # that trains. It is another deployment, with an artifact store of its own.
     REPOSITORIES.pop(tmp_path)
     without_requests = open_dispatcher(Recipe())
     with caplog.at_level(logging.WARNING, logger="reef.control.scenario.registry"):
         assert without_requests.get_or_create_scenario("s").trainer.pipeline.training_mode == "auto"
-    assert "keeps its default training mode" in caplog.text
+    assert caplog.text == ""
+    assert without_requests.stored_settings("s").training_mode == "manual"
 
 
 def committed_row(dispatcher, text):

@@ -756,7 +756,7 @@ Recipe selection, artifact activation and pipeline stages.
 .. container:: config
 
    ``recipe.config.training-mode`` : string : auto
-       auto starts a job when job_samples untrained samples wait; manual starts a job only for a POST /reef/train request. A request trains in both modes.
+       auto starts a job when job_samples untrained samples wait; manual starts a job only for a POST /reef/train request. A request trains in both modes. A scenario with no mode yet takes this mode when it first loads with a recipe that trains, and keeps it: a scenario update (training_mode) changes it, a new recipe does not.
 
    ``recipe.config.job-parameters`` : object : unset
        Job parameters that the recipe sends with every job, over its default parameters; the training component refuses a parameter it does not take.

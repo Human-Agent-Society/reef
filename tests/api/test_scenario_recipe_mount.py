@@ -4,6 +4,7 @@ every service runs it after a reload. A scenario without a mount runs the record
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -22,6 +23,7 @@ from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.recipe.sft import SFTRecipe
+from reef.train.jobs.sft import SFTJobData
 from reef.train.tinker_backend.objectives import TinkerAlgorithm
 
 MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"
@@ -53,6 +55,26 @@ class TinkerOnlyRecipe(SFTRecipe):
     """SFT on an algorithm that a Slime backend cannot run."""
 
     algorithm = TinkerOnlyAlgorithm
+
+
+class ManualOnlyJobData(SFTJobData):
+    """SFT job data that implements only the ``manual`` training mode."""
+
+    supported_training_modes = frozenset({"manual"})
+
+
+@dataclass(frozen=True, kw_only=True)
+class ManualOnlyRecipe(SFTRecipe):
+    """SFT whose jobs start only for a training request."""
+
+    jobs = ManualOnlyJobData
+
+
+MANUAL_ONLY = {
+    "implementation": f"{__name__}:ManualOnlyRecipe",
+    "config": {"training_mode": "manual"},
+    "jobs": {"job_samples": 1},
+}
 
 
 def deployment(
@@ -94,14 +116,15 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
             assert settings["training_mode"] == "manual"
             assert settings["effective_activation"] == {"module": "never", "config": {}}
 
-            # An update replaces the recipe, and null unmounts it.
+            # An update replaces the recipe, and null unmounts it. The scenario keeps its training mode: the new
+            # recipe's mode (``auto``) applies only to a scenario that has none.
             replaced = {**MOUNTED, "config": {"job_parameters": {"marker": "replaced"}}}
             response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": replaced})
             assert response.status == 200, await response.text()
             assert (await response.json())["recipe"]["config"] == {"job_parameters": {"marker": "replaced"}}
             settings = await settings_of(client, "math")
             assert settings["job_parameters"]["trajectory"]["marker"] == "replaced"
-            assert settings["training_mode"] == "auto"
+            assert settings["training_mode"] == "manual"
             response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": None})
             assert response.status == 200 and (await response.json())["recipe"] is None
             settings = await settings_of(client, "math")
@@ -109,12 +132,43 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
             assert settings["recipe"] is None
             assert settings["job_parameters"] == {"trajectory": {}, "task": {}}
             assert settings["effective_activation"] == {"module": "always", "config": {}}
+            # The record-only recipe trains nothing; the stored mode stays for the next recipe that trains.
+            assert get_dispatcher(app).stored_settings("math").training_mode == "manual"
 
             # Only the service token mounts a recipe: an evaluation token does not open the route.
             evaluation = {"Authorization": f"Bearer {evaluation_token_for((TOKEN,))}"}
             response = await client.post("/reef/scenarios/math/update", headers=evaluation, json={"recipe": MOUNTED})
             assert response.status == 401
             assert get_dispatcher(app).stored_settings("math").recipe is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_a_recipe_that_does_not_implement_the_scenarios_training_mode_is_refused(tmp_path: Path) -> None:
+    app = assembly.build_app(deployment(tmp_path), environ={})
+    sft = {"implementation": SFT, "jobs": {"job_samples": 1}}
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": sft})
+            assert created.status == 201, await created.text()
+            assert get_dispatcher(app).stored_settings("math").training_mode == "auto"
+
+            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": MANUAL_ONLY})
+            assert response.status == 400
+            assert "select a training_mode that the recipe implements first" in await response.text()
+            settings = await settings_of(client, "math")
+            assert settings["recipe"]["implementation"] == SFT and settings["training_mode"] == "auto"
+
+            # After the scenario selects a mode that the recipe implements, the recipe mounts.
+            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"training_mode": "manual"})
+            assert response.status == 200, await response.text()
+            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": MANUAL_ONLY})
+            assert response.status == 200, await response.text()
+            settings = await settings_of(client, "math")
+            assert settings["recipe"]["implementation"] == MANUAL_ONLY["implementation"]
+            assert settings["training_mode"] == "manual"
 
     asyncio.run(run())
 
@@ -330,6 +384,60 @@ def test_another_process_runs_the_mounted_recipe_after_control_mounts_it(
         with data.locked_scenario("math") as current:
             assert current.recipe_setting == after["recipe"]
             assert current.trainer.pipeline.training_mode == "manual"
+
+        # A mode that control selects reaches the other process at its next load.
+        control.set_training_mode("math", "auto")
+        data.registry.reload("math")
+        with data.locked_scenario("math") as current:
+            assert current.trainer.pipeline.training_mode == "auto"
     finally:
         data.close()
         control.close()
+
+
+@pytest.mark.unit
+def test_control_stores_the_training_mode_of_a_scenario_that_stores_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
+    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    monkeypatch.setattr(assembly, "build_artifact_backend", lambda settings: repository)
+    control = assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))
+    data = assembly.build_dispatcher(settings, environ={}, components=frozenset({"data"}))
+    try:
+        # A scenario that loaded with no recipe trains nothing, so it stores no mode: the recipe that it mounts
+        # later gives the mode.
+        control.create_scenario("math")
+        assert control.stored_settings("math").training_mode is None
+        control.set_recipe("math", MOUNTED)
+        assert control.stored_settings("math").training_mode == "manual"
+
+        # A scenario stored before modes were stored has none. Another process runs the recipe's mode and writes
+        # nothing; control stores the mode when it loads the scenario.
+        control.storage.write_settings("math", replace(control.stored_settings("math"), training_mode=None))
+        data.registry.reload("math")
+        assert data.stored_settings("math").training_mode is None
+        control.registry.reload("math")
+        assert control.stored_settings("math").training_mode == "manual"
+    finally:
+        data.close()
+        control.close()
+
+
+@pytest.mark.unit
+def test_a_stored_mode_that_the_recipe_does_not_implement_is_replaced_by_the_recipes_mode_at_load(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    dispatcher = assembly.build_dispatcher(deployment(tmp_path), environ={})
+    try:
+        dispatcher.create_scenario("math", recipe=MANUAL_ONLY)
+        # A mode stored before the recipe changed, as a deployment's recipe can change under a scenario.
+        dispatcher.storage.write_settings("math", replace(dispatcher.stored_settings("math"), training_mode="auto"))
+        with caplog.at_level(logging.WARNING, logger="reef.control.scenario.registry"):
+            reloaded = dispatcher.registry.reload("math")
+        assert reloaded.trainer.pipeline.training_mode == "manual"
+        assert "the stored mode 'auto' is not supported" in caplog.text
+        # The stored mode is the mode that runs again.
+        assert dispatcher.stored_settings("math").training_mode == "manual"
+    finally:
+        dispatcher.close()

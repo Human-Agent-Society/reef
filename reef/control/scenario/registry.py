@@ -116,10 +116,14 @@ class ScenarioRegistry:
         served_models: ServedModels | None = None,
         training_requests: TrainingRequestQueue | None = None,
         recipes: RecipeLoader | None = None,
+        runs_control: bool = True,
     ) -> None:
         """``recipes`` gives each scenario its recipe (``ScenarioFactory``); None loads none, so a scenario cannot
-        mount a recipe and runs the record-only ``Recipe``."""
+        mount a recipe and runs the record-only ``Recipe``. ``runs_control`` is True exactly in the process that runs
+        control: only that process stores the training mode of a scenario that it loads (``apply_stored_settings``).
+        """
         self._storage = scenario_storage
+        self.runs_control = runs_control
         tracker = experiment_tracker if experiment_tracker is not None else NullExperimentTracker()
         #: Delivers the experiment events of every scenario in this registry.
         self.experiment_reports = ExperimentReportQueue(tracker)
@@ -458,6 +462,9 @@ class ScenarioRegistry:
 
         A scenario whose stored recipe no longer loads, such as after a change of the deployment, is not loaded: it
         loads with ``recipe`` in its place, so this call repairs it.
+
+        The scenario keeps its stored training mode (``apply_stored_settings``): the mode of ``recipe`` applies only
+        to a scenario that stores none. A recipe that does not implement the stored mode raises ``ValueError``.
         """
         with self.lock_for(scenario):
             if not self.has(scenario):
@@ -471,7 +478,9 @@ class ScenarioRegistry:
                 return current
             self._storage.write_settings(scenario, changed)
             try:
-                return self.require(scenario) if current is None else self.reload(scenario)
+                if current is None:
+                    return self._resolve(scenario, None, True, mounting=True)
+                return self.reload(scenario, mounting=True)
             except BaseException as exc:
                 # The new instance failed before it replaced ``current``. A setting that no instance loads with would
                 # fail every later load.
@@ -510,8 +519,9 @@ class ScenarioRegistry:
             return settings.activation
         return activation_setting(self._scenario_factory.scenario_recipe(scenario, settings).activation)
 
-    def reload(self, scenario: str) -> Scenario:
-        """Rebuild a scenario from durable state after a training failure.
+    def reload(self, scenario: str, *, mounting: bool = False) -> Scenario:
+        """Rebuild a scenario from durable state after a training failure, or after ``set_recipe`` stored a new
+        recipe (``mounting``, as in ``apply_stored_settings``).
 
         Accepts and inference reach the new instance at once; the replaced
         instance goes to the lifecycle's ``close_replaced``. The new instance
@@ -520,7 +530,7 @@ class ScenarioRegistry:
         """
         with self.lock_for(scenario):
             recovered = self._scenario_factory.load_or_create(scenario)
-            self.apply_stored_settings(recovered)
+            self.apply_stored_settings(recovered, mounting=mounting)
             with self._lock:
                 dropped = self._scenarios.get(scenario)
                 self._scenarios[scenario] = recovered
@@ -632,13 +642,19 @@ class ScenarioRegistry:
         with self._lock:
             return tuple(self._scenarios.values())
 
-    def apply_stored_settings(self, instance: Scenario) -> None:
+    def apply_stored_settings(self, instance: Scenario, *, created: bool = False, mounting: bool = False) -> None:
         """Select the training mode, the activation rule, the serving config and ``serves`` that are stored for
         the scenario on a newly built instance.
 
-        A mode the recipe does not implement keeps the recipe's default, so the
-        scenario still loads and a person can select another mode. A scenario
-        whose rule is ``evaluated`` without ``artifact_evaluation`` loads with a
+        The stored training mode (``ScenarioSettings.training_mode``) is the mode of an instance that trains. Its
+        recipe's mode applies only when the scenario stores none, or when the recipe does not implement the stored
+        mode. Control then stores the mode that the instance runs, so the stored mode is the mode that runs; so
+        does the process that ``created`` the scenario. A process that does not run control writes no setting of
+        an existing scenario. When ``mounting`` a new recipe (``set_recipe``), a stored mode that the recipe does
+        not implement raises ``ValueError`` instead. An instance that does not train, such as one of the
+        record-only recipe, runs its recipe's mode, and the stored mode stays for the next recipe that trains.
+
+        A scenario whose rule is ``evaluated`` without ``artifact_evaluation`` loads with a
         warning: it activates no new artifact. A serving config that the runtime
         now refuses loads with a warning: the scenario serves with the
         deployment's values, and the stored config stays for a person to change.
@@ -646,16 +662,28 @@ class ScenarioRegistry:
         """
         settings = self._storage.read_settings(instance.name)
         try:
-            if settings.training_mode is not None and instance.training_mode != settings.training_mode:
+            trains = instance.stepping_trainers()[0].trainer.trains
+            stored_mode = settings.training_mode
+            if trains and stored_mode is not None and instance.training_mode != stored_mode:
                 try:
-                    instance.set_training_mode(settings.training_mode)
+                    instance.set_training_mode(stored_mode)
                 except NotImplementedError as exc:
+                    if mounting:
+                        raise ValueError(
+                            f"scenario {instance.name!r} runs training_mode {stored_mode!r}, and the recipe does not "
+                            f"implement it ({exc}): select a training_mode that the recipe implements first"
+                        ) from exc
                     logger.warning(
-                        "Scenario %r keeps its default training mode: the stored mode %r is not supported (%s)",
+                        "Scenario %r runs its recipe's training mode %r: the stored mode %r is not supported (%s)",
                         instance.name,
-                        settings.training_mode,
+                        instance.training_mode,
+                        stored_mode,
                         exc,
                     )
+                    stored_mode = None
+            if stored_mode is None and trains and (self.runs_control or created):
+                settings = replace(settings, training_mode=instance.training_mode)
+                self._storage.write_settings(instance.name, settings)
             rule = self.activation_rule(instance.name, settings)
             instance.set_activation_rule(rule)
             instance.set_serves(settings.serves)
@@ -677,7 +705,13 @@ class ScenarioRegistry:
             )
 
     def _resolve(
-        self, scenario: str, start: ItemStart | None, serves: bool, recipe: Mapping[str, Any] | None = None
+        self,
+        scenario: str,
+        start: ItemStart | None,
+        serves: bool,
+        recipe: Mapping[str, Any] | None = None,
+        *,
+        mounting: bool = False,
     ) -> Scenario:
         with self._lock:
             current = self._scenarios.get(scenario)
@@ -703,7 +737,7 @@ class ScenarioRegistry:
             if created and not serves:
                 # The setting is stored before control can see the instance, so control never asks for its engine.
                 self._storage.write_settings(scenario, replace(self._storage.read_settings(scenario), serves=False))
-            self.apply_stored_settings(current)
+            self.apply_stored_settings(current, created=created, mounting=mounting)
         finally:
             with self._lock:
                 self.loading.discard(scenario)

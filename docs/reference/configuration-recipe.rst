@@ -116,6 +116,10 @@ with ``null``. A new recipe applies from the next decision:
 A scenario's ``samples_config`` setting (its changes to ``recipe.samples``) and its ``activation`` setting apply over
 the mounted recipe (`Scenario updates <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__).
 
+The scenario also keeps its training mode. ``recipe.config.training-mode`` sets the mode only of a scenario that has
+none yet: the first time the scenario loads with a recipe that trains. To change the mode later, send
+``training_mode`` in a scenario update. Reef refuses a new recipe that does not implement the scenario's mode.
+
 The recipe section
 ------------------
 

@@ -114,7 +114,9 @@ class Recipe:
         "auto",
         help=(
             "auto starts a job when job_samples untrained samples wait; manual starts a job only for a "
-            "POST /reef/train request. A request trains in both modes."
+            "POST /reef/train request. A request trains in both modes. A scenario with no mode yet takes this mode "
+            "when it first loads with a recipe that trains, and keeps it: a scenario update (training_mode) "
+            "changes it, a new recipe does not."
         ),
     )
     #: The deployment's ``pipeline`` section over :meth:`pipeline_spec`; None is the recipe's stages with no config.

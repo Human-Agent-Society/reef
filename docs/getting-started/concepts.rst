@@ -70,7 +70,8 @@ scenario does with its feedback. A few choices change per scenario through the H
    * - Which version serves now
      - Per scenario: ``served`` in `POST .../update <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__
    * - Whether jobs start on their own or by request
-     - Recipe file: ``recipe.config.training-mode``; or per scenario, ``training_mode`` in ``POST .../update``
+     - Per scenario: ``training_mode`` in ``POST .../update``. A new scenario starts in its recipe's
+       ``recipe.config.training-mode``
    * - The feedback on a run
      - Your code: the report (`POST /reef/report <../reference/http-api-records.rst#post-reef-report>`__)
 
