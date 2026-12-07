@@ -500,7 +500,7 @@ def test_a_mapping_that_replaces_one_of_two_loaded_artifacts_counts_only_the_art
     # The mapping keeps the older artifact and replaces the newest one. The test covers only how control accepts the
     # final mapping, which names two artifacts, as many as the runtime keeps loaded. ``TwoSlotInference`` is a stub
     # without slots: the test does not show that a real runtime with both slots in use can make this change before
-    # the stopped artifact retires. ``CheckpointSlotsRuntime`` refuses the added artifact until then.
+    # the stopped artifact retires. ``EngineGroupsRuntime`` refuses the added artifact until then.
     mapping = {old_id: 100, root_id: 0}
     assert value.serving.set_served("math", mapping) == {"served": mapping}
     assert [record.operation for record in scenario.store.history()[-3:]] == ["serve", "activate", "stop_serving"]

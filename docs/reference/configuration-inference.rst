@@ -37,16 +37,47 @@ Choose where the engines run
      - Set the engine GPUs independently of the training GPUs.
    * - This host's GPUs, vLLM
      - ``inference.backend: vllm``
-     - The GPU count must equal the tensor parallel size.
-   * - Another GPU host
-     - ``inference.remote.url``; ``inference.remote.slot-urls`` for more slots
-     - Each component serves one full-weight checkpoint. Slots do not accept adapters or training rollout engines.
+     - Each engine group runs one engine: its GPU count equals its tensor parallel size.
+   * - Other GPU hosts
+     - ``inference.remote.components``
+     - Adapters serve on the first component only. A trainer's rollout engines need exactly one component.
    * - No engine (supervised training only)
      - ``inference.backend: none``
      - See `Train without an inference engine <configuration-training.rst#train-without-an-inference-engine>`__.
 
 To set up the remote host, see `Serve from a remote GPU host
 <../user-guide/production.rst#serve-from-a-remote-gpu-host>`__.
+
+Share the GPUs among scenarios
+------------------------------
+
+An engine group is the engines that serve one set of weights on GPUs of their own. With full-weight snapshots, Reef
+starts a group for each version that a scenario serves: its active version, and each version that it serves beside
+that one. A group starts when its version first serves, and stops when no route uses the version any more. So
+scenarios that train full weights share one deployment, each on its own engines. With adapter snapshots, one group
+serves the adapters of every scenario.
+
+The profile sets the size of each group, and ``inference.num-gpus`` the GPUs that the groups on this host share:
+
+.. code:: yaml
+
+   inference:
+     num-gpus: 8              # this host's serving GPUs: room for four groups
+     profiles:
+       qwen-7b:
+         num-gpus: 2          # the GPUs of one group
+         tensor-parallel-size: 2
+         options:
+           mem-fraction-static: 0.85
+
+- A deployment names one profile. With a profile, set ``tensor-parallel-size`` and ``options`` in the profile only.
+- Without a profile, ``inference.num-gpus``, ``tensor-parallel-size`` and ``options`` describe the one group, and
+  the host has room for that group only.
+- On other hosts, each entry of ``inference.remote.components`` has its ``url`` and, optionally, ``num-gpus``. A
+  component without ``num-gpus`` has room for one group. Start each host with the same ``--num-gpus``.
+- When no GPUs are free, a version that needs a new group does not serve: the serving status reports the error,
+  and the scenario keeps the version that it served. Stop serving another version to free its group.
+- The older ``inference.remote.url`` and ``slot-urls`` still work. Each URL is a component without ``num-gpus``.
 
 Pass native engine options
 --------------------------

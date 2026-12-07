@@ -1,15 +1,12 @@
-"""The Reef server's inference runtimes for engines that run on an inference component.
+"""The Reef server's inference runtimes for engines that run on inference components.
 
-Requests go to the component's default engine group (``DEFAULT_ENGINE_GROUP``), which forwards them to the
-group's engines. The control plane controls that group and serves published snapshots
-(kind ``remote_serving``): each scenario's adapter
-(``reef.inference.serving.AdapterServingRuntime``) or one scenario's full
-weights (``reef.inference.serving.FullWeightServingRuntime``), as the training
-component's ``ArtifactFormat`` says. With further components
-(``inference.remote.slot-urls``), one scenario serves a full-weight checkpoint
-on each of them (``reef.inference.checkpoint_slots.CheckpointSlotsRuntime``).
-The runtime builds the engines' input from the deployment's ``inference``
-settings and that format; no training backend takes part.
+Requests go to an engine group of a component, which forwards them to the group's engines. The control plane
+controls the groups and serves published snapshots (kind ``remote_serving``), as the training component's
+``ArtifactFormat`` says: each scenario's adapter on the first component's default engine group
+(``reef.inference.serving.AdapterServingRuntime``), or each served full-weight checkpoint in an engine group of its
+own, which starts on any component with room for it (``reef.inference.engine_groups.EngineGroupsRuntime``). The
+runtime builds the engines' input from the deployment's ``inference`` settings and that format; no training backend
+takes part.
 """
 
 from __future__ import annotations
@@ -19,15 +16,22 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from reef.core.config import config_metadata, config_option
-from reef.core.errors import RuntimeConfigError
+from reef.core.errors import ReefError, RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
-from reef.inference.checkpoint_slots import CheckpointSlotsRuntime
 from reef.inference.deployment import BUILTIN_ENGINES, InferenceConnection
+from reef.inference.engine_groups import EngineGroupLauncher, EngineGroupsRuntime
 from reef.inference.http import ProviderRequestHeaders
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.inference.registry import RuntimeFactory
-from reef.inference.remote.config import RemoteInferenceSettings, require_no_external_kv_cache
-from reef.inference.remote.service import RemoteInferenceService
+from reef.inference.remote.config import (
+    DEFAULT_ENGINE_GROUP,
+    ENGINE_GROUP_NAME,
+    ENGINE_GROUPS_PATH,
+    RemoteInferenceSettings,
+    engine_group_url,
+    require_no_external_kv_cache,
+)
+from reef.inference.remote.service import RemoteControl, RemoteInferenceService
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, OpenedEngines, ServingEngines
 
 
@@ -117,7 +121,8 @@ class RemoteServingRuntimeSettings:
     engine backend the component starts. ``num_gpus``,
     ``tensor_parallel_size``, ``adapter_capacity`` and ``inference_timeout_s``
     are positive, and ``num_gpus`` is a multiple of ``tensor_parallel_size``.
-    Every value but ``remote`` applies to each component that ``remote`` names, so each one uses ``num_gpus`` GPUs.
+    ``num_gpus``, ``tensor_parallel_size`` and ``options`` describe one engine group, which every component of
+    ``remote`` runs with the same values: each group uses ``num_gpus`` GPUs of its component.
     ``options`` holds the engine's native options and
     ``inference_handler_config`` the request handler's own options.
     ``executor`` and ``executor_options`` select the engines' executor (the
@@ -137,7 +142,7 @@ class RemoteServingRuntimeSettings:
         metadata=config_metadata("The format of the weights the engines load, as ArtifactFormat.to_dict writes it.")
     )
     engine: str = config_option("sglang", help="Engine backend that the component starts.")
-    num_gpus: int = config_option(1, help="GPUs the engines of each component use.")
+    num_gpus: int = config_option(1, help="GPUs of one engine group.")
     tensor_parallel_size: int = config_option(1, help="GPUs of one tensor-parallel engine.")
     options: Mapping[str, Any] = field(default_factory=dict, metadata=config_metadata("Native engine options."))
     adapter_capacity: int = config_option(1, help="Adapters the engines keep resident.")
@@ -229,6 +234,163 @@ class ComponentEngines(ServingEngines):
         self.service.check_health()
 
 
+class RemoteEngineGroupLauncher(EngineGroupLauncher):
+    """Start the engine groups of full-weight serving on a deployment's inference components.
+
+    Values: ``remote`` names the components; component ``i`` holds ``remote.components[i].engine_groups(num_gpus)``
+    groups at once, at least one, and ``capacity`` is their sum. ``engine`` and ``engine_config`` are the engine and
+    the input that every group starts with, on ``num_gpus`` GPUs. ``control_token`` and ``inference_token`` are the
+    components' tokens. ``handler_factory`` builds the request handler of a group's URL with ``model_path``,
+    ``inference_timeout_s`` and ``handler_config``, and ``weights`` gives each group the snapshots' weight files.
+    ``drain_timeout_s`` bounds each group's drain of its requests. ``placements`` maps the name of each group that
+    this launcher started and did not stop to the index of its component. ``owner_sequence`` is None before
+    ``set_owner_sequence``, else the positive serving-owner sequence that every control call carries.
+
+    A group starts on the first component, in the order of ``remote``, that holds fewer of the launcher's groups
+    than it has room for. Each group's engines keep each request on its weights (``request_pinning``).
+
+    Purpose: ``RemoteServingRuntimeFactory`` makes one for full-weight snapshots; ``EngineGroupsRuntime`` drives it.
+    """
+
+    def __init__(
+        self,
+        remote: RemoteInferenceSettings,
+        *,
+        engine: str,
+        engine_config: Mapping[str, Any],
+        num_gpus: int,
+        control_token: str,
+        inference_token: str,
+        handler_factory: type[InferenceHandler],
+        handler_config: Mapping[str, Any],
+        model_path: str,
+        inference_timeout_s: float,
+        weights: ArtifactWeights | None,
+    ) -> None:
+        if any(component.engine_groups(num_gpus) < 1 for component in remote.components):
+            raise RuntimeConfigError(
+                f"an engine group uses {num_gpus} GPUs, more than inference.remote.components[].num-gpus gives "
+                "a component"
+            )
+        self.remote = remote
+        self.engine = engine
+        self.engine_config = dict(engine_config)
+        self.num_gpus = num_gpus
+        self.control_token = control_token
+        self.inference_token = inference_token
+        self.handler_factory = handler_factory
+        self.handler_config = dict(handler_config)
+        self._model_path = model_path
+        self._inference_timeout_s = inference_timeout_s
+        self.weights = weights
+        self.placements: dict[str, int] = {}
+        self.owner_sequence: int | None = None
+
+    @property
+    def capacity(self) -> int:
+        return sum(component.engine_groups(self.num_gpus) for component in self.remote.components)
+
+    @property
+    def model_path(self) -> str:
+        return self._model_path
+
+    @property
+    def inference_timeout_s(self) -> float:
+        return self._inference_timeout_s
+
+    @property
+    def base_url(self) -> str:
+        return self.remote.url
+
+    @property
+    def inference_handler(self) -> InferenceHandler:
+        return self.handler(engine_group_url(self.remote.url, DEFAULT_ENGINE_GROUP))
+
+    def handler(self, url: str) -> InferenceHandler:
+        return self.handler_factory.from_config(
+            url,
+            model_path=self.model_path,
+            timeout_s=self.inference_timeout_s,
+            **self.handler_config,
+            request_headers=ProviderRequestHeaders(self.inference_token),
+        )
+
+    def handler_for(self, url: str) -> InferenceHandler | None:
+        for component in self.remote.components:
+            name = url.removeprefix(f"{component.url}{ENGINE_GROUPS_PATH}/")
+            if name != url and ENGINE_GROUP_NAME.fullmatch(name):
+                return self.handler(url)
+        return None
+
+    def set_owner_sequence(self, sequence: int) -> None:
+        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence <= 0:
+            raise ValueError("the serving-owner sequence must be positive")
+        self.owner_sequence = sequence
+
+    def control(self, url: str) -> RemoteControl:
+        control = RemoteControl(url, self.control_token)
+        control.owner_sequence = self.owner_sequence
+        return control
+
+    def stop_all(self) -> None:
+        for component in self.remote.components:
+            listing = self.control(component.url).call("GET", "groups", timeout_s=self.remote.startup_timeout_s)
+            for group in listing["groups"]:
+                if group["engines"]:
+                    self.control(engine_group_url(component.url, group["name"])).call("DELETE", "engines")
+        self.placements.clear()
+
+    def start_group(self, name: str) -> FullWeightServingRuntime:
+        held = [list(self.placements.values()).count(index) for index in range(len(self.remote.components))]
+        free = [
+            index
+            for index, component in enumerate(self.remote.components)
+            if held[index] < component.engine_groups(self.num_gpus)
+        ]
+        if not free:
+            raise ReefError(f"the {self.capacity} engine groups that the inference components hold all run")
+        component = self.remote.components[free[0]]
+        service = RemoteInferenceService(
+            # The settings of one group name only the group's component.
+            replace(self.remote, components=(component,)),
+            engine=self.engine,
+            engine_config=self.engine_config,
+            num_gpus=self.num_gpus,
+            control_token=self.control_token,
+            request_pinning=True,
+            weight_layout="full",
+            drain_timeout_s=self.inference_timeout_s,
+            group=name,
+        )
+        group = FullWeightServingRuntime(
+            ComponentEngines(service),
+            self.handler(service.control.url),
+            model_path=self.model_path,
+            inference_timeout_s=self.inference_timeout_s,
+            weights=self.weights,
+        )
+        if self.owner_sequence is not None:
+            group.set_owner_sequence(self.owner_sequence)
+        self.placements[name] = free[0]
+        try:
+            group.open()
+        except BaseException:
+            self.stop_group(name, group)
+            raise
+        return group
+
+    def stop_group(self, name: str, group: FullWeightServingRuntime) -> None:
+        self.placements.pop(name, None)
+        try:
+            group.shutdown()
+        finally:
+            engines = group.engines
+            if not isinstance(engines, ComponentEngines):
+                raise TypeError(f"engine group {name} runs no component engines")
+            # A group's engines hold its GPUs until they stop; the component then frees them for the next group.
+            self.control(engines.base_url).call("DELETE", "engines")
+
+
 class RemoteServingRuntimeFactory(RuntimeFactory):
     """Start the component's engines and serve published snapshots on them, in the layout of their snapshot format.
 
@@ -236,11 +398,10 @@ class RemoteServingRuntimeFactory(RuntimeFactory):
     inference token as a bearer header. The engines outlive the runtime
     (``ComponentEngines``).
 
-    With ``slot_urls`` in the ``inference.remote`` section, each URL names its own component. The factory then
-    builds a ``FullWeightServingRuntime`` for each one, with its own service and request handler and the same
-    engine input and tokens, and returns a ``CheckpointSlotsRuntime`` over them, which serves one checkpoint on
-    each component. That needs full-weight artifacts: ``slot_urls`` with an adapter format raises
-    ``RuntimeConfigError``. Without ``slot_urls`` the factory returns the one runtime of the component at ``url``.
+    For full-weight artifacts the factory returns an ``EngineGroupsRuntime``, which starts an engine group for each
+    served checkpoint on the components of the ``inference.remote`` section (``RemoteEngineGroupLauncher``). For
+    adapter artifacts it returns the ``AdapterServingRuntime`` of the first component's default engine group, which
+    serves every scenario's adapter; a section with more than one component raises ``RuntimeConfigError``.
 
     The factory always requests the component's request protection (``ServingEngines.request_pinning``), and the
     component must confirm it. Only the built-in engines with their built-in request handlers qualify: the
@@ -286,11 +447,10 @@ class RemoteServingRuntimeFactory(RuntimeFactory):
         except ValueError as exc:
             raise RuntimeConfigError(str(exc)) from exc
         artifact_format = ArtifactFormat.from_dict(config["artifact_format"])
-        if remote.slot_urls and artifact_format.layout != "full":
+        if len(remote.components) > 1 and artifact_format.layout != "full":
             raise RuntimeConfigError(
-                "inference.remote.slot-urls adds components that each serve one full-weight checkpoint; engines "
-                "that load adapters serve every scenario on the component at inference.remote.url, so remove "
-                "slot-urls"
+                "engines that load adapters serve every scenario on the first of inference.remote.components, so "
+                "name one component"
             )
         weights = (
             None
@@ -315,45 +475,44 @@ class RemoteServingRuntimeFactory(RuntimeFactory):
         except ValueError as exc:
             raise RuntimeConfigError(str(exc)) from exc
         # Building the runtime touches no engine: only the inference owner opens it, in every layout.
-        components: list[tuple[ComponentEngines, InferenceHandler]] = []
-        for url in (remote.url, *remote.slot_urls):
-            service = RemoteInferenceService(
-                # The settings of one component name no other component.
-                replace(remote, url=url, slot_urls=()),
-                engine=engine,
-                engine_config=engine_config,
-                num_gpus=config["num_gpus"],
-                control_token=control_token,
-                request_pinning=True,
-                weight_layout=artifact_format.layout,
-                drain_timeout_s=config["inference_timeout_s"],
+        if artifact_format.layout == "full":
+            return EngineGroupsRuntime(
+                RemoteEngineGroupLauncher(
+                    remote,
+                    engine=engine,
+                    engine_config=engine_config,
+                    num_gpus=config["num_gpus"],
+                    control_token=control_token,
+                    inference_token=inference_token,
+                    handler_factory=handler_factory,
+                    handler_config=config["inference_handler_config"],
+                    model_path=model_path,
+                    inference_timeout_s=config["inference_timeout_s"],
+                    weights=weights,
+                )
             )
-            handler = handler_factory.from_config(
-                service.control.url,
-                model_path=model_path,
-                timeout_s=config["inference_timeout_s"],
-                **dict(config["inference_handler_config"]),
-                request_headers=ProviderRequestHeaders(inference_token),
-            )
-            components.append((ComponentEngines(service), handler))
-        if artifact_format.layout == "adapter":
-            engines, handler = components[0]
-            return AdapterServingRuntime(
-                engines,
-                handler,
-                adapter_capacity=config["adapter_capacity"],
-                model_path=model_path,
-                inference_timeout_s=config["inference_timeout_s"],
-                weights=weights,
-            )
-        slots = [
-            FullWeightServingRuntime(
-                engines,
-                handler,
-                model_path=model_path,
-                inference_timeout_s=config["inference_timeout_s"],
-                weights=weights,
-            )
-            for engines, handler in components
-        ]
-        return slots[0] if len(slots) == 1 else CheckpointSlotsRuntime(slots)
+        service = RemoteInferenceService(
+            remote,
+            engine=engine,
+            engine_config=engine_config,
+            num_gpus=config["num_gpus"],
+            control_token=control_token,
+            request_pinning=True,
+            weight_layout=artifact_format.layout,
+            drain_timeout_s=config["inference_timeout_s"],
+        )
+        handler = handler_factory.from_config(
+            service.control.url,
+            model_path=model_path,
+            timeout_s=config["inference_timeout_s"],
+            **dict(config["inference_handler_config"]),
+            request_headers=ProviderRequestHeaders(inference_token),
+        )
+        return AdapterServingRuntime(
+            ComponentEngines(service),
+            handler,
+            adapter_capacity=config["adapter_capacity"],
+            model_path=model_path,
+            inference_timeout_s=config["inference_timeout_s"],
+            weights=weights,
+        )

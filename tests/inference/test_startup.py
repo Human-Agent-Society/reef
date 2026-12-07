@@ -36,7 +36,7 @@ from reef.control.workers.serving import ServingWorker
 from reef.core.errors import ScenarioDeletedError
 from reef.core.messages import MessageError
 from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
-from reef.inference.checkpoint_slots import CheckpointSlotsRuntime
+from reef.inference.engine_groups import EngineGroupLauncher, EngineGroupsRuntime, GroupBinding
 from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.interfaces import (
@@ -1237,9 +1237,9 @@ def test_a_scenario_that_stopped_all_serving_activates_the_same_artifact_again(s
 
 
 @pytest.mark.unit
-def test_checkpoint_slots_keep_a_withdrawn_checkpoint_until_its_stop_and_then_load_it_again(tmp_path):
-    class SlotEngines(RunningEngines):
-        """Running engines at ``url``: each checkpoint slot has its own base URL."""
+def test_engine_groups_keep_a_withdrawn_checkpoint_until_its_stop_and_then_load_it_again(tmp_path):
+    class GroupEngines(RunningEngines):
+        """Running engines at ``url``: each engine group has its own base URL."""
 
         def __init__(self, url):
             super().__init__(Engines())
@@ -1249,10 +1249,42 @@ def test_checkpoint_slots_keep_a_withdrawn_checkpoint_until_its_stop_and_then_lo
         def base_url(self):
             return self.url
 
-    first, second = SlotEngines("http://slot-a.example"), SlotEngines("http://slot-b.example")
-    runtime = CheckpointSlotsRuntime(
-        [FullWeightServingRuntime(engines, Answer(), model_path="test-model") for engines in (first, second)]
-    )
+    class Launcher(EngineGroupLauncher):
+        """Engine groups at ``http://components.example/groups/<name>`` on running engines; ``stopped`` lists the
+        groups that stopped."""
+
+        def __init__(self):
+            self.engines = {}
+            self.stopped = []
+
+        capacity = 2
+        model_path = "test-model"
+        inference_timeout_s = 300.0
+        base_url = "http://components.example"
+        inference_handler = Answer()
+
+        def handler_for(self, url):
+            return self.inference_handler if url.startswith(f"{self.base_url}/groups/") else None
+
+        def set_owner_sequence(self, sequence):
+            return
+
+        def stop_all(self):
+            return
+
+        def start_group(self, name):
+            engines = GroupEngines(f"{self.base_url}/groups/{name}")
+            self.engines[name] = engines
+            group = FullWeightServingRuntime(engines, self.inference_handler, model_path=self.model_path)
+            group.open()
+            return group
+
+        def stop_group(self, name, group):
+            self.stopped.append(name)
+            group.shutdown()
+
+    launcher = Launcher()
+    runtime = EngineGroupsRuntime(launcher)
     control, worker = deployment(tmp_path, runtime)
     routes = control.coordination.served_models
     try:
@@ -1260,25 +1292,25 @@ def test_checkpoint_slots_keep_a_withdrawn_checkpoint_until_its_stop_and_then_lo
         assert worker.run_once()
         artifact_id = control.get_or_create_scenario("math").serving_artifact_id()
         [served] = set(routes.read_scenario("math").values())
-        assert runtime.bindings == {artifact_id: served} and served.url == "http://slot-a.example"
+        assert runtime.bindings == {"full-1": GroupBinding("math", artifact_id, served)}
+        assert served.url == "http://components.example/groups/full-1"
 
         # The scenario serves nothing. Its withdrawn route waits for its stop, so the release of what no route uses
-        # runs and keeps the checkpoint in its slot.
+        # runs and keeps the checkpoint in its group.
         assert control.serving.set_served("math", {}) == {"served": {}}
         assert not worker.run_once()
-        assert not worker.release_due and runtime.bindings == {artifact_id: served}
+        assert not worker.release_due and list(runtime.bindings) == ["full-1"]
 
-        # The stop releases the slot, and the worker forgets its activation. The same artifact then loads again
-        # into the free slot, under the route of the new load.
+        # The stop stops the group, and the worker forgets its activation. The same artifact then loads again into
+        # a new group, under the route of the new load.
         routes.schedule_stop(ScheduledStop(served, 0), control_lease_number=control.publisher.lease_number)
         assert worker.run_once()
-        assert runtime.bindings == {} and worker.activated == {} and first.backend.events[-1] == "pause"
+        assert runtime.bindings == {} and worker.activated == {} and launcher.stopped == ["full-1"]
         control.serving.set_served("math", {artifact_id: 100})
         assert worker.run_once()
         restored = routes.read_scenario("math")["active"]
-        assert restored == runtime.bindings[artifact_id] and restored != served and restored.url == served.url
-        assert len(first.backend.loads()) == 2 and first.backend.events[-1] == "resume"
-        assert second.backend.loads() == []
+        assert restored == runtime.bindings["full-2"].route and restored.url.endswith("/groups/full-2")
+        assert len(launcher.engines["full-2"].backend.loads()) == 1
     finally:
         worker.stop()
         control.close()

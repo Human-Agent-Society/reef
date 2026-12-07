@@ -24,8 +24,8 @@ from reef.artifact.artifact import Artifact, SnapshotRef
 from reef.core.errors import ReefError
 from reef.core.served_models import ServedArtifact
 from reef.core.weight_layout import ADAPTER_DIR
-from reef.inference.checkpoint_slots import CheckpointSlotsRuntime
 from reef.inference.deployment import InferenceService
+from reef.inference.engine_groups import EngineGroupLauncher, EngineGroupsRuntime
 from reef.inference.interfaces import InferenceHandler, RuntimeContractError, full_weight_name
 from reef.inference.residency import (
     AdapterCapacityExhaustedError,
@@ -603,52 +603,86 @@ def test_a_release_whose_pause_fails_keeps_the_checkpoint_as_the_recovery_target
     assert route is not None and serving.served_artifact("served", "math") == route
 
 
-class SlotEngines(RunningEngines):
-    """The engines of the checkpoint slot at ``url``, which a test observes and makes fail.
+GROUPS_URL = "http://components.example"
 
-    ``backend`` is a ``PartialFullWeightEngines``. ``owner_sequence`` is the last serving-owner sequence that the
-    engines received, or None. ``opens`` counts the calls that opened them, and ``closes`` each call that tried to
-    close them. ``refuse_open`` and ``refuse_close`` make those calls raise.
+
+class GroupEngines(RunningEngines):
+    """The engines of the engine group at ``url``, which a test observes.
+
+    ``backend`` is a ``PartialFullWeightEngines``, so a test can make a load fail.
     """
 
     def __init__(self, url: str) -> None:
         super().__init__(PartialFullWeightEngines())
         self.url = url
-        self.owner_sequence: int | None = None
-        self.opens = 0
-        self.closes = 0
-        self.refuse_open = False
-        self.refuse_close = False
 
     @property
     def base_url(self) -> str:
         return self.url
 
+
+class GroupLauncher(EngineGroupLauncher):
+    """Engine groups of ``test-model`` at ``GROUPS_URL/groups/<name>``, of which ``capacity`` run at once.
+
+    ``engines`` maps the name of each group that started to its engines, and ``stopped`` lists the names of the
+    groups that stopped, in order. ``stops_of_all`` counts the calls of ``stop_all``. ``refuse_start`` makes a start
+    raise before it reaches an engine, and ``fail_loads`` makes every load of a group that starts later fail.
+    """
+
+    def __init__(self, capacity: int = 2) -> None:
+        self._capacity = capacity
+        self.engines: dict[str, GroupEngines] = {}
+        self.stopped: list[str] = []
+        self.stops_of_all = 0
+        self.owner_sequence: int | None = None
+        self.refuse_start = False
+        self.fail_loads = False
+        self.handlers: dict[str, Handler] = {}
+
+    @property
+    def capacity(self) -> int:
+        return self._capacity
+
+    @property
+    def model_path(self) -> str:
+        return "test-model"
+
+    @property
+    def inference_timeout_s(self) -> float:
+        return 300.0
+
+    @property
+    def base_url(self) -> str:
+        return GROUPS_URL
+
+    @property
+    def inference_handler(self) -> InferenceHandler:
+        return self.handlers.setdefault(GROUPS_URL, Handler())
+
+    def handler_for(self, url: str) -> InferenceHandler | None:
+        if not url.startswith(f"{GROUPS_URL}/groups/"):
+            return None
+        return self.handlers.setdefault(url, Handler())
+
     def set_owner_sequence(self, sequence: int) -> None:
         self.owner_sequence = sequence
 
-    def open(self) -> OpenedEngines:
-        if self.refuse_open:
-            raise RuntimeError(f"the engines at {self.url} did not open")
-        self.opens += 1
-        return super().open()
+    def stop_all(self) -> None:
+        self.stops_of_all += 1
 
-    def close(self) -> None:
-        self.closes += 1
-        if self.refuse_close:
-            raise RuntimeError(f"the engines at {self.url} did not close")
+    def start_group(self, name: str) -> FullWeightServingRuntime:
+        if self.refuse_start:
+            raise ReefError("no GPUs are free")
+        url = f"{GROUPS_URL}/groups/{name}"
+        self.engines[name] = GroupEngines(url)
+        self.engines[name].backend.fail_load = self.fail_loads
+        group = FullWeightServingRuntime(self.engines[name], self.handler_for(url), model_path="test-model")
+        group.open()
+        return group
 
-
-@pytest.fixture
-def slot_engines():
-    return SlotEngines("http://slot-a.example"), SlotEngines("http://slot-b.example")
-
-
-def checkpoint_slots(*slot_engines: SlotEngines) -> CheckpointSlotsRuntime:
-    """One checkpoint slot of ``test-model`` on each of ``slot_engines``, before control opens them."""
-    return CheckpointSlotsRuntime(
-        [FullWeightServingRuntime(engines, Handler(), model_path="test-model") for engines in slot_engines]
-    )
+    def stop_group(self, name: str, group: FullWeightServingRuntime) -> None:
+        self.stopped.append(name)
+        group.shutdown()
 
 
 def checkpoints(path: Path) -> list[Artifact]:
@@ -656,335 +690,124 @@ def checkpoints(path: Path) -> list[Artifact]:
     return [published_snapshot(saved_full_weights(path / name), name) for name in "abc"]
 
 
-def test_checkpoint_slots_serve_two_checkpoints_and_switch_between_them_without_a_load(slot_engines, tmp_path):
-    first, second = slot_engines
-    serving = checkpoint_slots(first, second)
+def group_route(name: str, artifact_id: str, version: str) -> ServedArtifact:
+    return ServedArtifact(artifact_id, f"{GROUPS_URL}/groups/{name}", full_weight_name("test-model", version))
+
+
+def test_engine_groups_serve_each_scenario_in_groups_of_its_own(tmp_path):
+    launcher = GroupLauncher()
+    serving = EngineGroupsRuntime(launcher)
     a, b, c = checkpoints(tmp_path)
-    # A process that opens nothing finds each slot's handler. Building the runtime touched no engine.
-    handlers = [slot.inference_handler for slot in serving.slots]
-    assert [serving.handler_for(engines.url) for engines in slot_engines] == handlers
-    assert handlers[0] is not handlers[1] and serving.inference_handler is handlers[0]
-    assert serving.handler_for("http://slot-c.example") is None
-    assert serving.served_artifact_capacity == 2 and serving.serving_slots == 1 and not serving.serves_any_artifact
+    # A process that opens nothing finds a handler for each group's URL. Building the runtime touched no engine.
+    assert serving.handler_for(f"{GROUPS_URL}/groups/full-1") is not None
+    assert serving.handler_for("http://other.example/groups/full-1") is None
+    assert (serving.served_artifact_capacity, serving.serving_slots) == (2, 1)
+    assert serving.binds_per_scenario and serving.shared_by_training_scenarios and not serving.serves_any_artifact
     with pytest.raises(ReefError, match="not open"):
-        serving.activate_checkpoint(a)
-    assert first.backend.events == second.backend.events == []
-
-    serving.open()
-    assert serving.served_artifact("a", "math") is None and serving.served_model_name("math") == "test-model"
-    loaded_a = serving.activate_checkpoint(a)
-    route_b = serving.serve_artifact(b, scenario="math", serving_config={})
-    loaded_b = second.backend.loads()[-1][3]
-    route_a = ServedArtifact("a", "http://slot-a.example", full_weight_name("test-model", loaded_a))
-    assert serving.served_artifact("a", "math") == route_a
-    assert route_b == ServedArtifact("b", "http://slot-b.example", full_weight_name("test-model", loaded_b))
-    assert route_a.model_name != route_b.model_name and serving.served_model_name("math") == route_a.model_name
-    assert first.backend.generate() == (a.local_path, a.local_path)
-    assert second.backend.generate() == (b.local_path, b.local_path)
-
-    # A promotion and a rollback between the two bound checkpoints load nothing and keep both routes.
-    calls = [len(engines.backend.events) for engines in slot_engines]
-    assert serving.activate_checkpoint(b) == loaded_b and serving.served_model_name("math") == route_b.model_name
-    assert (
-        serving.activate_checkpoint(a) == loaded_a
-        and serving.serve_artifact(b, scenario="math", serving_config={}) == route_b
-    )
-    # Both slots are bound, so a third checkpoint gets none, neither beside the active one nor as the active one.
-    with pytest.raises(ReefError, match=r"the 2 checkpoint slots .* \(a, b\), so artifact 'c' has no slot"):
-        serving.serve_artifact(c, scenario="math", serving_config={})
-    with pytest.raises(ReefError, match="has no slot"):
-        serving.activate_checkpoint(c)
-    # Only the exact route of a checkpoint's last verified load releases its slot.
-    serving.stop_serving(ServedArtifact("b", route_b.url, route_a.model_name))
-    serving.stop_serving(ServedArtifact("b", route_a.url, route_b.model_name))
-    serving.stop_serving(ServedArtifact("c", route_b.url, route_b.model_name))
-    assert [len(engines.backend.events) for engines in slot_engines] == calls
-    assert serving.served_artifact("a", "math") == route_a and serving.served_artifact("b", "math") == route_b
-    assert serving.served_model_name("math") == route_a.model_name
-
-    serving.stop_serving(route_b)
-    assert second.backend.events[calls[1] :] == ["pause"] and serving.served_artifact("b", "math") is None
-    with pytest.raises(RuntimeError, match="generation is paused"):
-        second.backend.generate()
-    # The freed slot loads the third checkpoint under a new load ID, and the stopped route releases nothing again.
-    route_c = serving.serve_artifact(c, scenario="math", serving_config={})
-    serving.stop_serving(route_b)
-    loaded_c = second.backend.loads()[-1][3]
-    assert loaded_c != loaded_b
-    assert route_c == ServedArtifact("c", "http://slot-b.example", full_weight_name("test-model", loaded_c))
-    assert serving.served_artifact("c", "math") == route_c and serving.served_artifact("a", "math") == route_a
-    assert second.backend.generate() == (c.local_path, c.local_path)
-    assert first.backend.generate() == (a.local_path, a.local_path)
-
-
-def test_a_stop_releases_the_slot_of_a_checkpoint_that_the_slot_has_not_restored(slot_engines, tmp_path):
-    first, second = slot_engines
-    serving = opened(checkpoint_slots(first, second))
-    a, b, c = checkpoints(tmp_path)
-    loaded_a = serving.activate_checkpoint(a)
-    route_a = serving.served_artifact("a", "math")
-    serving.activate_checkpoint(b)
-    route_b = serving.served_artifact("b", "math")
-    assert route_a is not None and route_b is not None
-    first.backend.dead = 1
-    first.backend.fail_load = True
-    with pytest.raises(RuntimeError, match="one replica changed"):
-        serving.slots[0].recover_engines()
-    assert serving.served_artifact("a", "math") is None
-    # A rollback that cannot load selects nothing: b stays active, and a keeps its slot for the restoration.
-    with pytest.raises(RuntimeError, match="one replica changed"):
-        serving.activate_checkpoint(a)
-    assert serving.served_model_name("math") == route_b.model_name and serving.served_artifact("b", "math") == route_b
-    with pytest.raises(ReefError, match="has no slot"):
-        serving.serve_artifact(c, scenario="math", serving_config={})
-    # The slot gives no route while it must restore a, so the last verified route is what releases it.
-    serving.stop_serving(route_a)
-    first.backend.fail_load = False
-    with pytest.raises(ReefError, match="no verified full-weight artifact"):
-        serving.slots[0].recover_engines()
-    route_c = serving.serve_artifact(c, scenario="math", serving_config={})
-    loaded_c = first.backend.loads()[-1][3]
-    assert loaded_c != loaded_a
-    assert route_c == ServedArtifact("c", "http://slot-a.example", full_weight_name("test-model", loaded_c))
-    assert first.backend.generate() == (c.local_path, c.local_path)
-    assert serving.served_artifact("a", "math") is None and serving.served_artifact("b", "math") == route_b
-
-
-def test_a_stop_of_the_active_checkpoint_frees_its_slot_and_leaves_none_active(slot_engines, tmp_path):
-    first, second = slot_engines
-    serving = opened(checkpoint_slots(first, second))
-    a, b, c = checkpoints(tmp_path)
-    serving.activate_checkpoint(a)
-    route_a = serving.served_artifact("a", "math")
-    route_b = serving.serve_artifact(b, scenario="math", serving_config={})
-    assert route_a is not None and route_b is not None
-    # No route uses the active checkpoint any more, as after its scenario was removed: its stop frees the slot.
-    calls = len(first.backend.events)
-    serving.stop_serving(route_a)
-    assert first.backend.events[calls:] == ["pause"] and serving.served_artifact("a", "math") is None
-    assert serving.served_model_name("math") == "test-model" and serving.served_artifact("b", "math") == route_b
-    # The freed slot takes the next active checkpoint. A route that is not a binding then releases nothing:
-    # neither the stopped route of a, nor a route that names c or b with the URL or the name of another load.
-    loaded_c = serving.activate_checkpoint(c)
-    route_c = ServedArtifact("c", "http://slot-a.example", full_weight_name("test-model", loaded_c))
-    calls = len(first.backend.events) + len(second.backend.events)
-    serving.stop_serving(route_a)
-    serving.stop_serving(ServedArtifact("c", route_a.url, route_a.model_name))
-    serving.stop_serving(ServedArtifact("b", route_c.url, route_b.model_name))
-    assert len(first.backend.events) + len(second.backend.events) == calls
-    assert serving.served_artifact("c", "math") == route_c and serving.served_artifact("b", "math") == route_b
-    assert serving.served_model_name("math") == route_c.model_name
-    # The last active checkpoint retires without a successor, and b keeps its slot beside the free one.
-    serving.stop_serving(route_c)
-    assert serving.served_artifact("c", "math") is None and serving.served_model_name("math") == "test-model"
-    assert serving.served_artifact("b", "math") == route_b
-    assert serving.serve_artifact(a, scenario="math", serving_config={}) is not None
-    assert first.backend.generate() == (a.local_path, a.local_path)
-
-
-def test_checkpoint_slots_release_only_the_bindings_that_no_retained_route_uses(tmp_path, monkeypatch):
-    engines = [SlotEngines(f"http://slot-{name}.example") for name in "abc"]
-    serving = opened(checkpoint_slots(*engines))
-    a, b, c = checkpoints(tmp_path)
-    d = published_snapshot(saved_full_weights(tmp_path / "d"), "d")
-    serving.activate_checkpoint(a)
-    route_a = serving.served_artifact("a", "math")
-    route_b = serving.serve_artifact(b, scenario="math", serving_config={})
-    assert (
-        route_a is not None
-        and route_b is not None
-        and serving.serve_artifact(c, scenario="math", serving_config={}) is not None
-    )
-    # A route uses a binding through its URL and model name, whatever artifact it names. b waits for its stop.
-    retained = [ServedArtifact("alias", route_a.url, route_a.model_name), route_b]
-
-    def refuse_pause():
-        raise RuntimeError("the engines did not pause")
-
-    # No route uses c, which a work loaded and did not publish. A release that fails keeps c in its slot.
-    with monkeypatch.context() as patched:
-        patched.setattr(engines[2].backend, "pause", refuse_pause)
-        with pytest.raises(RuntimeError, match="did not pause"):
-            serving.release_unreferenced_artifacts(retained)
-    with pytest.raises(ReefError, match="has no slot"):
-        serving.serve_artifact(d, scenario="math", serving_config={})
-    calls = [len(slot.backend.events) for slot in engines]
-    serving.release_unreferenced_artifacts(retained)
-    assert [len(slot.backend.events) for slot in engines] == [calls[0], calls[1], calls[2] + 1]
-    assert engines[2].backend.events[-1] == "pause"
-    assert serving.served_artifact("a", "math") == route_a and serving.served_artifact("b", "math") == route_b
-    assert serving.served_model_name("math") == route_a.model_name
-    # The slot that c left serves another checkpoint.
-    route_d = serving.serve_artifact(d, scenario="math", serving_config={})
-    assert route_d is not None and route_d.url == "http://slot-c.example"
-    # Without a route, every binding goes, the active one too.
-    serving.release_unreferenced_artifacts([])
-    assert all(serving.served_artifact(name, "math") is None for name in "abd")
-    assert serving.served_model_name("math") == "test-model"
-    assert all(slot.backend.events[-1] == "pause" for slot in engines)
-
-
-def test_a_stop_whose_pause_fails_keeps_the_checkpoint_in_its_slot(slot_engines, tmp_path, monkeypatch):
-    first, second = slot_engines
-    serving = opened(checkpoint_slots(first, second))
-    a, b, c = checkpoints(tmp_path)
-    serving.activate_checkpoint(a)
-    route_b = serving.serve_artifact(b, scenario="math", serving_config={})
-    assert route_b is not None
-
-    def refuse_pause():
-        raise RuntimeError("the engines did not pause")
-
-    with monkeypatch.context() as patched:
-        patched.setattr(second.backend, "pause", refuse_pause)
-        with pytest.raises(RuntimeError, match="did not pause"):
-            serving.stop_serving(route_b)
-    # The slot keeps b and restores it under the same route, so c gets no slot until a later stop releases b.
-    assert serving.served_artifact("b", "math") is None
-    serving.slots[1].recover_engines()
-    assert serving.served_artifact("b", "math") == route_b
-    with pytest.raises(ReefError, match="has no slot"):
-        serving.serve_artifact(c, scenario="math", serving_config={})
-    serving.stop_serving(route_b)
-    assert serving.served_artifact("b", "math") is None
-    route_c = serving.serve_artifact(c, scenario="math", serving_config={})
-    assert route_c is not None and route_c.url == "http://slot-b.example"
-    assert second.backend.generate() == (c.local_path, c.local_path)
-
-
-def test_a_load_that_fails_in_a_free_slot_binds_nothing_and_leaves_the_slot_free(slot_engines, tmp_path):
-    first, second = slot_engines
-    serving = opened(checkpoint_slots(first, second))
-    a, b, c = checkpoints(tmp_path)
-    serving.activate_checkpoint(a)
-    route_a = serving.served_artifact("a", "math")
-    assert route_a is not None
-    second.backend.fail_load = True
-    with pytest.raises(RuntimeError, match="one replica changed"):
-        serving.serve_artifact(b, scenario="math", serving_config={})
-    with pytest.raises(RuntimeError, match="one replica changed"):
-        serving.activate_checkpoint(b)
-    # Neither failure bound b or selected it: a stays active under its route, and the other slot stays paused.
-    assert serving.served_artifact("b", "math") is None and serving.served_artifact("a", "math") == route_a
-    assert serving.served_model_name("math") == route_a.model_name
-    with pytest.raises(RuntimeError, match="generation is paused"):
-        second.backend.generate()
-    # The slot is still free, so another checkpoint loads into it and then holds it.
-    second.backend.fail_load = False
-    route_c = serving.serve_artifact(c, scenario="math", serving_config={})
-    assert route_c is not None and route_c.url == "http://slot-b.example"
-    assert second.backend.generate() == (c.local_path, c.local_path)
-    with pytest.raises(ReefError, match="has no slot"):
-        serving.serve_artifact(b, scenario="math", serving_config={})
-
-
-def test_checkpoint_slots_open_after_a_slot_did_not_open_and_shut_every_slot_down(slot_engines, tmp_path, caplog):
-    first, second = slot_engines
-    serving = checkpoint_slots(first, second)
-    a, b = checkpoints(tmp_path)[:2]
+        serving.activate_checkpoint(a, scenario="math")
     serving.set_owner_sequence(7)
-    assert (first.owner_sequence, second.owner_sequence) == (7, 7)
-    second.refuse_open = True
-    with pytest.raises(RuntimeError, match=r"slot-b\.example did not open"):
-        serving.open()
-    # The first slot is open and paused. No checkpoint binds before the second slot is open too.
-    with pytest.raises(ReefError, match="not open"):
+    serving.open()
+    assert (launcher.stops_of_all, launcher.owner_sequence, launcher.engines) == (1, 7, {})
+    with pytest.raises(ReefError, match="names its scenario"):
         serving.activate_checkpoint(a)
-    assert (first.opens, second.opens) == (1, 0) and first.backend.loads() == []
-    second.refuse_open = False
-    serving.open()
-    serving.open()
-    assert (first.opens, second.opens) == (1, 1)
-    serving.activate_checkpoint(a)
-    assert first.backend.generate() == (a.local_path, a.local_path)
 
-    first.refuse_close = second.refuse_close = True
-    with pytest.raises(RuntimeError, match=r"slot-a\.example did not close"):
-        serving.shutdown()
-    # Each slot's shutdown ran. The first failure is raised, and the second one is logged.
-    assert (first.closes, second.closes) == (1, 1)
-    assert "http://slot-b.example did not shut down either" in caplog.text
-    assert not serving.inference_admission_status["open"]
-    assert not any(slot.inference_admission_status["open"] for slot in serving.slots)
-    # The shutdown is final: no checkpoint loads afterwards, and a second shutdown reaches no slot again.
-    with pytest.raises(ReefError, match="shut down"):
+    # Two scenarios serve their checkpoints in two groups, each on its own engines.
+    loaded_a = serving.activate_checkpoint(a, scenario="math")
+    loaded_b = serving.activate_checkpoint(b, scenario="code")
+    route_a, route_b = group_route("full-1", "a", loaded_a), group_route("full-2", "b", loaded_b)
+    assert serving.served_artifact("a", "math") == route_a and serving.served_artifact("b", "code") == route_b
+    assert serving.served_artifact("a", "code") is None
+    assert serving.served_model_name("math") == route_a.model_name and serving.served_model_name("other") == "test-model"
+    assert launcher.engines["full-1"].backend.generate() == (a.local_path, a.local_path)
+    assert launcher.engines["full-2"].backend.generate() == (b.local_path, b.local_path)
+    # The GPUs hold two groups, so a third checkpoint gets none, and no group changes.
+    with pytest.raises(ReefError, match=r"each of the 2 engine groups .* artifact 'c' of scenario 'math' has no group"):
+        serving.serve_artifact(c, scenario="math", serving_config={})
+    assert list(launcher.engines) == ["full-1", "full-2"] and launcher.stopped == []
+
+    # A new checkpoint of a scenario loads into its group in place; selecting it again loads nothing.
+    loaded_c = serving.activate_checkpoint(c, scenario="math")
+    loads = len(launcher.engines["full-1"].backend.loads())
+    assert serving.activate_checkpoint(c, scenario="math") == loaded_c
+    assert len(launcher.engines["full-1"].backend.loads()) == loads and list(launcher.engines) == ["full-1", "full-2"]
+    route_c = group_route("full-1", "c", loaded_c)
+    assert serving.served_artifact("c", "math") == route_c and serving.served_artifact("a", "math") is None
+    # Only the route of a group's last verified load stops the group: the route of the replaced load stops nothing.
+    serving.stop_serving(route_a)
+    assert launcher.stopped == [] and serving.served_artifact("c", "math") == route_c
+
+    # A stopped group frees its GPUs: the active checkpoint of its scenario is gone, and a new group can start.
+    serving.stop_serving(route_b)
+    assert launcher.stopped == ["full-2"] and serving.served_model_name("code") == "test-model"
+    route_beside = serving.serve_artifact(b, scenario="math", serving_config={})
+    assert route_beside is not None and route_beside.url == f"{GROUPS_URL}/groups/full-3"
+    assert serving.served_model_name("math") == route_c.model_name
+
+
+def test_a_load_that_fails_in_a_new_group_stops_the_group_and_binds_nothing(tmp_path):
+    launcher = GroupLauncher()
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    launcher.refuse_start = True
+    with pytest.raises(ReefError, match="no GPUs are free"):
+        serving.activate_checkpoint(a, scenario="math")
+    assert serving.groups == {} and serving.active == {}
+    launcher.refuse_start = False
+    serving.activate_checkpoint(a, scenario="math")
+    active = serving.active["math"]
+    # Each start takes a new name, also one that failed.
+    assert active == "full-2"
+    launcher.fail_loads = True
+    with pytest.raises(RuntimeError, match="one replica changed"):
         serving.serve_artifact(b, scenario="math", serving_config={})
+    # The failed group stopped, and the active checkpoint keeps its group.
+    assert launcher.stopped == ["full-3"] and list(serving.groups) == [active]
+    assert serving.served_artifact("b", "math") is None and serving.served_artifact("a", "math") is not None
+
+
+def test_an_in_place_load_that_fails_keeps_the_last_verified_route_as_the_group_s_binding(tmp_path):
+    launcher = GroupLauncher()
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    route_a = group_route("full-1", "a", serving.activate_checkpoint(a, scenario="math"))
+    launcher.engines["full-1"].backend.fail_load = True
+    with pytest.raises(RuntimeError, match="one replica changed"):
+        serving.activate_checkpoint(b, scenario="math")
+    # The group must restore a, so it gives no route, and a stays its active checkpoint and recovery target.
+    assert serving.served_artifact("a", "math") is None and serving.served_artifact("b", "math") is None
+    assert serving.bindings["full-1"].route == route_a and serving.active == {"math": "full-1"}
+    serving.stop_serving(route_a)
+    assert launcher.stopped == ["full-1"] and serving.active == {}
+
+
+def test_engine_groups_stop_only_the_groups_that_no_retained_route_uses(tmp_path):
+    launcher = GroupLauncher(capacity=3)
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, c = checkpoints(tmp_path)
+    route_a = group_route("full-1", "a", serving.activate_checkpoint(a, scenario="math"))
+    route_b = serving.serve_artifact(b, scenario="math", serving_config={})
+    route_c = group_route("full-3", "c", serving.activate_checkpoint(c, scenario="code"))
+    assert route_b is not None
+    # A route uses a group through its URL and model name, whatever artifact it names.
+    serving.release_unreferenced_artifacts([ServedArtifact("alias", route_a.url, route_a.model_name), route_c])
+    assert launcher.stopped == ["full-2"] and serving.served_artifact("b", "math") is None
+    assert serving.served_artifact("a", "math") == route_a and serving.served_artifact("c", "code") == route_c
+
+
+def test_a_shutdown_shuts_every_group_down_and_starts_no_group_after_it(tmp_path):
+    launcher = GroupLauncher()
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    serving.activate_checkpoint(a, scenario="math")
+    serving.activate_checkpoint(b, scenario="code")
     serving.shutdown()
-    assert second.backend.loads() == [] and (first.closes, second.closes) == (1, 1)
-
-
-def test_a_shutdown_during_an_open_waits_and_closes_the_slot_that_was_opening(slot_engines, monkeypatch):
-    first, second = slot_engines
-    serving = checkpoint_slots(first, second)
-    opening, may_open, closing = threading.Event(), threading.Event(), threading.Event()
-    open_second, close_admission = second.open, serving.close_admission
-
-    def open_when_allowed():
-        opening.set()
-        assert may_open.wait(10)
-        return open_second()
-
-    def close_admission_and_report():
-        close_admission()
-        closing.set()
-
-    monkeypatch.setattr(second, "open", open_when_allowed)
-    monkeypatch.setattr(serving, "close_admission", close_admission_and_report)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        opened_slots = pool.submit(serving.open)
-        assert opening.wait(10)
-        shut_down = pool.submit(serving.shutdown)
-        # The shutdown closed admission and now waits for the open, which still holds the second slot.
-        assert closing.wait(10)
-        may_open.set()
-        opened_slots.result(10)
-        shut_down.result(10)
-    # The open ended before any slot shut down, so the shutdown closed both slots and left no engines open.
-    assert (first.opens, second.opens) == (1, 1) and (first.closes, second.closes) == (1, 1)
+    serving.shutdown()
+    # The groups shut down, and their engines keep running until the next owner stops them (``stop_all``).
+    assert launcher.stopped == [] and all(group.stopping.is_set() for group in serving.groups.values())
+    with pytest.raises(ReefError, match="shut down"):
+        serving.activate_checkpoint(a, scenario="other")
     with pytest.raises(ReefError, match="shut down"):
         serving.open()
-
-
-def test_checkpoint_slots_that_opened_in_part_shut_down_the_slot_that_opened(slot_engines):
-    first, second = slot_engines
-    serving = checkpoint_slots(first, second)
-    second.refuse_open = True
-    with pytest.raises(RuntimeError, match="did not open"):
-        serving.open()
-    serving.shutdown()
-    assert (first.closes, second.closes) == (1, 0) and not serving.inference_admission_status["open"]
-    # A runtime that shut down opens nothing, so the slot that never opened takes no engines afterwards.
-    second.refuse_open = False
-    with pytest.raises(ReefError, match="shut down"):
-        serving.open()
-    assert (first.opens, second.opens) == (1, 0)
-
-
-def test_checkpoint_slots_need_two_unbound_runtimes_of_one_model_at_distinct_http_urls(engines, tmp_path):
-    def slot(url, model_path="test-model", inference_timeout_s=300.0):
-        return FullWeightServingRuntime(
-            SlotEngines(url), Handler(), model_path=model_path, inference_timeout_s=inference_timeout_s
-        )
-
-    first = slot("http://slot-a.example")
-    with pytest.raises(ValueError, match="at least two"):
-        CheckpointSlotsRuntime([first])
-    with pytest.raises(ValueError, match="distinct base URLs"):
-        CheckpointSlotsRuntime([first, slot("http://slot-a.example/")])
-    with pytest.raises(ValueError, match="one model with one request timeout"):
-        CheckpointSlotsRuntime([first, slot("http://slot-b.example", model_path="other-model")])
-    with pytest.raises(ValueError, match="one model with one request timeout"):
-        CheckpointSlotsRuntime([first, slot("http://slot-b.example", inference_timeout_s=30.0)])
-    with pytest.raises(ValueError, match=r"unix:///run/engines\.sock' can have no route"):
-        CheckpointSlotsRuntime([first, slot("unix:///run/engines.sock")])
-    with pytest.raises(ValueError, match="can have no route: a full-weight route needs a model path"):
-        CheckpointSlotsRuntime([slot("http://slot-a.example", model_path=""), slot("http://slot-b.example", "")])
-    bound = opened(slot("http://slot-b.example"))
-    bound.activate_checkpoint(checkpoints(tmp_path)[0])
-    with pytest.raises(ValueError, match=r"slot-b\.example' already binds a checkpoint"):
-        CheckpointSlotsRuntime([first, bound])
-    with pytest.raises(TypeError, match="FullWeightServingRuntime"):
-        CheckpointSlotsRuntime([first, AdapterServingRuntime(RunningEngines(engines), Handler(), adapter_capacity=1)])
 
 
 def test_only_a_runtime_that_answers_from_any_artifact_has_unlimited_artifact_capacity():

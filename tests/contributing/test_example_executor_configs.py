@@ -143,4 +143,5 @@ def test_examples_keep_inference_flags_in_the_inference_namespace(relative):
     assert not any(key.startswith(("sglang-", "rollout-num-gpus")) for key in raw["training"]["options"])
     config = deployment_layout(raw)
     assert config["reef"]["inference_num_gpus"] > 0
-    assert config["reef"]["tensor_parallel_size"] == 1
+    # The examples serve one engine group, which the top-level keys describe as the profile "default".
+    assert config["reef"]["inference_profiles"]["default"]["tensor_parallel_size"] == 1

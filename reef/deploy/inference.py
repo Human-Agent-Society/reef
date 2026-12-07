@@ -21,7 +21,7 @@ from reef.deploy.process import log_status
 from reef.execution.executor.arguments import native_arguments
 from reef.execution.processes import http_readiness_command
 from reef.inference.http import PROVIDER_APIS
-from reef.inference.remote.config import RemoteInferenceSettings
+from reef.inference.remote.config import RemoteComponent, RemoteInferenceSettings
 
 
 @dataclass(frozen=True)
@@ -104,6 +104,11 @@ INFERENCE_COMMANDS = {
 
 def prepare_inference(config: dict[str, Any], settings: ServiceSettings) -> dict[str, Any]:
     """Resolve launch choices once, before model downloads or process creation."""
+    if settings.inference_profiles:
+        raise DeployConfigError(
+            "standalone inference launches one engine; inference.profiles shapes the engine groups of a training "
+            "deployment"
+        )
     backend = settings.inference_backend or "sglang"
     definition = INFERENCE_COMMANDS.get(backend)
     if definition is None:
@@ -197,12 +202,15 @@ def local_inference_component(config: dict[str, Any], settings: ServiceSettings)
     the deployment (``RAY_ADDRESS``, which ``reef serve`` sets when the
     training backend runs on Ray, or ``training.ray-address``), so its
     engines and the training workers reserve separate GPUs; otherwise it
-    starts its own. Its engine groups hold ``inference.num-gpus`` GPUs together:
-    ``settings`` carries the value that ``prepare_engine_serving`` resolved.
+    starts its own. Its engine groups hold ``inference.num-gpus`` GPUs together,
+    the value that ``prepare_engine_serving`` resolved into ``settings``.
     """
     python = os.environ.get("REEF_PYTHON", sys.executable)
     port = free_loopback_port(settings.port)
-    remote = RemoteInferenceSettings(url=f"http://127.0.0.1:{port}", shared_filesystem=True)
+    remote = RemoteInferenceSettings(
+        components=(RemoteComponent(f"http://127.0.0.1:{port}", num_gpus=settings.inference_num_gpus),),
+        shared_filesystem=True,
+    )
     control_token = os.environ.setdefault(remote.control_token_env, secrets.token_urlsafe(32))
     if os.environ.setdefault(remote.inference_token_env, secrets.token_urlsafe(32)) == control_token:
         raise DeployConfigError(f"{remote.control_token_env} and {remote.inference_token_env} must differ")
@@ -307,6 +315,7 @@ def assemble_provider_processes(config: dict[str, Any]) -> None:
         or settings.tensor_parallel_size is not None
         or settings.inference_num_gpus is not None
         or settings.inference_options
+        or settings.inference_profiles
     ):
         raise DeployConfigError(
             "--inference.backend and --inference.tensor-parallel-size require --inference.model-path"
