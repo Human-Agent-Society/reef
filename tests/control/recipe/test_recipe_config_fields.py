@@ -59,6 +59,7 @@ def test_config_fields_declare_the_whole_configuration_surface() -> None:
 
     assert sorted(config_fields) == [
         "batch_size",
+        "job_parameter_kinds",
         "job_parameters",
         "label",
         "strict",
@@ -88,6 +89,7 @@ def test_config_field_casting_is_type_aware_for_every_annotation() -> None:
 
     assert values == {
         "batch_size": 16,
+        "job_parameter_kinds": ("trajectory", "task"),
         "job_parameters": None,
         "training_mode": "auto",
         "temperature": 0.25,

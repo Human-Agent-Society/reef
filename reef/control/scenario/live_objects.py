@@ -221,7 +221,7 @@ def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
             raise RecipeConfigError(
                 f"{type(one).__name__} cannot train on the {live.training_facts.name} training backend: {exc}"
             ) from exc
-        if live.training_component is not None and type(one).trains_task_jobs:
+        if live.training_component is not None and one.trains_task_jobs:
             try:
                 live.training_component.check_task_jobs(parameters["task"])
             except ValueError as exc:

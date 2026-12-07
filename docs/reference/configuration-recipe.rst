@@ -184,7 +184,9 @@ This recipe file (``recipe.yaml``) trains with SDFT:
 Each key names the recipe's attribute that it configures (`Write a recipe <../developer-guide/write-a-recipe.rst>`__).
 To send backend parameters with every job, such as ``save_interval``, set ``recipe.config.job-parameters``
 (`settings reference <configuration-settings.rst#recipe>`__; an example is in `Task jobs on Slime
-<configuration-training.rst#task-jobs-on-slime>`__).
+<configuration-training.rst#task-jobs-on-slime>`__). Jobs of every sample kind get them. To give them only to the
+jobs of some kinds, set ``recipe.config.job-parameter-kinds``, such as ``[trajectory]``. A job of another kind then
+trains only for a training request that gives its parameters.
 
 Choose the implementation
 ~~~~~~~~~~~~~~~~~~~~~~~~~

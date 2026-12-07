@@ -437,3 +437,33 @@ def test_a_recipe_class_with_a_wrong_declaration_is_refused_when_it_is_defined()
         @dataclass(frozen=True, kw_only=True)
         class Wrong(WeightTrainingRecipe):
             algorithm = PassingVersions  # type: ignore[assignment]  # the refused value
+
+
+@pytest.mark.unit
+def test_job_parameter_kinds_choose_the_kinds_that_get_the_recipe_parameters() -> None:
+    def parameters(kinds: list[str] | None) -> Mapping[SampleKind, Mapping[str, Any]]:
+        data: dict[str, Any] = {"job_parameters": {"objective": "sft"}}
+        if kinds is not None:
+            data["job_parameter_kinds"] = kinds
+        return load_recipe(WeightTrainingRecipe, {"data": data}, {}).parameters_by_kind(None)
+
+    assert parameters(None) == {"trajectory": {"objective": "sft"}, "task": {"objective": "sft"}}
+    # A job of a kind that the recipe leaves out trains only for a request that gives its parameters.
+    assert parameters(["trajectory"]) == {"trajectory": {"objective": "sft"}}
+    assert parameters([]) == {}
+    for kinds in (["trajectories"], ["task", "task"]):
+        with pytest.raises(RecipeConfigError, match="job_parameter_kinds names each of trajectory, task at most once"):
+            parameters(kinds)
+
+
+@pytest.mark.unit
+def test_a_pipeline_of_task_jobs_makes_a_recipe_of_task_jobs() -> None:
+    task_jobs = {"pipeline": {"jobs": {"module": "reef.train.jobs.generated_tasks:GeneratedTaskJobData"}}}
+
+    assert not load_recipe(WeightTrainingRecipe, {}, {}).trains_task_jobs
+    recipe = load_recipe(WeightTrainingRecipe, task_jobs, {})
+    assert recipe.trains_task_jobs
+    # A task rolls out with the weights that train it, so no sample of it lags.
+    assert recipe.max_artifact_lag is None
+    with pytest.raises(RecipeConfigError, match="job_parameter_kinds must name task"):
+        load_recipe(WeightTrainingRecipe, {**task_jobs, "data": {"job_parameter_kinds": ["trajectory"]}}, {})

@@ -343,9 +343,10 @@ def test_sft_recipe_resolves_by_dotted_reference_and_builds_its_stages() -> None
     assert isinstance(recipe, SFTRecipe)
     assert recipe.name == "sft"
     assert recipe.report_type is TeacherContextReport
-    # The built-in name is the objective on every backend.
+    # The built-in name is the objective on every backend, and only a trajectory job gets it: a task job trains only
+    # for a request that gives its parameters.
     for backend in ("slime", "tinker", None):
-        assert SFTRecipe.default_parameters(backend) == {"trajectory": {"objective": "sft"}}
+        assert recipe.parameters_by_kind(backend) == {"trajectory": {"objective": "sft"}}
     assert resolve_objective("sft").loss_family == "sft"
     assert SftAlgorithm.rollout_unit == "sample"
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))

@@ -48,7 +48,6 @@ class GeneratedTaskRecipe(WeightTrainingRecipe):
     """
 
     name: str = "generated-tasks"
-    trains_task_jobs = True
 
     # control: what a report holds. A scored report is what a source session ends with. The recipe trains on no
     # report.

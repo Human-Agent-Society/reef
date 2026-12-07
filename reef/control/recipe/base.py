@@ -230,6 +230,8 @@ class WeightTrainingRecipe(Recipe):
     :meth:`configured_parameters` adds the ``job_parameters`` config. Both take
     the ``algorithm_backend`` of the deployment's training backend: a job names
     an algorithm class by the reference of the class for that backend.
+    ``job_parameter_kinds`` keeps the parameters of some sample kinds only: a job
+    of another kind trains only for a request that gives its parameters.
 
     ``algorithm_options`` are the options of the recipe's :attr:`algorithm`, from the ``algorithm`` section of the
     config (the deployment's ``recipe.algorithm``): a mapping from a non-empty option name to a string, a number or a
@@ -256,15 +258,18 @@ class WeightTrainingRecipe(Recipe):
             "component refuses a parameter it does not take."
         ),
     )
+    job_parameter_kinds: tuple[str, ...] = config_field(
+        SAMPLE_KINDS,
+        help=(
+            "The sample kinds whose jobs get the recipe's job parameters: trajectory, task, or both. A job of "
+            "another kind trains only for a training request that gives its parameters."
+        ),
+    )
     algorithm_options: Mapping[str, object] = reader_field(AlgorithmOptionsReader(), default_factory=dict)
 
     jobs: ClassVar[type[Jobs]] = DistillJobData
     trained_component: ClassVar[str | None] = WEIGHTS_COMPONENT
     """The data of one job: the samples as they come, unless the recipe names another class (``Recipe.jobs``)."""
-
-    trains_task_jobs: ClassVar[bool] = False
-    """Whether every job of the recipe is a task job. The deployment's training component must then take the
-    recipe's task parameters (``reef.control.scenario.live_objects.check_recipe_objects``)."""
 
     algorithm: ClassVar[AlgorithmDeclaration] = None
     """Training: the algorithm that trains each job, an ``WeightAlgorithm`` class. A built-in name such as ``sft``, one
@@ -308,6 +313,15 @@ class WeightTrainingRecipe(Recipe):
         ``RecipeConfigError``: the options are malformed, or the recipe names no algorithm and sets options.
         """
         super().__post_init__()
+        kinds = self.job_parameter_kinds
+        if len(set(kinds)) != len(kinds) or not set(kinds) <= set(SAMPLE_KINDS):
+            raise RecipeConfigError(
+                f"job_parameter_kinds names each of {', '.join(SAMPLE_KINDS)} at most once, not {list(kinds)!r}"
+            )
+        if self.trains_task_jobs and "task" not in kinds:
+            raise RecipeConfigError(
+                "every job of the recipe's jobs class is a task job, so job_parameter_kinds must name task"
+            )
         options = self.algorithm_options
         if not isinstance(options, Mapping) or not all(
             isinstance(name, str) and name and isinstance(value, str | int | float | bool)
@@ -367,12 +381,19 @@ class WeightTrainingRecipe(Recipe):
         return {kind: {**defaults.get(kind, {}), **(job_parameters or {})} for kind in SAMPLE_KINDS}
 
     @property
+    def trains_task_jobs(self) -> bool:
+        """Whether every job of the recipe is a task job: the ``task_jobs_only`` of the pipeline's jobs class, the
+        ``pipeline`` section's class or else the recipe's :attr:`jobs`."""
+        jobs = type(self).jobs if self.pipeline_stages is None else Jobs.referenced_class(self.pipeline_stages.jobs)
+        return jobs.task_jobs_only
+
+    @property
     def max_artifact_lag(self) -> int | None:
         """The bound of the ``algorithm`` section (``max-artifact-lag``), else the bound that the recipe's algorithm
-        declares (``declared_max_artifact_lag``). A recipe whose every job is a task job has none: a task rolls out
-        with the weights that train it, so no sample of it lags. ``PluginConfigError``: the option is not a
-        non-negative int."""
-        if type(self).trains_task_jobs:
+        declares (``declared_max_artifact_lag``). A recipe whose every job is a task job (:attr:`trains_task_jobs`)
+        has none: a task rolls out with the weights that train it, so no sample of it lags. ``PluginConfigError``:
+        the option is not a non-negative int."""
+        if self.trains_task_jobs:
             return None
         if MAX_ARTIFACT_LAG_OPTION in self.algorithm_options:
             return check_max_artifact_lag(
@@ -382,7 +403,8 @@ class WeightTrainingRecipe(Recipe):
 
     def parameters_by_kind(self, algorithm_backend: str | None) -> Mapping[SampleKind, Mapping[str, Any]]:
         """This recipe's ``configured_parameters`` on a backend whose ``algorithm_backend`` is ``algorithm_backend``,
-        with ``algorithm_options`` in each kind that trains the recipe's :attr:`algorithm`.
+        for the kinds of ``job_parameter_kinds`` only, with ``algorithm_options`` in each kind that trains the recipe's
+        :attr:`algorithm`.
 
         ``algorithm_backend`` is the ``TrainingBackendFacts.algorithm_backend`` of the deployment's training backend.
         A kind trains the algorithm when its ``objective`` parameter is the algorithm's objective on that backend
@@ -395,7 +417,8 @@ class WeightTrainingRecipe(Recipe):
         such as its learning rate, under them when it submits the job (``reef.control.trainers.job_loop.JobLoop.submit``). The
         result must be the same at every call: it is part of each job's identity.
         """
-        parameters = type(self).configured_parameters(self.job_parameters, algorithm_backend)
+        configured = type(self).configured_parameters(self.job_parameters, algorithm_backend)
+        parameters = {kind: values for kind, values in configured.items() if kind in self.job_parameter_kinds}
         options = job_algorithm_options(self.algorithm_options)
         if not options:
             return parameters
