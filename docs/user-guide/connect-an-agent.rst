@@ -114,7 +114,10 @@ The report
 
 When a run ends, send one report to ``POST /reef/report``, with the header ``x-reef-scenario``. The body names the run
 in ``references``: the receipt of the run's last call. Reef finds the earlier calls of the run from the last one,
-because the last request holds the whole conversation. The other keys are what the scenario's recipe reads, such as
+because the last request holds the whole conversation. When your client knows which call a call follows, it can say
+so: send the earlier call's receipt in the header ``x-reef-parent`` of the later call. Reef then links the two
+exactly, instead of choosing among calls with the same messages (`Headers <../reference/http-api.rst#headers>`__).
+With ``reef-client``, pass it in ``extra_headers``. The other keys are what the scenario's recipe reads, such as
 ``score``. A recipe's report class declares its keys (`Write a recipe
 <../developer-guide/write-a-recipe.rst#the-report>`__).
 

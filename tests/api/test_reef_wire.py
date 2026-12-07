@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from reef.api.wire import HeaderError, ReportPayload, RequestHeaders, parse_request_headers
+from reef.api.wire import HeaderError, ReportPayload, RequestHeaders, parse_request_headers, with_request_tags
 from reef.core import AgentRecord, RequestType
 
 
@@ -97,3 +97,18 @@ def test_report_feedback_rejects_invalid_types() -> None:
 
     with pytest.raises(ValueError, match="feedback must be a string or an object"):
         ReportPayload.from_dict({"feedback": 42})
+
+
+def test_x_reef_parent_names_the_call_that_an_inference_follows() -> None:
+    headers = {"x-reef-scenario": "math", "X-Reef-Parent": " call-1 ", "x-reef-tag-trial": "t"}
+    parsed = parse_request_headers(headers, RequestType.INFERENCE)
+    assert parsed.parent == "call-1"
+    recorded = with_request_tags({"messages": [], "metadata": {"user": "u"}}, parsed)
+    assert recorded["metadata"] == {"user": "u", "tags": {"trial": "t"}, "parent": "call-1"}
+    # A report keeps neither: both are context about a served call.
+    report = parse_request_headers(headers, RequestType.REPORT)
+    assert with_request_tags({"score": 1.0}, report) == {"score": 1.0}
+    # An empty header names nothing.
+    assert (
+        parse_request_headers({"x-reef-scenario": "math", "x-reef-parent": " "}, RequestType.INFERENCE).parent is None
+    )
