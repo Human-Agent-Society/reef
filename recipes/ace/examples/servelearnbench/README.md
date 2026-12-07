@@ -17,9 +17,9 @@ deterministic. Pitch needs a separately configured judge and is not included.
 | Forward streaming calls and collect receipts | `reef.harness.capture.CaptureProxy` |
 | Preserve native provider requests and streamed responses | Reef's external-provider HTTP integration |
 | Report, source-tree reads and manual training requests | `reef_client.ReefClient` and existing HTTP routes |
-| Convert a final receipt and score into one complete trajectory | `TraceSamples` / `ReportSamples` |
+| Convert a final receipt and score into one complete trajectory | `ReportSamples` |
 | Select the report's exact sample for a request | `TraceJobData` |
-| Schedule steps, persist method state, validate and publish rules | `HarnessEvolutionRecipe` / harness backend |
+| Schedule steps, persist method state, validate and publish rules | `recipes.ace.recipe:ACERecipe` / harness backend |
 | Reflection, curation and playbook updates | `recipes.ace:ACE` |
 | Local process ownership, deadlines and shutdown on Volt | `reef.execution.processes.ProcessScope` |
 
@@ -27,6 +27,19 @@ deterministic. Pitch needs a separately configured judge and is not included.
 `ACE.run` directly, copy the method's state, rebuild an agent loop, or implement
 a second training scheduler. The `pi` setting chooses the source-tree validation
 contract; the actor is ServeLearnBench and no pi task is executed.
+
+The example has two configuration files:
+
+- [serve.yaml](serve.yaml) is the deployment file that `reef serve` reads. It
+  holds no recipe. Its `harness` section sets the `pi` adapter and the state
+  directory.
+- [recipe.yaml](recipe.yaml) is the recipe file. It selects `ACERecipe`, sets
+  `training_mode: manual` and limits a step to two model calls. It sets no seed,
+  so each comparison starts from empty rules.
+
+`run.py` mounts the recipe file on each scenario that it creates, as
+[`reef scenario mount`](../../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)
+does.
 
 Reef's current [native vLLM integration](../../../../reef/inference/vllm/__init__.py)
 buffers a turn before returning stream frames. This benchmark instead uses the
@@ -73,7 +86,9 @@ whereas Reef persists them already.
 The launcher starts Reef on loopback port 8900, waits for readiness and stops it
 on exit. All children use `.venv`'s interpreter. Set `REEF_WORK` to an absolute
 path to change its local record/artifact directory. To use a service already
-running with this YAML, invoke `run.py` with `--reef-url` instead. Keep the work
+running with this deployment file, invoke `run.py` with `--reef-url` instead.
+`run.py` mounts the recipe, so the service must accept the service token in
+`REEF_TOKEN`, or run without a token. Keep the work
 directory private: it contains model transcripts. Credentials are not written
 to the benchmark configuration.
 
@@ -160,7 +175,7 @@ Separate scenarios keep test records available for inspection without admitting
 them to the learner's samples.
 The driver does not read hidden answers, drift variables, grading details or future
 tasks into context or reflection. No extra graded replay is used for candidate
-selection; `evaluation.policy: none` publishes validated updates.
+selection; `ACERecipe`'s `none` evaluation policy publishes validated updates.
 
 All episodes in a serving block read the same published rules. After the block,
 updates consume its trajectories in order. Test episodes read the rules after

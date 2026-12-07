@@ -87,6 +87,12 @@ The November 29 compatibility checks use main
 `6d592bea6fd4d357a43d355f659009bf04dedb17`. They do not replace the recorded
 GPU measurement.
 
+On December 7 the example moved to the configuration layout of main
+`d34ec648c`: the deployment file holds no recipe, and `run.py` mounts
+`recipe.yaml` on each scenario. A local check ran one serving episode against
+a live Reef with a fake model endpoint, through report, sample, training
+request and published rules. No GPU run used this layout.
+
 One window, one stochastic run and a different model from the paper cannot
 support a general efficacy claim. Static YaRN and Reef's ACE deviations are
 also part of this setup. The remaining evaluation is the full ordered stream

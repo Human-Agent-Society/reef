@@ -19,14 +19,14 @@ from tests.support.harness_methods import QueueChat
 from tests.support.harness_service import harness_dispatcher
 from tests.support.samples_service import make_samples
 
-from recipes.ace import ACE, ACESettings
+from recipes.ace import ACE, ACERecipe, ACESettings
 from reef.api.app import create_app
 from reef.core.values import JsonValue
-from reef.evaluation.harness import EvaluationSettings
 from reef.harness.capture import CaptureProxy
-from reef.harness.tree import HarnessTree
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler, InferenceStream
-from reef.recipe.harness import EvolutionSettings, HarnessEvolutionRecipe
+from reef.recipe import load_recipe_config
+from reef.recipe.loading import build_recipe
+from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 pytest.importorskip("servelearnbench")
 
@@ -118,14 +118,17 @@ def test_serving_learns_once_and_test_stays_in_its_own_scenario(tmp_path: Path, 
         json.dumps({"key_insight": "Check the status.", "bullet_tags": []}),
         json.dumps({"operations": [{"type": "ADD", "section": "Strategies and insights", "content": lesson}]}),
     )
-    recipe = HarnessEvolutionRecipe(
-        evolution=EvolutionSettings(state_dir=str(tmp_path / "harness")),
-        evaluation=EvaluationSettings(policy="none"),
-        seed=HarnessTree({}),
+    # The recipe that run.py mounts: ACE from an empty seed, trained on request.
+    config = load_recipe_config(Path(__file__).parents[3] / "recipes/ace/examples/servelearnbench/recipe.yaml")
+    recipe = build_recipe(config["implementation"], {}, config=config)
+    assert isinstance(recipe, ACERecipe) and recipe.training_mode == "manual" and not recipe.seed.files
+    live = with_harness_component(
+        recipe,
+        ACE(ACESettings(model="reflection")),
+        score=None,
+        deployment=HarnessDeploymentSettings(state_dir=str(tmp_path / "harness")),
         models={"reflection": chat},
-        training_mode="manual",
     )
-    live = with_harness_component(recipe, ACE(ACESettings(model="reflection")), score=None)
     dispatcher = harness_dispatcher(tmp_path, recipe, live)
     scenario = dispatcher.get_or_create_scenario("benchmark")
     evaluation_scenario = dispatcher.get_or_create_scenario("benchmark-test")

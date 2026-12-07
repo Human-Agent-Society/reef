@@ -1,21 +1,14 @@
+# The deployment of the ServeLearnBench bridge. It holds no recipe: run.py mounts
+# recipe.yaml on each scenario that it creates.
 reef:
   host: 127.0.0.1
   port: 8900
   token: ${REEF_TOKEN}
   run-dir: ${REEF_WORK}/run
 
-recipe:
-  implementation: reef.recipe.harness:HarnessEvolutionRecipe
-  config:
-    training_mode: manual
-    evolution:
-      adapter: pi
-      method:
-        module: recipes.ace:ACE
-      state_dir: ${REEF_WORK}/harness
-      max_model_calls_per_step: 2
-      evaluation:
-        policy: none
+harness:
+  adapter: pi
+  state_dir: ${REEF_WORK}/harness
 
 inference:
   upstream-url: ${REEF_UPSTREAM_URL:?}

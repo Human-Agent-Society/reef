@@ -122,7 +122,7 @@ ace/
   examples/recipe.yaml   its ACE recipe, which a scenario mounts
   examples/seed/rules.md the first tree: base rules
   examples/servelearnbench/ native benchmark driver and finite Volt campaign
-  AUDIT.md              reproduction scope and component ownership
+  AUDIT.md               reproduction scope and component ownership
 ```
 
 The report, the samples and the jobs are Reef's shared classes of harness evolution, and the evaluation is

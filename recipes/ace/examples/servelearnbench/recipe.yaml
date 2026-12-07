@@ -1,0 +1,10 @@
+# The ACE recipe of the ServeLearnBench bridge. run.py mounts it on the serving
+# scenario and on the test scenario when it creates them.
+recipe:
+  implementation: recipes.ace.recipe:ACERecipe
+  config:
+    # run.py requests one training step for each serving episode.
+    training_mode: manual
+    evolution:
+      # No seed: the comparison starts from empty rules.
+      max_model_calls_per_step: 2
