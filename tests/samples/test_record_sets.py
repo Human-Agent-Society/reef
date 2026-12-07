@@ -8,13 +8,13 @@ from pathlib import Path
 
 import pytest
 from tests.support import records
+from tests.support.record_stages import EachRecordSamples
 from tests.support.trajectories import policy_trajectory
 
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import TaskSample
 from reef.core.plugins import NoSettings, PluginConfigError
 from reef.samples import (
-    InferenceRecordSamples,
     RecordSet,
     RecordSetUnit,
     ReportSamples,
@@ -47,7 +47,7 @@ class ManySetUnit(RecordSetUnit):
         return self.held
 
 
-class EachInference(InferenceRecordSamples):
+class EachInference(EachRecordSamples):
     """Each inference record as one set with one task sample."""
 
     @classmethod

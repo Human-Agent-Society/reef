@@ -442,7 +442,7 @@ def test_a_weight_stage_in_manual_trains_the_samples_that_a_request_names():
     context = PipelineContext("s", training_mode="manual")
     pipeline = TrainingPipeline(
         context,
-        samples=InferenceSamples(),
+        samples=InferenceSamples(context),
         jobs=WeightJobData(context, None, None),
     )
     pipeline.push(inference("a"))
@@ -486,7 +486,7 @@ def test_status_shows_how_far_a_partly_filled_batch_still_has_to_go():
     context = PipelineContext("s", training_mode="auto")
     pipeline = TrainingPipeline(
         context,
-        samples=InferenceSamples(),
+        samples=InferenceSamples(context),
         jobs=CountedJobData(context, 6, None),
     )
     assert pipeline.status() == {"ready_samples": 0, "buffer_size": 6}
@@ -511,7 +511,7 @@ def test_manual_status_and_listing_name_no_automatic_job_while_samples_wait():
             return JobData(data_id, samples)
 
     context = PipelineContext("s", training_mode="manual")
-    pipeline = TrainingPipeline(context, samples=InferenceSamples(), jobs=CountedJobData(context, 2, None))
+    pipeline = TrainingPipeline(context, samples=InferenceSamples(context), jobs=CountedJobData(context, 2, None))
     pipeline.push(inference("a"))
     pipeline.push(inference("b"))
     pipeline.advance()
@@ -535,7 +535,7 @@ def test_processor_uses_shared_data_and_one_batch_assembly_hook(records, build, 
     def trajectory_pipeline(context, job_samples=None):
         return TrainingPipeline(
             context,
-            samples=InferenceSamples(),
+            samples=InferenceSamples(context),
             jobs=TrajectoryJobData(context, None, job_samples),
         )
 
