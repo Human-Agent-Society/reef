@@ -511,7 +511,7 @@ def test_manual_status_and_listing_name_no_automatic_job_while_samples_wait():
             return JobData(data_id, samples)
 
     context = PipelineContext("s", training_mode="manual")
-    pipeline = TrainingPipeline(context, samples=InferenceSamples(), jobs=CountedJobData(context, 2, None))
+    pipeline = TrainingPipeline(context, samples=InferenceSamples(context), jobs=CountedJobData(context, 2, None))
     pipeline.push(inference("a"))
     pipeline.push(inference("b"))
     pipeline.advance()
