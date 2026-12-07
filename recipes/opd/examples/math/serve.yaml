@@ -47,7 +47,7 @@ training:
       max_storage_fraction: 0.8
       min_free_space: 100GB
       policy: latest
-    global_batch_size: 256             # run.py's prompts per step times samples per prompt; one batch, one step
+    global_batch_size: 256             # run.py checks it: global-batch-size of recipe.yaml, one batch, one step
   options:
     reef-checkpoint-max-storage: ${training.config.checkpoint_retention.max_storage}
     reef-checkpoint-max-storage-fraction: ${training.config.checkpoint_retention.max_storage_fraction}
@@ -61,9 +61,6 @@ training:
     save: ${training.config.checkpoint_dir}/megatron
     save-interval: 1
     save-hf: ${training.config.checkpoint_dir}/hf/{rollout_id}
-    num-rollout: '100000000'
-    rollout-batch-size: ${training.config.global_batch_size}
-    global-batch-size: ${training.config.global_batch_size}
     micro-batch-size: '1'
     actor-num-nodes: '1'
     actor-num-gpus-per-node: 2
@@ -72,8 +69,6 @@ training:
     pipeline-model-parallel-size: '1'
     context-parallel-size: '1'
     seq-length: 32768
-    rollout-max-response-len: 16384
-    rollout-max-context-len: 32768
     disable-bias-linear: true
     qk-layernorm: true
     group-query-attention: true
@@ -91,21 +86,9 @@ training:
     max-tokens-per-gpu: 32768
     log-probs-chunk-size: '512'
     ckpt-fully-parallel-save: true
-    attention-dropout: '0.0'
-    hidden-dropout: '0.0'
     attention-softmax-in-fp32: true
     accumulate-allreduce-grads-in-fp32: true
     attention-backend: flash
-    optimizer: adam
-    lr: 5e-5
-    lr-decay-style: constant
-    weight-decay: '0.0'
-    clip-grad: '1.0'
-    adam-beta1: '0.9'
-    adam-beta2: '0.95'
-    disable-compute-advantages-and-returns: true
-    n-samples-per-prompt: '1'
-    rollout-temperature: '1.0'
     megatron-lora-rank: 128
     megatron-lora-alpha: 128
     megatron-lora-dropout: '0'

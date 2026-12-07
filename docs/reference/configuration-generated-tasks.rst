@@ -74,7 +74,7 @@ configuration. Both configurations use underscore keys.
      - ``harbor`` (`Task jobs on Slime <configuration-training.rst#task-jobs-on-slime>`__)
    * - Rollouts per task
      - ``rollout.rollouts_per_task``, at least 2
-     - ``training.options.n-samples-per-prompt`` in the deployment file
+     - ``options.n-samples-per-prompt``
    * - Score a verifier timeout
      - ``rollout.verifier_timeout_reward``
      - ``harbor.verifier_timeout_reward``

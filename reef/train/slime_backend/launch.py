@@ -8,8 +8,9 @@ serving engines as files. Each job runs in a driver of its own, which Slime
 places. Slime's native options in ``training.options`` reach it unread,
 including those of the rollout engines that a task job's rollouts call
 (``rollout-num-gpus``, ``colocate``, ``sglang-*``); only their relative paths
-become absolute (``slime_options``). A distillation teacher runs as its own
-process.
+become absolute (``slime_options``). ``training.options`` refuses the training
+hyperparameters (``SLIME_JOB_OPTIONS``): each job's parameters carry them. A
+distillation teacher runs as its own process.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from reef.execution.processes import http_readiness_command
 from reef.train.component import TrainingBackendFacts, TrainingComponent, TrainingComponentFactory
 from reef.train.deployment import TrainingDeployment
 from reef.train.slime_backend.facts import SlimeFacts
+from reef.train.slime_backend.parameters import SLIME_JOB_OPTIONS
 
 
 def require_ray_roles(config: dict[str, Any], *roles: str, backend: str) -> None:
@@ -36,25 +38,6 @@ def require_ray_roles(config: dict[str, Any], *roles: str, backend: str) -> None
         execution.setdefault(role, "ray")
         if select_executor(role_executor_settings(config, role), role=role).settings.backend != "ray":
             raise DeployConfigError(f"automatic {backend} training requires execution.{role}.backend: ray")
-
-
-def global_batch_size(options: Mapping[str, Any]) -> int:
-    """Read ``--global-batch-size`` from normalized, resolved Slime ``options``: the samples in one training step.
-
-    The component cuts each job's data into optimizer steps of this size, so
-    the option must be explicit, even when Slime could derive it from
-    ``--num-steps-per-rollout``. The value is a
-    positive int or its decimal string.
-    """
-    value = options.get("global-batch-size")
-    if isinstance(value, str) and value.strip().isdigit():
-        value = int(value)
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise DeployConfigError(
-            f"training.options.global-batch-size must be a positive integer, the samples in one training step; "
-            f"got {value!r}"
-        )
-    return value
 
 
 OptionValue = bool | int | float | str | list["OptionValue"] | dict[str, "OptionValue"] | None
@@ -232,8 +215,12 @@ class SlimeDeployment(TrainingDeployment):
         require_ray_roles(config, "training", backend="Slime")
         options = normalize_native_options(settings["training_backend_options"])
         native_arguments(options)
-        # Refuse a missing batch size at deploy time; the Reef server reads it again, resolved.
-        global_batch_size(expand_option_references(config, {"global-batch-size": options.get("global-batch-size")}))
+        hyperparameters = sorted(options.keys() & SLIME_JOB_OPTIONS)
+        if hyperparameters:
+            raise DeployConfigError(
+                f"training.options sets the training hyperparameters {', '.join(hyperparameters)}: set them in the "
+                "recipe file's job-parameters.options, which each job carries"
+            )
         if options.get("use-rollout-routing-replay"):
             raise DeployConfigError(
                 "training.options.use-rollout-routing-replay needs each rollout's routed experts, "
@@ -263,9 +250,9 @@ class SlimeDeployment(TrainingDeployment):
         family of the job's objective.
 
         The config names no algorithm: the component resolves each job's objective by a built-in name or as a
-        reference. The Slime options are ``training.options``. The config holds no options of an algorithm: each
-        job's parameters give them (``SlimeJobParameters.algorithm_options``). A job's driver sets ``loss-type`` to
-        the family's unless ``training.options`` sets it.
+        reference. The Slime options are ``training.options``. The config holds no training hyperparameters and no
+        options of an algorithm: each job's parameters give them (``SlimeJobParameters.options`` and
+        ``algorithm_options``). A job's driver sets ``loss-type`` to the family's unless the job's options set it.
         """
         return {
             "type": self.component_type,

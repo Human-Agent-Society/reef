@@ -3,8 +3,33 @@
 #   reef scenario mount tttd-erdos-min-overlap recipes/tttd/examples/tttd/recipe.yaml --token reef-local
 recipe:
   implementation: recipes.tttd.recipe:TTTDRecipe
+  config:
+    job-parameters:
+      # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+      options:
+        num-rollout: "1"
+        # The grid of samples below: groups-per-step and rollouts-per-group.
+        rollout-batch-size: "8"
+        n-samples-per-prompt: "64"
+        global-batch-size: "512"
+        optimizer: "adam"
+        lr: "4e-5"
+        lr-decay-style: "constant"
+        override-opt-param-scheduler: true
+        weight-decay: "0"
+        adam-beta1: "0.9"
+        adam-beta2: "0.95"
+        adam-eps: "1e-8"
+        clip-grad: "0"
+        kl-coef: "0.1"
+        entropy-coef: "0"
+        rollout-temperature: "1"
+        rollout-max-response-len: "30000"
+        rollout-max-context-len: "30000"
+        attention-dropout: "0"
+        hidden-dropout: "0"
   # The step grid. The job stage reads it from here, and so does harness/harbor_agent.py, so the harness and the
-  # stack cannot disagree about the step. serve.yaml's global-batch-size is its product.
+  # stack cannot disagree about the step. global-batch-size above is its product.
   samples:
     groups-per-step: 8
     rollouts-per-group: 64

@@ -62,19 +62,35 @@ the recipe file on the scenario ``demo``:
    reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
 
 ``reef scenario mount`` sends the token of ``$REEF_TOKEN``. The mount creates the scenario and stores the recipe.
-This is the recipe file (`recipe.yaml <../../recipes/minimal/examples/slime/recipe.yaml>`__). Its last comment names
-``training.config.global_batch_size``, a key of ``serve.yaml``: on Slime it is also 4, so one job of four runs is one
-optimizer step.
+This is the recipe file (`recipe.yaml <../../recipes/minimal/examples/slime/recipe.yaml>`__). Its
+``job-parameters.options`` are Slime's training hyperparameters of each job. ``global-batch-size`` and
+``job-samples`` are both 4, so one job of four runs is one optimizer step.
 
 .. code:: yaml
 
    recipe:
      implementation: recipes.minimal.recipe:MinimalRecipe
+     config:
+       job-parameters:
+         # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+         options:
+           num-rollout: 100000000
+           rollout-batch-size: 4
+           global-batch-size: 4
+           n-samples-per-prompt: 1
+           rollout-max-response-len: 256
+           optimizer: adam
+           lr: 1e-5
+           lr-decay-style: constant
+           weight-decay: 0.0
+           clip-grad: 1.0
+           # The sft loss reads no advantages: Slime's advantage pass stays off.
+           disable-compute-advantages-and-returns: true
      samples:
        # A run trains when its check scores it 1 or more.
        min-score: 1.0
      jobs:
-       # A job starts when four runs that passed wait: one optimizer step, training.config.global_batch_size.
+       # A job starts when four runs that passed wait: one optimizer step of global-batch-size above.
        job-samples: 4
 
 ``implementation`` names the recipe class as ``<module>:<class>``. Reef checks the recipe before it stores it, and
@@ -322,7 +338,7 @@ Common tasks
      - ``GET /reef/status``: the scenario's ``pipeline`` gives ``ready_samples`` and ``job_samples``. A report that the
        recipe skipped made no sample
    * - Change the size of a job
-     - Edit ``recipe.jobs.job-samples`` and mount again. On Slime, match ``global_batch_size``
+     - Edit ``recipe.jobs.job-samples`` and mount again. On Slime, match ``global-batch-size`` in the same file
    * - Train only when you ask
      - ``{"training_mode": "manual"}`` in `POST .../update
        <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__, then

@@ -9,7 +9,7 @@ test. This driver is the paper's shape at the two-node budget of serve-30b.yaml:
 keeps ``IN_FLIGHT`` requests open at all times, each on a problem drawn from a
 training pool, grades each completion with the same strict rule the Harbor
 verifier uses, and reports the score against that rollout's receipt. Reef
-trains whenever ``training.config.global_batch_size`` reports have accumulated.
+trains whenever the recipe file's ``job-samples`` reports have accumulated.
 
 Problems come from a JSONL file with ``problem_idx``, ``problem`` and ``gold``
 columns (``export_problems.py`` writes it from the Hugging Face dump). The

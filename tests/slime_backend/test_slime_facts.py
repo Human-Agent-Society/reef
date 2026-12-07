@@ -32,7 +32,7 @@ LORA_PARSED = {
 
 def component_config(tmp_path: Path, options: dict) -> dict:
     """The component config of a Slime deployment whose training options add ``options``."""
-    config = deployment_config(tmp_path, training={"options": {"global-batch-size": 4, "lr": 1e-6, **options}})
+    config = deployment_config(tmp_path, training={"options": {"micro-batch-size": 1, **options}})
     return SlimeDeployment().component_config(settings_of(config))
 
 

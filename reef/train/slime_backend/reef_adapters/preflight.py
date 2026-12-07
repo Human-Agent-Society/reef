@@ -140,7 +140,7 @@ def validate_advantage_computation(args: SlimeArguments, spec: SlimeAlgorithm | 
         if any(resolve_loss_family(name).allows_slime_advantage_computation for name in BUILTIN_LOSS_FAMILIES):
             return
     raise ValueError(
-        "Reef supplies training signals externally; pass --disable-compute-advantages-and-returns in training.options"
+        "Reef supplies training signals externally; set disable-compute-advantages-and-returns in the job's options"
     )
 
 

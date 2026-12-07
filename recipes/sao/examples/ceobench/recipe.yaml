@@ -4,8 +4,38 @@
 #     /workspace/Reef/recipes/sao/examples/ceobench/recipe.yaml --url http://127.0.0.1:28900
 recipe:
   implementation: recipes.sao.recipe:SAORecipe
+  config:
+    job-parameters:
+      # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+      options:
+        num-rollout: "100000000"
+        rollout-batch-size: "8"
+        global-batch-size: "8"
+        rollout-max-response-len: "16384"
+        rollout-max-context-len: "131072"
+        attention-dropout: "0.0"
+        hidden-dropout: "0.0"
+        optimizer: "adam"
+        # Adapter learning rates: ten times the paper's full-parameter values,
+        # keeping its 5:1 critic-to-policy ratio.
+        lr: "1e-5"
+        lr-decay-style: "constant"
+        eps-clip: "0.3"
+        eps-clip-high: "5.0"
+        critic-steps-per-actor: "2"
+        critic-lr: "5e-5"
+        # Two commits of critic-only training, not the paper's ten: the value
+        # model starts from --critic-init in serve.yaml (an earlier rollout's
+        # critic, see run.sh) and ten warm-up commits would spend the growth
+        # weeks of a single-rollout run on the critic alone.
+        num-critic-only-steps: "2"
+        gamma: "1.0"
+        lambd: "1.0"
+        entropy-coef: "0.0"
+        n-samples-per-prompt: "1"
+        rollout-temperature: "1.0"
   jobs:
-    # The fewest samples of one job: one optimizer step of Slime's global batch, training.config.global_batch_size.
+    # The fewest samples of one job: one optimizer step of global-batch-size above.
     job-samples: 8
   algorithm:
     # How many artifacts a rollout can lag behind the served one and still train.

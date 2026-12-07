@@ -57,14 +57,11 @@ Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configu
 - `recipe.samples`: the judge's limits and `session-ttl-s`
   ([`OpenClawRLJudgingSettings`](samples.py)).
 - `recipe.jobs.job-samples`: set it to Slime's `global-batch-size`.
+- `recipe.config.job-parameters.options`: Slime's training hyperparameters of each job. `global-batch-size` is the
+  turns of one optimizer step (16 in the example).
 - `recipe.jobs.prm-record-file`: a JSON line of the judged turns for each job.
 - `recipe.algorithm`: the options of [`slime/algorithm.py`](slime/algorithm.py), each the Slime flag
   `openclawrl-<name>`. Serving and training use one chat template.
-
-Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
-
-- `training.options.global-batch-size`: the turns of one optimizer step. The example sets it from
-  `training.config.global_batch_size`.
 
 A turn trains when the judge scores it +1 or -1 or accepts a hint. The
 [settings reference](../../docs/reference/configuration-settings.rst) describes the other keys.

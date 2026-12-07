@@ -658,7 +658,7 @@ class ServiceSettings:
         metadata=config_metadata(
             (
                 "Workload variables that the file's other values reference, such as "
-                "${training.config.global_batch_size}. Reef passes none of them to the training "
+                "${training.config.checkpoint_dir}. Reef passes none of them to the training "
                 "backend."
             ),
             path=("training",),

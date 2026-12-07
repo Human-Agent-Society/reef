@@ -18,17 +18,23 @@ The deployment file, ``serve.yaml``, trains with Slime:
 
    training:
      backend: slime
-     options:
-       global-batch-size: 64
-       disable-compute-advantages-and-returns: true
 
-The recipe file, ``recipe.yaml``, selects SFT. Mount it with ``reef scenario mount my-agent recipe.yaml``
+The recipe file, ``recipe.yaml``, selects SFT and sets Slime's training hyperparameters of each job
+(`Set Slime's options <../../reference/configuration-training.rst#set-slime-s-options>`__). Mount it with
+``reef scenario mount my-agent recipe.yaml``
 (`Mount a recipe on a scenario <../../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__):
 
 .. code:: yaml
 
    recipe:
      implementation: reef.recipe.sft:SFTRecipe
+     config:
+       job-parameters:
+         options:
+           global-batch-size: 64
+           rollout-batch-size: 64
+           num-rollout: 100000000
+           disable-compute-advantages-and-returns: true
      samples:
        target: response
        max-tokens: 8192

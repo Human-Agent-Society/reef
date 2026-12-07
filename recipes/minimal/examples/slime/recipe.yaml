@@ -2,9 +2,25 @@
 #   reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
 recipe:
   implementation: recipes.minimal.recipe:MinimalRecipe
+  config:
+    job-parameters:
+      # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+      options:
+        num-rollout: 100000000
+        rollout-batch-size: 4
+        global-batch-size: 4
+        n-samples-per-prompt: 1
+        rollout-max-response-len: 256
+        optimizer: adam
+        lr: 1e-5
+        lr-decay-style: constant
+        weight-decay: 0.0
+        clip-grad: 1.0
+        # The sft loss reads no advantages: Slime's advantage pass stays off.
+        disable-compute-advantages-and-returns: true
   samples:
     # A run trains when its check scores it 1 or more.
     min-score: 1.0
   jobs:
-    # A job starts when four runs that passed wait: one optimizer step, training.config.global_batch_size.
+    # A job starts when four runs that passed wait: one optimizer step of global-batch-size above.
     job-samples: 4

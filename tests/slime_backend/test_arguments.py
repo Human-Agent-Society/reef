@@ -376,3 +376,35 @@ def test_slime_parses_tensor_parallel_arguments_without_the_workers_cuda_variabl
 def test_fixed_batching_requires_a_positive_microbatch_size(size) -> None:
     with pytest.raises(ValueError, match="Fixed batching needs a positive micro_batch_size"):
         SlimeArguments(use_dynamic_batch_size=False, micro_batch_size=size)
+
+
+@pytest.mark.unit
+def test_slimes_refusal_of_the_arguments_is_a_value_error_with_its_message(monkeypatch, capsys) -> None:
+    from reef.train.slime_backend.reef_adapters import slime_arguments, startup
+    from reef.train.slime_backend.reef_adapters.megatron import hf_arguments
+
+    def refuse_with(failure: BaseException):
+        def parse_args(add_custom_arguments):
+            parser = argparse.ArgumentParser(prog="slime")
+            parser.add_argument("--rollout-batch-size", type=int, required=True)
+            if isinstance(failure, SystemExit):
+                parser.parse_args(sys.argv[1:])
+            raise failure
+
+        return parse_args
+
+    monkeypatch.setattr(hf_arguments, "add_hf_architecture_arguments", lambda arguments: list(arguments))
+    monkeypatch.setattr(slime_arguments, "finalize_reef_slime_args", lambda args, arguments: None)
+    argv = list(sys.argv)
+    # The Reef server parses each job's arguments: a missing required flag must not exit the server.
+    monkeypatch.setitem(sys.modules, "slime.utils.arguments", SimpleNamespace(parse_args=refuse_with(SystemExit(2))))
+    with pytest.raises(ValueError, match=r"Slime's parser refused the arguments: .*--rollout-batch-size"):
+        startup.parse_slime_args(["--num-rollout=1"])
+    assert sys.argv == argv
+    # The parser's own message still reaches stderr.
+    assert "--rollout-batch-size" in capsys.readouterr().err
+    assertion = AssertionError("please set --num-rollout or --num-epoch")
+    monkeypatch.setitem(sys.modules, "slime.utils.arguments", SimpleNamespace(parse_args=refuse_with(assertion)))
+    with pytest.raises(ValueError, match=r"Slime refused the arguments: please set --num-rollout"):
+        startup.parse_slime_args(["--rollout-batch-size=1"])
+    assert sys.argv == argv

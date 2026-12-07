@@ -25,6 +25,74 @@ def harbor_settings(parameters: Mapping[str, Any]) -> HarborSettings:
     return HarborSettings(**value)
 
 
+#: The Slime flags that a job's ``options`` set: the training hyperparameters. The deployment's ``training.options``
+#: refuses them (``SlimeDeployment.prepare``), so each has one source. Every other flag stays in the deployment: it
+#: sizes or places the workers and the rollout engines, which outlive one job.
+SLIME_JOB_OPTIONS = frozenset(
+    {
+        # Batches and iterations.
+        "global-batch-size",
+        "rollout-batch-size",
+        "over-sampling-batch-size",
+        "n-samples-per-prompt",
+        "num-rollout",
+        "num-epoch",
+        "num-steps-per-rollout",
+        # Optimizer and learning rate.
+        "optimizer",
+        "lr",
+        "min-lr",
+        "lr-decay-style",
+        "lr-decay-iters",
+        "lr-warmup-iters",
+        "lr-warmup-fraction",
+        "lr-warmup-init",
+        "override-opt-param-scheduler",
+        "adam-beta1",
+        "adam-beta2",
+        "adam-eps",
+        "weight-decay",
+        "clip-grad",
+        "attention-dropout",
+        "hidden-dropout",
+        # Loss and advantages.
+        "loss-type",
+        "advantage-estimator",
+        "pg-loss-type",
+        "eps-clip",
+        "eps-clip-high",
+        "eps-clip-c",
+        "kl-coef",
+        "use-kl-loss",
+        "kl-loss-coef",
+        "kl-loss-type",
+        "entropy-coef",
+        "gamma",
+        "lambd",
+        "use-tis",
+        "tis-clip",
+        "tis-clip-low",
+        "disable-compute-advantages-and-returns",
+        "disable-grpo-std-normalization",
+        "disable-rewards-normalization",
+        "calculate-per-token-loss",
+        "use-score-centering",
+        "score-centering",
+        "score-centering-top-k",
+        "score-centering-min-tail-mass",
+        "critic-lr",
+        "critic-steps-per-actor",
+        "num-critic-only-steps",
+        # Rollout sampling.
+        "rollout-temperature",
+        "rollout-top-p",
+        "rollout-top-k",
+        "rollout-max-response-len",
+        "rollout-max-context-len",
+    }
+)
+
+
 @dataclass(frozen=True)
 class SlimeJobParameters:
     """The parameters of one Slime job.
@@ -37,9 +105,11 @@ class SlimeJobParameters:
     Harbor rollouts of a task job's tasks, or is None. It reads nothing of ``objective``, which says only how the
     samples train. ``load_optimizer_state`` says whether the workers load the optimizer state of the checkpoint that
     the job continues: True loads it (the checkpoint must hold it), False starts Adam again, and None loads it when
-    the checkpoint holds it (``check_start_checkpoint``). ``algorithm_options`` maps each option name of the
+    the checkpoint holds it (``check_start_checkpoint``). ``options`` maps each Slime flag of ``SLIME_JOB_OPTIONS``,
+    without its leading ``--``, to a string, a number or a boolean: the job's training hyperparameters, which the
+    job's driver adds to the deployment's flags (``job_arguments``). ``algorithm_options`` maps each option name of the
     objective's algorithm, without the loss family's prefix, to a string, a number or a boolean; the job's driver
-    gives each one to the workers as the flag ``--<loss_family>-<name>`` (``job_family_arguments``). Purpose:
+    gives each one to the workers as the flag ``--<loss_family>-<name>`` (``job_slime_arguments``). Purpose:
     ``from_parameters`` makes it from a job's parameters; ``SlimeJobs.job_parameters`` checks the objective, and
     ``SlimeJobs.check_job``, ``start_slime_runner`` and ``SlimeJobRunner.run`` read it.
     """
@@ -52,8 +122,19 @@ class SlimeJobParameters:
     harbor: HarborSettings | None
     load_optimizer_state: bool | None = None
     algorithm_options: Mapping[str, object] = field(default_factory=dict)
+    options: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.options, Mapping) or not all(
+            isinstance(value, str | int | float | bool) for value in self.options.values()
+        ):
+            raise ValueError("options must map Slime flag names to strings, numbers or booleans")
+        others = sorted(set(self.options) - SLIME_JOB_OPTIONS)
+        if others:
+            raise ValueError(
+                f"a job's options set only training hyperparameters; set {', '.join(others)} in the deployment's "
+                "training.options"
+            )
         options = self.algorithm_options
         if not isinstance(options, Mapping) or not all(
             isinstance(name, str) and name and isinstance(value, str | int | float | bool)
@@ -87,6 +168,7 @@ class SlimeJobParameters:
             harbor_settings(parameters) if "harbor" in parameters else None,
             parameters.get("load_optimizer_state"),
             parameters.get("algorithm_options", {}),
+            parameters.get("options", {}),
         )
 
 
@@ -165,6 +247,15 @@ def slime_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
                 "becomes the Slime flag --<loss_family>-<name>."
             ),
             "propertyNames": {"minLength": 1},
+            "additionalProperties": {"type": ["string", "number", "boolean"]},
+        },
+        "options": {
+            "type": "object",
+            "description": (
+                "The job's training hyperparameters: Slime flags without their leading --, such as "
+                "global-batch-size and lr. The deployment's training.options sets every other flag."
+            ),
+            "propertyNames": {"enum": sorted(SLIME_JOB_OPTIONS)},
             "additionalProperties": {"type": ["string", "number", "boolean"]},
         },
         "load_optimizer_state": {

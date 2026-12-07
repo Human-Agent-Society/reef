@@ -57,6 +57,7 @@ from reef.train.slime_backend.component import (
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
+from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters import startup
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import TrainingBatchProcessor, check_step_counts, rank_step_counts
@@ -1342,12 +1343,12 @@ def first_job(tmp_path: Path, rollout_id: int | None = None, objective: str = "s
 
 
 def settings(*arguments: str, **changes: Any) -> SlimeSettings:
-    """The deployment's Slime settings, with ``arguments`` after the retention options and ``--lr``."""
+    """The deployment's Slime settings, with ``arguments`` after the retention options and ``--seq-length``."""
     return SlimeSettings(
         arguments=(
             "--reef-checkpoint-policy=best_reward",
             "--reef-checkpoint-max-storage=100GiB",
-            "--lr=1e-06",
+            "--seq-length=4096",
             *arguments,
         ),
         execution={"execution": {"training": "ray"}},
@@ -1437,7 +1438,7 @@ def test_the_component_starts_its_workers_on_the_training_gpus_without_rollout_e
     component = start_slime_runner(settings(), *first_job(tmp_path))
     try:
         # Reef's retention options never reach Slime's parser.
-        assert build_calls["arguments"] == ["--lr=1e-06"]
+        assert build_calls["arguments"] == ["--seq-length=4096"]
         assert build_calls["retention"] == RetentionSettings(policy="best_reward", max_storage_bytes=100 * 1024**3)
         assert build_calls["resources"] == {
             "ray_address": "ray://head:10001",
@@ -1629,11 +1630,22 @@ def test_a_driver_gives_the_algorithms_options_the_prefix_of_the_jobs_family(tmp
         True,
     )
     # Reef's retention options and the family's flags never reach Slime's parser.
-    assert build_calls["arguments"] == ["--lr=1e-06"]
+    assert build_calls["arguments"] == ["--seq-length=4096"]
 
 
 @pytest.mark.unit
-def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_family(monkeypatch) -> None:
+def test_a_driver_parses_the_jobs_options_after_the_deployments_arguments(tmp_path, build_calls) -> None:
+    job, directory = first_job(tmp_path, objective=REWARD_OBJECTIVE)
+    job = replace(job, parameters={**job.parameters, "options": {"global-batch-size": 8, "lr": "1e-05"}})
+    start_slime_runner(settings(), job, directory).close()
+    assert build_calls["arguments"] == ["--seq-length=4096", "--global-batch-size=8", "--lr=1e-05"]
+    # The deployment's arguments and the job's options set each flag once.
+    with pytest.raises(ValueError, match=r"the job's options and training\.options both set lr"):
+        start_slime_runner(settings("--lr=1e-06"), job, directory)
+
+
+@pytest.mark.unit
+def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_family(monkeypatch, build_calls) -> None:
     received: list[tuple[str, list[str]]] = []
 
     def apply(args, family, arguments):
@@ -1643,8 +1655,13 @@ def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_famil
     monkeypatch.setattr(slime_component, "loss_family_arguments", apply)
     teacher = {"teacher-url": "http://teacher:30001", "teacher-model-path": "/models/teacher", "teacher-timeout": 60.0}
     opd = resolve_loss_family(SLIME_ALGORITHMS["opd"])
-    deployment_args = SlimeArguments()
-    slime_component.job_family_arguments(settings(teacher_options=teacher), deployment_args, opd, {})
+
+    def opd_parameters(**algorithm_options: object) -> SlimeJobParameters:
+        return SlimeJobParameters.from_parameters(
+            {"objective": SLIME_ALGORITHMS["opd"], "algorithm_options": algorithm_options}
+        )
+
+    slime_component.job_slime_arguments(settings(teacher_options=teacher), opd, opd_parameters())
     [(family, arguments)] = received
     assert family is opd
     assert arguments[-3:] == [
@@ -1654,13 +1671,13 @@ def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_famil
     ]
     # The teacher section replaces the family's own teacher options.
     with pytest.raises(ValueError, match=r"remove them from training\.options"):
-        slime_component.job_family_arguments(
-            settings("--opd-teacher-checkpoint=/models/other", teacher_options=teacher), deployment_args, opd, {}
+        slime_component.job_slime_arguments(
+            settings("--opd-teacher-checkpoint=/models/other", teacher_options=teacher), opd, opd_parameters()
         )
     # The teacher section also replaces the job's own teacher options.
     with pytest.raises(ValueError, match=r"remove them from the job's algorithm_options"):
-        slime_component.job_family_arguments(
-            settings(teacher_options=teacher), deployment_args, opd, {"teacher-checkpoint": "/models/other"}
+        slime_component.job_slime_arguments(
+            settings(teacher_options=teacher), opd, opd_parameters(**{"teacher-checkpoint": "/models/other"})
         )
 
 
@@ -1695,6 +1712,36 @@ def test_a_job_whose_family_needs_the_critic_is_refused_when_the_deployment_star
     component = checked_component(tmp_path, settings())
     try:
         component.check_job(sao)
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_the_component_checks_each_job_with_the_jobs_own_options(tmp_path, build_calls) -> None:
+    component = checked_component(tmp_path, settings())
+    try:
+        # The startup parse holds stand-ins for the flags that Slime requires and each job sets.
+        assert build_calls["arguments"][:2] == list(slime_component.STARTUP_JOB_ARGUMENTS)
+        job = TrainingJob(
+            "job-0",
+            "slime",
+            component.base_start,
+            job_data_ref(batch_for(0)),
+            {**parameters("sft"), "options": {"global-batch-size": 2, "num-rollout": 10}},
+            scenario="s",
+        )
+        component.check_job(job)
+        assert build_calls["arguments"][-3:] == ["--rollout-num-gpus=0", "--global-batch-size=2", "--num-rollout=10"]
+        assert "--rollout-batch-size=1" not in build_calls["arguments"]
+        # A job whose options Slime refuses fails its check, before a driver starts.
+
+        def refuse(arguments):
+            raise ValueError("Slime's parser refused the arguments: --rollout-batch-size is required")
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(startup, "parse_slime_args", refuse)
+            with pytest.raises(ValueError, match="--rollout-batch-size is required"):
+                component.check_job(replace(job, parameters={**job.parameters, "options": {"lr": "1e-5"}}))
     finally:
         component.close()
 

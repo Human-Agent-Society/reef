@@ -25,7 +25,6 @@ training:
   timeout-s: 7200
   config:
     num_gpus: 2
-    steps: 4
     max_new_tokens: 8192
     checkpoint_dir: ${CORAL_TTT_STATE_DIR}/checkpoints
     checkpoint_retention:
@@ -43,11 +42,6 @@ training:
     reef-checkpoint-max-storage-fraction: "${training.config.checkpoint_retention.max_storage_fraction}"
     reef-checkpoint-min-free-space-fraction: "${training.config.checkpoint_retention.min_free_space_fraction}"
     reef-checkpoint-policy: "${training.config.checkpoint_retention.policy}"
-    num-rollout: "${training.config.steps}"
-    rollout-batch-size: "2"
-    # The group-size of recipe.yaml.
-    n-samples-per-prompt: "2"
-    global-batch-size: "4"
     actor-num-gpus-per-node: "${training.config.num_gpus}"
     num-gpus-per-node: "4"
     megatron-lora-rank: "32"
@@ -55,12 +49,6 @@ training:
     megatron-lora-target-modules:
       - linear_qkv
       - linear_proj
-    optimizer: "adam"
-    lr: "4e-5"
-    lr-decay-style: "constant"
-    kl-coef: "0.1"
-    rollout-temperature: "1"
-    rollout-max-response-len: "4096"
     seq-length: "16384"
     max-tokens-per-gpu: "16384"
     log-probs-chunk-size: "512"

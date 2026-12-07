@@ -4,11 +4,35 @@
 #     --url http://127.0.0.1:28902
 recipe:
   implementation: recipes.sdft.recipe:SDFTRecipe
+  config:
+    job-parameters:
+      # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+      options:
+        num-rollout: "100000000"
+        rollout-batch-size: "32"
+        global-batch-size: "32"  # MUST equal the stage's SDFT_PROMPTS_PER_STEP and job-samples below
+        rollout-max-response-len: "2048"
+        rollout-max-context-len: "8192"
+        attention-dropout: "0.0"
+        hidden-dropout: "0.0"
+        # The reference's Figure 3 optimizer: TRL's AdamW (no weight decay) at
+        # 1e-5, cosine decay over the stage's steps after 10 warmup steps, clip 1.
+        optimizer: "adam"
+        lr: "1e-5"
+        lr-decay-style: "cosine"
+        lr-warmup-iters: "10"
+        lr-decay-iters: "${SDFT_LR_DECAY_ITERS}"
+        weight-decay: "0.0"
+        clip-grad: "1.0"
+        # Slime's own advantage and old-log-prob pass stays off for the sdft loss.
+        disable-compute-advantages-and-returns: true
+        n-samples-per-prompt: "1"
+        rollout-temperature: "1.0"
   # The teacher's window. The stage is on-policy: a sample of an artifact that no longer serves does not train.
   samples:
     max-teacher-tokens: 8192         # the trainer's seq-length; a longer teacher sequence does not train
   jobs:
-    # The fewest samples of one job: one optimizer step of Slime's global batch, training.config.global_batch_size.
+    # The fewest samples of one job: one optimizer step of global-batch-size above.
     job-samples: 32
   # The sdft algorithm: the backend's distillation loss over the self-teacher's whole distributions.
   algorithm:

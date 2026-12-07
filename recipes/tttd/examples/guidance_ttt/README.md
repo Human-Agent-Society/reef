@@ -48,14 +48,17 @@ guidance receipt reaches Reef, which trains with the [TTT-Discover recipe](../..
    For GLM-5.2, set `GUIDANCE_EXECUTOR=openrouter` and give `OPENROUTER_API_KEY` through your environment. The
    script reads the key only for executor requests. Do not put its value in configuration or source files.
 
-`serve.yaml` runs one update with two groups of four rollouts on four GPUs, and `run.sh` uses Qwen3-8B. `run.sh`
-selects GPUs `0,1,2,3` unless `CUDA_VISIBLE_DEVICES` is set: two for the LoRA actor and two for the serving engines.
+`serve.yaml` and `recipe.yaml` run one update with two groups of four rollouts on four GPUs, and `run.sh` uses
+Qwen3-8B. `run.sh` selects GPUs `0,1,2,3` unless `CUDA_VISIBLE_DEVICES` is set: two for the LoRA actor and two for the
+serving engines.
 
 ### Change the run
 
 - **Grid.** The grid is `recipe.samples` in `recipe.yaml`. `run.sh` mounts that file on the task's scenario, and the
   harness reads the grid there.
-- **Paper budget.** Set the grid to 8 by 16, `global-batch-size` to 128, and `steps` to 30.
+- **Paper budget.** Set the grid to 8 by 16. Under `recipe.config.job-parameters.options` in `recipe.yaml`, set
+  `rollout-batch-size` to 8, `n-samples-per-prompt` to 16, `global-batch-size` to 128 and `num-rollout` to 30. The
+  harness reads the step count from `num-rollout`.
 - **Paper model.** Set `GUIDANCE_MODEL=Qwen/Qwen3-14B` for the paper's AHC058 and TriMul configurations, and size the
   GPU allocation for that model.
 - **Executor output.** Set `GUIDANCE_EXECUTOR_MAX_TOKENS=16384` to limit each executor response during a smoke run.

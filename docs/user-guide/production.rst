@@ -284,7 +284,9 @@ Slime trains on your own GPUs. Give it the GPUs that inference does not use:
      options:
        actor-num-gpus-per-node: 4  # the training GPUs, apart from the serving GPUs
        num-gpus-per-node: 8
-       global-batch-size: 32
+
+The deployment file sets only where Slime trains. Each scenario's recipe file sets how its jobs train: the batch
+size, the optimizer and the loss (`Set Slime's options <../reference/configuration-training.rst#set-slime-s-options>`__).
 
 Slime trains on a Ray cluster: the one that Reef starts on this host, or yours at ``training.ray-address``. It trains
 one scenario for each deployment, and every weight recipe that ships trains on it. Tinker trains only ``sft`` and

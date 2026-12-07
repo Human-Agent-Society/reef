@@ -940,10 +940,12 @@ def test_opd_example_trains_an_adapter_against_the_teacher_engine(monkeypatch, c
     assert args.teacher_num_gpus == 2
     flags = native_arguments(config["reef"]["training_backend_options"])
     # The campaign's scenario mounts the recipe file beside the deployment file.
-    mounted = mounted_recipe_settings(recipe_object((deploy.PROJECT_ROOT / config_path).with_name("recipe.yaml")))
+    recipe = recipe_object((deploy.PROJECT_ROOT / config_path).with_name("recipe.yaml"))
+    mounted = mounted_recipe_settings(recipe)
     assert mounted.recipe == "recipes.opd.recipe:OPDRecipe"
     objective = mounted.algorithm_options
     assert (objective["teacher"], objective["top-k"]) == ("separate", "1")
     assert "teacher-checkpoint" not in objective
-    assert "--rollout-temperature=1.0" in flags
+    # Each job carries the training hyperparameters; the deployment sets the adapter.
+    assert native_arguments(recipe["config"]["job-parameters"]["options"]).count("--rollout-temperature=1.0") == 1
     assert "--megatron-lora-rank=128" in flags

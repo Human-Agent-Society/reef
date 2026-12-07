@@ -3,8 +3,8 @@
 A deployment selects the recipe as ``reef.recipe.dataset:DatasetRecipe`` on the Slime backend, with
 ``data.training_mode: manual``. The loop starts at a training request, not at a report: each request
 (``POST /reef/train``) whose ``parameters`` hold ``dataset`` becomes one dataset job
-(``reef.train.jobs.dataset``). Slime rolls the dataset's prompts out, rewards them and trains them with its
-own options in ``training.options``.
+(``reef.train.jobs.dataset``). Slime rolls the dataset's prompts out, rewards them and trains them with the
+job's ``options`` and the deployment's ``training.options``.
 
 The ``slime_dataset`` algorithm belongs to Slime
 (``reef.train.slime_backend.objectives``): ``SlimeNativeAlgorithm`` of
@@ -31,9 +31,10 @@ class DatasetRecipe(WeightTrainingRecipe):
 
     The request's ``parameters`` (or ``recipe.config.job_parameters``)
     hold ``dataset``: ``{"path": <JSONL>, "epochs": 1}``, and optionally
-    ``save_interval`` in rollouts. Configure the rollout, the reward model,
-    the advantage estimator and the optimizer in ``training.options``, as for
-    Slime itself; see "Dataset jobs on Slime" in the configuration reference.
+    ``save_interval`` in rollouts. Set the rollout batch, the advantage
+    estimator and the optimizer in the job's ``options``, and the reward model
+    in ``training.options``; see "Dataset jobs on Slime" in the configuration
+    reference.
     """
 
     name: str = "dataset"

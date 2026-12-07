@@ -29,6 +29,42 @@ recipe:
               extra_body:
                 chat_template_kwargs:
                   enable_thinking: false
+      # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+      options:
+        num-rollout: "100000000"
+        # One Slime rollout per job: 8 tasks x 32 rollouts, trained as one optimizer step, as TMax trains.
+        rollout-batch-size: "8"
+        n-samples-per-prompt: "32"
+        global-batch-size: "256"
+        rollout-max-response-len: "16384"
+        rollout-max-context-len: "65536"
+        rollout-temperature: "1.0"
+        # The official AutoEnvScaling optimizer: constant lr 1e-6, weight decay 0.1, gradient clip 1.0, no KL.
+        optimizer: adam
+        lr: 1e-6
+        min-lr: 1e-6
+        lr-decay-style: constant
+        weight-decay: "0.1"
+        clip-grad: "1.0"
+        adam-beta1: "0.9"
+        adam-beta2: "0.98"
+        # Each rollout's advantage is its reward minus its task's mean reward (no std division), as on Tinker.
+        advantage-estimator: grpo
+        disable-grpo-std-normalization: true
+        # Slime's own Qwen3.5 loss (examples/fully_async/run-qwen3.5-9B-fully_async.sh at the pinned Slime). REINFORCE on
+        # the log-prob of each sampled token, with no PPO ratio; score centering requires it.
+        pg-loss-type: reinforce
+        # Truncated importance sampling: each token's weight is p_train / p_rollout, clipped to [0, 2], against the
+        # log-probs that the rollout engines recorded for each Harbor rollout.
+        use-tis: true
+        tis-clip: "2"
+        tis-clip-low: "0"
+        # Score centering with the engines' 128 most likely tokens at each sampled token, which the Harbor rollouts record
+        # when this is on. Slime's default top-p 1 and top-k -1 make the engines sample from the distribution they record.
+        use-score-centering: true
+        score-centering-top-k: "128"
+        # Each token weighs the same in the loss, not the mean over each sample's tokens.
+        calculate-per-token-loss: true
   # The rounds: one generation of tasks each, run through the generator.
   samples:
     # The next round starts when the last one ends, while fewer than refill-tasks saved tasks wait to train, so

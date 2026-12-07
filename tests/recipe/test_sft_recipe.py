@@ -368,7 +368,7 @@ def test_sft_recipe_builds_without_stage_config_and_rejects_removed_keys_and_obj
     removed = {"pipeline": {"samples": {"config": {"tokenizer_path": "/models/served"}}}}
     with pytest.raises(PluginConfigError, match="unknown config fields: tokenizer_path"):
         TrainingPipeline.of(sft_recipe(removed).stages(), context)
-    with pytest.raises(RecipeConfigError, match=r"training\.options"):
+    with pytest.raises(RecipeConfigError, match=r"job-parameters\.options"):
         sft_recipe({"optimization": {"label_smoothing": 0.1}})
 
 

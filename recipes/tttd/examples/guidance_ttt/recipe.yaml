@@ -3,6 +3,32 @@
 #   reef scenario mount guidance-ttt-polyomino-packing recipes/tttd/examples/guidance_ttt/recipe.yaml --token reef-local
 recipe:
   implementation: recipes.tttd.recipe:TTTDRecipe
+  config:
+    job-parameters:
+      # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+      options:
+        num-rollout: "1"
+        # The grid of samples below: groups-per-step and rollouts-per-group.
+        rollout-batch-size: "2"
+        n-samples-per-prompt: "4"
+        global-batch-size: "8"
+        optimizer: "adam"
+        lr: "4e-5"
+        lr-decay-style: "constant"
+        override-opt-param-scheduler: true
+        weight-decay: "0"
+        adam-beta1: "0.9"
+        adam-beta2: "0.95"
+        adam-eps: "1e-8"
+        clip-grad: "0"
+        advantage-estimator: "grpo"
+        kl-coef: "0.1"
+        entropy-coef: "0"
+        rollout-temperature: "1"
+        rollout-max-response-len: "8192"
+        rollout-max-context-len: "12288"
+        attention-dropout: "0"
+        hidden-dropout: "0"
   # The step grid. The job stage reads it from here, and so does harness/config.py, so the harness and the
   # stack cannot disagree about the step.
   samples:

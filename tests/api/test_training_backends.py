@@ -247,7 +247,7 @@ raw = {
     'training': {
         'backend': 'slime',
         'ray-address': 'ray://head:10001',
-        'options': {'global-batch-size': 4, 'lr': 1e-6, 'megatron-lora-rank': 8},
+        'options': {'micro-batch-size': 1, 'megatron-lora-rank': 8},
     },
 }
 config, _ = resolve_deployment_config(raw, None, directory / 'serve.yaml')

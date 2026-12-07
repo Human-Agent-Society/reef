@@ -80,10 +80,9 @@ training:
       max_storage_fraction: 0.80
       min_free_space_fraction: 0.10
       policy: latest
-    global_batch_size: 8
   # SAO algorithm as slime flags: --use-critic creates the value-model group;
   # the algorithm spec sets the skip-observation GAE and hard-masked DIS hook
-  # paths. Value-model settings are the paper's (critic lr 5e-6 against the
+  # paths. recipe.yaml sets the value-model hyperparameters: the paper's (critic lr 5e-6 against the
   # 1e-6 policy lr) except the critic-only warm-up, two commits here.
   options:
     reef-checkpoint-max-storage-fraction: "${training.config.checkpoint_retention.max_storage_fraction}"
@@ -100,9 +99,6 @@ training:
     save: "${training.config.checkpoint_dir}/megatron"
     save-interval: "1"
     save-hf: "${training.config.checkpoint_dir}/hf/{rollout_id}"
-    num-rollout: "100000000"
-    rollout-batch-size: "${training.config.global_batch_size}"
-    global-batch-size: "${training.config.global_batch_size}"
     micro-batch-size: "1"
     actor-num-nodes: "1"
     actor-num-gpus-per-node: "4"
@@ -110,8 +106,6 @@ training:
     tensor-model-parallel-size: "4"
     pipeline-model-parallel-size: "1"
     seq-length: "49152"
-    rollout-max-response-len: "16384"
-    rollout-max-context-len: "131072"
     # Qwen3.5/3.6 hybrid architecture, as in Slime's scripts/models/qwen3.5-27B.sh.
     spec:
       - slime_plugins.models.qwen3_5
@@ -141,34 +135,13 @@ training:
     # Micro-batches of one or two turns: with both bases resident, a 48k-token
     # micro-batch's checkpointed activations and fp32 logits do not fit.
     max-tokens-per-gpu: "16384"
-    attention-dropout: "0.0"
-    hidden-dropout: "0.0"
     attention-softmax-in-fp32: true
     accumulate-allreduce-grads-in-fp32: true
     attention-backend: "flash"
-    optimizer: "adam"
-    # Adapter learning rates: ten times the paper's full-parameter values,
-    # keeping its 5:1 critic-to-policy ratio.
-    lr: "1e-5"
-    lr-decay-style: "constant"
     use-critic: true
-    eps-clip: "0.3"
-    eps-clip-high: "5.0"
-    critic-steps-per-actor: "2"
-    critic-lr: "5e-5"
-    # Two commits of critic-only training, not the paper's ten: the value
-    # model starts from --critic-init (an earlier rollout's critic, see
-    # run.sh) and ten warm-up commits would spend the growth weeks of a
-    # single-rollout run on the critic alone.
-    num-critic-only-steps: "2"
-    # Uncomment only after placing a valid checkpoint in this directory.
-    # An explicitly configured but missing checkpoint fails startup.
+    # The value model's start: an earlier rollout's critic (see run.sh). Uncomment only after placing a valid
+    # checkpoint in this directory. An explicitly configured but missing checkpoint fails startup.
     # critic-init: /var/lib/reef/critic-init
-    gamma: "1.0"
-    lambd: "1.0"
-    entropy-coef: "0.0"
-    n-samples-per-prompt: "1"
-    rollout-temperature: "1.0"
     padded-vocab-size: "248320"
     position-embedding-type: "rope"
     swiglu: true

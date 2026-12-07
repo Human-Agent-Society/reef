@@ -48,11 +48,10 @@ training:
     # checkpoint preflight requires roughly 16x the HF model size free on this
     # filesystem before the stack boots (the critic doubles the training state).
     checkpoint_dir: work/checkpoints
-    global_batch_size: 1               # smoke only; the paper trains 128 rollouts per optimizer step
   # SAO algorithm as slime flags: --use-critic creates the value-model group;
   # the algorithm spec sets --custom-advantage-function-path (skip-observation
   # GAE) and --custom-pg-loss-function-path (hard-masked DIS calibration)
-  # automatically. --eps-clip / --eps-clip-high are the mask's bounds.
+  # automatically. --eps-clip / --eps-clip-high in recipe.yaml are the mask's bounds.
   # Reef derives architecture flags from the HF config.
   #
   # Value-model settings are the paper's (Section 4.1): the critic trains at
@@ -68,9 +67,6 @@ training:
     save: "${training.config.checkpoint_dir}/megatron"
     save-interval: "1"
     save-hf: "${training.config.checkpoint_dir}/hf/{rollout_id}"
-    num-rollout: "100000000"
-    rollout-batch-size: "${training.config.global_batch_size}"
-    global-batch-size: "${training.config.global_batch_size}"
     micro-batch-size: "1"
     padded-vocab-size: "151936"
     position-embedding-type: "rope"
@@ -84,20 +80,7 @@ training:
     tensor-model-parallel-size: "1"
     pipeline-model-parallel-size: "1"
     seq-length: "4096"
-    rollout-max-response-len: "2048"
-    optimizer: "adam"
-    lr: "1e-6"
-    lr-decay-style: "constant"
     use-critic: true
-    eps-clip: "0.3"
-    eps-clip-high: "5.0"
-    critic-steps-per-actor: "2"
-    critic-lr: "5e-6"
-    num-critic-only-steps: "10"
-    gamma: "1.0"
-    lambd: "1.0"
-    entropy-coef: "0.0"
-    n-samples-per-prompt: "1"
 storage:
   artifact-repository: work/artifacts.git
   artifact-work-dir: work/artifact-work

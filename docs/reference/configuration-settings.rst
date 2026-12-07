@@ -396,7 +396,7 @@ Training backend and teacher engine.
        A TrainingManager plugin reference: it decides what the scenarios in auto mode train. Unset: a scenario in auto mode starts a job when job_samples untrained samples wait.
 
    ``training.config`` : object : {}
-       Workload variables that the file's other values reference, such as ${training.config.global_batch_size}. Reef passes none of them to the training backend.
+       Workload variables that the file's other values reference, such as ${training.config.checkpoint_dir}. Reef passes none of them to the training backend.
 
    ``teacher.model-path`` : string : unset
        Teacher engine HF model or directory; frozen SGLang.

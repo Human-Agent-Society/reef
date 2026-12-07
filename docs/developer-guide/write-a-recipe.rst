@@ -571,18 +571,35 @@ class and sets the settings of its classes (`recipe.yaml <../../recipes/minimal/
 
    recipe:
      implementation: recipes.minimal.recipe:MinimalRecipe
+     config:
+       job-parameters:
+         # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+         options:
+           num-rollout: 100000000
+           rollout-batch-size: 4
+           global-batch-size: 4
+           n-samples-per-prompt: 1
+           rollout-max-response-len: 256
+           optimizer: adam
+           lr: 1e-5
+           lr-decay-style: constant
+           weight-decay: 0.0
+           clip-grad: 1.0
+           # The sft loss reads no advantages: Slime's advantage pass stays off.
+           disable-compute-advantages-and-returns: true
      samples:
        # A run trains when its check scores it 1 or more.
        min-score: 1.0
      jobs:
-       # A job starts when four runs that passed wait: one optimizer step, training.config.global_batch_size.
+       # A job starts when four runs that passed wait: one optimizer step of global-batch-size above.
        job-samples: 4
 
 - ``recipe.samples`` fills the settings of the samples class: ``min-score`` becomes ``min_score`` of
   ``PassedRunsSettings``. The recipe file writes keys with hyphens.
-- ``recipe.jobs.job-samples`` is the number of samples of one job. On Slime, one job is one optimizer step, so the
-  deployment's batch size must be the same number. In the example's ``serve.yaml``, edit
-  ``training.config.global_batch_size``: ``training.options.global-batch-size`` reads it.
+- ``recipe.config.job-parameters`` holds the parameters of each job. On Slime, its ``options`` are the job's
+  training hyperparameters (`Set Slime's options <../reference/configuration-training.rst#set-slime-s-options>`__).
+- ``recipe.jobs.job-samples`` is the number of samples of one job. On Slime, one job is one optimizer step here, so
+  ``global-batch-size`` is the same number.
 
 `The recipe file <../reference/configuration-recipe.rst>`__ lists every section. Mount the file on a scenario of a
 running deployment:
