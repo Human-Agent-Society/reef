@@ -5,7 +5,7 @@ Read this page before the guides. It explains the five ideas that every guide us
 each one. It takes about five minutes.
 
 .. figure:: ../assets/reef-overview-light.svg
-   :alt: The harness sends requests and feedback through Reef. Reef returns model responses and publishes new versions.
+   :alt: Reef encompasses the agent: its harness and its model. The harness sends model calls and feedback to Reef, and gets answers and a new harness back. Reef runs inference on the model and loads new weights into it.
 
 The five ideas
 --------------

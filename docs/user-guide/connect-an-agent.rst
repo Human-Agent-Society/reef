@@ -1,13 +1,13 @@
 Connect an agent
 ================
 
-To connect an agent, you put Reef between the agent and its model. This page shows the four ways to do that, from
-the simplest to the most work:
+An agent is a harness and a model. To connect an agent to Reef, its harness sends the model calls and the feedback
+to Reef. This page shows the four ways to do that, from the simplest to the most work:
 
 .. list-table::
    :header-rows: 1
 
-   * - Your agent
+   * - Your harness
      - Section
    * - A program or a framework that calls the OpenAI or the Anthropic API
      - `Any OpenAI-compatible client`_
@@ -24,9 +24,9 @@ code.
 How a client talks to Reef
 --------------------------
 
-Every way to connect does the same two things. First, the agent sends each model call to Reef instead of to the
+Every way to connect does the same two things. First, the harness sends each model call to Reef instead of to the
 provider. Reef forwards the call to the model, stores the call as a record, and returns the answer with the record's
-ID. That ID is the **receipt**. Second, when a run ends, the agent sends a **report**: your feedback on the run, such
+ID. That ID is the **receipt**. Second, when a run ends, the harness sends a **report**: your feedback on the run, such
 as a score. The report names the run by a receipt. The scenario's recipe learns from the reports and the calls that
 they name.
 

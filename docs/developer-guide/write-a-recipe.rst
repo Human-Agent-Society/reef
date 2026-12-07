@@ -20,8 +20,8 @@ How Reef runs a recipe
 .. figure:: ../assets/recipe-by-service-light.svg
    :alt: The classes of a recipe at their steps of the loop. Control parses each report with the class report. The samples service calls make_sample of the class samples. A jobs class may arrange the samples of a job. The training service calls the class algorithm. Control calls accepts of the class evaluation, which decides whether the new version serves.
 
-Your agent calls the model through Reef, and Reef stores each call. When a run ends, your agent reports how good the
-run was. Control receives the report and puts the next piece of work in a queue. The samples, training and
+Your harness calls the model through Reef, and Reef stores each call. When a run ends, your harness reports how
+good the run was. Control receives the report and puts the next piece of work in a queue. The samples, training and
 evaluation services each take work from their queue, do it, and give the result back to control. Control and these
 services are four of the seven services of a deployment (`Services <../reference/services.rst>`__).
 
@@ -96,7 +96,7 @@ It subclasses ``WeightTrainingRecipe`` because it trains model weights. A recipe
 The report
 ----------
 
-When a run ends, your agent sends a report to ``POST /reef/report``. Control parses the report with your report
+When a run ends, your harness sends a report to ``POST /reef/report``. Control parses the report with your report
 class before it stores the report.
 
 The class is a frozen dataclass that subclasses ``Report``. Each field is one field of the report. The field

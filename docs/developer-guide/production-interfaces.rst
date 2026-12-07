@@ -230,7 +230,7 @@ deployment file, ``serve.yaml``, sets the address and the tokens
 ``reef-client`` adds no protocol. ``ReefClient.inference_with_record`` sends the headers and returns the body with
 the receipt, and ``ReefClient.report`` sends the report with its ``references``
 (`Use Reef <../user-guide/use-reef.rst>`__). ``reef-client harness connect`` installs the harness that a harness
-recipe serves, and routes the agent's model calls through this contract
+recipe serves, and routes the harness's model calls through this contract
 (`Update a coding agent's rules <../user-guide/evolve-your-harness.rst>`__).
 
 **Guarantees and limits.**

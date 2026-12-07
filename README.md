@@ -18,11 +18,11 @@ English | [中文](README.zh.md)
 
 <div align="left">
 
-Reef sits between your agent and its model. It records each model call and the feedback on it, such as a test result, a
-grader score or a user rating.
+An AI agent is a harness and a model. Reef encompasses both. It records each model call and the feedback on it, such as
+a test result, a grader score or a user rating.
 
-From that feedback it trains a new version of the model weights or of the agent's harness (its prompts, rules and
-skills), and serves the version you choose while the agent keeps running.
+From that feedback it trains a new version of the model weights or of the harness (its prompts, rules and skills), and
+serves the version you choose while the agent keeps running.
 
 **Who it is for:** people who build or study agents and want them to improve from their own use. Train weights on
 your GPUs with Slime and SGLang or on Tinker, or evolve a harness with only a model API.
@@ -219,7 +219,7 @@ The dry run checks the pi version and the pinned AIME splits, and makes no model
 [example's README](recipes/gepa/examples/aime/README.md) describes the run and its output.
 
 `GET /reef/harness` serves the published tree for the deployment's adapter. The files hold no endpoint, key or model: a
-client writes them where the agent reads them, and points the agent's model at Reef ([Connect an
+client writes them where the agent reads them, and points the harness's model calls at Reef ([Connect an
 agent](docs/user-guide/connect-an-agent.rst)).
 
 Write the tree outside the agent's project: a session can write files in its project, so a tree there could change what
@@ -251,7 +251,7 @@ its task, evaluation setup, measurements and limits.
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-  <img src="docs/assets/architecture-light.svg" alt="Reef architecture: your agent calls the model through Reef inference, which records each call, and reports each run. The four classes of a recipe learn from them: the report type checks each report, the samples class turns reports and calls into samples and a job, the algorithm trains the job, and the evaluation accepts the candidate as the new version or keeps the current one serving." width="1200">
+  <img src="docs/assets/architecture-light.svg" alt="Reef architecture: your harness calls the model through Reef inference, which records each call, and reports each run. The four classes of a recipe learn from them: the report type checks each report, the samples class turns reports and calls into samples and a job, the algorithm trains the job, and the evaluation accepts the candidate as the new version or keeps the current one serving." width="1200">
 </picture>
 </div>
 

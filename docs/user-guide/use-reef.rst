@@ -1,7 +1,7 @@
 Use Reef
 ========
 
-Reef sits between your agent and its model. It records each model call, takes your feedback on the run, trains the
+Reef encompasses your agent's harness and its model. It records each model call, takes your feedback on the run, trains the
 model on that feedback, and serves the new version on the same endpoint. This page takes one small workload through
 that whole loop. Then it shows what to change for your own workload.
 
@@ -9,14 +9,14 @@ How the loop runs
 -----------------
 
 .. figure:: ../assets/reef-loop-light.svg
-   :alt: One model call and its report through Reef. The agent calls the model, and inference answers, stores the call and returns its receipt. The agent reports on the run. Control checks the report and queues the work, samples makes samples, control makes a job, training trains it, and control commits the new version. With the activation rule evaluated, evaluation scores the version on tasks. Control activates the version by the activation rule, and inference serves it.
+   :alt: One model call and its report through Reef. The harness calls the model, and inference answers, stores the call and returns its receipt. The harness reports on the run. Control checks the report and queues the work, samples makes samples, control makes a job, training trains it, and control commits the new version. With the activation rule evaluated, evaluation scores the version on tasks. Control activates the version by the activation rule, and inference serves it.
 
 Reef runs as a few services, each with one kind of work (`Services <../reference/services.rst>`__). This page names
 four: **inference** answers model calls, **control** checks reports and decides the next work, **samples** makes
 training data, and **training** trains.
 
-Your agent calls the model through Reef's inference service, which answers and stores the call. When a run ends, your
-agent sends a report: how good the run was. Control checks the report and queues the next piece of work. The samples
+Your harness calls the model through Reef's inference service, which answers and stores the call. When a run ends,
+your harness sends a report: how good the run was. Control checks the report and queues the next piece of work. The samples
 service turns the report into training data. When enough data waits, control makes a training job, and the training
 service trains it. Control commits the result as a new version and decides whether it serves. From the next call on,
 inference answers with the new version. You write two things: the model calls and the reports. Reef does the rest.
@@ -106,7 +106,7 @@ In a second terminal, from the checkout root, when ``/healthz`` answers:
 2. Call the model
 -----------------
 
-Your agent calls the model through Reef, so Reef can record the call. A model call is an OpenAI chat completion. The
+Your harness calls the model through Reef, so Reef can record the call. A model call is an OpenAI chat completion. The
 example client sends it with ``reef-client``
 (`client.py <../../recipes/minimal/examples/client.py>`__):
 

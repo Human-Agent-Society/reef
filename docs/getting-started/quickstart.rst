@@ -76,7 +76,7 @@ Run Reef on a laptop, send it one model call and one report, and read what it re
 What you did
 ------------
 
-You put Reef between a client and its model. Reef stored the call as a record and gave you its receipt. You sent a
+Your client sent its model call through Reef. Reef stored the call as a record and gave you its receipt. You sent a
 report on the call, and Reef linked it to the call by the receipt. These pairs of calls and reports are what Reef
 learns from.
 
