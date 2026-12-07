@@ -984,6 +984,25 @@ class InferenceRuntime(ABC):
         return False
 
     @property
+    def serves_scenario_models(self) -> bool:
+        """Whether the runtime serves each scenario the model that the scenario names (``set_scenario_model``).
+
+        False, the default, for a runtime that serves its own one model: the deployment then gives it no scenario
+        whose weights are of another model.
+        """
+        return False
+
+    def set_scenario_model(self, scenario: str, model: str | None) -> None:
+        """Serve the weights of ``scenario`` with ``model``, the model that the scenario names, from its next
+        activation on; None serves them with the runtime's own model (``model_path``).
+
+        The inference worker calls it before each activation of a scenario with a weight component, with the
+        scenario's ``ServeRequest.model``. A scenario's model never changes. The default serves its own model and
+        ignores the call: only a runtime that ``serves_scenario_models`` gets a model other than None.
+        """
+        return
+
+    @property
     def binds_per_scenario(self) -> bool:
         """Whether the runtime binds each scenario's weights separately, so that ``activate_checkpoint`` needs the
         scenario. True for a runtime that serves each scenario its own adapter (``per_scenario_adapters``), the

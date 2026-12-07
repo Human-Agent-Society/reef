@@ -265,6 +265,69 @@ def test_each_scenario_trains_in_a_save_root_of_its_own(tmp_path, parsed):
         component.close()
 
 
+def save_root_options(root: Path) -> dict[str, str]:
+    """The deployment's Slime options, with the checkpoint roots under ``root``."""
+    return {"hf-checkpoint": "/models/test", "save": str(root / "megatron"), "save-hf": str(root / "hf/{rollout_id}")}
+
+
+@pytest.mark.unit
+def test_a_scenario_of_another_model_trains_that_model_in_its_save_root(tmp_path, parsed):
+    model = tmp_path / "coder"
+    model.mkdir()
+    (model / "config.json").write_text('{"model_type": "qwen3"}')
+    arguments = tuple(slime_arguments({"training_backend_options": save_root_options(tmp_path)}))
+    component = Component(replace(SETTINGS, arguments=arguments))
+    component.script = PARSING_DRIVER
+    component.start_jobs()
+    try:
+        # The scenario starts from the startup weights of its model, which name the model.
+        start = component.model_base_start(str(model))
+        assert component.model_base_start(str(model)) == start and component.is_base_start(start)
+        component.submit(replace(sft_job(component, "job-0", str(start)), scenario="code"))
+        status = finished(component, "job-0")
+        assert status.state == "finished", status.error
+        # Its save root records the model, and its driver loads the model's local directory.
+        root = scenario_save_root(component.root, "code")
+        assert read_json(root / SCENARIO_FILE) == {"scenario": "code", "model": str(model)}
+        driver_arguments = read_json(component.job_directory("job-0") / DRIVER_FILE)["arguments"]
+        assert driver_arguments[-1] == f"--hf-checkpoint={model.resolve()}"
+        # The next job continues the scenario's rollout, of the same model.
+        following = replace(sft_job(component, "job-1", status.checkpoints[0].path), scenario="code")
+        assert component.model_of(following) == str(model) and component.model_of(sft_job(component)) is None
+        component.check_job(following)
+        # Reef derives no layout of another model type, so a job of such a model fails before its driver starts.
+        unknown = tmp_path / "unknown"
+        unknown.mkdir()
+        (unknown / "config.json").write_text('{"text_config": {"model_type": "gpt_oss"}}')
+        component.submit(
+            replace(sft_job(component, "job-2", str(component.model_base_start(str(unknown)))), scenario="chat")
+        )
+        status = finished(component, "job-2")
+        assert status.state == "failed" and "of the type 'gpt_oss'" in status.error
+        assert not (component.job_directory("job-2") / DRIVER_FILE).exists()
+    finally:
+        component.close()
+
+    # Flags that describe the deployment's model do not describe another model, so its jobs are refused.
+    written = Component(
+        replace(
+            SETTINGS,
+            arguments=(
+                *slime_arguments({"training_backend_options": save_root_options(tmp_path / "written")}),
+                "--num-layers=28",
+            ),
+        )
+    )
+    written.start_jobs()
+    try:
+        other = replace(sft_job(written, "job-2", str(written.model_base_start("org/other"))), scenario="chat")
+        with pytest.raises(ValueError, match="sets --num-layers for the deployment's model"):
+            written.check_job(other)
+        written.check_job(sft_job(written, "job-3"))
+    finally:
+        written.close()
+
+
 @pytest.mark.unit
 def test_a_job_may_continue_an_earlier_rollout_until_retention_deletes_it(tmp_path, parsed):
     component = Component(SETTINGS)

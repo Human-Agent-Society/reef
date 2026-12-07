@@ -47,7 +47,9 @@ from reef.control.scenario.live_objects import (
     check_recipe_components,
     check_recipe_objects,
     check_root_start,
+    component_default_start,
     default_start,
+    root_model,
     scenario_components,
 )
 from reef.control.scenario.scenario import Scenario
@@ -791,6 +793,7 @@ class ScenarioFactory:
                     # The deployment's contract, not the first trainer's: the components of a composite
                     # agree one, whatever order they are listed in.
                     report_type=scenario_report_type(recipe),
+                    default_model=root_model(component_default_start(recipe, self.live).inputs),
                 ),
                 repository=repository,
                 root_source=root_source,

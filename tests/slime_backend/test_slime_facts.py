@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from tests.support.job_data import job_data_ref
 from tests.support.slime_launch import MODEL, deployment_config, settings_of
 from tests.support.slime_stack import worker_args
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.core.errors import RuntimeConfigError
+from reef.core.job_data import JobData
 from reef.core.snapshot import RootSource
 from reef.core.weight_layout import ArtifactFormat
-from reef.train.component import ScenarioRoot, training_backend_facts
+from reef.train.component import ScenarioRoot, TrainingJob, training_backend_facts
 from reef.train.slime_backend import component as slime_component
+from reef.train.slime_backend.component import MODEL_FILE
 from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.launch import SlimeDeployment, component_factory
 
@@ -54,11 +58,13 @@ def parsed(tmp_path, monkeypatch):
 
 
 def roots(tmp_path: Path, facts: SlimeFacts) -> list[ScenarioRoot]:
-    """A root of the facts' default start, one of other inputs, and one of an imported item."""
+    """A root of the facts' default start, one of its inputs with another model, one of other inputs, and one of an
+    imported item."""
     artifact = Artifact.local(tmp_path)
     return [
         ScenarioRoot(artifact, RootSource("default", inputs=facts.default_start_inputs)),
-        ScenarioRoot(artifact, RootSource("default", inputs={"model": "/models/other"})),
+        ScenarioRoot(artifact, RootSource("default", inputs={**facts.default_start_inputs, "model": "/models/other"})),
+        ScenarioRoot(artifact, RootSource("default", inputs={**facts.default_start_inputs, "other": "input"})),
         ScenarioRoot(artifact, RootSource("item", item="upload-1", uri="file:///upload/", version="")),
     ]
 
@@ -108,8 +114,18 @@ def test_the_facts_of_a_config_answer_as_the_component_of_the_same_config(
             (refusal(facts.check_root_start, root), refusal(component.root_start, root))
             for root in roots(tmp_path, facts)
         ]
-        assert [mine is None for mine, _ in answers] == [True, False, False]
+        # Each scenario trains its own model, so only the inputs other than the model must be the configured ones.
+        assert [mine is None for mine, _ in answers] == [True, True, False, False]
         assert all(mine == theirs for mine, theirs in answers)
+        # The deployment's model starts from the startup weights; another model from startup weights of its own,
+        # which name the model, in a save root of each scenario that trains it.
+        default_root, other_root = roots(tmp_path, facts)[:2]
+        assert component.root_start(default_root) == component.base_start
+        start = Path(component.root_start(other_root))
+        assert start != Path(component.base_start) and start.parent == Path(component.base_start).parent
+        assert json.loads((start / MODEL_FILE).read_text()) == {"model": "/models/other"}
+        job = TrainingJob("job-1", "slime", str(start), job_data_ref(JobData("data-1", ())), scenario="math")
+        assert component.model_of(job) == "/models/other" and component.is_base_start(start)
     finally:
         component.close()
 

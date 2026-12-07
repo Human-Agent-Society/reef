@@ -73,8 +73,8 @@ driver starts. A worker-specific error fails the job.
      - The optimizer, the learning rate and the loss.
    * - ``hf-checkpoint``
      - Deployment
-     - The starting weights. It must match ``inference.model-path``. Explicit architecture flags override the
-       model's Hugging Face config.
+     - The starting weights of a scenario that names no model. It must match ``inference.model-path``. Explicit
+       architecture flags override the model's Hugging Face config.
    * - ``actor-num-nodes``, ``actor-num-gpus-per-node``
      - Deployment
      - The training GPUs.
@@ -100,6 +100,11 @@ driver starts. A worker-specific error fails the job.
   to ``reef-scenarios-archive/``.
 - The deployment runs one Slime job at a time: the jobs of its scenarios take turns on the training GPUs. A task or
   dataset job of another scenario stops the rollout engines of the scenario before it.
+- A scenario that names another model (`The model <configuration-recipe.rst#the-model>`__) trains that model. Its
+  jobs load the model's Hugging Face config, tokenizer and weights in place of ``hf-checkpoint``, and Reef derives
+  the architecture flags from that config. Reef knows the layout of Llama, Mistral, Qwen2 and Qwen3 models, dense
+  and MoE; a job of another model type fails. Leave the architecture flags, such as ``num-layers`` or ``swiglu``,
+  out of ``training.options``: a job of another model fails its check while the deployment sets one.
 
 .. warning::
 

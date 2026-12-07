@@ -410,6 +410,22 @@ class TrainingBackendFacts(ABC):
         scenario's first job from a root that holds these files (``TrainingComponent.root_start``).
         """
 
+    @property
+    def trains_scenario_models(self) -> bool:
+        """Whether the backend trains each scenario from the model that the scenario names (``model_start``).
+
+        False, the default: every scenario starts from the model of the backend's configuration.
+        """
+        return False
+
+    def model_start(self, model: str) -> DefaultStart:
+        """The default start of a scenario that names ``model``: as ``default_start``, with ``model`` in place of
+        the configured model in its files and its ``inputs``. ``check_root_start`` accepts a root of it.
+
+        Raise ``ValueError`` when the backend trains only its configured model, as the default does.
+        """
+        raise ValueError("this training backend trains only the model of its configuration")
+
     def component_spec(self) -> ComponentSpec:
         """The scenario component that the backend's jobs train, as the facts alone declare it: its files, its
         kind and its import layout. The default declares none of these; the deployment's live objects add what

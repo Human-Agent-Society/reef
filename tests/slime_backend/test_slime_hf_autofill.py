@@ -170,3 +170,36 @@ def test_autofill_zeroes_dropout_unless_the_config_or_cli_says_otherwise() -> No
     )
     assert flags["--attention-dropout"] == "0.2"
     assert "--hidden-dropout=0.0" not in hf_architecture_arguments(["--hidden-dropout", "0.3"], _dense_hf_config())
+
+
+LAYOUT = ("--swiglu", "--normalization", "--position-embedding-type", "--disable-bias-linear")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("model_type", "overrides", "layout"),
+    [
+        # As Slime's scripts write them for each family.
+        ("qwen3", {}, {"--qk-layernorm": True}),
+        ("qwen2", {}, {"--add-qkv-bias": True}),
+        ("llama", {"attention_bias": True, "mlp_bias": True}, {"--add-qkv-bias": True}),
+    ],
+)
+def test_autofill_derives_the_layout_of_a_known_model_type(model_type, overrides, layout) -> None:
+    flags = _flags(hf_architecture_arguments([], _dense_hf_config(model_type=model_type, **overrides)))
+    expected = {"--swiglu": True, "--normalization": "RMSNorm", "--position-embedding-type": "rope", **layout}
+    if not overrides.get("mlp_bias"):
+        expected["--disable-bias-linear"] = True
+    derived = {flag: value for flag, value in flags.items() if flag in (*LAYOUT, "--qk-layernorm", "--add-qkv-bias")}
+    assert derived == expected
+
+
+@pytest.mark.unit
+def test_autofill_derives_no_layout_of_an_unknown_model_type_and_keeps_written_layout_flags() -> None:
+    flags = _flags(hf_architecture_arguments([], _dense_hf_config(model_type="gpt_oss")))
+    assert not set(flags) & {*LAYOUT, "--qk-layernorm", "--add-qkv-bias"}
+    written = ["--normalization", "LayerNorm", "--use-rotary-position-embeddings"]
+    flags = _flags(hf_architecture_arguments(written, _dense_hf_config(model_type="qwen3")))
+    # The written flags stay as they are, and the older spelling of rope adds no second one.
+    assert flags["--normalization"] is True and "--position-embedding-type" not in flags
+    assert flags["--swiglu"] is True and flags["--qk-layernorm"] is True

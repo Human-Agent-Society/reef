@@ -19,8 +19,9 @@ CONTROL_PATH = "/reef/control/v1"
 ENGINE_GROUPS_PATH = "/groups"
 #: The engine group that serves a deployment's one model.
 DEFAULT_ENGINE_GROUP = "default"
-#: An engine group's name: 1 to 64 ASCII letters, digits, ``-`` and ``_``, starting with a letter or a digit.
-ENGINE_GROUP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+#: An engine group's name: 1 to 255 ASCII letters, digits, ``-`` and ``_``, starting with a letter or a digit. A
+#: serving runtime's group names carry their model (``reef.inference.engine_groups.engine_group_name``).
+ENGINE_GROUP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,254}")
 #: The control request header with the sender's serving-owner sequence, a positive decimal integer.
 OWNER_SEQUENCE_HEADER = "x-reef-owner-sequence"
 DEFAULT_CONTROL_TOKEN_ENV = "REEF_REMOTE_CONTROL_TOKEN"
