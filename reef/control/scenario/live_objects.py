@@ -16,13 +16,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.components import ComponentChecks, ComponentSpec, ScenarioComponents
 from reef.artifact.repository import DefaultStart
 from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe, WeightTrainingRecipe
 from reef.control.recipe.composite import component_recipes
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.core.errors import ConfigError
+from reef.core.errors import ConfigError, ReefError
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding
@@ -332,8 +333,12 @@ def component_facts(live: LiveObjects) -> dict[str, TrainingBackendFacts]:
     return facts
 
 
-def default_start(recipe: Recipe, live: LiveObjects) -> DefaultStart:
+def default_start(recipe: Recipe, live: LiveObjects, model: str | None = None) -> DefaultStart:
     """The content of a new scenario's root snapshot when no artifact item starts the scenario.
+
+    ``model`` is None, or the model that the scenario names (``ModelStart``), which the start's inputs then hold as
+    ``MODEL_INPUT``. A deployment that trains weights starts every scenario from the model of its training
+    backend, so it refuses a ``model`` with ``ReefError``.
 
     Each component that the deployment declares starts from the default start of the recipe that trains it, when
     that recipe has one of its own: a harness recipe's seed tree (``HarnessEvolutionRecipe.default_start``). Any
@@ -343,6 +348,20 @@ def default_start(recipe: Recipe, live: LiveObjects) -> DefaultStart:
     the files of each component under its name, and each input as ``<component>.<input>``. A deployment with no
     component starts empty.
     """
+    if model is not None and live.training_facts is not None:
+        raise ReefError(
+            "this deployment trains weights from the model of its training backend, so a scenario names no model of "
+            "its own; create the scenario without model"
+        )
+    start = component_default_start(recipe, live)
+    if model is None:
+        return start
+    return DefaultStart(files=start.files, inputs={**start.inputs, MODEL_INPUT: model})
+
+
+def component_default_start(recipe: Recipe, live: LiveObjects) -> DefaultStart:
+    """The default start of the components that ``live`` declares, as ``default_start`` describes it, without a
+    scenario's model."""
     recipes = {child.trained_component: child for _, child in component_recipes(recipe)}
     sources: dict[str, DefaultStart] = {}
     for component, facts in component_facts(live).items():

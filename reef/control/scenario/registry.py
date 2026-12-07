@@ -32,7 +32,7 @@ from reef.artifact.repository import (
 )
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.scenario.admission import LoadedScenario, ScenarioAdmission, ScenarioLimits
-from reef.control.scenario.factory import ItemStart, RecipeLoader, ScenarioFactory
+from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader, ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects, harness_adapter
 from reef.control.scenario.scenario import Scenario
 from reef.core.activation import ActivationRule
@@ -230,7 +230,7 @@ class ScenarioRegistry:
     def get_or_create(
         self,
         scenario: str,
-        start: ItemStart | None = None,
+        start: ItemStart | ModelStart | None = None,
         *,
         allow_implicit_creation: bool | None = None,
         serves: bool = True,
@@ -242,7 +242,7 @@ class ScenarioRegistry:
         (defaulting to the registry's deployment flag); otherwise ``None`` is
         returned so the caller can surface an unknown-scenario error. A
         created scenario's root snapshot holds the artifact item ``start``, or
-        the recipe's default start when ``start`` is ``None``
+        the recipe's default start, of the model of a ``ModelStart``, when ``start`` is no item
         (``ScenarioFactory.load_or_create``). A created scenario serves its start when ``serves`` is true, and
         nothing when it is false (``ScenarioSettings.serves``); an existing scenario ignores ``serves``. A created
         scenario mounts ``recipe`` (``ScenarioSettings.recipe``) before its root is written, so the root holds the
@@ -707,7 +707,7 @@ class ScenarioRegistry:
     def _resolve(
         self,
         scenario: str,
-        start: ItemStart | None,
+        start: ItemStart | ModelStart | None,
         serves: bool,
         recipe: Mapping[str, Any] | None = None,
         *,

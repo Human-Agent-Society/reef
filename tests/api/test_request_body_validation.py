@@ -136,18 +136,18 @@ def test_artifact_id_routes_reject_empty_and_whitespace_bodies_with_400() -> Non
 
 @pytest.mark.unit
 def test_create_and_update_refuse_the_retired_release_id_and_model_keys() -> None:
-    """RFC #1062: a scenario starts from an artifact item, and it has no model setting of its own."""
+    """RFC #1062: a scenario starts from an artifact item, and it has no model setting of its own. RFC #1972: it
+    names its model, a string, when it is created, and no update changes it."""
 
     async def run() -> None:
         dispatcher = build_default_dispatcher(
             scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
         )
         async with TestClient(TestServer(create_app(dispatcher))) as client:
-            for key, value in (("release_id", "base"), ("model", {"url": "http://model.test", "model": "m"})):
-                response = await client.post("/reef/scenarios", json={"name": "s", key: value})
-                assert response.status == 400, (key, response.status)
-                text = await response.text()
-                assert key in text and "artifact_id" in text
+            retired = await client.post("/reef/scenarios", json={"name": "s", "release_id": "base"})
+            assert retired.status == 400 and "release_id" in (text := await retired.text()) and "artifact_id" in text
+            endpoint = await client.post("/reef/scenarios", json={"name": "s", "model": {"url": "http://model.test"}})
+            assert endpoint.status == 400 and "model must be a non-empty string" in await endpoint.text()
             component_alone = await client.post("/reef/scenarios", json={"name": "s", "component": "policy"})
             assert component_alone.status == 400 and "artifact_id" in await component_alone.text()
             assert not dispatcher.has_scenario("s")

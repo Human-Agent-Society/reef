@@ -515,8 +515,9 @@ class ServingWorker(QueueWorker):
         if has_weight_component:
             active = runtime.served_artifact(artifact_id, item.scenario)
         else:
-            # The runtime's configured model answers the snapshot's requests; the route names no weights.
-            endpoint_model = runtime.endpoint_model_name(item.scenario)
+            # The scenario's model, or the runtime's configured one, answers the snapshot's requests; the route names no
+            # weights.
+            endpoint_model = runtime.endpoint_model_name(item.scenario, request.model)
             active = None if endpoint_model is None else ServedArtifact(artifact_id, runtime.base_url, endpoint_model)
         if active is None:
             raise ValueError("the inference runtime provides no route for the selected artifact")

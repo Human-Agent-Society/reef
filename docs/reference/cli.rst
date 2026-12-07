@@ -89,7 +89,7 @@ Exit status:
 
 .. code:: text
 
-   reef scenario mount SCENARIO RECIPE_FILE [--url URL] [--token TOKEN]
+   reef scenario mount SCENARIO RECIPE_FILE [--model MODEL] [--url URL] [--token TOKEN]
 
 ``reef scenario mount`` mounts the recipe file ``RECIPE_FILE`` on the scenario ``SCENARIO`` of a running Reef. It
 creates the scenario when it does not exist (`Mount a recipe on a scenario
@@ -109,6 +109,10 @@ creates the scenario when it does not exist (`Mount a recipe on a scenario
      - A YAML file with a ``recipe`` section and, optionally, ``activation`` and ``pipeline`` sections (`The recipe
        file <configuration-recipe.rst>`__). The command expands its ``${VAR}`` references from the environment.
      - Required
+   * - ``--model MODEL``
+     - The model that a new scenario serves, such as a provider's model name. An existing scenario must serve it
+       already. A deployment that trains weights takes no model.
+     - The deployment's model
    * - ``--url URL``
      - The Reef server. The command does not read ``REEF_URL``: pass ``--url "$REEF_URL"`` for another server.
      - ``http://127.0.0.1:8900``

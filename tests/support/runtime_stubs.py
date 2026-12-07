@@ -281,9 +281,10 @@ class StubInferenceRuntime(InferenceRuntime):
         except ValueError:
             return None
 
-    def endpoint_model_name(self, scenario: str) -> str | None:
-        """The configured model for a snapshot without weights; None when the stub names no model."""
-        return self.served_model_name(scenario) or None
+    def endpoint_model_name(self, scenario: str, model: str | None = None) -> str | None:
+        """The scenario's model, else the configured model, for a snapshot without weights; None when neither
+        names one, as on an inference proxy."""
+        return model or self.served_model_name(scenario) or None
 
     def serve(self, artifact: Artifact) -> str:
         # A runtime makes local the artifact that it loads, as the engines of ``reef.inference.serving`` do.

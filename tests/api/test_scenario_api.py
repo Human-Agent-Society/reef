@@ -25,13 +25,13 @@ from reef.artifact.components import ScenarioComponents
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.recipe import Recipe
 from reef.control.scenario.admission import ScenarioLimits
-from reef.control.scenario.factory import FixedRecipe
+from reef.control.scenario.factory import FixedRecipe, ModelStart
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.workers.scenario_deletes import DELETES_QUEUE, request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core import ScenarioNotFoundError
-from reef.core.errors import ScenarioDeletedError
+from reef.core.errors import ReefError, ScenarioDeletedError
 from reef.core.reports import Report, ScoredRolloutReport
 from reef.samples.service import SAMPLES_QUEUE
 from reef.storage.coordination.work_queue import NewWork
@@ -424,6 +424,50 @@ def test_delete_scenario_over_http() -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_a_scenario_names_its_model_when_it_is_created(tmp_path) -> None:
+    async def run() -> None:
+        dispatcher = build_default_dispatcher(
+            scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+        )
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            created = await client.post("/reef/scenarios", json={"name": "support", "model": " provider/small "})
+            assert created.status == 201
+            settings = await (await client.get("/reef/scenarios/support/settings")).json()
+            assert settings["model"] == "provider/small"
+            # Creation is idempotent with the same model; a scenario's model is set when it is created.
+            assert (
+                await client.post("/reef/scenarios", json={"name": "support", "model": "provider/small"})
+            ).status == 200
+            other = await client.post("/reef/scenarios", json={"name": "support", "model": "provider/large"})
+            assert other.status == 409 and "serves the model 'provider/small'" in await other.text()
+            both = await client.post("/reef/scenarios", json={"name": "x", "model": "m", "artifact_id": "item"})
+            assert both.status == 400 and "artifact_id or from model" in await both.text()
+            # A scenario that names no model answers with the deployment's.
+            assert (await client.post("/reef/scenarios", json={"name": "plain"})).status == 201
+            assert (await (await client.get("/reef/scenarios/plain/settings")).json())["model"] is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_a_deployment_that_trains_weights_starts_each_scenario_from_its_backends_model(tmp_path) -> None:
+    live = LiveObjects(runtime=StubInferenceRuntime(), training_facts=StubFacts(StubTrainingComponent()))
+    dispatcher = Dispatcher(
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=live,
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
+    )
+    try:
+        with pytest.raises(ReefError, match="trains weights from the model of its training backend"):
+            dispatcher.create_scenario("math", ModelStart("other-model"))
+        assert not dispatcher.has_scenario("math")
+    finally:
+        dispatcher.close()
 
 
 @pytest.mark.unit
