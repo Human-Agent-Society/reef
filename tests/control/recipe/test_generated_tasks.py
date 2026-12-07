@@ -26,13 +26,13 @@ from tests.control.recipe.support import (
     train_job,
 )
 from tests.support.conversations import conversation
+from tests.support.recipe_files import GENERATED_TASKS_MOUNT, flat_config, generated_task_recipe
 from tests.support.runtime_stubs import STUB_ROOT, StubFacts, StubTrainingComponent
 from tests.support.task_service_stubs import StandInGenerator, task_for
 
 from reef.artifact import SnapshotRef
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.generated_tasks import GeneratedTaskRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
 from reef.control.trainers.job_loop import JobLoop
@@ -44,6 +44,7 @@ from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
 from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.training_request import TrainingRequest
+from reef.core.values import deep_merge
 from reef.execution.jobs import SupportsReceipt
 from reef.inference.http import InferenceProxyRuntime
 from reef.samples import NoSamples, NoStage, RecordSet, SampleResult, Samples, SampleStage
@@ -1078,8 +1079,8 @@ def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(tmp_path:
 # ------------------------------------------------------------------------------------------------- the recipe
 
 
-def training_recipe(**fields: Any) -> GeneratedTaskRecipe:
-    return GeneratedTaskRecipe(**{"job_parameters": {"rollout": ROLLOUT}, **fields})
+def training_recipe(**fields: Any) -> WeightTrainingRecipe:
+    return generated_task_recipe({"data": {"job_parameters": {"rollout": ROLLOUT}, **fields}})
 
 
 def training_live(component: TrainingComponent | None = None) -> LiveObjects:
@@ -1092,10 +1093,12 @@ def training_live(component: TrainingComponent | None = None) -> LiveObjects:
 
 
 def test_the_recipe_binds_the_objective_and_its_stages() -> None:
-    assert GeneratedTaskRecipe.pipeline_spec().jobs is GeneratedTaskJobData
-    assert GeneratedTaskRecipe.default_parameters("slime") == {}, "the deployment names the objective"
-    assert GeneratedTaskRecipe.report is ScoredRolloutReport
     recipe = training_recipe()
+    assert recipe.stages().jobs.plugin_class is GeneratedTaskJobData and recipe.trains_task_jobs
+    assert generated_task_recipe().parameters_by_kind("slime") == {
+        "trajectory": {},
+        "task": {},
+    }, "the recipe file names the objective"
     assert recipe.report_type is ScoredRolloutReport
     check_recipe_objects(recipe, training_live())
     assert recipe.parameters_by_kind("slime")["task"]["rollout"] == ROLLOUT, "every job is a task job"
@@ -1122,12 +1125,15 @@ def test_the_recipe_refuses_a_training_component_that_runs_no_task_jobs() -> Non
 
 def generated_pipeline_recipe(environ: Mapping[str, str], pipeline: Mapping[str, Any]) -> WeightTrainingRecipe:
     return load_recipe(
-        GeneratedTaskRecipe,
-        {
-            "data": {"job_parameters": {"rollout": ROLLOUT}},
-            "model": {"path": "Qwen/Qwen3-8B"},
-            "pipeline": pipeline,
-        },
+        WeightTrainingRecipe,
+        deep_merge(
+            flat_config(GENERATED_TASKS_MOUNT),
+            {
+                "data": {"job_parameters": {"rollout": ROLLOUT}},
+                "model": {"path": "Qwen/Qwen3-8B"},
+                "pipeline": pipeline,
+            },
+        ),
         environ,
     )
 
@@ -1216,7 +1222,7 @@ def test_a_pipeline_section_that_names_no_usable_stage_is_refused(pipeline: Mapp
     ("generator", "message"),
     [
         (f"{SUPPORT_MODULE}:ScriptedGenerator.missing", "cannot import recipe.samples.generator"),
-        ("reef.control.recipe.generated_tasks:GeneratedTaskRecipe", "must name a class that inherits TaskGenerator"),
+        ("reef.control.recipe:WeightTrainingRecipe", "must name a class that inherits TaskGenerator"),
         ("reef.samples.generated_tasks:TaskGenerator", "names an abstract class"),
     ],
 )

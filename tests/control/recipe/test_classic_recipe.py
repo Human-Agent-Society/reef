@@ -10,12 +10,12 @@ from pathlib import Path
 
 import pytest
 from tests.support.interface_control import MemoryControl, StoredEntry
+from tests.support.recipe_files import sft_recipe
 from tests.support.trajectories import recorded_trajectory
 
 from reef.control.recipe import load_recipe
 from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.interface import ArtifactMade, RecordArrived, ServedChanged, TimePassed, TrainingRequested
-from reef.control.recipe.sft import SFTRecipe
 from reef.control.trainers.pipeline import grouped
 from reef.core.activation import MadeArtifact
 from reef.core.records_types import AgentRecord, RequestType
@@ -39,7 +39,7 @@ def sdft() -> OfflinePipeline:
 
 
 def sft() -> OfflinePipeline:
-    return OfflinePipeline(load_recipe(SFTRecipe, {"pipeline": {"jobs": {"config": {"job_samples": 3}}}}, {}))
+    return OfflinePipeline(sft_recipe({"pipeline": {"jobs": {"config": {"job_samples": 3}}}}))
 
 
 def runs(pipeline: OfflinePipeline) -> None:
@@ -242,11 +242,7 @@ def test_the_activation_rule_decides_each_made_artifact():
     always.give(ArtifactMade("artifact-2", MadeArtifact("weights")))
     never = interface_of(
         OfflinePipeline(
-            load_recipe(
-                SFTRecipe,
-                {"pipeline": {"jobs": {"config": {"job_samples": 3}}}, "activation": {"module": "never"}},
-                {},
-            )
+            sft_recipe({"pipeline": {"jobs": {"config": {"job_samples": 3}}}, "activation": {"module": "never"}})
         )
     )
     never.give(ArtifactMade("artifact-2", MadeArtifact("weights")))
@@ -256,7 +252,7 @@ def test_the_activation_rule_decides_each_made_artifact():
 
 @pytest.mark.unit
 def test_an_upload_trains_as_the_samples_class_renders_it():
-    pipeline = OfflinePipeline(load_recipe(SFTRecipe, {"pipeline": {"jobs": {"config": {"job_samples": 1}}}}, {}))
+    pipeline = OfflinePipeline(sft_recipe({"pipeline": {"jobs": {"config": {"job_samples": 1}}}}))
     upload = recorded_trajectory("call-1", {"messages": [{"role": "user", "content": "Hi"}]}, 1.0)
     control = interface_of(pipeline)
     control.entries["upload-1"] = StoredEntry(upload, None, origin="upload")

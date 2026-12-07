@@ -20,9 +20,9 @@ hold the dispatcher, the process-wide owner of every scenario:
 
 ``workers`` holds the background workers that the dispatcher runs.
 
-``recipe`` holds the recipe contract that control runs on each scenario: the base recipe classes, their loading,
-the decision interface between control and a recipe, and the built-in recipes. A scenario mounts a recipe at
-runtime; the training methods of the cookbook subclass these classes.
+``recipe`` holds the recipe contract that control runs on each scenario: the base recipe classes, their loading, and
+the decision interface between control and a recipe. A scenario mounts a recipe at runtime: a recipe file over
+``WeightTrainingRecipe``, or a class of the cookbook that subclasses these classes.
 
 Request handling lives in ``reef.api``; this package is transport-free.
 

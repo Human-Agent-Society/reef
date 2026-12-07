@@ -23,12 +23,12 @@ This deployment file (``serve.yaml``) serves on four GPUs and trains on four oth
        actor-num-gpus-per-node: 4
        num-gpus-per-node: 8
 
-The recipe file of each scenario sets the hyperparameters of its jobs:
+The recipe file of each scenario sets the hyperparameters of its jobs in ``recipe.config.job-parameters.options``,
+here of `SFT <../user-guide/recipes/sft.rst>`__, whose page has the whole file:
 
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe.sft:SFTRecipe
      config:
        job-parameters:
          options:
@@ -148,7 +148,8 @@ Set the job parameters in the recipe file (``recipe.yaml``) that the scenario mo
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe.generated_tasks:GeneratedTaskRecipe
+     implementation: reef.control.recipe:WeightTrainingRecipe
+     report: reef.core.reports:ScoredRolloutReport
      config:
        job-parameters:
          objective: slime_dataset
@@ -164,6 +165,11 @@ Set the job parameters in the recipe file (``recipe.yaml``) that the scenario mo
            n-samples-per-prompt: 4
            global-batch-size: 16
            rollout-max-response-len: 2048
+   pipeline:
+     samples:
+       module: reef.samples.generated_tasks:GeneratedTaskSamples
+     jobs:
+       module: reef.train.jobs.generated_tasks:GeneratedTaskJobData
 
 Name the built-in algorithm ``slime_dataset`` as the ``objective``. It accepts task and dataset jobs. Set the
 optimizer and learning-rate flags in ``options``. Leave task generation and scoring to Reef: custom data sources and
@@ -226,24 +232,28 @@ Hosts and credentials
 Dataset jobs on Slime
 ---------------------
 
-A dataset job trains on a Slime prompt dataset, on request. Mount a recipe file (``recipe.yaml``) that selects
-``DatasetRecipe``:
+A dataset job trains on a Slime prompt dataset, on request. Mount a recipe file (``recipe.yaml``) whose jobs class
+is ``DatasetJobData``, with the objective ``slime_dataset``. The recipe makes no samples:
 
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe.dataset:DatasetRecipe
+     implementation: reef.control.recipe:WeightTrainingRecipe
      config:
        training-mode: manual
        job-parameters:
+         objective: slime_dataset
          options:
            advantage-estimator: grpo
            num-rollout: 100000000
            rollout-batch-size: 32
            n-samples-per-prompt: 8
            global-batch-size: 256
+   pipeline:
+     jobs:
+       module: reef.train.jobs.dataset:DatasetJobData
 
-``DatasetRecipe`` implements only ``manual``. A scenario that already trains in ``auto`` keeps that mode, so Reef
+``DatasetJobData`` implements only ``manual``. A scenario that already trains in ``auto`` keeps that mode, so Reef
 refuses the recipe: first send ``{"training_mode": "manual"}`` in `POST .../update
 <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.
 

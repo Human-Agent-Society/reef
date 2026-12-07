@@ -1,8 +1,8 @@
 """Training, on Tinker: AutoEnvScaling's algorithm, each rollout's reward minus its task's mean reward.
 
-AutoEnvScaling has no recipe class of its own: its deployments run the built-in generated-task recipe
-(``reef.control.recipe.generated_tasks:GeneratedTaskRecipe``). A task job names this algorithm as its ``objective`` by its
-dotted reference, as the AutoEnvScaling examples on Tinker do. The training service resolves the reference.
+AutoEnvScaling has no recipe class of its own: its recipe files run the generated-task method
+(``GeneratedTaskSamples`` and ``GeneratedTaskJobData`` over ``WeightTrainingRecipe``). A task job names this
+algorithm as its ``objective`` by its dotted reference, as the AutoEnvScaling examples on Tinker do. The training service resolves the reference.
 Once for each job, it calls ``prepare_job`` with the job's complete data, in which the rollouts of each task form
 one group.
 

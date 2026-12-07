@@ -705,7 +705,7 @@ def test_task_generation_contracts_do_not_depend_on_their_consumers() -> None:
             "reef.samples.generator",
             ("reef.train", "reef.control.recipe", "recipes"),
         ),
-        ("reef.samples.generated_tasks.generator", "reef.control.recipe.generated_tasks", ("reef.train", "recipes")),
+        ("reef.samples.generated_tasks.generator", "reef.samples.generated_tasks", ("reef.train", "recipes")),
     ):
         module = importlib.import_module(module_name)
         imported = _imported_modules(ast.parse(inspect.getsource(module)), package=package)

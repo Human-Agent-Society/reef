@@ -42,8 +42,8 @@ Manages the scenarios and runs their training in the background.
     job, and each job's progress into commits.
   - `workers/`: background workers for training, serving, sync and cleanup.
   - `operations/`: the actions that a client can ask for. The HTTP routes call them.
-  - `recipe/`: the recipe that control runs on a scenario: the recipe contract, its loading, the decision interface
-    between control and a recipe, and the built-in recipes `sft`, `dataset` and `generated_tasks`.
+  - `recipe/`: the recipe that control runs on a scenario: the recipe contract, its loading, and the decision
+    interface between control and a recipe.
 
 ### Domain
 

@@ -43,7 +43,7 @@ Designer may read, then `validate`.
 
 ## What it trains
 
-The served model's weights, on tasks that the served model writes. Each round of the built-in generated-task recipe is
+The served model's weights, on tasks that the served model writes. Each round of the generated-task recipe is
 one SPADE generation:
 
 1. The Designer writes `count` tasks through the

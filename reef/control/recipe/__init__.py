@@ -38,9 +38,10 @@ every ``Recipe`` carries ``activation``, built from the top-level
 artifact that training makes serves. The contract lives in
 ``reef.core.activation``; the built-in rules live in ``reef.evaluation``.
 
-The built-in recipes are the modules ``sft``, ``dataset`` and ``generated_tasks``; their samples classes live in
-``reef.samples`` and their jobs classes in ``reef.train.jobs``. Other learning methods live outside the core
-package. The repository's sibling
+A recipe file can make a method of the classes that Reef ships, with no class of its own: it mounts
+``reef.control.recipe:WeightTrainingRecipe`` and names the report type, the samples class of ``reef.samples``, the
+jobs class of ``reef.train.jobs`` and the job parameters, such as the ``objective``. Other learning methods live
+outside the core package. The repository's sibling
 ``recipes`` tree contains cookbook implementations, but Reef neither imports
 them at boot nor ships them in its wheel. A scenario mounts one by its dotted
 ``package.module:ClassName`` reference.

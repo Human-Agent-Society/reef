@@ -32,11 +32,7 @@ from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
 from reef.storage.sql.data.store import PostgresDataStore
 from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
-from reef.storage.sql.scenario.database import (
-    SQLScenarioDatabase,
-    move_older_recipe_references,
-    move_older_samples_config,
-)
+from reef.storage.sql.scenario.database import SQLScenarioDatabase, move_older_recipes, move_older_samples_config
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
     evaluation_digest_table,
@@ -118,7 +114,7 @@ class PostgresRecordDatabase:
                     move_older_samples_config(connection, self.settings_table)
                     connection.execute(version.update().values(version=POSTGRES_SCHEMA_VERSION))
                 # Each open runs the move of the recipe references, which finds no row after the first (no new version).
-                move_older_recipe_references(connection, self.settings_table)
+                move_older_recipes(connection, self.settings_table)
         except BaseException:
             self._engine.dispose()
             raise

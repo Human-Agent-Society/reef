@@ -3,7 +3,7 @@ SFT: supervised fine-tuning
 
 SFT trains the model's weights on target responses, with token cross-entropy. Use it for demonstrations, imported
 responses or uploaded conversations; for the model's own responses, use `SDFT <../../../recipes/sdft/README.md>`__.
-``reef.control.recipe.sft:SFTRecipe`` ships with Reef.
+Its classes ship with Reef: a recipe file names them, with no recipe class of its own.
 
 - **You need:** Slime (`Train model weights <../evolve-your-model.rst>`__) or
   `Tinker <../production.rst#train-with-tinker>`__.
@@ -19,7 +19,7 @@ The deployment file, ``serve.yaml``, trains with Slime:
    training:
      backend: slime
 
-The recipe file, ``recipe.yaml``, selects SFT and sets Slime's training hyperparameters of each job
+The recipe file, ``recipe.yaml``, makes SFT and sets Slime's training hyperparameters of each job
 (`Set Slime's options <../../reference/configuration-training.rst#set-slime-s-options>`__). Mount it with
 ``reef scenario mount my-agent recipe.yaml``
 (`Mount a recipe on a scenario <../../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__):
@@ -27,9 +27,12 @@ The recipe file, ``recipe.yaml``, selects SFT and sets Slime's training hyperpar
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe.sft:SFTRecipe
+     implementation: reef.control.recipe:WeightTrainingRecipe
+     report: reef.core.reports:TeacherContextReport
      config:
+       job-parameter-kinds: [trajectory]
        job-parameters:
+         objective: sft
          options:
            global-batch-size: 64
            rollout-batch-size: 64
@@ -40,6 +43,22 @@ The recipe file, ``recipe.yaml``, selects SFT and sets Slime's training hyperpar
        max-tokens: 8192
      jobs:
        job-samples: 64
+   pipeline:
+     samples:
+       module: reef.samples.sft:SFTSamples
+     jobs:
+       module: reef.train.jobs.sft:SFTJobData
+
+What each part of SFT does:
+
+- ``report``: the reports hold a demonstration (`What it trains`_).
+- ``pipeline.samples``: ``SFTSamples`` puts the target response after the recorded request, as the only turn that
+  trains.
+- ``pipeline.jobs``: ``SFTJobData`` holds the samples as they come. It also takes uploaded trajectories and imported
+  train tasks.
+- ``job-parameters.objective``: ``sft``, the token cross-entropy of each turn that trains, on Slime or Tinker.
+- ``job-parameter-kinds``: only trajectory jobs get the parameters. An imported train task trains only for a training
+  request that gives its objective and its rollouts.
 
 Write an inference record and a report for each example
 (`file format <../../reference/http-api-records.rst#post-reef-records>`__):
@@ -85,5 +104,6 @@ To train on whole conversations,
 Results and code
 ----------------
 
-No measured results yet. Code: `reef/control/recipe/sft.py <../../../reef/control/recipe/sft.py>`__; tests:
+No measured results yet. Code: `reef/samples/sft.py <../../../reef/samples/sft.py>`__ and
+`reef/train/jobs/sft.py <../../../reef/train/jobs/sft.py>`__; tests:
 `tests/control/recipe/test_sft_recipe.py <../../../tests/control/recipe/test_sft_recipe.py>`__.

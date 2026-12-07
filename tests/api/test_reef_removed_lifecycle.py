@@ -75,10 +75,10 @@ def test_recipe_symbols_are_removed_in_favor_of_processors_and_trainer() -> None
         "reef.api.routes.agent_record",
         # The package holds the code of one run, not tasks: it is reef.harness.runs.
         "reef.harness.tasks",
-        # The built-in recipes keep no stage modules of their own.
-        "reef.control.recipe.dataset.processor",
-        "reef.control.recipe.generated_tasks.processor",
-        "reef.control.recipe.sft.processor",
+        # The built-in recipe classes are recipe files over WeightTrainingRecipe.
+        "reef.control.recipe.dataset",
+        "reef.control.recipe.generated_tasks",
+        "reef.control.recipe.sft",
     ],
 )
 def test_old_naming_modules_are_removed(module: str) -> None:

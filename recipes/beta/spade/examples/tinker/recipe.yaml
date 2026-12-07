@@ -2,7 +2,8 @@
 # mount it on the scenario that trains:
 #   reef scenario mount spade recipes/beta/spade/examples/tinker/recipe.yaml
 recipe:
-  implementation: reef.control.recipe.generated_tasks:GeneratedTaskRecipe
+  implementation: reef.control.recipe:WeightTrainingRecipe
+  report: reef.core.reports:ScoredRolloutReport
   config:
     job_parameters:
       # The algorithm that trains the rollouts. Replace this reference with a TinkerAlgorithm that you provide,
@@ -46,3 +47,10 @@ recipe:
   # One task job holds up to buffer-size saved tasks; Tinker rolls them out and trains on their task groups.
   jobs:
     buffer-size: 2
+# The generated-task method: the samples class runs the rounds of task generation, and the jobs class makes each job
+# of generated tasks a task job.
+pipeline:
+  samples:
+    module: reef.samples.generated_tasks:GeneratedTaskSamples
+  jobs:
+    module: reef.train.jobs.generated_tasks:GeneratedTaskJobData

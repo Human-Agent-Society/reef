@@ -42,7 +42,7 @@ from reef.train.service.worker import JobQueueComponent
 
 OPENCLAWRL_RECIPE = "recipes.openclawrl.recipe:OpenClawRLRecipe"
 SAO_RECIPE = "recipes.sao.recipe:SAORecipe"
-GENERATED_TASK_RECIPE = "reef.control.recipe.generated_tasks:GeneratedTaskRecipe"
+WEIGHT_TRAINING_RECIPE = "reef.control.recipe:WeightTrainingRecipe"
 
 
 def test_configured_handler_rejects_a_function() -> None:
@@ -378,14 +378,14 @@ def test_the_pipeline_section_reaches_the_recipe() -> None:
             "module": "reef.samples.generated_tasks:GeneratedTaskSamples",
             "config": {"generator": generator},
         },
+        "jobs": {"module": "reef.train.jobs.generated_tasks:GeneratedTaskJobData"},
     }
 
     # The recipe trains task jobs, so its jobs carry the training component's rollout settings.
     recipe_config = {"job_parameters": {"rollout": {"rollouts_per_task": 2}}}
-    recipe = load(recipe=GENERATED_TASK_RECIPE, pipeline_settings=pipeline, recipe_config=recipe_config)
+    recipe = load(recipe=WEIGHT_TRAINING_RECIPE, pipeline_settings=pipeline, recipe_config=recipe_config)
 
     stages = recipe.pipeline_stages
-    # A stage the section leaves out is the recipe's own, with no config.
     assert stages is not None and stages.jobs.plugin_class.__name__ == "GeneratedTaskJobData"
     assert stages.jobs.config == {}
     assert stages.samples is not None and stages.samples.plugin_class.__name__ == "GeneratedTaskSamples"

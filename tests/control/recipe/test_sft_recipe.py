@@ -1,4 +1,4 @@
-"""The built-in SFT recipe: the supervised sample, the stages, the recipe, and the Slime wire payload.
+"""The SFT recipe file: the supervised sample, the stages, the recipe, and the Slime wire payload.
 
 Everything here is torch/ray free. The stages make ATIF samples and load no tokenizer. The training component renders
 them with its model's chat template (``rendered_job_data``); here that template is a fake Hugging Face tokenizer in a
@@ -11,11 +11,10 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
+from tests.support.recipe_files import sft_recipe
 
 from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.loading import build_recipe, load_recipe
 from reef.control.recipe.registry import recipe_class_for
-from reef.control.recipe.sft import SFTRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import JobData, TrajectorySample
@@ -325,23 +324,16 @@ def test_settings_refuse_the_removed_rendering_keys(config: dict[str, Any]) -> N
 
 
 @pytest.mark.unit
-def test_sft_recipe_resolves_by_dotted_reference_and_builds_its_stages() -> None:
-    reference = "reef.control.recipe.sft:SFTRecipe"
-    assert recipe_class_for(reference) is SFTRecipe
-
-    recipe = build_recipe(
-        reference,
-        {},
+def test_the_sft_recipe_file_builds_its_stages_and_names_the_objective() -> None:
+    recipe = sft_recipe(
         {
             "pipeline": {
                 "samples": {"config": {"target": "response", "max_tokens": 8}},
                 "jobs": {"config": {"buffer_size": 256}},
             }
-        },
+        }
     )
 
-    assert isinstance(recipe, SFTRecipe)
-    assert recipe.name == "sft"
     assert recipe.report_type is TeacherContextReport
     # The built-in name is the objective on every backend, and only a trajectory job gets it: a task job trains only
     # for a request that gives its parameters.
@@ -358,19 +350,20 @@ def test_sft_recipe_resolves_by_dotted_reference_and_builds_its_stages() -> None
 
 
 @pytest.mark.unit
-def test_sft_recipe_builds_without_stage_config_and_rejects_removed_keys_and_objective_options() -> None:
-    def sft_recipe(config: Mapping[str, Any]) -> SFTRecipe:
-        recipe = load_recipe(SFTRecipe, config, {})
-        assert isinstance(recipe, SFTRecipe)
-        return recipe
-
+def test_the_sft_recipe_file_builds_without_stage_config_and_rejects_removed_keys() -> None:
     context = PipelineContext("science", TeacherContextReport)
     assert TrainingPipeline.of(sft_recipe({}).stages(), context).samples.target == "demonstration"
     removed = {"pipeline": {"samples": {"config": {"tokenizer_path": "/models/served"}}}}
     with pytest.raises(PluginConfigError, match="unknown config fields: tokenizer_path"):
         TrainingPipeline.of(sft_recipe(removed).stages(), context)
-    with pytest.raises(RecipeConfigError, match=r"job-parameters\.options"):
-        sft_recipe({"optimization": {"label_smoothing": 0.1}})
+
+
+@pytest.mark.unit
+def test_the_removed_sft_class_names_the_recipe_file_values() -> None:
+    with pytest.raises(
+        RecipeConfigError, match=r"SFTRecipe was removed: mount reef\.control\.recipe:WeightTrainingRecipe"
+    ):
+        recipe_class_for("reef.control.recipe.sft:SFTRecipe")
 
 
 # --- algorithm and Slime wire payload ----------------------------------------
@@ -533,7 +526,7 @@ def test_a_long_sample_is_left_out_and_a_template_that_changes_earlier_turns_tra
 
 @pytest.mark.unit
 def test_the_sft_recipe_takes_uploaded_trajectories_as_rendered_samples(tokenizer: TurnTokenizer) -> None:
-    assert SFTRecipe.pipeline_spec().jobs is SFTJobData and SFTJobData.accepts_trajectories
+    assert sft_recipe().stages().jobs.plugin_class is SFTJobData and SFTJobData.accepts_trajectories
     context = PipelineContext("science", TeacherContextReport)
     pipeline = TrainingPipeline(
         context,
@@ -550,6 +543,6 @@ def test_the_sft_recipe_takes_uploaded_trajectories_as_rendered_samples(tokenize
 
 
 def test_sft_configures_trajectory_jobs_and_trains_imported_tasks_only_by_request() -> None:
-    recipe = SFTRecipe(job_parameters={"save_interval": 50})
+    recipe = sft_recipe({"data": {"job_parameters": {"save_interval": 50}}})
     assert recipe.parameters_by_kind("slime") == {"trajectory": {"objective": "sft", "save_interval": 50}}
     assert SFTJobData.accepts_trajectories and SFTJobData.accepts_imported_tasks
