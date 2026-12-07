@@ -711,9 +711,9 @@ class ArtifactEvaluationSettings:
     ``artifact_id``.
 
     Values: ``component`` is None, for the one component of the snapshots that has a kind, or a non-empty
-    component name. ``harness``, ``model``, ``task_names``, ``rollouts_per_task``, ``environment``,
-    ``max_concurrent_rollouts``, ``max_failed_fraction`` and ``log_probs`` meet the conditions of
-    ``ArtifactEvaluationRequest``.
+    component name. ``environment`` is None, for the deployment's ``sandbox.tasks.provider``, or meets the
+    conditions of ``ArtifactEvaluationRequest``, as do ``harness``, ``model``, ``task_names``, ``rollouts_per_task``,
+    ``max_concurrent_rollouts``, ``max_failed_fraction`` and ``log_probs``.
     ``collection`` is None, or the non-empty name of a collection of the scenario's owner, and then ``task_names`` is
     empty: the evaluation runs the eval tasks of the collection. ``num_samples`` is None, to run every task that the
     other fields select, or a positive int: the most tasks that the evaluation runs (``sampled_task_names``).
@@ -728,7 +728,7 @@ class ArtifactEvaluationSettings:
     model: str | None = None
     task_names: tuple[str, ...] = ()
     rollouts_per_task: int = 1
-    environment: str = "docker"
+    environment: str | None = None
     max_concurrent_rollouts: int | None = None
     max_failed_fraction: float | None = None
     collection: str | None = None
@@ -750,13 +750,14 @@ class ArtifactEvaluationSettings:
         if self.collection is not None and self.task_names:
             raise ValueError("an artifact evaluation gives collection or task_names, not both")
         # The request of any snapshot checks every other field.
-        checked = self.request("any", self.component or "any")
+        checked = self.request("any", self.component or "any", task_sandbox_provider="docker")
         object.__setattr__(self, "harness", checked.harness)
 
-    def request(self, artifact_id: str, component: str) -> ArtifactEvaluationRequest:
-        """The request to evaluate ``component`` of the artifact ``artifact_id`` with these settings. It has no
-        collection: the evaluation service adds the tasks of ``collection`` when it accepts the request, and then
-        keeps the tasks that ``sampled_task_names`` gives."""
+    def request(self, artifact_id: str, component: str, *, task_sandbox_provider: str) -> ArtifactEvaluationRequest:
+        """The request to evaluate ``component`` of the artifact ``artifact_id`` with these settings, in
+        ``environment`` or, when it is None, in ``task_sandbox_provider``, the deployment's ``sandbox.tasks.provider``.
+        It has no collection: the evaluation service adds the tasks of ``collection`` when it accepts the request,
+        and then keeps the tasks that ``sampled_task_names`` gives."""
         return ArtifactEvaluationRequest(
             artifact_id,
             component,
@@ -764,7 +765,7 @@ class ArtifactEvaluationSettings:
             self.model,
             self.task_names,
             self.rollouts_per_task,
-            self.environment,
+            task_sandbox_provider if self.environment is None else self.environment,
             self.max_concurrent_rollouts,
             self.max_failed_fraction,
             log_probs=self.log_probs,
@@ -843,7 +844,7 @@ class ArtifactEvaluationSettings:
             value.get("model"),
             tuple(task_names),
             value.get("rollouts_per_task", 1),
-            value.get("environment", "docker"),
+            value.get("environment"),
             value.get("max_concurrent_rollouts"),
             value.get("max_failed_fraction"),
             value.get("collection"),

@@ -26,9 +26,7 @@ TRAINING_DIR = ".training"
 
 
 #: The keys of the deployment's ``harness`` section, which the recipe's ``evolution`` section refuses.
-DEPLOYMENT_KEYS = frozenset(
-    {"adapter", "binary", "models", "model_metadata", "state_dir", "executor", "sandbox", "agent"}
-)
+DEPLOYMENT_KEYS = frozenset({"adapter", "binary", "models", "model_metadata", "state_dir", "agent"})
 
 
 @dataclass(frozen=True)
@@ -41,10 +39,11 @@ class HarnessDeploymentSettings(Settings):
     ``model_metadata`` maps a model name to its metadata. ``state_dir`` is the non-empty directory of every
     scenario's history and job records: ``scenario_state_dir`` and ``component_state_dir`` name a scenario's and
     a component's directory under it, and ``training_dir`` the directory of the harness training component's jobs
-    and starts. ``executor`` and ``sandbox`` choose where tasks run (``reef.execution.sandbox.config.build_executor``),
-    and ``agent`` which coding agent a method runs and where (``reef.train.harness_backend.agent.settings``),
-    ``None`` for none. ``inference_url`` is the server's own setting (``ServiceSettings.harness_inference_url``),
-    which the server reads before this section.
+    and starts. ``agent`` is which coding agent a method runs (``reef.train.harness_backend.agent.settings``),
+    ``None`` for none. ``run_sandbox`` and ``agent_sandbox`` are not keys of the section: they are the deployment's
+    ``sandbox.harness-runs`` (``reef.execution.sandbox.config.build_executor``) and ``sandbox.harness-agent``
+    (``None`` for its default), which the server sets after it parses the section. ``inference_url`` is the server's
+    own setting (``ServiceSettings.harness_inference_url``), which the server reads before this section.
     Purpose: the server parses it from the deployment (``reef.api.assembly.server``); the harness training
     component builds itself from it, and a harness recipe checks its seed tree against ``adapter``.
     """
@@ -79,29 +78,16 @@ class HarnessDeploymentSettings(Settings):
             "the working directory of the Reef process."
         ),
     )
-    executor: str = config_option(
-        "local",
-        help=(
-            "Where tasks run: local, sandbox, e2b, modal, or the package.module:ClassName of another cloud sandbox "
-            "provider (a RemoteExecutor subclass)."
-        ),
-    )
-    sandbox: Mapping[str, Any] | None = config_option(
-        None,
-        help=(
-            "The sandbox settings of the run executor: egress_hosts, limits and env_from for sandbox; the"
-            " provider's options, forward_ports and env_from for a cloud sandbox."
-        ),
-    )
     agent: Mapping[str, Any] | None = config_option(
         None,
         help=(
-            "The coding agent a method runs: adapter, binary, sandbox and timeout_s. sandbox is bwrap or "
-            "seatbelt (the host's local sandbox), none, e2b, modal or a package.module:ClassName as for executor. "
-            "An agent on the harness's own adapter without a binary runs on harness.binary. Unset runs no agent, "
-            "and a job whose method needs one fails its check."
+            "The coding agent a method runs: adapter, binary and timeout_s. sandbox.harness-agent sets where it "
+            "runs. An agent on the harness's own adapter without a binary runs on harness.binary. Unset runs no "
+            "agent, and a job whose method needs one fails its check."
         ),
     )
+    run_sandbox: Mapping[str, Any] = field(default_factory=dict)
+    agent_sandbox: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if not self.state_dir.strip():

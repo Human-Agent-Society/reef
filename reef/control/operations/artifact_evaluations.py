@@ -177,6 +177,8 @@ class ArtifactEvaluations:
     Values: ``dispatcher`` holds the scenarios. ``queue`` is the dispatcher's work queue, which carries the rollouts
     to the evaluation service's workers. ``sources`` reads the harness tree of an artifact item. ``new_artifacts``
     reports the new artifacts that Reef evaluates with each scenario's settings, or is None for no automatic evaluation.
+    ``task_sandbox_provider`` is the deployment's ``sandbox.tasks.provider``: the environment of each evaluation whose
+    settings name none.
     ``requires_prepared_templates`` is the deployment's ``evaluation.require_prepared_templates``: each new evaluation
     on e2b runs a trial only from its task's prepared templates (``EvaluationRollout.requires_prepared_templates``).
     If ``pin_task_files`` is true, Reef stores the task files digests when it accepts an evaluation.
@@ -195,6 +197,7 @@ class ArtifactEvaluations:
         self,
         dispatcher: Dispatcher,
         *,
+        task_sandbox_provider: str = "docker",
         new_artifacts: NewArtifacts | None = None,
         sources: ArtifactSources | None = None,
         requires_prepared_templates: bool = False,
@@ -205,6 +208,7 @@ class ArtifactEvaluations:
         if not isinstance(pin_task_files, bool):
             raise TypeError("pin_task_files is a bool")
         self.dispatcher = dispatcher
+        self.task_sandbox_provider = task_sandbox_provider
         self.sources = ArtifactSources.from_setting(()) if sources is None else sources
         self.new_artifacts = new_artifacts
         self.requires_prepared_templates = requires_prepared_templates
@@ -673,7 +677,7 @@ class ArtifactEvaluations:
             raise ValueError(f"the artifacts of scenario {current.name!r} hold no component {component!r}")
         if artifact_id is None:
             artifact_id = current.artifact_selection().components[component]
-        request = settings.request(artifact_id, component)
+        request = settings.request(artifact_id, component, task_sandbox_provider=self.task_sandbox_provider)
         kind = kinds[component]
         if kind is None:
             raise ValueError(f"component {component!r} is no side of a policy, so Reef cannot evaluate it")

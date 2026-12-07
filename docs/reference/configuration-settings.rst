@@ -488,7 +488,7 @@ Training backend and teacher engine.
 Harness
 ~~~~~~~
 
-The harness that every scenario of the deployment evolves: the adapter, the models, where tasks run and the coding agent. With this section, the deployment has a harness component, and a training service builds the harness training component from it.
+The harness that every scenario of the deployment evolves: the adapter, the models and the coding agent. With this section, the deployment has a harness component, and a training service builds the harness training component from it.
 
 .. container:: config
 
@@ -517,14 +517,24 @@ The harness that every scenario of the deployment evolves: the adapter, the mode
    ``harness.state-dir`` : string : .reef/harness
        The directory of each scenario's history and job records. A relative path resolves against the working directory of the Reef process.
 
-   ``harness.executor`` : string : local
-       Where tasks run: local, sandbox, e2b, modal, or the package.module:ClassName of another cloud sandbox provider (a RemoteExecutor subclass).
-
-   ``harness.sandbox`` : object : unset
-       The sandbox settings of the run executor: egress_hosts, limits and env_from for sandbox; the provider's options, forward_ports and env_from for a cloud sandbox.
-
    ``harness.agent`` : object : unset
-       The coding agent a method runs: adapter, binary, sandbox and timeout_s. sandbox is bwrap or seatbelt (the host's local sandbox), none, e2b, modal or a package.module:ClassName as for executor. An agent on the harness's own adapter without a binary runs on harness.binary. Unset runs no agent, and a job whose method needs one fails its check.
+       The coding agent a method runs: adapter, binary and timeout_s. sandbox.harness-agent sets where it runs. An agent on the harness's own adapter without a binary runs on harness.binary. Unset runs no agent, and a job whose method needs one fails its check.
+
+Sandboxes
+~~~~~~~~~
+
+Where tasks and agents run, one subsection for each purpose. Each subsection names a ``provider``, and a harness subsection holds that provider's options beside it.
+
+.. container:: config
+
+   ``sandbox.tasks.provider`` : string : docker
+       Where Harbor task trials run, for the evaluations and the generator: docker, e2b or modal. An evaluation request that names no environment uses it.
+
+   ``sandbox.harness-runs`` : object : {}
+       Where the runs of a harness recipe run: provider (none, host, e2b, modal or a package.module:ClassName; default none) and its options. none runs on the Reef host without isolation; host is the host's sandbox, bubblewrap on Linux and Seatbelt on macOS. Options: egress_hosts, limits and env_from for host; the provider's options, forward_ports and env_from for a cloud sandbox.
+
+   ``sandbox.harness-agent`` : object : unset
+       Where a harness method's own coding agent (harness.agent) runs: provider (host, none, e2b, modal or a package.module:ClassName) and its options. Unset runs the agent in the host's sandbox where the host has one, and runs no agent where it has none.
 
 Evaluation
 ~~~~~~~~~~
@@ -597,9 +607,6 @@ The generator process, which writes, checks and runs Harbor tasks.
 
    ``generator.harbor`` : string : unset
        The harbor command line for the oracle check; found on PATH by default.
-
-   ``generator.environment`` : string : docker
-       The Harbor environment of the checks and rollouts: docker, or e2b or modal on a host without Docker.
 
    ``generator.concurrency`` : integer : 2
        Rollouts in flight across all rollout requests.

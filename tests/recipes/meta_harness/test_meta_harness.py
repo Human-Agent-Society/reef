@@ -357,16 +357,23 @@ def test_terminus_extension_uses_shared_recipe_run_runner_and_publication(tmp_pa
     config = meta_harness_sections(tmp_path, adapter="terminus")
     evolution = config["evolution"]
     config["harness"].pop("binary")
-    config["harness"].update(
-        executor="sandbox",
-        sandbox={"egress_hosts": ["api.e2b.dev"], "env_from": ["REEF_TERMINUS_ENVIRONMENT", "E2B_API_KEY"]},
-    )
+    run_sandbox = {
+        "provider": "host",
+        "egress_hosts": ["api.e2b.dev"],
+        "env_from": ["REEF_TERMINUS_ENVIRONMENT", "E2B_API_KEY"],
+    }
     evolution["evaluation"].update(task_timeout_s=17, forbid_residue=True, tasks=["test/hello-world"])
     environ = {"REEF_TERMINUS_ENVIRONMENT": "e2b", "E2B_API_KEY": "test-only"}
     recipe = build_recipe(config["implementation"], environ, config=config)
     recipe, live = rebuilt_recipe(
         recipe,
-        configured_live(recipe, LiveObjects(runtime=served_runtime()), environ, config["harness"]),
+        configured_live(
+            recipe,
+            LiveObjects(runtime=served_runtime()),
+            environ,
+            config["harness"],
+            sandbox={"harness_runs": run_sandbox},
+        ),
         scorer=resolve_task_scorer(lambda task, result: result.trajectory[0]["reward"]),
         models={"proposer": QueueChat(proposal_reply(SEED, proposed))},
     )

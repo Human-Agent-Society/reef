@@ -10,7 +10,7 @@ of each plug point except the activation rule. The recipe file holds that one, s
 (`The recipe file <../reference/configuration-recipe.rst>`__).
 
 .. figure:: ../assets/production-interfaces-light.svg
-   :alt: The plug points of a Reef deployment around its seven services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, each plug point has a setting and a base class. The deployment file holds each setting, except activation: the recipe file that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: harness.executor, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
+   :alt: The plug points of a Reef deployment around its seven services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, each plug point has a setting and a base class. The deployment file holds each setting, except activation: the recipe file that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
 
 .. list-table::
    :header-rows: 1
@@ -42,7 +42,7 @@ of each plug point except the activation rule. The recipe file holds that one, s
      - ``ActivationRule``
    * - `Sandbox <#sandbox>`__
      - evaluation, training
-     - ``environment`` of an evaluation; ``harness.executor``
+     - ``sandbox``
      - Docker, E2B, Modal; the host, bubblewrap, Seatbelt
      - ``RemoteExecutor``
    * - `Harness adapter <#harness-adapter>`__
@@ -749,9 +749,10 @@ Sandbox
 
 **What it does.** It runs a task away from the Reef process. Two services start sandboxes:
 
-- The evaluation service runs each rollout of an evaluation in one Harbor environment: Docker, E2B or Modal.
-- The training service runs the evaluation runs of a harness recipe (``harness.executor``) and the coding agent of a
-  harness method (``harness.agent.sandbox``) on a program executor.
+- The evaluation service runs each rollout of an evaluation in one Harbor environment: Docker, E2B or Modal
+  (``sandbox.tasks``).
+- The training service runs the evaluation runs of a harness recipe (``sandbox.harness-runs``) and the coding agent of
+  a harness method (``sandbox.harness-agent``) on a program executor.
 
 **Base class.** A cloud sandbox provider is a subclass of ``RemoteExecutor`` and one of ``RemoteSession``
 (`reef/execution/sandbox/remote.py <../../reef/execution/sandbox/remote.py>`__). The base classes copy the files,
@@ -826,26 +827,29 @@ The session's abstract methods, as the base class declares them:
    def stop(self) -> None:
        """Stop the sandbox."""
 
-**Setting.** An evaluation names its environment in the request: ``"environment": "e2b"`` in the body of
-``POST /reef/scenarios/{scenario}/evaluations``; the default is ``docker``. The ``harness`` section of the deployment
-file, ``serve.yaml``, names the executor of the harness runs, with the executor's options in ``sandbox``
-(`harness.yaml <../../tests/contributing/data/production_interfaces/harness.yaml>`__):
+**Setting.** The ``sandbox`` section of the deployment file, ``serve.yaml``, has one subsection for each purpose.
+Each subsection names a ``provider``:
+
+- ``sandbox.tasks.provider`` is the Harbor environment of the evaluations and the generator (default ``docker``).
+  An evaluation can name another in its request: ``"environment": "e2b"`` in the body of
+  ``POST /reef/scenarios/{scenario}/evaluations``.
+- ``sandbox.harness-runs`` is the sandbox of the runs of a harness recipe (default ``none``), with the provider's
+  options beside ``provider``
+  (`harness.yaml <../../tests/contributing/data/production_interfaces/harness.yaml>`__):
 
 .. code:: yaml
 
-   harness:
-     # The harness adapter: a built-in name, or a name of the reef.harness_adapters entry point group.
-     adapter: pi
-     # Where the evaluation runs execute: local, sandbox, e2b, modal, or a RemoteExecutor class.
-     executor: tests.support.remote_sandbox_plugin:StandInRemoteExecutor
-     # The options of the executor: its from_config gets this section.
-     sandbox:
+   sandbox:
+     harness-runs:
+       # Where the runs of a harness recipe execute: none, host, e2b, modal, or a RemoteExecutor class.
+       provider: tests.support.remote_sandbox_plugin:StandInRemoteExecutor
+       # The provider's options: its from_config gets them.
        region: eu
 
-``harness.agent.sandbox`` selects the sandbox of the coding agent in the same way. It takes ``bwrap``,
-``seatbelt``, ``none``, ``e2b``, ``modal`` or a class reference. Unset, it is the local sandbox of the host, where
-the host has one. One evaluation process holds ``evaluation.max-sandboxes`` sandboxes at once (4 by default), in any
-environment.
+- ``sandbox.harness-agent`` selects the sandbox of the coding agent in the same way. It takes ``host``, ``none``,
+  ``e2b``, ``modal`` or a class reference. Unset, it is the host's sandbox, where the host has one.
+
+One evaluation process holds ``evaluation.max-sandboxes`` sandboxes at once (4 by default), in any environment.
 
 .. list-table::
    :header-rows: 1
@@ -856,32 +860,32 @@ environment.
      - Credentials (environment variables)
      - Limits
      - Tested by
-   * - ``docker``: evaluation environment
+   * - ``docker``: tasks
      - The Docker daemon of the host of the evaluation service
      - None
      - None
      - Builds the image of each task on that host
      - Fake: `test_rollout_worker.py <../../tests/evaluation/test_rollout_worker.py>`__ runs each rollout with
        a stand-in for the task run. The tests start no container.
-   * - ``e2b``: evaluation environment and executor
+   * - ``e2b``: tasks, harness runs, harness agent
      - E2B sandboxes
      - ``reef-infra[e2b]``
      - ``E2B_API_KEY``
-     - A task with several Compose services needs an AgentENV deployment. As an executor: E2B grants a sandbox
+     - A task with several Compose services needs an AgentENV deployment. For a harness: E2B grants a sandbox
        one hour at a time, and Reef renews it; ``egress_hosts`` and ``limits`` are refused.
      - Fake: `test_e2b_executor.py <../../tests/harness/test_e2b_executor.py>`__ and
        `tests/sandbox/ <../../tests/sandbox>`__. Real, opt-in:
        `test_e2b_run.py <../../tests/smoke/test_e2b_run.py>`__ with ``REEF_TEST_E2B=1``.
-   * - ``modal``: evaluation environment and executor
+   * - ``modal``: tasks, harness runs, harness agent
      - Modal sandboxes
      - ``reef-infra[modal]``
      - ``MODAL_TOKEN_ID``, ``MODAL_TOKEN_SECRET``, or the profile of ``~/.modal.toml``
-     - A sandbox lives 24 hours at most. As an executor: the sandboxes are in the Modal app ``reef-sandboxes``,
+     - A sandbox lives 24 hours at most. For a harness: the sandboxes are in the Modal app ``reef-sandboxes``,
        and ``egress_hosts`` and ``limits`` are refused.
      - Fake: `test_modal_executor.py <../../tests/sandbox/test_modal_executor.py>`__ replaces the Modal SDK.
        Real, opt-in: `test_modal_sandbox.py <../../tests/smoke/test_modal_sandbox.py>`__ with
        ``REEF_TEST_MODAL=1``.
-   * - ``sandbox``: executor
+   * - ``host``: harness runs, harness agent (its default)
      - bubblewrap on Linux, Seatbelt on macOS, on the Reef host
      - None; ``bwrap`` on the host
      - None
@@ -889,7 +893,7 @@ environment.
      - Real: the tests marked ``sandbox`` run bubblewrap in CI
        (`test_native_harness.py <../../tests/harness/test_native_harness.py>`__). Seatbelt: tests that run on
        macOS only, which CI does not run.
-   * - ``local``: executor (default)
+   * - ``none``: harness runs (its default), harness agent
      - The Reef host, with no isolation
      - None
      - None

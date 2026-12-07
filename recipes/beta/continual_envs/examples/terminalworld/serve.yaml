@@ -37,7 +37,6 @@ inference:
 # the generator checks them itself on this host.
 generator:
   tasks-root: ${REEF_CONTINUAL_ENVS_STATE_DIR}/tasks
-  environment: docker
 training:
   backend: slime
   ready-timeout: 3600

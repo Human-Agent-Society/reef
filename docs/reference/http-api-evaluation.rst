@@ -44,8 +44,8 @@ Starts an evaluation.
    ``rollouts_per_task`` : integer : 1
        Rollouts of each task.
 
-   ``environment`` : string : docker
-       The Harbor environment.
+   ``environment`` : string or null
+       The Harbor environment; null or left out uses the deployment's ``sandbox.tasks.provider``.
 
    ``max_concurrent_rollouts`` : integer or null
        Rollouts at once; ``evaluation.max-sandboxes`` limits each process.

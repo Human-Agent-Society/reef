@@ -14,14 +14,13 @@ harness:
   # The recipe's method, recipes.beta.reefine:ReefineMethod, answers each request. A coding agent (pi) does
   # it: the agent edits the step's tree, runs the changed harness to prove it, and stops. Jailed with
   # bubblewrap and pasta where the host has them; without them the served model answers in text, unless
-  # agent.sandbox (or REEF_AGENT_SANDBOX) is a cloud sandbox (e2b with E2B_API_KEY, or modal with Modal's
-  # token), or none, which runs the agent unisolated (trusted clients only).
+  # sandbox.harness-agent.provider is a cloud sandbox (e2b with E2B_API_KEY, or modal with Modal's token), or
+  # none, which runs the agent unisolated (trusted clients only).
   agent:
     timeout_s: 1800
   # Each step's workspace (its tree, material, calls and output) and the history of every candidate, one
-  # directory per scenario. It stays outside the
-  # checkout: with agent.sandbox none the agent works in a step's directory, and pi reads every AGENTS.md
-  # and CLAUDE.md in the directories above it.
+  # directory per scenario. It stays outside the checkout: with sandbox.harness-agent.provider none the agent works
+  # in a step's directory, and pi reads every AGENTS.md and CLAUDE.md in the directories above it.
   state_dir: ~/.reef/reefine/harness
 
 inference:

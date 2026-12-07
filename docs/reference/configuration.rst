@@ -73,6 +73,9 @@ A deployment file can have these sections:
      - The generator process, which writes, checks and runs Harbor tasks.
    * - ``execution`` and ``executors``
      - Where each kind of worker runs, and named executor profiles.
+   * - ``sandbox``
+     - Where tasks and agents run: the Harbor tasks of evaluations and the generator, the runs of a harness recipe,
+       and a harness method's coding agent.
    * - ``observability``
      - Experiment tracking and record tracing.
    * - ``harness``

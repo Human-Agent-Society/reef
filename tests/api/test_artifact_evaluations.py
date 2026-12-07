@@ -1631,6 +1631,27 @@ def test_an_evaluation_with_a_harbor_agent_starts_without_reading_a_task_file(tm
     asyncio.run(run())
 
 
+def test_an_evaluation_without_an_environment_runs_in_the_deployments_task_sandbox(tmp_path: Path) -> None:
+    """A request that names no environment takes ``sandbox.tasks.provider``; a request that names one keeps it."""
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+
+    async def run() -> None:
+        evaluations = ArtifactEvaluations(dispatcher, task_sandbox_provider="modal")
+        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "task_names": ["sort"]}
+            response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
+            assert response.status == 202, await response.text()
+            assert (await response.json())["request"]["environment"] == "modal"
+            named = {**body, "environment": "docker"}
+            response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=named)
+            assert response.status == 202, await response.text()
+            assert (await response.json())["request"]["environment"] == "docker"
+
+    asyncio.run(run())
+
+
 def test_a_cancelled_evaluation_fails_with_its_rollouts_and_starts_no_waiting_rollout(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     queue = dispatcher.queue

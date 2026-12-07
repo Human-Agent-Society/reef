@@ -813,11 +813,6 @@ def test_the_generator_section_is_parsed_in_either_spelling_and_unknown_fields_a
         {"tasks-root": "/tmp/t", "designer-timeout-s": 60, "agent": {"name": "terminus-2"}}, setting="generator"
     )
     assert settings.tasks_root == "/tmp/t" and settings.designer_timeout_s == 60.0 and settings.port == 8910
-    assert settings.environment == "docker", "a deployment that names no environment runs in Docker as before"
-    assert (
-        GeneratorSettings.from_config({"tasks-root": "/tmp/t", "environment": "e2b"}, setting="generator").environment
-        == "e2b"
-    )
     assert GeneratorSettings.from_config({"tasks_root": "/tmp/t"}, setting="generator").tasks_root == "/tmp/t"
     for section, message in (
         ({}, "tasks_root is required"),
@@ -827,8 +822,7 @@ def test_the_generator_section_is_parsed_in_either_spelling_and_unknown_fields_a
         ({"tasks-root": "/tmp/t", "port": 0}, "port must be"),
         ({"tasks-root": "/tmp/t", "tasks_root": "/tmp/u"}, "twice"),
         ({"tasks-root": "/tmp/t", "designer-api": "anthropic"}, "designer-api must be openai or responses"),
-        ({"tasks-root": "/tmp/t", "environment": "podman"}, r"generator\.environment must be docker or e2b or modal"),
-        ({"tasks-root": "/tmp/t", "environment": "Docker"}, r"generator\.environment must be docker or e2b"),
+        ({"tasks-root": "/tmp/t", "environment": "e2b"}, "environment"),
     ):
         with pytest.raises(ValueError, match=message):
             GeneratorSettings.from_config(section, setting="generator")

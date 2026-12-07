@@ -183,10 +183,16 @@ DEPLOYMENT_FILE_SECTIONS = (
     Section(
         "Harness",
         ("harness",),
-        "The harness that every scenario of the deployment evolves: the adapter, the models, where tasks run and the "
+        "The harness that every scenario of the deployment evolves: the adapter, the models and the "
         "coding agent. With this section, the deployment has a harness component, and a training service builds "
         "the harness training component from it.",
         (Table("harness", HarnessDeploymentSettings),),
+    ),
+    Section(
+        "Sandboxes",
+        ("sandbox",),
+        "Where tasks and agents run, one subsection for each purpose. Each subsection names a ``provider``, and a "
+        "harness subsection holds that provider's options beside it.",
     ),
     Section(
         "Evaluation",

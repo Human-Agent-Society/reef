@@ -14,7 +14,7 @@ their verifier rewards. The method's preprint is forthcoming. The recipe is beta
 
 - The `e2b` extra and `E2B_API_KEY`, or with `agent_sandbox: modal` the `modal` extra and Modal's credentials.
 - `git` on the Reef host. The `harbor` command line on the generator's host, and Docker there unless
-  `generator.environment` is `e2b`, as in the examples.
+  `sandbox.tasks.provider` is `e2b`, as in the examples.
 - With pi: a Reef that serves `agent_model`, records its calls and holds the sessions, such as a record-only
   [`external-provider.yaml`](../../basic/external-provider.yaml) on another port. Its `inference.timeout-s` must
   allow one agent turn.

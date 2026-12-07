@@ -97,10 +97,11 @@ Deployment file ([`configs/serve.yaml`](examples/configs/serve.yaml),
 - `harness.adapter`: `pi` in the example. Serve `claude` with `--inference.upstream-api anthropic` and `codex` with
   `responses`. `terminus` needs `pip install -e recipes/meta_harness/examples/terminal_bench`.
   [`harness_facts/`](harness_facts/) holds what the prompts say about each adapter other than pi.
-- `harness.agent`: `sandbox` and `timeout_s` (1800 s) of the agent, as
-  [`agent_settings`](../../../reef/train/harness_backend/agent/settings.py) reads them. `null` answers in text, as
+- `harness.agent`: the `timeout_s` (1800 s) of the agent, as
+  [`agent_settings`](../../../reef/train/harness_backend/agent/settings.py) reads it. `null` answers in text, as
   [`configs/serve-demo.yaml`](examples/configs/serve-demo.yaml) does.
-- `harness.state_dir`: with `sandbox: none`, keep it outside every directory with an `AGENTS.md` or `CLAUDE.md`
+- `sandbox.harness-agent.provider`: where the agent runs. Unset, it runs in the host's sandbox where the host has one.
+- `harness.state_dir`: with `sandbox.harness-agent.provider: none`, keep it outside every directory with an `AGENTS.md` or `CLAUDE.md`
   above it, because pi reads them.
 
 Two environment variables set the time and the reply tokens of each model call that the method makes itself:

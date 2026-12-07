@@ -126,7 +126,13 @@ def from_config(
     component, as the service builds them."""
     recipe = load_recipe(HarnessEvolutionRecipe, settings, {})
     assert isinstance(recipe, HarnessEvolutionRecipe)
-    live = configured_live(recipe, LiveObjects(runtime=runtime), harness=settings.get("harness"), execution=settings)
+    live = configured_live(
+        recipe,
+        LiveObjects(runtime=runtime),
+        harness=settings.get("harness"),
+        execution=settings,
+        sandbox=settings.get("sandbox"),
+    )
     return recipe, live
 
 
@@ -668,15 +674,15 @@ def test_recipe_builds_the_stages_its_pipeline_section_names(tmp_path: Path) -> 
 
 
 def test_recipe_selects_the_run_executor(monkeypatch: pytest.MonkeyPatch) -> None:
-    """harness.executor selects the executor; local is the default, and a sandbox that cannot isolate refuses
-    when the harness training component is built."""
+    """sandbox.harness-runs.provider selects the executor; none is the default, and a host sandbox that cannot
+    isolate refuses when the harness training component is built."""
     assert type(harness_component(from_config(evolution_config())[1]).executor).__name__ == "LocalExecutor"
-    local = harness_component(from_config(evolution_config(executor="local"))[1])
-    assert type(local.executor).__name__ == "LocalExecutor"
+    none = harness_component(from_config({**evolution_config(), "sandbox": {"harness_runs": {"provider": "none"}}})[1])
+    assert type(none.executor).__name__ == "LocalExecutor"
     monkeypatch.setattr("reef.execution.sandbox.config.host_sandbox", lambda: BwrapExecutor)
     monkeypatch.setattr("reef.execution.sandbox.bwrap.shutil.which", lambda name: None)
     with pytest.raises(ConfigError, match="bubblewrap"):
-        from_config(evolution_config(executor="sandbox"))
+        from_config({**evolution_config(), "sandbox": {"harness_runs": {"provider": "host"}}})
 
 
 def test_evolution_worker_selector_is_independent_of_sandbox_selector() -> None:
@@ -823,7 +829,7 @@ def test_the_cache_reuses_a_score_only_in_the_context_it_ran_in(tmp_path: Path, 
     changes: dict[str, dict[str, Any]] = {
         "none": {},
         "binary": {"binary": str(make_pi_binary(tmp_path / "other"))},
-        "run-executor": {"sandbox": {"limits": {"cpu_seconds": 60}}},
+        "run-executor": {"sandbox": {"harness_runs": {"provider": "none"}}},
         "scorer-config": {"evaluation": {"scorer": {"module": f"{SUPPORT}:FixedScorer", "config": {"score": 0.5}}}},
         "named-model": {"models": {"judge": {**judge, "model": "judge-b"}}},
     }
@@ -834,7 +840,10 @@ def test_the_cache_reuses_a_score_only_in_the_context_it_ran_in(tmp_path: Path, 
     }
 
     def task_run(step_number: int, evaluation: dict[str, Any] | None = None, **evolution: Any):
+        sandbox = evolution.pop("sandbox", None)
         settings = evolution_config(evaluation=evaluation, **{**deployment, **evolution})
+        if sandbox is not None:
+            settings["sandbox"] = sandbox
         backend = backend_of(*from_config(settings, runtime=runtime()))
         try:
             backend.history.add_candidate(PI_SEED, step=1, origin="seed")

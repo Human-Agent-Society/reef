@@ -31,15 +31,16 @@ class TerminusExecutionValidator(ExecutionValidator):
             credentials = REMOTE_TASK_ENVIRONMENTS.get(environment)
             if credentials is None:
                 raise ProgramLaunchError(
-                    "terminus Docker cannot run under harness.executor: sandbox; set REEF_TERMINUS_ENVIRONMENT to "
-                    f"a remote task environment ({remote}) and include it in harness.sandbox.env_from"
+                    "terminus Docker cannot run under sandbox.harness-runs.provider: host; set "
+                    f"REEF_TERMINUS_ENVIRONMENT to a remote task environment ({remote}) and include it in "
+                    "sandbox.harness-runs.env_from"
                 )
             if not executor.egress_hosts or not all(executor.env.get(name) for name in credentials):
                 raise ProgramLaunchError(
                     f"sandboxed terminus on {environment} requires egress_hosts and "
-                    f"{', '.join(credentials)} in sandbox.env_from"
+                    f"{', '.join(credentials)} in sandbox.harness-runs.env_from"
                 )
         elif extension is not None:
             raise ProgramLaunchError(
-                f"terminus extension requires harness.executor: sandbox with remote tasks ({remote})"
+                f"terminus extension requires sandbox.harness-runs.provider: host with remote tasks ({remote})"
             )

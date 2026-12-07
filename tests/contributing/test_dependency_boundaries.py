@@ -402,7 +402,7 @@ def test_executor_config_and_the_e2b_module_do_not_require_the_e2b_package() -> 
         "from reef.execution.sandbox.e2b import E2BExecutor, KillOnTimeoutE2BEnvironment\n"
         "from reef.execution.sandbox.process import LocalExecutor, SandboxUnavailableError\n"
         "assert REMOTE_EXECUTORS['e2b'] is E2BExecutor and KillOnTimeoutE2BEnvironment.type() == 'e2b'\n"
-        "assert isinstance(build_executor({'executor': 'local'}), LocalExecutor)\n"
+        "assert isinstance(build_executor({'provider': 'none'}), LocalExecutor)\n"
         "executor = remote_executor('e2b', {'e2b_template': 'custom'}, {'E2B_API_KEY': 'key'})\n"
         "assert isinstance(executor, E2BExecutor) and executor.template == 'custom'\n"
         "try:\n"
