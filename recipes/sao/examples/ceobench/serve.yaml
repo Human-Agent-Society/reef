@@ -43,7 +43,6 @@ reef:
   port: 28900
   token: ${REEF_TOKEN}                 # run.sh mints one per run
 inference:
-  model-path: /root/models/Qwen3.6-27B
   timeout-s: 7200
   # A two-GPU tensor-parallel rollout engine beside the four actor GPUs.
   # Engine flags use SGLang's names.
@@ -89,7 +88,6 @@ training:
     reef-checkpoint-min-free-space-fraction: "${training.config.checkpoint_retention.min_free_space_fraction}"
     reef-checkpoint-policy: "${training.config.checkpoint_retention.policy}"
     megatron-to-hf-mode: "bridge"
-    hf-checkpoint: "${inference.model-path}"
     # Both models stay on the GPUs; --use-critic would otherwise offload
     # whichever is idle. The critic's weights and optimizer checkpoint every
     # eighth commit instead of every one (a full 27B save each time).

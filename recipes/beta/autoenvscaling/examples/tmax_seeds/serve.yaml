@@ -19,7 +19,6 @@ reef:
   # The serving engine loads the model, and Slime starts its actor and rollout engines, before /healthz answers.
   ready-timeout: 3600
 inference:
-  model-path: ${REEF_AUTOENVSCALING_MODEL_PATH}
   # How long Reef's inference route waits for one reply; a reply may be 16384 tokens.
   timeout-s: 1800
   num-gpus: 1
@@ -71,7 +70,6 @@ training:
     reef-checkpoint-min-free-space-fraction: "${training.config.checkpoint_retention.min_free_space_fraction}"
     reef-checkpoint-policy: "${training.config.checkpoint_retention.policy}"
     megatron-to-hf-mode: bridge
-    hf-checkpoint: ${inference.model-path}
     load: ${training.config.checkpoint_dir}/megatron
     save-interval: "1"
     save: ${training.config.checkpoint_dir}/megatron

@@ -9,7 +9,6 @@ reef:
   run-dir: work/stack
   ready-timeout: 3600
 inference:
-  model-path: ~/models/Qwen2.5-1.5B-Instruct
   num-gpus: 1
   tensor-parallel-size: 1
   options:

@@ -123,8 +123,9 @@ def start_stack(stream: str, model_path: str, steps: int, stage_dir: Path) -> No
     compose(stream, "up", "-d", "--wait", environment=environment)
 
 
-def mount_recipe(stream: str, scenario: str) -> None:
-    """Mount the sdft recipe on ``scenario`` of the stream's stack, creating the scenario, before its first call."""
+def mount_recipe(stream: str, scenario: str, model_path: str) -> None:
+    """Mount the sdft recipe on ``scenario`` of the stream's stack, creating the scenario with the stage's model
+    ``model_path``, before its first call."""
     subprocess.run(
         [
             "docker",
@@ -137,6 +138,8 @@ def mount_recipe(stream: str, scenario: str) -> None:
             RECIPE_FILE,
             "--url",
             f"http://127.0.0.1:{CONTAINER_PORT}",
+            "--model",
+            model_path,
         ],
         check=True,
     )
@@ -165,7 +168,7 @@ async def run_stream(stream: str, seed: int) -> None:
         if row is None:
             start_stack(stream, model_path, stage_steps(task), stage_dir)
             try:
-                mount_recipe(stream, os.environ["REEF_SCENARIO"])
+                mount_recipe(stream, os.environ["REEF_SCENARIO"], model_path)
                 row = await lab.run(str(HARBOR / task), AGENT, tags=tags, key=key)
             finally:
                 stop_stack(stream, stage_dir)

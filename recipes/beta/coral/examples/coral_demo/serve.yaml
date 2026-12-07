@@ -15,7 +15,6 @@ reef:
 inference:
   num-gpus: "2"
   tensor-parallel-size: "1"
-  model-path: work/model
   timeout-s: 7200
   handler-factory: reef.inference.engines.sglang.chat:SGLangInferenceHandler
 training:
@@ -33,9 +32,7 @@ training:
       policy: latest
 
   options:
-    hf-checkpoint: "${inference.model-path}"
     load: "${training.config.checkpoint_dir}/megatron"
-    ref-load: "${inference.model-path}"
     save: "${training.config.checkpoint_dir}/megatron"
     save-interval: "1"
     save-hf: "${training.config.checkpoint_dir}/hf/{rollout_id}"

@@ -21,7 +21,6 @@ inference:
     mem-fraction-static: "0.5"
     disable-prefill-cuda-graph: true
     cuda-graph-max-bs-decode: "128"
-  model-path: work/model
   timeout-s: 7200
   handler-factory: reef.inference.engines.sglang.chat:SGLangInferenceHandler
 training:
@@ -42,9 +41,7 @@ training:
       policy: latest
 
   options:
-    hf-checkpoint: "${inference.model-path}"
     load: "${training.config.checkpoint_dir}/megatron"
-    ref-load: "${inference.model-path}"
     save: "${training.config.checkpoint_dir}/megatron"
     save-interval: "1"
     save-hf: "${training.config.checkpoint_dir}/hf/{rollout_id}"

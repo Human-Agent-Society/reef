@@ -35,7 +35,6 @@ inference:
   tensor-parallel-size: "1"
   options:
     router-port: "30000"
-  model-path: ~/models/Qwen2.5-1.5B-Instruct
 training:
   backend: slime
   ready-timeout: 900

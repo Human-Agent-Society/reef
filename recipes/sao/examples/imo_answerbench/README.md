@@ -85,8 +85,8 @@ Command-line overrides of `reef serve` use the paths of `serve.yaml`, for exampl
 `--training.options.seq-length 8192`. They do not change a training hyperparameter: `reef serve` refuses it in
 `training.options`. To change one, such as `lr`, edit `recipe.yaml`.
 
-For a larger model, change `inference.model-path`, the GPU counts and parallelism flags, and `--seq-length` in
-`serve.yaml`. Change `rollout-max-response-len` in `recipe.yaml`. The objective flags are the paper's values for
+For a larger model, change `model` and `rollout-max-response-len` in `recipe.yaml`, and the GPU counts, the
+parallelism flags and `--seq-length` in `serve.yaml`. The objective flags are the paper's values for
 reasoning tasks and do not change with model size. `global-batch-size` in `recipe.yaml` is the batch size. Set
 `rollout-batch-size` and `recipe.jobs.job-samples` to the same value. Each rollout sample is its own data-parallel
 unit.

@@ -22,6 +22,9 @@ from typing import Any
 #: The model types whose layout Reef derives: a gated SiLU MLP, RMSNorm, rotary position embeddings, and linear
 #: layers without bias, with the attention biases and norms of each family.
 LAYOUT_MODEL_TYPES = frozenset({"llama", "mistral", "qwen2", "qwen2_moe", "qwen3", "qwen3_moe"})
+#: The flags that write the layout that Reef derives for ``LAYOUT_MODEL_TYPES``: deployment options that write them
+#: describe the layout of a model of another type.
+LAYOUT_FLAGS = frozenset({"--swiglu", "--normalization"})
 #: The model types whose attention adds a bias to the query, key and value projections.
 QKV_BIAS_MODEL_TYPES = frozenset({"qwen2", "qwen2_moe"})
 #: The model types that normalize the query and key of each attention head.
@@ -201,6 +204,7 @@ def add_hf_architecture_arguments(arguments: Sequence[str]) -> list[str]:
 
 __all__ = [
     "DERIVED_FLAGS",
+    "LAYOUT_FLAGS",
     "LAYOUT_MODEL_TYPES",
     "add_hf_architecture_arguments",
     "explicit_flag_names",

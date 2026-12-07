@@ -38,6 +38,7 @@ from reef.train.slime_backend.component import (
     SlimeTrainingComponent,
     scenario_save_root,
     settings_to_json,
+    with_reference_model,
 )
 from reef.train.slime_backend.launch import slime_arguments
 from reef.train.slime_backend.rollout_group import SERVING_FILE
@@ -93,7 +94,10 @@ def parsed(tmp_path, monkeypatch):
             argument[2:].split("=", 1) for argument in arguments if argument.startswith(("--save=", "--save-hf="))
         )
         roots = {"save": paths["save"], "save_hf": paths["save-hf"]} if paths else {}
-        return worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint="/models/test", **roots), None
+        # The model as written: the last --hf-checkpoint, or none for a deployment that names none.
+        models = [argument.split("=", 1)[1] for argument in arguments if argument.startswith("--hf-checkpoint=")]
+        model = models[-1] if models else None
+        return worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint=model, **roots), None
 
     monkeypatch.setattr(slime_component, "prepare_slime_arguments", prepare)
     # The job's loss family keeps the parsed arguments as they are.
@@ -169,7 +173,8 @@ from pathlib import Path
 from reef.storage.durable_files import write_json
 from reef.train.slime_backend.dataset import save_root
 directory = Path(sys.argv[1])
-paths = dict(a[2:].split("=", 1) for a in json.loads((directory / "driver.json").read_text())["arguments"])
+arguments = json.loads((directory / "driver.json").read_text())["arguments"]
+paths = dict(a[2:].split("=", 1) for a in arguments if "=" in a)
 start = save_root(paths["save-hf"]) / "reef-starts" / "rollout_0"
 start.mkdir(parents=True)
 (start / "start.json").write_text(json.dumps(
@@ -328,6 +333,51 @@ def test_a_scenario_of_another_model_trains_that_model_in_its_save_root(tmp_path
         written.check_job(sft_job(written, "job-3"))
     finally:
         written.close()
+
+
+@pytest.mark.unit
+def test_a_deployment_without_a_model_keeps_its_architecture_flags_for_each_scenarios_model(tmp_path, parsed):
+    options = save_root_options(tmp_path)
+    options.pop("hf-checkpoint")
+    unknown = tmp_path / "unknown"
+    unknown.mkdir()
+    (unknown / "config.json").write_text('{"text_config": {"model_type": "gpt_oss"}}')
+    # The flags that the options write describe each scenario's model: here also the layout of a type that Reef does
+    # not derive.
+    arguments = (
+        *slime_arguments({"training_backend_options": options}),
+        "--num-layers=28",
+        "--swiglu",
+        "--normalization=RMSNorm",
+    )
+    component = Component(replace(SETTINGS, arguments=arguments))
+    component.script = PARSING_DRIVER
+    component.start_jobs()
+    try:
+        job = replace(sft_job(component, "job-0", str(component.model_base_start(str(unknown)))), scenario="chat")
+        component.check_job(job)
+        component.submit(job)
+        status = finished(component, "job-0")
+        assert status.state == "finished", status.error
+        driver_arguments = read_json(component.job_directory("job-0") / DRIVER_FILE)["arguments"]
+        assert "--num-layers=28" in driver_arguments and driver_arguments[-1] == f"--hf-checkpoint={unknown.resolve()}"
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_a_kl_term_takes_the_jobs_model_as_its_reference_unless_the_options_name_one() -> None:
+    model = "--hf-checkpoint=/models/a"
+    assert with_reference_model([model, "--kl-coef=0.01"]) == [model, "--kl-coef=0.01", "--ref-load=/models/a"]
+    assert with_reference_model([model, "--use-kl-loss"])[-1] == "--ref-load=/models/a"
+    # No KL term, a reference that the options name, or no model: the arguments stay.
+    for arguments in (
+        [model, "--kl-coef=0"],
+        [model],
+        [model, "--kl-coef=0.01", "--ref-load=/models/ref"],
+        ["--kl-coef=0.01"],
+    ):
+        assert with_reference_model(arguments) == arguments
 
 
 @pytest.mark.unit

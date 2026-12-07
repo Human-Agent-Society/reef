@@ -10,7 +10,6 @@ reef:
   run-dir: ${OPD_RUN_DIR:?}/runtime
   token: ${REEF_TOKEN}
 inference:
-  model-path: ${OPD_MODEL_PATH:?}
   # A 30720-token evaluation response can wait over an hour behind the other requests when the KV
   # cache is full, so the request deadline covers that queue and the full decode.
   timeout-s: 10800
@@ -54,7 +53,6 @@ training:
     reef-checkpoint-min-free-space: ${training.config.checkpoint_retention.min_free_space}
     reef-checkpoint-policy: ${training.config.checkpoint_retention.policy}
     megatron-to-hf-mode: bridge
-    hf-checkpoint: ${inference.model-path}
     # Qwen3 checkpoints pad the embedding to 151936 rows beyond the tokenizer's 151669 ids.
     vocab-size: 151936
     load: ${training.config.checkpoint_dir}/megatron

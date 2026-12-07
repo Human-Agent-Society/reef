@@ -2,6 +2,9 @@
 # it on the scenario of the traffic (REEF_PLATFORM_URL, REEF_GENERATION_SPEC and REEF_GENERATION_GENERATOR come from
 # the shell):
 #   reef scenario mount traffic recipes/beta/continual_envs/examples/terminalworld/recipe.yaml
+# The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
+# training host.
+model: ${REEF_CONTINUAL_ENVS_MODEL_PATH:?}
 recipe:
   implementation: reef.control.recipe:WeightTrainingRecipe
   report: reef.core.reports:ScoredRolloutReport
