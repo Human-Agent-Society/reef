@@ -46,7 +46,8 @@ Starts an evaluation.
 
    ``sandbox`` : string or null
        The sandbox provider of the tasks, a Harbor environment such as ``e2b``; null or left out uses the
-       deployment's ``sandbox.tasks.provider``. A request that names ``environment``, the old name, gets 400.
+       deployment's ``sandbox.tasks.provider``. Reef still reads the old name ``environment`` as ``sandbox``; a
+       request that names both gets 400.
 
    ``max_concurrent_rollouts`` : integer or null
        Rollouts at once; ``evaluation.max-sandboxes`` limits each process.
