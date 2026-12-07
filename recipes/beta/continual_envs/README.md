@@ -47,7 +47,7 @@ document `results/<generation>` of the task store `generated-tasks`.
 ## What it trains
 
 The served model's weights, on Harbor tasks built from its own failures. Each traffic session ends with a report of a
-judge's score, with no verifier. Each round of the built-in generated-task recipe runs these steps:
+judge's score, with no verifier. Each round of the generated-task recipe runs these steps:
 
 1. The round takes one window of sessions. It sends the sessions that scored at most `max_score` to a new run of the
    generation service.

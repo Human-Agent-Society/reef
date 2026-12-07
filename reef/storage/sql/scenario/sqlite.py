@@ -30,11 +30,7 @@ from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
-from reef.storage.sql.scenario.database import (
-    SQLScenarioDatabase,
-    move_older_recipe_references,
-    move_older_samples_config,
-)
+from reef.storage.sql.scenario.database import SQLScenarioDatabase, move_older_recipes, move_older_samples_config
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
     evaluation_digest_table,
@@ -145,7 +141,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
                 _METADATA.create_all(self._connection)
                 # A SQLite record database has no version: each open runs the moves, which find no row after the first.
                 move_older_samples_config(self._connection, _SCENARIO_SETTING)
-                move_older_recipe_references(self._connection, _SCENARIO_SETTING)
+                move_older_recipes(self._connection, _SCENARIO_SETTING)
 
     @contextmanager
     def _transaction(self, *, write: bool) -> Iterator[Connection]:

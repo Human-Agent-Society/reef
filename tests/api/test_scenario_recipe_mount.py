@@ -14,6 +14,7 @@ import pytest
 import yaml
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import evolution_config
+from tests.support.recipe_files import SFT_MOUNT, WEIGHT_TRAINING_RECIPE
 
 from reef.api.app import get_dispatcher
 from reef.api.assembly import server as assembly
@@ -21,7 +22,8 @@ from reef.api.auth import evaluation_token_for
 from reef.artifact import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
-from reef.control.recipe.sft import SFTRecipe
+from reef.control.recipe import WeightTrainingRecipe
+from reef.core.values import deep_merge
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.train.jobs.sft import SFTJobData
 from reef.train.tinker_backend.objectives import TinkerAlgorithm
@@ -29,15 +31,17 @@ from reef.train.tinker_backend.objectives import TinkerAlgorithm
 MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"
 TOKEN = "service-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
-SFT = "reef.control.recipe.sft:SFTRecipe"
+SFT = WEIGHT_TRAINING_RECIPE
 HARNESS = "reef.control.recipe.harness:HarnessEvolutionRecipe"
 #: A recipe that a scenario mounts: SFT with other job parameters, another training mode and another activation rule.
-MOUNTED = {
-    "implementation": SFT,
-    "config": {"job_parameters": {"marker": "mounted"}, "training_mode": "manual"},
-    "jobs": {"job_samples": 1},
-    "activation": {"module": "never"},
-}
+MOUNTED = deep_merge(
+    SFT_MOUNT,
+    {
+        "config": {"job_parameters": {"marker": "mounted"}, "training_mode": "manual"},
+        "jobs": {"job_samples": 1},
+        "activation": {"module": "never"},
+    },
+)
 SAO_EXAMPLE = Path(__file__).parents[2] / "recipes" / "sao" / "examples" / "imo_answerbench" / "recipe.yaml"
 
 
@@ -51,8 +55,8 @@ class TinkerOnlyAlgorithm(TinkerAlgorithm):
 
 
 @dataclass(frozen=True, kw_only=True)
-class TinkerOnlyRecipe(SFTRecipe):
-    """SFT on an algorithm that a Slime backend cannot run."""
+class TinkerOnlyRecipe(WeightTrainingRecipe):
+    """A weight recipe on an algorithm that a Slime backend cannot run."""
 
     algorithm = TinkerOnlyAlgorithm
 
@@ -63,18 +67,15 @@ class ManualOnlyJobData(SFTJobData):
     supported_training_modes = frozenset({"manual"})
 
 
-@dataclass(frozen=True, kw_only=True)
-class ManualOnlyRecipe(SFTRecipe):
-    """SFT whose jobs start only for a training request."""
-
-    jobs = ManualOnlyJobData
-
-
-MANUAL_ONLY = {
-    "implementation": f"{__name__}:ManualOnlyRecipe",
-    "config": {"training_mode": "manual"},
-    "jobs": {"job_samples": 1},
-}
+#: SFT whose jobs start only for a training request.
+MANUAL_ONLY = deep_merge(
+    SFT_MOUNT,
+    {
+        "config": {"training_mode": "manual"},
+        "jobs": {"job_samples": 1},
+        "pipeline": {"jobs": {"module": f"{__name__}:ManualOnlyJobData"}},
+    },
+)
 
 
 def deployment(
@@ -118,10 +119,13 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
 
             # An update replaces the recipe, and null unmounts it. The scenario keeps its training mode: the new
             # recipe's mode (``auto``) applies only to a scenario that has none.
-            replaced = {**MOUNTED, "config": {"job_parameters": {"marker": "replaced"}}}
+            replaced = {
+                **MOUNTED,
+                "config": deep_merge(SFT_MOUNT["config"], {"job_parameters": {"marker": "replaced"}}),
+            }
             response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": replaced})
             assert response.status == 200, await response.text()
-            assert (await response.json())["recipe"]["config"] == {"job_parameters": {"marker": "replaced"}}
+            assert (await response.json())["recipe"]["config"] == replaced["config"]
             settings = await settings_of(client, "math")
             assert settings["job_parameters"]["trajectory"]["marker"] == "replaced"
             assert settings["training_mode"] == "manual"
@@ -147,7 +151,7 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
 @pytest.mark.unit
 def test_a_recipe_that_does_not_implement_the_scenarios_training_mode_is_refused(tmp_path: Path) -> None:
     app = assembly.build_app(deployment(tmp_path), environ={})
-    sft = {"implementation": SFT, "jobs": {"job_samples": 1}}
+    sft = {**SFT_MOUNT, "jobs": {"job_samples": 1}}
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
@@ -167,7 +171,7 @@ def test_a_recipe_that_does_not_implement_the_scenarios_training_mode_is_refused
             response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": MANUAL_ONLY})
             assert response.status == 200, await response.text()
             settings = await settings_of(client, "math")
-            assert settings["recipe"]["implementation"] == MANUAL_ONLY["implementation"]
+            assert settings["recipe"]["pipeline"] == MANUAL_ONLY["pipeline"]
             assert settings["training_mode"] == "manual"
 
     asyncio.run(run())
@@ -195,7 +199,7 @@ CHECKED_REFUSALS = [
 REFUSED = [
     *CHECKED_REFUSALS,
     # The trainers check the stages' config when the scenario loads again: the load fails, and the old setting stays.
-    pytest.param({"implementation": SFT}, "job_samples", id="no-job-size"),
+    pytest.param(dict(SFT_MOUNT), "job_samples", id="no-job-size"),
 ]
 
 
@@ -242,7 +246,7 @@ def test_a_new_scenario_whose_recipe_fails_its_first_load_runs_the_record_only_r
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
             refused = await client.post(
-                "/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": {"implementation": SFT}}
+                "/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": dict(SFT_MOUNT)}
             )
             assert refused.status == 400 and "job_samples" in await refused.text()
             settings = await settings_of(client, "math")
@@ -307,10 +311,14 @@ def composite_section(**evolution: Any) -> dict[str, Any]:
         "components": {
             "weights": {
                 "implementation": SFT,
-                "config": {
-                    "job_parameters": {"marker": "deployment"},
-                    "pipeline": {"jobs": {"config": {"job_samples": 1}}},
-                },
+                "report": SFT_MOUNT["report"],
+                "config": deep_merge(
+                    SFT_MOUNT["config"],
+                    {
+                        "job_parameters": {"marker": "deployment"},
+                        "pipeline": deep_merge(SFT_MOUNT["pipeline"], {"jobs": {"config": {"job_samples": 1}}}),
+                    },
+                ),
             },
             "harness": {"implementation": HARNESS, "config": evolution_config(**evolution)},
         }

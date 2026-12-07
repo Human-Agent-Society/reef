@@ -43,10 +43,10 @@ Samples classes, each with its stage:
   as served, into one unscored trace sample, for harness evolution without reports.
 * ``DistillSamples`` (``distill.py``): one report into one distillation sample, the student's sample plus the
   teacher sequence. ``TeacherRenderer`` renders the teacher's request with the served model's chat template.
-* ``SFTSamples`` (``sft.py``): the samples class of the built-in SFT recipe (``reef.control.recipe.sft``): one report into
-  the recorded request with its target response.
-* ``GeneratedTaskSamples`` (subpackage ``generated_tasks``): the samples class of the built-in generated-task recipe
-  (``reef.control.recipe.generated_tasks``): new Harbor tasks from a description and, optionally, from recorded sessions.
+* ``SFTSamples`` (``sft.py``): the samples class of supervised fine-tuning: one report into the recorded request with
+  its target response.
+* ``GeneratedTaskSamples`` (subpackage ``generated_tasks``): the samples class of the generated-task method: new
+  Harbor tasks from a description and, optionally, from recorded sessions.
   Its stage gives each published train task to the pipeline (``made_samples``), which stores it as a sample; the
   training component rolls the tasks out.
 

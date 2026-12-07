@@ -56,7 +56,7 @@ def test_settings_default_replace_and_stay_per_scenario(open_storage):
         serving_config=ServingConfig({"weights": {"temperature": 0.6, "min_replicas": 1}}),
         samples_config={"records": {"window": 2, "steps": [{"keep_score": {"min": 1.0}}]}},
         recipe={
-            "implementation": "reef.control.recipe.sft:SFTRecipe",
+            "implementation": "reef.control.recipe:WeightTrainingRecipe",
             "config": {"job_parameters": {"marker": "mounted"}},
             "jobs": {"job_samples": 2},
             "activation": {"module": "never"},
@@ -117,8 +117,9 @@ def test_opening_a_postgres_schema_of_version_23_moves_the_older_samples_config_
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
-def test_opening_a_store_moves_the_older_recipe_references(backend, request, tmp_path):
-    # A Reef before the recipe package moved into reef.control stored its class references under reef.recipe.
+def test_opening_a_store_moves_the_older_recipes(backend, request, tmp_path):
+    # A Reef before the recipe package moved into reef.control stored its class references under reef.recipe, and a
+    # Reef before the removal of the built-in recipes stored their classes.
     if backend == "postgres":
         url, schema = request.getfixturevalue("postgres_config")
 
@@ -130,27 +131,77 @@ def test_opening_a_store_moves_the_older_recipe_references(backend, request, tmp
         def open_storage():
             return SQLiteScenarioStorage(tmp_path)
 
-    def composite(prefix):
-        return {
-            "implementation": f"{prefix}composite:CompositeRecipe",
-            "config": {
-                "components": {
-                    "weights": {"implementation": f"{prefix}sft:SFTRecipe"},
-                    "harness": {"implementation": "recipes.gepa.recipe:GEPARecipe"},
+    older_composite = {
+        "implementation": "reef.recipe.composite:CompositeRecipe",
+        "config": {
+            "components": {
+                "weights": {
+                    "implementation": "reef.recipe.sft:SFTRecipe",
+                    "config": {
+                        "job_parameters": {"save_interval": 50},
+                        "pipeline": {
+                            "samples": {"module": "my_cell:SetSFTSamples"},
+                            "jobs": {"config": {"job_samples": 8}},
+                        },
+                    },
                 },
-                "note": "made from reef.recipe.sft",
+                "harness": {"implementation": "recipes.gepa.recipe:GEPARecipe"},
             },
-        }
+            "note": "made from reef.recipe.sft",
+        },
+    }
+    composite = {
+        "implementation": "reef.control.recipe.composite:CompositeRecipe",
+        "config": {
+            "components": {
+                "weights": {
+                    "implementation": "reef.control.recipe:WeightTrainingRecipe",
+                    "report": "reef.core.reports:TeacherContextReport",
+                    "config": {
+                        "job_parameters": {"save_interval": 50, "objective": "sft"},
+                        "job_parameter_kinds": ["trajectory"],
+                        # The mount's own samples class stays; the jobs class is the class's.
+                        "pipeline": {
+                            "samples": {"module": "my_cell:SetSFTSamples"},
+                            "jobs": {"module": "reef.train.jobs.sft:SFTJobData", "config": {"job_samples": 8}},
+                        },
+                    },
+                },
+                "harness": {"implementation": "recipes.gepa.recipe:GEPARecipe"},
+            },
+            "note": "made from reef.recipe.sft",
+        },
+    }
+    older_dataset = {
+        "implementation": "reef.control.recipe.dataset:DatasetRecipe",
+        "config": {"training-mode": "manual"},
+        "algorithm": {"eps-clip": "0.2", "max-artifact-lag": 2},
+    }
+    dataset = {
+        "implementation": "reef.control.recipe:WeightTrainingRecipe",
+        "config": {
+            "training-mode": "manual",
+            # The class gave its algorithm's options to each job; the staleness bound stays for control.
+            "job_parameters": {"objective": "slime_dataset", "algorithm_options": {"eps-clip": "0.2"}},
+        },
+        "algorithm": {"max-artifact-lag": 2},
+        "pipeline": {
+            "samples": {"module": "reef.samples:NoSamples"},
+            "jobs": {"module": "reef.train.jobs.dataset:DatasetJobData"},
+        },
+    }
 
     with closing(open_storage()) as storage:
-        storage.write_settings("math", ScenarioSettings(training_mode="manual", recipe=composite("reef.recipe.")))
-        storage.write_settings("code", ScenarioSettings(recipe=composite("reef.control.recipe.")))
+        storage.write_settings("math", ScenarioSettings(training_mode="manual", recipe=older_composite))
+        storage.write_settings("data", ScenarioSettings(recipe=older_dataset))
+        storage.write_settings("code", ScenarioSettings(recipe=dataset))
 
-    with closing(open_storage()) as storage:
-        assert storage.read_settings("math") == ScenarioSettings(
-            training_mode="manual", recipe=composite("reef.control.recipe.")
-        )
-        assert storage.read_settings("code").recipe == composite("reef.control.recipe.")
+    for _ in range(2):
+        # A store that opens again finds nothing more to move.
+        with closing(open_storage()) as storage:
+            assert storage.read_settings("math") == ScenarioSettings(training_mode="manual", recipe=composite)
+            assert storage.read_settings("data").recipe == dataset
+            assert storage.read_settings("code").recipe == dataset
 
 
 @pytest.mark.parametrize(

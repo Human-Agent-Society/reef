@@ -325,7 +325,8 @@ def test_training_recipe_requires_its_training_component() -> None:
         # A backend that runs only its built-in algorithms runs no class of a recipe.
         ("recipes.tttd.recipe:TTTDRecipe", None, "and none for a backend that runs only its built-in algorithms"),
         ("recipes.tttd.recipe:TTTDRecipe", "tinker", None),
-        ("reef.control.recipe.sft:SFTRecipe", None, None),
+        # A recipe that names no algorithm class runs on such a backend.
+        ("reef.control.recipe:WeightTrainingRecipe", None, None),
     ],
 )
 def test_a_recipe_whose_algorithm_has_no_class_for_the_backend_is_refused_at_mount(

@@ -1,8 +1,9 @@
 Generated tasks
 ===============
 
-This page covers the generated-task recipe, ``reef.control.recipe.generated_tasks:GeneratedTaskRecipe``, which generates
-Harbor tasks and trains on their rollouts. Its settings are in two files:
+This page covers the generated-task recipe, which generates Harbor tasks and trains on their rollouts. A recipe file
+makes it from ``reef.control.recipe:WeightTrainingRecipe`` and two classes: ``GeneratedTaskSamples`` runs the rounds
+of generation, and ``GeneratedTaskJobData`` makes each job a task job. Its settings are in two files:
 
 .. list-table::
    :header-rows: 1
@@ -33,7 +34,8 @@ The recipe file (``recipe.yaml``) runs 20 rounds of generation and rolls out eac
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe.generated_tasks:GeneratedTaskRecipe
+     implementation: reef.control.recipe:WeightTrainingRecipe
+     report: reef.core.reports:ScoredRolloutReport
      config:
        job-parameters:
          objective: my_methods.tinker:MyAlgorithm
@@ -46,6 +48,11 @@ The recipe file (``recipe.yaml``) runs 20 rounds of generation and rolls out eac
        description: shell tasks with hidden state under /var and /etc
        generator:
          module: recipes.beta.spade:SpadeTaskGenerator
+   pipeline:
+     samples:
+       module: reef.samples.generated_tasks:GeneratedTaskSamples
+     jobs:
+       module: reef.train.jobs.generated_tasks:GeneratedTaskJobData
 
 Set the rounds and splits
 -------------------------

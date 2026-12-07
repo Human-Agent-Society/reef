@@ -4,7 +4,7 @@ The Designer is a coding agent: it writes a Harbor task in a workspace from one 
 session and the repository the session changed, runs the task's oracle and nop check itself through a
 tool, and revises until the check passes. The generator's one-reply prompt Designer is the
 baseline Designer on the same sessions. A pass-rate band marks the tasks the solver can reach, and an optional
-calibration with the solver's rollouts keeps tasks outside it out. The built-in generated-task recipe runs the
+calibration with the solver's rollouts keeps tasks outside it out. The generated-task recipe runs the
 tasks and trains on them.
 
 - ``sources``: the sources file (session records and their repositories) and the session renderer.

@@ -1,5 +1,5 @@
 # SPADE on Tinker: the served model writes tasks as the Designer and trains on them as the Reasoning Agent.
-# The built-in generated-task recipe hands the tasks to Tinker, which rolls them out and trains; SPADE is the task generator.
+# The generated-task recipe hands the tasks to Tinker, which rolls them out and trains; SPADE is the task generator.
 # Supply TINKER_API_KEY through the shell, never here; REEF_SPADE_STATE_DIR is where this deployment keeps its state.
 # The generator runs under the same interpreter as Reef. Start it, then mount the recipe file beside it:
 #   reef serve -c recipes/beta/spade/examples/tinker/serve.yaml

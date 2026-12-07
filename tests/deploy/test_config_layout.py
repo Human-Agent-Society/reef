@@ -227,7 +227,7 @@ def mounted(recipe):
 
 
 def test_a_mounted_recipe_refuses_null_for_a_field_that_takes_no_null():
-    recipe = {"implementation": "reef.control.recipe.sft:SFTRecipe", "config": {"training-mode": None}}
+    recipe = {"implementation": "reef.control.recipe:WeightTrainingRecipe", "config": {"training-mode": None}}
     with pytest.raises(DeployConfigError, match="does not accept null"):
         mounted(recipe)
 
@@ -608,11 +608,8 @@ def test_the_evaluation_section_requires_prepared_templates_only_when_it_says_so
 
 
 def recipe_classes_of_the_repository() -> list[type[Recipe]]:
-    """The recipe classes of the built-in recipes and of each cookbook ``recipe.py``."""
+    """The recipe classes of ``reef.control.recipe.harness`` and of each cookbook ``recipe.py``."""
     modules = [
-        "reef.control.recipe.dataset",
-        "reef.control.recipe.generated_tasks",
-        "reef.control.recipe.sft",
         "reef.control.recipe.harness",
         *(
             ".".join(path.relative_to(REPO_ROOT).with_suffix("").parts)
@@ -653,7 +650,8 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_deployment_
         "config": {
             "components": {
                 "weights": {
-                    "implementation": "reef.control.recipe.sft:SFTRecipe",
+                    "implementation": "reef.control.recipe:WeightTrainingRecipe",
+                    "report": "reef.core.reports:TeacherContextReport",
                     "config": {"pipeline": {"jobs": {"config": {"job_samples": 8}}}},
                 },
                 "records": {"implementation": "recipe"},
@@ -661,11 +659,12 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_deployment_
         },
     }
     components = mounted(recipe).recipe_config["components"]
-    assert components["weights"]["report"] == "reef.core.reports.teacher_context:TeacherContextReport"
+    assert components["weights"]["report"] == "reef.core.reports:TeacherContextReport"
     assert "report" not in components["records"]
+    # A stage that the component leaves out is its class's own: a weight recipe's are NoSamples and DistillJobData.
     assert components["weights"]["config"]["pipeline"] == {
-        "samples": {"module": "reef.samples.sft:SFTSamples"},
-        "jobs": {"module": "reef.train.jobs.sft:SFTJobData", "config": {"job_samples": 8}},
+        "samples": {"module": "reef.samples.base:NoSamples"},
+        "jobs": {"module": "reef.train.jobs.distill:DistillJobData", "config": {"job_samples": 8}},
     }
     assert components["records"]["config"]["pipeline"] == {
         "samples": {"module": "reef.samples.base:NoSamples"},
@@ -679,5 +678,8 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_deployment_
 
 
 def test_recipe_report_names_the_report_type_that_replaces_the_recipe_s():
-    recipe = {"implementation": "reef.control.recipe.sft:SFTRecipe", "report": "reef.core.reports:ScoredRolloutReport"}
+    recipe = {
+        "implementation": "reef.control.recipe:WeightTrainingRecipe",
+        "report": "reef.core.reports:ScoredRolloutReport",
+    }
     assert mounted(recipe).report_setting == "reef.core.reports:ScoredRolloutReport"

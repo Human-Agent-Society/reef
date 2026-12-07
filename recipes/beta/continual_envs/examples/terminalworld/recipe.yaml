@@ -3,7 +3,8 @@
 # the shell):
 #   reef scenario mount traffic recipes/beta/continual_envs/examples/terminalworld/recipe.yaml
 recipe:
-  implementation: reef.control.recipe.generated_tasks:GeneratedTaskRecipe
+  implementation: reef.control.recipe:WeightTrainingRecipe
+  report: reef.core.reports:ScoredRolloutReport
   config:
     job_parameters:
       # Slime's own loop trains the rollouts: each task is one prompt group of n-samples-per-prompt rollouts.
@@ -117,3 +118,10 @@ recipe:
   jobs:
     buffer-size: 8
     job-samples: 8
+# The generated-task method: the samples class runs the rounds of task generation, and the jobs class makes each job
+# of generated tasks a task job.
+pipeline:
+  samples:
+    module: reef.samples.generated_tasks:GeneratedTaskSamples
+  jobs:
+    module: reef.train.jobs.generated_tasks:GeneratedTaskJobData
