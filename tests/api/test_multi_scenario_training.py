@@ -11,12 +11,13 @@ from tests.support.runtime_stubs import VERSION_FILE, StubFacts, StubInferenceRu
 
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import ReefError
-from reef.core.trajectories import source_record_id
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.core.trajectory.atif import source_record_id
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 def training_dispatcher(
@@ -24,12 +25,12 @@ def training_dispatcher(
 ) -> tuple[Dispatcher, StubTrainingComponent]:
     component = StubTrainingComponent(tmp_path / "checkpoints", shares_scenarios=shares_scenarios)
     dispatcher = Dispatcher(
-        TestPolicyRecipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(runtime=runtime, training_component=component, training_facts=StubFacts(component)),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
     return dispatcher, component
 

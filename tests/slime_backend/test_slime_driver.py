@@ -14,11 +14,10 @@ import pytest
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.slime_backend.test_slime_component import batch_for, parameters, worker_args
 from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
+from tests.support.slime_stack import batch_for, parameters, worker_args
 
-from recipes.tttd.recipe import TTTDRecipe
 from reef.core.job_data import JobData, TaskSample
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import TrainingJob
@@ -40,17 +39,15 @@ from reef.train.slime_backend.rollout_group import SERVING_FILE
 
 SETTINGS = SlimeSettings(
     arguments=("--lr=1e-06", "--hf-checkpoint=/models/test"),
-    loss_family="sft",
-    recipe="recipes.test:Recipe",
     execution={"execution": {"training": "ray"}},
     ray_address="ray://head:10001",
     namespace="test",
-    objectives=TTTDRecipe.objectives["slime"],
 )
 #: A driver that records one checkpoint of rollout 0 and the job's metrics, as ``SlimeJobRunner`` does.
 SAVING_DRIVER = """
 import json, sys
 from pathlib import Path
+from reef.storage.durable_files import write_json
 directory = Path(sys.argv[1])
 settings = json.loads((directory / "driver.json").read_text())
 start = directory.parent.parent / "reef-starts" / "rollout_0"
@@ -60,8 +57,9 @@ start.mkdir(parents=True)
 megatron = directory.parent.parent / "megatron"
 (megatron / "iter_0000000").mkdir(parents=True)
 (megatron / "latest_checkpointed_iteration.txt").write_text("0")
-(directory / "checkpoints.json").write_text(json.dumps({"checkpoints": [
-    {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {"train/loss": 0.5}, "changed_kinds": []}]}))
+# The component reads the file while the driver runs, so the driver replaces it whole, as LocalJobComponent.save_checkpoint does.
+write_json(directory / "checkpoints.json", {"checkpoints": [
+    {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {"train/loss": 0.5}, "changed_kinds": []}]})
 (directory / "driver-result.json").write_text(json.dumps({"metrics": {"arguments": settings["arguments"]}}))
 """
 
@@ -87,9 +85,11 @@ def parsed(tmp_path, monkeypatch):
             argument[2:].split("=", 1) for argument in arguments if argument.startswith(("--save=", "--save-hf="))
         )
         roots = {"save": paths["save"], "save_hf": paths["save-hf"]} if paths else {}
-        return worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint="/models/test", **roots), None, None
+        return worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint="/models/test", **roots), None
 
     monkeypatch.setattr(slime_component, "prepare_slime_arguments", prepare)
+    # The job's loss family keeps the parsed arguments as they are.
+    monkeypatch.setattr(slime_component, "loss_family_arguments", lambda args, family, arguments: (args, None))
     monkeypatch.setattr(slime_component, "prepare_checkpoint_storage", lambda args, retention: None)
     # The LoRA module loads Megatron's LoRA stack; the component reads only whether the actor trains one.
     lora = types.ModuleType("reef.train.slime_backend.reef_adapters.megatron.lora")
@@ -153,6 +153,7 @@ def test_a_jobs_driver_reports_its_checkpoints_and_the_next_job_continues_them(t
 PARSING_DRIVER = """
 import json, sys
 from pathlib import Path
+from reef.storage.durable_files import write_json
 from reef.train.slime_backend.dataset import save_root
 directory = Path(sys.argv[1])
 paths = dict(a[2:].split("=", 1) for a in json.loads((directory / "driver.json").read_text())["arguments"])
@@ -163,8 +164,9 @@ start.mkdir(parents=True)
 megatron = Path(paths["save"]).resolve()
 (megatron / "iter_0000000").mkdir(parents=True)
 (megatron / "latest_checkpointed_iteration.txt").write_text("0")
-(directory / "checkpoints.json").write_text(json.dumps({"checkpoints": [
-    {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {}, "changed_kinds": []}]}))
+# The component reads the file while the driver runs, so the driver replaces it whole, as LocalJobComponent.save_checkpoint does.
+write_json(directory / "checkpoints.json", {"checkpoints": [
+    {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {}, "changed_kinds": []}]})
 (directory / "driver-result.json").write_text(json.dumps({"metrics": {}}))
 """
 
@@ -183,7 +185,7 @@ def test_relative_checkpoint_paths_name_the_same_save_root_in_the_service_and_in
         "save": "work/checkpoints/megatron",
         "save-hf": "work/checkpoints/hf/{rollout_id}",
     }
-    arguments = slime_arguments({"training_backend_options": options}, loss_family="sft", environ={})
+    arguments = slime_arguments({"training_backend_options": options})
     component = Component(replace(SETTINGS, arguments=tuple(arguments)))
     component.script = PARSING_DRIVER
     component.start_jobs()
@@ -353,8 +355,6 @@ def test_the_driver_uses_the_serving_session_for_a_task_job_and_while_one_runs(
 
     driver.main([str(directory)])
 
-    # The driver resolves the job's names through the recipe's declaration, which it reads from the job's directory.
-    assert calls["settings"].objectives == SETTINGS.objectives
     arguments = calls["settings"].arguments
     # A trajectory job without a session starts no rollout engines; a job on the session keeps the
     # deployment's options, which the session's engines started with.

@@ -14,11 +14,11 @@ from typing import Any
 
 import yaml
 
-from reef.api.settings import service_config_arguments
+from reef.config.layout import SECTION_PATHS, component_config_arguments, deployment_config_arguments
+from reef.config.parsing import service_override
+from reef.config.settings import service_config_arguments
 from reef.core.config import ConfigArgument
 from reef.core.errors import DeployConfigError, ReefError
-from reef.deploy.deployment_config import RECIPE_SECTION_PATHS, component_config_arguments, deployment_config_arguments
-from reef.deploy.service_config import service_override
 from reef.execution.executor.arguments import normalize_native_options
 from reef.execution.workers import SERVICE_NAMES
 
@@ -211,7 +211,7 @@ def _apply_overrides(
             if object_path is not None:
                 key = ".".join(object_path)
         if declared is None:
-            for public, internal in RECIPE_SECTION_PATHS.items():
+            for public, internal in SECTION_PATHS.items():
                 prefix = ".".join(public) + "."
                 if key.startswith(prefix):
                     key = ".".join(internal) + "." + key[len(prefix) :].replace("-", "_")
@@ -268,8 +268,6 @@ def build_serve_parser(
             "training, evaluation, data or harness. Without it, one process runs all of them."
         ),
     )
-    # The older name of ``--service``. It gives the same value, and the help does not show it.
-    parser.add_argument("--component", dest="service", default=None, choices=SERVICE_NAMES, help=argparse.SUPPRESS)
     parser.add_argument(
         "--print-config",
         action="store_true",

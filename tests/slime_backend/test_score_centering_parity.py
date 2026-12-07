@@ -20,14 +20,14 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from recipes.sao.slime import SaoAlgorithm
-from recipes.sao.slime.objective import compute_sao_loss
-from reef.train.slime_backend.algorithm import PolicyGradientWeight
-from reef.train.slime_backend.importance_sampling import ImportanceSamplingAlgorithm
-from reef.train.slime_backend.importance_sampling.objective import truncated_importance_sampling
-from reef.train.slime_backend.score_centering import ScoreCenteringSettings
-from reef.train.slime_backend.score_centering.heads import PADDING_LOG_PROB
-from reef.train.slime_backend.score_centering.term import centering_term, importance_weight
+from recipes.sao.slime.algorithm import SaoAlgorithm
+from recipes.sao.slime.worker import compute_sao_loss
+from reef.train.slime_backend.objectives.base import PolicyGradientWeight
+from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
+from reef.train.slime_backend.objectives.importance_sampling.objective import truncated_importance_sampling
+from reef.train.slime_backend.objectives.score_centering import ScoreCenteringSettings
+from reef.train.slime_backend.objectives.score_centering.heads import PADDING_LOG_PROB
+from reef.train.slime_backend.objectives.score_centering.term import centering_term, importance_weight
 from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids
 
 VOCAB = 7
@@ -322,11 +322,11 @@ def test_padded_positions_stay_finite() -> None:
         assert torch.isfinite(logits.grad).all()
 
 
-def sharded_worker(rank: int, world: int, port: int) -> None:
+def sharded_worker(rank: int, world: int, rendezvous: str) -> None:
     """One tensor-parallel rank: the gradient on its vocab shard must be the dense gradient's slice."""
     import torch.distributed as dist
 
-    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+    dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world)
     try:
         vocab = 24
         generator = torch.Generator().manual_seed(7)
@@ -358,15 +358,11 @@ def sharded_worker(rank: int, world: int, port: int) -> None:
 
 
 @pytest.mark.unit
-def test_sharded_term_matches_the_dense_computation_across_vocab_shards() -> None:
-    import socket
-
+def test_sharded_term_matches_the_dense_computation_across_vocab_shards(tmp_path) -> None:
     import torch.multiprocessing as multiprocessing
 
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    multiprocessing.spawn(sharded_worker, args=(4, port), nprocs=4, join=True)
+    # The ranks meet through a file, not a reserved TCP port that another process could take first.
+    multiprocessing.spawn(sharded_worker, args=(4, str(tmp_path / "rendezvous")), nprocs=4, join=True)
 
 
 def test_float32_inputs_track_the_float64_term_when_the_head_covers_nearly_everything() -> None:

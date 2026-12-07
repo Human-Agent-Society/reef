@@ -9,15 +9,20 @@ The modules follow these responsibilities:
   archival coordination. It keeps each scenario's settings through the
   injected storage. It asks its ``admission.ScenarioAdmission`` before it
   creates or loads a scenario; the dispatcher unloads an idle scenario to free a load slot.
+  It mounts a scenario's own recipe (``ScenarioSettings.recipe``) and loads the scenario again with it.
   In a process that does not run control, its ``CommitFollower`` loads the
-  newer instance after control's commits, without the scenario's lock.
+  newer instance after control's commits or a change of the mounted recipe, without the scenario's lock.
+- ``access`` holds one loaded scenario under its lock at its newest commit
+  (``ScenarioAccess``), for the dispatcher and the parts of control beside it.
 - ``live_objects`` holds the runtime, the training components, the data store
   and the served endpoint that one process builds for the recipe
   (``LiveObjects``), and the functions that need both a recipe and one of
   those objects. A recipe is configuration and holds none of them.
 - ``factory`` writes a new scenario's root snapshot (the recipe's default
   start, or an artifact item), opens storage, reconciles committed state, synchronizes and
-  activates the checkpoint, builds the trainer, and replays retained records.
+  activates the checkpoint, builds the trainer, and replays retained records. It builds the trainer from the
+  scenario's recipe: the one that the scenario mounts, which its ``RecipeLoader`` loads and it checks, else the
+  deployment's.
   It returns a complete ``Scenario`` and closes owned resources on failure.
 - ``committer`` orders commits, activations, new training starts, retries, and artifact publication
   around store settlement. Trainer state is exposed only after settlement.

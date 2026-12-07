@@ -34,6 +34,7 @@ from tests.recipes.autoenvscaling.support import (
     state,
     write_workspace_task,
 )
+from tests.support.config_helpers import example_sections, mounted_deployment
 from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import DOCUMENT, StandInGenerator
 
@@ -56,27 +57,22 @@ from recipes.beta.autoenvscaling import workspace_reply
 from recipes.beta.autoenvscaling.checks import CheckResult, PassRateBand
 from recipes.beta.autoenvscaling.designer import AgentTools, TaskVariant
 from recipes.beta.autoenvscaling.designer_credentials import CredentialHeldError
-from recipes.beta.autoenvscaling.tinker import AutoEnvScalingTinkerObjective
+from recipes.beta.autoenvscaling.tinker import AutoEnvScalingAlgorithm
+from reef.config.parsing import recipe_settings_from_mapping
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import HarborTask, read_harbor_task
-from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
-from reef.recipe.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
-from reef.recipe.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
-from reef.recipe.generated_tasks.results import TaskRolloutResult, rollout_results
-from reef.recipe.generated_tasks.stages import (
-    DEFAULT_GENERATION_DEADLINE_SECONDS,
-    GenerationJob,
-    complete_generation_count,
-)
 from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
+from reef.samples.generated_tasks.generation import GenerationJob, complete_generation_count
+from reef.samples.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
+from reef.samples.generated_tasks.results import TaskRolloutResult, rollout_results
+from reef.samples.generated_tasks.samples import DEFAULT_GENERATION_DEADLINE_SECONDS
 from reef.samples.generator import DuplicateTaskError, GeneratorError, WrittenTask
 from reef.samples.generator.harbor import ORACLE_TIMEOUT_S
 from reef.samples.generator.inputs import TaskGenerationRequest
-from reef.train.objectives import NO_RECIPE_OBJECTIVES
 from reef.train.slime_backend import objectives as slime_objectives
-from reef.train.slime_backend.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.tinker_backend.objectives import resolve_objective
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "recipes/beta/autoenvscaling/examples"
@@ -874,7 +870,7 @@ def test_a_round_of_the_generated_task_recipe_runs_autoenvscaling_end_to_end(tmp
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    )
+    ).make_stage(context)
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
         # The end of the task job saves each task's training rewards, from the training component's rollout.
@@ -901,7 +897,7 @@ def test_an_outage_that_makes_no_task_leaves_the_round_incomplete_so_a_restart_g
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION, generation_attempts=2),
         task_generator=generator,
         generator_client=service,
-    )
+    ).make_stage(context)
     outcome = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     generation.close()
     assert not outcome.is_complete and "the sandbox did not start" in outcome.error
@@ -930,7 +926,7 @@ def test_a_task_whose_calibration_rollouts_cannot_run_leaves_the_generation_comp
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    )
+    ).make_stage(context)
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
         generation.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.5, 0.5)))
@@ -955,16 +951,15 @@ def test_the_example_selects_the_generated_task_recipe_and_builds_the_generator(
         "TINKER_API_KEY": "tinker-test",
     }.items():
         monkeypatch.setenv(name, value)
-    example = EXAMPLES / "recorded_sessions/serve-tinker.yaml"
-    resolved, _ = resolve_deployment_config(yaml.safe_load(example.read_text()), None, example)
-    settings = service_config_from_mapping(resolved)
-    assert settings.recipe == "reef.recipe.generated_tasks:GeneratedTaskRecipe"
-    section = settings.pipeline_settings["record2sample"]["config"]["generator"]
+    # The deployment with its recipe file mounted, as reef scenario mount mounts it.
+    recipe = recipe_settings_from_mapping(mounted_deployment(EXAMPLES / "recorded_sessions/serve-tinker.yaml"))
+    assert recipe.recipe == "reef.recipe.generated_tasks:GeneratedTaskRecipe"
+    section = recipe.pipeline_settings["samples"]["config"]["generator"]
     assert section["module"] == "recipes.beta.autoenvscaling:AutoEnvScalingGenerator"
-    # reef serve publishes the generator's endpoint when it starts the services.
-    config = {**section["config"], "generator_url": "http://127.0.0.1:8910"}
+    # The generator process of the deployment's generator section, at its default host and port.
+    assert section["config"]["generator_url"] == "http://127.0.0.1:8910"
     generator = AutoEnvScalingGenerator.from_config(
-        config, scenario="autoenvscaling", environ=os.environ, state=state(tmp_path)
+        section["config"], scenario="autoenvscaling", environ=os.environ, state=state(tmp_path)
     )
     assert isinstance(generator.designer, AgentDesigner)
     assert generator.designer.upstream.api_key == "designer-token" and generator.designer.upstream.model == "gpt-6-sol"
@@ -973,7 +968,7 @@ def test_the_example_selects_the_generated_task_recipe_and_builds_the_generator(
 @pytest.mark.unit
 @pytest.mark.parametrize("name", TINKER_EXAMPLES)
 def test_an_examples_calibration_and_training_agents_match_and_cap_each_reply(name: str) -> None:
-    config = yaml.safe_load((EXAMPLES / name).read_text())
+    config = example_sections(EXAMPLES / name)
     rollout_agent = config["recipe"]["config"]["job_parameters"]["rollout"]["agent"]
     # The calibration measures a task with the agent that trains on it.
     assert config["generator"]["agent"] == rollout_agent
@@ -981,8 +976,8 @@ def test_an_examples_calibration_and_training_agents_match_and_cap_each_reply(na
     # A training rollout that fills the context ends and is scored.
     assert rollout_agent["import_path"] == "reef.samples.generator.terminus:VerifiedTerminus2"
     # Each rollout's advantage is its reward minus its task's mean reward.
-    objective = resolve_objective(config["recipe"]["config"]["job_parameters"]["objective"], NO_RECIPE_OBJECTIVES)
-    assert isinstance(objective, AutoEnvScalingTinkerObjective)
+    algorithm = resolve_objective(config["recipe"]["config"]["job_parameters"]["objective"])
+    assert isinstance(algorithm, AutoEnvScalingAlgorithm)
     # The official solver's cap of one reply; on chat completions, model_info caps nothing.
     assert kwargs["llm_kwargs"]["max_tokens"] == 16384
     assert kwargs["enable_summarize"] is False and kwargs["record_terminal_session"] is False
@@ -992,15 +987,15 @@ def test_an_examples_calibration_and_training_agents_match_and_cap_each_reply(na
 @pytest.mark.unit
 @pytest.mark.parametrize("name", (*TINKER_EXAMPLES, SLIME_EXAMPLE))
 def test_an_examples_generation_deadline_covers_the_designer_and_the_calibration(name: str) -> None:
-    stage = yaml.safe_load((EXAMPLES / name).read_text())["recipe"]["samples"]
+    stage = example_sections(EXAMPLES / name)["recipe"]["samples"]
     # A generation took about 93 minutes in the Tinker training run; the default ends it during the calibration.
     assert stage["generation-deadline-seconds"] > DEFAULT_GENERATION_DEADLINE_SECONDS
 
 
 @pytest.mark.unit
 def test_the_slime_example_trains_the_tinker_examples_agent_and_tasks_one_optimizer_step_per_job() -> None:
-    slime = yaml.safe_load((EXAMPLES / SLIME_EXAMPLE).read_text())
-    tinker = yaml.safe_load((EXAMPLES / "tmax_seeds/serve-tinker.yaml").read_text())
+    slime = example_sections(EXAMPLES / SLIME_EXAMPLE)
+    tinker = example_sections(EXAMPLES / "tmax_seeds/serve-tinker.yaml")
     parameters = slime["recipe"]["config"]["job_parameters"]
     # The calibration measures a task with the agent that trains on it, and both backends train the same agent.
     harbor, rollout = parameters["harbor"], tinker["recipe"]["config"]["job_parameters"]["rollout"]
@@ -1043,14 +1038,12 @@ def test_the_slime_example_trains_the_tinker_examples_agent_and_tasks_one_optimi
 
 @pytest.mark.unit
 def test_the_slime_example_trains_with_slimes_own_qwen35_loss() -> None:
-    config = yaml.safe_load((EXAMPLES / SLIME_EXAMPLE).read_text())
+    config = example_sections(EXAMPLES / SLIME_EXAMPLE)
     options = config["training"]["options"]
     # REINFORCE with truncated importance sampling and score centering, each token weighing the same. Reef sets
     # loss-type to the loss family's.
-    objective = slime_objectives.resolve_objective(
-        config["recipe"]["config"]["job_parameters"]["objective"], NO_RECIPE_OBJECTIVES
-    )
-    assert resolve_loss_family(objective.loss_family, NO_RECIPE_OBJECTIVES).loss_type == "policy_loss"
+    objective = slime_objectives.resolve_objective(config["recipe"]["config"]["job_parameters"]["objective"])
+    assert resolve_loss_family(objective.loss_family).loss_type == "policy_loss"
     assert "loss-type" not in options and options["pg-loss-type"] == "reinforce"
     assert options["use-tis"] is True and (float(options["tis-clip-low"]), float(options["tis-clip"])) == (0.0, 2.0)
     assert options["use-score-centering"] is True and int(options["score-centering-top-k"]) == 128
@@ -1062,7 +1055,7 @@ def test_the_slime_example_trains_with_slimes_own_qwen35_loss() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("name", (*TINKER_EXAMPLES, SLIME_EXAMPLE))
 def test_an_examples_stage_settings_parse(name: str) -> None:
-    stage = yaml.safe_load((EXAMPLES / name).read_text())["recipe"]["samples"]
+    stage = example_sections(EXAMPLES / name)["recipe"]["samples"]
     settings = GeneratedTaskSettings.parse(stage, plugin_class=GeneratedTaskSamples)
     if name == SLIME_EXAMPLE:
         # Generation runs ahead of training, and a generation's candidates are checked at the same time.

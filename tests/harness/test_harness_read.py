@@ -1,61 +1,52 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import pytest
 from tests.support.harness_jobs import configured_live, evolution_config
+from tests.support.runtime_stubs import DeclaredFacts
 
 from reef.artifact import Artifact, ArtifactNotFoundError, DefaultStart, InMemoryRepositoryBackend
 from reef.artifact.components import ScenarioComponents
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
-from reef.control.scenario.live_objects import LiveObjects
-from reef.evaluation.harness import EvaluationSettings
+from reef.control.scenario.factory import FixedRecipe
+from reef.control.scenario.live_objects import LiveObjects, harness_adapter
 from reef.harness.adapters import get_adapter
 from reef.harness.tree import HarnessTree, render_tree
-from reef.recipe import CompositeRecipe, Recipe
-from reef.recipe.deployment import harness_adapter
+from reef.recipe import Recipe
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.loading import load_recipe
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
-from reef.train.harness_backend.settings import EvolutionSettings
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.train.harness_backend.facts import HarnessFacts
 
 #: The files pi reads for a tree that holds only ``rules.md`` with the text ``rule``: its package and empty configs.
 PI_RULES_RENDER = render_tree(HarnessTree({"rules.md": "rule"}), get_adapter("pi"))
-#: A pi harness evolution recipe: what its components serves is the subject here, so it never builds a backend.
-PI_RECIPE = HarnessEvolutionRecipe(evolution=EvolutionSettings(), evaluation=EvaluationSettings(policy="none"))
+#: The facts of a deployment that evolves a pi harness: what its component serves is the subject here.
+PI_FACTS = HarnessFacts(get_adapter("pi"))
 
 
-@dataclass(frozen=True, kw_only=True)
-class _HarnessRecipe(Recipe):
-    """A pull-delivery recipe that serves the harness components harness evolution builds; a new scenario's root holds
-    ``rules.md`` with the text ``rules``, or no file when ``rules`` is ``None``."""
-
-    rules: str | None = None
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        return PI_RECIPE.build_components(scenario)
-
-    def default_start(self) -> DefaultStart:
-        return DefaultStart(files={} if self.rules is None else {"rules.md": self.rules})
+def pull_delivery(rules: str | None) -> LiveObjects:
+    """The live objects of a pull-delivery deployment that declares a pi harness, which no job trains: a new
+    scenario's root holds ``rules.md`` with the text ``rules``, or no file when ``rules`` is ``None``."""
+    start = DefaultStart(files={} if rules is None else {"rules.md": rules})
+    return LiveObjects(harness_facts=DeclaredFacts(PI_FACTS.component_spec(), start, name="harness"))
 
 
 def _dispatcher(tmp_path, *, recipe, live: LiveObjects | None = None) -> Dispatcher:
     dispatcher = Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(None),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
     dispatcher.get_or_create_scenario("delivery")
     return dispatcher
 
 
 def test_the_manifest_serves_the_artifact_rendered_or_as_its_source_tree(tmp_path) -> None:
-    dispatcher = _dispatcher(tmp_path, recipe=_HarnessRecipe(rules="rule"))
+    dispatcher = _dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery("rule"))
     rendered = harness_manifest(dispatcher, "delivery")
     assert rendered["files"] == PI_RULES_RENDER
     assert rendered["artifact_id"]
@@ -73,12 +64,12 @@ def test_current_files_rejects_a_weights_scenario_without_materializing(tmp_path
         raise AssertionError("weights artifact must not be materialized for a files read")
 
     monkeypatch.setattr(dispatcher.get_or_create_scenario("delivery").repository, "materialize", fail_materialize)
-    with pytest.raises(ArtifactNotFoundError, match="the deployment's recipe declares no harness component"):
+    with pytest.raises(ArtifactNotFoundError, match="its recipe trains no harness"):
         harness_manifest(dispatcher, "delivery")
 
 
 def test_current_files_never_creates_a_scenario(tmp_path) -> None:
-    dispatcher = _dispatcher(tmp_path, recipe=_HarnessRecipe(rules="x"))
+    dispatcher = _dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery("x"))
     with pytest.raises(ArtifactNotFoundError):
         harness_manifest(dispatcher, "unknown")
 
@@ -86,7 +77,7 @@ def test_current_files_never_creates_a_scenario(tmp_path) -> None:
 def test_manifest_error_distinguishes_a_scenario_without_a_published_tree(tmp_path) -> None:
     # A scenario exists and its recipe has a harness components, but its snapshot holds no tree yet. The message must
     # tell the operator that nothing has been published, not that the components is missing.
-    dispatcher = _dispatcher(tmp_path, recipe=_HarnessRecipe(rules=None))
+    dispatcher = _dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery(None))
     with pytest.raises(ArtifactNotFoundError, match="holds no harness tree"):
         harness_manifest(dispatcher, "delivery")
 
@@ -95,7 +86,7 @@ def test_harness_components_render_the_source_tree_for_their_adapter(tmp_path) -
     root = tmp_path / "artifact"
     root.mkdir()
     (root / "rules.md").write_text("rule", encoding="utf-8")
-    components = PI_RECIPE.build_components("s")
+    components = ScenarioComponents({"harness": PI_FACTS.component_spec()})
     assert components.files_component is not None
     assert components.read_files(Artifact.local(root)) == PI_RULES_RENDER
     empty = tmp_path / "empty"
@@ -115,7 +106,7 @@ def test_harness_components_ignore_repository_bookkeeping(tmp_path) -> None:
     (root / "rules.md").write_text("rule", encoding="utf-8")
     (root / "reef-artifact.json").write_text("{}", encoding="utf-8")
     (root / ".gitattributes").write_text("* text", encoding="utf-8")
-    components = PI_RECIPE.build_components("s")
+    components = ScenarioComponents({"harness": PI_FACTS.component_spec()})
     assert components.files_component is not None
     assert components.read_files(Artifact.local(root)) == PI_RULES_RENDER
 
@@ -126,7 +117,9 @@ def test_scenario_list_names_the_harness_adapter(tmp_path) -> None:
     claude = load_recipe(
         HarnessEvolutionRecipe, {"model": {"path": "small"}, **evolution_config(adapter="claude")}, {}
     )
-    harness = _dispatcher(tmp_path / "harness", recipe=claude, live=configured_live(claude))
+    harness = _dispatcher(
+        tmp_path / "harness", recipe=claude, live=configured_live(claude, harness={"adapter": "claude"})
+    )
     weights = _dispatcher(tmp_path / "weights", recipe=Recipe())
     assert [(row["scenario"], row["adapter"]) for row in harness.list_scenarios()] == [("delivery", "claude")]
     assert all("adapter" not in row for row in weights.list_scenarios())
@@ -139,11 +132,8 @@ def test_scenario_list_names_the_harness_adapter(tmp_path) -> None:
     ]
 
 
-def test_harness_recipes_name_their_adapter() -> None:
+def test_a_deployment_names_the_adapter_of_its_harness_section() -> None:
     config = {"model": {"path": "small"}, **evolution_config(adapter="claude")}
     built = load_recipe(HarnessEvolutionRecipe, config, {})
-    assert harness_adapter(built) == "claude"
-    assert harness_adapter(Recipe()) is None
-    # A composite names the adapter of its harness component, wherever that component stands.
-    assert harness_adapter(CompositeRecipe(components={"config": Recipe(), "harness": built})) == "claude"
-    assert harness_adapter(CompositeRecipe(components={"config": Recipe(), "records": Recipe()})) is None
+    assert harness_adapter(configured_live(built, harness={"adapter": "claude"})) == "claude"
+    assert harness_adapter(LiveObjects()) is None

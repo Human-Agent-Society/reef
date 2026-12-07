@@ -1,7 +1,7 @@
 """Slime's own rollout group: the SGLang engines of Slime's serving session, for the component's rollout jobs.
 
 The engines belong to the training component, not to Reef's serving: they answer only the rollouts of a dataset job
-or a task job (``reef.train.slime_backend.harbor_rollouts``), at the weights that the job trains. Slime starts, syncs
+or a task job (``reef.train.slime_backend.rollouts``), at the weights that the job trains. Slime starts, syncs
 and offloads them as in its own training loop. With ``--colocate`` they share the training GPUs, and Slime moves
 the GPU memory between the engines and the training workers; otherwise they run on GPUs of their own.
 
@@ -24,7 +24,7 @@ from reef.execution.executor.process_guard import DEPLOYMENT_ENV
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.train_groups import SlimeTrainGroup
 
-#: The variable that loads Reef's SGLang plugin into an engine (``reef.inference.sglang.plugin``). The image's
+#: The variable that loads Reef's SGLang plugin into an engine (``reef.inference.engines.sglang.plugin``). The image's
 #: SGLang takes a weight update only inside a session that Slime does not open; the plugin opens it.
 SGLANG_PLUGIN_ENV = "SGLANG_REEF_PLUGIN"
 

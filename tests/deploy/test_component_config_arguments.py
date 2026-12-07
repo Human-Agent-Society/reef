@@ -11,17 +11,14 @@ from typing import Any
 
 import pytest
 import yaml
-from tests.support.runtime_stubs import StubInferenceRuntime
-from tests.support.training_deployment import LocalFacts
 
-from reef.control.scenario.live_objects import LiveObjects
+from reef.config.layout import component_config_arguments, normalize_component_config
+from reef.config.loading import DeployConfigError, interpolate_environment
+from reef.config.parsing import normalize_service_config, recipe_settings_from_mapping
 from reef.core.config import config_arguments, config_option, parse_config_values
 from reef.core.errors import RuntimeConfigError
 from reef.deploy import orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_parser
-from reef.deploy.config_utils import DeployConfigError, interpolate_environment
-from reef.deploy.deployment_config import component_config_arguments, normalize_component_config
-from reef.deploy.service_config import normalize_service_config, service_config_from_mapping
 from reef.execution.executor.config import executor_settings
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
@@ -40,7 +37,7 @@ class ExtensionRecipe(WeightTrainingRecipe):
     options: Mapping[str, Any] = config_field(default_factory=dict)
 
     @classmethod
-    def default_parameters(cls):
+    def default_parameters(cls, algorithm_backend):
         return {kind: {"objective": "sft"} for kind in ("trajectory", "task")}
 
 
@@ -116,7 +113,7 @@ def test_extension_yaml_cli_and_runtime_values_are_equivalent(extension, field, 
     assert yaml_values[field] == cli_values[field] == backend[field]
     assert type(yaml_values[field]) is type(cli_values[field]) is type(backend[field])
     restored = yaml.safe_load(yaml.safe_dump(cli_config))
-    child_values = service_config_from_mapping(restored).recipe_settings
+    child_values = recipe_settings_from_mapping(restored).recipe_config
     assert resolve_config_field_values(ExtensionRecipe, {field: child_values[field]}, {})[field] == cli_values[field]
 
 
@@ -178,7 +175,7 @@ def test_recipe_and_runtime_errors_do_not_echo_values(extension):
 def test_runtime_definition_is_loaded_from_selected_dotted_factory(extension):
     config = resolve_deployment(
         {"reef": {"recipe": "reef_config_extension:Serving", "runtime": {"type": "reef_config_extension:Runtime"}}},
-        ["--recipe.config.label", "001", "--recipe.runtime.label", "true", "--no-recipe.runtime.enabled"],
+        ["--recipe.config.label", "001", "--inference.runtime.label", "true", "--no-inference.runtime.enabled"],
     )
     runtime = RuntimeRegistry().build(config["reef"]["runtime"], model_path="model", environ={})
     assert runtime.parsed_config["label"] == "true"
@@ -235,8 +232,10 @@ def test_launch_rejects_invalid_extension_before_model_download(extension, tmp_p
     path.write_text(
         yaml.safe_dump(
             {
-                "recipe": {"implementation": "reef_config_extension:Training"},
-                "inference": {"model-path": "/models/demo"},
+                "inference": {
+                    "model-path": "/models/demo",
+                    "runtime": {"type": "reef_config_extension:Runtime"},
+                },
             }
         )
     )
@@ -247,33 +246,39 @@ def test_launch_rejects_invalid_extension_before_model_download(extension, tmp_p
     monkeypatch.setattr(orchestrator, "resolve_model_paths", forbidden)
     monkeypatch.setattr(orchestrator._Stack, "start", forbidden)
     with pytest.raises(DeployConfigError, match="count"):
-        orchestrator._run_orchestrator(str(path), _parse_overrides(["--recipe.config.count", "invalid"]))
+        orchestrator._run_orchestrator(str(path), _parse_overrides(["--inference.runtime.count", "invalid"]))
 
 
-def test_selected_recipe_help_works_without_optional_gpu_modules(tmp_path):
-    package = tmp_path / "light_recipe"
+def test_selected_runtime_help_works_without_optional_gpu_modules(tmp_path):
+    package = tmp_path / "light_runtime"
     package.mkdir()
     (package / "__init__.py").write_text(
-        "from dataclasses import dataclass\nfrom reef.recipe import Recipe, config_field\n"
-        "@dataclass(frozen=True)\nclass LightRecipe(Recipe):\n"
-        "    label: str = config_field('default', help='Lightweight label.')\n"
+        "from dataclasses import dataclass\nfrom reef.core.config import config_option\n"
+        "from reef.inference.registry import RuntimeFactory\n"
+        "@dataclass(frozen=True)\nclass LightSettings:\n"
+        "    label: str = config_option('default', help='Lightweight label.')\n"
+        "class LightRuntime(RuntimeFactory):\n"
+        "    kind = 'light'\n"
+        "    def config_type(self):\n        return LightSettings\n"
+        "    def __call__(self, config, model_path, recipe_config, environ):\n        raise NotImplementedError\n"
     )
     path = tmp_path / "stack.yaml"
-    path.write_text("recipe:\n  implementation: light_recipe:LightRecipe\n")
+    path.write_text("inference:\n  runtime:\n    type: light_runtime:LightRuntime\n")
     script = (
         "import sys\nfrom reef.deploy.orchestrator import main\n"
         "try:\n    main(['-c', sys.argv[1], '--help'])\n"
         "except SystemExit as e:\n    assert e.code == 0\n"
         "assert not {'torch', 'slime', 'sglang', 'light_unselected'} & sys.modules.keys()\n"
     )
-    result = subprocess.run([sys.executable, "-c", script, str(path)], capture_output=True, text=True)
+    # The runtime package imports from the working directory.
+    result = subprocess.run([sys.executable, "-c", script, str(path)], cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    assert "--recipe.config.label" in result.stdout and "Lightweight label" in result.stdout
+    assert "--inference.runtime.label" in result.stdout and "Lightweight label" in result.stdout
 
 
-def test_training_recipe_resolves_fields_once_before_connecting(extension, monkeypatch):
-    from reef.api import assembly
-    from reef.api.settings import ServiceSettings
+def test_a_training_recipe_resolves_its_fields_once_and_connects_nothing(extension, monkeypatch):
+    from reef.api.assembly import server as assembly
+    from reef.config.settings import RecipeSettings, ServiceSettings
 
     resolved = []
     original = assembly.resolve_config_field_values
@@ -283,21 +288,16 @@ def test_training_recipe_resolves_fields_once_before_connecting(extension, monke
         resolved.append(values)
         return values
 
-    def connect(settings, *, model_path, default_parameters, objectives, runs_training):
-        assert len(resolved) == 1
-        assert model_path == "model"
-        return LiveObjects(runtime=StubInferenceRuntime(), training_facts=LocalFacts())
+    def connect(settings, *, model_path, runs_training):
+        raise AssertionError("loading a recipe connects no training backend")
 
     monkeypatch.setattr(assembly, "resolve_config_field_values", resolve)
     monkeypatch.setattr(assembly, "connect_weight_objects", connect)
     settings = ServiceSettings(
-        recipe="reef_config_extension:Training",
-        model_path="model",
-        ray_address="local",
-        training_backend_options={"global-batch-size": 1},
-        recipe_settings={"count": "2", "label": "run-a"},
+        model_path="model", ray_address="local", training_backend_options={"global-batch-size": 1}
     )
-    recipe, _ = assembly._training_recipe(ExtensionRecipe, settings, {}, runs_training=False)
+    mounted = RecipeSettings(recipe="reef_config_extension:Training", recipe_config={"count": "2", "label": "run-a"})
+    recipe = assembly.recipe_of(mounted, settings, {})
     assert recipe.count == 2 and recipe.label == "run-a"
     assert len(resolved) == 1
 
@@ -323,7 +323,7 @@ def test_training_and_serving_runtimes_share_typed_fields_without_allocating_res
     )
     parsed = factory.parse_config({"type": runtime_type, "inference_timeout_s": "5.5", **required}, {})
     assert parsed["inference_timeout_s"] == 5.5
-    # A key of the record-to-sample stage is the pipeline's setting; a runtime refuses it.
+    # A key of the samples class is the pipeline's setting; a runtime refuses it.
     with pytest.raises(RuntimeConfigError, match="unknown config fields: realign_threshold"):
         factory.parse_config({"realign_threshold": 2, **required}, {})
     with pytest.raises(RuntimeConfigError, match="inference_timeout_s"):
@@ -344,7 +344,7 @@ def test_optional_extension_null_and_string_null_are_distinct():
 def test_switching_recipe_uses_only_the_final_selected_schema(extension):
     config = {"reef": {"recipe": "missing_recipe:Missing"}}
     combined = resolve_deployment(
-        config, ["--recipe.implementation", "reef_config_extension:Training", "--recipe.config.label", "001"]
+        config, ["--reef.recipe", "reef_config_extension:Training", "--recipe.config.label", "001"]
     )
     assert combined["reef"]["label"] == "001"
     assert "missing_recipe" not in sys.modules
@@ -383,13 +383,11 @@ def test_references_expand_inside_declared_recipe_containers(extension):
 
 
 def test_recipe_layout_uses_selected_schema(extension):
-    from reef.deploy.deployment_config import normalize_component_layout, translate_layout, translate_references
+    from reef.config.layout import normalize_component_layout, translate_layout
 
     config = translate_layout(
-        {
-            "recipe": {"implementation": "reef_config_extension:Training", "config": {"label": "001", "count": 2}},
-            "inference": {"model-path": "org/model", "options": {"custom": "${recipe.config.count}"}},
-        }
+        {"recipe": {"implementation": "reef_config_extension:Training", "config": {"label": "001", "count": 2}}},
+        recipe=True,
     )
     arguments = component_config_arguments(config)
     config = normalize_component_layout(config, arguments)
@@ -397,4 +395,3 @@ def test_recipe_layout_uses_selected_schema(extension):
     config = normalize_component_config(normalize_service_config(config), arguments)
     assert config["reef"]["count"] == 5 and config["reef"]["label"] == "001"
     assert "data" not in config["reef"]
-    assert translate_references(config, arguments)["reef"]["inference_options"]["custom"] == "${reef.count}"

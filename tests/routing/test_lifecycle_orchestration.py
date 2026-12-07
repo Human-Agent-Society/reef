@@ -13,11 +13,11 @@ from typing import NoReturn
 import pytest
 import yaml
 
-from reef.api.services import SERVICE_APPS, build_service_app
-from reef.api.settings import ServiceSettings
+from reef.api.assembly.services import SERVICE_APPS, build_service_app
+from reef.config.settings import ServiceSettings
 from reef.deploy import orchestrator
-from reef.routing.containers import ContainerRuntime
-from reef.routing.settings import RoutedServiceSettings, RoutingDeploymentSettings
+from reef.routing.managed.containers import ContainerRuntime
+from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
 
 pytestmark = pytest.mark.unit
 
@@ -118,7 +118,6 @@ def write_managed_config(tmp_path: Path) -> Path:
                     "routing_manifest": str(tmp_path / "manifest.yaml"),
                     "routing_deployment": {"deployment_id": "test-managed"},
                 },
-                "recipe": {"implementation": "recipe"},
                 "inference": {"upstream_url": "http://127.0.0.1:8101", "upstream_model": "student"},
             }
         )
@@ -189,7 +188,6 @@ def test_an_ordinary_deployment_never_installs_a_sighup_handler(
         yaml.safe_dump(
             {
                 "reef": {"host": "127.0.0.1", "tokens": ["test-service"], "run_dir": str(tmp_path / "stack")},
-                "recipe": {"implementation": "recipe"},
                 "inference": {"upstream_url": "http://127.0.0.1:8101", "upstream_model": "student"},
             }
         )
@@ -209,7 +207,7 @@ def test_managed_routing_refuses_one_service_on_its_own(
         pytest.fail("a managed deployment started one service on its own")
 
     monkeypatch.setattr(SERVICE_APPS[service], "build", refuse_start)
-    settings = ServiceSettings(recipe="recipe", routing_manifest=str(tmp_path / "manifest.yaml"))
+    settings = ServiceSettings(routing_manifest=str(tmp_path / "manifest.yaml"))
     with pytest.raises(ValueError, match="requires reef serve without --service"):
         build_service_app(service, settings)
     with pytest.raises(orchestrator.DeployConfigError, match="requires reef serve without --service"):
@@ -285,7 +283,6 @@ def test_managed_object_config_prepares_controller_and_private_child(
                     # A routing manifest is enough: routing is always managed by reef serve.
                     "routing_deployment": {"deployment_id": "test-managed"},
                 },
-                "recipe": {"implementation": "recipe"},
                 "inference": {"upstream_url": "http://127.0.0.1:8101", "upstream_model": "student"},
             }
         )
@@ -325,7 +322,6 @@ def test_invalid_routing_settings_stop_before_any_process_starts(
                     "routing_manifest": str(tmp_path / "manifest.yaml"),
                     "routing_deployment": {"deployment_id": "test-managed", **invalid},
                 },
-                "recipe": {"implementation": "recipe"},
             }
         )
     )

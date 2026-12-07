@@ -3,15 +3,18 @@
 Starts the processes of a deployment concurrently while honoring readiness dependencies,
 mirrors child output, watches for unexpected exits, and tears the stack down
 in reverse order on signal. Assembly of the Reef HTTP application itself
-lives in :mod:`reef.api.assembly`; CLI syntax lives in :mod:`reef.deploy.cli`.
+lives in :mod:`reef.api.assembly.server`; CLI syntax lives in :mod:`reef.deploy.cli`.
 """
 
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import os
+import re
 import signal
+import socket
 import sys
 import tempfile
 import threading
@@ -26,7 +29,26 @@ from typing import Any
 
 import yaml
 
-from reef.api.settings import service_config_arguments
+from reef.config.layout import (
+    RECIPE_SECTIONS,
+    component_config_arguments,
+    normalize_component_config,
+    normalize_component_layout,
+    reject_null_settings,
+    translate_layout,
+    translate_override_key,
+    translate_references,
+)
+from reef.config.loading import (
+    DeployConfigError,
+    config_value,
+    interpolate_config,
+    interpolate_environment,
+    load_config,
+    recipe_source_root,
+)
+from reef.config.parsing import normalize_service_config, service_config_from_mapping, service_override
+from reef.config.settings import ServiceSettings, service_config_arguments
 from reef.core.errors import InternalError, RuntimeConfigError
 from reef.deploy.cli import (
     InvalidOverrideError,
@@ -36,42 +58,23 @@ from reef.deploy.cli import (
     native_override,
     object_override_path,
 )
-from reef.deploy.config_utils import (
-    DeployConfigError,
-    config_value,
-    interpolate_config,
-    interpolate_environment,
-    load_config,
-    recipe_source_root,
-)
-from reef.deploy.deployment_config import (
-    component_config_arguments,
-    normalize_component_config,
-    normalize_component_layout,
-    reject_null_settings,
-    selected_weight_training,
-    translate_layout,
-    translate_override_key,
-    translate_references,
-)
 from reef.deploy.diagnostics import startup_report
 from reef.deploy.execution import process_executor_config, process_executor_selection, validate_processes
 from reef.deploy.generator import attach_generator_process
 from reef.deploy.inference import assemble_provider_processes, command_line_config, resolve_model_paths
 from reef.deploy.process import DEFAULT_GRACE_TIMEOUT_SECONDS, log_status
-from reef.deploy.service_config import normalize_service_config, service_config_from_mapping, service_override
 from reef.deploy.training import assemble_training_processes, local_model_required
 from reef.execution.executor import Executor
 from reef.execution.executor.config import ExecutorSelection, role_executor_settings, select_executor
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.ray_runtime import RayRuntimeLease, acquire_ray_runtime
+from reef.execution.listener import bind_listener, inherited_listener
 from reef.recipe.errors import RecipeConfigError
-from reef.recipe.registry import recipe_class_for
-from reef.routing.containers import ContainerCommandError, DockerComposeRuntime
-from reef.routing.deployment_controller import RoutingDeploymentController, RoutingDeploymentError
-from reef.routing.policy import RouterPolicyError
-from reef.routing.reef_lifecycle_client import RoutingControlError
-from reef.routing.registry import RoutingOwnershipError
+from reef.routing.managed.containers import ContainerCommandError, DockerComposeRuntime
+from reef.routing.managed.deployment_controller import RoutingDeploymentController, RoutingDeploymentError
+from reef.routing.managed.policy import RouterPolicyError
+from reef.routing.managed.reef_lifecycle_client import RoutingControlError
+from reef.routing.managed.registry import RoutingOwnershipError
 
 _WATCHDOG_INTERVAL = 5
 
@@ -97,6 +100,9 @@ class _Stack:
     startup and opens admission. The stack ticks the controller while running, forwards stop intent to it,
     and shuts it down before the executors. Controller shutdown releases its registry lock. The outer
     orchestrator releases the separate control directory after the executors of the processes shut down.
+
+    ``listeners`` maps a process name to the listening socket that the process inherits and serves on; the
+    process's executor owns and closes the socket from the time it is created.
     """
 
     def __init__(
@@ -108,14 +114,15 @@ class _Stack:
         config_path: str | Path,
         source_root: Path | None = None,
         routing_controller: RoutingDeploymentController | None = None,
+        listeners: Mapping[str, socket.socket] | None = None,
     ) -> None:
         self.config = copy.deepcopy(config)
+        self.listeners = dict(listeners or {})
         self.processes = processes
         self.run_dir = run_dir
         self.ready_timeout_default = ready_timeout_default
         self.config_path = Path(config_path)
-        # Where the deployment's dotted recipe package lives (see
-        # ``recipe_source_root``); every process gets it on ``PYTHONPATH``.
+        # Where the recipe cookbook lives (see ``recipe_source_root``); every process gets it on ``PYTHONPATH``.
         self.source_root = source_root
         self.routing_controller = routing_controller
         self._executors: dict[str, Executor] = {}
@@ -209,6 +216,7 @@ class _Stack:
                 self.config_path,
                 selection=selection,
                 source_root=self.source_root,
+                listener=self.listeners.pop(name, None),
             )
         )
         # Register immediately: prepare/start/readiness failures must release it.
@@ -392,6 +400,10 @@ class _Stack:
                     log_status(f"{name}: executor cleanup failed: {exc}")
         if self._ray_runtime is not None:
             self._ray_runtime.close()
+        # A listener whose process never started is released with the stack.
+        for listener in self.listeners.values():
+            listener.close()
+        self.listeners.clear()
 
     @property
     def exit_code(self) -> int:
@@ -406,35 +418,59 @@ def _component_selection(
     reef = selected.get("reef", {})
     if not isinstance(reef, Mapping):
         raise DeployConfigError("reef must be an object")
-    selected_reference = interpolate_environment({"reef": {"recipe": reef.get("recipe")}}, config_path)
-    reference = selected_reference["reef"]["recipe"]
-    if reference is not None and not isinstance(reference, str):
-        raise DeployConfigError("reef.recipe must be a string")
-    selected.setdefault("reef", {})["recipe"] = interpolate_config(selected, reference) if reference else reference
-    runtime = selected["reef"].get("runtime")
+    runtime = selected.setdefault("reef", {}).get("runtime")
     if isinstance(runtime, dict) and isinstance(runtime.get("type"), str):
         runtime["type"] = interpolate_config(
             selected, interpolate_environment({"type": runtime["type"]}, config_path)["type"]
         )
-    source_root = recipe_source_root(selected, config_path)
+    source_root = recipe_source_root(config_path)
     if source_root is not None and str(source_root) not in sys.path:
         sys.path.append(str(source_root))
     return selected, source_root
 
 
-def resolve_deployment_config(
-    config: Mapping[str, Any], overrides: dict[str, str] | None, source: str | Path
-) -> tuple[dict[str, Any], Path | None]:
-    """Resolve a public layout and its selected schemas without starting processes or downloading models."""
+@dataclass(frozen=True)
+class ResolvedConfig:
+    """A configuration as every reader of a configuration file resolves it, before ``reef serve`` adds processes.
+
+    Values: ``config`` is the configuration in the resolved layout, with the overrides, the references and the
+    environment applied and the settings normalized; ``service_config_from_mapping`` accepts it. ``source_root`` is
+    the directory that the recipe cookbook resolves from (``recipe_source_root``), or None. ``weight_training`` is
+    True exactly when the deployment names a training backend (``training.backend``).
+
+    Purpose: ``resolve_config`` makes it. ``assemble_processes`` adds the processes of ``reef serve`` to ``config``
+    (training processes when ``weight_training``), and ``load_service_settings`` reads only the settings.
+    """
+
+    config: dict[str, Any]
+    source_root: Path | None
+    weight_training: bool
+
+
+#: A ``${...}`` reference to a value of a recipe section, which a deployment file does not hold.
+RECIPE_REFERENCE = re.compile(rf"\$\{{(?:{'|'.join(RECIPE_SECTIONS)})[.}}][^}}]*\}}?")
+
+
+def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, source: str | Path) -> ResolvedConfig:
+    """Resolve a public layout, its selected schemas, ``overrides`` and the environment of the file ``source``.
+
+    It adds no process, starts nothing and downloads no model. Raise ``DeployConfigError`` for an invalid
+    configuration, an unknown override, or an override of a recipe section.
+    """
     resolved_config_path = Path(source).resolve()
     config = translate_layout(config)
     overrides = {translate_override_key(key): value for key, value in (overrides or {}).items()}
+    for key in overrides:
+        if key.partition(".")[0] in RECIPE_SECTIONS:
+            raise DeployConfigError(
+                f"--{key} sets a recipe, and the deployment file holds none: set it in a recipe file and mount it "
+                "with reef scenario mount (docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)"
+            )
     selected, source_root = _component_selection(config, overrides or {}, resolved_config_path)
     if source_root is not None:
         log_status(f"recipe package resolves from {source_root}")
     try:
         arguments = component_config_arguments(selected)
-        recipe_type = recipe_class_for(config_value(selected, "reef", "recipe") or "recipe")
         config = normalize_component_layout(config, arguments)
         for key, value in (overrides or {}).items():
             if (
@@ -446,25 +482,96 @@ def resolve_deployment_config(
                 raise DeployConfigError(f"unknown configuration flag --{key}")
         config = _apply_overrides(config, overrides or {}, arguments=arguments)
         config = translate_references(config, arguments)
+        recipe_reference = RECIPE_REFERENCE.search(json.dumps(config))
+        if recipe_reference is not None:
+            raise DeployConfigError(
+                f"{recipe_reference[0]} refers to a recipe, and the deployment file holds none: give the value itself"
+            )
         config = interpolate_environment(config, resolved_config_path)
-        # A component named through ${VAR} is only known once the environment is applied.
-        training = recipe_type is not None and selected_weight_training(recipe_type, config) is not None
+        # A deployment trains weights exactly when it names a training backend; ${VAR} is applied by now.
+        training = bool(config_value(config, "reef", "training_backend"))
         reject_null_settings(config, arguments)
         for name, flag in (("host", "reef.host"), ("model_path", "inference.model-path")):
             value = config.get("reef", {}).get(name)
             if isinstance(value, str) and not value.strip():
                 raise DeployConfigError(f"--{flag} must be non-empty")
         normalized_config = normalize_component_config(normalize_service_config(config), arguments)
-        if training:
-            assemble_training_processes(normalized_config)
-        else:
-            assemble_provider_processes(normalized_config)
-        attach_generator_process(normalized_config)
     except DeployConfigError:
         raise
     except ValueError as exc:
         raise DeployConfigError(f"config {resolved_config_path}: {exc}") from exc
-    return normalized_config, source_root
+    return ResolvedConfig(normalized_config, source_root, training)
+
+
+def resolve_deployment_config(
+    config: Mapping[str, Any], overrides: dict[str, str] | None, source: str | Path
+) -> tuple[dict[str, Any], Path | None]:
+    """Resolve the configuration (``resolve_config``) and add the processes that ``reef serve`` starts.
+
+    It starts no process and downloads no model. Raise ``DeployConfigError`` as ``resolve_config`` does, or when
+    the processes cannot be assembled.
+
+    It serves nothing, so for ``reef.port`` 0 it checks that ``reef.host`` is an IP address and names a loopback
+    port that was free when it checked, as an example: ``reef serve`` binds its own (``load_deployment``).
+    """
+    resolved = resolve_config(config, overrides, source)
+    settings = service_config_from_mapping(resolved.config)
+    if settings.port == 0:
+        try:
+            ipaddress.ip_address(settings.host.strip() or "0.0.0.0")
+        except ValueError as exc:
+            raise DeployConfigError(f"reef.port 0 needs reef.host to be an IP address, not {settings.host!r}") from exc
+        with bind_listener("127.0.0.1", 0) as example:
+            resolved.config["reef"]["port"] = example.getsockname()[1]
+    assemble_processes(resolved, source)
+    return resolved.config, resolved.source_root
+
+
+def bind_reef_port(resolved: ResolvedConfig) -> socket.socket | None:
+    """For ``reef.port`` 0, bind the Reef server's listener and write its port to ``resolved.config``; return the
+    listener, which the caller owns. Return None for any other port, which the server binds itself.
+
+    Raise ``ValueError`` when ``reef.host`` is not an address, and ``OSError`` when the bind fails.
+    """
+    settings = service_config_from_mapping(resolved.config)
+    if settings.port != 0:
+        return None
+    listener = bind_listener(settings.host, 0)
+    resolved.config["reef"]["port"] = listener.getsockname()[1]
+    return listener
+
+
+def assemble_processes(resolved: ResolvedConfig, source: str | Path) -> None:
+    """Add the processes that ``reef serve`` starts to ``resolved.config``; raise ``DeployConfigError`` when they
+    cannot be assembled from it."""
+    try:
+        if resolved.weight_training:
+            assemble_training_processes(resolved.config)
+        else:
+            assemble_provider_processes(resolved.config)
+        attach_generator_process(resolved.config)
+    except DeployConfigError:
+        raise
+    except ValueError as exc:
+        raise DeployConfigError(f"config {Path(source).resolve()}: {exc}") from exc
+
+
+def load_service_settings(
+    config_path: str | os.PathLike[str], *, overrides: Mapping[str, str] | None = None
+) -> ServiceSettings:
+    """The ``ServiceSettings`` of the configuration file at ``config_path``, read as ``reef serve -c`` reads it.
+
+    ``reef serve`` and this function resolve the file in the same steps (``resolve_config``): its layout, the
+    selected components, ``overrides`` (the ``--key value`` flags of ``reef serve``, by key), the environment and
+    the normalization. ``reef serve`` then adds the processes that it starts and downloads the model that its host
+    loads. This function does neither, so a process that embeds Reef's services reads the file and starts nothing.
+    Raise ``DeployConfigError`` when ``config_path`` is empty or the configuration is invalid.
+    """
+    if not os.fspath(config_path).strip():
+        raise DeployConfigError("the config path must be non-empty")
+    path = Path(config_path).expanduser().resolve()
+    resolved = resolve_config(load_config(path, interpolate_env=False), dict(overrides or {}), path)
+    return service_config_from_mapping(resolved.config)
 
 
 def _config_source(config_path: Path | None) -> str:
@@ -482,7 +589,9 @@ class LoadedDeployment:
     line (``from_file`` false). ``given`` is the configuration as written; ``resolved`` is it in the resolved layout
     with ``overrides`` (``resolve_deployment_config``), and ``source_root`` the directory its relative paths
     name, or None. ``processes`` are the processes that ``reef serve`` starts (``validate_processes``). ``source`` names the configuration
-    for the startup log.
+    for the startup log. ``listener`` is the Reef server's listening socket when ``reef.port`` was 0: it is bound
+    to the port that ``resolved`` names. It is None when the configuration names a port, which the server binds
+    itself.
 
     Purpose: ``load_deployment`` makes it for both ``reef serve`` and ``reef serve --service``, so that one
     service reads and checks the configuration as the whole deployment does.
@@ -495,17 +604,34 @@ class LoadedDeployment:
     source_root: Path | None
     processes: list[dict[str, Any]]
     source: str
+    listener: socket.socket | None
 
 
 def load_deployment(config_path: str | None, overrides: dict[str, str] | None) -> LoadedDeployment:
     """Read the configuration at ``config_path``, or from the command line, apply ``overrides`` and check the
-    processes; raise as ``resolve_deployment_config`` and ``validate_processes``."""
+    processes; raise as ``resolve_deployment_config`` and ``validate_processes``.
+
+    When ``reef.port`` is 0, bind the Reef server's listener first and resolve the configuration with the bound
+    port, so that every address the deployment publishes names a port that is already held. Raise ``OSError``
+    when the listener cannot be bound.
+    """
     path = Path(config_path).expanduser().resolve() if config_path else Path.cwd() / "<command line>"
     given = load_config(path, interpolate_env=False) if config_path else command_line_config(os.environ)
     source = _config_source(path if config_path else None)
-    resolved, source_root = resolve_deployment_config(given, overrides, path)
+    resolved = resolve_config(given, overrides, path)
+    try:
+        listener = bind_reef_port(resolved)
+    except ValueError as exc:
+        raise DeployConfigError(f"reef.port 0: {exc}") from exc
+    try:
+        assemble_processes(resolved, path)
+        processes = validate_processes(resolved.config, path)
+    except BaseException:
+        if listener is not None:
+            listener.close()
+        raise
     return LoadedDeployment(
-        path, config_path is not None, given, resolved, source_root, validate_processes(resolved, path), source
+        path, config_path is not None, given, resolved.config, resolved.source_root, processes, source, listener
     )
 
 
@@ -522,7 +648,7 @@ def run_one_service(config_path: str | None, overrides: dict[str, str] | None, s
     settings = service_config_from_mapping(loaded.resolved)
     from aiohttp import web
 
-    from reef.api.services import build_service_app
+    from reef.api.assembly.services import build_service_app
 
     log_status(f"service: {service}")
     try:
@@ -531,7 +657,10 @@ def run_one_service(config_path: str | None, overrides: dict[str, str] | None, s
         raise
     except ValueError as exc:
         raise DeployConfigError(str(exc)) from exc
-    web.run_app(app, host=settings.host, port=settings.port)
+    if loaded.listener is not None:
+        web.run_app(app, sock=loaded.listener)
+    else:
+        web.run_app(app, host=settings.host, port=settings.port)
     return 0
 
 
@@ -552,6 +681,8 @@ def _run_orchestrator(
         # Settings are final here; a model path is shown as written, since
         # downloads and hardware checks happen only at a real start.
         print("\n".join([loaded.source, *report]))
+        if loaded.listener is not None:
+            loaded.listener.close()
         return 0
     for line in report:
         log_status(line)
@@ -607,6 +738,12 @@ def _run_orchestrator(
         run_dir.mkdir(parents=True, exist_ok=True)
         ready_timeout_default = int(config_value(config, "ready_timeout", default="3600") or "3600")
 
+        # Only the arguments a deployment needs: the Reef server serves on the listener bound for reef.port 0.
+        stack_options: dict[str, Any] = {}
+        if routing_controller is not None:
+            stack_options["routing_controller"] = routing_controller
+        if loaded.listener is not None:
+            stack_options["listeners"] = {"reef": loaded.listener}
         stack = _Stack(
             config,
             processes,
@@ -614,7 +751,7 @@ def _run_orchestrator(
             ready_timeout_default,
             resolved_config_path,
             source_root=source_root,
-            **({"routing_controller": routing_controller} if routing_controller is not None else {}),
+            **stack_options,
         )
 
         def interrupt_startup(signum: int, frame: FrameType | None) -> None:
@@ -668,6 +805,8 @@ def _run_orchestrator(
                     signal.signal(signal.SIGHUP, preparation_sighup)
             if temp_config_path is not None:
                 temp_config_path.unlink(missing_ok=True)
+            if loaded.listener is not None:
+                loaded.listener.close()
 
 
 #: ``--model <provider>/<model>``: the upstream URL and the key a provider prefix stands for. A key of None
@@ -716,7 +855,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         bootstrap = build_serve_parser(service_arguments=False)
         selection, extras = bootstrap.parse_known_args([arg for arg in argv if arg not in ("--help", "-h")])
         help_config = None
-        if selection.config or any(arg.startswith("--recipe.implementation") for arg in extras):
+        if selection.config:
             path = Path(selection.config or "reef.yaml")
             config = translate_layout(load_config(path, interpolate_env=False)) if selection.config else {}
             help_config, _ = _component_selection(config, _parse_overrides(extras), path.resolve())
@@ -750,18 +889,23 @@ def run_service(config_path: str | Path | None = None) -> int:
     if selected_config is None:
         raise SystemExit("[reef] ERROR: the Reef server process requires REEF_CONFIG")
     settings = service_config_from_mapping(load_config(selected_config))
-    from reef.api.assembly import build_app
+    from reef.api.assembly.server import build_app
     from reef.api.lifecycle import LifecycleSettings
 
     control_file = os.environ.get("REEF_ROUTING_CONTROL_FILE")
     lifecycle = LifecycleSettings.load(Path(control_file)) if control_file else None
     if settings.routing_manifest is not None and lifecycle is None:
         raise ValueError("a managed Reef server requires its orchestrator control file")
+    # Inherited when reef serve bound the port for reef.port 0; reef.port in REEF_CONFIG names the bound port.
+    listener = inherited_listener(os.environ)
     app = build_app(settings, lifecycle=lifecycle)
     from aiohttp import web
 
     if lifecycle is None:
-        web.run_app(app, host=settings.host, port=settings.port)
+        if listener is not None:
+            web.run_app(app, sock=listener)
+        else:
+            web.run_app(app, host=settings.host, port=settings.port)
         return 0
     import asyncio
 
@@ -775,6 +919,7 @@ def run_service(config_path: str | Path | None = None) -> int:
             app[CONTROL_APPLICATION],
             host=settings.host,
             port=settings.port,
+            listener=listener,
             control_socket=Path(lifecycle.control_socket),
             shutdown_timeout_seconds=settings.routing_deployment.finalization_timeout_seconds,
         )

@@ -1,82 +1,124 @@
 # ACE
 
-A harness evolution method after ACE, [Agentic Context Engineering](https://arxiv.org/abs/2510.04618)
-(Zhang et al.). It grows a playbook of short lessons in the agent's `rules.md`. The prompts are this method's own;
+ACE grows a playbook of short lessons in the agent's `rules.md` from its live sessions. After each reported session, a
+Reflector model tags the playbook's lessons as helpful or harmful, and a Curator model writes new ones. The recipe
+follows ACE, [Agentic Context Engineering](https://arxiv.org/abs/2510.04618) (Zhang et al.), with its own prompts;
 [ace-agent/ace](https://github.com/ace-agent/ace) is the upstream code, for reference only.
 
-## What it trains
-
-The harness: one marked block of `rules.md`. Each job reads the job's runs, the traces with a score or a reply.
-A score or feedback helps, but no correct answer is needed. For each run, a Reflector model analyses the run and tags
-the playbook's lessons (bullets) as helpful or harmful. A Curator model then writes new bullets. Code merges them:
-it counts the tags, adds the new bullets, and removes harmful bullets and the bullets past the cap.
-[`method.py`](method.py) describes the job, the playbook and the job's notes.
-
-Differences from the paper:
-
-- The served agent does not name the bullets that it used, so the Reflector tags every bullet that applies.
-- The Reflector answers once per run. Reef does not run the agent again.
-- Only exact duplicates are dropped (no embedding de-duplication). Counts and `max_bullets`, not a token budget,
-  limit the playbook.
-- The evaluation policy, not offline epochs, selects the served playbook.
-- Bullets with the shape of a credential or of an instruction override are refused.
-
-## When to use it
-
-- To learn from live agent sessions on pi, with a plain done or not-done score, or with no score at all.
-- When the lessons fit in one file that every session reads.
-
-To keep each lesson as a separate skill that the agent opens on demand, use [ReasoningBank](../reasoning_bank/README.md).
-To improve harness text on fixed tasks with a scorer, use [GEPA](../gepa/README.md).
-
-## Requirements
-
-- A Reef checkout (`recipes/` is not in the wheel) and an OpenAI-compatible model endpoint. No GPU.
-- The pi harness for the clients. Reef installs its pinned pi at startup when `evolution.binary` is unset.
+- **You will:** serve a pi agent whose `rules.md` gains a `## Playbook` block after each reported session.
+- **You need:**
+  - a Reef checkout (`recipes/` is not in the wheel) and an OpenAI-compatible model endpoint, no GPU;
+  - a harness whose tree has `rules.md`: pi (the example), opencode, claude, dsh, hermes or native. The recipe
+    refuses codex and python. Reef installs its pinned pi at startup when `harness.binary` is unset.
 
 ## Run the example
 
-From the repository root:
+From the repository root, start Reef with the deployment file:
 
 ```bash
 export REEF_UPSTREAM_URL=http://127.0.0.1:8000 REEF_UPSTREAM_MODEL=qwen3-8b
 reef serve -c recipes/ace/examples/serve.yaml
 ```
 
-Connect pi as [Evolve your harness](../../docs/user-guide/evolve-your-harness.rst#use-a-published-tree) describes.
-After each session, post a report (`POST /reef/report`) with a `score` and the receipt of the session's last model
-call. Each report starts one job. The new `rules.md` has a `## Playbook` block below the seed's base rules, and the
-job's record is under `recipes/ace/work/harness/<scenario>/harness/steps/<step>/`.
+In another terminal, mount the recipe file on a scenario, here `ace`:
+
+```bash
+reef scenario mount ace recipes/ace/examples/recipe.yaml
+```
+
+Then:
+
+1. Connect pi to that scenario as [Evolve your harness](../../docs/user-guide/connect-an-agent.rst#a-coding-agent)
+   describes.
+2. After each session, post a report (`POST /reef/report`) with a `score` and the receipt of the session's last model
+   call. Each report starts one job.
+
+The new `rules.md` has a `## Playbook` block below the seed's base rules. The job's record is under
+`recipes/ace/work/harness/<scenario>/harness/steps/<step>/`.
+
+## What it trains
+
+The harness, and of its tree only the `rules` part: one marked block of the file `rules.md` holds the playbook. The
+method keeps the text outside the block, and it writes no skill, command, extension or config file.
+
+Each job reads the job's runs: the traces with a score or a reply. A score or feedback helps, but no correct answer is
+needed.
+
+1. For each run, the Reflector analyses the run and tags the playbook's lessons (bullets) as helpful or harmful.
+2. The Curator writes new bullets.
+3. Code merges them: it counts the tags, adds the new bullets, and removes harmful bullets and the bullets past the
+   cap.
+
+[`algorithm.py`](algorithm.py) describes the job and the job's notes, and [`playbook.py`](playbook.py) the playbook.
+
+## When to use it
+
+- To learn from live agent sessions, with a plain done or not-done score, or with no score at all.
+- When the lessons fit in one file that every session reads.
+
+To keep each lesson as a separate skill that the agent opens on demand, use [ReasoningBank](../reasoning_bank/README.md).
+To improve harness text on fixed tasks with a scorer, use [GEPA](../gepa/README.md).
 
 ## Configuration
 
-The [settings reference](../../docs/reference/configuration-settings.rst#harness-evolution) describes the
-`recipe.config.evolution` keys. A deployment sets:
+`recipe.implementation: recipes.ace.recipe:ACERecipe` selects the recipe. [`ACERecipe`](recipe.py) names the class of
+each service, so the recipe file sets no method class and no evaluation policy. The
+[settings reference](../../docs/reference/configuration-settings.rst#harness-evolution) describes the
+`recipe.config.evolution` keys.
 
-- `evolution.method`: `recipes.ace:ACE`. Its `config` keys are the fields of `ACESettings` in [`method.py`](method.py):
-  - `model`: the Reflector's and the Curator's model, `served` (the default, as in the paper) or an `evolution.models` name.
+Recipe file ([`recipe.yaml`](examples/recipe.yaml),
+[mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+
+- `recipe.config.evolution.method.config`: the fields of `ACESettings` in [`algorithm.py`](algorithm.py):
+  - `model`: the Reflector's and the Curator's model, `served` (the default, as in the paper) or a name in the
+    deployment file's `harness.models`.
   - `sections`: the playbook's sections.
   - `max_bullets`: the most bullets that the playbook keeps (100).
-  - `prune_margin`: remove a bullet when its harmful count exceeds its helpful count by this many (2).
-  - `max_traces_per_step`: the most runs that one job reads; each costs two model calls (0, no limit).
-- `evolution.evaluation.policy`: `none` in the example (publish each valid playbook). `floor` keeps a health check;
-  `compare` publishes only a playbook that scores better on fixed tasks. A rejected job keeps its playbook in `state/`.
-- `pipeline.record2sample.module: reef.samples.traces:InferenceSamples`: learn from recorded traffic without reports.
+  - `prune_margin`: remove a bullet when its harmful count exceeds its helpful count by this many or more (2).
+  - `max_traces_per_step`: the most runs that one job reads; each costs up to two model calls (0, no limit).
+- `recipe.config.evolution.evaluation.policy`: `none` by default (publish each valid playbook). `floor` keeps a health
+  check; `compare` publishes only a playbook that scores better on fixed tasks. Both need `tasks` and a `scorer`. A
+  rejected job keeps its playbook in `state/`.
+- `recipe.jobs.job-samples`: the reported runs of one job (1).
+- `pipeline.samples.module: reef.samples.traces:InferenceSamples`: learn from recorded traffic without reports.
+
+Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):
+
+- `harness.models`: a model for the Reflector and the Curator other than the served one, named in `model`.
 
 ## Results
 
 No measured results.
 
+## Differences from the paper
+
+- The served agent does not name the bullets that it used, so the Reflector tags every bullet that applies.
+- The Reflector answers once per run. Reef does not run the agent again.
+- Only a bullet with the text of another bullet, compared without case and spacing, is dropped (no embedding
+  de-duplication). Counts and `max_bullets`, not a token budget, limit the playbook.
+- Each playbook that passes the tree check is published. A recipe file that sets an evaluation policy selects the
+  published playbook on its own tasks; no offline epochs run.
+- Bullets with the shape of a credential or of an instruction override are refused.
+
 ## Files
+
+Each file holds the part of the method that one service runs:
 
 ```text
 ace/
-  __init__.py            exports ACE and ACESettings
-  method.py              ACE, ACESettings, the playbook and the merge
+  __init__.py            exports ACERecipe, ACE and ACESettings
+  recipe.py              ACERecipe: the class of each service, and the deployments that it refuses
+  algorithm.py           training service: ACE.run, the steps of one job; the Reflector's and the Curator's calls
+  playbook.py            the playbook, the merge, and its block in rules.md
+  traces.py              which traces of a job are runs, and what the Reflector reads of one run
   prompts/reflector.md   the Reflector's instructions
   prompts/curator.md     the Curator's instructions
   examples/serve.yaml    an online deployment on pi
+  examples/recipe.yaml   its ACE recipe, which a scenario mounts
   examples/seed/rules.md the first tree: base rules
 ```
+
+The report, the samples and the jobs are Reef's shared classes of harness evolution, and the evaluation is
+`NoEvaluationPolicy`, so the package has no `samples.py`, `jobs.py` or `evaluation.py`.
 
 The tests are in [`tests/recipes/ace/`](../../tests/recipes/ace/).

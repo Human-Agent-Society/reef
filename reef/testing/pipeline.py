@@ -5,23 +5,24 @@ from __future__ import annotations
 import os
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
-from reef.api.assembly import weight_recipe_config
+from reef.api.assembly.server import recipe_of
 from reef.api.request_handling import normalize_request_payload
+from reef.config.parsing import mounted_recipe_settings, service_config_from_mapping
+from reef.config.training import training_deployment_for
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.job_data import JobData, Sample
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import ReportValidationError, validate_report_payload
-from reef.core.trajectory_index import TrajectoryIndex
+from reef.core.trajectory.index import TrajectoryIndex
 from reef.deploy.orchestrator import load_deployment
-from reef.deploy.service_config import service_config_from_mapping
-from reef.recipe import Recipe, WeightTrainingRecipe, load_recipe
-from reef.recipe.registry import recipe_class_for
+from reef.deploy.scenario_cli import recipe_object
+from reef.recipe import Recipe, WeightTrainingRecipe
 from reef.samples.context import PipelineContext
-from reef.train.objectives import NO_RECIPE_OBJECTIVES
-from reef.train.pipeline import TrainingPipeline
+from reef.train.component import training_backend_facts
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.signals import TrainingSignal as SlimeTrainingSignal
 from reef.train.tinker_backend import objectives as tinker_objectives
@@ -32,8 +33,8 @@ from reef.train.tinker_backend.signals import TrainingSignal as TinkerTrainingSi
 class OfflineJob:
     """The data and the parameters of one training job, as control submits the job to the training service.
 
-    Values: ``data`` is the job data that the recipe's sample-to-job stage made from the waiting samples.
-    ``parameters`` are the job's parameters (``Sample2Job.job_parameters(data)``), such as its ``objective``.
+    Values: ``data`` is the job data that the recipe's jobs class made from the waiting samples.
+    ``parameters`` are the job's parameters (``Jobs.job_parameters(data)``), such as its ``objective``.
     Purpose: ``OfflinePipeline.next_job`` makes it, and ``OfflinePipeline.prepare`` reads it.
     """
 
@@ -45,7 +46,10 @@ class OfflinePipeline:
     """The pipeline of one recipe for one scenario, in memory, for a recipe's tests.
 
     Values: ``recipe`` is the recipe, and ``pipeline`` is its pipeline for the scenario ``scenario``, built from the
-    recipe's stages as the samples service and control build it. ``records`` holds each call and report that the
+    recipe's stages as control builds it. ``backend`` is the ``WeightAlgorithm.backend`` key of the training backend
+    that the jobs are for: ``slime``, or ``tinker`` for the Tinker and Spindle backends; None for a backend that runs
+    only built-in algorithms, or for a recipe that trains no weights. A job names the recipe's algorithm class of
+    that backend (``WeightTrainingRecipe.parameters_by_kind``). ``records`` holds each call and report that the
     pipeline read, by ID, in order.
     Purpose: a test makes calls (``call``) and reports (``report``), and reads what the recipe makes of them: the
     waiting samples (``samples``), the next automatic job (``next_job``) and the objective's result for that job
@@ -56,32 +60,43 @@ class OfflinePipeline:
     not run one.
     """
 
-    def __init__(self, recipe: Recipe, *, scenario: str = "test") -> None:
+    def __init__(self, recipe: Recipe, *, backend: str | None = None, scenario: str = "test") -> None:
         self.recipe = recipe
+        self.backend = backend
         self.scenario = scenario
-        parameters = recipe.parameters_by_kind() if isinstance(recipe, WeightTrainingRecipe) else {}
+        parameters = recipe.parameters_by_kind(backend) if isinstance(recipe, WeightTrainingRecipe) else {}
         context = PipelineContext(
             scenario, recipe.report_type, training_mode=recipe.training_mode, job_parameters=parameters
         )
-        self.pipeline: TrainingPipeline = recipe.stages().build(context)
+        self.pipeline: TrainingPipeline = TrainingPipeline.of(recipe.stages(), context)
         self.records: dict[str, AgentRecord] = {}
         self.trajectories = TrajectoryIndex()
 
     @classmethod
-    def from_deployment(cls, path: str | Path, *, scenario: str = "test") -> OfflinePipeline:
-        """The pipeline of the weight-training recipe that the deployment file at ``path`` selects.
+    def from_deployment(cls, path: str | Path, recipe_path: str | Path, *, scenario: str = "test") -> OfflinePipeline:
+        """The pipeline of the weight-training recipe of the recipe file at ``recipe_path`` on the deployment of the
+        deployment file at ``path``.
 
-        The file is read as ``reef serve`` reads it, environment variables included, and the recipe is loaded as
-        each service loads it: its ``recipe.config``, ``pipeline`` and ``activation`` sections apply. The training
-        backend and the inference engines are not started. ``ValueError``: the recipe does not train weights.
+        Both files are read as ``reef serve`` and ``reef scenario mount`` read them, environment variables included,
+        and the recipe is loaded as control loads a mounted recipe (``reef.api.assembly.server.recipe_of``): its
+        ``recipe.config``, ``pipeline`` and ``activation`` sections apply. The jobs are for the deployment's training
+        backend, whose facts give ``backend``. The training backend and the inference engines are not started.
+        ``ValueError``: the recipe does not train weights, or the deployment names no training backend.
         """
         loaded = load_deployment(str(path), None)
+        if loaded.listener is not None:
+            # Nothing serves here: release the port that reef.port 0 bound.
+            loaded.listener.close()
         settings = service_config_from_mapping(loaded.resolved)
-        recipe_type = recipe_class_for(settings.recipe)
-        if recipe_type is None or not issubclass(recipe_type, WeightTrainingRecipe):
-            raise ValueError(f"{path} selects {settings.recipe!r}, which is not a weight-training recipe")
-        config, values = weight_recipe_config(recipe_type, settings, os.environ)
-        return cls(load_recipe(recipe_type, config, os.environ, field_values=values), scenario=scenario)
+        mounted = mounted_recipe_settings(recipe_object(Path(recipe_path)))
+        recipe = recipe_of(mounted, settings, os.environ)
+        if not isinstance(recipe, WeightTrainingRecipe):
+            raise ValueError(f"{recipe_path} selects {mounted.recipe!r}, which is not a weight-training recipe")
+        if settings.training_backend is None:
+            raise ValueError(f"{path} names no training.backend: the deployment trains no weights")
+        component_config = training_deployment_for(settings.training_backend).component_config(asdict(settings))
+        facts = training_backend_facts(component_config, model_path=str(settings.model_path))
+        return cls(recipe, backend=facts.algorithm_backend, scenario=scenario)
 
     def call(
         self,
@@ -191,39 +206,33 @@ class OfflinePipeline:
         """The next automatic job, as control would submit it now; None while fewer than ``job-samples`` samples
         wait. The job's samples no longer wait: the next call makes the job after it."""
         self.pipeline.produce()
-        job_samples = self.pipeline.sample2job.job_samples
+        job_samples = self.pipeline.jobs.job_samples
         if not self.pipeline.ready(job_samples):
             return None
         data = self.pipeline.build_job_data(job_samples)
-        job = OfflineJob(data, dict(self.pipeline.sample2job.job_parameters(data)))
+        job = OfflineJob(data, dict(self.pipeline.jobs.job_parameters(data)))
         self.pipeline.acknowledge(data.data_id)
         return job
 
     def prepare(
-        self,
-        job: OfflineJob,
-        backend: Literal["slime", "tinker"],
-        state: Mapping[str, Any] | None = None,
+        self, job: OfflineJob, state: Mapping[str, Any] | None = None
     ) -> SlimeTrainingSignal | TinkerTrainingSignal:
-        """The result of the job's objective for the job's data on ``backend``, as the training service computes it
-        before it trains: ``prepare(job.data, state)`` of the objective that ``job.parameters["objective"]`` names.
+        """The result of the job's algorithm for the job's data on ``backend``, as the training service computes it
+        before it trains: ``prepare_job(job.data, state)`` of the algorithm that ``job.parameters["objective"]`` names.
 
-        ``backend`` is ``slime``, or ``tinker`` for the Tinker and Spindle backends. The objective is resolved as
-        that backend resolves it: the recipe's ``objectives`` first, then the built-in ones, then a
-        ``package.module:Name`` reference. ``state`` is the objective's state after the jobs before; empty for the
-        first job. Neither the loss nor a model runs. ``ValueError``: the backend does not resolve the objective.
+        The algorithm is resolved as ``backend`` resolves it: a built-in name, else a ``package.module:Name``
+        reference. ``state`` is the algorithm's state after the jobs before; empty for the first job. Neither the
+        loss nor a model runs. ``ValueError``: ``backend`` is neither ``slime`` nor ``tinker``, or the backend does not
+        resolve the algorithm.
         """
-        objective_name = job.parameters.get("objective")
-        if not isinstance(objective_name, str) or not objective_name:
+        objective = job.parameters.get("objective")
+        if not isinstance(objective, str) or not objective:
             raise ValueError(f"the job parameters name no objective: {dict(job.parameters)!r}")
-        recipe_objectives = (
-            self.recipe.objectives.get(backend, NO_RECIPE_OBJECTIVES)
-            if isinstance(self.recipe, WeightTrainingRecipe)
-            else NO_RECIPE_OBJECTIVES
-        )
-        if backend == "slime":
-            return slime_objectives.resolve_objective(objective_name, recipe_objectives).prepare(job.data, state or {})
-        return tinker_objectives.resolve_objective(objective_name, recipe_objectives).prepare(job.data, state or {})
+        if self.backend == "slime":
+            return slime_objectives.resolve_objective(objective).prepare_job(job.data, state or {})
+        if self.backend == "tinker":
+            return tinker_objectives.resolve_objective(objective).prepare_job(job.data, state or {})
+        raise ValueError(f"the pipeline's backend is {self.backend!r}: give OfflinePipeline slime or tinker")
 
     def close(self) -> None:
         """Stop the stages' workers, if any. Calling it more than one time is safe."""

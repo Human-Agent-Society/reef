@@ -6,8 +6,10 @@ the Megatron LoRA helpers, so the tests run without a GPU or Megatron.
 
 from __future__ import annotations
 
+import ast
 import importlib
 import importlib.util
+import logging
 import sys
 import types
 from contextlib import contextmanager, nullcontext
@@ -71,6 +73,8 @@ def _stub_module(monkeypatch: pytest.MonkeyPatch, name: str, **attributes) -> ty
 
 
 def _load_train_actor(monkeypatch: pytest.MonkeyPatch):
+    from reef.train.slime_backend.reef_adapters.worker_hooks import APPLIED_LEARNING_RATE, OPTIMIZER_UPDATES_METRIC
+
     _stub_module(monkeypatch, "slime.backends.megatron_utils.actor", MegatronTrainRayActor=type("Actor", (), {}))
     _stub_module(
         monkeypatch,
@@ -80,6 +84,7 @@ def _load_train_actor(monkeypatch: pytest.MonkeyPatch):
         monkey_patch_torch_dist=lambda: None,
     )
     _StubTimer.reset()
+    _stub_module(monkeypatch, "megatron.core", mpu=types.SimpleNamespace(get_data_parallel_group=lambda: "dp"))
     _stub_module(monkeypatch, "slime.observability.timer", timer=_stub_timer_decorator, Timer=_StubTimer)
     _stub_module(
         monkeypatch, "torch_memory_saver", torch_memory_saver=types.SimpleNamespace(disable=lambda: nullcontext())
@@ -105,11 +110,12 @@ def _load_train_actor(monkeypatch: pytest.MonkeyPatch):
     _stub_module(
         monkeypatch,
         "reef.train.slime_backend.reef_adapters.worker_hooks",
+        APPLIED_LEARNING_RATE=APPLIED_LEARNING_RATE,
+        OPTIMIZER_UPDATES_METRIC=OPTIMIZER_UPDATES_METRIC,
         drain_worker_metrics=lambda: {"train/loss": 0.5},
         record_worker_metrics=lambda _metrics: None,
         reef_node_ip_and_free_port=lambda: ("127.0.0.1", 1234),
         _loss_family_spec=lambda _args: None,
-        switch_loss_family=lambda _args: None,
         resolve_tensor_dtype=lambda name: name,
     )
     name = "reef.train.slime_backend.reef_adapters._train_actor_test"
@@ -128,6 +134,48 @@ def _load_train_actor(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setitem(sys.modules, name, module)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("attempts", "expected_updates"),
+    [((), 0), ((True, False), 1), ((True, True), 2), ((False, False), 0), ((None,), None)],
+)
+def test_actor_reports_successful_optimizer_attempts(monkeypatch, attempts, expected_updates):
+    from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
+    from reef.train.slime_backend.reef_adapters.worker_hooks import apply_learning_rate_schedule
+
+    module = _load_train_actor(monkeypatch)
+    monkeypatch.setattr(module, "drain_worker_metrics", lambda: {"_reef_optimizer_updates": 999})
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    optimizer = types.SimpleNamespace(param_groups=[{"lr": 0.0}])
+
+    def train(self, rollout_id, rollout_data, external_data=None):
+        scheduler = self.opt_param_scheduler
+        for step, accepted in enumerate(attempts):
+            if accepted is not None:
+                apply_learning_rate_schedule(self.args, rollout_id, step, self.model, optimizer, scheduler)
+            if accepted is not False:
+                scheduler.num_steps += 16 if step == 0 else 1
+
+    monkeypatch.setattr(base, "train_actor", train, raising=False)
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.args = types.SimpleNamespace(
+        reef_learning_rate_schedule_state=LearningRateScheduleState(
+            LearningRateSchedule("warmup", 0.002, warmup_steps=2)
+        ).to_dict(),
+        reef_chained_before_train_step_hook_path=None,
+    )
+    actor.model = []
+    actor.opt_param_scheduler = types.SimpleNamespace(num_steps=0)
+
+    if expected_updates is None:
+        with pytest.raises(RuntimeError, match="without running the recipe schedule hook"):
+            actor.train_actor(0, {})
+    else:
+        actor.train_actor(0, {})
+        assert actor.pop_metrics() == {"_reef_optimizer_updates": expected_updates}
+    assert actor.pop_metrics() == {}
 
 
 @pytest.mark.unit
@@ -261,28 +309,17 @@ def test_the_worker_reports_its_parallel_layout_and_only_its_own_metrics(monkeyp
 
 
 @pytest.mark.unit
-def test_an_actor_switches_to_a_jobs_family_and_initializes_it_once(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_actor_switches_to_a_jobs_learning_rate_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
     module = _load_train_actor(monkeypatch)
-    initialized: list[str] = []
-    misc = importlib.import_module("slime.utils.misc")
-    monkeypatch.setattr(misc, "load_function", lambda path: lambda actor: initialized.append(path))
     actor = object.__new__(module.ReefMegatronTrainRayActor)
-    actor.args = types.SimpleNamespace(loss_family="sft", loss_type="sft_loss", reef_actor_init_hook_path=None)
-    actor.initialized_loss_families = {"sft"}
+    actor.args = types.SimpleNamespace(loss_family="sft", loss_type="sft_loss", reef_learning_rate_schedule_state=None)
     schedule_state = {"schedule": {"name": "rl"}, "completed_steps": 4}
-    worker_switch = {
-        "loss_family_args": {"loss_family": "pg", "loss_type": "policy_loss", "reef_actor_init_hook_path": "pg.init"},
-        "learning_rate_schedule_state": schedule_state,
-    }
 
-    actor.switch_training_method(worker_switch)
-    actor.switch_training_method(worker_switch)
-
-    assert (actor.args.loss_family, actor.args.loss_type) == ("pg", "policy_loss")
+    actor.set_learning_rate_schedule({"learning_rate_schedule_state": schedule_state})
     assert actor.args.reef_learning_rate_schedule_state == schedule_state
-    # A family's actor init hook runs when the actor first trains it, not on every switch.
-    assert initialized == ["pg.init"]
-    actor.switch_training_method({**worker_switch, "learning_rate_schedule_state": None})
+    # The actor keeps the loss family that it started with.
+    assert (actor.args.loss_family, actor.args.loss_type) == ("sft", "sft_loss")
+    actor.set_learning_rate_schedule({"learning_rate_schedule_state": None})
     assert actor.args.reef_learning_rate_schedule_state is None
 
 
@@ -307,3 +344,148 @@ def test_external_checkpoint_clears_student_adapter_only_for_frozen_roles(monkey
     if enabled and tag in ("ref", "distill_teacher"):
         expected += [("zero", actor.model), ("backup", tag)]
     assert calls == expected
+
+
+def load_on_rank_zero(monkeypatch, module, reduced_groups, *, other_rank_mask: list[int], raw_reward_count: int = 2):
+    """Load one rollout on DP rank 0 of 2: one optimizer step of 2 rollouts, one sample on each rank.
+
+    Rank 0's sample has no token with loss, as Slime makes a removed sample. The all-reduce adds the counts of
+    rank 1, whose sample has ``other_rank_mask``, and records its group in ``reduced_groups``. ``raw_reward_count``
+    is the samples Slime converted.
+    """
+    rank_data = {
+        "loss_masks": [torch.zeros(3, dtype=torch.int)],
+        "micro_batch_indices": [[0]],
+        "num_microbatches": [1],
+        "global_batch_sizes": [2],
+        "raw_reward": [0.0] * raw_reward_count,
+    }
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    monkeypatch.setattr(base, "_get_rollout_data", lambda self, ref: dict(rank_data), raising=False)
+    _stub_module(monkeypatch, "slime.backends.megatron_utils.cp_utils", slice_log_prob_with_cp=None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+    # Rank 1's counts of the step, as ``rank_step_counts`` gives them: samples, samples without loss, tokens.
+    other_rank = [1, int(not any(other_rank_mask)), sum(other_rank_mask)]
+
+    def all_reduce(tensor, group):
+        reduced_groups.append(group)
+        tensor += torch.tensor(other_rank)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.args = types.SimpleNamespace()
+    actor.role = "actor"
+    return actor._get_rollout_data("ref")
+
+
+@pytest.mark.unit
+def test_a_step_whose_samples_are_all_removed_fails_before_it_trains(monkeypatch) -> None:
+    module = _load_train_actor(monkeypatch)
+    reduced_groups: list[str] = []
+
+    with pytest.raises(RuntimeError) as failure:
+        load_on_rank_zero(monkeypatch, module, reduced_groups, other_rank_mask=[0, 0])
+
+    assert str(failure.value).startswith(
+        "optimizer step 0 of the rollout trains nothing: it has 2 rollouts and 2 samples, "
+        "2 of them removed or fully masked, and 0 tokens with loss. "
+    )
+    # The message names the Slime settings that remove, select or mask samples.
+    for setting in (
+        "--rollout-sample-filter-path",
+        "--dynamic-sampling-filter-path",
+        "--over-sampling-batch-size",
+        "--rollout-max-response-len",
+        "--mask-offpolicy-in-partial-rollout",
+    ):
+        assert setting in str(failure.value)
+    # Slime keeps each prompt below --rollout-max-context-len, so that setting cannot empty a response.
+    assert "--rollout-max-context-len" not in str(failure.value)
+    # The data-parallel ranks sum their counts: each holds a part of the step.
+    assert reduced_groups == ["dp"]
+
+
+@pytest.mark.unit
+def test_a_step_with_one_live_sample_on_another_rank_trains(monkeypatch) -> None:
+    module = _load_train_actor(monkeypatch)
+
+    loaded = load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[0, 1, 1])
+
+    assert loaded["global_batch_sizes"] == [2]
+
+
+@pytest.mark.unit
+def test_a_step_plan_that_drops_converted_samples_trains_with_a_warning(monkeypatch, caplog) -> None:
+    # Slime's build_dp_schedule drops the rollouts after the last full step by design, for example when a rollout
+    # function returns a rollout count that is not a multiple of the step. The job must not fail for it.
+    module = _load_train_actor(monkeypatch)
+
+    with caplog.at_level("WARNING", logger=module.__name__):
+        loaded = load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[1], raw_reward_count=3)
+
+    assert loaded["global_batch_sizes"] == [2]
+    assert "trains 2 of its 3 samples, in steps of [2] rollouts" in caplog.text
+    assert loaded[module.DROPPED_SAMPLES_KEY].item() == 1
+
+
+@pytest.mark.unit
+def test_slimes_rollout_logger_reports_the_dropped_samples(monkeypatch) -> None:
+    slime = pytest.importorskip("slime")
+    from slime.observability.metric_utils import compute_rollout_step
+
+    module = _load_train_actor(monkeypatch)
+    loaded = load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[1], raw_reward_count=3)
+    loaded.update(response_lengths=[3], total_lengths=[5])
+    mpu = types.SimpleNamespace(
+        get_tensor_model_parallel_rank=lambda: 0,
+        is_pipeline_last_stage=lambda: True,
+        get_context_parallel_world_size=lambda: 1,
+        get_data_parallel_world_size=lambda **kwargs: 1,
+        get_data_parallel_src_rank=lambda **kwargs: 0,
+        get_data_parallel_group_gloo=lambda **kwargs: None,
+    )
+    _stub_module(monkeypatch, "megatron.core", mpu=mpu)
+    _stub_module(monkeypatch, "slime.backends.megatron_utils.cp_utils", get_sum_of_sample_mean=None)
+    logged: list[dict] = []
+    namespace = {
+        "torch": torch,
+        "logger": logging.getLogger(__name__),
+        "compute_rollout_step": compute_rollout_step,
+        # One data-parallel rank: Slime reduces each (sum, count) pair to sum / count.
+        "gather_and_reduce_log_dict": lambda log_dict, **kwargs: {
+            key: total / count for key, (total, count) in log_dict.items()
+        },
+        "logging_utils": types.SimpleNamespace(log=lambda args, metrics, step_key: logged.append(metrics)),
+    }
+    # Run Slime's rollout logger without its trackers: CI does not install wandb.
+    source = Path(next(iter(slime.__path__))) / "observability/train_metric_utils.py"
+    functions = [
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name in ("gather_log_data", "log_rollout_data")
+    ]
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
+    args = types.SimpleNamespace(
+        ci_test=False,
+        wandb_always_use_train_step=False,
+        log_multi_turn=False,
+        log_passrate=False,
+        log_correct_samples=False,
+    )
+
+    namespace["log_rollout_data"](7, args, loaded)
+
+    assert logged[0]["rollout/dropped_samples"] == 1.0
+    assert logged[0]["rollout/step"] == 7
+
+
+@pytest.mark.unit
+def test_a_step_plan_that_trains_every_converted_sample_logs_nothing(monkeypatch, caplog) -> None:
+    module = _load_train_actor(monkeypatch)
+
+    with caplog.at_level("WARNING", logger=module.__name__):
+        loaded = load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[1])
+
+    assert "step plan" not in caplog.text
+    assert loaded[module.DROPPED_SAMPLES_KEY].item() == 0

@@ -5,7 +5,7 @@ import importlib.util
 import pytest
 
 import reef
-from reef.train import sample2job
+from reef.train import jobs
 
 
 @pytest.mark.unit
@@ -75,7 +75,7 @@ def test_recipe_symbols_are_removed_in_favor_of_processors_and_trainer() -> None
         "reef.api.routes.agent_record",
         # The package holds the code of one run, not tasks: it is reef.harness.runs.
         "reef.harness.tasks",
-        # A method's stages are in its ``stages`` module.
+        # The built-in recipes keep no stage modules of their own.
         "reef.recipe.dataset.processor",
         "reef.recipe.generated_tasks.processor",
         "reef.recipe.sft.processor",
@@ -127,7 +127,7 @@ def test_readme_names_are_exported() -> None:
     assert reef.RecordStore is not None
     assert reef.Scenario is not None
     assert reef.TrainingPipeline is not None
-    assert reef.Sample2Job is not None
+    assert reef.Jobs is not None
     assert reef.Trainer is not None
     assert reef.Recipe is not None
 
@@ -155,12 +155,13 @@ def test_dead_accessors_and_symbols_are_removed() -> None:
 def test_naming_unification_renames_are_complete() -> None:
     """One concept, one name: the renamed-away spellings must stay gone."""
     from reef.control.scenario.scenario import Scenario
+    from reef.control.trainers.trainer import Trainer
     from reef.recipe.base import WeightTrainingRecipe
-    from reef.train.trainer import Trainer
 
-    # The objective id is no longer called "algorithm".
-    assert not hasattr(WeightTrainingRecipe, "algorithm")
-    assert WeightTrainingRecipe.default_parameters() == {}
+    # A job names its algorithm in its parameter ``objective``. A recipe names its algorithm class in ``algorithm``,
+    # none by default; the older recipe attribute ``objective`` is gone.
+    assert not hasattr(WeightTrainingRecipe, "objective") and WeightTrainingRecipe.algorithm is None
+    assert WeightTrainingRecipe.default_parameters(None) == {}
     assert not hasattr(Trainer, "algorithm")
     assert not hasattr(Trainer, "objective")
     assert not hasattr(Scenario, "algorithm")
@@ -211,11 +212,10 @@ def test_online_grpo_objective_and_recipe_are_removed() -> None:
     data recipe, with nothing in it addressing drift on a continually updated
     policy."""
     from reef.recipe.registry import recipe_class_for
-    from reef.train.objectives import NO_RECIPE_OBJECTIVES
     from reef.train.slime_backend.objectives import resolve_objective
 
     with pytest.raises(ValueError, match="unknown Slime objective"):
-        resolve_objective("online_grpo", NO_RECIPE_OBJECTIVES)
+        resolve_objective("online_grpo")
     assert recipe_class_for("online_grpo") is None
     assert recipe_class_for("online_rft") is None
 
@@ -224,7 +224,7 @@ def test_online_grpo_objective_and_recipe_are_removed() -> None:
 def test_noop_naming_is_removed_in_favor_of_recipe() -> None:
     assert not hasattr(reef, "NoopRecipe")
     assert not hasattr(reef.Dispatcher, "noop")
-    assert not hasattr(sample2job, "NoopProcessor")
+    assert not hasattr(jobs, "NoopProcessor")
     assert importlib.util.find_spec("reef.noop") is None
 
 
@@ -232,17 +232,17 @@ def test_noop_naming_is_removed_in_favor_of_recipe() -> None:
 def test_pairing_interlock_surface_is_replaced_by_the_engine_spec() -> None:
     """The subclassed processor bases gave way to one pipeline over three recipe stages.
 
-    Recipes write a ``Sample2Job`` for ``TrainingPipeline``; the processor bases
+    Recipes write a ``Jobs`` for ``TrainingPipeline``; the processor bases
     (``DataProcessor``, ``ReportedFeedbackProcessor``, ``ComputedFeedbackProcessor``)
     and the interlock vocabulary (``PairedCandidate``, the
     ``_collect_candidates``/``_terminal_report_ids`` dual bookkeeping) must
     stay gone.
     """
+    from reef.control.trainers.pipeline import TrainingPipeline
     from reef.samples import assembly
-    from reef.train.pipeline import TrainingPipeline
 
     for name in ("DataProcessor", "ReportedFeedbackProcessor", "ComputedFeedbackProcessor"):
-        assert not hasattr(sample2job, name)
+        assert not hasattr(jobs, name)
         assert not hasattr(reef, name)
     assert importlib.util.find_spec("reef.train.processors") is None
     assert not hasattr(assembly, "PairedCandidate")

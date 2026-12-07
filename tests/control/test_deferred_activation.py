@@ -11,13 +11,13 @@ from tests.support.samples_service import make_samples
 from tests.support.stored_checkpoints import store_checkpoints
 
 from reef.artifact import Artifact, InMemoryRepositoryBackend
-from reef.control.scenario.factory import ScenarioFactory
+from reef.control.scenario.factory import FixedRecipe, ScenarioFactory
 from reef.core.served_models import ScenarioModel, ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
 from reef.observability import NullExperimentTracker
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
 from reef.train.training_requests import TrainingRequestQueue
 
@@ -31,13 +31,13 @@ def deferred_factory(tmp_path: Path):
         closing(memory_coordination()) as coordination,
     ):
         factory = ScenarioFactory(
-            TestPolicyRecipe(),
             InMemoryRepositoryBackend.factory(directory=tmp_path / "snapshots"),
             live=live_objects(training, runtime),
             scenario_storage=storage,
             experiment_tracker=NullExperimentTracker(),
             served_models=coordination.served_models,
             training_requests=TrainingRequestQueue(coordination.work_queue),
+            recipes=FixedRecipe(TestPolicyRecipe()),
         )
         yield factory, runtime, coordination
 

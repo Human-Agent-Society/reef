@@ -12,14 +12,13 @@ from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core import AgentRecord, RequestType
-from reef.recipe import Recipe
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.records import RecordRetention
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.data import SQLiteDataStore
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 def test_history_reads_preserve_compacted_bodies_and_isolate_scenarios(tmp_path):
@@ -27,7 +26,6 @@ def test_history_reads_preserve_compacted_bodies_and_isolate_scenarios(tmp_path)
         # The records are record items of the data store, which retention prunes.
         data = SQLiteDataStore(tmp_path / "data", LocalTaskFileStore(None))
         dispatcher = Dispatcher(
-            Recipe(),
             InMemoryRepositoryBackend.factory(),
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records", data=data),
             live=LiveObjects(data_store=data),
@@ -86,8 +84,8 @@ def test_history_reads_preserve_compacted_bodies_and_isolate_scenarios(tmp_path)
             contract = await (await client.get("/reef/scenarios/one/contract", headers=headers)).json()
             assert "historical_decisions_available" not in contract
             assert "training_mode" in contract
-            # The route gives the stage's class name under ``sample2job`` and under the older key.
-            assert contract["sample2job"] == contract["processor"]
+            # The route gives the jobs class name under ``jobs`` only: its older names were removed (RFC #1918).
+            assert contract["jobs"] and "sample2job" not in contract and "processor" not in contract
             assert contract["report_schema"] is None
             commits = await (await client.get("/reef/scenarios/one/commits?limit=1", headers=headers)).json()
             assert commits["commits"][0]["consumed_ids"] == ["consumed"]

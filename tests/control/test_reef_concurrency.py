@@ -19,12 +19,13 @@ from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 from reef.artifact import Artifact, ArtifactConflictError, InMemoryRepositoryBackend, Repository, SnapshotRef
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.core import AgentRecord
 from reef.samples.service import SamplesWorker
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SavedCheckpoint, TrainingJob
-from reef.train.job_queue import TrainingCheckWorker, TrainingJobWorker
+from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from reef.train.types import TrainingCommit
 
 
@@ -121,12 +122,12 @@ def test_concurrent_accepts_train_and_commit_exactly_once_per_batch(tmp_path, mo
     pairs_per_thread = 4
     thread_count = 4
     dispatcher = Dispatcher(
-        TestPolicyRecipe(max_artifact_lag=pairs_per_thread * thread_count),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe(max_artifact_lag=pairs_per_thread * thread_count)),
     )
     poll_jobs_quickly(dispatcher)
     base_artifact_id = dispatcher.get_or_create_scenario("math").serving_artifact_id()
@@ -163,12 +164,12 @@ def test_async_worker_serializes_slow_trainer_commits(tmp_path, monkeypatch) -> 
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     component = CountingComponent(tmp_path / "checkpoints")
     dispatcher = Dispatcher(
-        TestPolicyRecipe(max_artifact_lag=4),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe(max_artifact_lag=4)),
     )
     poll_jobs_quickly(dispatcher)
     scenario = dispatcher.get_or_create_scenario("math")

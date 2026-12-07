@@ -12,7 +12,7 @@ from __future__ import annotations
 import tempfile
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -20,23 +20,31 @@ from typing import Literal
 
 import pytest
 from tests.support.policy_recipe import TestPolicyRecipe
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, job_sized_stages, live_objects
+from tests.support.runtime_stubs import (
+    DeclaredFacts,
+    StubInferenceRuntime,
+    StubTrainingComponent,
+    job_sized_stages,
+    live_objects,
+)
 from tests.support.samples import made_task
 from tests.support.threshold_pipeline import ThresholdJobData
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.training_errors import TrainingErrors, local_error_source
-from reef.control.workers.training import POLL_SECONDS, LocalBackendWorker, LocalTrainingWorkers
+from reef.control.workers import training as training_workers
+from reef.control.workers.training import LocalBackendWorker, LocalTrainingWorkers
 from reef.core.job_data import JobOutcome
-from reef.recipe import CompositeRecipe, Recipe
-from reef.samples import NoSamples
+from reef.recipe.stages import PipelineSpec
+from reef.samples import NoSamples, NoStage, SampleStage
+from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import stage_item_id
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
-from reef.train.jobs import JobLoop, JobLoopState, RunningJob
-from reef.train.pipeline import PipelineSpec
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.types import Sample
 
 pytestmark = pytest.mark.unit
@@ -81,28 +89,31 @@ def scenario_double(
     )
 
 
-def registry_double(scenario: SimpleNamespace, experiment_reports=None) -> SimpleNamespace:
-    """A registry of ``scenario`` alone; ``experiment_reports`` is what ``Dispatcher.close`` closes."""
+def registry_double(
+    scenario: SimpleNamespace, experiment_reports=None, others: Mapping[str, SimpleNamespace] | None = None
+) -> SimpleNamespace:
+    """A registry of ``scenario``, named ``s``, and of ``others`` after it, by name; ``experiment_reports`` is what
+    ``Dispatcher.close`` closes."""
+    scenarios = {"s": scenario, **(others or {})}
     return SimpleNamespace(
-        training_status_scenario_names=("s",),
+        training_status_scenario_names=tuple(scenarios),
         experiment_reports=experiment_reports,
-        get_optional=lambda name: scenario if name == "s" else None,
-        loaded_scenarios=lambda: (scenario,),
+        get_optional=scenarios.get,
+        loaded_scenarios=lambda: tuple(scenarios.values()),
         preload_errors={},
     )
 
 
-def bound_dispatcher(scenario: SimpleNamespace) -> Dispatcher:
+def bound_dispatcher(scenario: SimpleNamespace, others: Mapping[str, SimpleNamespace] | None = None) -> Dispatcher:
     root = Path(tempfile.mkdtemp(prefix="reef-artifacts-"))
     initial = root / "initial"
     initial.mkdir()
     dispatcher = Dispatcher(
-        Recipe(),
         InMemoryRepositoryBackend.factory(directory=root / "repository"),
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
     )
-    dispatcher.registry = registry_double(scenario, dispatcher.registry.experiment_reports)
+    dispatcher.registry = registry_double(scenario, dispatcher.registry.experiment_reports, others)
     dispatcher.local_workers.registry = dispatcher.registry
     dispatcher.training_status.registry = dispatcher.registry
     return dispatcher
@@ -199,10 +210,9 @@ class ResidencyRuntime(StubInferenceRuntime):
         return self.residency
 
 
-def serving_status(recipe: Recipe, live: LiveObjects, tmp_path: Path) -> Mapping[str, object]:
-    """The ``serving`` block of the status that a dispatcher of ``recipe`` and ``live`` builds."""
+def serving_status(live: LiveObjects, tmp_path: Path) -> Mapping[str, object]:
+    """The ``serving`` block of the status that a dispatcher of ``live`` builds."""
     dispatcher = Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
         scenario_storage=SQLiteScenarioStorage(),
@@ -216,23 +226,18 @@ def serving_status(recipe: Recipe, live: LiveObjects, tmp_path: Path) -> Mapping
 
 def test_status_reports_the_adapter_residency_that_the_runtime_of_the_weights_reports(tmp_path: Path) -> None:
     residency = {"resident": 1, "capacity": 2}
-    weights = TestPolicyRecipe()
     resident = live_objects(runtime=ResidencyRuntime(residency))
 
-    assert serving_status(weights, resident, tmp_path) == {"test_policy": {"adapters": residency}}
-    # A composite holds the block under the name of its weight component.
-    composite = CompositeRecipe(components={"records": Recipe(), "policy": weights})
-    assert serving_status(composite, resident, tmp_path) == {"composite": {"policy": {"adapters": residency}}}
-    # A runtime that reports no residency, and a recipe that trains no weights, add nothing.
-    assert serving_status(TestPolicyRecipe(), live_objects(), tmp_path) == {}
-    assert serving_status(Recipe(), LiveObjects(runtime=ResidencyRuntime(residency)), tmp_path) == {}
-    no_weights = CompositeRecipe(components={"records": Recipe(), "other": Recipe()})
-    assert serving_status(no_weights, LiveObjects(), tmp_path) == {}
+    assert serving_status(resident, tmp_path) == {"adapters": residency}
+    # A deployment that also evolves a harness reports the residency of its weights the same way.
+    with_harness = replace(resident, harness_facts=DeclaredFacts(name="harness"))
+    assert serving_status(with_harness, tmp_path) == {"adapters": residency}
+    # A runtime that reports no residency, and a deployment that trains no weights, add nothing.
+    assert serving_status(live_objects(), tmp_path) == {}
+    assert serving_status(LiveObjects(runtime=ResidencyRuntime(residency)), tmp_path) == {}
     # A runtime that cannot answer leaves the rest of the status readable.
     failing = live_objects(runtime=ResidencyRuntime(failure=RuntimeError("engines are down")))
-    assert serving_status(TestPolicyRecipe(), failing, tmp_path) == {
-        "test_policy": {"error": "RuntimeError: engines are down"}
-    }
+    assert serving_status(failing, tmp_path) == {"error": "RuntimeError: engines are down"}
 
 
 def test_status_of_a_trainer_without_a_job_loop_has_no_job_fields() -> None:
@@ -259,6 +264,28 @@ def test_status_reports_build_failure_instead_of_raising() -> None:
     recovered = dispatcher.build_training_status()
     assert recovered["error"] is None
     assert "s" in recovered["scenarios"]
+
+
+def test_one_scenario_whose_status_fails_leaves_the_status_of_the_others() -> None:
+    """A scenario whose status read raises is named in the error; the scenarios before and after it report."""
+    first, failing, last = scenario_double(), scenario_double(), scenario_double(job_data_ready=True)
+
+    def fail() -> bool:
+        raise KeyError("held sample")
+
+    failing.trainer.job_data_ready = fail
+    dispatcher = bound_dispatcher(first, {"u": failing, "v": last})
+
+    status = dispatcher.build_training_status()
+
+    assert set(status["scenarios"]) == {"s", "v"}
+    assert status["scenarios"]["v"]["job_data_ready"] is True
+    assert status["error"] == "u: KeyError: 'held sample'"
+    # A second failure is reported beside the first.
+    first.trainer.job_data_ready = fail
+    status = dispatcher.build_training_status()
+    assert set(status["scenarios"]) == {"v"}
+    assert status["error"] == "s: KeyError: 'held sample'\nu: KeyError: 'held sample'"
 
 
 def test_status_reports_training_and_build_failures() -> None:
@@ -301,7 +328,7 @@ def test_an_idle_worker_sleeps_until_the_next_record() -> None:
 
 
 def test_a_worker_with_a_running_job_polls_for_its_checkpoints() -> None:
-    assert worker_wait_timeout(scenario_double(job_running=True)) == POLL_SECONDS
+    assert worker_wait_timeout(scenario_double(job_running=True)) == training_workers.POLL_SECONDS
 
 
 def test_a_worker_with_running_background_jobs_polls_on_a_bounded_interval() -> None:
@@ -313,7 +340,7 @@ def test_a_worker_with_running_background_jobs_polls_on_a_bounded_interval() -> 
 
 
 class BackgroundStep(NoSamples):
-    """Run one step from no record, as the rounds of generated tasks do, and make the step's one task.
+    """Its stage runs one step from no record, as the rounds of generated tasks do, and makes the step's one task.
 
     The first look starts the step. The step runs until a look after ``finished`` is set; that look ends it, and
     the stage then makes the step's one task from no record set. ``finished`` is a class attribute, which
@@ -322,8 +349,14 @@ class BackgroundStep(NoSamples):
 
     finished = Event()
 
-    def __init__(self) -> None:
-        super().__init__()
+    def make_stage(self, context: PipelineContext) -> SampleStage:
+        return BackgroundStepStage(self)
+
+
+class BackgroundStepStage(NoStage):
+    def __init__(self, samples: BackgroundStep) -> None:
+        super().__init__(samples)
+        self.finished = samples.finished
         self.step: Literal["not started", "running", "ended"] = "not started"
         self.made = False
 
@@ -361,13 +394,14 @@ def background_step_dispatcher(tmp_path: Path) -> tuple[Dispatcher, Event, StubT
     component = StubTrainingComponent(tmp_path / "checkpoints")
     BackgroundStep.finished = Event()
     dispatcher = Dispatcher(
-        # One task is one job; the stage takes no config.
-        BackgroundStepRecipe(pipeline_stages=job_sized_stages(BackgroundStepRecipe.pipeline_spec())),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(
+            BackgroundStepRecipe(pipeline_stages=job_sized_stages(BackgroundStepRecipe.pipeline_spec()))
+        ),
     )
     return dispatcher, BackgroundStep.finished, component
 

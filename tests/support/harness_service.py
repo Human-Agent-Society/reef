@@ -13,6 +13,7 @@ scenario's catalog rows, without the commits that only follow a job.
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import replace
@@ -20,14 +21,16 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
 
-from tests.support.harness_jobs import head_of
+from tests.support.harness_jobs import head_of, objects_of
 from tests.support.samples import data_storage
 from tests.support.samples_service import make_samples
 
 from reef.artifact import Artifact, CachedRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import SNAPSHOT_ROW_KEYS, Scenario
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.evaluation import CandidateEvaluationPlugin
 from reef.core.snapshot import RootSource
@@ -35,12 +38,11 @@ from reef.evaluation.harness import ComparePolicy
 from reef.inference.interfaces import InferenceHandler
 from reef.recipe import Recipe
 from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.storage.sql.coordination import memory_coordination
+from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.manager import TrainingManager
-from reef.train.trainer import Trainer
 from reef.train.types import JobData, TrainingCommit
 
 #: The repository of each test directory, so that a dispatcher that a test opens again finds its snapshots, as a
@@ -57,9 +59,9 @@ def harness_repository(tmp_path: Path) -> CachedRepositoryBackendFactory:
 
 
 def seed_root(recipe: HarnessEvolutionRecipe) -> ScenarioRoot:
-    """The root snapshot of a scenario created from ``recipe``'s default start, as a local tree under the recipe's
-    ``evolution.state_dir``."""
-    directory = Path(recipe.evolution.state_dir).expanduser() / ".seed-root"
+    """The root snapshot of a scenario created from ``recipe``'s default start, as a local tree in the temporary
+    directory, under the seed tree's checksum."""
+    directory = Path(tempfile.gettempdir()) / "reef-test-seed-roots" / recipe.seed.checksum()
     if not directory.is_dir():
         recipe.seed.write(directory)
     return ScenarioRoot(Artifact.local(directory), RootSource("default", inputs=recipe.default_start().inputs))
@@ -81,7 +83,6 @@ def harness_dispatcher(
     """
     storage = data_storage(tmp_path / "agent-record")
     return Dispatcher(
-        recipe,
         harness_repository(tmp_path),
         live=replace(live, data_store=storage.data),
         local_artifact_dir=tmp_path / "staged",
@@ -90,6 +91,7 @@ def harness_dispatcher(
         hold_local_cycles=hold_local_cycles,
         coordination=memory_coordination(),
         training_manager=training_manager,
+        recipes=FixedRecipe(recipe),
     )
 
 
@@ -207,7 +209,7 @@ def job_backend(
         harness = next(built for built in dispatcher.job_components if isinstance(built, HarnessTrainingComponent))
     if not isinstance(harness, HarnessTrainingComponent):
         raise TypeError(f"trainer {trainer.scenario!r} submits no harness jobs")
-    return harness.backend_for(trainer.scenario, component)
+    return harness.backend_for(trainer.scenario, component, objects_of(harness))
 
 
 def run_step(scenario: Scenario, suffix: str) -> TrainingCommit:

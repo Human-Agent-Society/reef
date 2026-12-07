@@ -2,7 +2,9 @@
 #
 #   export REEF_UPSTREAM_URL=http://127.0.0.1:8000 REEF_UPSTREAM_MODEL=qwen3-8b
 #   reef serve -c recipes/ace/examples/serve.yaml
+#   reef scenario mount ace recipes/ace/examples/recipe.yaml
 #
+# The second command mounts the ACE recipe of recipe.yaml on the scenario ace.
 # The served pi agent is ACE's Generator: it reads the playbook in its rules.
 # Each reported session is one trace, and each trace starts one step. In the
 # step, the served model reflects on the session and writes new bullets, and
@@ -16,30 +18,10 @@ reef:
   token: ${REEF_TOKEN}
   run-dir: recipes/ace/work/stack
 
-recipe:
-  implementation: reef.recipe.harness:HarnessEvolutionRecipe
-
-  config:
-    evolution:
-      adapter: pi
-      # The first tree: base rules that the agent reads from the first
-      # snapshot. The method adds its playbook block below them and keeps
-      # them unchanged.
-      seed: recipes/ace/examples/seed
-      # One reported session is one trace. The default job_samples of 1 makes one trace one step.
-      method:
-        module: recipes.ace:ACE
-        config:
-          # As in the paper, one model plays every role: the served model is
-          # the Reflector and the Curator too.
-          model: served
-          max_bullets: 100
-          prune_margin: 2
-      # The history and the step records of each scenario.
-      state_dir: recipes/ace/work/harness
-      evaluation:
-        # Run no task: publish every candidate that passes validation.
-        policy: none
+harness:
+  adapter: pi
+  # The history and the step records of each scenario.
+  state_dir: recipes/ace/work/harness
 
 inference:
   upstream-url: ${REEF_UPSTREAM_URL:?}

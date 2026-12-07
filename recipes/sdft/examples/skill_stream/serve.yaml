@@ -15,7 +15,8 @@
 # them to the container. GPU budget: eight GPUs, four for the actor (tensor
 # parallel 4) and four for the four rollout engines. The teacher pass is a
 # forward of the actor with the teacher copy swapped in from the host. Paths
-# are the container's.
+# are the container's. run.py starts it (reef serve -c serve.yaml in docker-compose.yaml), and then mounts the recipe
+# file beside it on the stage's scenario (reef scenario mount <scenario> recipe.yaml).
 
 reef:
   ready-timeout: 3600
@@ -33,7 +34,7 @@ inference:
     router-port: "23002"
     context-length: "8192"
     mem-fraction-static: "0.6"
-  handler-factory: reef.inference.sglang.chat:SGLangInferenceHandler
+  handler-factory: reef.inference.engines.sglang.chat:SGLangInferenceHandler
   handler-config:
     # The reference samples through vLLM at temperature 1 with no nucleus,
     # top-k or repetition penalty; the requests set temperature and the
@@ -43,26 +44,6 @@ inference:
       top_k: -1
       repetition_penalty: 1.0
       max_new_tokens: 2048
-recipe:
-  implementation: recipes.sdft.recipe:SDFTRecipe
-  # The teacher's window. The stage is on-policy: a sample of an artifact that no longer serves does not train.
-  samples:
-    max-teacher-tokens: 8192         # the trainer's seq-length; a longer teacher sequence does not train
-  jobs:
-    # The fewest samples of one job: one optimizer step of Slime's global batch.
-    job-samples: ${training.config.global_batch_size}
-  # The sdft loss family: the backend's distillation loss over the self-teacher's whole distributions.
-  objective:
-    teacher: "self"
-    divergence: "forward"
-    importance-sampling-cap: "2.0"
-    skip-response-tokens: "3"
-    # The teacher is a frozen copy of the stage's initial weights. A teacher
-    # that follows the policy (the reference's ref_model_mixup_alpha, 0.02 in
-    # these runs) drifts with it: in both runs that used it Tool Use collapsed
-    # after step 170 (66% to 23% by step 252) while the loss stayed small and
-    # the responses grew longer.
-    teacher-update-rate: "0"
 training:
   backend: slime
   ready-timeout: 900
@@ -78,7 +59,7 @@ training:
       max_storage_fraction: 0.80
       min_free_space_fraction: 0.10
       policy: latest
-    global_batch_size: 32              # MUST equal the stage's SDFT_PROMPTS_PER_STEP
+    global_batch_size: 32              # MUST equal the stage's SDFT_PROMPTS_PER_STEP and recipe.yaml's job-samples
   options:
     reef-checkpoint-max-storage: "${training.config.checkpoint_retention.max_storage}"
     reef-checkpoint-max-storage-fraction: "${training.config.checkpoint_retention.max_storage_fraction}"

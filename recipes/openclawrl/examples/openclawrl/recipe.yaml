@@ -1,0 +1,34 @@
+# The OpenClawRL recipe of serve.yaml beside this file. The stream harness (harness/agent.py) mounts it on the
+# scenario that it mints for a stream, as reef scenario mount does:
+#   reef scenario mount openclawrl-stream-<id> recipes/openclawrl/examples/openclawrl/recipe.yaml \
+#     --url http://<host>:28900
+recipe:
+  implementation: recipes.openclawrl.recipe:OpenClawRLRecipe
+  # The judging stage: sessions correlated, and each turn judged by the PRM.
+  samples:
+    # The recipe consumes this external service; Reef does not launch or schedule it.
+    prm-url: http://127.0.0.1:23001
+    prm-tokenizer-path: /root/models/Qwen3-4B-Thinking-2507
+    # Thinking-model PRM under judge load: single votes need minutes. Upstream
+    # never times judge calls out (httpx timeout=None); 3600s is effectively
+    # that while still freeing a truly wedged socket. 300s was punishing long
+    # turns: votes timed out -> 0.0 -> no verdict, so degenerate long replies
+    # escaped the -1 upstream would deliver. (The directive teacher no longer
+    # calls this server at all — candidates go to the train actor's Megatron
+    # teacher pass, which computes exact log-probs on the trainer's own
+    # tempered scale.)
+    prm-timeout-s: 3600
+    prm-max-hint-candidates: 3
+  jobs:
+    # The fewest samples of one job: one optimizer step of Slime's global batch, training.config.global_batch_size.
+    job-samples: 16
+    # The judged population, one JSON line per job (upstream's
+    # OPENCLAW_PRM_RECORD_FILE). A job's reward mean cannot distinguish
+    # "the judges disagree" from "the judges never ran".
+    prm-record-file: /var/lib/reef/prm-records.jsonl
+  algorithm:
+    w-rl: "1.0"
+    w-opd: "1.0"
+    adv-diff-clip: "1.0"
+    hint-selection: "sequence_optimal"
+    subset-mode: "student"

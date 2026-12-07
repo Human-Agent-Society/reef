@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-import socket
 import threading
 import time
-from collections.abc import Hashable, Iterator, Mapping, Sequence
+from collections.abc import Hashable, Iterator, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Self
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestServer
 from tests.support.component_trainers import (
     HARNESS,
@@ -36,29 +36,31 @@ from tests.support.component_trainers import (
     component_stages,
     finish_job,
     harness_recipe,
-    seeded_start,
     stop_workers,
     two_trainer_recipe,
     wait_for_job_check,
 )
 from tests.support.polling import became_true
 from tests.support.records import memory_records, report
-from tests.support.runtime_stubs import StubInferenceRuntime, harness_live_objects, job_sized_stages
-from tests.support.samples_service import make_samples
+from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, harness_live_objects, job_sized_stages
+from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trajectories import policy_trajectory
 
 from reef.api.app import create_app
-from reef.api.artifact_page import harness_artifact_page
-from reef.artifact import Artifact, ArtifactNotFoundError, DefaultStart, SnapshotRef
+from reef.api.pages.artifact import harness_artifact_page
+from reef.artifact import Artifact, ArtifactNotFoundError, SnapshotRef
 from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
 from reef.artifact.repository import Repository
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.scenario import Scenario
-from reef.control.scenario.live_objects import LiveObjects, RecipeChecks
+from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.scenario.scenario import validate_component_trainers
+from reef.control.trainers.job_loop import JobLoopState
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core import AgentRecord, RequestType
 from reef.core.components import RECORDS_COMPONENT
@@ -66,14 +68,14 @@ from reef.core.errors import ReefError
 from reef.core.requirements import required_by
 from reef.core.snapshot import RootSource
 from reef.execution.jobs import SupportsReceipt
+from reef.execution.listener import bind_listener
 from reef.execution.workers import SERVICE_NAMES
 from reef.recipe import CompositeRecipe, Recipe
+from reef.recipe.stages import PipelineSpec
 from reef.samples import GroupDecision, JudgedSamples, RecordJudging, ReportContext, ReportGrouping
-from reef.samples.assembly import SampleAssemblySettings
 from reef.samples.context import PipelineContext
+from reef.samples.reports import ReportSamples
 from reef.samples.service import SAMPLES_QUEUE
-from reef.samples.staleness import ServedArtifacts, lags_behind
-from reef.samples.traces import TraceSamples
 from reef.storage.scenario.commits import (
     SCENARIO_METADATA_KEY,
     CommitHistoryError,
@@ -82,9 +84,9 @@ from reef.storage.scenario.commits import (
     scenario_metadata_for,
 )
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
-from reef.train import ComponentTrainer, Trainer
 from reef.train.component import JobStatus, SnapshotStart, TrainingJob
-from reef.train.job_queue import (
+from reef.train.jobs.traces import TraceJobData
+from reef.train.service.worker import (
     CHECKS_QUEUE,
     JOBS_QUEUE,
     SCENARIO_DELETED_ERROR,
@@ -92,17 +94,14 @@ from reef.train.job_queue import (
     TrainingJobWorker,
     job_records_content,
 )
-from reef.train.jobs import JobLoopState
-from reef.train.pipeline import PipelineSpec, TrainingPipeline
-from reef.train.sample2job.traces import TraceJobData
 from reef.train.types import JobData, Sample
 
 
 class _HeldJobData(ThresholdJobData):
     """Batches like ``ThresholdJobData``, and holds or fails the trainer's cycle that prepares a job.
 
-    ``job_parameters`` runs in the trainer's cycle, under the scenario's cycle lock and outside the trainer's own
-    lock. It counts its calls in ``attempts``. With ``blocks``, it sets ``evaluating`` and waits for ``release``, as a step of minutes would.
+    ``job_parameters`` runs in the trainer's cycle, under the scenario's cycle lock, when the recipe plans the job
+    whose data the trainer reserves. It counts its calls in ``attempts``. With ``blocks``, it sets ``evaluating`` and waits for ``release``, as a step of minutes would.
     With ``fails``, it then raises ``RuntimeError("proposer away")``, so the cycle fails. The ``held_cycle`` fixture
     resets the class attributes and sets ``release`` at teardown.
     """
@@ -138,7 +137,7 @@ def held_cycle() -> Iterator[type[_HeldJobData]]:
 
 def held_recipe(component: str) -> CompositeRecipe:
     """The two trainer recipe whose ``component`` trainer builds its job data with ``_HeldJobData``."""
-    stages = component_stages(sample2job=_HeldJobData)
+    stages = component_stages(jobs=_HeldJobData)
     if component == WEIGHTS:
         return two_trainer_recipe(weights=WeightsRecipe(pipeline_stages=stages))
     return two_trainer_recipe(harness=harness_recipe(stages))
@@ -231,7 +230,7 @@ def append_commit(
     checkpoint_metrics: Mapping[str, Any] | None = None,
     make: bool = True,
 ) -> list[tuple[str, ...]] | None:
-    """Make the samples of the new records, as the samples service does, then commit ``component``'s next job: its
+    """Make the samples of the new records, as the samples worker does, then commit ``component``'s next job: its
     submission, and for a component whose job ends in ``submit`` (``ComponentJobs``) its checkpoint and its end too;
     the sources of its batch, or None when nothing was ready. ``checkpoint_metrics`` join the checkpoint's commit;
     ``make`` False trains the samples that are stored already."""
@@ -396,8 +395,8 @@ def test_a_weights_job_trainer_and_the_harness_trainer_share_one_snapshot_chain(
 def test_a_weights_job_waits_for_the_harness_cycle_of_its_scenario(
     tmp_path: Path, dispatchers: _Dispatchers, held_cycle: type[_HeldJobData]
 ) -> None:
-    """A scenario runs one step at a time: the weights worker submits nothing while the harness cycle evaluates, and
-    the status still reads. Once the cycle ends, the worker submits the job and commits its checkpoint and its end."""
+    """A scenario runs one step at a time: the weights worker submits nothing while the harness cycle evaluates. Once
+    the cycle ends, the worker submits the job and commits its checkpoint and its end."""
     training = WeightsJobComponent(tmp_path / "checkpoints")
     dispatcher, _ = dispatchers.open(recipe=held_recipe(HARNESS), training=training)
     scenario = loaded(dispatcher, 1)
@@ -411,7 +410,7 @@ def test_a_weights_job_waits_for_the_harness_cycle_of_its_scenario(
     time.sleep(0.2)
     assert training.submitted == []
     assert scenario.trainer_for(WEIGHTS).pending_job_data is None
-    assert dispatcher.build_training_status()["scenarios"]["agent"]["commit_number"] == 0
+    assert scenario.commit_number == 0
     held_cycle.release.set()
     harness.join(10)
     assert not harness.is_alive()
@@ -525,19 +524,19 @@ def test_held_local_cycles_run_nothing_until_the_service_answers(tmp_path: Path,
 def test_the_app_opens_held_local_cycles_once_it_listens(tmp_path: Path, dispatchers: _Dispatchers) -> None:
     dispatcher, backends = dispatchers.open(hold_local_cycles=True)
     _scenario(dispatcher, 1)
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    app = create_app(dispatcher, open_local_cycles_at=f"http://127.0.0.1:{port}")
+    # The app serves on the listener it names, which stays bound, so no other process can answer its probe.
+    listener = bind_listener("127.0.0.1", 0)
+    app = create_app(dispatcher, open_local_cycles_at=f"http://127.0.0.1:{listener.getsockname()[1]}")
 
     async def serve() -> None:
-        server = TestServer(app, host="127.0.0.1", port=port)
-        await server.start_server()
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.SockSite(runner, listener).start()
         try:
             # Waited for off the loop, which has to answer the app's own probe.
             await asyncio.to_thread(became_true, lambda: backends[HARNESS].prepared > 0)
         finally:
-            await server.close()
+            await runner.cleanup()
 
     asyncio.run(serve())
     assert backends[HARNESS].prepared == 1
@@ -663,39 +662,28 @@ def test_a_sibling_waiting_at_the_cycle_lock_looks_again_after_a_reload_under_it
     assert training_components(rebuilt) == [HARNESS]
 
 
-@dataclass(frozen=True)
-class _NamedComponentRecipe(Recipe):
-    """A recipe serving the one component ``component``, which its trainer does not evolve."""
-
-    component: str = ""
-
-    def default_start(self) -> DefaultStart:
-        return seeded_start(self.component)
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        spec = ComponentSpec(files=TextFileTree()) if self.component == HARNESS else ComponentSpec()
-        return ScenarioComponents(components={self.component: spec})
-
-
-def named_components_recipe(names: tuple[str, ...]) -> CompositeRecipe:
-    """A composite recipe serving the named components."""
-    return CompositeRecipe(components={name: _NamedComponentRecipe(component=name) for name in names})
+def declared_live(*, harness: bool) -> LiveObjects:
+    """The live objects of a deployment that declares the weights and, with ``harness``, the harness component,
+    and trains neither: its scenarios run the record-only recipe."""
+    return LiveObjects(
+        runtime=StubInferenceRuntime(),
+        training_facts=DeclaredFacts(),
+        harness_facts=DeclaredFacts(ComponentSpec(files=TextFileTree()), name="declared-harness") if harness else None,
+    )
 
 
 @pytest.mark.unit
-def test_a_recipe_serving_fewer_components_than_registered_is_refused(
+def test_a_deployment_serving_fewer_components_than_registered_is_refused(
     tmp_path: Path, dispatchers: _Dispatchers
 ) -> None:
-    """A step carries forward only the components the recipe serves; one it does not serve would leave every snapshot."""
-    names = ("weights", "harness", "config")
+    """A step carries forward only the components the deployment serves; one it does not serve would leave every
+    snapshot."""
     factory = _repository(tmp_path)
-    first, _ = dispatchers.open(recipe=named_components_recipe(names), live=LiveObjects(), backend_factory=factory)
+    first, _ = dispatchers.open(recipe=Recipe(), live=declared_live(harness=True), backend_factory=factory)
     assert first.get_or_create_scenario("agent") is not None
     first.close()
-    second, _ = dispatchers.open(
-        recipe=named_components_recipe(("weights", "harness")), live=LiveObjects(), backend_factory=factory
-    )
-    with pytest.raises(ReefError, match=r"does not serve \['config'\]"):
+    second, _ = dispatchers.open(recipe=Recipe(), live=declared_live(harness=False), backend_factory=factory)
+    with pytest.raises(ReefError, match=r"registered with components \['weights', 'harness'\]"):
         second.get_or_create_scenario("agent")
 
 
@@ -811,13 +799,13 @@ class _SlotGrouping(ReportGrouping):
 class _SlottedSamples(ThresholdSamples):
     """The threshold stage with ``_SlotGrouping``."""
 
-    def __init__(self, context: PipelineContext, settings: SampleAssemblySettings | None = None) -> None:
-        super().__init__(context, settings, grouping=_SlotGrouping())
+    def make_grouping(self) -> _SlotGrouping:
+        return _SlotGrouping()
 
 
 def slotted_recipe() -> CompositeRecipe:
     """The two trainer recipe whose harness batches reports by group and retry slot."""
-    return two_trainer_recipe(harness=harness_recipe(component_stages(record2sample=_SlottedSamples)))
+    return two_trainer_recipe(harness=harness_recipe(component_stages(samples=_SlottedSamples)))
 
 
 def slotted_report(record_id: str, reference: str, group: str, slot: int) -> AgentRecord:
@@ -951,9 +939,6 @@ class _RetiringRetriesSamples(JudgedSamples):
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
         return cls(_RetiringRetriesJudging(), JudgedAtOnce())
 
-    def is_stale(self, samples: Sequence[Sample], served: ServedArtifacts) -> bool:
-        return lags_behind(samples, served, MAX_ARTIFACT_LAG)
-
     def make_sample(self, record: AgentRecord, judgment: Judgment) -> Any:
         return policy_trajectory(
             source_agent_record_id=record.agent_record_id,
@@ -975,7 +960,9 @@ class RetiringRetriesJobData(ThresholdJobData):
 def computed_weights_recipe() -> CompositeRecipe:
     """The two trainer recipe whose weights trainer computes its own feedback: it trains the judged turns of
     ``_RetiringRetriesJudging``."""
-    stages = component_stages(_RetiringRetriesSamples, RetiringRetriesJobData, record2sample_config={})
+    stages = component_stages(
+        _RetiringRetriesSamples, RetiringRetriesJobData, samples_config={"max_artifact_lag": MAX_ARTIFACT_LAG}
+    )
     return two_trainer_recipe(weights=WeightsRecipe(pipeline_stages=stages))
 
 
@@ -1099,41 +1086,6 @@ def test_training_mode_switches_every_trainer_or_none(dispatchers: _Dispatchers)
         scenario.set_training_mode("hybrid")
 
 
-@dataclass(frozen=True)
-class _FlatStartRecipe(Recipe):
-    """A recipe that declares the weights and the harness component itself and starts a scenario from ``files``. A
-    composite recipe keeps each component's start under the component's directory, so only such a recipe can keep
-    a file outside them."""
-
-    files: Mapping[str, str] = field(default_factory=dict)
-
-    def default_start(self) -> DefaultStart:
-        return DefaultStart(files=dict(self.files))
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        return ScenarioComponents(components={WEIGHTS: ComponentSpec(), HARNESS: ComponentSpec(files=TextFileTree())})
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("layout", "outside"),
-    [
-        # Files at the root of the default start belong to no component and would be carried forward by none.
-        ({"harness.txt": "harness seed"}, "harness.txt"),
-        # A component keeps a directory; a file of that name would fail on every component view.
-        ({f"{HARNESS}/{HARNESS}.txt": "harness seed", WEIGHTS: "not a directory"}, WEIGHTS),
-    ],
-)
-def test_composite_registration_refuses_files_outside_its_components(
-    tmp_path: Path, dispatchers: _Dispatchers, layout: dict[str, str], outside: str
-) -> None:
-    dispatcher, _ = dispatchers.open(recipe=_FlatStartRecipe(files=layout), live=LiveObjects())
-    with pytest.raises(ReefError, match=rf"keeps \['{outside}'\] outside its components"):
-        dispatcher.get_or_create_scenario("agent")
-    # A refused root registers nothing.
-    assert not dispatcher.has_scenario("agent")
-
-
 @pytest.mark.unit
 def test_composite_registration_starts_an_unseeded_component_empty(tmp_path: Path, dispatchers: _Dispatchers) -> None:
     """A default start that seeds only the harness starts the weights component empty; it fills at its first step."""
@@ -1181,8 +1133,8 @@ def test_the_samples_service_of_another_process_follows_the_commits_of_control(d
         pipeline = samples_process.trainer_for(WEIGHTS).pipeline
         original = pipeline.job_ended
         pipeline.job_ended = lambda outcome: (ended.append(outcome.event), original(outcome))[1]
-        stage = pipeline.record2sample
-        control_stage = control.trainer_for(WEIGHTS).pipeline.record2sample
+        stage = pipeline.stage
+        control_stage = control.trainer_for(WEIGHTS).pipeline.stage
         _append_records(control, 1)
         samples_process.produce_samples(WEIGHTS)
         assert {"i1", "r1"} <= stage.releasable_record_ids()
@@ -1191,7 +1143,7 @@ def test_the_samples_service_of_another_process_follows_the_commits_of_control(d
         assert append_commit(control, WEIGHTS, make=False) == [("i1", "r1")]
         assert {"i1", "r1"} <= submission(control, WEIGHTS).consumed_ids
         assert control_stage.releasable_record_ids() == frozenset()
-        assert ended == [], "the stage reads a job's end in the samples service's step"
+        assert ended == [], "the stage reads a job's end in the samples worker's step"
 
         samples_process.produce_samples(WEIGHTS)
         assert ended == ["finished"]
@@ -1227,10 +1179,10 @@ def test_a_weights_step_marks_the_older_weights_samples_stale_and_the_harness_st
     dispatchers: _Dispatchers,
 ) -> None:
     """Weights and harness train from one stream of records. The weights stage is on-policy; the harness stage reads
-    traces, which never go stale. Once a weights step activates new weights, the samples service marks the weights'
+    traces, which never go stale. Once a weights step activates new weights, the samples worker marks the weights'
     sample of a row that the old weights answered stale, and the harness still trains that row."""
-    weights = WeightsRecipe(pipeline_stages=component_stages(record2sample_config={}))
-    harness = harness_recipe(job_sized_stages(PipelineSpec(TraceSamples, TraceJobData)))
+    weights = WeightsRecipe(pipeline_stages=component_stages(samples_config={}))
+    harness = harness_recipe(job_sized_stages(PipelineSpec(ReportSamples, TraceJobData)))
     recipe = two_trainer_recipe(weights=weights, harness=harness)
     dispatcher, _ = dispatchers.open(recipe=recipe, hold_local_cycles=True)
     scenario = loaded(dispatcher, 1, 2)
@@ -1253,15 +1205,11 @@ def on_policy_weights(
     dispatchers: _Dispatchers, *, max_artifact_lag: int = 0, **options: Any
 ) -> tuple[Dispatcher, Scenario]:
     """A dispatcher whose weights trainer accepts ``max_artifact_lag`` (0: on-policy) and that runs no samples
-    service: the test makes the samples. Its scenario serves, and holds no row yet."""
+    worker: the test makes the samples. Its scenario serves, and holds no row yet."""
     config = {"max_artifact_lag": max_artifact_lag}
-    weights = WeightsRecipe(pipeline_stages=component_stages(record2sample_config=config))
-    dispatcher, _ = dispatchers.open(
-        recipe=two_trainer_recipe(weights=weights),
-        hold_local_cycles=True,
-        components=frozenset(SERVICE_NAMES) - {"samples"},
-        **options,
-    )
+    weights = WeightsRecipe(pipeline_stages=component_stages(samples_config=config))
+    dispatcher, _ = dispatchers.open(recipe=two_trainer_recipe(weights=weights), hold_local_cycles=True, **options)
+    without_samples_worker(dispatcher)
     scenario = _scenario(dispatcher)
     wait_for_serving(dispatcher, "agent")
     return dispatcher, scenario
@@ -1270,7 +1218,7 @@ def on_policy_weights(
 @pytest.mark.unit
 def test_a_rollback_to_an_artifact_judged_before_waits_for_a_new_judgment(dispatchers: _Dispatchers) -> None:
     """A serves; a weights step activates B; row 2, answered by B, is judged fresh. An activation of A makes the
-    history A, B, A: row 2 is one artifact behind. No automatic job takes it before the samples service judges the
+    history A, B, A: row 2 is one artifact behind. No automatic job takes it before the samples worker judges the
     new history, and that judgment marks it stale."""
     dispatcher, scenario = on_policy_weights(dispatchers)
     root = scenario.serving_artifact_id()
@@ -1282,7 +1230,7 @@ def test_a_rollback_to_an_artifact_judged_before_waits_for_a_new_judgment(dispat
     row_two = stage_item_id("agent", f"{WEIGHTS}:r2:0")
     assert [stored.stale for stored in pipeline.store.read([row_two])] == [False]
 
-    dispatcher.activate("agent", root, WEIGHTS)
+    dispatcher.serving.activate("agent", root, WEIGHTS)
     assert became_true(lambda: scenario.served_artifact_id() == scenario.serving_artifact_id())
     assert not pipeline.judged(scenario.served_artifacts())
     assert checked_commit(scenario, WEIGHTS) is None, "no job before the new judgment"
@@ -1294,7 +1242,7 @@ def test_a_rollback_to_an_artifact_judged_before_waits_for_a_new_judgment(dispat
 @pytest.mark.unit
 def test_a_stricter_staleness_rule_judges_the_stored_samples_again(dispatchers: _Dispatchers) -> None:
     """Rows 1 and 2 are answered by A; a weights step on row 1 activates B. With a lag of 1, row 2 still trains.
-    A scenario config with a lag of 0 is a new rule at the same served commit: the samples service judges again
+    A scenario config with a lag of 0 is a new rule at the same served commit: the samples worker judges again
     and marks row 2 stale, and no automatic job takes it before that."""
     dispatcher, scenario = on_policy_weights(dispatchers, max_artifact_lag=1)
     _append_records(scenario, 1, 2)
@@ -1304,7 +1252,7 @@ def test_a_stricter_staleness_rule_judges_the_stored_samples_again(dispatchers: 
     row_two = stage_item_id("agent", f"{WEIGHTS}:r2:0")
     assert [stored.stale for stored in scenario.trainer_for(WEIGHTS).pipeline.store.read([row_two])] == [False]
 
-    dispatcher.set_record2sample_config("agent", {WEIGHTS: {"max_artifact_lag": 0}})
+    dispatcher.set_samples_config("agent", {WEIGHTS: {"max_artifact_lag": 0}})
     stricter = dispatcher.registry.require("agent")
     pipeline = stricter.trainer_for(WEIGHTS).pipeline
     assert not pipeline.judged(stricter.served_artifacts())
@@ -1318,56 +1266,22 @@ def test_a_stricter_staleness_rule_judges_the_stored_samples_again(dispatchers: 
 def test_a_new_pipeline_judges_the_stored_samples_once_under_the_same_config(
     dispatchers: _Dispatchers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A stage whose code changed under the same class and config, as after an upgrade, judges the stored samples
-    again: a reload builds a new pipeline, which judges once whatever the stored judgments say."""
+    """Staleness code that changed under the same class, config and bound, as after an upgrade, judges the stored
+    samples again: a reload builds a new pipeline, which judges once whatever the stored judgments say."""
     dispatcher, scenario = on_policy_weights(dispatchers, max_artifact_lag=1)
     _append_records(scenario, 1, 2)
     assert append_commit(scenario, WEIGHTS) == [("i1", "r1")]
     assert became_true(lambda: scenario.served_artifact_id() == scenario.serving_artifact_id())
     make_samples(scenario)
     row_two = stage_item_id("agent", f"{WEIGHTS}:r2:0")
-    stage_class = type(scenario.trainer_for(WEIGHTS).pipeline.record2sample)
     assert [stored.stale for stored in scenario.trainer_for(WEIGHTS).pipeline.store.read([row_two])] == [False]
 
-    monkeypatch.setattr(stage_class, "is_stale", lambda self, samples, served: True)
+    monkeypatch.setattr("reef.recipe.classic.lags_behind", lambda samples, served, max_artifact_lag: True)
     upgraded = dispatcher.registry.reload("agent")
     pipeline = upgraded.trainer_for(WEIGHTS).pipeline
     make_samples(upgraded)
     assert [stored.stale for stored in pipeline.store.read([row_two])] == [True]
     assert checked_commit(upgraded, WEIGHTS) is None
-
-
-@pytest.mark.unit
-def test_a_samples_service_in_its_own_process_judges_control_activations(dispatchers: _Dispatchers) -> None:
-    """Control and a samples-only process share the storage. After a weights commit in control activates new
-    weights, the samples process judges the new history without a reload, and control's next automatic job runs."""
-    repository = _repository(dispatchers.tmp_path)
-    control, scenario = on_policy_weights(dispatchers, backend_factory=repository)
-    # The two processes read one deployment, so their stages have one config and one staleness rule.
-    weights = WeightsRecipe(pipeline_stages=component_stages(record2sample_config={"max_artifact_lag": 0}))
-    dispatchers.open(
-        recipe=two_trainer_recipe(weights=weights),
-        hold_local_cycles=True,
-        components=frozenset({"samples"}),
-        backend_factory=repository,
-    )
-    pipeline = scenario.trainer_for(WEIGHTS).pipeline
-
-    def append_and_select(step: int) -> None:
-        # Ask for the selection of the new records, as control does for accepted records, and wait for its end.
-        _append_records(scenario, step)
-        control.request_samples(scenario, "records")
-        assert became_true(lambda: all(item.final for item in control.queue.items(SAMPLES_QUEUE, scenario="agent")))
-
-    root = scenario.serving_artifact_id()
-    append_and_select(1)
-    assert append_commit(scenario, WEIGHTS, make=False) == [("i1", "r1")]
-    assert scenario.serving_artifact_id() != root
-    # The test commits directly. Notify control as its local worker does after a commit.
-    control.scenario_committed(scenario)
-    assert became_true(lambda: pipeline.judged(scenario.served_artifacts())), "the new activation was not judged"
-    append_and_select(2)
-    assert append_commit(scenario, WEIGHTS, make=False) == [("i2", "r2")]
 
 
 @pytest.mark.unit
@@ -1776,13 +1690,17 @@ def test_service_start_notification_cannot_reopen_stopping_workers(dispatchers: 
 
 
 class HeldJobs(WeightsJobComponent):
-    """The weights job component whose jobs run until the test finishes them: ``submit`` leaves a job running."""
+    """The weights job component whose jobs run until the test finishes them: ``submit`` leaves a job running.
+
+    A job enters ``submitted`` after its status: the test waits on ``submitted`` from another thread and then finishes
+    or cancels the job, which a later ``running`` status would undo.
+    """
 
     def submit(self, job: TrainingJob) -> None:
         if job.job_id in self.statuses:
             return
-        self.submitted.append(job)
         self.statuses[job.job_id] = JobStatus(job.job_id, "running")
+        self.submitted.append(job)
 
     def finish(self, job: TrainingJob) -> None:
         """End ``job`` with the checkpoint the stub saves for it."""
@@ -1838,7 +1756,7 @@ def test_a_manual_weights_trainer_submits_the_samples_that_its_request_names(
     scenario.set_training_mode("manual")
     _append_records(scenario, 1)
     make_samples(scenario)
-    # The samples service stores the step's sample, but without a training request nothing trains.
+    # The samples worker stores the step's sample, but without a training request nothing trains.
     assert scenario.next_commit(WEIGHTS) is None
     trainer = scenario.trainer_for(WEIGHTS)
     held = tuple(stored.sample_id for stored in trainer.pipeline.store.page())
@@ -1983,7 +1901,10 @@ def test_a_job_that_was_submitted_and_not_committed_is_cancelled_when_its_scenar
             (job,) = dispatcher.queue.items(JOBS_QUEUE)
             assert job.state == "queued" and scenario.trainer_for(WEIGHTS).state["jobs"] == []
             dispatcher.delete_scenario("agent")
-            # Control's sweep cancels the scenario's jobs.
+            # Control's sweep cancels the scenario's jobs. No training service answers the archive of the scenario
+            # here, so the sweep stops at once after the cancel instead of waiting for that answer.
+            assert dispatcher.sweeper.deletions is not None
+            dispatcher.sweeper.deletions.answer_seconds = 0.0
             dispatcher.sweeper.sweep()
         else:
             # The delete ends while the cycle is about to add the job to the queue.
@@ -2052,7 +1973,7 @@ def test_a_job_queued_after_the_delete_does_not_run_when_the_cycle_stops_before_
             dispatcher.queue,
             dispatcher.job_directory_store,
             factory,
-            checks=RecipeChecks(Recipe()),
+            checks=DeploymentChecks(ScenarioComponents()),
             worker_id="training",
         )
         assert worker.run_once()
@@ -2095,7 +2016,7 @@ def test_a_job_that_waits_for_its_check_holds_nothing_of_the_scenario(
     scenario.train_from(root, WEIGHTS)
     assert scenario.store.history()[-1].operation == "train_from"
     assert all(record.training_job_id is None for record in scenario.store.history())
-    # The job now starts from another start, so it is another job with a check of its own. The samples service
+    # The job now starts from another start, so it is another job with a check of its own. The samples worker
     # judges the samples against the activation first, as it does after each commit.
     make_samples(scenario)
     assert scenario.next_commit(WEIGHTS) is None

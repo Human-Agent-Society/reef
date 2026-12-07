@@ -17,8 +17,8 @@ from reef.api.app import create_app
 from reef.control.dispatcher import build_default_dispatcher
 from reef.core import AgentRecord, RequestType
 from reef.storage.scenario.records import RecordConflictError
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 HEADERS = {"x-reef-scenario": "idempotency"}
 

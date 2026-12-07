@@ -1,6 +1,6 @@
 """CoralRecipe: deployment wiring for the CORAL example.
 
-Requires the reef checkout (recipe base + the tttd objective classes); skipped
+Requires the reef checkout (recipe base + the tttd algorithm classes); skipped
 otherwise.
 """
 
@@ -9,18 +9,18 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-import yaml
 
 reef_recipe = pytest.importorskip("reef.recipe.base", reason="requires a reef checkout")
 
+from tests.support.config_helpers import example_sections
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
 from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import load_recipe
 from reef.samples.context import PipelineContext
-from reef.train.slime_backend import loss_families as slime_loss_families
 from reef.train.slime_backend import objectives as slime_objectives
-from reef.train.tinker_backend import loss_families as tinker_loss_families
+from reef.train.slime_backend.objectives import loss_families as slime_loss_families
 from reef.train.tinker_backend import objectives as tinker_objectives
 
 
@@ -40,45 +40,54 @@ def coral_recipe(config):
 def test_the_recipe_binds_processor_and_grouped_machinery():
     recipe_cls = _recipe_cls()
     stages = recipe_cls.pipeline_spec()
-    from recipes.beta.coral.stages import CoralJobData, CoralSamples
+    from recipes.beta.coral.jobs import CoralJobData
+    from recipes.beta.coral.samples import CoralSamples
 
-    assert (stages.record2sample, stages.sample2job) == (CoralSamples, CoralJobData)
-    assert recipe_cls.default_parameters()["trajectory"] == {"objective": "tttd"}
+    assert (stages.samples, stages.jobs) == (CoralSamples, CoralJobData)
+    assert recipe_cls.default_parameters("slime")["trajectory"] == {
+        "objective": "recipes.tttd.slime.algorithm:TttdAlgorithm"
+    }
 
 
-def test_the_recipe_declares_the_reused_tttd_objective_and_family_on_both_backends():
+def test_the_recipe_declares_the_reused_tttd_algorithm_on_both_backends():
     from recipes.tttd.recipe import TTTDRecipe
-    from recipes.tttd.slime import TttdAlgorithm, TttdObjective
-    from recipes.tttd.tinker import TttdTinkerLoss, TttdTinkerObjective
+    from recipes.tttd.slime.algorithm import TttdAlgorithm
+    from recipes.tttd.tinker import TttdTinkerAlgorithm
 
-    objectives = _recipe_cls().objectives
+    recipe_cls = _recipe_cls()
     # CORAL names TTTD's classes, as TTTD's own recipe does.
-    assert objectives == TTTDRecipe.objectives
-    slime, tinker = objectives["slime"], objectives["tinker"]
-    assert isinstance(slime_objectives.resolve_objective("tttd", slime), TttdObjective)
-    assert isinstance(slime_loss_families.resolve_loss_family("tttd", slime), TttdAlgorithm)
-    assert isinstance(tinker_objectives.resolve_objective("tttd", tinker), TttdTinkerObjective)
-    assert isinstance(tinker_loss_families.resolve_loss_family("tttd", tinker), TttdTinkerLoss)
+    assert recipe_cls.algorithm == TTTDRecipe.algorithm
+    slime = recipe_cls.default_parameters("slime")["trajectory"]["objective"]
+    tinker = recipe_cls.default_parameters("tinker")["trajectory"]["objective"]
+    assert isinstance(slime_objectives.resolve_objective(slime), TttdAlgorithm)
+    assert isinstance(slime_loss_families.resolve_loss_family(slime), TttdAlgorithm)
+    assert isinstance(tinker_objectives.resolve_objective(tinker), TttdTinkerAlgorithm)
 
 
 def test_example_pipeline_section_builds_the_coral_stages():
-    from recipes.beta.coral.stages import CoralGrouping, CoralJobData, CoralSamples
+    from recipes.beta.coral.jobs import CoralJobData
+    from recipes.beta.coral.samples import CoralGrouping, CoralSamples
 
-    deployment = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    # The deployment file and its recipe file, recipe.yaml.
+    deployment = example_sections(EXAMPLE)
     stages = stage_config_in_pipeline(deployment)["pipeline"]
-    pipeline = coral_recipe({"pipeline": stages}).stages().build(PipelineContext("coral-demo"))
+    pipeline = TrainingPipeline.of(coral_recipe({"pipeline": stages}).stages(), PipelineContext("coral-demo"))
 
-    assert isinstance(pipeline.record2sample, CoralSamples)
-    assert isinstance(pipeline.record2sample.grouping, CoralGrouping)
-    assert pipeline.record2sample.grouping.group_size == 2
-    assert pipeline.record2sample.assembly.settings.accept_multi_turn_policy_samples
-    assert isinstance(pipeline.sample2job, CoralJobData)
+    assert isinstance(pipeline.samples, CoralSamples)
+    assert isinstance(pipeline.samples.grouping, CoralGrouping)
+    assert pipeline.samples.grouping.group_size == 2
+    assert pipeline.samples.exclusive_sources, "each attempt owns its inference records"
+    assert pipeline.samples.settings.accept_multi_turn_policy_samples
+    assert isinstance(pipeline.jobs, CoralJobData)
+    # Each stage keeps its parsed settings.
+    assert pipeline.samples.settings.group_size == 2
+    assert pipeline.jobs.settings.job_samples == pipeline.jobs.job_samples == 4
 
 
 def test_default_group_size_is_four():
-    pipeline = coral_recipe({}).stages().build(PipelineContext("coral-demo"))
+    pipeline = TrainingPipeline.of(coral_recipe({}).stages(), PipelineContext("coral-demo"))
 
-    assert pipeline.record2sample.grouping.group_size == 4
+    assert pipeline.samples.grouping.group_size == 4
 
 
 @pytest.mark.parametrize("key", ["group_size", "group-size"])
@@ -90,11 +99,11 @@ def test_group_size_in_the_recipe_config_is_refused(key):
 @pytest.mark.parametrize(
     ("pipeline", "message"),
     [
-        ({"record2sample": {"config": {"group_size": 1}}}, "at least two"),
-        ({"sample2job": {"config": {"group_size": 2}}}, "CoralJobData: unknown config fields: group_size"),
+        ({"samples": {"config": {"group_size": 1}}}, "at least two"),
+        ({"jobs": {"config": {"group_size": 2}}}, "CoralJobData: unknown config fields: group_size"),
     ],
 )
 def test_bad_stage_config_is_refused_when_the_pipeline_builds(pipeline, message):
     recipe = coral_recipe({"pipeline": pipeline})
     with pytest.raises(PluginConfigError, match=message):
-        recipe.stages().build(PipelineContext("coral-demo"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("coral-demo"))

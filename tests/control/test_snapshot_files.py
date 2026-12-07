@@ -15,13 +15,14 @@ from tests.support.harness_service import harness_repository, run_step
 
 from reef.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
 from reef.core.plugins import PluginReference
 from reef.evaluation.activation import NeverActivate
 from reef.harness.tree import TreePatch
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.backend import ArtifactTextFiles
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
@@ -31,7 +32,6 @@ MARKED = PI_SEED.apply(MARKER)
 def harness_scenario(tmp_path: Path, method, *, durable: bool = True, **fields) -> tuple[Dispatcher, Scenario]:
     recipe, live = harness_recipe(tmp_path, method, **fields)
     dispatcher = Dispatcher(
-        recipe,
         harness_repository(tmp_path),
         live=live,
         local_artifact_dir=tmp_path / "staged",
@@ -39,6 +39,7 @@ def harness_scenario(tmp_path: Path, method, *, durable: bool = True, **fields) 
         # The tests commit each step themselves (``run_step``), so no local cycle commits the same job.
         hold_local_cycles=True,
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
     scenario = dispatcher.get_or_create_scenario("demo")
     assert scenario is not None
@@ -111,7 +112,7 @@ def test_a_training_start_moves_the_head_and_an_activation_does_not(tmp_path: Pa
         assert seed_artifact_id is not None
         dispatcher.train_from("demo", seed_artifact_id)
         assert snapshots.head(COMPONENT) == ArtifactTextFiles(created, dict(PI_SEED.files))
-        dispatcher.activate("demo", made)
+        dispatcher.serving.activate("demo", made)
         assert scenario.artifact_status()[COMPONENT]["active"] == made
         assert snapshots.head(COMPONENT) == ArtifactTextFiles(created, dict(PI_SEED.files))
     finally:

@@ -18,23 +18,27 @@ from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT
 
 from recipes.sdpo import SDPOJobData, SDPORecipe, SDPOReport, SDPOSamples
-from recipes.sdpo.slime import SdpoAlgorithm, SdpoSettings
-from recipes.sdpo.stages import SDPODemonstrationSettings, SDPOSettings
-from reef.api.training import training_recipe_config
+from recipes.sdpo.jobs import SDPODemonstrationSettings
+from recipes.sdpo.samples import SDPOGrouping, SDPOSettings
+from recipes.sdpo.slime.algorithm import SdpoAlgorithm, SdpoSettings
+from reef.config.training import training_recipe_config
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
-from reef.core.chat_rendering import rendered_job_data
 from reef.core.plugins import PluginConfigError
+from reef.core.trajectory.rendering import rendered_job_data
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import load_recipe
-from reef.train import PipelineContext, Trainer
-from reef.train.pipeline import TrainingPipeline
+from reef.train import PipelineContext
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
-from reef.train.slime_backend.distill.algorithm import settings_from_args
 from reef.train.slime_backend.objectives import resolve_objective
+from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 
-#: The objectives and loss families that the SDPO recipe provides on Slime.
-SDPO = SDPORecipe.objectives["slime"]
+#: The reference of the SDPO algorithm on Slime: each job's objective, and the workers' loss family.
+SDPO = "recipes.sdpo.slime.algorithm:SdpoAlgorithm"
 
 QUESTION = [{"role": "user", "content": "What is the boiling point of water?"}]
 TOOLS = [
@@ -55,11 +59,11 @@ def processor(**config: Any) -> TrainingPipeline:
         names = {field.name for field in fields(settings_type)}
         return settings_type(**{key: value for key, value in config.items() if key in names})
 
-    record2sample = SDPOSamples(context, _settings(SDPOSettings))
+    samples = SDPOSamples(context, _settings(SDPOSettings))
     return TrainingPipeline(
         context,
-        record2sample=record2sample,
-        sample2job=SDPOJobData(context, _settings(SDPODemonstrationSettings), record2sample),
+        samples=samples,
+        jobs=SDPOJobData(context, _settings(SDPODemonstrationSettings), samples),
     )
 
 
@@ -268,17 +272,41 @@ def recipe_from(config: Mapping[str, Any]) -> SDPORecipe:
 def test_sdpo_recipe_trains_samples_from_the_paper_grid() -> None:
     recipe = recipe_from({})
     assert recipe.report_type is SDPOReport
-    assert resolve_objective(recipe.default_parameters()["trajectory"]["objective"], SDPO).rollout_unit == "sample"
-    pipeline = recipe.stages().build(PipelineContext("science", SDPOReport))
-    record2sample, sample2job = pipeline.record2sample, pipeline.sample2job
-    assert isinstance(record2sample, SDPOSamples)
-    assert isinstance(sample2job, SDPOJobData)
-    assert record2sample.step_grouping.groups_per_step == 32 and record2sample.step_grouping.rollouts_per_group == 8
-    assert (record2sample.max_teacher_prompt_tokens, record2sample.max_teacher_tokens) == (10240, 18432)
-    assert sample2job.allow_own_success_as_demonstration is False
-    assert sample2job.max_job_samples == 256, "a batch is at most one grid of 32 groups of 8 rollouts"
-    with pytest.raises(RecipeConfigError, match=r"recipe\.objective"):
+    assert resolve_objective(recipe.default_parameters("slime")["trajectory"]["objective"]).rollout_unit == "sample"
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", SDPOReport))
+    samples, jobs = pipeline.samples, pipeline.jobs
+    assert isinstance(samples, SDPOSamples)
+    assert isinstance(jobs, SDPOJobData)
+    grouping = samples.grouping
+    assert isinstance(grouping, SDPOGrouping)
+    assert (grouping.groups_per_step, grouping.rollouts_per_group) == (32, 8)
+    assert samples.exclusive_sources, "each report owns its inference record"
+    settings = samples.settings
+    assert (settings.max_teacher_prompt_tokens, settings.max_teacher_tokens) == (10240, 18432)
+    assert jobs.settings.allow_own_success_as_demonstration is False
+    assert jobs.max_job_samples == 256, "a batch is at most one grid of 32 groups of 8 rollouts"
+    with pytest.raises(RecipeConfigError, match=r"recipe\.algorithm"):
         recipe_from({"optimization": {"divergence": "forward"}})
+
+
+@pytest.mark.unit
+def test_algorithm_trains_every_step_once_and_refuses_a_job_without_samples() -> None:
+    # A job's ``objective`` parameter, the class's reference, resolves to the recipe's algorithm class.
+    algorithm = resolve_objective(SDPO)
+    assert SDPORecipe.default_parameters("slime")["trajectory"] == {"objective": SDPO}
+    target = processor()
+    push(target, 0, score=1.0)
+    push(target, 1)
+    batch = target.build_job_data(2)
+
+    signal = algorithm.prepare_job(batch, {"steps": 2})
+
+    assert (signal.action, signal.next_algorithm_state, signal.advantages) == ("train", {"steps": 3}, None)
+    assert signal.metrics == {"steps": 3, "samples": 2}
+    with pytest.raises(ValueError, match="SDPO requires a complete sampling step"):
+        algorithm.prepare_job(JobData("science:data:2"), {"steps": 3})
+    with pytest.raises(ValueError, match="epochs"):
+        algorithm.validate_scheduling(StepScheduling(epochs=2))
 
 
 @pytest.mark.unit
@@ -286,7 +314,7 @@ def test_the_pipeline_section_configures_each_stage_and_the_job_stage_reads_the_
     recipe = recipe_from(
         {
             "pipeline": {
-                "record2sample": {
+                "samples": {
                     "config": {
                         "groups_per_step": 4,
                         "rollouts_per_group": 2,
@@ -294,27 +322,35 @@ def test_the_pipeline_section_configures_each_stage_and_the_job_stage_reads_the_
                         "max_teacher_tokens": 4096,
                     }
                 },
-                "sample2job": {"config": {"success_reward_threshold": 1.0, "include_environment_feedback": True}},
+                "jobs": {"config": {"success_reward_threshold": 1.0, "include_environment_feedback": True}},
             }
         }
     )
-    pipeline = recipe.stages().build(PipelineContext("science", SDPOReport))
-    record2sample, sample2job = pipeline.record2sample, pipeline.sample2job
-    assert isinstance(record2sample, SDPOSamples) and isinstance(sample2job, SDPOJobData)
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", SDPOReport))
+    samples, jobs = pipeline.samples, pipeline.jobs
+    assert isinstance(samples, SDPOSamples) and isinstance(jobs, SDPOJobData)
     # The job stage reads the grid and the teacher's windows from the sample stage.
-    assert (record2sample.groups_per_step, record2sample.rollouts_per_group) == (4, 2)
-    assert sample2job.max_job_samples == 8
-    assert (sample2job.max_teacher_prompt_tokens, sample2job.max_teacher_tokens) == (2048, 4096)
-    assert (sample2job.success_reward_threshold, sample2job.include_environment_feedback) == (1.0, True)
+    assert (samples.settings.groups_per_step, samples.settings.rollouts_per_group) == (4, 2)
+    assert jobs.max_job_samples == 8
+    assert jobs.samples_settings is samples.settings
+    assert (samples.settings.max_teacher_prompt_tokens, samples.settings.max_teacher_tokens) == (
+        2048,
+        4096,
+    )
+    assert isinstance(jobs.settings, SDPODemonstrationSettings)
+    assert (jobs.settings.success_reward_threshold, jobs.settings.include_environment_feedback) == (
+        1.0,
+        True,
+    )
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(("key", "value"), [("tokenizer_path", "/models/test"), ("enable_thinking", True)])
 def test_the_sample_stage_refuses_rendering_settings(key: str, value: Any) -> None:
     # The training component renders with its own chat template and template arguments.
-    recipe = recipe_from({"pipeline": {"record2sample": {"config": {key: value}}}})
+    recipe = recipe_from({"pipeline": {"samples": {"config": {key: value}}}})
     with pytest.raises(PluginConfigError, match=f"unknown config fields: {key}"):
-        recipe.stages().build(PipelineContext("science", SDPOReport))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("science", SDPOReport))
 
 
 @pytest.mark.unit
@@ -327,11 +363,13 @@ def test_the_recipe_refuses_stage_settings_in_the_wrong_place() -> None:
     # A key in the wrong stage, and an invalid teacher window, fail when the pipeline builds.
     context = PipelineContext("science", SDPOReport)
     with pytest.raises(PluginConfigError, match="success_reward_threshold"):
-        recipe_from({"pipeline": {"record2sample": {"config": {"success_reward_threshold": 1}}}}).stages().build(
-            context
+        TrainingPipeline.of(
+            recipe_from({"pipeline": {"samples": {"config": {"success_reward_threshold": 1}}}}).stages(), context
         )
     with pytest.raises(PluginConfigError, match="max_teacher_prompt_tokens"):
-        recipe_from({"pipeline": {"record2sample": {"config": {"max_teacher_tokens": 0}}}}).stages().build(context)
+        TrainingPipeline.of(
+            recipe_from({"pipeline": {"samples": {"config": {"max_teacher_tokens": 0}}}}).stages(), context
+        )
 
 
 def wire(weights: list[float]) -> dict[str, Any]:
@@ -345,7 +383,7 @@ def wire(weights: list[float]) -> dict[str, Any]:
 @pytest.mark.unit
 @pytest.mark.parametrize("weights", [[1.0, 1.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0]])
 def test_the_sample_weight_rides_the_shared_wire_row(weights: list[float]) -> None:
-    data = to_slime_rollout_data(wire(weights), SDPO)
+    data = to_slime_rollout_data(wire(weights), resolve_loss_family(SDPO))
     assert data["distill_sample_weights"] == weights
     assert data["loss_masks"] == [[1, 1], [1]]
     assert data["teacher_tokens"] == [[7, 1, 2], [7, 3]]

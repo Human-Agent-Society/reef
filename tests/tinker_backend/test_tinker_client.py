@@ -1,16 +1,28 @@
 """SDK call-order tests without credentials, model downloads, or GPU dependencies."""
 
+import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from reef_client.provider_protocol import fold_stream, stream_events
+from tests.support.tokenizers import TemplateTokenizer
 
 from reef.core.errors import UpstreamStatusError
-from reef.tinker.sampling import DEFAULT_MAX_TOKENS, SampleResult, TinkerSampler, TinkerSDKSampler, sample_chat
-from reef.train.tinker_backend.checkpoint import TinkerCheckpoint
+from reef.core.reasoning import ClosingTagWarning
+from reef.inference.tinker import chat_stream
+from reef.integration.tinker.sampling import (
+    DEFAULT_MAX_TOKENS,
+    SampleResult,
+    TinkerSampler,
+    TinkerSDKSampler,
+    sample_chat,
+)
+from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerSDKClient
-from reef.train.tinker_backend.config import TinkerSettings
-from reef.train.tinker_backend.losses import ImportanceSamplingLoss, TinkerCustomLoss, TokenRow
+from reef.train.tinker_backend.objectives.base import TinkerCustomLoss, TokenRow
+from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
+from reef.train.tinker_backend.settings import TinkerSettings
 
 
 class Future:
@@ -553,7 +565,9 @@ class TextSampler(TinkerSampler):
 
 def chat(sampler, **options):
     payload = {"model": "m", "messages": [{"role": "user", "content": "go"}], **options}
-    return sample_chat(sampler, None, payload, model="m", runtime_load_id="start")
+    return sample_chat(
+        sampler, None, payload, model="m", runtime_load_id="start", closing_tag_warning=ClosingTagWarning()
+    )
 
 
 @pytest.mark.unit
@@ -610,7 +624,99 @@ def test_a_client_can_send_back_an_answer_with_its_reasoning_content():
     sampler = TextSampler([1, 2], [10, 11, 12], window=4096)
     answer = chat(sampler)["choices"][0]["message"]
     history = [{"role": "user", "content": "go"}, answer, {"role": "user", "content": "next"}]
-    again = sample_chat(sampler, None, {"model": "m", "messages": history}, model="m", runtime_load_id="start")
+    again = chat(sampler, messages=history)
     assert again["training"]["request_messages"][1] == answer
     with pytest.raises(UpstreamStatusError, match="system/user/assistant messages"):
         chat(sampler, messages=[{"role": "user", "content": "go", "reasoning_content": "plan"}])
+
+
+class TemplateSampler(TinkerSampler):
+    """Renders the prompt text of a real chat template for the request's last message and samples ``reply``.
+
+    ``prompts`` maps the content of the request's last message to the text that the template renders for it; tokens
+    are ``TemplateTokenizer``'s."""
+
+    def __init__(self, prompts, reply):
+        self.prompts, self.tokenizer = prompts, TemplateTokenizer({})
+        self.reply = tuple(self.tokenizer.encode(reply))
+
+    def render(self, messages, *, template_kwargs):
+        return self.tokenizer.encode(self.prompts[messages[-1]["content"]])
+
+    def decode(self, tokens, *, skip_special_tokens=True):
+        return self.tokenizer.decode(tokens)
+
+    def sample(self, sampler_path, prompt, params, *, topk_logprobs):
+        return SampleResult(self.reply, tuple(-0.1 for _ in self.reply), "stop")
+
+    def close(self):
+        return
+
+    def context_window(self):
+        return 4096
+
+
+# What Qwen3's chat template renders: for "go" the generation prompt, which opens no <think>; for an assistant
+# prefill, with continue_final_message, the prefill after an empty think block or with its reasoning in one.
+QWEN3_RENDERS = {
+    "go": "<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n",
+    "<think>\nLet me check the": (
+        "<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<think>\nLet me check the"
+    ),
+}
+# GLM-4.7's template keeps a closed prefill as it is; Qwen3's moves its reasoning out, which transformers refuses.
+GLM_4_7_RENDERS = {"<think>a</think>The": "[gMASK]<sop><|user|>go<|assistant|><think>a</think>The"}
+# Qwen3.5's template opens <think> for the reply, and renders a plain prefill after an empty think block.
+QWEN3_5_RENDERS = {
+    "go": "<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "Sure": "<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nSure",
+}
+
+
+def buffered_and_streamed(sampler, messages, warning):
+    """The message of one Tinker chat answer, and the message that a client folds from its stream."""
+    payload = {"model": "m", "messages": messages}
+    response = sample_chat(sampler, None, payload, model="m", runtime_load_id="start", closing_tag_warning=warning)
+
+    async def frames():
+        return [frame async for frame in chat_stream(response, {**payload, "stream": True}).chunks]
+
+    streamed = fold_stream(stream_events(asyncio.run(frames())))
+    return response, response["choices"][0]["message"], streamed["choices"][0]["message"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("renders", "prefill", "reply", "message"),
+    [
+        (
+            QWEN3_RENDERS,
+            "<think>\nLet me check the",
+            " x</think>answer",
+            {"content": "answer", "reasoning_content": "x"},
+        ),
+        (QWEN3_RENDERS, "<think>\nLet me check the", " x", {"content": "", "reasoning_content": "x"}),
+        (GLM_4_7_RENDERS, "<think>a</think>The", " cat.</think>", {"content": " cat.</think>"}),
+        (QWEN3_5_RENDERS, "Sure", ", here.", {"content": ", here."}),
+    ],
+)
+def test_an_assistant_prefill_decides_whether_the_continuation_starts_in_reasoning(renders, prefill, reply, message):
+    messages = [{"role": "user", "content": "go"}, {"role": "assistant", "content": prefill}]
+    sampler = TemplateSampler(renders, reply)
+    response, buffered, streamed = buffered_and_streamed(sampler, messages, ClosingTagWarning())
+    assert buffered == {"role": "assistant", **message}
+    assert streamed == buffered
+    training = response["training"]
+    assert training["tokens"][training["prompt_length"] :] == list(sampler.reply), "the split leaves the tokens"
+    assert training["loss_mask"] == [1] * len(sampler.reply)
+
+
+@pytest.mark.unit
+def test_tinker_keeps_a_closing_tag_that_opened_no_reasoning_in_the_answer_with_a_warning(caplog):
+    warning = ClosingTagWarning()
+    sampler = TemplateSampler(QWEN3_RENDERS, "plan</think>answer")
+    with caplog.at_level("WARNING", logger="reef.core.reasoning"):
+        response, buffered, streamed = buffered_and_streamed(sampler, [{"role": "user", "content": "go"}], warning)
+        buffered_and_streamed(sampler, [{"role": "user", "content": "go"}], warning)
+    assert buffered == streamed == {"role": "assistant", "content": "plan</think>answer"}
+    assert len(caplog.records) == 1 and response["id"] in caplog.text

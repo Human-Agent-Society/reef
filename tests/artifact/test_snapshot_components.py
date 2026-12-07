@@ -7,12 +7,11 @@ import threading
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support.runtime_stubs import StubInferenceRuntime
+from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime
 from tests.support.serving import wait_for_serving
 
 from reef.artifact import (
@@ -30,7 +29,7 @@ from reef.artifact.repository import StoredFiles
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.scenario.binding import activate_snapshot
-from reef.control.scenario.factory import ScenarioFactory
+from reef.control.scenario.factory import FixedRecipe, ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents, snapshot_components
@@ -39,10 +38,8 @@ from reef.evaluation.activation import activation_reference
 from reef.observability import NullExperimentTracker
 from reef.recipe.base import Recipe
 from reef.recipe.composite import CompositeRecipe
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.loading import load_recipe
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.types import TrainingCommit
 
 WEIGHTS = "weights"
@@ -244,53 +241,36 @@ def test_components_reject_ambiguous_component_sets() -> None:
         ScenarioComponents(components={"a": ComponentSpec(), "b": ComponentSpec()}, validator=_RecordingValidator())
 
 
-@dataclass(frozen=True)
-class _CheckedPairRecipe(Recipe):
-    """A record-only recipe that declares two components and a check of the whole snapshot, which Reef refuses."""
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        return ScenarioComponents({WEIGHTS: ComponentSpec(), HARNESS: ComponentSpec()}, _RecordingValidator())
-
-
-@pytest.mark.unit
-def test_a_whole_snapshot_check_of_several_components_fails_the_recipe_load() -> None:
-    with pytest.raises(RecipeConfigError, match="no check of its own: give each component its validator"):
-        load_recipe(_CheckedPairRecipe, {}, {})
-
-
-@dataclass(frozen=True, kw_only=True)
-class _ComponentRecipe(Recipe):
-    """A record-only recipe that declares the one component ``component`` as ``spec`` and starts it from ``seed``."""
-
-    component: str
-    spec: ComponentSpec
-    seed: Mapping[str, str]
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        return ScenarioComponents(components={self.component: self.spec})
-
-    def default_start(self) -> DefaultStart:
-        return DefaultStart(files=dict(self.seed))
-
-
-def two_component_recipe(weights: ComponentSpec | None = None) -> CompositeRecipe:
-    """A composite whose scenario serves weights and a harness tree. Each component has one trainer that only reads
-    records. The activation rule holds a step that changes a ``held`` kind for review.
-
-    ``weights`` declares the weights component; None is an adapter with no check.
-    """
+def two_component_recipe() -> CompositeRecipe:
+    """A composite whose scenario serves the weights and the harness of the deployment (``two_component_live``).
+    Each component has one trainer that only reads records. The activation rule holds a step that changes a
+    ``held`` kind for review."""
     return CompositeRecipe(
-        components={
-            WEIGHTS: _ComponentRecipe(
-                component=WEIGHTS,
-                spec=ComponentSpec(kind="model_adapter") if weights is None else weights,
-                seed={"adapter_config.json": "{}"},
-            ),
-            HARNESS: _ComponentRecipe(
-                component=HARNESS, spec=ComponentSpec(files=TextFileTree()), seed={"AGENTS.md": "seed"}
-            ),
-        },
+        components={WEIGHTS: Recipe(), HARNESS: Recipe()},
         activation=activation_reference({"module": "always", "config": {"review_kinds": sorted(HELD)}}),
+    )
+
+
+def two_component_live(
+    runtime: StubInferenceRuntime | None = None, weights: ComponentSpec | None = None
+) -> LiveObjects:
+    """The live objects of a deployment that declares weights and a harness tree, which no job trains: ``runtime``
+    (by default a stub that answers from each artifact) serves the weights. ``weights`` declares the weights component; None is an adapter with no
+    check. The weights start from an adapter config, and the harness from ``AGENTS.md``."""
+    if runtime is None:
+        runtime = StubInferenceRuntime()
+        # The tests read and select artifacts beside the active selection, as a runtime that answers from each does.
+        runtime.answers_each_artifact = True
+    return LiveObjects(
+        runtime=runtime,
+        training_facts=DeclaredFacts(
+            ComponentSpec() if weights is None else weights,
+            DefaultStart(files={"adapter_config.json": "{}"}),
+            name="weights",
+        ),
+        harness_facts=DeclaredFacts(
+            ComponentSpec(files=TextFileTree()), DefaultStart(files={"AGENTS.md": "seed"}), name="harness"
+        ),
     )
 
 
@@ -299,12 +279,12 @@ def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp
     runtime = StubInferenceRuntime()
     recipe = two_component_recipe()
     dispatcher = Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=LiveObjects(runtime=runtime),
+        live=two_component_live(runtime),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
     try:
         scenario = dispatcher.get_or_create_scenario("agent")
@@ -454,11 +434,12 @@ def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: P
     repositories = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     with closing(SQLiteScenarioStorage(tmp_path / "store")) as storage:
         factory = ScenarioFactory(
-            two_component_recipe(),
             repositories,
+            live=two_component_live(),
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=storage,
             experiment_tracker=NullExperimentTracker(),
+            recipes=FixedRecipe(two_component_recipe()),
         )
         with closing(factory.load_or_create("agent")) as scenario:
             initial = {name: state["active"] for name, state in scenario.artifact_status().items()}
@@ -538,10 +519,11 @@ def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: P
         shutil.rmtree(tmp_path / "staged")
         with closing(SQLiteScenarioStorage(tmp_path / "empty-store")) as empty_storage:
             checkpoint_factory = ScenarioFactory(
-                two_component_recipe(),
                 repositories,
+                live=two_component_live(),
                 scenario_storage=empty_storage,
                 experiment_tracker=NullExperimentTracker(),
+                recipes=FixedRecipe(two_component_recipe()),
             )
             with closing(checkpoint_factory.load_or_create("agent")) as recovered:
                 assert recovered.current_snapshot() == active
@@ -613,11 +595,11 @@ def test_restoring_a_selection_does_not_readmit_unchanged_component_artifacts(tm
 
     with closing(SQLiteScenarioStorage(tmp_path / "store")) as storage:
         factory = ScenarioFactory(
-            # The unchanged default weights do not pass training admission.
-            two_component_recipe(ComponentSpec(validator=TrainedWeights())),
             InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+            live=two_component_live(weights=ComponentSpec(validator=TrainedWeights())),
             scenario_storage=storage,
             experiment_tracker=NullExperimentTracker(),
+            recipes=FixedRecipe(two_component_recipe()),
         )
         with closing(factory.load_or_create("agent")) as scenario:
             for step in (1, 2):
@@ -640,10 +622,11 @@ def test_selection_recovers_after_record_append_before_head_movement(tmp_path: P
     repositories = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     with closing(SQLiteScenarioStorage(tmp_path / "store")) as storage:
         factory = ScenarioFactory(
-            two_component_recipe(),
             repositories,
+            live=two_component_live(),
             scenario_storage=storage,
             experiment_tracker=NullExperimentTracker(),
+            recipes=FixedRecipe(two_component_recipe()),
         )
         with closing(factory.load_or_create("agent")) as scenario:
             scenario.commit(
@@ -681,11 +664,12 @@ def test_selection_recovers_after_record_append_before_head_movement(tmp_path: P
 def test_a_held_artifact_activates_without_the_manifest_of_its_parent(tmp_path: Path) -> None:
     """An activation reads the active selection and the artifact's snapshot only: the creation's bytes may be gone."""
     dispatcher = Dispatcher(
-        two_component_recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=two_component_live(),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(two_component_recipe()),
     )
     try:
         scenario = dispatcher.get_or_create_scenario("agent")
@@ -717,11 +701,12 @@ def test_a_held_artifact_activates_without_the_manifest_of_its_parent(tmp_path: 
 def test_an_activation_after_a_rejected_harness_step_adds_no_harness_artifact(tmp_path: Path) -> None:
     """The tree a rejected step served is the last one named; activating the served artifact changes nothing."""
     dispatcher = Dispatcher(
-        two_component_recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=two_component_live(),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(two_component_recipe()),
     )
     try:
         scenario = dispatcher.get_or_create_scenario("agent")
@@ -756,11 +741,12 @@ def test_an_activation_and_a_restore_run_no_check(tmp_path: Path, monkeypatch: A
     """A stored artifact was admitted when it was stored and does not change, so selecting it checks nothing: no
     process fetches files to check them again."""
     dispatcher = Dispatcher(
-        two_component_recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=two_component_live(),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(two_component_recipe()),
     )
     try:
         scenario = dispatcher.get_or_create_scenario("agent")

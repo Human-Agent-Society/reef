@@ -5,15 +5,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import threading
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from reef_client.serve import CapturedTurn
+from tests.support.provider_streams import STREAMS, events, folded
+from tests.support.stand_in_reef import StandInReef
 
 from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest, RolloutScore
 from reef.core.records_types import ROLLOUT_HEADER
@@ -24,7 +24,7 @@ from reef.execution.sandbox.task_environment import (
     HARBOR_MODAL_ENVIRONMENT,
     environment_config,
 )
-from reef.harness.capture import CaptureObserver, TaggedStore
+from reef.harness.capture import CaptureObserver, TaggedStore, call_answered
 from reef.harness.harbor.rollouts import (
     DEFAULT_AGENT,
     ReefEvalLab,
@@ -34,6 +34,7 @@ from reef.harness.harbor.rollouts import (
     TaskRolloutError,
     TaskRolloutRunner,
     bound_agent,
+    call_aborted,
     main,
     rewards_of,
     rollout_reward,
@@ -49,70 +50,6 @@ MODAL_CONFIG = {
     "import_path": HARBOR_MODAL_ENVIRONMENT,
     "kwargs": {"sandbox_timeout_secs": 2 * 60 * 60},
 }
-
-
-class StandInReef:
-    """A Reef server that answers inference with a receipt and keeps every report it gets.
-
-    Chat Completions replies ``reply``; Responses replies it one ``output_text`` part per character, after a
-    reasoning item.
-    """
-
-    def __init__(self, *, refuse_reports: bool = False, refuse_inference: bool = False, reply: str = "ls") -> None:
-        self.inferences: list[dict[str, object]] = []
-        self.reports: list[dict[str, object]] = []
-        service = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
-                headers = {name.lower(): value for name, value in self.headers.items()}
-                if self.path in ("/v1/chat/completions", "/v1/responses"):
-                    service.inferences.append({"path": self.path, "headers": headers, "body": body})
-                    receipt = f"rec-{len(service.inferences)}"
-                    if refuse_inference:
-                        self.answer(401, {"error": {"message": "invalid service token"}})
-                    elif self.path == "/v1/responses":
-                        parts = [{"type": "output_text", "text": character} for character in reply]
-                        message = {"type": "message", "role": "assistant", "content": parts}
-                        output = [{"type": "reasoning", "summary": []}, message]
-                        self.answer(200, {"id": receipt, "output": output}, receipt=receipt)
-                    else:
-                        answer = {"id": receipt, "choices": [{"message": {"role": "assistant", "content": reply}}]}
-                        self.answer(200, answer, receipt=receipt)
-                elif self.path == "/reef/report":
-                    service.reports.append({"headers": headers, "body": body})
-                    if refuse_reports:
-                        self.answer(400, {"error": "references must identify an existing inference"})
-                    else:
-                        self.answer(200, {"agent_record_id": f"rep-{len(service.reports)}"})
-                else:
-                    self.answer(404, {"error": self.path})
-
-            def answer(self, status: int, document: dict[str, object], *, receipt: str | None = None) -> None:
-                payload = json.dumps(document).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                if receipt is not None:
-                    self.send_header("x-reef-agent-record-id", receipt)
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, format: str, *args: object) -> None:
-                return None
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
-
-    @property
-    def url(self) -> str:
-        return f"http://127.0.0.1:{self.server.server_address[1]}"
-
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
 
 
 class StandInLab(TaskLab):
@@ -764,6 +701,85 @@ def test_refused_model_calls_are_named_in_the_error_whether_or_not_the_rollout_i
     assert unrecorded_ran.error.startswith("2 model calls failed; the first answered 401")
 
 
+@pytest.mark.parametrize("ending", ["complete", "error", "cut", "abort"])
+def test_a_streamed_call_that_ends_before_its_last_chunk_is_a_failed_call(tmp_path: Path, ending: str) -> None:
+    task_path = written_task(tmp_path / "tasks", "t1")
+    with contextlib.closing(StandInReef(chat_stream=STREAMS["/v1/chat/completions", ending])) as reef:
+        recorded = runner(reef, tmp_path, StandInLab({"reward": 1.0})).run(task_path)
+        unrecorded = runner(reef, tmp_path, StandInLab({"reward": 1.0}), is_reporting=False, is_unrecorded=True).run(
+            task_path
+        )
+    if ending == "complete":
+        assert (recorded.receipts, recorded.failed_calls, recorded.error) == (("rec-1", "rec-2"), 0, "")
+        assert len(unrecorded.turns) == 2 and unrecorded.failed_calls == 0
+        assert unrecorded.model_calls_answered == (True, True) and unrecorded.aborted_calls == 0
+        return
+    ending_text = "the engine aborted it" if ending == "abort" else "ended without a complete answer"
+    failure = f"2 model calls failed; the first answered 200 and {ending_text}"
+    assert (recorded.receipts, recorded.failed_calls, recorded.error) == ((), 2, failure)
+    assert recorded.report_agent_record_ids == () and reef.reports == []
+    assert (unrecorded.turns, unrecorded.failed_calls, unrecorded.error) == ((), 2, failure)
+    assert unrecorded.model_call_statuses == (200, 200) and unrecorded.model_calls_answered == (False, False)
+    assert unrecorded.aborted_calls == (2 if ending == "abort" else 0)
+
+
+ERROR = {"type": "api_error", "message": "the engine stopped"}
+CHAT_ANSWER = {"object": "chat.completion", "choices": [{"index": 0, "message": {}, "finish_reason": "stop"}]}
+MESSAGE_ANSWER = {"type": "message", "role": "assistant", "content": [], "stop_reason": "end_turn"}
+RESPONSE_ANSWER = {"object": "response", "status": "completed", "error": None, "output": []}
+
+
+@pytest.mark.parametrize(
+    ("response", "streamed", "answered"),
+    [
+        # The answer that a stream folds into when an error event follows its terminal event (StreamFold).
+        ({**CHAT_ANSWER, "error": ERROR}, True, False),
+        ({**MESSAGE_ANSWER, "error": ERROR}, True, False),
+        ({**RESPONSE_ANSWER, "error": ERROR}, True, False),
+        # A buffered 200 body keeps the rule of its terminal field.
+        ({**CHAT_ANSWER, "error": ERROR}, False, True),
+        ({**MESSAGE_ANSWER, "error": ERROR}, False, True),
+        ({**RESPONSE_ANSWER, "error": ERROR}, False, True),
+        # A Responses body names no error with null.
+        (RESPONSE_ANSWER, True, True),
+        # Engine aborts: vLLM and SGLang finish a chat choice with abort; Reef's message names it in meta_info.
+        ({"choices": [{"index": 0, "message": {}, "finish_reason": "abort"}]}, True, False),
+        ({"choices": [{"index": 0, "message": {}, "finish_reason": "abort"}]}, False, False),
+        ({**MESSAGE_ANSWER, "meta_info": {"finish_reason": "abort"}}, True, False),
+        ({**RESPONSE_ANSWER, "status": "cancelled"}, True, False),
+        # A choice that an engine error finished.
+        ({"choices": [{"index": 0, "message": {}, "finish_reason": "error"}]}, False, False),
+        ({"choices": [{"index": 0, "message": {}, "finish_reason": "error"}]}, True, False),
+    ],
+)
+def test_call_answered_refuses_a_stream_error_an_abort_and_an_error_finish(
+    response: dict[str, object], streamed: bool, answered: bool
+) -> None:
+    assert call_answered(200, response, streamed=streamed) is answered
+
+
+@pytest.mark.parametrize(
+    ("response", "aborted"),
+    [
+        ({"choices": [{"index": 0, "message": {}, "finish_reason": "abort"}]}, True),
+        ({**MESSAGE_ANSWER, "meta_info": {"finish_reason": "abort"}}, True),
+        # vLLM ends an aborted OpenAI response with the status cancelled.
+        ({**RESPONSE_ANSWER, "status": "cancelled"}, True),
+        ({**RESPONSE_ANSWER, "status": "failed"}, False),
+        (CHAT_ANSWER, False),
+    ],
+)
+def test_a_call_is_aborted_when_its_response_names_an_engine_abort(response: dict[str, object], aborted: bool) -> None:
+    assert call_aborted(response) is aborted
+
+
+def test_a_chat_stream_with_an_error_event_after_its_last_chunk_is_not_answered() -> None:
+    complete = STREAMS["/v1/chat/completions", "complete"]
+    stream = complete[: complete.rindex(b"data: ")] + events(("error", {"error": ERROR}))
+
+    assert not call_answered(200, folded(stream), streamed=True)
+
+
 def test_an_agent_that_ends_before_its_first_call_is_named_with_its_exit_code_and_output(tmp_path: Path) -> None:
     task_path = written_task(tmp_path / "tasks", "t1")
     trial = tmp_path / "trial"
@@ -839,17 +855,22 @@ def test_an_unrecorded_rollout_without_turns_keeps_no_call_body_and_its_observer
 def test_a_store_without_bodies_keeps_an_error_body_and_gives_the_observer_the_whole_call() -> None:
     observed = ObservedCalls()
     store = TaggedStore({"task": "t1"}, observed, keeps_bodies=False)
-    answered = CapturedTurn(
-        "s", "/v1/chat/completions", 200, {"messages": ["long"]}, {"choices": []}, None, False, 1.0
-    )
+    complete = {"choices": [{"message": {"content": "ls"}, "finish_reason": "stop"}]}
+    answered = CapturedTurn("s", "/v1/chat/completions", 200, {"messages": ["long"]}, complete, None, False, 1.0)
     refused = CapturedTurn("s", "/v1/chat/completions", 401, {"messages": ["long"]}, {"error": "no"}, None, False, 1.0)
-    store.add(answered)
-    store.add(refused)
-    assert [(turn["status"], turn["request"], turn["response"], turn["tags"]) for turn in store.drain()] == [
-        (200, None, None, {"task": "t1"}),
-        (401, None, {"error": "no"}, {"task": "t1"}),
+    # A stream that ended before its last chunk answered 200 but is a failed call: its body stays.
+    partial = {"choices": [{"message": {"content": "l"}, "finish_reason": None}]}
+    cut = CapturedTurn("s", "/v1/chat/completions", 200, {"messages": ["long"]}, partial, None, True, 1.0)
+    for turn in (answered, refused, cut):
+        store.add(turn)
+    assert [
+        (turn["status"], turn["request"], turn["response"], turn["tags"], turn["answered"]) for turn in store.drain()
+    ] == [
+        (200, None, None, {"task": "t1"}, True),
+        (401, None, {"error": "no"}, {"task": "t1"}, False),
+        (200, None, partial, {"task": "t1"}, False),
     ]
-    assert observed.turns == [answered, refused]
+    assert observed.turns == [answered, refused, cut]
     assert all(turn["request"] is None for turn in store.snapshot())
 
 

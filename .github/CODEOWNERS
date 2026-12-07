@@ -31,7 +31,6 @@
 /recipes/tttd/ @Benjamin-eecs @MikeZheng777
 /recipes/openclawrl/ @Benjamin-eecs @MikeZheng777
 /reef/train/harness_backend/ @Benjamin-eecs @hanfeiyu
-/tutorials/evolve-your-harness/ @Benjamin-eecs @quao627
 /recipes/gepa/ @simonucl @Benjamin-eecs
 
 # Runnable examples of the weight methods (the method packages above stay
@@ -47,7 +46,7 @@
 /reef/inference/registry.py @hanfeiyu @MikeZheng777
 /reef/inference/serving.py @hanfeiyu @MikeZheng777
 /reef/inference/residency.py @hanfeiyu @MikeZheng777
-/reef/inference/recovery.py @hanfeiyu @MikeZheng777
+/reef/inference/engines/recovery.py @hanfeiyu @MikeZheng777
 /reef/artifact/ @hanfeiyu @MikeZheng777
 /reef/artifact/components.py @Benjamin-eecs @quao627
 /recipes/openclawrl/examples/openclawrl/serve.yaml @hanfeiyu @MikeZheng777
@@ -55,14 +54,11 @@
 # Documentation defaults to these owners. Domain references override it.
 /docs/ @BobbyZhouZijian @Benjamin-eecs
 /docs/user-guide/evolve-your-harness.rst @Benjamin-eecs @quao627
-/docs/developer-guide/harness-adapters.rst @Benjamin-eecs @quao627
-/docs/developer-guide/write-a-harness-method.rst @Benjamin-eecs @quao627
+/docs/user-guide/connect-an-agent.rst @Benjamin-eecs @quao627
+/docs/user-guide/evolve-your-harness-memory.rst @Benjamin-eecs @quao627
 /docs/developer-guide/write-a-recipe.rst @Benjamin-eecs @quao627
 /docs/user-guide/recipes.rst @Benjamin-eecs @quao627
 /docs/user-guide/recipes/ @Benjamin-eecs @quao627
 /docs/user-guide/evolve-your-model.rst @hanfeiyu @MikeZheng777
-/docs/developer-guide/loss-families.rst @hanfeiyu @MikeZheng777
+/docs/developer-guide/write-an-algorithm.rst @hanfeiyu @MikeZheng777
 /docs/reference/cli.rst @BobbyZhouZijian @quao627
-# The python-api pages merge the former recipe/surface and batch/processor/preparer
-# pages, so they keep both prior owners.
-/docs/reference/python-api*.rst @Benjamin-eecs @hanfeiyu

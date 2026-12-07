@@ -6,11 +6,11 @@ import pytest
 
 from reef.artifact import Artifact
 from reef.artifact.components import ENTRIES_FILE, AcceptAnyArtifact, ComponentSpec, ScenarioComponents, TextFileTree
-from reef.recipe.base import Recipe
+from reef.control.scenario.live_objects import LiveObjects, scenario_components
 
 
-def test_recipe_default_components_are_empty() -> None:
-    components = Recipe().build_components("s")
+def test_a_deployment_without_training_or_harness_declares_no_component() -> None:
+    components = scenario_components(LiveObjects())
     assert components.names == ()
     assert components.loaded_component is None
     assert components.files_component is None
@@ -37,7 +37,7 @@ def test_default_component_validator_accepts_anything() -> None:
     assert isinstance(validator, AcceptAnyArtifact)
     validator.validate(object())  # type: ignore[arg-type]
     # A record-only scenario has no components, so nothing to admit.
-    Recipe().build_components("s").validate(Path("unread"))
+    scenario_components(LiveObjects()).validate(Path("unread"))
 
 
 def test_text_file_tree_ignores_repository_bookkeeping(tmp_path) -> None:

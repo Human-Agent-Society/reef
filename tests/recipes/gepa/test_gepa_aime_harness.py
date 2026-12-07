@@ -18,13 +18,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.support.harness_jobs import TreeArtifacts
+from tests.support.harness_jobs import TreeArtifacts, objects_of
 from tests.support.harness_service import job_backend, seed_root
 from tests.support.records import memory_records
 from tests.support.serving import wait_for_serving
 from tests.support.trainers import recipe_trainer
 
-from reef.control.scenario.live_objects import harness_models
 from reef.core.evaluation import PolicyHarness, RolloutRequest
 from reef.harness import TaskResult
 from reef.harness.adapters import get_adapter
@@ -64,6 +63,12 @@ def load(monkeypatch, tmp_path):
     purge_example_modules()
     yield importlib.import_module
     purge_example_modules()
+
+
+def read_in_place(monkeypatch, driver, files) -> None:
+    """Make the driver read ``files``, configs by file name, in place of the example's files of those names."""
+    read = driver.load_config
+    monkeypatch.setattr(driver, "load_config", lambda path: files[path.name] if path.name in files else read(path))
 
 
 def artifacts_of(recipe) -> ComponentArtifacts:
@@ -124,16 +129,40 @@ def test_scorer_snapshot_and_feedback_survive_serialization_without_registry(aim
         evaluate("unknown", pi_run("### 17"))
 
 
+def test_the_example_config_loads_the_gepa_recipe(load):
+    """recipe.yaml names the recipe class, and no method class, policy, statistic or job size: the class gives
+    them."""
+    import yaml
+
+    from recipes.gepa import GEPA, GEPARecipe, MinibatchJobData, ValidationMeanPolicy
+
+    section = yaml.safe_load((EXAMPLE_DIR / "recipe.yaml").read_text(encoding="utf-8"))["recipe"]
+    assert section["implementation"] == "recipes.gepa.recipe:GEPARecipe" and "jobs" not in section
+    evolution = section["config"]["evolution"]
+    assert set(evolution["method"]) == {"config"} and set(evolution["evaluation"]) == {"tasks", "scorer"}
+
+    driver = load("run")
+    _, recipe, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
+    assert isinstance(recipe, GEPARecipe)
+    assert type(objects_of(driver.harness_component(live)).method) is GEPA
+    # One job is one minibatch: the job stage takes the method's minibatch_size.
+    job_stage = recipe.stages().jobs
+    assert (job_stage.plugin_class, job_stage.config) == (MinibatchJobData, {"job_samples": 3})
+    # The validation pass keeps a candidate by its mean score.
+    assert (recipe.evaluation_settings.policy, recipe.evaluation_settings.statistic) == ("compare", "mean")
+    assert recipe.publication_policy() is ValidationMeanPolicy
+
+
 def test_driver_preserves_executor_profiles(load, monkeypatch, tmp_path):
     driver = load("run")
-    config = driver.load_config(EXAMPLE_DIR / "gepa.yaml")
+    config = driver.load_config(EXAMPLE_DIR / "serve.yaml")
     config["executors"] = {"cpu-pool": {"backend": "mp", "workers": 2}}
     config["execution"] = {"evolution": "cpu-pool"}
-    monkeypatch.setattr(driver, "load_config", lambda path: config)
-    _, recipe, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
-    assert recipe.worker_executor.backend == "mp"
+    read_in_place(monkeypatch, driver, {"serve.yaml": config})
+    _, _, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
+    assert driver.harness_component(live).worker_executor.backend == "mp"
     # One --seed drives both draws, and the method plans over the training split.
-    settings = driver.harness_component(live).method.settings
+    settings = objects_of(driver.harness_component(live)).method.settings
     assert (settings.seed, settings.trainset_size) == (0, 45)
 
 
@@ -141,10 +170,10 @@ def test_default_driver_pool_uses_a_stable_answer_snapshot(load, monkeypatch, tm
 
     driver = load("run")
     driver.aime.register([{"input": "problem", "answer": "### 17"}])
-    config = driver.load_config(EXAMPLE_DIR / "gepa.yaml")
+    config = driver.load_config(EXAMPLE_DIR / "serve.yaml")
     assert config["execution"]["evolution"]["backend"] == "auto"
     config["execution"]["evolution"]["workers"] = 1
-    monkeypatch.setattr(driver, "load_config", lambda path: config)
+    read_in_place(monkeypatch, driver, {"serve.yaml": config})
     monkeypatch.setattr("reef.evaluation.harness.runner.run_task", lambda *args, **kwargs: pi_run("### 17"))
     _, recipe, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
     records = memory_records("test")
@@ -197,7 +226,7 @@ def test_driver_evaluates_with_isolated_workers(load, monkeypatch, tmp_path, exe
     _, recipe, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
     # Validation workers use the runtime's upstream, not the loopback service
     # used by the driver's minibatch and held-out passes.
-    assert harness_models(recipe, live).served().base_url == driver.aime.OPENAI_BASE_URL
+    assert driver.harness_component(live).models.served().base_url == driver.aime.OPENAI_BASE_URL
     driver.aime.ANSWERS.clear()
     records = memory_records("test")
     with driver.worker_runtime(recipe, live):
@@ -222,15 +251,20 @@ def test_driver_binds_the_example_hooks_to_one_snapshot_and_keeps_other_hooks(lo
     driver = load("run")
     _, _, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
     component = driver.harness_component(live)
-    assert isinstance(component.scorer, driver.aime.AIMEScorer) and component.method.feedback is component.scorer
-    config = driver.load_config(EXAMPLE_DIR / "gepa.yaml")
-    evolution = config["recipe"]["config"]["evolution"]
+    assert (
+        isinstance(objects_of(component).scorer, driver.aime.AIMEScorer)
+        and objects_of(component).method.feedback is objects_of(component).scorer
+    )
+    recipe_file = driver.load_config(EXAMPLE_DIR / "recipe.yaml")
+    evolution = recipe_file["recipe"]["config"]["evolution"]
     evolution["evaluation"]["scorer"] = "reef.evaluation.harness:VerifierRewardScorer"
     evolution["method"]["config"]["feedback"] = "recipes.gepa:ScoreFeedback"
-    monkeypatch.setattr(driver, "load_config", lambda path: config)
+    read_in_place(monkeypatch, driver, {"recipe.yaml": recipe_file})
     _, _, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
     component = driver.harness_component(live)
-    assert isinstance(component.scorer, VerifierRewardScorer) and isinstance(component.method.feedback, ScoreFeedback)
+    assert isinstance(objects_of(component).scorer, VerifierRewardScorer) and isinstance(
+        objects_of(component).method.feedback, ScoreFeedback
+    )
 
 
 @pytest.mark.parametrize("already_initialized", [False, True])
@@ -318,7 +352,7 @@ def test_the_pins_a_report_names_stay_exact(aime):
 def test_the_seed_tree_carries_the_quickstart_envelope():
     import yaml
 
-    evolution = yaml.safe_load((EXAMPLE_DIR / "gepa.yaml").read_text(encoding="utf-8"))["recipe"]["config"][
+    evolution = yaml.safe_load((EXAMPLE_DIR / "recipe.yaml").read_text(encoding="utf-8"))["recipe"]["config"][
         "evolution"
     ]
     seed = HarnessTree.read(EXAMPLE_DIR / evolution["seed"])

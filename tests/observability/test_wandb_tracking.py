@@ -8,8 +8,8 @@ import pytest
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.config.parsing import service_config_from_mapping
 from reef.core.artifact_selection import ArtifactSelection
-from reef.deploy.service_config import service_config_from_mapping
 from reef.observability.base import (
     ExperimentRun,
     TrainFromExperimentEvent,
@@ -348,7 +348,7 @@ def test_config_surface_is_generic_and_rejects_credentials() -> None:
 
     settings = service_config_from_mapping(
         {
-            "reef": {"recipe": "pg"},
+            "reef": {},
             "observability": {
                 "wandb": {
                     "enabled": True,

@@ -6,8 +6,6 @@ reef:
   token: package-smoke
   run-dir: .reef/run
 
-recipe:
-  implementation: recipe
 inference:
   upstream-url: http://127.0.0.1:1
   upstream-model: package-smoke

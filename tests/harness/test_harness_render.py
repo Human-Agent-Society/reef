@@ -458,7 +458,7 @@ def test_dsh_command_frontmatter_that_cannot_be_written_again_is_refused(monkeyp
     monkeypatch.setattr(dsh_render.yaml, "dump", deep)
     text = "---\nname: chat\ndescription: Chat\n---\nBody\n"
     with pytest.raises(RenderError, match="cannot write again"):
-        dsh_render._with_frontmatter("dsh-agents/skills/chat/SKILL.md", text, True)
+        dsh_render.with_dsh_frontmatter("dsh-agents/skills/chat/SKILL.md", text, True)
 
 
 @pytest.mark.parametrize(

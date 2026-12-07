@@ -7,17 +7,16 @@ import os
 import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from tests.support.component_trainers import (
     HARNESS,
     WEIGHTS,
-    TextHarnessRecipe,
+    ComponentJobs,
     WeightsRecipe,
     _dispatcher,
-    harness_recipe,
+    two_trainer_live,
     two_trainer_recipe,
 )
 
@@ -29,10 +28,11 @@ from reef.artifact import (
     RepositoryBackendFactory,
 )
 from reef.artifact.artifact import ArtifactValidator
-from reef.artifact.components import ArtifactLayout, ComponentSpec, ScenarioComponents, TextFileTree
+from reef.artifact.components import ArtifactLayout, ComponentSpec, TextFileTree
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.sources import DirectorySource
 from reef.control.scenario import Scenario
+from reef.control.scenario.live_objects import LiveObjects
 from reef.recipe import Recipe
 from reef.train.types import TrainingCommit
 
@@ -56,33 +56,29 @@ class AnyTree(ArtifactLayout):
         return
 
 
-@dataclass(frozen=True)
-class CheckedHarnessRecipe(TextHarnessRecipe):
-    """The harness recipe of the two trainer recipe whose component takes an import, and whose every artifact
-    ``RefuseUnvetted`` checks."""
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        spec = ComponentSpec(files=TextFileTree(), validator=RefuseUnvetted(), layout=AnyTree())
-        return ScenarioComponents({HARNESS: spec})
-
-
-def checked_harness() -> CheckedHarnessRecipe:
-    seeded = harness_recipe()
-    return CheckedHarnessRecipe(
-        evolution=seeded.evolution, evaluation=seeded.evaluation, start=seeded.start, training_mode="auto"
-    )
+#: The harness component of a deployment whose harness takes an import, and whose every artifact
+#: ``RefuseUnvetted`` checks.
+CHECKED_HARNESS = ComponentSpec(files=TextFileTree(), validator=RefuseUnvetted(), layout=AnyTree())
 
 
 @contextmanager
 def control(
-    tmp_path: Path, recipe: Recipe | None = None, backends: RepositoryBackendFactory | None = None
+    tmp_path: Path,
+    recipe: Recipe | None = None,
+    backends: RepositoryBackendFactory | None = None,
+    harness_spec: ComponentSpec | None = None,
+    live: LiveObjects | None = None,
 ) -> Iterator[Scenario]:
     """The scenario ``agent`` in a control process with no training service: a dispatcher over ``recipe`` (the two
-    trainer recipe by default) that runs no local cycle, so the test commits each result itself."""
+    trainer recipe by default) that runs no local cycle, so the test commits each result itself. The deployment's
+    harness component is ``harness_spec``, by default a tree of text files; ``live`` replaces the deployment's live
+    objects."""
     dispatcher, _ = _dispatcher(
         tmp_path / "control-state",
         recipe=recipe,
         backend_factory=backends,
+        harness_spec=harness_spec,
+        live=live,
         hold_local_cycles=True,
         components=frozenset({"control"}),
     )
@@ -172,7 +168,9 @@ def test_a_commit_that_fails_after_the_snapshot_is_stored_commits_once_also_afte
     def crash(**arguments):
         raise OSError("control stopped before the record")
 
-    with control(tmp_path, WeightsRecipe(), backends) as scenario:
+    # A deployment that trains weights alone: its snapshots are flat.
+    weights_only = two_trainer_live({WEIGHTS: ComponentJobs(WEIGHTS, tmp_path / "candidates")})
+    with control(tmp_path, WeightsRecipe(), backends, live=weights_only) as scenario:
         commits = scenario.commit_number
         append_commit = scenario.store.append_commit
         # The backend stored the snapshot, and the record did not land.
@@ -195,7 +193,7 @@ def test_a_commit_that_fails_after_the_snapshot_is_stored_commits_once_also_afte
         with pytest.raises(OSError, match="before the record"):
             scenario.commit(stored_commit(scenario, "job-2:1", WEIGHTS))
         monkeypatch.undo()
-    with control(tmp_path, WeightsRecipe(), backends) as restarted:
+    with control(tmp_path, WeightsRecipe(), backends, live=weights_only) as restarted:
         assert restarted.commit_number == commits + 1
         restarted.commit(stored_commit(restarted, "job-2:1", WEIGHTS))
         assert restarted.commit_number == commits + 2
@@ -212,7 +210,7 @@ def test_control_commits_stored_content_by_name_and_reads_none_of_it_to_check_it
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
     backend = backends("agent")
     backend.store_content("job-1:0", checkpoint(tmp_path / "trained", {"AGENTS.md": b"unvetted"}))
-    with control(tmp_path, two_trainer_recipe(harness=checked_harness()), backends) as scenario:
+    with control(tmp_path, two_trainer_recipe(), backends, CHECKED_HARNESS) as scenario:
         commits = scenario.commit_number
         scenario.commit(stored_commit(scenario, "job-1:0", HARNESS), component=HARNESS)
         assert scenario.commit_number == commits + 1
@@ -239,8 +237,7 @@ def test_a_sync_and_an_import_of_the_harness_of_a_composite_bring_no_weight_to_c
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     training = git_backends(tmp_path, "training")("agent")
     weights = os.urandom(1024 * 1024)
-    recipe = two_trainer_recipe(harness=checked_harness())
-    with control(tmp_path, recipe, git_backends(tmp_path, "control")) as scenario:
+    with control(tmp_path, two_trainer_recipe(), git_backends(tmp_path, "control"), CHECKED_HARNESS) as scenario:
         training.store_content("job-1:1", checkpoint(tmp_path / "trained", {MODEL: weights}))
         scenario.commit(stored_commit(scenario, "job-1:1", WEIGHTS), component=WEIGHTS)
         selection = scenario.artifact_selection()

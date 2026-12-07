@@ -14,6 +14,7 @@ export OPD_TEACHER_PATH="${OPD_TEACHER_PATH:?the teacher, the pinned Qwen3-32B d
 export OPD_RUN_DIR="${OPD_RUN_DIR:-$PWD/work}"
 OPD_DATA="${OPD_DATA:-/work/data}"               # prepare.py's output
 OPD_CONFIG="${OPD_CONFIG:-$PWD/serve.yaml}"
+OPD_RECIPE="${OPD_RECIPE:-$PWD/recipe.yaml}"   # the recipe that the campaign's scenario mounts
 OPD_STEPS="${OPD_STEPS:-55}"
 OPD_EVAL_EVERY="${OPD_EVAL_EVERY:-5}"            # evaluate every N updates
 OPD_EVAL_TOKENS="${OPD_EVAL_TOKENS:-30720}"      # the student's 32768-token window less 2048 for the prompt
@@ -54,6 +55,9 @@ for _ in $(seq 1 720); do
   sleep 5
 done
 [ "$ready" = 1 ] || { echo "run.sh: Reef did not become ready; see $OPD_RUN_DIR/reef.log" >&2; exit 1; }
+
+# The campaign's scenario runs the opd recipe.
+python -m reef scenario mount "${REEF_SCENARIO:-opd-math}" "$OPD_RECIPE" --url "http://127.0.0.1:$REEF_PORT"
 
 # The campaign: 64 prompts by four responses per update under the 16384-token training budget, the
 # baseline and every OPD_EVAL_EVERY-th update evaluated on all 30 AIME'24 questions, 16 samples each.

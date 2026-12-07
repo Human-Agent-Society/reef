@@ -2,7 +2,7 @@
 
 This runs four text completions (at most 32 new tokens each), assigns **synthetic** rewards 0, 1, 2, and 3, and waits for one TTTD training commit. It checks the inference → feedback → training → publication mechanism, not model quality. Both serving startup and the smoke use the paid Tinker API.
 
-Four rollouts keep TTTD's adaptive-entropic advantages moderate for these rewards. With only two distinct rewards, its fixed `log(2)` KL target reaches the maximum possible concentration, and the leave-one-out normalization can produce advantages near `1e12`.
+Four rollouts keep TTTD's adaptive-entropic advantages moderate for these rewards. Reef refuses fewer than three rollouts per group. With two different rewards, the fixed `log(2)` KL target has no finite solution. The winner's advantage can approach one trillion.
 
 Use Python 3.12+ on Linux or macOS, Git LFS, and a Tinker account with access to the configured model. From the Reef checkout:
 
@@ -22,10 +22,12 @@ Startup creates the initial Tinker checkpoint and fetches tokenizer files before
 python tutorials/tinker/smoke.py
 ```
 
+The smoke creates its scenario with the TTTD recipe of `recipe.yaml` mounted, as `reef scenario mount` does.
+
 The service owns one training scenario. Run the smoke once per fresh service/state directory; keep that state directory to inspect or resume the resulting snapshot. The randomly named scenario prevents old reports from being reused accidentally, but does not enable concurrent scenarios.
 
 The model name is sent to Tinker; Reef downloads only the tokenizer resources needed by the SDK, not the full model. Select a model available to your account. In a wheel-only installation, supply your own recipe package; this checkout's `recipes.tttd` is not bundled in `reef-infra`.
 
 Each version stores a `tinker-checkpoint.json` manifest in Reef's artifact repository. It points to durable Tinker training (including Adam state) and sampler checkpoints. Keep the artifact/record directories **and** the Tinker checkpoints; local artifact retention does not delete remote checkpoints. Access to the originating Tinker project remains necessary after a restart, an activation, or a train-from.
 
-See [Tinker backend](../../docs/user-guide/tinker.rst) for supported requests, loss adapters, recovery semantics, and current limits. The existing TTTD benchmark `run.sh` configures the Slime GPU stack; this smaller smoke has its own configuration and runner.
+See [Tinker backend](../../docs/user-guide/production.rst#train-with-tinker) for supported requests, loss adapters, recovery semantics, and current limits. The existing TTTD benchmark `run.sh` configures the Slime GPU stack; this smaller smoke has its own configuration and runner.

@@ -11,9 +11,7 @@ from typing import Any, Literal, get_args
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
 from reef.execution.executor.arguments import normalize_native_options
-from reef.storage.data.job_data import JobDataKind
 from reef.train.component import training_component_factory_for
-from reef.train.objectives import RecipeObjectives
 
 #: The ``inference.backend`` that runs no engine: no weights leave the trainer and no request is served.
 NO_INFERENCE_BACKEND = "none"
@@ -50,13 +48,10 @@ class TrainingDeployment(ABC):
     ``requires_local_model`` is whether the host needs the model on disk when
     no local engine serves it. A hosted integration sets False, and deployment
     resolution then keeps the model identifier as written.
-    ``takes_objective_options`` is whether the integration takes the options of the recipe's objective
-    (``recipe.objective``); ``reef serve`` refuses them for one that does not.
     """
 
     requires_local_model: bool = True
     supports_teacher_engine: bool = False
-    takes_objective_options: bool = False
     default_serving: DefaultServing = "engines"
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
@@ -76,21 +71,11 @@ class TrainingDeployment(ABC):
         """
 
     @abstractmethod
-    def component_config(
-        self,
-        settings: Mapping[str, Any],
-        *,
-        default_parameters: Mapping[JobDataKind, Mapping[str, Any]],
-        objectives: Mapping[str, RecipeObjectives],
-    ) -> dict[str, Any]:
+    def component_config(self, settings: Mapping[str, Any]) -> dict[str, Any]:
         """Describe the training component for ``build_training_component``, without constructing it.
 
-        The config's ``type`` is the dotted reference of the component's ``TrainingComponentFactory``.
-
-        ``default_parameters`` is the recipe's ``configured_parameters``, opaque to Reef: a backend that starts its
-        workers with one method reads its own parameters there. ``objectives`` is the recipe's
-        ``WeightTrainingRecipe.objectives``: a backend puts its own entry in the config, so that its component
-        resolves the recipe's objective names. Both are empty when no recipe is selected yet.
+        The config's ``type`` is the dotted reference of the component's ``TrainingComponentFactory``. The config
+        names no algorithm of a recipe: each job's parameters name the algorithm that trains it.
         """
 
     def http_environment(self, settings: Mapping[str, Any]) -> Mapping[str, str]:
@@ -133,18 +118,12 @@ class InProcessTrainingDeployment(TrainingDeployment):
         try:
             factory = training_component_factory_for(self.component_type)
             # Use the component's schema for both CLI and YAML options, without a model.
-            factory.parse_config(self.component_config(settings, default_parameters={}, objectives={}), os.environ)
+            factory.parse_config(self.component_config(settings), os.environ)
         except RuntimeConfigError as exc:
             raise DeployConfigError(str(exc)) from exc
         return ()
 
-    def component_config(
-        self,
-        settings: Mapping[str, Any],
-        *,
-        default_parameters: Mapping[JobDataKind, Mapping[str, Any]],
-        objectives: Mapping[str, RecipeObjectives],
-    ) -> dict[str, Any]:
+    def component_config(self, settings: Mapping[str, Any]) -> dict[str, Any]:
         options = {
             key.replace("-", "_"): value
             for key, value in normalize_native_options(settings["training_backend_options"]).items()

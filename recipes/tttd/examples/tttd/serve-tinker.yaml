@@ -2,7 +2,10 @@
 # Same method settings as serve.yaml (rank-32 LoRA, Adam lr 4e-5, KL 0.1,
 # temperature 1, thinking, 26,000-token completions); only the grid and step
 # count are the reduced integration smoke the recipe page describes.
-# TTTD_STATE_DIR is the absolute root all durable state hangs off.
+# TTTD_STATE_DIR is the absolute root all durable state hangs off. Start it, then mount recipe-tinker.yaml on the
+# task's scenario before run.py:
+#   python -m reef serve -c serve-tinker.yaml
+#   python -m reef scenario mount tttd-erdos-min-overlap recipe-tinker.yaml --token reef-local
 
 reef:
   host: 127.0.0.1
@@ -16,16 +19,6 @@ reef:
 inference:
   model-path: Qwen/Qwen3-8B
   timeout-s: 7200
-recipe:
-  implementation: recipes.tttd.recipe:TTTDRecipe
-  # The step grid. The job stage reads it from here, and so does harness/harbor_agent.py, so the harness and the
-  # stack cannot disagree about the step.
-  samples:
-    groups-per-step: 2
-    rollouts-per-group: 2
-  jobs:
-    # One job is the whole grid, groups-per-step x rollouts-per-group samples: the same value as batch-size.
-    job-samples: 4
 training:
   backend: tinker
   ready-timeout: 1800
@@ -42,7 +35,7 @@ training:
     learning-rate: 0.00004
     kl-coef: 0.1
     # One optimizer step over the whole grid: groups-per-step x rollouts-per-group samples.
-    batch-size: "4"
+    batch-size: "6"
 storage:
   artifact-repository: ${TTTD_STATE_DIR}/artifacts.git
   artifact-work-dir: ${TTTD_STATE_DIR}/artifact-work

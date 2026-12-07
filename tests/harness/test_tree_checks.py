@@ -14,10 +14,8 @@ from reef.harness.tree.checks import directive_shaped
 PI = get_adapter("pi")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TASK_SOURCES = (
-    "tutorials/evolve-your-harness/configs/serve.yaml",
-    "tutorials/evolve-your-harness/configs/serve-native.yaml",
-    "recipes/beta/reefine/examples/configs/deployment.yaml",
-    "recipes/beta/reefine/examples/configs/serve.yaml",
+    "recipes/beta/reefine/examples/configs/recipe-demo.yaml",
+    "recipes/beta/reefine/examples/configs/recipe.yaml",
 )
 
 CREDENTIAL_BODIES = [
@@ -133,5 +131,5 @@ def test_repo_task_prompts_and_topic_prose_pass() -> None:
     corpus = list(BENIGN_BODIES)
     for relative in TASK_SOURCES:
         corpus.extend(task_prompts(yaml.safe_load((REPO_ROOT / relative).read_text(encoding="utf-8"))))
-    assert len(corpus) >= 20
+    assert len(corpus) > len(BENIGN_BODIES)
     assert [text for text in corpus if directive_shaped(text)] == []

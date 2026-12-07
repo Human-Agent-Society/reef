@@ -71,7 +71,7 @@ from tests.smoke.inference_features import (
 from tests.smoke.inference_lifecycle import NoTraining, SeededWeights
 from tests.smoke.inference_recovery import ObservedEngines, ServingLog, ended_checks, first_check, serving_log
 
-from reef.api.inference_service import (
+from reef.api.inference.service import (
     ARTIFACT_HEADER,
     RECORD_HEADER,
     SESSION_KEY_HEADER,
@@ -79,6 +79,7 @@ from reef.api.inference_service import (
     conversation_bucket,
 )
 from reef.artifact import Artifact, InMemoryRepositoryBackend
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.records_types import ROLLOUT_HEADER, SCENARIO_HEADER, AgentRecord
 from reef.core.served_models import ACTIVE, CACHE_SECONDS, ScenarioModel, ScheduledStop, ServedArtifact
@@ -87,6 +88,7 @@ from reef.core.weight_layout import ArtifactFormat
 from reef.inference.checkpoint_slots import CheckpointSlotsRuntime
 from reef.inference.deployment import BUILTIN_ENGINES
 from reef.inference.engine_clients import DeploymentEngineClients
+from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
 from reef.inference.http import InferenceProxyRuntime, ProviderRequestHeaders
 from reef.inference.interfaces import (
     InferenceHandler,
@@ -105,7 +107,6 @@ from reef.inference.remote.config import (
 from reef.inference.remote.runtime import ComponentEngines, serving_engine_config
 from reef.inference.remote.service import HEALTH_TIMEOUT_S, RemoteInferenceBackend, RemoteInferenceService
 from reef.inference.serving import HEALTH_INTERVAL_S, FullWeightServingRuntime
-from reef.inference.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
 from reef.recipe.base import WEIGHTS_COMPONENT, Recipe
 from reef.routing.manifest import (
     DEFAULT_RULE,
@@ -118,8 +119,8 @@ from reef.routing.manifest import (
 )
 from reef.routing.preview import PreviewSettings
 from reef.storage.coordination.store import Coordination
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 PROFILES = ("features", "routing", "recovery", "lifecycle")
 ENGINES = ("sglang", "vllm")
@@ -2602,12 +2603,12 @@ async def public_app(
 
     coordination = memory_coordination()
     dispatcher = Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(directory=phase / "repository"),
         live=live,
         scenario_storage=SQLiteScenarioStorage(phase / "records"),
         coordination=coordination,
         local_artifact_dir=phase / "staged",
+        recipes=FixedRecipe(recipe),
     )
     try:
         app = create_app(dispatcher, tokens=run.credentials.service)
@@ -2666,7 +2667,7 @@ async def qualify_lifecycle(run: Run) -> None:
     (successor_tree / "rules.md").write_text("Harness B.\n", encoding="utf-8")
     harness_recipe = HarnessEvolutionRecipe(
         evolution=EvolutionSettings(state_dir=str(harness_phase / "harness"), binary="/bin/false"),
-        evaluation=EvaluationSettings(policy="none"),
+        evaluation_settings=EvaluationSettings(policy="none"),
         seed=HarnessTree({"rules.md": "Harness A.\n"}),
     )
     # The evaluation policy is none, so the harness training component takes no scorer.
@@ -2885,14 +2886,14 @@ async def qualify_routing(run: Run) -> None:
     # The routed one-process app, its dispatcher and the router's deployment code load only for this profile.
     from reef.api.app import create_app
     from reef.control.dispatcher import build_default_dispatcher
-    from reef.routing.policy import RouterManagementClient, RouterPolicyError, RouterRuntime
-    from reef.routing.renderer import (
+    from reef.routing.managed.policy import RouterManagementClient, RouterPolicyError, RouterRuntime
+    from reef.routing.managed.renderer import (
         MANAGEMENT_TOKEN_ENV,
         SELECTION_TOKEN_ENV,
         router_configuration,
         write_private_document,
     )
-    from reef.routing.settings import RoutingDeploymentSettings
+    from reef.routing.managed.settings import RoutingDeploymentSettings
 
     inputs = run.inputs
     binary = inputs.router_binary

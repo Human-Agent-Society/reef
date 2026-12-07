@@ -31,18 +31,12 @@ from functools import lru_cache
 from http.client import IncompleteRead
 from typing import Any
 
+from reef_client.provider_protocol import fold_stream, provider_headers, stream_events, usage_of
+
 from reef.core.errors import ReefError
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.inference.interfaces import InferenceRuntime
-from reef.inference.provider_protocol import (
-    fold_anthropic_stream,
-    fold_chat_stream,
-    fold_responses_stream,
-    provider_headers,
-    stream_events,
-    usage_of,
-)
 
 #: The API dialects a binding can speak. ``openai`` is Chat Completions,
 #: ``responses`` is OpenAI Responses, and ``anthropic`` is Messages.
@@ -211,7 +205,7 @@ class ModelBinding:
                 selected = provider_model_metadata(self.base_url, self.model, self.api_key)
             except (IncompleteRead, OSError, ValueError):
                 logging.getLogger(__name__).warning(
-                    "Could not read metadata for model %r; configure evolution.model_metadata for Codex", self.model
+                    "Could not read metadata for model %r; configure harness.model_metadata", self.model
                 )
         return replace(self, metadata=selected)
 
@@ -332,13 +326,10 @@ class ModelBinding:
                     result = json.load(response)
                 else:
                     # Read no further than the event that ends the reply: a proxy may keep the connection open.
-                    events = stream_events(response)
-                    if self.api == "anthropic":
-                        result = fold_anthropic_stream(events)
-                    elif self.api == "responses":
-                        result = fold_responses_stream(events)
-                    else:
-                        result = fold_chat_stream(events)
+                    folded = fold_stream(stream_events(response))
+                    if folded is None:
+                        raise ModelBindingError("model endpoint returned a stream without a reply")
+                    result = folded
             # The tokens this call reported, for a wrapper of ``chat`` that never sees the response body.
             object.__setattr__(self, "_last_usage", usage_of(result))
             object.__setattr__(self, "_last_response", result)
@@ -410,6 +401,30 @@ class ModelBinding:
         )
 
 
+def writes_model_metadata(descriptor: AdapterDescriptor) -> bool:
+    """Whether a key or a string value of a template of ``descriptor``'s model binding holds ``{model_metadata}``,
+    the metadata of the bound models by name, as the model catalog of ``codex`` does.
+
+    ``HarnessModels.served`` binds the configured metadata, or reads the provider's ``/models``, only for such an
+    adapter.
+    """
+
+    def holds_placeholder(value: Any) -> bool:
+        if isinstance(value, str):
+            return "{model_metadata}" in value
+        if isinstance(value, Mapping):
+            return any(holds_placeholder(key) or holds_placeholder(item) for key, item in value.items())
+        if isinstance(value, list):
+            return any(holds_placeholder(item) for item in value)
+        return False
+
+    return any(
+        holds_placeholder(template["data"])
+        for templates in descriptor.model_binding.values()
+        for template in templates
+    )
+
+
 def token_limits(env: Mapping[str, str]) -> tuple[int | None, int | None]:
     """The ``(context window, reply budget)`` in tokens that ``env`` sets with ``CONTEXT_WINDOW_ENV`` and
     ``MAX_OUTPUT_TOKENS_ENV``, None for a variable it does not set. ``ValueError`` for a value that is not a positive
@@ -432,7 +447,7 @@ class ModelBindings(Mapping[str, ModelBinding]):
 
     ``served`` is the model under test - the one the Reef server proxies to
     and evaluation tasks run against. The named bindings come from the
-    recipe's ``evolution.models`` section; ``models["teacher"]`` looks one up
+    recipe's ``harness.models`` section; ``models["teacher"]`` looks one up
     and raises :class:`KeyError` naming what is declared when it is missing.
     """
 
@@ -450,7 +465,7 @@ class ModelBindings(Mapping[str, ModelBinding]):
             return self.named[name]
         except KeyError:
             declared = ", ".join(sorted(self.named)) or "none"
-            raise KeyError(f"no model named {name!r}; declared under evolution.models: {declared}") from None
+            raise KeyError(f"no model named {name!r}; declared under harness.models: {declared}") from None
 
     def __iter__(self) -> Iterator[str]:
         yield "served"
@@ -513,4 +528,5 @@ __all__ = [
     "ModelBindingError",
     "ModelBindings",
     "token_limits",
+    "writes_model_metadata",
 ]

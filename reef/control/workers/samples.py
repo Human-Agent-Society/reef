@@ -3,7 +3,8 @@
 ``LocalSampleProducers`` makes the samples of a trainer of a scenario with this process's copy of the scenario. When
 the process runs control, it uses the loaded scenario and then wakes the trainer's worker, which builds the next job
 from the sample store. When control runs in another process, it loads the scenario on demand, and loads it again when
-control changed the scenario's ``record2sample_config``. Control learns of the samples from the samples queue.
+control mounted another recipe on the scenario or changed its ``samples_config``. Control learns of the samples from
+the samples queue.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.execution.workers import ItemFailedError
 from reef.samples.service import ProducedSamples, SampleProducers, Selection
-from reef.train.job_queue import SCENARIO_DELETED_ERROR
+from reef.train.service.worker import SCENARIO_DELETED_ERROR
 
 
 class UndeletedSelection(Selection):
@@ -68,9 +69,9 @@ class LocalSampleProducers(SampleProducers):
         else:
             current = self.registry.get_or_create(scenario, allow_implicit_creation=False)
             if current is not None:
-                stored = self.registry.stored_settings(scenario).record2sample_config
-                if stored != current.record2sample_config:
-                    # Control changed the stages' config after this process loaded the scenario.
+                stored = self.registry.stored_settings(scenario)
+                if (stored.recipe, stored.samples_config) != (current.recipe_setting, current.samples_config):
+                    # Control mounted another recipe, or changed the samples config, after this process loaded it.
                     current = self.registry.reload(scenario)
         if current is None:
             # Control asks again when the scenario loads; a scenario that does not exist has no samples.

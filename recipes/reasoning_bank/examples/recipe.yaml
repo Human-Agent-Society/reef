@@ -1,0 +1,26 @@
+# The ReasoningBank recipe of serve.yaml beside this file. Once Reef serves, mount it on the scenario of the pi
+# clients:
+#
+#   reef scenario mount reasoning-bank recipes/reasoning_bank/examples/recipe.yaml
+#
+# To learn from more runs in one step, set recipe.jobs.job-samples. When the clients report a score for each run
+# (POST /reef/report), name the stage of reported runs:
+#
+#   pipeline:
+#     samples:
+#       module: reef.samples.reports:ReportSamples
+#
+# Each trace is then a scored run, and its score decides the outcome instead of the judge.
+
+recipe:
+  implementation: recipes.reasoning_bank.recipe:ReasoningBankRecipe
+  config:
+    evolution:
+      method:
+        config:
+          # The served model judges and extracts, as in the paper. To use another model, declare it under
+          # harness.models of serve.yaml (url, model, api_key_env) and give its name here.
+          judge_model: served
+          extract_model: served
+          max_items_per_trace: 3
+          max_items: 50

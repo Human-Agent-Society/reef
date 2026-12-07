@@ -1,0 +1,13 @@
+# The tttd recipe of serve.yaml beside this file. run.sh mounts it on the task's scenario, tttd-<task>, once Reef
+# serves:
+#   reef scenario mount tttd-erdos-min-overlap recipes/tttd/examples/tttd/recipe.yaml --token reef-local
+recipe:
+  implementation: recipes.tttd.recipe:TTTDRecipe
+  # The step grid. The job stage reads it from here, and so does harness/harbor_agent.py, so the harness and the
+  # stack cannot disagree about the step. serve.yaml's global-batch-size is its product.
+  samples:
+    groups-per-step: 8
+    rollouts-per-group: 64
+  jobs:
+    # One job is the whole grid, groups-per-step x rollouts-per-group samples: the same value as global-batch-size.
+    job-samples: 512

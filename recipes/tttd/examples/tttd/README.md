@@ -1,45 +1,116 @@
 # TTT-Discover on Reef
 
-This example implements the harness side of
-[Learning to Discover at Test Time](https://arxiv.org/abs/2601.16175). Its
-code is intentionally split so the Reef integration is visible and removable:
+This example runs [Learning to Discover at Test Time](https://arxiv.org/abs/2601.16175) on Reef with the
+[TTT-Discover recipe](../../README.md). A PUCT search makes many programs for one problem. Reef trains the model on
+their scores after each search step, and the next step samples from the new weights. The page also gives the
+paper fidelity and the reproduction results.
 
-The [TTT-Discover recipe README](../../README.md) gives the recipe's report
-contract and configuration. This
-README records the example's implementation details, paper fidelity, and completed
-reproduction results.
+- **You will:** run one search and training step of Erdős minimum overlap on the paper grid: 8 groups of 64 rollouts
+  with Qwen3-8B, thinking on, then one LoRA update.
+- **You need:** four GPUs (two train, two serve) with the Slime GPU environment of
+  [Evolve your model](../../../../docs/user-guide/evolve-your-model.rst), Docker, and at least 256 GiB of host
+  memory. Or a Tinker account instead of the GPUs.
 
-```text
-harbor/               self-contained reef-eval/Harbor task definitions
-  erdos_min_overlap/
-  circle_packing_26/
-  circle_packing_32/
-    task.toml            metadata, timeouts, resource limits
-    instruction.md       exact task prompt shown to the model
-    environment/         container, judge service, canonical verifier
-    tests/test.sh        asks the judge for the final result, writes reward
-harness/              agent harness (PUCT search + Reef adapter)
-  search.py             Scorer callable + PUCT archive + search algorithm
-  scorer.py             JudgeScorer (HTTP) + ProgramScorer (direct sandbox)
-  sandbox.py             isolated subprocess execution for generated programs
-  agent.py              ReefTTTDiscoverHarness rollout/report adapter
-  run_controller.py     training barrier + paired PUCT resume state
-  harbor_agent.py       Harbor BaseAgent (imports harbor package)
-serve.yaml            Reef + Ray + Slime/Megatron + SGLang stack config
-serve-tinker.yaml     the same method on Tinker's hosted LoRA training, no local GPU
-run.py                one reef-eval rollout owning the complete TTT trajectory
-run.sh                starts the reef training stack, then runs run.py
-pyproject.toml        makes the harness importable
-results/              formal result data, generated programs, and plots
+## Setup (once)
+
+```bash
+git submodule update --init third_party/reef-client
+pip install -e ./third_party/reef-client
+pip install -e .
 ```
 
-## The ordinary harness
+## Run
 
-`TTTDiscoverHarness` accepts the model call that an ordinary harness already
-has. Evaluation stays local:
+```bash
+./run.sh
+```
+
+`run.sh` starts Reef, and after Reef answers, mounts `recipe.yaml` on the task's scenario
+(`reef scenario mount tttd-<task> recipe.yaml`). It then runs `run.py`, which prints `rollout reward: ...` when the
+step is committed. Nothing has to be exported first except `TTTD_TASK`: the other files write out the values they use.
+
+- **GPUs.** `run.sh` sets the local GPU pool to `CUDA_VISIBLE_DEVICES=0,1,2,3` by default; set it at launch to use
+  other GPUs. `training.config.num_gpus` sets the actor's GPUs and `inference.num-gpus` the engines'. Training and
+  serving never share a GPU.
+- **Ray.** Reef starts and stops the Ray runtime: you need no `ray start` and no fixed Ray port. To use an existing
+  cluster, set `RAY_ADDRESS`. Its nodes then control GPU visibility, and Reef leaves it running on exit.
+- **Memory.** With less than 256 GiB of host memory for the 8 × 64 grid, reduce the evaluator concurrency, or the
+  run can stall or stop.
+
+### Another problem, or a smaller grid
+
+`harbor/circle_packing_26` and `harbor/circle_packing_32` are bundled as well. `TTTD_TASK` selects one:
+
+```bash
+TTTD_TASK=circle_packing_26 ./run.sh
+```
+
+`run.sh` gives each task its own scenario and `work/<task>/` state directory, and sizes the memory limits for it. The
+packing tasks need a longer context (`32768`) on the same GPUs, so they get a smaller token budget per GPU.
+
+The step grid has one source: `groups-per-step` and `rollouts-per-group` under `recipe.samples` in `recipe.yaml`.
+`harness/harbor_agent.py` reads them as `GROUPS_PER_STEP` and `ROLLOUTS_PER_GROUP`, so the harness sends exactly
+the coordinates that Reef waits for. Slime's `--global-batch-size` in `serve.yaml` must equal their product.
+
+A one-step plumbing smoke sets the grid to 2 x 3, and `enable_thinking: false` in the stack's `training.config`, so
+that a short completion is not spent in the reasoning channel before it writes a program. Give the training
+component the same value, so that it renders each rollout as the engine served it:
+
+- on Slime, `apply-chat-template-kwargs: '{"enable_thinking": false}'` in `training.options`;
+- on Tinker, `chat_template_kwargs: {enable_thinking: false}`.
+
+> **Note:** Reef requires at least three rollouts per group. With two different scores, the winner's advantage can
+> approach one trillion. Three rollouts test the path but do not train well: a step that must mean something needs
+> several per group.
+
+### Train on Tinker
+
+`serve-tinker.yaml` runs the same method with Tinker, which trains and samples the model remotely (see the
+[Tinker guide](../../../../docs/user-guide/production.rst#train-with-tinker)). It needs no GPU, Ray, or model download
+on this machine. It keeps the paper's LoRA, Adam, KL and sampling settings, with the reduced 2 x 3 grid for one step.
+
+1. Export `TINKER_API_KEY` and `TTTD_STATE_DIR`, and set `TTTD_STACK=serve-tinker.yaml` for the harness.
+2. Start `python -m reef serve -c serve-tinker.yaml`.
+3. Mount `recipe-tinker.yaml` on the task's scenario.
+4. Run `run.py` as `run.sh` does.
+
+Raise `rollouts-per-group` before you read the update. Tinker's `batch-size` is the rollouts in one
+optimizer step. It must not be more than the rollouts of the grid; equal to the grid, it trains one step per grid.
+
+### Restart and resume
+
+`work/erdos_min_overlap/` holds this problem's checkpoints, artifacts, scenario records, and PUCT state. A second
+problem needs its own directory, so the two cannot mix.
+
+`work/erdos_min_overlap/tttd-search-state.json` records a pending archive right after a search step. It marks the
+archive committed only after Reef's durable training transaction advances the scenario and serves a new artifact.
+
+- A restart with the same scenario, task instruction, and sampling settings resumes that paired state.
+- A missing or mismatched step fails: PUCT does not restart silently against a later model checkpoint.
+- Reef's scenario step is the check. When a correctly restored step serves another artifact (for example, after an
+  operator activated one), the controller records that artifact.
+- The controller refuses a state file of an older format. Start a fresh scenario.
+
+Use a fresh scenario for each discovery problem: TTT-Discover fine-tunes on one test problem; it does not learn a
+general task policy.
+
+### Add a problem
+
+Create a sibling under `harbor/` and write a `score.py` with a `grade(artifact)` function. Add the task to the
+`TTTD_TASK` cases of `run.sh`, which set its sequence length and token budgets, and select it with `TTTD_TASK`. The
+harness scores every generated solution with a POST to the task's judge, so no task-specific imports enter the
+shared harness.
+
+## How it works
+
+The code is split so that the Reef integration is visible and can be removed.
+
+### The ordinary harness
+
+`TTTDiscoverHarness` accepts the model call that an ordinary harness already has. Evaluation stays local:
 
 ```python
-from recipes.tttd.examples.tttd import TTTDiscoverHarness
+from recipes.tttd.examples.tttd.harness.search import TTTDiscoverHarness
 
 harness = TTTDiscoverHarness(call_model, MyProblem(), "task instruction", model="my-model")
 best = harness.run(steps=50)
@@ -52,16 +123,15 @@ response = self.generate(self._request_payload(parent))
 return self._evaluate_response(parent, response)
 ```
 
-There is no report hook, transport protocol, receipt wrapper, or other
-Reef-shaped abstraction in the ordinary harness.
+The ordinary harness has no report hook, transport protocol, receipt wrapper, or other Reef-shaped abstraction.
 
-## The changes needed for Reef
+### The changes needed for Reef
 
-Use the concrete Reef harness instead:
+Use the Reef harness instead:
 
 ```python
 from reef_client import ReefClient
-from recipes.tttd.examples.tttd import ReefTTTDiscoverHarness
+from recipes.tttd.examples.tttd.harness.agent import ReefTTTDiscoverHarness
 
 harness = ReefTTTDiscoverHarness(
     ReefClient("http://reef-host:8900", token="secret"),
@@ -74,21 +144,15 @@ harness = ReefTTTDiscoverHarness(
 best = harness.run(steps=50)
 ```
 
-`ReefTTTDiscoverHarness` reuses the request construction, evaluation, archive,
-and PUCT mechanics. Its overridden `_rollout` method contains the four actual
-integration changes in one place:
+`ReefTTTDiscoverHarness` reuses the request construction, evaluation, archive, and PUCT mechanics. Its `_rollout`
+method holds the four integration changes in one place:
 
-1. Send inference through a scenario-scoped Reef endpoint. An optional
-   `artifact_id` selects an artifact the scenario already serves. Omit it to use
-   the active artifact.
-2. Retain the returned `agent_record_id` as the generation receipt.
-3. After the existing evaluator computes a reward, send a Reef report that
-   references that exact inference receipt.
-4. Include the rollout group's `comparison_set` so the record-to-sample stage of the scenario can
-   construct grouped training data.
-
-The ordinary harness and problem do not import `ReefClient`, know the scenario
-name, retain inference IDs, or construct Reef report payloads.
+1. Send inference through a scenario-scoped Reef endpoint. An optional `artifact_id` selects an artifact that the
+   scenario already serves. Omit it to use the active artifact.
+2. Keep the returned `agent_record_id` as the receipt of the generation.
+3. After the evaluator computes a reward, send a Reef report that references that exact receipt.
+4. Include the rollout group's `comparison_set`, so that the samples class of the scenario can build grouped
+   training data.
 
 The runtime flow is:
 
@@ -109,7 +173,7 @@ PUCT chooses G parents
   -> the post-step PUCT archive is atomically paired with that committed artifact
 ```
 
-## Included paper problems
+### The included problems
 
 `harbor/erdos_min_overlap/environment/score.py` adapts the
 [official Erdős minimum-overlap environment](https://github.com/test-time-training/discover/tree/main/examples/erdos_min_overlap),
@@ -120,117 +184,26 @@ one of the paper's mathematics tasks. It keeps the same:
 - full-correlation calculation of the upper bound `C₅`;
 - continuous reward `1 / (1e-8 + C₅)`.
 
-As in the reference implementation, the model writes a Python search program
-whose `run()` function returns `(h_values, c5_bound, n_points)`. The program is
-run in a subprocess with a wall-clock timeout, CPU/thread limits, network
-access governed by the deployment, and an isolated temporary working
-directory. The task prompt, seed construction, program contract, normalization
-semantics, verifier, continuous reward, and PUCT search value are ported from
+As in the reference implementation, the model writes a Python search program whose `run()` function returns
+`(h_values, c5_bound, n_points)`. The program runs in a subprocess with a wall-clock timeout, CPU and thread limits,
+network access set by the deployment, and an isolated temporary working directory.
+
+The task prompt, seed construction, program contract, normalization semantics, verifier, continuous reward, and PUCT search value are
+ported from
 [`test-time-training/discover@6c40e82`](https://github.com/test-time-training/discover/tree/6c40e82dab9d5de7416ac873ad5cd3106084aaed).
 
-Acknowledgement: this task is adapted from the MIT-licensed TTT-Discover
-implementation by Mert Yuksekgonul and collaborators. Full attribution and
-license terms are included below.
+Acknowledgement: this task is adapted from the MIT-licensed TTT-Discover implementation by Mert Yuksekgonul and
+collaborators. [Attribution and license](#attribution-and-license) gives the full terms.
 
-`harbor/circle_packing_26/` and `harbor/circle_packing_32/` adapt the two
-circle-packing tasks from the same paper. In each task, the model writes
-`run_packing()`, which returns circle centers, radii, and a reported sum. The
-judge independently requires the selected number of circles, checks square
-boundaries and pairwise non-overlap, rejects non-finite values, and computes
-the reward directly as `sum(radii)`. The reported sum is never trusted. Both
-task prompts preserve their corresponding initial TTT-Discover prompt byte for
-byte.
+`harbor/circle_packing_26/` and `harbor/circle_packing_32/` adapt the two circle-packing tasks of the same paper.
+The model writes `run_packing()`, which returns circle centers, radii, and a reported sum. The judge never trusts the
+reported sum:
 
-## Setup (once)
+- it requires the selected number of circles;
+- it checks the square boundaries and pairwise non-overlap, and rejects non-finite values;
+- it computes the reward directly as `sum(radii)`.
 
-```bash
-git submodule update --init third_party/reef-client
-pip install -e ./third_party/reef-client
-pip install -e .
-```
-
-```bash
-./run.sh
-```
-
-That runs `harbor/erdos_min_overlap` on the paper grid: 8 groups of 64
-rollouts, one optimizer step, thinking enabled, four GPUs (two train, two
-serve). Nothing has to be
-exported first except `TTTD_TASK` — `run.py`, `harness/harbor_agent.py`, and
-`serve.yaml` each write out the values they use.
-
-Reef starts and stops the shared Ray runtime automatically; no `ray start`
-or fixed Ray port is needed. `run.sh` defaults the local cluster's GPU pool to
-`CUDA_VISIBLE_DEVICES=0,1,2,3`; override it at launch to choose different GPUs.
-`training.config.num_gpus` sets the actor's GPUs and `inference.num-gpus` the
-engines'; training and serving never share a GPU. To use an existing cluster,
-set `RAY_ADDRESS`; its nodes control GPU visibility and Reef leaves it running
-on exit.
-
-We recommend allocating at least 256 GiB of host memory to the reference
-8 × 64 setup. With less memory, reduce evaluator concurrency or request a
-larger allocation to avoid stalls or termination.
-
-### Another problem, or a smaller grid
-
-`harbor/circle_packing_26` and `harbor/circle_packing_32` are bundled as well.
-`TTTD_TASK` selects one:
-
-```bash
-TTTD_TASK=circle_packing_26 ./run.sh
-```
-
-`run.sh` gives each task its own scenario and `work/<task>/` state directory,
-and sizes the memory limits for it — the packing tasks need a longer context
-(`32768`) on the same GPUs, so they get a smaller per-GPU token budget.
-
-The step grid has one source: `groups-per-step` and `rollouts-per-group` under
-`recipe.samples` in `serve.yaml`. `harness/harbor_agent.py`
-reads them as `GROUPS_PER_STEP` and `ROLLOUTS_PER_GROUP`, so the harness sends
-exactly the coordinates that Reef waits for. Slime's `--global-batch-size` in
-`serve.yaml` must equal their product. A one-step plumbing smoke sets the grid
-to 2 x 2 and
-`enable_thinking: false` in the stack's `training.config`, so a short completion
-is not spent entirely in the reasoning channel before it emits a program.
-Give the training component the same value, so that it renders each rollout as
-the engine served it: `apply-chat-template-kwargs: '{"enable_thinking": false}'`
-in `training.options` on Slime, or `chat_template_kwargs: {enable_thinking: false}`
-on Tinker. Two
-rollouts per group are enough to exercise the path but not to train: TTTD's
-leave-one-out entropic advantages degenerate with one rewarded and one
-unrewarded rollout, so a step that should mean something needs several per group.
-
-`serve-tinker.yaml` runs the same method with Tinker training and sampling
-the model remotely (see the [Tinker guide](../../../../docs/user-guide/tinker.rst)):
-no GPU, Ray, or model download on this machine, the paper's LoRA, Adam, KL and
-sampling settings, and the reduced 2 x 2 grid for one step. Point the harness at
-it with `TTTD_STACK=serve-tinker.yaml`, export `TINKER_API_KEY` and
-`TTTD_STATE_DIR`, start `python -m reef serve -c serve-tinker.yaml` and run
-`run.py` as `run.sh` does. Raise `rollouts-per-group` before reading anything
-into the update. Tinker's `batch-size` is the rollouts in one optimizer step.
-It must not exceed the grid's rollouts; equal to the grid, it trains one step
-per grid.
-
-`work/erdos_min_overlap/` holds this problem's checkpoints, artifacts,
-scenario records, and PUCT state; a second problem needs its own directory so
-the two cannot mix. `work/erdos_min_overlap/tttd-search-state.json` records a
-pending archive immediately after a search step and marks it committed only
-after Reef's durable training transaction advances the scenario and serves
-a new artifact.
-Restarting with the same scenario, task instruction, and sampling settings
-resumes that paired state; a missing or mismatched step fails closed instead
-of silently restarting PUCT against a later model checkpoint. Reef's scenario
-step is the check: when a correctly restored step serves another artifact, for
-example after an operator activated one, the controller records that artifact.
-The controller refuses a state file of an older format; start a fresh scenario.
-
-Use a fresh scenario for each discovery problem: TTT-Discover fine-tunes on one
-test problem rather than learning a general task policy.
-
-To add another problem, create a sibling under `harbor/`, write a `score.py`
-with a `grade(artifact)` function, and point the values in the table above at
-it. The harness scores every generated solution by POSTing it to the task's
-judge, so no task-specific imports enter the shared harness.
+Both task prompts keep the initial TTT-Discover prompt of their task byte for byte.
 
 ## Paper fidelity and training ownership
 
@@ -259,32 +232,26 @@ The integration reproduces:
   frozen in both runtimes. Reef synchronizes the serving-native `lora_A` and
   `lora_B` adapter tensors to SGLang.
 
-The deployment selects Reef's token-native SGLang chat backend. The public
-harness route remains `/v1/chat/completions`; inside the inference backend,
-Reef renders the prompt once and calls SGLang `/generate`. Serving records no
-tokens or log-probabilities: the training component renders each rollout with
-the model's chat template, and the actor computes the old-policy
-log-probabilities with the weights of the step's start. The stage is
-on-policy, so these are the weights that sampled the grid. Slime refuses
-`--use-rollout-logprobs`. Reef routes every request to the scenario's own
-adapter revision; the harness never selects one and the
-backend never injects a fallback.
+The deployment uses Reef's token-native SGLang chat backend. The harness route stays `/v1/chat/completions`; inside
+the inference backend, Reef renders the prompt once and calls SGLang `/generate`.
 
-New Slime configs should use the
-`recipes.tttd.slime.objective.*` custom-function paths.
-The former `reef_adapters.tttd.*` paths
-were removed; existing deployment configs must migrate to the backend-owned
-module path.
+- Serving records no tokens or log-probabilities. The training component renders each rollout with the model's chat
+  template.
+- The actor computes the old-policy log-probabilities with the weights at the start of the step. The stage is
+  on-policy, so these are the weights that sampled the grid. Slime refuses `--use-rollout-logprobs`.
+- Reef routes every request to the scenario's own adapter revision. The harness never selects one, and the backend
+  never adds a fallback.
+- Slime configs name the worker functions by the `recipes.tttd.slime.worker.*` paths. The `reef_adapters.tttd.*`
+  paths no longer exist.
 
 ## Earlier Erdős 50-step experiment
 
-We ran a result-level reproduction of the Qwen3-8B Erdős experiment from
-[Learning to Discover at Test Time](https://test-time-training.github.io/discover.pdf).
-The run used 50 optimizer steps, Qwen3-8B thinking, the two-phase completion
-policy, a 26,000-token phase-one budget, the grouped entropic objective,
-rank-32 LoRA, and the paper's Adam learning rate. It used eight groups of 32
-rollouts on one four-B200 node. The paper's experiment used 64 rollouts per
-group, so this run used half of its rollout budget.
+We ran a result-level reproduction of the Qwen3-8B Erdős experiment from [Learning to Discover at Test
+Time](https://test-time-training.github.io/discover.pdf).
+
+The run used 50 optimizer steps, Qwen3-8B thinking, the two-phase completion policy, a 26,000-token phase-one budget,
+the grouped entropic objective, rank-32 LoRA, and the paper's Adam learning rate. It used eight groups of 32 rollouts
+on one four-B200 node. The paper's experiment used 64 rollouts per group, so this run used half of its rollout budget.
 
 ### Setup
 
@@ -364,12 +331,12 @@ and pairwise non-overlap.
 
 ![Verified circle-packing configurations](results/formal-8x64-v3-packing/packing_configurations.png)
 
-W&B recorded 50 committed rows for each packing task. The mean rollout reward
-reached its maximum at step 18 for Packing 26 and step 17 for Packing 32. The
-best archived Packing 26 result was found at iteration 13. Packing 32 reached
-`2.9395727712072386` at iteration 18 and its final value at iteration 24. The
-last change was about `2.5e-13`. Sampled-policy KL increased from about `0.0006`
-at step 20 to `0.0491` for Packing 26 and `0.0430` for Packing 32 at step 50.
+W&B recorded 50 committed rows for each packing task. The mean rollout reward reached its maximum at step 18 for
+Packing 26 and step 17 for Packing 32. The best archived Packing 26 result was found at iteration 13.
+
+Packing 32 reached `2.9395727712072386` at iteration 18 and its final value at iteration 24. The last change was about
+`2.5e-13`. Sampled-policy KL increased from about `0.0006` at step 20 to `0.0491` for Packing 26 and `0.0430` for
+Packing 32 at step 50.
 
 ![W&B metrics from the two packing runs](results/formal-8x64-v3-packing/wandb_training_metrics.png)
 
@@ -381,6 +348,34 @@ packing runs and are not present in their stored W&B history.
 The [circle-packing overview](results/formal-8x64-v3-packing/README.md) contains
 the combined W&B history, verified configurations, generated programs,
 milestone summaries, and records of how the results were produced.
+
+## Files
+
+```text
+harbor/               self-contained reef-eval/Harbor task definitions
+  erdos_min_overlap/
+  circle_packing_26/
+  circle_packing_32/
+    task.toml            metadata, timeouts, resource limits
+    instruction.md       exact task prompt shown to the model
+    environment/         container, judge service, canonical verifier
+    tests/test.sh        asks the judge for the final result, writes reward
+harness/              agent harness (PUCT search + Reef adapter)
+  search.py             Scorer callable + PUCT archive + search algorithm
+  scorer.py             JudgeScorer (HTTP) + ProgramScorer (direct sandbox)
+  sandbox.py             isolated subprocess execution for generated programs
+  agent.py              ReefTTTDiscoverHarness rollout/report adapter
+  run_controller.py     training barrier + paired PUCT resume state
+  harbor_agent.py       Harbor BaseAgent (imports harbor package)
+serve.yaml            Reef + Ray + Slime/Megatron + SGLang stack config
+recipe.yaml           its tttd recipe and step grid, which run.sh mounts on the task's scenario
+serve-tinker.yaml     the same method on Tinker's hosted LoRA training, no local GPU
+recipe-tinker.yaml    its tttd recipe, with the reduced grid
+run.py                one reef-eval rollout owning the complete TTT trajectory
+run.sh                starts the reef training stack, then runs run.py
+pyproject.toml        makes the harness importable
+results/              formal result data, generated programs, and plots
+```
 
 ## Attribution and license
 

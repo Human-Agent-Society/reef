@@ -5,14 +5,14 @@
 # critic's value head train, and the rollout engine serves the adapter. The
 # architecture flags are Slime's reference set for the Qwen3.5 hybrid
 # (scripts/models/qwen3.5-27B.sh; sizes come from the HF config) and the
-# objective settings are the SAO example's, with the learning rates raised
+# algorithm settings are the SAO example's, with the learning rates raised
 # for adapters. A rollout is one agent turn of the benchmark's bash agent; a
 # finished week's turns are reported together with the week's credit: its
 # change in company value (cash plus the subscription run-rate over the weeks
 # left) and the discounted changes of the weeks after it, scaled against the
 # weeks before (harness/report.py). A global batch size of 8 trains about a week of decision turns per step
 # (the SAO example trains one rollout per step; the paper trains 128), and
-# recipe.samples.max-artifact-lag admits the turns of a week that earlier steps have aged.
+# recipe.yaml's recipe.algorithm.max-artifact-lag admits the turns of a week that earlier steps have aged.
 #
 # Context: a CEO-Bench week is one conversation whose tool outputs accumulate
 # until the agent calls next-week, and the agent reads the benchmark's docs
@@ -34,7 +34,8 @@
 # checkpoints every eighth commit, and a step trains 8 decision turns (the
 # harness reports only the turns that changed the company, a few per week),
 # so training keeps pace with the game (about a week of play per step). Paths are the
-# container's; run.sh mounts the model directory and the run directory.
+# container's; run.sh mounts the model directory and the run directory. Once the stack is healthy, run.sh mounts
+# recipe.yaml, the SAO recipe, on the rollout's scenario (reef scenario mount <scenario> recipe.yaml).
 
 reef:
   ready-timeout: 3600
@@ -57,7 +58,7 @@ inference:
     mem-fraction-static: "0.5"
     disable-prefill-cuda-graph: true
     cuda-graph-max-bs-decode: "128"
-  handler-factory: reef.inference.sglang.chat:SGLangInferenceHandler
+  handler-factory: reef.inference.engines.sglang.chat:SGLangInferenceHandler
   handler-config:
     tool_call_parser: qwen3_coder
     # The bash agent pins temperature 1.0 and the completion budget on every
@@ -66,16 +67,6 @@ inference:
       top_p: 0.95
       top_k: 20
       max_new_tokens: 16384
-recipe:
-  implementation: recipes.sao.recipe:SAORecipe
-  samples:
-    max-artifact-lag: 64
-  jobs:
-    # The fewest samples of one job: one optimizer step of Slime's global batch.
-    job-samples: ${training.config.global_batch_size}
-  objective:
-    length-adaptive-lambda: true
-    lambda-alpha: "1.5"
 training:
   backend: slime
   ready-timeout: 900
@@ -90,7 +81,7 @@ training:
       min_free_space_fraction: 0.10
       policy: latest
     global_batch_size: 8
-  # SAO objective as slime flags: --use-critic creates the value-model group;
+  # SAO algorithm as slime flags: --use-critic creates the value-model group;
   # the algorithm spec sets the skip-observation GAE and hard-masked DIS hook
   # paths. Value-model settings are the paper's (critic lr 5e-6 against the
   # 1e-6 policy lr) except the critic-only warm-up, two commits here.

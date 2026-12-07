@@ -47,11 +47,12 @@ from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 
 from reef.artifact.artifact import Artifact
-from reef.artifact.components import FileTree, TextFileTree
+from reef.artifact.components import ArtifactLayout, FileTree, TextFileTree
+from reef.artifact.files import ArtifactFiles
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.adapters.parts import Format, TreeLayout
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree import HarnessTree, render_tree, validate_tree
 
 #: The component name of a harness evolution recipe's harness.
 HARNESS_COMPONENT = "harness"
@@ -59,19 +60,40 @@ HARNESS_COMPONENT = "harness"
 TOKEN_PLACEHOLDER = "REEF_TOKEN_PLACEHOLDER"
 
 
+@dataclass(frozen=True)
+class HarnessLayout(ArtifactLayout):
+    """The layout of a harness artifact for the adapter ``descriptor``, which an import must meet (RFC #980).
+
+    A directory meets it when its files, read as UTF-8 text, form a
+    ``HarnessTree`` that passes ``validate_tree`` for ``descriptor``: the
+    files a snapshot of the harness component stores.
+    Purpose: the harness facts declare it on the harness component (``HarnessFacts.component_spec``); the
+    committer checks an imported harness with it.
+    """
+
+    descriptor: AdapterDescriptor
+
+    def check(self, files: ArtifactFiles) -> None:
+        tree = HarnessTree({relative: files.read_bytes(relative).decode("utf-8") for relative in files.paths()})
+        validation = validate_tree(tree, self.descriptor)
+        if not validation.passed:
+            raise ValueError(f"the harness tree fails validation: {validation.message()}")
+
+
+@dataclass(frozen=True)
 class HarnessFiles(FileTree):
     """A snapshot's files as the adapter's binary reads them: its source tree rendered without a model binding.
 
-    A snapshot stores the source tree; the client gets the adapter's files,
-    and binds its own model endpoint.
+    Values: ``descriptor`` is the adapter whose files the tree renders. Two values with equal descriptors are equal,
+    so two loads of a recipe declare equal components.
+    Purpose: a harness recipe declares it as the files of its component; a client pulls them. A snapshot stores
+    the source tree; the client gets the adapter's files, and binds its own model endpoint.
     """
 
-    def __init__(self, descriptor: AdapterDescriptor) -> None:
-        self.descriptor = descriptor
-        self.source = TextFileTree()
+    descriptor: AdapterDescriptor
 
     def read_files(self, artifact: Artifact) -> Mapping[str, str] | None:
-        files = self.source.read_files(artifact)
+        files = TextFileTree().read_files(artifact)
         if files is None:
             return None
         return render_tree(HarnessTree(files), self.descriptor)
@@ -265,6 +287,7 @@ __all__ = [
     "HARNESS_COMPONENT",
     "TOKEN_PLACEHOLDER",
     "HarnessFiles",
+    "HarnessLayout",
     "ImportedTree",
     "LayerInstall",
     "TreeMerge",

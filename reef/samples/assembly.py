@@ -8,7 +8,6 @@ is the shared assembly that those recipes use in ``make_sample``.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,33 +15,16 @@ from reef.core.config import config_option
 from reef.core.job_data import TrajectorySample
 from reef.core.plugins import PluginSettings
 from reef.core.records_types import AgentRecord
-from reef.core.trajectories import make_trajectory
-from reef.samples.reports import ReportContext
+from reef.core.trajectory.atif import make_trajectory
+from reef.samples.reports import ReportContext, reported_task
 from reef.samples.samples import make_multi_turn_policy_trajectory, make_policy_trajectory
 
 logger = logging.getLogger(__name__)
 
 
-def reported_task(metadata: object) -> dict[str, Any] | None:
-    """The task a report names, so a recipe can group samples by task; None when the report names none.
-
-    ``metadata.task`` is a mapping with at least a ``name`` (the rollout runner also sends ``path`` and
-    ``digest``); a Harbor report from the shipped harness names the task as ``metadata.harbor.task_name``.
-    """
-    if not isinstance(metadata, Mapping):
-        return None
-    task = metadata.get("task")
-    if isinstance(task, Mapping) and isinstance(task.get("name"), str) and task["name"]:
-        return dict(task)
-    harbor = metadata.get("harbor")
-    if isinstance(harbor, Mapping) and isinstance(harbor.get("task_name"), str) and harbor["task_name"]:
-        return {"name": harbor["task_name"]}
-    return None
-
-
 @dataclass(frozen=True)
 class SampleAssemblySettings(PluginSettings):
-    """The sample-assembly keys of a record-to-sample stage's config. A stage's settings extend this class.
+    """The sample-assembly keys of a samples class's config. A stage's settings extend this class.
 
     Values: ``realign_threshold`` and ``scaffold_tolerance`` are non-negative; the constructor refuses other values.
     Purpose: a stage that builds policy samples parses it and gives it to ``SampleAssembly``.

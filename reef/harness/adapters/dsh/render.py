@@ -38,16 +38,15 @@ from typing import Any, ClassVar
 import yaml
 
 from reef.harness.adapters.common.frontmatter import skill_frontmatter
-from reef.harness.adapters.descriptor import AdapterRenderer
-from reef.harness.tree.render import RenderError
+from reef.harness.adapters.descriptor import AdapterRenderer, RenderError
 
 #: Each profile's patch layer and the directory its inserts name an extension under, relative to the profile.
 PROFILE_PATCHES = {
     "dsh/profiles/headless/cordis.patch.yml": "./extensions/",
     "dsh/profiles/web/cordis.patch.yml": "../headless/extensions/",
 }
-_EXTENSIONS = "dsh/profiles/headless/extensions/"
-_JS = "!!js "
+EXTENSIONS_DIR = "dsh/profiles/headless/extensions/"
+JS_TAG_PREFIX = "!!js "
 #: dsh lists a skill only under a name of lowercase letters and digits, in words joined by single hyphens.
 SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 #: The invocation keys a command's own frontmatter loses: a command is user invocable by leaving the first out, and
@@ -69,11 +68,11 @@ YAML_1_2_RESOLVERS = (
 )
 
 
-class _Js(str):
+class JsExpression(str):
     """A js expression scalar, dumped with the ``!!js`` tag."""
 
 
-class _Dumper(yaml.SafeDumper):
+class PatchDumper(yaml.SafeDumper):
     pass
 
 
@@ -104,32 +103,34 @@ class FrontmatterLoader(yaml.SafeLoader):
         return int(value)
 
 
-_Dumper.add_representer(_Js, lambda dumper, value: dumper.represent_scalar("tag:yaml.org,2002:js", str(value)))
+PatchDumper.add_representer(
+    JsExpression, lambda dumper, value: dumper.represent_scalar("tag:yaml.org,2002:js", str(value))
+)
 FrontmatterLoader.add_constructor("tag:yaml.org,2002:int", FrontmatterLoader.construct_yaml_int)
 for resolver_tag, resolver_pattern, first_characters in YAML_1_2_RESOLVERS:
     FrontmatterLoader.add_implicit_resolver(resolver_tag, re.compile(resolver_pattern), first_characters)
     # The dumper keeps YAML 1.1's patterns and adds these, so it quotes a string either version reads as another type.
-    _Dumper.add_implicit_resolver(resolver_tag, re.compile(resolver_pattern), first_characters)
+    PatchDumper.add_implicit_resolver(resolver_tag, re.compile(resolver_pattern), first_characters)
 
 
-def _tagged(value: Any) -> Any:
+def js_tagged(value: Any) -> Any:
     if isinstance(value, str):
-        return _Js(value[len(_JS) :]) if value.startswith(_JS) else value
+        return JsExpression(value[len(JS_TAG_PREFIX) :]) if value.startswith(JS_TAG_PREFIX) else value
     if isinstance(value, dict):
-        return {key: _tagged(item) for key, item in value.items()}
+        return {key: js_tagged(item) for key, item in value.items()}
     if isinstance(value, list):
-        return [_tagged(item) for item in value]
+        return [js_tagged(item) for item in value]
     return value
 
 
-def _patch(entries: dict[str, Any], extensions: list[str], directory: str) -> str:
-    rows: list[dict[str, Any]] = [{"id": plugin, **_tagged(entry)} for plugin, entry in sorted(entries.items())]
+def patch_layer(entries: dict[str, Any], extensions: list[str], directory: str) -> str:
+    rows: list[dict[str, Any]] = [{"id": plugin, **js_tagged(entry)} for plugin, entry in sorted(entries.items())]
     if extensions:
         rows.append({"insert": [{"id": f"extension-{name}", "name": f"{directory}{name}.mjs"} for name in extensions]})
-    return yaml.dump(rows, Dumper=_Dumper, sort_keys=True, default_flow_style=False, allow_unicode=True)
+    return yaml.dump(rows, Dumper=PatchDumper, sort_keys=True, default_flow_style=False, allow_unicode=True)
 
 
-def _with_frontmatter(path: str, text: str, user_only: bool) -> str:
+def with_dsh_frontmatter(path: str, text: str, user_only: bool) -> str:
     # dsh reads frontmatter from a first line that is ---, less one trailing carriage return, to the next such line.
     lines = text.split("\n")
     opened = len(lines) > 1 and lines[0].removesuffix("\r") == "---"
@@ -170,7 +171,7 @@ def _with_frontmatter(path: str, text: str, user_only: bool) -> str:
         for key in COMMAND_DROPPED_KEYS:
             header.pop(key, None)
     try:
-        dumped = yaml.dump(header, Dumper=_Dumper, sort_keys=False, default_flow_style=False, allow_unicode=True)
+        dumped = yaml.dump(header, Dumper=PatchDumper, sort_keys=False, default_flow_style=False, allow_unicode=True)
     except (RecursionError, ValueError, yaml.YAMLError) as exc:
         # A header that loaded can still nest too deeply to write again (a duplicate key keeps its first place but
         # takes its last, deeper value).
@@ -181,21 +182,21 @@ def _with_frontmatter(path: str, text: str, user_only: bool) -> str:
 class DshAdapterRenderer(AdapterRenderer):
     @staticmethod
     def process_skill(path: str, text: str) -> str:
-        return _with_frontmatter(path, text, False)
+        return with_dsh_frontmatter(path, text, False)
 
     @staticmethod
     def process_command(path: str, text: str) -> str:
         # A command is a skill in the second root that only the person invokes.
-        return _with_frontmatter(path, text, True)
+        return with_dsh_frontmatter(path, text, True)
 
     @staticmethod
     def finalize_render(files: dict[str, str]) -> dict[str, str]:
         # A patch layer is a list of plugin entries, not plain YAML, and inserts the rendered extensions.
         extensions = sorted(
-            path[len(_EXTENSIONS) : -len(".mjs")]
+            path[len(EXTENSIONS_DIR) : -len(".mjs")]
             for path in files
-            if path.startswith(_EXTENSIONS) and path.endswith(".mjs") and "/" not in path[len(_EXTENSIONS) :]
+            if path.startswith(EXTENSIONS_DIR) and path.endswith(".mjs") and "/" not in path[len(EXTENSIONS_DIR) :]
         )
         for patch_path, directory in PROFILE_PATCHES.items():
-            files[patch_path] = _patch(yaml.safe_load(files[patch_path]), extensions, directory)
+            files[patch_path] = patch_layer(yaml.safe_load(files[patch_path]), extensions, directory)
         return files

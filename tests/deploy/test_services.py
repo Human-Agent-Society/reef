@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -16,11 +17,12 @@ from types import SimpleNamespace
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_versions import ImportingComponent
-from tests.support.harness_jobs import evolution_config, runtime
+from tests.support.harness_jobs import runtime
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
 from tests.support.runtime_stubs import (
     VERSION_FILE,
+    DeclaredFacts,
     StubFacts,
     StubInferenceRuntime,
     StubTrainingComponent,
@@ -30,20 +32,29 @@ from tests.support.training_deployment import LocalFacts, LocalServingFactory, f
 from tests.support.trajectories import policy_trajectory
 
 from reef.api import app as service_app
-from reef.api import assembly
-from reef.api import services as service_apps
 from reef.api.app import create_data_app, get_dispatcher
-from reef.api.services import build_service_app
-from reef.api.settings import ServiceSettings
+from reef.api.assembly import server as assembly
+from reef.api.assembly import services as service_apps
+from reef.api.assembly.services import build_service_app
 from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.artifact.files import DirectoryFiles
 from reef.artifact.sources import ArtifactSources, DirectorySource
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.data_service import DataJob, DataWorker
 from reef.control.operations.data_transfer import ArchiveWriters
+from reef.control.operations.evaluation_reads import EvaluationReads
+from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.scenario_files import artifact_directory
-from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects, scenario_components
+from reef.control.scenario.factory import FixedRecipe
+from reef.control.scenario.live_objects import (
+    LiveObjects,
+    check_recipe_components,
+    check_recipe_objects,
+    scenario_components,
+)
+from reef.control.trainers.job_loop import JobLoopState
 from reef.control.workers.data_sync import DataSyncWorker
 from reef.control.workers.samples import LocalSampleProducers
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
@@ -55,23 +66,18 @@ from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
 from reef.deploy.cli import build_serve_parser
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
-from reef.evaluation.rollout_worker import EvaluationRolloutWorker, TaskTemplateWorker
+from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
 from reef.inference.serving import AdapterServingRuntime
-from reef.recipe import CompositeRecipe, Recipe
 from reef.recipe.errors import RecipeConfigError
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.loading import load_recipe
 from reef.samples.service import RECORD_SELECTION_KIND, SAMPLES_QUEUE, SamplesWorker, Selection, request_selection
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.scenario.store import ScenarioSettings
-from reef.storage.sql.coordination import memory_coordination, open_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination, open_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobCheckPendingError, SnapshotStart, TrainingArtifactLayout, TrainingJob
 from reef.train.harness_backend.component import HarnessTrainingComponent
-from reef.train.job_queue import JOBS_QUEUE, JobQueueComponent, TrainingJobWorker
-from reef.train.jobs import JobLoopState
+from reef.train.service.worker import JOBS_QUEUE, JobQueueComponent, TrainingJobWorker
 from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.launch import TinkerComponentFactory
 from reef.train.training_requests import TrainingRequestQueue
@@ -88,7 +94,6 @@ from reef.core.errors import ReefError
 
 def settings(tmp_path: Path) -> ServiceSettings:
     return ServiceSettings(
-        recipe="recipe",
         agent_record_dir=str(tmp_path / "records"),
         artifact_work_dir=str(tmp_path / "work"),
         artifact_cache_dir=str(tmp_path / "cache"),
@@ -148,8 +153,8 @@ def test_the_training_service_runs_queued_jobs_without_opening_scenario_stores(
     backend = assembly.build_artifact_backend(control_config)("math")
     backend.register(Artifact.local(root), metadata={})
     component = StubTrainingComponent(tmp_path / "checkpoints")
-    deployment = (Recipe(), LiveObjects(training_component=component, training_facts=StubFacts(component)))
-    monkeypatch.setattr(assembly, "_load_deployment", lambda selected, settings, environ, runs_training: deployment)
+    deployment = LiveObjects(training_component=component, training_facts=StubFacts(component))
+    monkeypatch.setattr(service_apps, "deployment_objects", lambda settings, environ, runs_training: deployment)
     trajectory = policy_trajectory("sample", (1, 2), (1,), (-0.1,), 1.0, artifact_id="v1")
     coordination = assembly.open_service_coordination(config)
     view = JobQueueComponent(StubFacts(component), coordination.work_queue)
@@ -193,9 +198,9 @@ def test_a_training_worker_start_failure_closes_its_component_and_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_stage: str
 ) -> None:
     component = StubTrainingComponent()
-    deployment = (Recipe(), LiveObjects(training_component=component, training_facts=StubFacts(component)))
+    deployment = LiveObjects(training_component=component, training_facts=StubFacts(component))
     coordination = memory_coordination()
-    monkeypatch.setattr(assembly, "_load_deployment", lambda selected, settings, environ, runs_training: deployment)
+    monkeypatch.setattr(service_apps, "deployment_objects", lambda settings, environ, runs_training: deployment)
     monkeypatch.setattr(service_apps, "open_service_coordination", lambda settings: coordination)
     threads: list[Thread | None] = []
     start = TrainingJobWorker.start
@@ -226,15 +231,18 @@ def test_a_training_worker_start_failure_closes_its_component_and_queue(
 def test_the_training_service_keeps_composite_harness_evaluation_on_the_served_endpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = replace(settings(tmp_path), served_url="http://reef-inference:8000")
-    # The training service builds the harness training component from the recipe's settings, after the live
-    # objects have the served endpoint.
-    harness = load_recipe(HarnessEvolutionRecipe, evolution_config(state_dir=str(tmp_path / "harness")), {})
-    deployment = (
-        CompositeRecipe(components={"harness": harness, "records": Recipe()}),
-        LiveObjects(runtime=runtime()),
+    # The deployment declares weights (a training backend) and a harness (a harness section).
+    config = replace(
+        settings(tmp_path),
+        served_url="http://reef-inference:8000",
+        training_backend="tests.support.training_deployment:LocalDeployment",
+        harness_settings={},
     )
-    monkeypatch.setattr(assembly, "_load_deployment", lambda selected, settings, environ, runs_training: deployment)
+    # The training service builds the harness training component from the harness section, after the live
+    # objects have the served endpoint.
+    # No job trains the weights: each component keeps its own directory.
+    deployment = LiveObjects(runtime=runtime(), training_facts=DeclaredFacts(name="weights"))
+    monkeypatch.setattr(service_apps, "deployment_objects", lambda settings, environ, runs_training: deployment)
     bindings = []
     start = TrainingJobWorker.start
 
@@ -339,7 +347,8 @@ def test_the_samples_service_of_another_process_loads_the_scenario_and_leaves_th
     current = SimpleNamespace(
         trainers=(SimpleNamespace(component="weights", trainer=trainer),),
         produce_samples=lambda component, selection: made.append(component) or False,
-        record2sample_config={},
+        samples_config={},
+        recipe_setting=None,
     )
     loads: list[tuple[str, object]] = []
 
@@ -458,14 +467,16 @@ def test_the_inference_service_alone_answers_the_model_routes_of_a_split_deploym
     asyncio.run(run())
 
 
+#: The recipe that the scenarios of a weight deployment mount: SAO, with jobs of one sample.
+SAO_RECIPE = {"implementation": "recipes.sao.recipe:SAORecipe", "jobs": {"job-samples": 1}}
+
+
 def weight_settings(tmp_path: Path, training: dict, inference: dict | None = None) -> ServiceSettings:
-    """The settings of a deployment that trains SAO's weights on the ``training`` section's backend, with its
-    stores under ``tmp_path``."""
+    """The settings of a deployment that trains weights on the ``training`` section's backend, with its stores
+    under ``tmp_path``."""
     raw = {
-        "recipe": {"implementation": "recipes.sao.recipe:SAORecipe"},
         "inference": {"model-path": "/models/test", **(inference or {})},
         "training": training,
-        "pipeline": {"sample2job": {"config": {"job_samples": 1}}},
     }
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     stores = settings(tmp_path)
@@ -503,7 +514,7 @@ def test_control_of_a_split_deployment_serves_its_routes_without_a_training_comp
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
-            created = await client.post("/reef/scenarios", headers=auth, json={"name": "math"})
+            created = await client.post("/reef/scenarios", headers=auth, json={"name": "math", "recipe": SAO_RECIPE})
             assert created.status == 201, await created.text()
             # The root holds the default start that the facts write, and the trainer's start names that root.
             scenario = get_dispatcher(app).get_or_create_scenario("math")
@@ -554,7 +565,7 @@ def test_the_inference_service_serves_an_activated_artifact_without_a_training_c
         control_runtime, inference_runtime = runtimes
         async with TestClient(TestServer(app)) as client:
             auth = {"Authorization": f"Bearer {TOKEN}"}
-            created = await asyncio.to_thread(control.get_or_create_scenario, "math")
+            created, _ = await asyncio.to_thread(control.create_scenario, "math", recipe=SAO_RECIPE)
             artifact_id = created.serving_artifact_id()
             deadline = asyncio.get_running_loop().time() + 20
             while True:
@@ -586,18 +597,26 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
         monkeypatch.setenv(name, "test-key")
     built: list[object] = []
     monkeypatch.setattr(TinkerComponentFactory, "__call__", lambda *arguments: built.append(arguments))
-    deployment = weight_settings(
-        tmp_path,
-        {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state"), "lora-rank": 16}},
-        {"model-path": "Qwen/Qwen3-8B", "backend": "sglang", "num-gpus": 2, "remote": {"url": "https://gpu.example"}},
-    )
-    recipe, live = assembly.load_deployment(deployment, {}, runs_training=False)
+    training = {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state"), "lora-rank": 16}}
+    inference = {
+        "model-path": "Qwen/Qwen3-8B",
+        "backend": "sglang",
+        "num-gpus": 2,
+        "remote": {"url": "https://gpu.example"},
+    }
+    deployment = weight_settings(tmp_path, training, inference)
+    live = assembly.deployment_objects(deployment, {}, runs_training=False)
     try:
+        # SAO's algorithm has a Slime class only: Tinker cannot train it. TTTD's can.
+        recipes = assembly.DeploymentRecipes(deployment, {})
+        with pytest.raises(RecipeConfigError, match=r"SAORecipe cannot train on the tinker training backend"):
+            check_recipe_objects(recipes.load(SAO_RECIPE), live)
+        check_recipe_objects(recipes.load({"implementation": "recipes.tttd.recipe:TTTDRecipe"}), live)
         assert built == [] and live.training_component is None
         assert isinstance(live.training_facts, TinkerFacts)
         # Tinker's snapshots hold no weight files, so the engines load what the deployment's weights plugin fetches.
         assert isinstance(live.runtime, AdapterServingRuntime)
-        weights = scenario_components(recipe, live, "math").components["weights"]
+        weights = scenario_components(live).components["weights"]
         assert weights.loaded and isinstance(weights.layout, TrainingArtifactLayout)
         assert not weights.layout.resolves_references
         # The facts refuse files that are no Tinker artifact; nothing here asks the training service.
@@ -619,14 +638,15 @@ def test_live_objects_hold_the_facts_of_the_training_backend_with_or_without_its
     with pytest.raises(TypeError, match="training_facts"):
         LiveObjects(training_facts=StubTrainingComponent())
     recipe = TestPolicyRecipe()
-    with pytest.raises(RecipeConfigError, match="requires the facts of its training backend"):
-        scenario_components(recipe, LiveObjects(runtime=runtime()), "math")
+    # A deployment without the facts of a training backend declares no weights, which a weight recipe trains.
+    with pytest.raises(RecipeConfigError, match="trains the weights component, which the deployment does not declare"):
+        check_recipe_components(recipe, LiveObjects(runtime=runtime()))
     with pytest.raises(RecipeConfigError, match="inference runtime"):
-        scenario_components(recipe, LiveObjects(training_facts=LocalFacts()), "math")
+        scenario_components(LiveObjects(training_facts=LocalFacts()))
     with pytest.raises(RecipeConfigError, match="inference runtime"):
         check_recipe_objects(recipe, LiveObjects(training_facts=LocalFacts()))
-    from_facts = scenario_components(recipe, LiveObjects(runtime=runtime(), training_facts=LocalFacts()), "math")
-    from_component = scenario_components(recipe, live_objects(), "math")
+    from_facts = scenario_components(LiveObjects(runtime=runtime(), training_facts=LocalFacts()))
+    from_component = scenario_components(live_objects())
     assert from_facts.loaded_component == from_component.loaded_component == "weights"
     assert from_facts.components["weights"].kind == from_component.components["weights"].kind
     # Full weights resolve a reference in both.
@@ -698,7 +718,7 @@ def test_the_one_process_app_begins_to_stop_its_workers_in_its_first_shutdown_ho
 
 @pytest.mark.unit
 def test_the_harness_service_needs_a_recipe_that_evolves_a_harness(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="evolves no harness, so it has no harness service"):
+    with pytest.raises(ValueError, match="has no harness section, so it has no harness service"):
         build_service_app("harness", settings(tmp_path))
 
 
@@ -712,12 +732,29 @@ def test_reef_serve_names_one_service_with_service() -> None:
 
 
 @pytest.mark.unit
-def test_reef_serve_takes_the_older_name_of_the_service_flag() -> None:
-    parser = build_serve_parser()
-    assert parser.parse_args(["--component", "evaluation"]).service == "evaluation"
-    with pytest.raises(SystemExit):
-        parser.parse_args(["--component", "router"])
-    assert "--component" not in parser.format_help()
+def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monkeypatch) -> None:
+    from aiohttp import web
+
+    from reef.deploy import orchestrator
+
+    built: dict[str, object] = {}
+    monkeypatch.setattr(service_apps, "build_service_app", lambda service, settings: built.update(settings=settings))
+    monkeypatch.setattr(web, "run_app", lambda app, **options: built.update(options))
+    for key in [key for key in os.environ if key.startswith("REEF_")]:
+        monkeypatch.delenv(key)
+    overrides = {
+        "inference.upstream-url": "http://127.0.0.1:9",
+        "inference.upstream-model": "demo",
+        "reef.host": "127.0.0.1",
+        "reef.port": "0",
+    }
+    assert orchestrator.run_one_service(None, overrides, "evaluation") == 0
+    with built["sock"] as listener:
+        port = listener.getsockname()[1]
+        # The app's own address (its served URL) names the port that the listener holds.
+        assert port != 0 and built["settings"].port == port
+        with socket.create_connection(("127.0.0.1", port), timeout=5):
+            pass
 
 
 @pytest.mark.unit
@@ -731,12 +768,12 @@ def test_control_and_data_load_a_scenario_without_activating_its_engine(tmp_path
 
     def dispatcher(components: frozenset[str]) -> Dispatcher:
         return Dispatcher(
-            TestPolicyRecipe(),
             repository,
             live=live_objects(component, component.inference),
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
             components=components,
+            recipes=FixedRecipe(TestPolicyRecipe()),
         )
 
     control = dispatcher(frozenset({"control"}))
@@ -762,12 +799,12 @@ def _control_and_data(tmp_path: Path) -> tuple[Dispatcher, Dispatcher]:
 
     def dispatcher(components: frozenset[str]) -> Dispatcher:
         return Dispatcher(
-            TestPolicyRecipe(),
             repository,
             live=live_objects(component, component.inference),
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
             components=components,
+            recipes=FixedRecipe(TestPolicyRecipe()),
         )
 
     return dispatcher(frozenset({"control"})), dispatcher(frozenset({"data"}))
@@ -836,7 +873,7 @@ def test_the_data_service_loads_controls_commit_without_the_scenario_lock_and_ev
         with ThreadPoolExecutor(2) as pool:
             reads = [pool.submit(data.list_artifacts, "math") for _ in range(2)]
             assert started.wait(20)
-            assert ArtifactEvaluations(data).summaries_json("math") == []
+            assert EvaluationReads(data, EvaluationResults(data)).summaries_json("math") == []
             with data.locked_scenario("math", wait_for_newest_commit=False) as current:
                 assert current is behind
             assert not any(read.done() for read in reads)

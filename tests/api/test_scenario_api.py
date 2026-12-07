@@ -21,20 +21,23 @@ from reef.artifact import (
     GitLFSRepositoryBackendFactory,
     InMemoryRepositoryBackend,
 )
+from reef.artifact.components import ScenarioComponents
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.admission import ScenarioLimits
-from reef.control.scenario.live_objects import LiveObjects, RecipeChecks
+from reef.control.scenario.factory import FixedRecipe
+from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.workers.scenario_deletes import DELETES_QUEUE, request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core import ScenarioNotFoundError
 from reef.core.errors import ScenarioDeletedError
-from reef.core.reports import ReportBase, ScoredRolloutReport
+from reef.core.reports import Report, ScoredRolloutReport
 from reef.recipe import Recipe
 from reef.samples.service import SAMPLES_QUEUE
 from reef.storage.coordination.work_queue import NewWork
-from reef.storage.sql.coordination import memory_coordination, open_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
-from reef.train.job_queue import (
+from reef.storage.sql.coordination.store import memory_coordination, open_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.train.service.worker import (
     CHECKS_QUEUE,
     JOBS_QUEUE,
     SCENARIO_DELETED_ERROR,
@@ -42,12 +45,10 @@ from reef.train.job_queue import (
     archive_item_id,
     job_records_content,
 )
-from reef.train.pipeline import TrainingPipeline
 
 
 def _dispatcher(tmp_path, *, allow_implicit_creation: bool = True) -> Dispatcher:
     return Dispatcher(
-        Recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         local_artifact_dir=tmp_path / "local",
         allow_implicit_creation=allow_implicit_creation,
@@ -102,7 +103,7 @@ def test_scenario_contract_returns_processor_and_request_types(tmp_path) -> None
     contract = dispatcher.scenario_contract("math")
     assert contract["scenario"] == "math"
     assert "recipe" not in contract
-    assert contract["sample2job"] == "NoJobData"
+    assert contract["jobs"] == "NoJobData"
     assert contract["required_request_types"] == ["inference", "report"]
     assert contract["parameters_schema"] == {}, "a recipe without a training component declares no schema"
     assert contract["report_schema"] is None, "a recipe without a report type takes any report body"
@@ -111,14 +112,14 @@ def test_scenario_contract_returns_processor_and_request_types(tmp_path) -> None
 def test_scenario_contract_route_serves_the_report_types_schema(tmp_path) -> None:
     class Scored(Recipe):
         @property
-        def report_type(self) -> type[ReportBase]:
+        def report_type(self) -> type[Report]:
             return ScoredRolloutReport
 
     dispatcher = Dispatcher(
-        Scored(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         scenario_storage=SQLiteScenarioStorage(None),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(Scored()),
     )
     dispatcher.get_or_create_scenario("math")
 
@@ -128,7 +129,7 @@ def test_scenario_contract_route_serves_the_report_types_schema(tmp_path) -> Non
             assert response.status == 200
             contract = await response.json()
             assert contract["report_schema"] == ScoredRolloutReport.json_schema()
-            assert contract["processor"] == contract["sample2job"]
+            assert contract["jobs"] and "sample2job" not in contract and "processor" not in contract
 
     try:
         asyncio.run(run())
@@ -196,7 +197,6 @@ def test_a_delete_refuses_before_it_changes_anything_and_a_failed_cleanup_is_fin
 ) -> None:
     factory = FailingDiscard.factory(directory=tmp_path / "artifacts")
     value = Dispatcher(
-        Recipe(),
         factory,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
@@ -248,7 +248,6 @@ def swept_by_the_test(monkeypatch) -> None:
 def durable_dispatcher(tmp_path, factory) -> Dispatcher:
     """A dispatcher over the store of the directory ``tmp_path``, as a process of a deployment builds it."""
     return Dispatcher(
-        Recipe(),
         factory,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None),
@@ -351,7 +350,7 @@ def test_the_records_that_an_orphan_job_stores_while_its_scenario_is_deleted_do_
         value.queue,
         value.job_directory_store,
         factory,
-        checks=RecipeChecks(Recipe()),
+        checks=DeploymentChecks(ScenarioComponents()),
         worker_id="training-1",
     )
     try:
@@ -377,7 +376,6 @@ def test_delete_scenario_archives_its_records_and_commit_log(tmp_path) -> None:
     directory keeps nothing of the name at the top level, so a restart does not find it."""
     record_dir = tmp_path / "records"
     value = Dispatcher(
-        Recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(record_dir),
@@ -431,7 +429,6 @@ def test_delete_scenario_over_http() -> None:
 @pytest.mark.unit
 def test_scenario_limits_answer_409_and_503_over_http(tmp_path) -> None:
     dispatcher = Dispatcher(
-        Recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
@@ -483,7 +480,7 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
     sweep_started = threading.Event()
     original = TrainingPipeline.write_record_samples
 
-    def marked_then_written(pipeline, group, record_ids, samples):
+    def marked_then_written(pipeline, group, record_ids, samples, *, stale):
         if not sweeping:
             request_cleanup(dispatcher.queue, "math")
             dispatcher.registry.archive_registration("math")
@@ -498,7 +495,7 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
                 )
             )
             assert [item.state for item in dispatcher.queue.items(DELETES_QUEUE)] in (["assigned"], ["running"])
-        return original(pipeline, group, record_ids, samples)
+        return original(pipeline, group, record_ids, samples, stale=stale)
 
     monkeypatch.setattr(TrainingPipeline, "write_record_samples", marked_then_written)
     try:
@@ -601,6 +598,10 @@ def test_the_cleanup_ends_only_after_the_training_service_archived_and_a_failed_
     # It archives on the next attempt, and the next sweep ends the cleanup.
     taken = value.queue.take(CHECKS_QUEUE, "training", [archive.kind])
     value.queue.finish(CHECKS_QUEUE, taken.id, "training", {"refusal": None})
+    # The short wait made the two sweeps above fail fast. This sweep must also wait for the delete selection
+    # of the samples service, which a busy machine can start later than 0.2 s: wait as a deployment does.
+    # The sweep returns as soon as the selection ends.
+    value.sweeper.deletions.answer_seconds = 30.0
     value.sweeper.sweep()
     assert cleanup_items(value, "math")[-1][0] == "finished"
     value.close()

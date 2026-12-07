@@ -53,19 +53,20 @@ from reef.api.lifecycle import (
     register_admission,
     serve_managed,
 )
+from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
-from reef.api.routes.payload import read_object
-from reef.api.settings import ServiceSettings
+from reef.config.settings import ServiceSettings
 from reef.core import AgentRecord
-from reef.routing.deployment_controller import RoutingDeploymentController
-from reef.routing.manifest import RoutingAdapter, RoutingDecision, RoutingSnapshot
-from reef.routing.reef_lifecycle_client import (
+from reef.execution.listener import bind_listener
+from reef.routing.managed.deployment_controller import RoutingDeploymentController
+from reef.routing.managed.reef_lifecycle_client import (
     CANDIDATE_CHECK_PATH,
     LifecycleStatus,
     ReefLifecycleClient,
     RoutingControlError,
 )
-from reef.routing.settings import RoutingDeploymentSettings
+from reef.routing.managed.settings import RoutingDeploymentSettings
+from reef.routing.manifest import RoutingAdapter, RoutingDecision, RoutingSnapshot
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import AppendResult, RecordConflictError
 
@@ -840,10 +841,9 @@ def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_g
         directory = Path(tempfile.mkdtemp(prefix="reef-ctl-"))
         directory.chmod(0o700)
         control_socket = directory / "control.sock"
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.bind(("127.0.0.1", 0))
+        # The server serves on this bound listener, as on the one that reef serve passes for reef.port 0.
+        listener = bind_listener("127.0.0.1", 0)
         port = listener.getsockname()[1]
-        listener.close()
         async with TestServer(provider_app) as provider, contextlib.AsyncExitStack() as stack:
             adapter = routing_adapter(tmp_path, str(provider.make_url("")))
             dispatcher = routing_dispatcher(tmp_path)
@@ -869,6 +869,7 @@ def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_g
                     port=port,
                     control_socket=control_socket,
                     shutdown_timeout_seconds=1,
+                    listener=listener,
                 )
             )
             try:
@@ -1308,7 +1309,7 @@ def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(tmp_
     policy = RoutingDeploymentSettings(deployment_id="unit-routing", selection_timeout_seconds=1)
     controller = RoutingDeploymentController(
         policy,
-        ServiceSettings(recipe="base", inference_timeout_s=6).routed_service(),
+        ServiceSettings(inference_timeout_s=6).routed_service(),
         FakeRuntime([]),
         registry_root=tmp_path / "registry",
     )

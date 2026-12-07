@@ -1,0 +1,25 @@
+# The deployment of the Terminal-Bench search. run.py loads it with the recipe file beside it,
+# recipe.yaml, embeds the recipe in a durable Reef scenario and sends one training request per step.
+
+harness:
+  adapter: terminus
+  binary: reef-terminus
+  executor: sandbox
+  sandbox:
+    egress_hosts: [api.e2b.dev, model-endpoint]
+    env_from: [REEF_TERMINUS_ENVIRONMENT, E2B_API_KEY]
+  models:
+    proposer:
+      url: ${REEF_PROPOSER_URL}
+      model: ${REEF_PROPOSER_MODEL}
+      api: responses
+      api_key_env: REEF_PROPOSER_API_KEY
+      timeout_s: 1800
+
+inference:
+  upstream-url: ${REEF_UPSTREAM_URL}
+  upstream-model: ${REEF_MODEL}
+execution:
+  evolution:
+    backend: auto
+    workers: ${REEF_META_HARNESS_WORKERS}

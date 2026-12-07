@@ -3,7 +3,7 @@
 Slime trains in the Reef server's process: the runtime factory builds a
 ``SlimeTrainingComponent`` that owns its Ray session and training workers.
 Serving is not Slime's: the deployment's ``inference`` section configures it
-(``reef.api.serving``), and an activated checkpoint reaches the
+(``reef.api.assembly.serving``), and an activated checkpoint reaches the
 serving engines as files. Each job runs in a driver of its own, which Slime
 places. Slime's native options in ``training.options`` reach it unread,
 including those of the rollout engines that a task job's rollouts call
@@ -24,13 +24,9 @@ from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.execution.executor.arguments import MANAGED_ENGINE_OPTIONS, native_arguments, normalize_native_options
 from reef.execution.executor.config import role_executor_settings, select_executor
 from reef.execution.processes import http_readiness_command
-from reef.storage.data.job_data import JobDataKind
 from reef.train.component import TrainingBackendFacts, TrainingComponent, TrainingComponentFactory
 from reef.train.deployment import TrainingDeployment
-from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.slime_backend.facts import SlimeFacts
-from reef.train.slime_backend.loss_families import loss_family_reference, resolve_loss_family
-from reef.train.slime_backend.objectives import OBJECTIVES_KEY, resolve_objective
 
 
 def require_ray_roles(config: dict[str, Any], *roles: str, backend: str) -> None:
@@ -144,27 +140,29 @@ def slime_options(settings: Mapping[str, Any]) -> dict[str, OptionValue]:
 TEACHER_URL_ENV = "REEF_DISTILL_TEACHER_URL"
 
 
-def slime_arguments(settings: Mapping[str, Any], *, loss_family: str, environ: Mapping[str, str]) -> list[str]:
+def slime_arguments(settings: Mapping[str, Any]) -> list[str]:
     """Adapt the resolved service settings to the pinned Slime parser.
 
-    The arguments configure Slime only; the serving engines are the inference
-    section's, and a job's driver adds ``--rollout-num-gpus=0`` to a job that
-    rolls nothing out. The options are ``slime_options(settings)``, and the
-    teacher's URL comes from ``TEACHER_URL_ENV`` in ``environ``.
+    The arguments configure Slime only, without a loss family: a job's driver adds the options of the job's loss
+    family. The serving engines are the inference section's, and a job's driver adds ``--rollout-num-gpus=0`` to a
+    job that rolls nothing out. The options are ``slime_options(settings)``.
     """
-    training_options = slime_options(settings)
-    if settings.get("teacher_model_path"):
-        if not loss_family:
-            raise DeployConfigError("a teacher engine requires a distillation loss family")
-        managed = {
-            f"{loss_family}-teacher-url": environ[TEACHER_URL_ENV],
-            f"{loss_family}-teacher-model-path": absolute_path(settings["teacher_model_path"]),
-            f"{loss_family}-teacher-timeout": settings.get("teacher_timeout", 300.0),
-        }
-        if any(name in training_options for name in (*managed, f"{loss_family}-teacher-checkpoint")):
-            raise DeployConfigError("teacher section replaces native teacher URL, model path, timeout and checkpoint")
-        training_options.update(managed)
-    return native_arguments(training_options)
+    return native_arguments(slime_options(settings))
+
+
+def teacher_options(settings: Mapping[str, Any], environ: Mapping[str, str]) -> dict[str, OptionValue]:
+    """The options that the teacher engine sets for a distillation family, by name without the family prefix.
+
+    A job's driver gives each one to the workers as ``--<loss_family>-<name>``. The teacher's URL comes from
+    ``TEACHER_URL_ENV`` in ``environ``. The result is empty without a teacher engine.
+    """
+    if not settings.get("teacher_model_path"):
+        return {}
+    return {
+        "teacher-url": environ[TEACHER_URL_ENV],
+        "teacher-model-path": absolute_path(settings["teacher_model_path"]),
+        "teacher-timeout": settings.get("teacher_timeout", 300.0),
+    }
 
 
 #: The teacher engine's process name; the Reef server, where Slime trains, reads its endpoint as
@@ -227,7 +225,6 @@ class SlimeDeployment(TrainingDeployment):
     """Train each job with Slime in a driver of its own; the inference section serves its activated checkpoints."""
 
     supports_teacher_engine = True
-    takes_objective_options = True
     component_type = "reef.train.slime_backend.launch:component_factory"
 
     def prepare(self, config: dict[str, Any], settings: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
@@ -261,53 +258,24 @@ class SlimeDeployment(TrainingDeployment):
             return {}
         return {TEACHER_URL_ENV: f"${{endpoints.{TEACHER_PROCESS}}}"}
 
-    def component_config(
-        self,
-        settings: Mapping[str, Any],
-        *,
-        default_parameters: Mapping[JobDataKind, Mapping[str, Any]],
-        objectives: Mapping[str, RecipeObjectives],
-    ) -> dict[str, Any]:
-        """The component config, whose startup loss family is that of the recipe's first default objective.
+    def component_config(self, settings: Mapping[str, Any]) -> dict[str, Any]:
+        """The component config, which names no loss family: each job's driver starts the workers with the loss
+        family of the job's objective.
 
-        The trajectory kind comes first, then the task kind. No default objective leaves the family empty, which
-        the factory refuses, so a deployment can be checked without a recipe. The config holds the recipe's Slime
-        objectives (``objectives["slime"]``), through which the component resolves each job's objective.
-
-        The Slime options are ``training.options`` and the options of the recipe's objective (``recipe.objective``):
-        each option ``name`` is the flag ``<loss family>-<name>``, and ``loss-type`` is the loss family's unless
-        ``training.options`` sets it. ``DeployConfigError``: objective options without a default objective, or a
-        flag that both sections set.
+        The config names no algorithm: the component resolves each job's objective by a built-in name or as a
+        reference. The Slime options are ``training.options``. The config holds no options of an algorithm: each
+        job's parameters give them (``SlimeJobParameters.algorithm_options``). A job's driver sets ``loss-type`` to
+        the family's unless ``training.options`` sets it.
         """
-        recipe = objectives.get(OBJECTIVES_KEY, NO_RECIPE_OBJECTIVES)
-        kinds: tuple[JobDataKind, ...] = ("trajectory", "task")
-        names = [default_parameters.get(kind, {}).get("objective") for kind in kinds]
-        objective = next((name for name in names if name), None)
-        loss_family = "" if objective is None else resolve_objective(objective, recipe).loss_family
-        options = normalize_native_options(settings["training_backend_options"])
-        objective_options = normalize_native_options(settings["objective_options"])
-        if objective_options and not loss_family:
-            raise DeployConfigError("recipe.objective sets options, but the recipe names no default objective")
-        if loss_family:
-            flags = {f"{loss_family}-{name}": value for name, value in objective_options.items()}
-            both = sorted(flags.keys() & options.keys())
-            if both:
-                raise DeployConfigError(
-                    f"recipe.objective and training.options both set {', '.join(both)}; keep it in recipe.objective"
-                )
-            options = {"loss-type": resolve_loss_family(loss_family, recipe).loss_type, **options, **flags}
         return {
             "type": self.component_type,
-            "loss_family": loss_family,
-            "objectives": recipe.to_json(),
-            "recipe": settings["recipe"],
             "ray_address": settings["ray_address"] or os.environ.get("RAY_ADDRESS", ""),
             "namespace": settings["ray_namespace"],
             "execution": dict(settings["execution_config"]),
             "train_timeout_s": settings["train_timeout_s"],
             "settings": {
                 **{key: settings[key] for key in ("model_path", "teacher_model_path", "teacher_timeout")},
-                "training_backend_options": options,
+                "training_backend_options": normalize_native_options(settings["training_backend_options"]),
             },
         }
 
@@ -329,9 +297,6 @@ class SlimeComponentFactory(TrainingComponentFactory):
             raise RuntimeConfigError(str(exc)) from exc
 
     def __call__(self, config: Mapping[str, Any], model_path: str, environ: Mapping[str, str]) -> TrainingComponent:
-        loss_family = config["loss_family"]
-        if not loss_family:
-            raise RuntimeConfigError("Slime starts its workers with the loss family of the recipe's default objective")
         from reef.train.slime_backend.component import SlimeSettings, SlimeTrainingComponent
         from reef.train.slime_backend.reef_adapters.train_groups import DEFAULT_TRAIN_TIMEOUT_S
 
@@ -341,14 +306,10 @@ class SlimeComponentFactory(TrainingComponentFactory):
             raise RuntimeConfigError("Slime trains on a Ray cluster: set training.ray-address or RAY_ADDRESS")
         # SlimeSettings checks that the timeout is positive.
         train_timeout_s = config["train_timeout_s"]
-        objectives = RecipeObjectives.from_json(config["objectives"])
         return SlimeTrainingComponent(
             SlimeSettings(
-                arguments=tuple(slime_arguments(settings, loss_family=loss_family, environ=environ)),
-                # A job's driver and its workers import the family by its reference.
-                loss_family=loss_family_reference(loss_family, objectives) or loss_family,
-                objectives=objectives,
-                recipe=config["recipe"],
+                arguments=tuple(slime_arguments(settings)),
+                teacher_options=teacher_options(settings, environ),
                 execution=config["execution"],
                 ray_address=ray_address,
                 namespace=config["namespace"],

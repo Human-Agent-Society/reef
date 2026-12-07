@@ -13,25 +13,24 @@ A recipe class declares its configuration and does not load itself.
 - ``refused_sections``, which fail the load when the config sets them;
 - the components of a composite, each loaded the same way.
 
-:func:`build_recipe` loads the class that a reference names, and
-:func:`named_recipe_config` reads the config of the preset that a deployment
-names. :func:`weight_training_selection` answers from the config alone whether a
+:func:`build_recipe` loads the class that a reference names.
+:func:`weight_training_selection` answers from the config alone whether a
 deployment trains weights. No recipe class decides that for the launcher.
 
 The loader builds no runtime and no training component, and a recipe holds
 none (RFC #1390): the service assembly builds them
-(``reef.api.assembly.load_deployment``).
+(``reef.api.assembly.server.deployment_objects``).
 """
 
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
+from reef.core.errors import ConfigError
 from reef.core.plugins import PluginConfigError
+from reef.core.reports import report_class_for
 from reef.core.values import deep_merge
 from reef.evaluation.activation import activation_reference
 from reef.recipe.base import Recipe, WeightTrainingRecipe
@@ -41,7 +40,7 @@ from reef.recipe.composite import (
     component_recipe_config,
     configured_training_mode,
 )
-from reef.recipe.config import load_recipe_config, recipe_config_from_mapping
+from reef.recipe.config import recipe_config_from_mapping
 from reef.recipe.config_fields import (
     resolve_config_field_values,
     resolve_reader_field_values,
@@ -49,15 +48,7 @@ from reef.recipe.config_fields import (
 )
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.registry import recipe_class_for
-from reef.train.pipeline import PipelineSettings
-
-#: The names that a deployment may give a preset: the stem of a YAML file.
-RECIPE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-
-
-#: The scenario name with which ``load_recipe`` builds a loaded recipe's components to check them; the components do
-#: not depend on it.
-LOADED_RECIPE_SCENARIO = "recipe-load-check"
+from reef.recipe.stages import PipelineSettings
 
 
 def load_recipe(
@@ -74,10 +65,8 @@ def load_recipe(
     for example to connect the training component first; else the loader resolves them from ``data`` and
     ``environ``.
 
-    The class's own ``__post_init__`` checks the relations between the values, and the loader builds the recipe's
-    components once (``Recipe.build_components``, a function of the configuration alone), so a declaration that
-    ``ScenarioComponents`` refuses, such as a check of a whole snapshot of several components, fails the load
-    before any scenario exists. Raise ``RecipeConfigError`` for an invalid config.
+    The class's own ``__post_init__`` checks the relations between the values. Raise ``RecipeConfigError`` for an
+    invalid config.
     """
     if field_values is None:
         field_values = resolve_config_field_values(recipe_class, config.get("data", {}), environ)
@@ -101,11 +90,11 @@ def load_recipe(
                 )
             if config.get("activation") is not None:
                 arguments["activation"] = activation_reference(config["activation"])
-        except PluginConfigError as exc:
+            if config.get("report") is not None:
+                arguments["configured_report"] = report_class_for(config["report"])
+        except ConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
-        recipe = recipe_class(**arguments, **field_values)
-        recipe.build_components(LOADED_RECIPE_SCENARIO)
-        return recipe
+        return recipe_class(**arguments, **field_values)
     except RecipeConfigError:
         raise
     except ValueError as exc:
@@ -127,6 +116,8 @@ def load_composite_recipe(
     raw = config.get("components")
     if not isinstance(raw, Mapping) or not raw:
         raise RecipeConfigError("a composite recipe config requires a non-empty 'components' object")
+    if config.get("report") is not None:
+        raise RecipeConfigError("a composite recipe has no report type of its own: set components.<name>.report")
     for component in raw:
         if component in RESERVED_COMPONENT_NAMES:
             raise RecipeConfigError(
@@ -138,6 +129,9 @@ def load_composite_recipe(
     for component, section in raw.items():
         settings = component_recipe_config(str(component), section)
         settings["model"] = dict(config.get("model", {}))
+        if config.get("harness") is not None:
+            # The deployment's harness section: a harness component reads its adapter.
+            settings["harness"] = dict(config["harness"])
         if configured_mode is not None and configured_training_mode(settings) is None:
             # The composite's mode is every component's mode: a component sets its own only to disagree.
             settings["data"]["training_mode"] = configured_mode
@@ -211,34 +205,3 @@ def build_recipe(
     if recipe_class is None:
         raise ValueError(f"unknown recipe reference {implementation!r}")
     return load_recipe(recipe_class, config or {}, os.environ if environ is None else environ)
-
-
-def named_recipe_config(
-    name: str, environ: Mapping[str, str], *, config_directory: str | Path | None = None
-) -> dict[str, Any] | None:
-    """The flat recipe config of the recipe that a deployment names by its public name.
-
-    ``name`` is a YAML preset ``<name>.yaml`` under ``config_directory``
-    (defaulting to ``REEF_RECIPE_CONFIG_DIR`` in ``environ``), or the reserved
-    core name ``recipe``. Presets are deployment data (see
-    ``docs/reference/configuration.rst``); Reef bundles none. The result is
-    the preset's config (``load_recipe_config``), or ``None`` for the core
-    name ``recipe`` without a preset file. Dotted references are not names:
-    they are operator configuration for :func:`build_recipe`, so a name never
-    triggers an import.
-
-    Raise ``RecipeConfigError`` for an invalid name and for a name with no preset.
-    """
-    if not RECIPE_NAME.fullmatch(name):
-        raise RecipeConfigError(f"invalid recipe name {name!r}")
-    configured = config_directory or environ.get("REEF_RECIPE_CONFIG_DIR") or None
-    directory = None if configured is None else Path(configured)
-    path = None if directory is None else directory / f"{name}.yaml"
-    if path is not None and path.exists():
-        return load_recipe_config(path)
-    if name == "recipe":
-        return None
-    available = {"recipe"}
-    if directory is not None:
-        available.update(preset.stem for preset in directory.glob("*.yaml"))
-    raise RecipeConfigError(f"unknown deployment recipe {name!r}; available recipes: {', '.join(sorted(available))}")

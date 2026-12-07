@@ -5,8 +5,8 @@ artifacts holding a ``tinker-checkpoint.json`` manifest that names the
 immutable remote sampler; this module serves whatever sampler a frozen
 artifact names, through Tinker's SDK, as an OpenAI text chat endpoint. The
 service returns and records no training tensors (``provider_response`` of
-``reef.api.inference_service``). The sampling itself is
-``reef.tinker.sampling``, which the trainer's rollouts use too, with their
+``reef.api.inference.service``). The sampling itself is
+``reef.integration.tinker.sampling``, which the trainer's rollouts use too, with their
 training tensors;
 the manifest in the artifact is the whole contract about which sampler
 serves.
@@ -28,6 +28,7 @@ from reef.artifact.sources import read_reference
 from reef.core.config import config_option
 from reef.core.errors import UpstreamStatusError
 from reef.core.evaluation import ArtifactKind, PolicyModel
+from reef.core.reasoning import ClosingTagWarning
 from reef.core.served_models import ServedArtifact
 from reef.core.values import JsonValue
 from reef.inference.interfaces import (
@@ -39,8 +40,8 @@ from reef.inference.interfaces import (
     new_runtime_load_id_incarnation,
 )
 from reef.inference.registry import RuntimeFactory, config_secret
-from reef.tinker.checkpoint import MANIFEST, TinkerArtifact
-from reef.tinker.sampling import TinkerSampler, TinkerSDKSampler, sample_chat
+from reef.integration.tinker.checkpoint import MANIFEST, TinkerArtifact
+from reef.integration.tinker.sampling import TinkerSampler, TinkerSDKSampler, sample_chat
 
 #: The hosted Tinker service, which ``service=None`` names.
 TINKER_URL = "https://tinker.thinkingmachines.ai"
@@ -233,12 +234,15 @@ class TinkerInferenceRuntime(InferenceRuntime):
 
 
 class TinkerInferenceHandler(InferenceHandler):
-    """Serve text chat from the sampler the frozen artifact resolves to."""
+    """Serve text chat from the sampler the frozen artifact resolves to.
+
+    ``closing_tag_warning`` reads each reply that the handler splits (``sample_chat``)."""
 
     def __init__(self, runtime: TinkerInferenceRuntime, sampler: TinkerSampler, model: str) -> None:
         self._runtime = runtime
         self._sampler = sampler
         self._model = model
+        self.closing_tag_warning = ClosingTagWarning()
 
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Sample from the sampler that the request's ``model`` names (``address_model``)."""
@@ -248,7 +252,14 @@ class TinkerInferenceHandler(InferenceHandler):
 
     def sample(self, payload: dict[str, Any]) -> dict[str, Any]:
         sampler_path, version = self._runtime.sampler_load(str(payload.get("model") or self._model))
-        return sample_chat(self._sampler, sampler_path, payload, model=self._model, runtime_load_id=version)
+        return sample_chat(
+            self._sampler,
+            sampler_path,
+            payload,
+            model=self._model,
+            runtime_load_id=version,
+            closing_tag_warning=self.closing_tag_warning,
+        )
 
     async def inference_stream(
         self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]

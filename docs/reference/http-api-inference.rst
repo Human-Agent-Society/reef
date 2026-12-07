@@ -60,8 +60,8 @@ with the served adapter.
 **Errors:**
 
 - 400: a body that is not a JSON object or that the handler refuses, or a streaming rollout call.
-- 400: a recorded call with an image, when the deployment's recipes include a weight-training recipe, because
-  training renders text only. Reef calls no engine and stores no record.
+- 400: a recorded call with an image, when the deployment trains weights, because training renders text only.
+  Reef calls no engine and stores no record.
 - 404: a scenario that does not exist or serves nothing.
 - 503: while the artifact starts, the JSON ``{"error": {"type": "inference_starting", ...}}`` with
   ``Retry-After: 30``; after a failed start, type ``inference_start_failed``. Also when Reef cannot write the
@@ -302,8 +302,9 @@ Reads the startup state of a served artifact. The read starts nothing.
 Routed deployments
 ------------------
 
-With ``reef.routing-manifest`` (`Scenario routing <configuration-routing.rst>`__), a deployment of the base
-record-only recipe with a service token sends ``POST /v1/chat/completions`` to external targets.
+With ``reef.routing-manifest`` (`Scenario routing <configuration-routing.rst>`__), a deployment that trains nothing
+and has a service token sends ``POST /v1/chat/completions`` to external targets. Its scenarios mount no recipe: they
+keep their records.
 
 - When ``reef serve`` runs the router, Reef serves only that route, ``POST /reef/report`` and ``GET /healthz``; other
   routes return 404. A `managed deployment <configuration-routing.rst#managed-routing-lifecycle>`__ returns 503 to

@@ -25,6 +25,8 @@ from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat, WeightFiles
 from reef.inference import deployment as deployment_module
 from reef.inference.checkpoint_slots import CheckpointSlotsRuntime
 from reef.inference.deployment import InferenceConnection, InferenceService
+from reef.inference.engines.sglang.chat import SGLangInferenceHandler
+from reef.inference.engines.vllm.chat import VLLMInferenceHandler
 from reef.inference.http import ProviderRequestHeaders
 from reef.inference.interfaces import (
     FixedEngineClients,
@@ -41,8 +43,6 @@ from reef.inference.remote.server import RemoteInferenceServer
 from reef.inference.remote.service import RemoteControl, RemoteInferenceBackend, RemoteInferenceService
 from reef.inference.residency import AdapterCapacityExhaustedError, adapter_name
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime
-from reef.inference.sglang.chat import SGLangInferenceHandler
-from reef.inference.vllm.chat import VLLMInferenceHandler
 
 CONTROL_TOKEN = "control-secret"
 ADAPTER = ArtifactFormat("adapter", 16, ("all",))
@@ -1182,6 +1182,53 @@ def test_component_forwards_requests_to_the_engines_without_its_token(component)
         assert response.read() == b"data: 0\n\ndata: 1\n\ndata: 2\n\n"
 
 
+def test_a_shared_filesystem_loads_full_weights_in_place_and_uploads_adapters(component, server, tmp_path):
+    url, events, work_dir, _ = component
+    server.shared_filesystem = True
+    service = RemoteInferenceService(
+        RemoteInferenceSettings(url=url, startup_timeout_s=30, shared_filesystem=True),
+        engine="sglang",
+        engine_config={"model_path": "Qwen/Qwen3-8B"},
+        num_gpus=2,
+        control_token=CONTROL_TOKEN,
+    )
+    backend = service.backend(service.start(None))
+    weights = tmp_path / "hf"
+    weights.mkdir()
+    (weights / "config.json").write_text("{}")
+    backend.load_weight_files(WeightFiles(weights, "full"), adapter_name=None, runtime_load_id="inc:2")
+    # The engines read the control plane's directory itself: no upload, and the directory stays.
+    _, layout, _, version, contents, served = events[-1]
+    assert (layout, version, contents, served) == ("full", "inc:2", {"config.json": "{}"}, weights)
+    assert weights.is_dir() and list(work_dir.iterdir()) == []
+    # An adapter is small, and the component keeps its files while it is loaded: it is still uploaded.
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    (adapter / "adapter_config.json").write_text('{"r": 16}')
+    backend.load_weight_files(WeightFiles(adapter, "adapter"), adapter_name="math@inc:3", runtime_load_id="inc:3")
+    assert events[-1][-1].parent == work_dir
+
+
+def test_a_component_reads_a_path_only_with_a_shared_filesystem_and_for_full_weights(component, server, tmp_path):
+    url, events, _, _ = component
+    started_service(url)
+    control = RemoteControl(url, CONTROL_TOKEN)
+    weights = tmp_path / "hf"
+    weights.mkdir()
+    with pytest.raises(RuntimeError, match=r"400.*--shared-filesystem"):
+        control.call("PUT", "weights", query={"layout": "full", "path": str(weights)})
+    server.shared_filesystem = True
+    refused = [
+        {"layout": "full", "path": "hf"},
+        {"layout": "full", "path": str(tmp_path / "missing")},
+        {"layout": "adapter", "adapter_name": "math@inc:2", "path": str(weights)},
+    ]
+    for query in refused:
+        with pytest.raises(RuntimeError, match=r"400.*absolute directory of full weights"):
+            control.call("PUT", "weights", query=query)
+    assert not [event for event in events if isinstance(event, tuple) and event[0] == "load"]
+
+
 def test_component_refuses_an_archive_that_leaves_its_directory(component, tmp_path):
     url, events, work_dir, _ = component
     started_service(url)
@@ -1214,6 +1261,7 @@ def test_component_refuses_an_archive_that_leaves_its_directory(component, tmp_p
         ({"url": "https://host", "model-path": " "}, "model-path must be a non-empty string"),
         ({"url": "https://host", "control-token-env": ""}, "control-token-env must be"),
         ({"url": "https://host", "region": "us"}, "unknown inference.remote fields: region"),
+        ({"url": "https://host", "shared-filesystem": "yes"}, "shared-filesystem must be true or false"),
         # A string is no list of URLs, and each member is a URL as inference.remote.url is.
         ({"url": "https://host", "slot-urls": "https://other"}, "slot-urls must be a list of URLs"),
         ({"url": "https://host", "slot-urls": ["https://other", 7]}, r"slot-urls\[1\] must be a string"),
@@ -1255,6 +1303,7 @@ def test_settings_read_dashed_keys_and_normalize_the_url():
             "inference-token-env": "B",
             "startup-timeout-s": 90.5,
             "model-path": "org/model",
+            "shared-filesystem": True,
         }
     )
     assert full.to_dict() == {
@@ -1264,7 +1313,9 @@ def test_settings_read_dashed_keys_and_normalize_the_url():
         "startup_timeout_s": 90.5,
         "model_path": "org/model",
         "slot_urls": ["https://b.example", "http://c.example:8000"],
+        "shared_filesystem": True,
     }
+    assert settings.shared_filesystem is False
     assert settings.to_dict()["slot_urls"] == []
     # A deployment file holds the mapping unchanged, and the mapping reads back as the same settings.
     for value in (settings, slots, full):

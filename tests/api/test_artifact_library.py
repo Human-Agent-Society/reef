@@ -24,12 +24,13 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.data_service import DataWorker, copy_scenario_artifacts, data_jobs
 from reef.control.operations.data_transfer import ArchiveWriters
+from reef.control.scenario.factory import FixedRecipe
 from reef.recipe import Recipe
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.task_import import DataScenarioStorage
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.data import SQLiteDataStore
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 DATA = "/reef/namespaces/acme/data"
 
@@ -62,13 +63,13 @@ def cell(tmp_path: Path, name: str) -> Dispatcher:
     data = SQLiteDataStore(tmp_path / "data", task_files)
     storage = SQLiteScenarioStorage(root / "records", task_files=task_files, data=data)
     dispatcher = Dispatcher(
-        TestPolicyRecipe(),
         UriBackend.factory(directory=root / "repository"),
         live=live_objects(runtime, runtime.inference, data_store=data),
         local_artifact_dir=root / "staged",
         scenario_storage=DataScenarioStorage(storage, data),
         record_storage=storage,
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
     dispatcher.workers.add(
         DataWorker(

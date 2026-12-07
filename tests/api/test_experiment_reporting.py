@@ -10,7 +10,7 @@ from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 
 from reef.observability import ExperimentRun
-from reef.train.job_queue import scenario_jobs
+from reef.train.service.worker import scenario_jobs
 
 
 class RunRecordingTracker(RecordingExperimentTracker):
@@ -71,7 +71,7 @@ def test_training_starts_and_reads_finish_while_the_tracker_blocks(tmp_path, mon
         value.train_from("math", base_artifact)
         assert entered.wait(5)
         value.train_from("math", trained)
-        value.activate("math", base_artifact)
+        value.serving.activate("math", base_artifact)
         assert value.get_or_create_scenario("math") is scenario
         assert tracker.starts == []
         release.set()

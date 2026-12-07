@@ -99,10 +99,10 @@ def build_executor(
         return LocalExecutor()
     section = config.get("sandbox") or {}
     if not isinstance(section, Mapping):
-        raise ReefError("evolution.sandbox must be a mapping")
+        raise ReefError("harness.sandbox must be a mapping")
     executor: ProgramExecutor
     if selects_remote_executor(kind):
-        executor = remote_executor_class(str(kind), setting="evolution.executor").from_config(section, values)
+        executor = remote_executor_class(str(kind), setting="harness.executor").from_config(section, values)
     elif kind == "sandbox":
         executor = host_sandbox().from_config(section, values)
     else:

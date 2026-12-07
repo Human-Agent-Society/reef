@@ -2,45 +2,16 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 from tests.support.runtime_stubs import StubTrainingComponent
+from tests.support.slime_launch import MODEL, deployment_config, settings_of
 
-from recipes.sao.recipe import SAORecipe
-from reef.api.serving import serving_runtime_config
+from reef.api.assembly.serving import serving_runtime_config
+from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat
-from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
 from reef.train.slime_backend import component as slime_component
-from reef.train.slime_backend.launch import SlimeDeployment, component_factory, slime_arguments
-
-SAO = {"trajectory": {"objective": "sao"}}
-#: The objectives that the SAO recipe provides, by backend.
-SAO_OBJECTIVES = SAORecipe.objectives
-
-MODEL = "/models/demo"
-
-
-def deployment_config(tmp_path: Path, *, inference: dict | None = None, training: dict | None = None) -> dict:
-    """The resolved configuration of a Slime deployment of SAO."""
-    raw = {
-        "recipe": {"implementation": "recipes.sao.recipe:SAORecipe"},
-        "inference": {"model-path": MODEL, "num-gpus": 2, **(inference or {})},
-        "training": {
-            "backend": "slime",
-            "ray-address": "ray://head:10001",
-            "options": {"global-batch-size": 4, "lr": 1e-6},
-            **(training or {}),
-        },
-    }
-    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
-    return config
-
-
-def settings_of(config: dict) -> dict:
-    return service_config_from_mapping(config).__dict__
+from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, component_factory, slime_arguments
 
 
 def test_native_training_options_become_slime_flags_unread():
@@ -57,7 +28,7 @@ def test_native_training_options_become_slime_flags_unread():
         "tensor_parallel_size": 2,
         "inference_options": {"context-length": 8192},
     }
-    assert slime_arguments(settings, loss_family="sao", environ={}) == [
+    assert slime_arguments(settings) == [
         "--lr=1e-06",
         "--use-critic",
         "--colocate",
@@ -80,7 +51,7 @@ def test_relative_paths_in_the_slime_options_resolve_against_the_working_directo
             "lr": 1e-6,
         },
     }
-    assert slime_arguments(settings, loss_family="sao", environ={}) == [
+    assert slime_arguments(settings) == [
         f"--save-hf={tmp_path}/work/checkpoints/hf/{{rollout_id}}",
         f"--load={tmp_path}/home/megatron",
         "--ref-load=/models/ref",
@@ -99,14 +70,17 @@ def test_slime_trains_and_the_inference_section_serves_its_checkpoints_on_an_inf
     assert [service["name"] for service in config["processes"]] == ["inference", "reef"]
     settings = settings_of(config)
     assert SlimeDeployment().http_environment(settings) == {}
-    runtime = SlimeDeployment().component_config(settings, default_parameters=SAO, objectives=SAO_OBJECTIVES)
-    assert (runtime["type"], runtime["loss_family"], runtime["ray_address"]) == (
+    runtime = SlimeDeployment().component_config(settings)
+    assert (runtime["type"], runtime["ray_address"]) == (
         "reef.train.slime_backend.launch:component_factory",
-        "sao",
         "ray://head:10001",
     )
-    # The config holds the recipe's Slime objectives, through which the component resolves each job's objective.
-    assert runtime["objectives"] == SAO_OBJECTIVES["slime"].to_json()
+    # The config names no loss family and no algorithm: each job's parameters name the job's algorithm and its
+    # options.
+    assert "loss_family" not in runtime
+    assert "objectives" not in runtime
+    assert "algorithm_options" not in runtime
+    assert "loss-type" not in runtime["settings"]["training_backend_options"]
     # Slime and the serving engines read the one resolved model path; Slime gets no serving settings.
     assert runtime["settings"]["training_backend_options"]["hf-checkpoint"] == MODEL
     assert set(runtime["settings"]) == {
@@ -156,19 +130,12 @@ def created_components(monkeypatch):
 
 
 def test_the_factory_builds_only_the_training_component(tmp_path, created_components):
-    runtime = SlimeDeployment().component_config(
-        settings_of(deployment_config(tmp_path)), default_parameters=SAO, objectives=SAO_OBJECTIVES
-    )
+    runtime = SlimeDeployment().component_config(settings_of(deployment_config(tmp_path)))
     component = component_factory({**runtime, "train_timeout_s": 600}, MODEL, {})
     assert component is created_components["components"][0]
     (settings,) = created_components["settings"]
-    # The recipe declares sao by name; the drivers get its reference and the recipe's declaration.
-    assert (settings.loss_family, settings.ray_address, settings.train_timeout_s) == (
-        "recipes.sao.slime:SaoAlgorithm",
-        "ray://head:10001",
-        600,
-    )
-    assert settings.objectives == SAO_OBJECTIVES["slime"]
+    assert (settings.ray_address, settings.train_timeout_s) == ("ray://head:10001", 600)
+    assert settings.teacher_options == {}
     # The deployment's execution sections select the training workers' executor.
     assert settings.execution == runtime["execution"]
     assert "--global-batch-size=4" in settings.arguments
@@ -177,22 +144,22 @@ def test_the_factory_builds_only_the_training_component(tmp_path, created_compon
     assert created_components["settings"][1].train_timeout_s == slime_component.DEFAULT_TRAIN_TIMEOUT_S
 
 
-def test_the_factory_hands_the_drivers_the_reference_of_a_built_in_family(tmp_path, created_components) -> None:
-    # A job's driver is a new process: it imports the family by its reference.
-    runtime = SlimeDeployment().component_config(
-        settings_of(deployment_config(tmp_path)),
-        default_parameters={"trajectory": {"objective": "sft"}},
-        objectives={},
-    )
-    component_factory(runtime, MODEL, {})
-    assert created_components["settings"][0].loss_family == "reef.train.slime_backend.sft:SftAlgorithm"
+def test_the_factory_hands_the_drivers_the_teacher_engines_options_by_name(tmp_path, created_components) -> None:
+    runtime = SlimeDeployment().component_config(settings_of(deployment_config(tmp_path)))
+    runtime["settings"] = {**runtime["settings"], "teacher_model_path": "/models/teacher", "teacher_timeout": 60.0}
+    component_factory(runtime, MODEL, {TEACHER_URL_ENV: "http://teacher:30000"})
+    (built,) = created_components["settings"]
+    # A job's driver gives each option the prefix of the job's loss family.
+    assert built.teacher_options == {
+        "teacher-url": "http://teacher:30000",
+        "teacher-model-path": "/models/teacher",
+        "teacher-timeout": 60.0,
+    }
 
 
 @pytest.mark.parametrize("value", [0, -1])
 def test_the_factory_refuses_a_train_timeout_that_is_not_positive(tmp_path, created_components, value):
-    runtime = SlimeDeployment().component_config(
-        settings_of(deployment_config(tmp_path)), default_parameters=SAO, objectives=SAO_OBJECTIVES
-    )
+    runtime = SlimeDeployment().component_config(settings_of(deployment_config(tmp_path)))
     with pytest.raises(ValueError, match="train_timeout_s must be positive"):
         component_factory({**runtime, "train_timeout_s": value}, MODEL, {})
     assert created_components["settings"] == []
@@ -200,9 +167,7 @@ def test_the_factory_refuses_a_train_timeout_that_is_not_positive(tmp_path, crea
 
 def test_the_factory_needs_a_ray_cluster(tmp_path, created_components, monkeypatch):
     monkeypatch.delenv("RAY_ADDRESS", raising=False)
-    runtime = SlimeDeployment().component_config(
-        settings_of(deployment_config(tmp_path)), default_parameters=SAO, objectives=SAO_OBJECTIVES
-    )
+    runtime = SlimeDeployment().component_config(settings_of(deployment_config(tmp_path)))
     with pytest.raises(RuntimeConfigError, match="Ray cluster"):
         component_factory({**runtime, "ray_address": ""}, MODEL, {})
     assert created_components["components"] == []

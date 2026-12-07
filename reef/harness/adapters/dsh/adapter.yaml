@@ -12,7 +12,7 @@
 name: dsh
 binary: dsh
 # The vendor's install channel at the pinned version. Harness evolution startup
-# installs it for the runs unless evolution.binary names a binary. The pin
+# installs it for the runs unless harness.binary names a binary. The pin
 # follows the alpha tag: the source line that was mapped and the binary that
 # was measured.
 install:

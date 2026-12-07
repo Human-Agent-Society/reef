@@ -14,22 +14,22 @@ import pytest
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
-from tests.support.samples_service import make_samples
+from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.artifact import Artifact, ArtifactPublicationError, DefaultStart, InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario import Scenario
+from reef.control.scenario.factory import FixedRecipe
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import CommitPendingError
-from reef.execution.workers import SERVICE_NAMES
+from reef.recipe.stages import PipelineSpec
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import TrainingCommit
 from reef.train.component import SavedCheckpoint, TrainingJob
-from reef.train.job_queue import CHECKS_QUEUE, JobQueueComponent
-from reef.train.pipeline import PipelineSpec
+from reef.train.service.worker import CHECKS_QUEUE, JobQueueComponent
 from reef.train.types import JobData
 
 
@@ -81,17 +81,18 @@ def local_scenario(tmp_path):
     _BlockingJobData.started = Event()
     _BlockingJobData.resume = Event()
     dispatcher = Dispatcher(
-        _LocalRecipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(backend),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-        # The test makes the samples and commits each step itself. No samples worker makes them, and control's local
-        # training workers run no cycle: a woken worker would prepare and commit the same result as the test.
-        components=frozenset(SERVICE_NAMES) - {"samples"},
+        # Control's local training workers run no cycle: a woken worker would prepare and commit the same result as
+        # the test.
         hold_local_cycles=True,
+        recipes=FixedRecipe(_LocalRecipe()),
     )
+    # The test makes the samples and commits each step itself: no samples worker makes them.
+    without_samples_worker(dispatcher)
     scenario = dispatcher.get_or_create_scenario("math")
     assert scenario is not None
     try:

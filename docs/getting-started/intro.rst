@@ -1,20 +1,58 @@
-Reef: continual learning for AI agents
-======================================
+Reef: Infrastructure for continually self-improving agents
+==========================================================
 
-Reef sits between an agent and its model. It records each model exchange and the feedback on it,
-such as a test result, a grader score or a user rating. A recipe turns that feedback into a new version of the
-model weights or of the agent's harness: its rules, prompts, skills and code. Reef evaluates and saves each version,
-decides which one serves, and records which version gave each response.
+An AI agent is a harness and a model. The harness is the agent's code, prompts, rules, skills and tools: it runs the
+task and calls the model. Reef encompasses both. It records each model call and the feedback on it, such as a test
+result, a grader score or a user rating. From that feedback it trains a new version of the model weights or of the
+harness.
+
+Reef evaluates each version, serves the one you choose, and records which version gave each response.
 
 .. figure:: ../assets/reef-overview-light.svg
-   :alt: The harness sends requests and feedback through Reef. Reef returns model responses and publishes new versions.
+   :alt: Reef encompasses the agent: its harness and its model. The harness sends model calls and feedback to Reef, and gets answers and a new harness back. Reef runs inference on the model and loads new weights into it.
 
-Where to go
------------
+Your harness keeps its code. It sends its model calls to Reef in place of the model provider, and sends one report
+per run. You choose how Reef learns from those reports with a recipe.
 
-- **Try it:** the `quickstart <quickstart.rst>`__ and the `harness tutorial <harness-tutorial.rst>`__.
-- **Understand it:** `the core loop <../concepts/core-loop.rst>`__.
-- **Run it:** the Guides, such as `Operate a deployment <../user-guide/operate.rst>`__.
-- **Use or write a recipe:** the `catalog <../user-guide/recipes.rst>`__ and `the recipe guide <../developer-guide/write-a-recipe.rst>`__.
-- **Extend it:** Extend Reef, such as `Write a harness method <../developer-guide/write-a-harness-method.rst>`__.
-- **Look something up:** the `settings <../reference/configuration-settings.rst>`__ and `services <../reference/services.rst>`__.
+Start here
+----------
+
+#. `Quickstart <quickstart.rst>`__: record your first model call and report on a laptop, with no GPU. Five minutes.
+#. `How Reef works <concepts.rst>`__: the five ideas, and which file sets what. Five minutes.
+#. Choose your path:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 40 26
+
+   * - You want to
+     - Read
+     - You need
+   * - Record your agent's calls and feedback, and train nothing yet
+     - `Connect an agent <../user-guide/connect-an-agent.rst>`__
+     - A model endpoint
+   * - Train a model on the feedback, and serve each new version
+     - `Use Reef <../user-guide/use-reef.rst>`__, then `Evolve a model <../user-guide/evolve-your-model.rst>`__
+     - Two GPUs, or a Tinker key
+   * - Improve a coding agent's rules and skills, without GPUs
+     - `Evolve a harness <../user-guide/evolve-your-harness.rst>`__
+     - A model endpoint
+   * - Pick a ready-made training method
+     - `Recipes <../user-guide/recipes.rst>`__
+     - Depends on the recipe
+   * - Write your own training method
+     - `Write a recipe <../developer-guide/write-a-recipe.rst>`__
+     - Python
+   * - Run Reef for a team or a product
+     - `Run Reef in production <../user-guide/production.rst>`__, then `Operate <../user-guide/operate.rst>`__
+     - Servers or a cloud account
+
+Look things up
+--------------
+
+- `Install Reef <installation.rst>`__: the server, the GPU image for training, or the client only.
+- `The deployment file <../reference/configuration.rst>`__ and `The recipe file <../reference/configuration-recipe.rst>`__:
+  what each file holds.
+- `Settings <../reference/configuration-settings.rst>`__: every key, with its type and default.
+- `HTTP API <../reference/http-api.rst>`__ and `Reef CLI <../reference/cli.rst>`__.
+- `Glossary <../reference/glossary.rst>`__: every term in one place.

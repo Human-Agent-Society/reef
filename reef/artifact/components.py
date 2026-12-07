@@ -1,6 +1,6 @@
 """The components a scenario's snapshots bind, and how each one is checked, imported and read.
 
-A recipe declares them (``Recipe.build_components``). A snapshot binds named
+The deployment declares them (``reef.control.scenario.live_objects.scenario_components``). A snapshot binds named
 components (``weights``, ``harness``, ``config``, ...). A scenario with no
 component records traffic only. The inference runtime loads the component of
 a weight kind; a client pulls the component that has a file tree.
@@ -115,7 +115,8 @@ class ComponentSpec:
     pulls, or ``None`` when no client pulls the component. ``layout`` checks
     an imported directory; ``None`` means the component takes no import.
 
-    Purpose: a recipe makes it in ``build_components``; the scenario reads it.
+    Purpose: the deployment makes it (``reef.control.scenario.live_objects.scenario_components``); the scenario
+    reads it.
     """
 
     validator: ArtifactValidator = field(default_factory=AcceptAnyArtifact)
@@ -149,8 +150,8 @@ class ScenarioComponents:
     component. A snapshot with several keeps each one in a directory named after
     it, and ``component_artifact`` reads that directory.
 
-    Purpose: a recipe makes it in ``build_components``; the scenario factory,
-    the committer, the dispatcher and the service read it.
+    Purpose: the deployment makes it (``reef.control.scenario.live_objects.scenario_components``); the scenario
+    factory, the committer, the dispatcher and the service read it.
     """
 
     components: Mapping[str, ComponentSpec] = field(default_factory=dict)
@@ -255,8 +256,8 @@ class ComponentChecks(ABC):
     ``directory`` as an artifact of ``component`` (``ScenarioComponents.validate``), and raises what they raise
     otherwise.
 
-    Purpose: the job worker of the training service (``reef.train.job_queue.TrainingJobWorker``) checks each
-    checkpoint with it before it stores the checkpoint. ``reef.control.scenario.live_objects.RecipeChecks`` gives the checks
+    Purpose: the job worker of the training service (``reef.train.service.worker.TrainingJobWorker``) checks each
+    checkpoint with it before it stores the checkpoint. ``reef.control.scenario.live_objects.DeploymentChecks`` gives the checks
     that a recipe declares.
     """
 

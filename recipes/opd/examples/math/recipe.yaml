@@ -1,0 +1,16 @@
+# The opd recipe of serve.yaml beside this file. run.sh mounts it on the campaign's scenario (REEF_SCENARIO,
+# opd-math by default) once Reef serves:
+#   reef scenario mount opd-math recipes/opd/examples/math/recipe.yaml
+recipe:
+  implementation: recipes.opd.recipe:OPDRecipe
+  samples:
+    max-teacher-tokens: 32768
+  jobs:
+    # The fewest samples of one job: one optimizer step of Slime's global batch, training.config.global_batch_size.
+    job-samples: 256
+  algorithm:
+    teacher: separate
+    teacher-update-rate: '0'
+    divergence: reverse
+    top-k: '1'
+    importance-sampling-cap: '0'

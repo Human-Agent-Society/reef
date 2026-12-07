@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import random
 import secrets
 import socket
 import sys
@@ -13,10 +14,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from reef.api.settings import ServiceSettings
-from reef.deploy.config_utils import DeployConfigError
+from reef.config.loading import DeployConfigError
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.deploy.process import log_status
-from reef.deploy.service_config import service_config_from_mapping
 from reef.execution.executor.arguments import native_arguments
 from reef.execution.processes import http_readiness_command
 from reef.inference.http import PROVIDER_APIS
@@ -148,21 +149,36 @@ def prepare_inference(config: dict[str, Any], settings: ServiceSettings) -> dict
     }
 
 
-def free_loopback_port(reserved: int) -> int:
-    """A free loopback port other than ``reserved``, the Reef server's port.
+#: The ports that ``free_loopback_port`` chooses from: below the ephemeral ports of Linux (from 32768) and of
+#: macOS and Windows (from 49152), from which the system takes the port of a socket bound to port 0 and of an
+#: outgoing connection.
+LOOPBACK_PORTS = range(20000, 32768)
 
-    The Reef server and the process that listens on the port share one
-    resolved endpoint. The actual server bind remains authoritative if another
-    process races it.
+#: How many random ports of ``LOOPBACK_PORTS`` ``free_loopback_port`` tries before it gives up.
+LOOPBACK_PORT_ATTEMPTS = 100
+
+
+def free_loopback_port(reserved: int) -> int:
+    """A loopback port of ``LOOPBACK_PORTS`` that no socket holds now, other than ``reserved``, the Reef server's port.
+
+    It names the port of an engine or of an inference component that ``reef serve`` starts: the process binds it
+    later, and the Reef server and that process share the endpoint. The port is outside the ephemeral ports, so
+    no other process that binds port 0 or connects out can take it before the process binds it. The process's
+    own bind stays authoritative: it fails if another process took the port meanwhile. Raise
+    ``DeployConfigError`` when ``LOOPBACK_PORT_ATTEMPTS`` random ports are all held.
     """
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
+    for port in random.sample(LOOPBACK_PORTS, LOOPBACK_PORT_ATTEMPTS):
         if port == reserved:
-            with socket.socket() as alternative:
-                alternative.bind(("127.0.0.1", 0))
-                port = alternative.getsockname()[1]
-    return port
+            continue
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        return port
+    raise DeployConfigError(
+        f"no free loopback port in {LOOPBACK_PORTS.start}-{LOOPBACK_PORTS.stop - 1} after {LOOPBACK_PORT_ATTEMPTS} tries"
+    )
 
 
 #: The process name of an inference component that ``reef serve`` starts on this host.
@@ -173,7 +189,9 @@ def local_inference_component(config: dict[str, Any], settings: ServiceSettings)
     """Start an inference component on this host, and record its address as the ``inference.remote`` section.
 
     The component (``python -m reef.inference.remote``) listens on a free
-    loopback port and may start only ``inference.backend`` engines. Its two
+    loopback port and may start only ``inference.backend`` engines. It shares
+    this host's files, so it loads full weights in place
+    (``inference.remote.shared-filesystem``). Its two
     tokens are generated into this process's environment, unless set, so the
     component and the Reef server inherit them. It joins the Ray cluster of
     the deployment (``RAY_ADDRESS``, which ``reef serve`` sets when the
@@ -183,7 +201,7 @@ def local_inference_component(config: dict[str, Any], settings: ServiceSettings)
     """
     python = os.environ.get("REEF_PYTHON", sys.executable)
     port = free_loopback_port(settings.port)
-    remote = RemoteInferenceSettings(url=f"http://127.0.0.1:{port}")
+    remote = RemoteInferenceSettings(url=f"http://127.0.0.1:{port}", shared_filesystem=True)
     control_token = os.environ.setdefault(remote.control_token_env, secrets.token_urlsafe(32))
     if os.environ.setdefault(remote.inference_token_env, secrets.token_urlsafe(32)) == control_token:
         raise DeployConfigError(f"{remote.control_token_env} and {remote.inference_token_env} must differ")
@@ -200,6 +218,7 @@ def local_inference_component(config: dict[str, Any], settings: ServiceSettings)
         str(port),
         "--work-dir",
         str(Path(config.get("run_dir", ".reef/run")) / INFERENCE_COMPONENT_PROCESS),
+        "--shared-filesystem",
     ]
     if settings.ray_address:
         command.extend(["--ray-address", settings.ray_address])

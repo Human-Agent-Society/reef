@@ -13,24 +13,24 @@ from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import StandInGenerator, task_for
 
 from reef.artifact import SnapshotRef
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.job_data import JobOutcome
 from reef.core.tasks import HarborTask
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, SupportsReceipt
-from reef.recipe.generated_tasks import GeneratedTaskJobData
-from reef.recipe.generated_tasks.generator import (
+from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.generator import (
     GeneratedTaskResult,
     GeneratorState,
     TaskGenerator,
     TaskValidationResult,
 )
-from reef.recipe.generated_tasks.stages import GeneratedTaskSamples, GeneratedTaskSettings
-from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioStore
-from reef.train.pipeline import TrainingPipeline
-from reef.train.sample2job import Sample2JobSettings
+from reef.train.jobs import JobsSettings
+from reef.train.jobs.generated_tasks import GeneratedTaskJobData
 
 DESCRIPTION = "shell tasks with hidden state under /var and /etc"
 
@@ -157,20 +157,20 @@ class CommittingPipeline(TrainingPipeline):
         return consumed
 
 
-def stage_settings(config: Mapping[str, object]) -> tuple[GeneratedTaskSettings, Sample2JobSettings]:
+def stage_settings(config: Mapping[str, object]) -> tuple[GeneratedTaskSettings, JobsSettings]:
     """Split one flat config, as a test writes it, into the settings of the two stages."""
     sample_names = {field.name for field in dataclasses.fields(GeneratedTaskSettings)}
-    batch_names = {field.name for field in dataclasses.fields(Sample2JobSettings)}
+    batch_names = {field.name for field in dataclasses.fields(JobsSettings)}
     unknown = sorted(set(config) - sample_names - batch_names)
     if unknown:
         raise ValueError(f"unknown stage settings: {', '.join(unknown)}")
     return (
         GeneratedTaskSettings(**{key: value for key, value in config.items() if key in sample_names}),
-        Sample2JobSettings(**{key: value for key, value in config.items() if key in batch_names}),
+        JobsSettings(**{key: value for key, value in config.items() if key in batch_names}),
     )
 
 
-def job_data_stage(settings: Sample2JobSettings, context: PipelineContext) -> GeneratedTaskJobData:
+def job_data_stage(settings: JobsSettings, context: PipelineContext) -> GeneratedTaskJobData:
     return GeneratedTaskJobData(context, buffer_size=settings.buffer_size, job_samples=settings.job_samples)
 
 
@@ -198,7 +198,7 @@ def rounds(
         training_mode=str(config.pop("training_mode", "auto")),
     )
     sample_settings, batch_settings = stage_settings(
-        {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, **config}
+        {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, "generation_retry_seconds": 0, **config}
     )
     generation = GeneratedTaskSamples(
         context, sample_settings, task_generator=task_generator, generator_client=service, worker=worker
@@ -206,10 +206,10 @@ def rounds(
     built = CommittingPipeline(
         context,
         session,
-        record2sample=generation,
-        sample2job=job_data_stage(batch_settings, context),
+        samples=generation,
+        jobs=job_data_stage(batch_settings, context),
     )
-    worker.generation = generation
+    worker.generation = built.stage
     return built, service
 
 
@@ -225,7 +225,7 @@ def handed_out_names(p: TrainingPipeline) -> list[str]:
 
 def job_size(p: TrainingPipeline) -> int:
     """The tasks that one task job takes: the ``job_samples`` of the pipeline's ``GeneratedTaskJobData``."""
-    size = p.sample2job.job_samples
+    size = p.jobs.job_samples
     assert size is not None
     return size
 

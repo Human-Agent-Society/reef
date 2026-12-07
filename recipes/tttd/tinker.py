@@ -1,39 +1,67 @@
-"""Tinker implementation of TTTD's unmasked policy loss and centered base KL."""
+"""Training, on Tinker: TTT-Discover's algorithm, with Tinker's built-in importance-sampling loss.
+
+The training service resolves ``TttdTinkerAlgorithm`` for a job whose ``objective`` is ``tttd``. Once for each job, it
+calls ``prepare_job`` with the job's complete data, which gives each rollout its adaptive-entropic advantage
+(``advantages.py``), as the Slime algorithm does. For each optimizer step, it calls ``inputs`` with the rows of
+the step. Tinker computes the loss on its side: ``importance_sampling`` takes a log-probability and an advantage
+for each token and sums ``-(p / q) * advantage`` over the tokens. So this class only shapes the advantages of
+each token, and adds the KL penalty to the frozen base model to them.
+
+``recipes/tttd/slime/worker.py`` is the same method on Slime, where the recipe computes the loss itself. This
+module imports no Tinker SDK and no torch.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from recipes.tttd.objective import tttd_advantages
-from reef.train.tinker_backend.losses import MatrixInput, TinkerLoss, TokenRow
-from reef.train.tinker_backend.objectives import TinkerObjective
+from recipes.tttd.advantages import comparison_set_advantages
+from reef.train.tinker_backend.objectives.base import MatrixInput, TinkerAlgorithm, TokenRow
 from reef.train.tinker_backend.schedule import next_steps
 from reef.train.tinker_backend.signals import TrainingSignal
 from reef.train.types import JobData
 
 
-class TttdTinkerObjective(TinkerObjective):
-    name = "tttd"
-    loss_family = "tttd"
+class TttdTinkerAlgorithm(TinkerAlgorithm):
+    """The ``tttd`` algorithm on Tinker: adaptive-entropic advantages on Tinker's ``importance_sampling`` loss,
+    with a centered KL penalty to the frozen base model.
 
-    def prepare(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
-        advantages, metrics = tttd_advantages(data)
+    Values: the attributes of ``TinkerAlgorithm``; ``name`` is ``tttd``. A job's ``objective`` parameter selects
+    the class by its reference. ``loss_fn`` is Tinker's ``importance_sampling``. A job
+    trains its data once.
+    Purpose: ``TTTDRecipe.algorithm`` and ``CoralRecipe.algorithm`` name it. The training service calls
+    ``prepare_job`` once for each job and ``inputs`` for each optimizer step. With a ``kl_coef`` above 0, the
+    service also gives the log-probabilities of each row's response tokens under the frozen base model.
+    """
+
+    name = "tttd"
+    # The KL penalty reads the frozen base model's log-probability of each response token.
+    needs_base_logprobs = True
+    # The ratio of the loss is not clipped, so a second pass over the data, which is off-policy, is refused.
+    supports_multiple_epochs = False
+
+    def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
+        """Every job trains. Each rollout's advantage comes from the rewards of its whole comparison set.
+
+        The metrics hold the advantages, the beta of each comparison set, and ``constant_groups_retained``.
+        The state counts the jobs (``steps``).
+        """
+        advantages, metrics = comparison_set_advantages(data)
         steps = next_steps(state)
         return TrainingSignal("train", {"steps": steps}, {**metrics, "steps": steps}, advantages)
-
-
-class TttdTinkerLoss(TinkerLoss):
-    loss_family = "tttd"
-    needs_base_logprobs = True
 
     def inputs(
         self, rows: Sequence[TokenRow], base_logprobs: Sequence[Sequence[float]], *, kl_coef: float
     ) -> list[dict[str, list[Any] | MatrixInput]]:
+        # Without a KL coefficient, each response token has the advantage of its rollout.
         if not kl_coef:
             return [row.inputs([row.advantage] * len(row.mask)) for row in rows]
         if len(base_logprobs) != len(rows):
             raise ValueError("TTTD base KL requires one frozen-base log-probability row per sample")
+
+        # 1. At each token that the loss mask selects, the difference between the sampled log-probability and
+        #    the frozen base model's: how far the policy has moved from the base.
         differences = []
         count = 0
         for row, base in zip(rows, base_logprobs, strict=True):
@@ -45,9 +73,13 @@ class TttdTinkerLoss(TinkerLoss):
             count += sum(row.mask)
         if count <= 0:
             raise ValueError("TTTD base KL requires at least one selected response token")
+
+        # 2. The average difference over the selected tokens of the step.
         mean = sum(sum(values) for values in differences) / count
-        # The mask gates only KL. TTTD's policy term retains the trajectory
-        # advantage on forced prefill tokens, matching its Slime objective.
+
+        # 3. The centered penalty: a selected token whose difference is above the average loses advantage, and
+        #    one below the average gains it. The mask selects the tokens of the KL penalty only: the policy term
+        #    keeps the rollout's advantage on every response token, forced prefill tokens included, as on Slime.
         return [
             row.inputs(
                 [
@@ -57,3 +89,6 @@ class TttdTinkerLoss(TinkerLoss):
             )
             for row, values in zip(rows, differences, strict=True)
         ]
+
+
+__all__ = ["TttdTinkerAlgorithm"]

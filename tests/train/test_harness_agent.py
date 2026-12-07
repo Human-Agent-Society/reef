@@ -13,15 +13,21 @@ import sys
 import textwrap
 import threading
 from collections.abc import Iterator
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from tests.support.harness_jobs import TreeArtifacts, build_harness_backend, harness_recipe
+from tests.support.harness_jobs import (
+    IdleMethod,
+    TreeArtifacts,
+    build_harness_backend,
+    harness_component,
+    harness_recipe,
+)
 from tests.support.harness_service import backend_step
 from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER, StandInRemoteExecutor
 
-from reef.core.errors import ConfigError
 from reef.core.plugins import PluginConfigError
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.e2b import E2BExecutor
@@ -185,10 +191,19 @@ def test_a_method_folder_needs_a_start_prompt(tmp_path: Path) -> None:
         AgentMethod.from_config({"prompts": str(folder)})
 
 
-def test_a_method_that_runs_an_agent_needs_evolution_agent(tmp_path: Path) -> None:
-    method = AgentMethod.from_config({"prompts": str(method_folder(tmp_path))})
-    with pytest.raises(ConfigError, match=r"AgentMethod runs a coding agent: set evolution\.agent"):
-        harness_recipe(tmp_path, method)
+def test_a_method_that_runs_an_agent_needs_harness_agent(tmp_path: Path) -> None:
+    """A job whose method runs a coding agent fails its check on a deployment without ``harness.agent``."""
+    recipe, live = harness_recipe(tmp_path, IdleMethod())
+    component = harness_component(live)
+    settings = replace(
+        recipe.job_settings(),
+        method={
+            "module": "reef.train.harness_backend:AgentMethod",
+            "config": {"prompts": str(method_folder(tmp_path))},
+        },
+    )
+    with pytest.raises(ValueError, match=r"AgentMethod runs a coding agent: set harness\.agent"):
+        component.job_objects(settings)
 
 
 def test_agent_settings_choose_the_adapter_and_the_isolation(monkeypatch, tmp_path: Path) -> None:

@@ -10,7 +10,7 @@ component (``reef.train.harness_backend.component``):
     out on the head tree first. Write them to a fresh ``Workspace``, then
     ``propose`` runs the method in it:
 
-    1. Call ``Method.run`` once with the job's services, and keep its
+    1. Call ``HarnessAlgorithm.run`` once with the job's services, and keep its
        model calls with the job record, even when it raises.
     2. Read what the method says about its job from ``output/``, clipped
        and redacted as the record keeps it, and its files from ``state/``.
@@ -65,9 +65,10 @@ from reef.harness.tree import HarnessTree, validate_tree
 from reef.harness.tree.checks import clip_record_text, clip_record_value, directive_shaped, secret_shaped
 from reef.train.backend import ArtifactTextFiles, PreparedHarnessJob
 from reef.train.harness_backend.calls import JobCalls, call_tokens
-from reef.train.harness_backend.contract import AgentExecution, Method, MethodJob
+from reef.train.harness_backend.contract import AgentExecution, HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.records import CALLS_FILE, JobRecord
 from reef.train.harness_backend.services import JobServices
+from reef.train.harness_backend.settings import JobLimits
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import JobOutput, Workspace
 from reef.train.types import JobData, TrainingCommit
@@ -138,40 +139,10 @@ class JobProgress:
         )
 
 
-@dataclass(frozen=True)
-class JobLimits:
-    """The deployment's budgets for harness jobs.
-
-    Values: every count is an integer ≥ 0, where 0 turns its limit off.
-    ``max_steps`` caps automatic jobs; ``max_failure_streak`` skips
-    automatic jobs after that many rejections in a row;
-    ``max_model_calls_per_step`` caps one job's model calls;
-    ``max_runs_per_step`` caps the runs the method's
-    ``services.evaluate`` runs in one job.
-    Purpose: ``HarnessTrainingComponent`` builds it from ``evolution``; the
-    backend reads it in every job.
-    """
-
-    max_steps: int = 0
-    max_failure_streak: int = 0
-    max_model_calls_per_step: int = 0
-    max_runs_per_step: int = 0
-
-    def __post_init__(self) -> None:
-        for label, value in (
-            ("max_steps", self.max_steps),
-            ("max_failure_streak", self.max_failure_streak),
-            ("max_model_calls_per_step", self.max_model_calls_per_step),
-            ("max_runs_per_step", self.max_runs_per_step),
-        ):
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{label} must be an integer of at least 0 (0 turns the limit off)")
-
-
 class HarnessBackend(HarnessCandidateEvaluator):
     """Evolve one harness component: one candidate per job, evaluated against the head tree.
 
-    Values: ``method`` is the deployment's ``Method``, the one part of a job that is not Reef's; methods never
+    Values: ``method`` is the deployment's ``HarnessAlgorithm``, the one part of a job that is not Reef's; methods never
     subclass the backend. ``models`` are the scenario's model bindings for every job. ``agent`` is the
     deployment's coding agent, ``None`` when it configured none or the method
     does not run it. ``evaluator`` is ``None`` when the deployment configured
@@ -185,7 +156,7 @@ class HarnessBackend(HarnessCandidateEvaluator):
         self,
         *,
         descriptor: AdapterDescriptor,
-        method: Method,
+        method: HarnessAlgorithm,
         agent: AgentExecution | None,
         evaluator: HarnessTaskEvaluator | None,
         tasks: EvaluationTasks,
@@ -339,7 +310,7 @@ class HarnessBackend(HarnessCandidateEvaluator):
             agent=self.agent,
         )
         try:
-            self.method.run(MethodJob(workspace, services))
+            self.method.run(HarnessJob(workspace, services))
         finally:
             # Written even when the job raised: the calls before the failure are the job's record.
             self.records.write(workspace.root, CALLS_FILE, calls.entries)
@@ -555,4 +526,4 @@ def require_harness_candidate(candidate: UpdateCandidate | None) -> HarnessCandi
     return candidate
 
 
-__all__ = ["JOB_PHASES", "HarnessBackend", "JobLimits", "JobProgress", "screened_requires"]
+__all__ = ["JOB_PHASES", "HarnessBackend", "JobProgress", "screened_requires"]

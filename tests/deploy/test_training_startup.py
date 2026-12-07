@@ -1,5 +1,6 @@
 """Weight recipes assemble their inference component and Reef server process through the shared config path."""
 
+import errno
 import json
 import os
 import subprocess
@@ -12,13 +13,14 @@ from unittest.mock import patch
 import pytest
 import yaml
 
-from reef.api.serving import serving_runtime_config
-from reef.api.settings import ServiceSettings
+from reef.api.assembly.serving import serving_runtime_config
 from reef.cli import main
+from reef.config.loading import DeployConfigError, interpolate_config
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.core.weight_layout import ArtifactFormat
 from reef.deploy import inference as inference_deploy
 from reef.deploy import orchestrator
-from reef.deploy.config_utils import DeployConfigError, interpolate_config
 from reef.deploy.execution import validate_processes
 from reef.deploy.inference import (
     INFERENCE_COMPONENT_PROCESS,
@@ -27,7 +29,7 @@ from reef.deploy.inference import (
     local_inference_component,
 )
 from reef.deploy.orchestrator import _Stack, resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
+from reef.execution.listener import bind_listener
 from reef.train.slime_backend.launch import SlimeDeployment, global_batch_size, slime_arguments
 
 RECIPE = "recipes.sao.recipe:SAORecipe"
@@ -38,22 +40,18 @@ INFERENCE_TOKEN_ENV = "REEF_REMOTE_INFERENCE_TOKEN"
 
 def training_config():
     return {
-        "recipe": {"implementation": RECIPE},
-        "pipeline": {"sample2job": {"config": {"buffer_size": 4}}},
         "inference": {"model-path": "/models/demo"},
-        "training": {"options": {"lr": 0.000001, "use-critic": True, "global-batch-size": 4}},
+        "training": {"backend": "slime", "options": {"lr": 0.000001, "use-critic": True, "global-batch-size": 4}},
     }
 
 
 def slime_runtime_config(config):
-    return SlimeDeployment().component_config(
-        asdict(service_config_from_mapping(config)), default_parameters={}, objectives={}
-    )
+    return SlimeDeployment().component_config(asdict(service_config_from_mapping(config)))
 
 
 def slime_argv(config):
     """The arguments the Reef server gives Slime's parser for this resolved deployment config."""
-    return slime_arguments(slime_runtime_config(config)["settings"], loss_family="", environ={})
+    return slime_arguments(slime_runtime_config(config)["settings"])
 
 
 def serving_config(config, artifact_format=FULL_WEIGHTS):
@@ -70,11 +68,10 @@ def clean_environment():
         yield
 
 
-def test_cli_and_yaml_share_selected_recipe_and_native_option_parsing(tmp_path):
+def test_cli_and_yaml_share_native_option_parsing(tmp_path):
     overrides = {
-        "recipe.implementation": RECIPE,
         "inference.model-path": "/models/demo",
-        "pipeline.sample2job.config.buffer_size": "8",
+        "training.backend": "slime",
         "training.options.lr": "0.000002",
         "training.options.use-critic": "true",
         "training.options.global-batch-size": "4",
@@ -85,7 +82,6 @@ def test_cli_and_yaml_share_selected_recipe_and_native_option_parsing(tmp_path):
     cli_config, _ = resolve_deployment_config(command_line_config({}), overrides, tmp_path / "cli")
     for config in (file_config, cli_config):
         reef = config["reef"]
-        assert config["pipeline"] == {"sample2job": {"config": {"buffer_size": 8}}}
         assert reef["training_backend_options"] == {
             "lr": "0.000002",
             "use-critic": True,
@@ -131,7 +127,7 @@ def test_cli_and_yaml_share_selected_recipe_and_native_option_parsing(tmp_path):
         (
             {
                 "inference.backend": "none",
-                "inference.handler-factory": "reef.inference.sglang.chat:SGLangInferenceHandler",
+                "inference.handler-factory": "reef.inference.engines.sglang.chat:SGLangInferenceHandler",
             },
             "remove inference.handler-factory",
         ),
@@ -142,7 +138,7 @@ def test_cli_and_yaml_share_selected_recipe_and_native_option_parsing(tmp_path):
         ({"inference.options.pp-size": "2"}, "managed by Reef"),
         ({"inference.options.sglang-context-length": "1024"}, "without the sglang- prefix"),
         ({"execution.training.backend": "uni"}, "requires execution.training.backend: ray"),
-        ({"recipe.config.max-stalenes": "2"}, "unknown configuration flag"),
+        ({"recipe.config.max-stalenes": "2"}, "sets a recipe, and the deployment file holds none"),
         (
             {"inference.backend": "vllm", "inference.num-gpus": "2", "inference.tensor-parallel-size": "1"},
             "vllm serves one engine",
@@ -194,8 +190,8 @@ def test_cli_only_training_resolves_public_config_references(tmp_path):
     config, _ = resolve_deployment_config(
         command_line_config({}),
         {
-            "recipe.implementation": RECIPE,
             "inference.model-path": "/models/demo",
+            "training.backend": "slime",
             "training.config.checkpoint_dir": "work/checkpoints",
             "training.options.hf-checkpoint": "${inference.model-path}",
             "training.options.save": "${training.config.checkpoint_dir}/megatron",
@@ -211,7 +207,7 @@ def test_cli_only_training_resolves_public_config_references(tmp_path):
 def test_cli_only_training_downloads_once_and_transports_the_resolved_config(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     downloads, configs, paths = [], [], []
-    from reef.deploy import config_utils as config_module
+    from reef.config import loading as config_module
     from reef.deploy import inference
 
     def download(model):
@@ -241,12 +237,10 @@ def test_cli_only_training_downloads_once_and_transports_the_resolved_config(tmp
         main(
             [
                 "serve",
-                "--recipe.implementation",
-                RECIPE,
                 "--inference.model-path",
                 "org/model",
-                "--pipeline.sample2job.config.buffer_size",
-                "8",
+                "--training.backend",
+                "slime",
                 "--training.options.use-critic",
                 "true",
                 "--training.options.global-batch-size",
@@ -257,14 +251,12 @@ def test_cli_only_training_downloads_once_and_transports_the_resolved_config(tmp
     assert downloads == ["org/model"]
     reef = configs[0]["reef"]
     assert reef["model_path"] == "/downloaded/snapshot"
-    assert configs[0]["pipeline"] == {"sample2job": {"config": {"buffer_size": 8}}}
     assert interpolate_config(configs[0], reef["training_backend_options"]["hf-checkpoint"]) == reef["model_path"]
     assert not paths[0].exists()
     assert not (tmp_path / "reef.yaml").exists()
 
 
-@pytest.mark.parametrize("recipe", [RECIPE, "recipes.openclawrl.recipe:OpenClawRLRecipe"])
-def test_training_planning_does_not_import_gpu_packages(tmp_path, recipe):
+def test_training_planning_does_not_import_gpu_packages(tmp_path):
     script = """
 import sys
 class NoTrainingImports:
@@ -278,11 +270,6 @@ config, _ = resolve_deployment_config(json.loads(sys.argv[1]), None, sys.argv[2]
 assert config['processes'][-1]['name'] == 'reef'
 """
     raw = training_config()
-    raw["recipe"]["implementation"] = recipe
-    if "openclawrl" in recipe:
-        raw["pipeline"]["record2sample"] = {
-            "config": {"prm_url": "http://external:23001", "prm_tokenizer_path": "/models/judge"}
-        }
     result = subprocess.run(
         [sys.executable, "-c", script, json.dumps(raw), str(tmp_path / "serve.yaml")],
         capture_output=True,
@@ -318,7 +305,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-HTTPServer(('127.0.0.1', config['reef']['port']), Handler).serve_forever()
+# Serve on the listener that reef serve bound for reef.port 0, as the Reef server does.
+server = HTTPServer(('127.0.0.1', 0), Handler, bind_and_activate=False)
+server.socket.close()
+server.socket = socket.socket(fileno=int(os.environ['REEF_LISTENER_FD']))
+assert server.socket.getsockname()[1] == config['reef']['port']
+server.serve_forever()
 """
 
 
@@ -335,7 +327,8 @@ def test_generated_processes_share_tokens_and_ray_cluster_and_clean_up(
 
     monkeypatch.setattr(orchestrator, "acquire_ray_runtime", acquire)
     raw = training_config()
-    raw["reef"] = {"port": free_loopback_port(0), "ready-timeout": 15}
+    listener = bind_listener("127.0.0.1", 0)
+    raw["reef"] = {"port": listener.getsockname()[1], "ready-timeout": 15}
     raw["training"].update({"ray-namespace": "test-namespace", "ready-timeout": 15})
     if external_cluster:
         raw["training"]["ray-address"] = "127.0.0.1:6380"
@@ -349,7 +342,14 @@ def test_generated_processes_share_tokens_and_ray_cluster_and_clean_up(
         service["cwd"] = str(tmp_path)
     run_dir = tmp_path / "stack"
     run_dir.mkdir()
-    stack = _Stack(config, validate_processes(config, "test.yaml"), run_dir, 15, tmp_path / "serve.yaml")
+    stack = _Stack(
+        config,
+        validate_processes(config, "test.yaml"),
+        run_dir,
+        15,
+        tmp_path / "serve.yaml",
+        listeners={"reef": listener},
+    )
     try:
         if inference_fails:
             with pytest.raises(RuntimeError, match=r"inference.*exited"):
@@ -357,6 +357,8 @@ def test_generated_processes_share_tokens_and_ray_cluster_and_clean_up(
             assert not (tmp_path / "http.json").exists()
         else:
             stack.start()
+            # Only the Reef server holds its port: this process closed its own copy once the server started.
+            assert listener.fileno() == -1
             started = json.loads((tmp_path / "inference.json").read_text())
             child = json.loads((tmp_path / "http.json").read_text())
             cluster = "127.0.0.1:6380" if external_cluster else "127.0.0.1:6379"
@@ -370,6 +372,8 @@ def test_generated_processes_share_tokens_and_ray_cluster_and_clean_up(
             assert started["env"][CONTROL_TOKEN_ENV] != started["env"][INFERENCE_TOKEN_ENV]
     finally:
         stack.shutdown(grace=1)
+    # A listener whose server never started is closed with the stack.
+    assert listener.fileno() == -1
     assert released == ([] if external_cluster else [True])
     for path in run_dir.glob("*.worker.json"):
         for pid in json.loads(path.read_text())["pids"].values():
@@ -380,7 +384,7 @@ def test_generated_processes_share_tokens_and_ray_cluster_and_clean_up(
 def test_local_inference_component_listens_on_loopback_and_records_its_address(tmp_path):
     config = {"reef": {}, "run_dir": str(tmp_path / "run")}
     settings = ServiceSettings(
-        recipe=RECIPE, port=8900, inference_backend="vllm", ray_address="10.0.0.1:6379", training_ready_timeout=77
+        port=8900, inference_backend="vllm", ray_address="10.0.0.1:6379", training_ready_timeout=77
     )
     service = local_inference_component(config, settings)
     port = int(service["command"][service["command"].index("--port") + 1])
@@ -398,9 +402,12 @@ def test_local_inference_component_listens_on_loopback_and_records_its_address(t
         str(port),
         "--work-dir",
         str(tmp_path / "run" / INFERENCE_COMPONENT_PROCESS),
+        "--shared-filesystem",
         "--ray-address",
         "10.0.0.1:6379",
     ]
+    # The component runs on this host, so it reads full weights at the control plane's paths.
+    assert config["reef"]["inference_remote"]["shared_filesystem"] is True
     assert service["ready"][-1] == str(port)
     assert service["ready_timeout"] == 77
     assert config["reef"]["inference_remote"]["control_token_env"] == CONTROL_TOKEN_ENV
@@ -412,7 +419,7 @@ def test_local_inference_component_keeps_operator_tokens_and_defaults_to_sglang(
     monkeypatch.setenv(CONTROL_TOKEN_ENV, "control")
     monkeypatch.setenv(INFERENCE_TOKEN_ENV, "inference")
     config = {"reef": {}}
-    service = local_inference_component(config, ServiceSettings(recipe=RECIPE))
+    service = local_inference_component(config, ServiceSettings())
     command = service["command"]
     assert command[command.index("--engine") + 1] == "sglang"
     assert command[command.index("--work-dir") + 1] == str(Path(".reef/run") / INFERENCE_COMPONENT_PROCESS)
@@ -424,13 +431,15 @@ def test_local_inference_component_refuses_one_token_for_control_and_inference(m
     monkeypatch.setenv(CONTROL_TOKEN_ENV, "shared")
     monkeypatch.setenv(INFERENCE_TOKEN_ENV, "shared")
     with pytest.raises(DeployConfigError, match="must differ"):
-        local_inference_component({"reef": {}}, ServiceSettings(recipe=RECIPE))
+        local_inference_component({"reef": {}}, ServiceSettings())
 
 
-def test_free_loopback_port_skips_the_reserved_port(monkeypatch):
-    class Listener:
-        ports = iter((8900, 41000))
+def test_free_loopback_port_is_outside_the_ephemeral_ports_and_skips_reserved_and_held_ports(monkeypatch):
+    # The ports a socket bound to port 0 gets are ephemeral: Linux's start at 32768, macOS's and Windows's at 49152.
+    assert free_loopback_port(0) in range(20000, 32768)
+    held = {20001}
 
+    class Probe:
         def __enter__(self):
             return self
 
@@ -438,14 +447,15 @@ def test_free_loopback_port_skips_the_reserved_port(monkeypatch):
             return None
 
         def bind(self, address):
-            assert address == ("127.0.0.1", 0)
+            if address[1] in held:
+                raise OSError(errno.EADDRINUSE, "address already in use")
 
-        def getsockname(self):
-            return ("127.0.0.1", next(self.ports))
-
-    assert free_loopback_port(8900) != 8900
-    monkeypatch.setattr(inference_deploy.socket, "socket", Listener)
-    assert free_loopback_port(8900) == 41000
+    monkeypatch.setattr(inference_deploy.socket, "socket", Probe)
+    monkeypatch.setattr(inference_deploy.random, "sample", lambda population, count: [20000, 20001, 20002])
+    assert free_loopback_port(20000) == 20002
+    held.add(20002)
+    with pytest.raises(DeployConfigError, match="no free loopback port in 20000-32767"):
+        free_loopback_port(20000)
 
 
 @pytest.mark.parametrize(
@@ -458,8 +468,6 @@ def test_free_loopback_port_skips_the_reserved_port(monkeypatch):
 )
 def test_no_local_inference_component_without_local_engines(tmp_path, change):
     raw = {**training_config(), **change}
-    if "backend" in change["inference"]:
-        raw["recipe"]["implementation"] = "reef.recipe.sft.recipe:SFTRecipe"
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert [service["name"] for service in config["processes"]] == ["reef"]
     assert not config["processes"][0].get("depends_on")
@@ -585,7 +593,6 @@ def test_vllm_serving_engines_get_their_options_and_slime_gets_no_engine_flags(t
 
 def test_a_deployment_without_an_inference_engine_trains_on_every_gpu(tmp_path):
     overrides = {
-        "recipe.implementation": "reef.recipe.sft.recipe:SFTRecipe",
         "inference.model-path": "/models/demo",
         "inference.backend": "none",
         "training.options.actor-num-gpus-per-node": "8",
@@ -603,23 +610,6 @@ def test_a_deployment_without_an_inference_engine_trains_on_every_gpu(tmp_path):
         for argument in argv
     )
     assert serving_config(config, None)["type"] == "none"
-
-
-def test_a_deployment_without_an_inference_engine_refuses_a_composite_recipe(tmp_path):
-    raw = {
-        "recipe": {
-            "implementation": "reef.recipe.composite:CompositeRecipe",
-            "config": {
-                "components": {
-                    "weights": {"implementation": "reef.recipe.sft.recipe:SFTRecipe"},
-                    "records": {"implementation": "recipe"},
-                }
-            },
-        },
-        "inference": {"model-path": "/models/demo", "backend": "none"},
-    }
-    with pytest.raises(DeployConfigError, match="cannot serve a composite recipe"):
-        resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
 
 
 def test_slime_serves_on_a_remote_inference_component(tmp_path):

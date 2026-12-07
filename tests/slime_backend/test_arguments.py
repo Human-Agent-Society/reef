@@ -6,7 +6,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-from tests.support.objectives import SLIME_OBJECTIVES
+from tests.support.objectives import SLIME_ALGORITHMS
 
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.slime_arguments import (
@@ -107,14 +107,12 @@ def test_finalize_arguments_rejects_nonpositive_critic_steps() -> None:
 @pytest.mark.unit
 def test_loss_family_projection_uses_public_slime_primitives() -> None:
     # The driver stamps a recipe family's reference beside its name.
-    sao = slime_args(loss_family="sao", loss_family_ref=SLIME_OBJECTIVES.loss_families["sao"])
+    sao = slime_args(loss_family="sao", loss_family_ref=SLIME_ALGORITHMS["sao"])
     configure_reef_loss_args(sao)
     assert sao.advantage_estimator == "cispo"
-    # The configured estimator stays on record for a job of another family.
-    assert sao.reef_configured_advantage_estimator == "grpo"
     assert sao.compute_advantages_and_returns is True
 
-    topk = slime_args(loss_family="openclawrl", loss_family_ref=SLIME_OBJECTIVES.loss_families["openclawrl"])
+    topk = slime_args(loss_family="openclawrl", loss_family_ref=SLIME_ALGORITHMS["openclawrl"])
     configure_reef_loss_args(topk)
     assert topk.compute_advantages_and_returns is True
 
@@ -371,3 +369,10 @@ def test_slime_parses_tensor_parallel_arguments_without_the_workers_cuda_variabl
     monkeypatch.setattr(slime_arguments, "finalize_reef_slime_args", lambda args, arguments: None)
     startup.parse_slime_args(["--tensor-model-parallel-size=4"])
     assert seen == ["1"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("size", [None, 0, -1, True])
+def test_fixed_batching_requires_a_positive_microbatch_size(size) -> None:
+    with pytest.raises(ValueError, match="Fixed batching needs a positive micro_batch_size"):
+        SlimeArguments(use_dynamic_batch_size=False, micro_batch_size=size)

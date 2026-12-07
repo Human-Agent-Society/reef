@@ -19,18 +19,22 @@ from dataclasses import dataclass
 from datetime import UTC
 from typing import Any
 
+import aiohttp
+from reef_client.provider_protocol import provider_headers
+
 from reef.artifact.artifact import Artifact
 from reef.core.config import config_option
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
 from reef.core.served_models import ServedArtifact
 from reef.inference.interfaces import (
     FULL_WEIGHT_NAME_PREFIX,
+    ConnectionUse,
     InferenceArtifact,
     InferenceHandler,
     InferenceRuntime,
     InferenceStream,
+    ProviderConnections,
 )
-from reef.inference.provider_protocol import provider_headers
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry, config_secret, config_string
 from reef.inference.residency import ADAPTER_NAME_PREFIX
 
@@ -69,6 +73,8 @@ OPENROUTER_OVER_BUDGET = "weight_exceeds_budget"
 OPENROUTER_BUDGET_LIMITS = ("openrouter_guardrail_budget", "openrouter_workspace_budget", "openrouter_key_limit")
 #: The error ``code`` and ``type`` with which OpenAI answers 429 for an account whose quota ran out.
 OPENAI_QUOTA_CODE = "insufficient_quota"
+#: The ``error.metadata`` field of OpenRouter's 403 for an input that its moderation flagged.
+OPENROUTER_MODERATION_FIELD = "flagged_input"
 
 # -- Provider refusals --------------------------------------------------------
 
@@ -103,10 +109,14 @@ def upstream_limit(status: int, body: str, *, retry_after: float | None) -> Upst
     - A 402 whose ``limit_source`` is in ``OPENROUTER_PAYMENT_LIMITS``, or whose ``error.metadata.reason`` is
       ``OPENROUTER_OVER_BUDGET``, is ``PAYMENT``, also with a ``Retry-After``.
     - Any other 402 is ``RATE`` with a ``Retry-After`` wait, else ``PAYMENT``, whatever its body holds.
-    - A 403 whose ``limit_source`` is in ``OPENROUTER_BUDGET_LIMITS`` is ``PAYMENT``, also with a ``Retry-After``;
-      any other 403 is None.
+    - A 403 whose ``limit_source`` is in ``OPENROUTER_BUDGET_LIMITS`` is ``PAYMENT``, also with a ``Retry-After``.
+      A 403 whose ``error.metadata`` has ``OPENROUTER_MODERATION_FIELD`` refused the content, not the key, so it is
+      None. Any other 403 is ``ACCESS``.
+    - A 401 is ``ACCESS``.
     - Any other status is None.
     """
+    if status == 401:
+        return UpstreamLimit.ACCESS
     if status not in (402, 403, 429):
         return None
     try:
@@ -123,7 +133,9 @@ def upstream_limit(status: int, body: str, *, retry_after: float | None) -> Upst
     source = metadata.get("limit_source")
     source = source if isinstance(source, str) else None
     if status == 403:
-        return UpstreamLimit.PAYMENT if source in OPENROUTER_BUDGET_LIMITS else None
+        if source in OPENROUTER_BUDGET_LIMITS:
+            return UpstreamLimit.PAYMENT
+        return None if OPENROUTER_MODERATION_FIELD in metadata else UpstreamLimit.ACCESS
     if source == OPENROUTER_IN_FLIGHT_LIMIT:
         return UpstreamLimit.RATE
     if source in OPENROUTER_PAYMENT_LIMITS or metadata.get("reason") == OPENROUTER_OVER_BUDGET or retry_after is None:
@@ -177,7 +189,7 @@ class ProviderRequestHeaders(RequestHeadersFactory):
     Purpose: an :class:`HttpInferenceHandler` that calls a provider asks it
     for the headers of each call. ``headers(artifact, path)`` returns the
     identity headers of ``artifact`` followed by
-    :func:`~reef.inference.provider_protocol.provider_headers` for ``path``.
+    :func:`~reef_client.provider_protocol.provider_headers` for ``path``.
     """
 
     def __init__(self, api_key: str) -> None:
@@ -211,9 +223,15 @@ class HttpInferenceHandler(InferenceHandler):
     limit that its reply names (``upstream_limit``); the handler sends each request once. A successful status
     whose body is not one JSON object raises ``UpstreamStatusError`` with status 502 and ``is_unusable_answer``,
     since the provider failed and not the caller.
-    ``inference_stream`` owns its provider session until it returns: on any failure or cancellation before then it
-    closes the session and re-raises. The returned ``InferenceStream`` then owns the session, and its ``close``
-    releases it.
+    ``connections`` is the inference service's shared session (``ProviderConnections``, set by ``use_connections``),
+    or None. A call goes through that session when it is open on the running event loop, else through a session that
+    the call makes and closes. Each call keeps its own timeout of ``timeout_s`` seconds. A call on an idle connection
+    of the shared pool that fails with ``ServerDisconnectedError`` or ``ClientOSError`` before its response headers
+    arrive is sent once more (``send``); no call is sent again after its headers arrived.
+    ``inference_stream`` owns its provider response, and a session of its own, until it returns: on any failure or
+    cancellation before then it releases them and re-raises. The returned ``InferenceStream`` then owns them, and its
+    ``close`` releases the response, which gives a completely read connection back to the shared session, and closes
+    a session of its own.
     """
 
     def __init__(
@@ -227,12 +245,16 @@ class HttpInferenceHandler(InferenceHandler):
         upstream = upstream_url.rstrip("/")
         if not upstream:
             raise ValueError("upstream_url must be non-empty")
-        if timeout_s <= 0:
+        if not timeout_s > 0:
             raise ValueError("timeout_s must be positive")
         self._upstream_url = upstream
         self._request_headers = request_headers if request_headers is not None else ArtifactRequestHeaders()
         self._timeout_s = timeout_s
         self._error_label = error_label
+        self.connections: ProviderConnections | None = None
+
+    def use_connections(self, connections: ProviderConnections) -> None:
+        self.connections = connections
 
     @classmethod
     def from_config(
@@ -270,27 +292,52 @@ class HttpInferenceHandler(InferenceHandler):
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         return await self.post_json(path, payload, artifact=artifact)
 
+    async def send(self, session: aiohttp.ClientSession, arguments: Mapping[str, Any]) -> aiohttp.ClientResponse:
+        """The response of a POST of ``arguments`` through ``session``, once its headers arrive. The call, its
+        response headers and body take at most ``timeout_s`` seconds in all.
+
+        A call that took an idle connection from the pool of a ``ProviderConnections`` session (``ConnectionUse``)
+        and fails with ``ServerDisconnectedError`` or ``ClientOSError`` before its response headers arrive is sent
+        once more, on another connection, within the time left. A server that closes an idle kept-alive connection as
+        a call starts has not read the call. A call on a new connection, a call that followed a redirect, and a call
+        through a session without that pool are not sent again: a provider may have read it. Any other failure, and
+        a failure of the second send, propagates.
+        """
+        deadline = time.monotonic() + self._timeout_s
+        use = ConnectionUse()
+        try:
+            return await session.post(
+                **arguments, timeout=aiohttp.ClientTimeout(total=self._timeout_s), trace_request_ctx=use
+            )
+        except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError):
+            remaining_seconds = deadline - time.monotonic()
+            if not use.reused or use.redirected or remaining_seconds <= 0:
+                raise
+        return await session.post(**arguments, timeout=aiohttp.ClientTimeout(total=remaining_seconds))
+
     async def post_json(
         self, path: str, payload: dict[str, Any], *, artifact: InferenceArtifact | None = None
     ) -> dict[str, Any]:
         """POST to the provider. External models omit the Reef artifact."""
-        from aiohttp import ClientSession, ClientTimeout, ContentTypeError
-
-        async with (
-            ClientSession(timeout=ClientTimeout(total=self._timeout_s)) as session,
-            session.post(**self.post_arguments(artifact, path, payload)) as response,
-        ):
-            if response.status >= 400:
-                # An error body that is not UTF-8 keeps the provider's status, as a stream's error body does.
-                body = (await response.read()).decode(errors="replace")
-                raise self._status_error(response.status, body, response.headers.get("Retry-After"))
-            try:
-                value = await response.json()
-            except (ContentTypeError, ValueError) as exc:
-                # A successful status with an unreadable body is the provider's failure, not the caller's.
-                raise UpstreamStatusError(
-                    f"{self._error_label} returned a body that is not JSON", status=502, is_unusable_answer=True
-                ) from exc
+        shared = None if self.connections is None else self.connections.session_on_running_loop()
+        session = shared if shared is not None else aiohttp.ClientSession()
+        try:
+            response = await self.send(session, self.post_arguments(artifact, path, payload))
+            async with response:
+                if response.status >= 400:
+                    # An error body that is not UTF-8 keeps the provider's status, as a stream's error body does.
+                    body = (await response.read()).decode(errors="replace")
+                    raise self._status_error(response.status, body, response.headers.get("Retry-After"))
+                try:
+                    value = await response.json()
+                except (aiohttp.ContentTypeError, ValueError) as exc:
+                    # A successful status with an unreadable body is the provider's failure, not the caller's.
+                    raise UpstreamStatusError(
+                        f"{self._error_label} returned a body that is not JSON", status=502, is_unusable_answer=True
+                    ) from exc
+        finally:
+            if shared is None:
+                await session.close()
         if not isinstance(value, dict):
             raise UpstreamStatusError(
                 f"{self._error_label} response must be a JSON object", status=502, is_unusable_answer=True
@@ -306,20 +353,24 @@ class HttpInferenceHandler(InferenceHandler):
         self, path: str, payload: dict[str, Any], *, artifact: InferenceArtifact | None = None
     ) -> InferenceStream:
         """Open the provider stream. Its owner closes it after consuming or cancelling it."""
-        from aiohttp import ClientSession, ClientTimeout
-
-        # The session outlives this call: the stream owns it until closed.
-        session = ClientSession(timeout=ClientTimeout(total=self._timeout_s), auto_decompress=False)
+        shared = None if self.connections is None else self.connections.session_on_running_loop()
+        # A session of this call outlives it: the stream owns it until closed.
+        session = shared if shared is not None else aiohttp.ClientSession()
         try:
-            response = await session.post(**self.post_arguments(artifact, path, payload))
+            response = await self.send(
+                session, {**self.post_arguments(artifact, path, payload), "auto_decompress": False}
+            )
         except BaseException:
             # Cancelled while waiting for the provider's headers, too: nothing else owns this session yet.
-            await session.close()
+            if shared is None:
+                await session.close()
             raise
 
         async def close() -> None:
-            response.close()
-            await session.close()
+            # A stream read to its end gives its connection back to the pool; any other closes its connection.
+            response.release()
+            if shared is None:
+                await session.close()
 
         if response.status >= 400:
             retry_after = response.headers.get("Retry-After")

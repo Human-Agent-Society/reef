@@ -12,15 +12,15 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from reef.api.settings import service_config_arguments
+from reef.config.layout import component_config_arguments, public_name, translate_layout
+from reef.config.settings import service_config_arguments
 from reef.core.config import ConfigArgument
 from reef.deploy.cli import _apply_overrides
-from reef.deploy.deployment_config import component_config_arguments, public_name, translate_layout
 
 _MISSING = object()
 _SECRET_KEY = re.compile(r"token|api[_-]?key|secret|password|database[_-]?url|authorization", re.IGNORECASE)
-#: Settings reported even when they keep their defaults: the recipe and the HTTP bind.
-_ALWAYS_REPORTED = {("reef", "recipe"), ("reef", "host"), ("reef", "port")}
+#: Settings reported even when they keep their defaults: the HTTP bind.
+_ALWAYS_REPORTED = {("reef", "host"), ("reef", "port")}
 
 
 def _lookup(config: Any, path: tuple[str, ...]) -> Any:

@@ -28,7 +28,7 @@ from reef.samples.service import RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE, 
 from reef.storage.coordination.contracts import QueueContract, WorkKind
 from reef.storage.coordination.work_queue import JsonValue, LeaseExtender, WorkLeaseLostError, WorkQueue
 from reef.train.component import TrainingComponent
-from reef.train.job_queue import CHECKS_QUEUE, archive_item_id, cancel_scenario_jobs
+from reef.train.service.worker import CHECKS_QUEUE, archive_item_id, cancel_scenario_jobs
 
 logger = logging.getLogger(__name__)
 
@@ -232,7 +232,7 @@ class DeletedScenarioCleanup:
                 try:
                     with LeaseExtender(self.queue, item, self.worker_id):
                         result = self.clean_up_scenario(item.scenario)
-                    self.queue.finish(DELETES_QUEUE, item.id, self.worker_id, result.to_json())
+                    self.queue.finish(DELETES_QUEUE, item.id, self.worker_id, result.to_json(), claim=item)
                 except WorkLeaseLostError:
                     # Another control instance continues the item.
                     continue
@@ -241,7 +241,7 @@ class DeletedScenarioCleanup:
                         "could not clean up the deleted scenario %r; the next sweep tries again", item.scenario
                     )
                     with contextlib.suppress(WorkLeaseLostError):
-                        self.queue.fail(DELETES_QUEUE, item.id, self.worker_id, repr(exc), retryable=False)
+                        self.queue.fail(DELETES_QUEUE, item.id, self.worker_id, repr(exc), retryable=False, claim=item)
                     continue
                 cleaned += 1 if result.deleted else 0
         return cleaned

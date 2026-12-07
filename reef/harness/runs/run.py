@@ -243,7 +243,7 @@ def run_task(
     elif descriptor.self_isolating and not executor.runs_on_host:
         raise TaskRunError(
             f"adapter {descriptor.name!r} isolates runs in its own container, which runs only on the Reef "
-            "host; use evolution.executor: local and let the adapter's container be the boundary"
+            "host; use harness.executor: local and let the adapter's container be the boundary"
         )
     reader = reader_for(descriptor.trajectory_format)  # fail before any disk work
     # Docker on macOS runs in a VM that shares the home directory with the host, and colima does not share the temp

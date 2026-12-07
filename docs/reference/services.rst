@@ -1,7 +1,10 @@
 Services
 ========
 
-A Reef deployment runs seven services. ``reef serve`` runs all of them in one process, and ``reef serve --service NAME`` runs one (`Run the services in separate processes <../user-guide/split-services.rst>`__). The services never call each other. They share one store, and a service asks another for work by adding an item to a work queue in that store. The other service runs the item and stores a result.
+A Reef deployment runs seven services. ``reef serve`` runs all of them in one process, and ``reef serve --service NAME`` runs one (`Split the services <../user-guide/production.rst#split-the-services>`__). The services never call each other. They share one store, and a service asks another for work by adding an item to a work queue in that store. The other service runs the item and stores a result.
+
+.. figure:: ../assets/services-light.svg
+   :alt: The seven services around the shared store and the queues between them. Clients call inference, which forwards each call to the engine and appends its record. Control runs the trainers, commits versions and adds the work of the other services to their queues. Samples, training and evaluation take work from their queues; data and harness answer their routes and ask control to commit. No service calls another.
 
 ``reef serve`` also starts processes that are not services: a local inference engine, the processes of a training backend, and the generator of a ``generator`` section. They have no contract here.
 
@@ -24,7 +27,7 @@ This page is generated from ``reef/api/contracts.py`` (``python .github/scripts/
      - `serving`_, `inference-owner`_
      - `serving`_, `inference-owner`_
    * - `samples`_
-     - Reads new records and turns them into training samples with the recipe's record-to-sample stage.
+     - Reads new records and turns them into training samples with the recipe's samples class.
      - `samples`_
      - `samples`_
    * - `training`_
@@ -62,7 +65,7 @@ Owns the scenarios: it accepts records and reports, runs the trainers that turn 
   - artifact repository: commits and activation
   - coordination store: served models, the control lease and the work queues
 
-- **What a recipe adds:** The report type (``Recipe.report_type``), the sample-to-job stage (``Sample2Job``) and the activation rule that decides whether a new version serves.
+- **What a recipe adds:** The report type (``Recipe.report``) and the class that makes the data of a job (``Recipe.jobs``). The scenario's activation rule, from its recipe, decides whether a new version serves.
 - **Control lease:** Needs the control lease. Standbys wait for it; an instance that loses it stops.
 - **Scaling:** One active instance and any number of standbys. A standby takes over within 10 seconds after a normal stop, and after a crash when the 30-second control lease runs out.
 
@@ -80,14 +83,14 @@ Starts the engines for the versions that each scenario serves, answers model req
   - scenario storage: appends records
   - artifact repository: stages snapshots in ``storage.artifact-cache-dir``
 
-- **What a recipe adds:** The artifact components (``Recipe.build_components``): what a version holds and how to load it.
+- **What a recipe adds:** The artifact components (``reef.control.scenario.live_objects.scenario_components``): what a version holds and how to load it.
 - **Control lease:** No control lease. One replica holds the ``inference-owner`` item and starts the engines.
 - **Scaling:** Any number of replicas answer requests. One of them owns the engines; when it stops, another replica takes the ``inference-owner`` item and starts the engines of each scenario again.
 
 samples
 ~~~~~~~
 
-Reads new records and turns them into training samples with the recipe's record-to-sample stage.
+Reads new records and turns them into training samples with the recipe's samples class.
 
 - **HTTP:** None besides ``GET /healthz``.
 - **Takes work from:** `samples`_
@@ -97,7 +100,7 @@ Reads new records and turns them into training samples with the recipe's record-
   - scenario storage: reads records
   - data store: writes samples
 
-- **What a recipe adds:** The record-to-sample stage (``Record2Sample``), and the task generator of a generated-task recipe.
+- **What a recipe adds:** The class that makes the samples (``Recipe.samples``), and the task generator of a generated-task recipe.
 - **Control lease:** No control lease.
 - **Scaling:** Any number of replicas. Each trainer of a scenario has one selection at a time.
 
@@ -115,7 +118,7 @@ Runs training jobs and the checks before them on the training backend, and saves
   - task files: the tasks of task jobs
   - artifact repository: reads the start snapshot and writes checkpoint files
 
-- **What a recipe adds:** The job parameters (``WeightTrainingRecipe.default_parameters``) and the objectives and loss families that the recipe provides (``WeightTrainingRecipe.objectives``), or, for harness evolution, the method (``Method``), the task scorer and the task collector.
+- **What a recipe adds:** The algorithm that trains each job (``WeightTrainingRecipe.algorithm``), or, for harness evolution, the method (``HarnessEvolutionRecipe.algorithm``), the publication policy (``HarnessEvolutionRecipe.evaluation``), the task scorer and the task collector.
 - **Control lease:** No control lease.
 - **Scaling:** ``training.max-jobs`` jobs at once for each training component in each process. When a worker stops, the next one continues the job from its checkpoints.
 
@@ -532,6 +535,10 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
        the rewards of the task's verifier (``verifier_rewards``), reward name to number, at most ``MAX_VERIFIER_REWARDS``; null when the verifier wrote none. A reader checks that it is an object, but not its values: nothing scores with them. Missing reads as null.
    ``error`` : string or null
        why a ``"failed"`` score has no value; null for a scored rollout. Missing reads as null.
+   ``trial_exception`` : string or null
+       the class name of the error that ended the trial, as Harbor recorded it, such as ``AgentTimeoutError`` for a scored rollout whose agent ran out of the task's time; null for a trial with no error and for a trial with no result file. Missing reads as null.
+   ``truncated_calls`` : integer or null
+       the agent calls of the attempt whose reply a token limit cut short (``TRUNCATED_REASONS``), among the calls of the attempt that the worker gave to the store: those that the attempt's ``agent_calls`` counts. Missing reads as null: the result is older than these two keys, so how its trial ended is unknown, and its null ``trial_exception`` does not mean "no error".
 
 ``evaluation_task_template`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -586,7 +593,8 @@ Build the e2b sandbox templates of one task of an evaluation before its rollouts
 
 Metadata keys:
 
-- ``waits_for_retry``: true on a final rollout item that a retry or a resume runs again once max_concurrent_rollouts lets it, else false or missing; control writes it and reads it.
+- ``waits_for_retry``: true on a final rollout item that runs again once max_concurrent_rollouts lets it, else false or missing. Control writes it for a retry or a resume; the evaluation worker writes it when it parks a rollout that found no capacity, whose error is then 'waiting for capacity' and which waits until its available_at. Control reads it.
+- ``retry_stopped``: on the first rollout item and each rollout item that a retry of a failure stop ran again, the number of rollouts that the stop left unstarted, which wait for a resume; false or missing otherwise. Control writes it, reads it, and sets it to false on a resume.
 - ``agent_calls``: an object of each attempt, as a decimal string, to the number of agent calls that it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls check them against it (agent_calls_kept).
 
 ``data``

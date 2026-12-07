@@ -1,43 +1,83 @@
 Glossary
 ========
 
-A recipe uses feedback from a scenario to update model weights or a harness.
+The terms of the Reef docs, in alphabetical order. Each term links to the page that explains it.
+`How Reef works <../getting-started/concepts.rst>`__ explains the main terms together.
+
+Activation rule
+---------------
+
+The rule that decides when a new version serves: at once, after an evaluation, or when you choose it. See `The
+activation section <configuration-recipe.rst#the-activation-section>`__.
+
+Agent
+-----
+
+A harness and the model that it calls. Reef encompasses both, and can train a new version of either.
+See `Introduction <../getting-started/intro.rst>`__.
+
+Algorithm
+---------
+
+The class of a recipe that the training service runs for each job: a ``WeightAlgorithm`` gives the loss of each
+optimizer step, and a ``HarnessAlgorithm`` edits the harness tree. See `Write an algorithm
+<../developer-guide/write-an-algorithm.rst>`__.
 
 Artifact
 --------
 
-An immutable version of a component, identified by ``artifact_id``. Serving and training can select different artifacts.
+A stored version of a component, identified by ``artifact_id``. Reef never changes an artifact, and keeps every one.
+See `HTTP API: artifacts <http-api-artifacts.rst>`__.
 
-Service
--------
+Commit
+------
 
-One of the seven parts of a deployment, each with one kind of work: ``control``, ``inference``, ``samples``,
-``training``, ``evaluation``, ``data`` and ``harness``. A service is not a component. See `Services <services.rst>`__.
+One numbered entry in a scenario's history. It holds one change, such as a training step, an activation or an
+import. The commit of a training step names the artifact that the step made, and ``activated`` says whether that
+artifact serves. See `GET /reef/scenarios/{scenario}/operations
+<http-api-records.rst#get-reef-scenarios-scenario-operations>`__.
 
 Component
 ---------
 
-A part of a scenario, such as model weights or a harness, with its own artifact selection.
+A part of a scenario that Reef trains and versions, ``weights`` or ``harness``, with its own artifact selection. See
+`The trained component <configuration-recipe.rst#the-trained-component>`__.
+
+Deployment
+----------
+
+One running Reef server: the model it serves, the backend that trains, and where it keeps its data. See `How Reef
+works <../getting-started/concepts.rst>`__.
+
+Deployment file
+---------------
+
+The YAML file, such as ``serve.yaml``, that ``reef serve`` reads once at startup. It holds no recipe. See `The
+deployment file <configuration.rst>`__.
 
 Feedback
 --------
 
-A score, text or structured data that describes a model exchange. The recipe defines its meaning.
+What a report says about a run: a score, text or structured data, such as a correction or a demonstration. The
+recipe decides its meaning. See `POST /reef/report <http-api-records.rst#post-reef-report>`__.
 
 Harness
 -------
 
-The code, instructions and tools an agent uses to call a model and complete tasks.
+The part of an agent other than its model: the code, instructions and tools that run a task and call the model.
+See `The harness section <configuration-harness.rst>`__.
 
 Job
 ---
 
-One training run with starting weights or harness files, job data and recipe parameters.
+One training run, with starting weights or harness files, job data and recipe parameters. See `Write a recipe
+<../developer-guide/write-a-recipe.rst>`__.
 
-Loss family
------------
+Mount
+-----
 
-The implementation that computes a tensor loss from model outputs and the objective's training signal. See `Loss families <../developer-guide/loss-families.rst>`__.
+To attach a recipe file to a scenario while Reef runs, with ``reef scenario mount`` or the ``recipe`` key of a
+scenario request. See `Mount a recipe on a scenario <configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__.
 
 OpenClaw-RL
 -----------
@@ -47,47 +87,73 @@ A `recipe <../../recipes/openclawrl/README.md>`__ that learns from later convers
 Receipt
 -------
 
-The ID of a recorded inference exchange. A report uses receipts to identify the responses it grades.
+The ID of a record, which Reef returns in the response header ``x-reef-agent-record-id``. A report names receipts to
+identify the calls it grades. See `POST /reef/report <http-api-records.rst#post-reef-report>`__.
+
+Record
+------
+
+One model call through Reef, stored with its request and response. Reef also stores each report as a record. See
+`HTTP API: records <http-api-records.rst>`__.
 
 Recipe
 ------
 
-The choice of learning stages, objective and components for a scenario. The default recipe only records exchanges.
+How a scenario learns: which feedback to use, how to turn it into training data, which algorithm trains, and when a
+new version serves. A scenario that mounts no recipe keeps its records and trains nothing. See `The recipe file
+<configuration-recipe.rst>`__.
+
+Recipe file
+-----------
+
+The YAML file, such as ``recipe.yaml``, with a ``recipe`` section and optional ``activation`` and ``pipeline``
+sections. A scenario mounts it. See `The recipe file <configuration-recipe.rst>`__.
 
 Recipe reference
 ----------------
 
-The value of ``recipe.implementation``, such as ``reef.recipe.sft:SFTRecipe``. See `Recipe configuration <configuration-recipe.rst>`__.
+The value of ``recipe.implementation``, such as ``reef.recipe.sft:SFTRecipe``. See `Choose the implementation
+<configuration-recipe.rst#choose-the-implementation>`__.
 
 Report
 ------
 
-A record that submits feedback and identifies related inference records in ``references``.
+The feedback on a run that your code sends to Reef, with the receipts of the calls it grades in ``references``. See
+`POST /reef/report <http-api-records.rst#post-reef-report>`__.
 
 Rollout
 -------
 
-One run of a task with a model and harness. A verifier can score the result.
+One run of a task with a model and a harness. A verifier can score the result.
 
 Runtime
 -------
 
-The implementation that serves inference requests and, when supported, loads published weights.
+The implementation that serves inference requests and, when supported, loads published weights. See `Inference
+serving <configuration-inference.rst>`__.
 
 Sample
 ------
 
-One training input: a recorded trajectory or a task to run. ``job_samples`` counts these inputs.
+One training input: a recorded trajectory or a task to run. ``recipe.jobs.job-samples`` sets how many make one job.
 
 SAO
 ---
 
-`Single-Rollout Asynchronous Optimization <../../recipes/sao/README.md>`__ trains on one graded rollout at a time.
+`Single-Rollout Asynchronous Optimization <../../recipes/sao/README.md>`__: a recipe that trains on one graded
+rollout at a time.
 
 Scenario
 --------
 
-An isolated workload with its own records, recipe, training state and artifact history.
+One workload, such as one agent or one product feature, with its own records, recipe, training and versions. A
+request names it in the header ``x-reef-scenario``. See `How Reef works <../getting-started/concepts.rst>`__.
+
+Service
+-------
+
+One of the seven parts of a deployment, each with one kind of work: ``control``, ``inference``, ``samples``,
+``training``, ``evaluation``, ``data`` and ``harness``. A service is not a component. See `Services <services.rst>`__.
 
 Skill
 -----
@@ -97,14 +163,18 @@ A set of agent instructions in a ``SKILL.md`` file under the harness tree's ``sk
 Snapshot chain
 --------------
 
-The repository history that Reef uses to publish and recover snapshots. Selecting an existing artifact adds no snapshot.
-
-Training objective
-------------------
-
-The part of a recipe that prepares the training signal and selects a loss family.
+The repository history that Reef uses to publish and recover snapshots. Selecting an existing artifact adds no
+snapshot. See `State model <../concepts/state-model.rst>`__.
 
 TTT-Discover
 ------------
 
-A `test-time training recipe <../../recipes/tttd/README.md>`__ that specializes a model as it searches for a solution to one problem.
+A `test-time training recipe <../../recipes/tttd/README.md>`__ that specializes a model as it searches for a
+solution to one problem.
+
+Version
+-------
+
+One trained state of the model weights or of the harness. Reef stores each version as an artifact, and the response
+header ``x-reef-artifact-id`` names the version that answered. See `How Reef works
+<../getting-started/concepts.rst>`__.

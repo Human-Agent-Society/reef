@@ -1,7 +1,8 @@
 # A Qwen3-8B-Base OpenThoughts3 SFT student with a fresh rank/alpha 128 adapter, distilled from the
 # Qwen3-32B teacher engine on eight GPUs: the TP2 actor on two, four single-GPU rollout engines on
 # four, and the TP2 teacher engine on the other two. Mount model and experiment directories at
-# /work. See README.md.
+# /work. See README.md. run.sh starts it, and then mounts recipe.yaml, the opd recipe, on the campaign's scenario
+# (reef scenario mount opd-math recipe.yaml).
 reef:
   ready-timeout: 3600
   host: 127.0.0.1
@@ -26,26 +27,13 @@ inference:
     mem-fraction-static: 0.80
     disable-cuda-graph: true
     enable-deterministic-inference: true
-  handler-factory: reef.inference.sglang.chat:SGLangInferenceHandler
+  handler-factory: reef.inference.engines.sglang.chat:SGLangInferenceHandler
   handler-config:
     sampling_defaults:
       top_p: 1.0
       top_k: -1
       repetition_penalty: 1.0
       max_new_tokens: 16384
-recipe:
-  implementation: recipes.opd.recipe:OPDRecipe
-  samples:
-    max-teacher-tokens: 32768
-  jobs:
-    # The fewest samples of one job: one optimizer step of Slime's global batch.
-    job-samples: ${training.config.global_batch_size}
-  objective:
-    teacher: separate
-    teacher-update-rate: '0'
-    divergence: reverse
-    top-k: '1'
-    importance-sampling-cap: '0'
 training:
   backend: slime
   ready-timeout: 1800

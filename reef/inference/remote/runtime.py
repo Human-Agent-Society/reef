@@ -83,7 +83,9 @@ def serving_engine_config(
     router_options = {
         name.removeprefix("router_"): values.pop(name) for name in list(values) if name.startswith("router_")
     }
-    placement.update(router_port=router_options.pop("port", None), router_options=router_options)
+    # A deployment file can quote the port ("23000"), as it quotes the other options; the router takes an int.
+    router_port = router_options.pop("port", None)
+    placement.update(router_port=None if router_port is None else int(router_port), router_options=router_options)
     values.update(
         model_path=model_path,
         trust_remote_code=True,

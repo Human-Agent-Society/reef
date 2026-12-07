@@ -14,8 +14,6 @@ reef:
   port: 8900
   # Use tokens: [...] to accept several credentials during rotation.
   token: ${REEF_TOKEN}
-recipe:
-  implementation: recipe
 # The OpenAI-compatible provider (no /v1 suffix), its credential, and model.
 inference:
   upstream-url: https://api.openai.com
