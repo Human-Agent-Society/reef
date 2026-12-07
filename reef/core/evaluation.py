@@ -511,9 +511,19 @@ class RolloutRequest:
 
 
 #: The name that an evaluation's ``sandbox`` had before the deployment's ``sandbox`` section. A stored request or
-#: stored settings, a queued rollout, and a client's request can still hold it: each reads it as ``sandbox``. A value
-#: that names both is refused.
+#: stored settings, and a queued rollout, can still hold it: each reads it as ``sandbox``. A client's request that names
+#: it is refused (``refuse_legacy_sandbox_key``).
 LEGACY_SANDBOX_KEY = "environment"
+
+
+def refuse_legacy_sandbox_key(value: object) -> None:
+    """Raise ``ValueError`` when ``value``, a client's evaluation request or settings, names ``LEGACY_SANDBOX_KEY``.
+    Return None for any other value, which ``ArtifactEvaluationSettings.from_json`` then checks."""
+    if isinstance(value, Mapping) and LEGACY_SANDBOX_KEY in value:
+        raise ValueError(
+            "an evaluation names its sandbox provider in sandbox, not environment; leave it out to use the "
+            "deployment's sandbox.tasks.provider"
+        )
 
 
 #: The name of an environment variable that a harness item's ``env`` sets.
@@ -822,8 +832,8 @@ class ArtifactEvaluationSettings:
     @classmethod
     def from_json(cls, value: object) -> ArtifactEvaluationSettings:
         """The settings of a JSON object of these fields, each left-out field at its default. Settings stored before
-        the rename to ``sandbox`` hold it as ``environment`` (``LEGACY_SANDBOX_KEY``), and a client can still send it
-        so. A value that names both is refused as a field of another name.
+        the rename to ``sandbox`` hold it as ``environment`` (``LEGACY_SANDBOX_KEY``); a client's settings are checked
+        with ``refuse_legacy_sandbox_key`` first.
 
         Raise ``ValueError`` for a value that is not an object, has a field of another name, or has
         ``task_names`` that is not a list.
@@ -1289,4 +1299,5 @@ __all__ = [
     "mean_benchmark_score",
     "mean_score",
     "pair_rollouts",
+    "refuse_legacy_sandbox_key",
 ]

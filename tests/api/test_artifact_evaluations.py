@@ -1632,8 +1632,8 @@ def test_an_evaluation_with_a_harbor_agent_starts_without_reading_a_task_file(tm
 
 
 def test_an_evaluation_without_a_sandbox_runs_in_the_deployments_task_sandbox(tmp_path: Path) -> None:
-    """A request that names no sandbox takes ``sandbox.tasks.provider``; a request that names one keeps it, also under
-    the old name ``environment``."""
+    """A request that names no sandbox takes ``sandbox.tasks.provider``; a request that names one keeps it, and a
+    request that names the old key ``environment`` is refused."""
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
 
     async def run() -> None:
@@ -1649,14 +1649,10 @@ def test_an_evaluation_without_a_sandbox_runs_in_the_deployments_task_sandbox(tm
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=named)
             assert response.status == 202, await response.text()
             assert (await response.json())["request"]["sandbox"] == "docker"
-            # A client that sends the old name still gets its sandbox; a request with both names is refused.
+            # A client's request that names the old key is refused; stored values keep reading it.
             old = {**body, "environment": "e2b"}
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=old)
-            assert response.status == 202, await response.text()
-            assert (await response.json())["request"]["sandbox"] == "e2b"
-            both = {**body, "sandbox": "docker", "environment": "e2b"}
-            response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=both)
-            assert response.status == 400 and "environment" in await response.text()
+            assert response.status == 400 and "names its sandbox provider in sandbox" in await response.text()
 
     asyncio.run(run())
 
