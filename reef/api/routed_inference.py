@@ -17,6 +17,7 @@ from reef_client.provider_protocol import stream_events
 from reef.api.lifecycle import PendingWrites
 from reef.api.wire import RequestHeaders, parse_request_headers, with_request_tags
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import ModelStart
 from reef.core.errors import ReefError, ScenarioNotFoundError, UpstreamStatusError, inference_aborted
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.values import JsonValue
@@ -118,8 +119,9 @@ class RoutedRecords(ABC):
     """
 
     @abstractmethod
-    def open_scenario(self, name: str) -> RoutedScenario:
-        """The Scenario ``name``. Raise ``ScenarioNotFoundError`` when the deployment cannot serve it."""
+    def open_scenario(self, name: str, model: str) -> RoutedScenario:
+        """The Scenario ``name``. ``model`` is the provider model of the Scenario's default target, which a Scenario
+        that this call creates serves. Raise ``ScenarioNotFoundError`` when the deployment cannot serve it."""
 
     @abstractmethod
     def accept_record(self, item: AgentRecord) -> AgentRecord:
@@ -127,13 +129,14 @@ class RoutedRecords(ABC):
 
 
 class DispatcherRecords(RoutedRecords):
-    """The Scenarios and records of ``dispatcher``, which also creates a Scenario that does not exist yet."""
+    """The Scenarios and records of ``dispatcher``, which also creates a Scenario that does not exist yet, of the
+    model of its default target."""
 
     def __init__(self, dispatcher: Dispatcher) -> None:
         self.dispatcher = dispatcher
 
-    def open_scenario(self, name: str) -> RoutedScenario:
-        scenario = self.dispatcher.get_or_create_scenario(name)
+    def open_scenario(self, name: str, model: str) -> RoutedScenario:
+        scenario = self.dispatcher.get_or_create_scenario(name, ModelStart(model))
         if scenario is None:
             raise ScenarioNotFoundError(f"unknown scenario {name!r}")
         return RoutedScenario(scenario.operations, scenario.served_serving_config())
@@ -184,13 +187,14 @@ class RoutedInference:
         return await self.selector.select(routing, scenario, payload)
 
     async def scenario(
-        self, headers: Mapping[str, str], decision: RoutingDecision
+        self, headers: Mapping[str, str], decision: RoutingDecision, model: str
     ) -> tuple[RequestHeaders, RoutedScenario]:
-        """Resolve the request's Scenario before its first provider call. Track implicit creation as a write."""
+        """Resolve the request's Scenario before its first provider call, creating it with ``model``, the model of its
+        default target. Track implicit creation as a write."""
         parsed = parse_request_headers(headers, RequestType.INFERENCE)
         if parsed.scenario != decision.scenario:
             raise ValueError("a routed request's headers name another Scenario than its routing decision")
-        return parsed, await self.persist(asyncio.to_thread(self.records.open_scenario, parsed.scenario))
+        return parsed, await self.persist(asyncio.to_thread(self.records.open_scenario, parsed.scenario, model))
 
     @staticmethod
     def attempt(
@@ -234,10 +238,13 @@ class RoutedInference:
         path: str,
         decision: RoutingDecision,
         handler: HttpInferenceHandler,
+        *,
+        scenario_model: str,
     ) -> tuple[dict[str, Any], AgentRecord]:
-        """Serve a buffered call. Only a provider abort retries; each retry records its preceding attempts."""
+        """Serve a buffered call. Only a provider abort retries; each retry records its preceding attempts.
+        ``scenario_model`` is the model of the Scenario's default target (``scenario``)."""
         handler.use_connections(self.connections)
-        parsed, scenario = await self.scenario(headers, decision)
+        parsed, scenario = await self.scenario(headers, decision, scenario_model)
         measurement = scenario.operations.start("serve/request")
         succeeded = False
         deadline = time.monotonic() + self.retry.timeout_s
@@ -282,10 +289,12 @@ class RoutedInference:
         handler: HttpInferenceHandler,
         *,
         decision: RoutingDecision,
+        scenario_model: str,
     ) -> tuple[InferenceStream, RoutedAttempt]:
-        """Open one SSE stream and transfer its lifetime and request measurement to the relay."""
+        """Open one SSE stream and transfer its lifetime and request measurement to the relay. ``scenario_model`` is
+        the model of the Scenario's default target (``scenario``)."""
         handler.use_connections(self.connections)
-        parsed, scenario = await self.scenario(headers, decision)
+        parsed, scenario = await self.scenario(headers, decision, scenario_model)
         measurement = scenario.operations.start("serve/request")
         try:
             sent = handler.request_payload(payload, serving_config=scenario.serving_config)

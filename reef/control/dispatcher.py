@@ -399,8 +399,12 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
     def has_scenario(self, scenario: str) -> bool:
         return self.registry.has(scenario)
 
-    def get_or_create_scenario(self, scenario: str, *, allow_implicit_creation: bool | None = None) -> Scenario | None:
-        return self.registry.get_or_create(scenario, allow_implicit_creation=allow_implicit_creation)
+    def get_or_create_scenario(
+        self, scenario: str, start: ModelStart | None = None, *, allow_implicit_creation: bool | None = None
+    ) -> Scenario | None:
+        """The scenario ``scenario``, created when it does not exist and implicit creation is allowed, of the model of
+        ``start`` (``ScenarioRegistry.get_or_create``); None when creation is not allowed."""
+        return self.registry.get_or_create(scenario, start, allow_implicit_creation=allow_implicit_creation)
 
     def create_scenario(
         self,

@@ -56,6 +56,7 @@ from reef.api.lifecycle import (
 from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
 from reef.config.settings import ServiceSettings
+from reef.control.scenario.factory import ModelStart
 from reef.core import AgentRecord
 from reef.execution.listener import bind_listener
 from reef.routing.managed.deployment_controller import RoutingDeploymentController
@@ -553,18 +554,18 @@ def test_cancelled_scenario_initialization_remains_in_finalization(
     snapshot = routing_adapter(tmp_path, "http://127.0.0.1:1").snapshot
     decision = RoutingDecision(snapshot.targets["student"], snapshot.version, "coding", "student", "explicit_pin")
 
-    def initialize(scenario: str):
+    def initialize(scenario: str, start: ModelStart | None = None):
         started.set()
         if not finish.wait(5):
             raise TimeoutError("test initialization was not released")
-        return original(scenario)
+        return original(scenario, start)
 
     monkeypatch.setattr(dispatcher, "get_or_create_scenario", initialize)
 
     async def run() -> None:
         writes = PendingWrites()
         service = RequestHandling(dispatcher, writes=writes)
-        task = asyncio.create_task(service.routed.scenario({"x-reef-scenario": "coding"}, decision))
+        task = asyncio.create_task(service.routed.scenario({"x-reef-scenario": "coding"}, decision, "student-v1"))
         await asyncio.to_thread(started.wait, 5)
         try:
             task.cancel()
