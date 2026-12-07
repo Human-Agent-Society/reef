@@ -14,25 +14,28 @@ under ``.reef/``. In production, the same deployment file runs. You only choose 
 
    * - You choose
      - Options
-     - Set with
+     - Set in
    * - `The processes <#split-the-services>`__
      - One process, or one process for each service
-     - ``reef serve --service NAME``
+     - ``--service``
    * - `The state <#keep-the-state>`__
      - SQLite on one host, or PostgreSQL. A Git LFS repository, local or on Hugging Face
      - ``storage``
    * - `The training <#train>`__
      - Slime on your GPUs, Tinker, Spindle on Modal, or your own backend
-     - ``training.backend``
+     - ``training``
    * - `The serving <#serve>`__
      - SGLang or vLLM on your GPUs, a remote GPU host, Tinker's sampler, or an upstream provider
      - ``inference``
    * - `The task sandboxes <#run-tasks-in-sandboxes>`__
      - Docker, E2B or Modal
-     - ``environment`` of an evaluation, ``harness.executor``
+     - ``harness``
    * - `Access and monitoring <#secure-and-observe>`__
      - Tokens, a proxy for TLS, logs, Weights & Biases, OpenTelemetry
-     - ``reef.tokens``, ``observability``
+     - ``reef``, ``observability``
+
+Each name in the last column is a top-level section of the deployment file, except ``--service``: an option of
+``reef serve``. An evaluation also names its sandbox provider, in the ``environment`` field of its request.
 
 Each section below is one of these choices. Each section says when you need it, what to set, what you get, and what
 to watch for. Agents connect as they do on one host (`Connect an agent <connect-an-agent.rst>`__), and
