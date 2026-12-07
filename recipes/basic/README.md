@@ -19,13 +19,15 @@ recipes/basic/run.sh
 `run.py`. `run.py` prints `rollout reward: ...`. The service log is `work/reef.log`.
 
 `reef serve -c recipes/basic/local-sglang.yaml` starts the same record-only deployment on a local SGLang engine with
-`Qwen/Qwen2.5-7B-Instruct`.
+`Qwen/Qwen2.5-7B-Instruct`. A record-only engine starts with the deployment's model, so this file names it. Set
+`MODEL` in `run.py` to the same model.
 
 ## How it works
 
 The task asks for `17 * 23` in `/workspace/answer.txt`. The verifier writes reward 1 for `391`, else 0.
 
-The harness sends the task to Reef's `/v1/chat/completions` in the scenario `basic-arithmetic`, and writes the answer.
+The harness creates the scenario `basic-arithmetic` with `run.py`'s `MODEL`: neither deployment file names a model.
+It sends the task to Reef's `/v1/chat/completions` in that scenario, and writes the answer.
 Then it posts the reward as a report that references the receipt. The example mounts no recipe on its scenario, so
 the scenario only records: Reef keeps the call and the report, and trains nothing.
 

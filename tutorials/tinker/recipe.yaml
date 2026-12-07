@@ -1,5 +1,7 @@
 # The TTTD recipe of serve.yaml beside this file. smoke.py mounts it on the scenario that it creates, as
 # reef scenario mount does.
+# The model that the scenario serves and Tinker trains a LoRA of.
+model: Qwen/Qwen3-8B
 recipe:
   implementation: recipes.tttd.recipe:TTTDRecipe
   # TTTD's step grid: one group of four rollouts.

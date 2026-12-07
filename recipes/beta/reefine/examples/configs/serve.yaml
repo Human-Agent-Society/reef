@@ -25,7 +25,6 @@ harness:
 
 inference:
   upstream-url: ${REEF_UPSTREAM_URL:?}
-  upstream-model: ${REEF_UPSTREAM_MODEL:?}
   upstream-api-key: ${REEF_UPSTREAM_API_KEY}
 storage:
   agent-record-dir: ~/.reef/reefine/agent-record

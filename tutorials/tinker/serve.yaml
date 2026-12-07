@@ -9,7 +9,6 @@ reef:
   # checkpoint before /healthz answers; the 30s default is too short on a cold cache.
   ready-timeout: 600
 inference:
-  model-path: Qwen/Qwen3-8B
   timeout-s: 300
 training:
   backend: tinker

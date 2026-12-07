@@ -12,7 +12,6 @@ reef:
   # The Tinker runtime downloads tokenizer files and saves the initial checkpoint before /healthz answers.
   ready-timeout: 600
 inference:
-  model-path: Qwen/Qwen3-8B
   # An agent's rollout is many turns; a Designer call is one long reply.
   timeout-s: 1800
 # The generator: writes and checks the Designer's tasks and plays their hint arms, on the host that has Docker and harbor.
