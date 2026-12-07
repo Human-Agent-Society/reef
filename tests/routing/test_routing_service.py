@@ -820,19 +820,32 @@ def test_a_routed_stream_whose_headers_name_another_scenario_never_reaches_the_p
             try:
                 with pytest.raises(ValueError, match="Scenario"):
                     await service.routed.start_routed_stream(
-                        routing_headers("other"), payload, "/v1/chat/completions", handler, decision=decision
+                        routing_headers("other"),
+                        payload,
+                        "/v1/chat/completions",
+                        handler,
+                        decision=decision,
+                        scenario_model="student-v1",
                     )
                 # Refused before any provider call, record or Scenario.
                 assert received == [] and opened == [] and dispatcher.list_scenarios() == ()
                 # The same Scenario, however its header is spelled, streams and is recorded under it.
                 stream, pending = await service.routed.start_routed_stream(
-                    {"X-Reef-Scenario": " coding "}, payload, "/v1/chat/completions", handler, decision=decision
+                    {"X-Reef-Scenario": " coding "},
+                    payload,
+                    "/v1/chat/completions",
+                    handler,
+                    decision=decision,
+                    scenario_model="student-v1",
                 )
                 body = b"".join([chunk async for chunk in stream.chunks])
                 await stream.close()
                 record = service.routed.record_routed_stream(pending, stream_record(stream, body, complete=True))
                 assert received == [payload] and record.scenario == "coding"
                 assert record.payload["metadata"]["routing"]["target_id"] == "student"
+                # The request created its Scenario, of the model of the Scenario's default target.
+                coding = dispatcher.get_or_create_scenario("coding")
+                assert coding is not None and coding.model == "student-v1"
                 assert dispatcher.registry.get_loaded("other") is None
             finally:
                 for stream in opened:
