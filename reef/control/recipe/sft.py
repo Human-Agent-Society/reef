@@ -16,10 +16,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import ClassVar
 
 from reef.control.recipe.base import WeightTrainingRecipe
-from reef.core.job_data import SampleKind
+from reef.control.recipe.config_fields import config_field
 from reef.core.reports import TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate
 from reef.samples.sft import SFTSamples
@@ -62,6 +62,13 @@ class SFTRecipe(WeightTrainingRecipe):
     """
 
     name: str = "sft"
+    job_parameter_kinds: tuple[str, ...] = config_field(
+        ("trajectory",),
+        help=(
+            "The sample kinds whose jobs get the recipe's job parameters. SFT gives them to trajectory jobs only: a "
+            "task job trains only for a training request that gives its objective and its rollouts."
+        ),
+    )
     refused_sections: ClassVar[Mapping[str, str]] = {
         "optimization": "SFT has no objective options; configure the optimizer in recipe.config.job-parameters.options"
     }
@@ -79,16 +86,3 @@ class SFTRecipe(WeightTrainingRecipe):
     algorithm = "sft"
     # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
     evaluation = AlwaysActivate
-
-    @classmethod
-    def default_parameters(cls, algorithm_backend: str | None) -> Mapping[SampleKind, Mapping[str, Any]]:
-        # The override stays, because ``algorithm`` names the objective of every sample kind and SFT names it for
-        # trajectory jobs only: a task job takes its objective and its rollouts from its request.
-        return {"trajectory": super().default_parameters(algorithm_backend)["trajectory"]}
-
-    @classmethod
-    def configured_parameters(
-        cls, job_parameters: Mapping[str, Any] | None, algorithm_backend: str | None
-    ) -> Mapping[SampleKind, Mapping[str, Any]]:
-        """SFT trains trajectories: a task job takes its parameters from its request."""
-        return {"trajectory": super().configured_parameters(job_parameters, algorithm_backend)["trajectory"]}

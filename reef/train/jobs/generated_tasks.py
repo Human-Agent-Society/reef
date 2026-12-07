@@ -31,6 +31,7 @@ class GeneratedTaskJobData(DistillJobData):
     """
 
     accepts_imported_tasks = True
+    task_jobs_only = True
 
     # The stage has a ``from_config`` of its own, because it needs more than its settings: the samples stage must
     # be ``GeneratedTaskSamples``, which saves the results of the tasks. Its constructor gives the job size its

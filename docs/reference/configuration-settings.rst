@@ -768,6 +768,9 @@ Recipe selection, artifact activation and pipeline stages.
    ``recipe.config.job-parameters`` : object : unset
        Job parameters that the recipe sends with every job, over its default parameters; the training component refuses a parameter it does not take.
 
+   ``recipe.config.job-parameter-kinds`` : list : ["trajectory", "task"]
+       The sample kinds whose jobs get the recipe's job parameters: trajectory, task, or both. A job of another kind trains only for a training request that gives its parameters.
+
 **recipe.jobs.** Every built-in jobs class that trains on records.
 
 .. container:: config

@@ -301,6 +301,7 @@ EXCLUDED = {
     "reef.config.settings.RecipeSettings": "its fields are the top-level keys of the recipe file, by public paths",
     "reef.config.layout.DeploymentSettings": "its fields are top-level keys of the reef section",
     "reef.control.recipe.base.Recipe": "listed with WeightTrainingRecipe, which inherits its fields",
+    "reef.control.recipe.sft.SFTRecipe": "the fields of WeightTrainingRecipe; only the default of job_parameter_kinds differs",
     "reef.samples.assembly.SampleAssemblySettings": "the base of DistillSamplesSettings",
     "reef.inference.remote.runtime.RemoteServingRuntimeSettings": "Reef builds this config from the inference section",
     "reef.integration.tinker.weights.TinkerSamplerWeightsSettings": "the Tinker backend builds this config",
