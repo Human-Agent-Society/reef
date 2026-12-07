@@ -169,9 +169,9 @@ python3 -c "import reef; print(reef.__version__)"
 
 ## 🔧 Using Reef
 
-To train, Reef reads two more files. The deployment file (`serve.yaml`) says what Reef runs: the model, the training
-backend and the storage. The recipe file (`recipe.yaml`) says how one scenario learns, and you mount it on a scenario
-while Reef runs. [How Reef works](docs/getting-started/concepts.rst) explains these ideas in five minutes.
+To train, Reef reads two more files. The deployment file (`serve.yaml`) says what Reef runs: the GPUs, the training
+backend, the storage, and the model of a scenario that names none. The recipe file (`recipe.yaml`) says how one
+scenario learns, and can name the scenario's own model; you mount it on a scenario while Reef runs. [How Reef works](docs/getting-started/concepts.rst) explains these ideas in five minutes.
 
 The smallest example is the `minimal` recipe, in
 [`recipes/minimal/examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml) and

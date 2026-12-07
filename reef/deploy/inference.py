@@ -320,10 +320,10 @@ def assemble_provider_processes(config: dict[str, Any]) -> None:
         raise DeployConfigError(
             "--inference.backend and --inference.tensor-parallel-size require --inference.model-path"
         )
-    if not settings.upstream_url or not settings.upstream_model:
+    if not settings.upstream_url:
         raise DeployConfigError(
-            "provider startup requires --inference.upstream-url and --inference.upstream-model "
-            "(or their REEF_UPSTREAM_* variables).\n"
+            "provider startup requires --inference.upstream-url (or REEF_UPSTREAM_URL); each scenario names its model, "
+            "or --inference.upstream-model names the model of a scenario that names none.\n"
             "  Example: reef serve --inference.upstream-url http://localhost:8000 --inference.upstream-model my-model\n"
             "  Or start local inference: reef serve --inference.model-path Qwen/Qwen2.5-1.5B-Instruct\n"
             "  Alternatively pass -c <file>"

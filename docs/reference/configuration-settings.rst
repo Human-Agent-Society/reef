@@ -275,7 +275,7 @@ Request providers and engines that serve trained weights.
        Upstream provider credential.
 
    ``inference.upstream-model`` : string : unset
-       Model name requested from the upstream provider.
+       Model name requested from the upstream provider for a scenario that names no model. Unset, each scenario names its model (the recipe file's model).
 
    ``inference.upstream-api`` : string : openai
        Provider API dialect: openai (Chat Completions), responses (OpenAI Responses) or anthropic (Anthropic Messages).

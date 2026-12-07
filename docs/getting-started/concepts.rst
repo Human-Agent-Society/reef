@@ -10,17 +10,18 @@ each one. It takes about five minutes.
 The five ideas
 --------------
 
-**1. The deployment.** A deployment is one running Reef server: the model it serves, the backend that trains, and
+**1. The deployment.** A deployment is one running Reef server: where it serves models, the backend that trains, and
 where it keeps its data. You write it in the **deployment file**, ``serve.yaml``, and start it with
 ``reef serve -c serve.yaml``. Reef reads the file once, at startup. To change it, restart Reef.
 
 **2. The scenario.** A scenario is one workload, such as one agent or one product feature. Each scenario has its
-own records, its own training and its own versions. One deployment serves many scenarios. A request names its
-scenario in the header ``x-reef-scenario``. Scenarios that train weights take turns on the training GPUs, and each
-one serves its versions on engines of its own.
+own records, its own training and its own versions, of its own model. One deployment serves many scenarios. A request
+names its scenario in the header ``x-reef-scenario``. Scenarios that train weights take turns on the training GPUs,
+and each one serves its versions on engines of its own.
 
 **3. The recipe.** A recipe is how a scenario learns: which feedback to use, how to turn it into training data, which
-algorithm trains, and when a new version serves. You write it in the **recipe file**, ``recipe.yaml``.
+algorithm trains, and when a new version serves. You write it in the **recipe file**, ``recipe.yaml``, with the model
+that the scenario starts from.
 
 A scenario *mounts* a recipe file while Reef runs, with ``reef scenario mount``. You can mount another recipe at any
 time. A scenario that mounts no recipe keeps its records and trains nothing.
@@ -50,7 +51,10 @@ scenario does with its feedback. A few choices change per scenario through the H
 
    * - You want to set
      - Where
-   * - The model, the GPUs, the inference engine
+   * - The model of a scenario
+     - Recipe file: ``model`` (`The model <../reference/configuration-recipe.rst#the-model>`__). A scenario that names
+       none uses the deployment's model.
+   * - The GPUs, the inference engine or the provider
      - Deployment file: ``inference`` (`Inference <../reference/configuration-inference.rst>`__)
    * - The training backend (Slime, Tinker or your own)
      - Deployment file: ``training.backend``. Without it, the deployment trains no weights.
@@ -81,8 +85,9 @@ The smallest complete example
 The ``minimal`` recipe fine-tunes a model on the runs that pass your own check. Its two files are in
 `recipes/minimal/examples/slime/ <../../recipes/minimal/examples/slime/>`__.
 
-The deployment file names the model, the training backend and the storage. These are its main lines.
-``REEF_MINIMAL_STATE_DIR`` is an environment variable that you set to a directory for Reef's state:
+The deployment file names the training backend and the storage. Its ``inference.model-path`` is the model of each
+scenario whose recipe file names none; Slime checks its options against that model when Reef starts. These are its
+main lines. ``REEF_MINIMAL_STATE_DIR`` is an environment variable that you set to a directory for Reef's state:
 
 .. code:: yaml
 
@@ -100,6 +105,7 @@ hyperparameters:
 .. code:: yaml
 
    # recipe.yaml: how the scenario learns
+   # model: Qwen/Qwen2.5-7B-Instruct  # another model for this scenario; without it, the deployment's
    recipe:
      implementation: recipes.minimal.recipe:MinimalRecipe
      config:

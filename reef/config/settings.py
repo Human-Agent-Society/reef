@@ -258,7 +258,9 @@ class ServiceSettings:
     #: only place the upstream is named: the Reef server forwards to it, and
     #: the training side derives the model binding it hands to methods and
     #: evaluation rollouts from it. ``upstream_model`` is a provider model
-    #: name, unlike ``model_path``, which is local weights for training.
+    #: name, unlike ``model_path``, which is local weights for training: the
+    #: model of a scenario that names none, or None when each scenario names
+    #: its own.
     upstream_url: str | None = config_option(
         None, public_path=("inference", "upstream_url"), help="Upstream provider base URL, without the /v1 suffix."
     )
@@ -266,7 +268,12 @@ class ServiceSettings:
         None, public_path=("inference", "upstream_api_key"), help="Upstream provider credential."
     )
     upstream_model: str | None = config_option(
-        None, public_path=("inference", "upstream_model"), help="Model name requested from the upstream provider."
+        None,
+        public_path=("inference", "upstream_model"),
+        help=(
+            "Model name requested from the upstream provider for a scenario that names no model. Unset, each scenario"
+            " names its model (the recipe file's model)."
+        ),
     )
     #: The provider's API dialect: ``openai`` (default), ``responses``, or ``anthropic``.
     upstream_api: str = config_option(
