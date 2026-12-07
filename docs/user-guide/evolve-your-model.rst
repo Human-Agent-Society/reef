@@ -327,8 +327,10 @@ batch sizes.
 - In ``recipe.yaml``, set ``recipe.jobs.job-samples`` and the
   `checkpoint cadence <operate.rst#set-the-checkpoint-cadence>`__. Mount the file again after each change.
 - Use one chat template for training and serving. A sample that does not render does not train.
-- Slime trains one scenario per stack. Each job continues from the latest saved checkpoint, served or not. To train
-  from another artifact, use `train-from <operate.rst#train-from-an-artifact>`__. See
+- Slime trains each scenario in a save root of its own, under ``reef-scenarios/`` of the deployment's save root, and
+  runs one job at a time, so the scenarios of a deployment take turns. Each job continues from its scenario's latest
+  saved checkpoint, served or not. To train from another artifact of the scenario, use
+  `train-from <operate.rst#train-from-an-artifact>`__; a checkpoint of another scenario does not start a job. See
   `Slime training options <../reference/configuration-training.rst>`__.
 
 To train a LoRA adapter instead of full weights, start from the

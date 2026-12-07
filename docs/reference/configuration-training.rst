@@ -93,6 +93,13 @@ driver starts. A worker-specific error fails the job.
   its row count and the required minimum or alignment.
 - For multi-node training, use a checkpoint directory that the training host can read. See
   `checkpoint cadence <../user-guide/operate.rst#set-the-checkpoint-cadence>`__.
+- ``save``, ``save-hf`` and ``critic-save`` name the deployment's save root. Each scenario trains in a save root of
+  its own under ``reef-scenarios/`` there, with the same layout, so its checkpoint retention keeps its own rollouts.
+  A ``load`` in the save root moves with it; a ``load`` elsewhere, such as converted starting weights, stays. A
+  scenario that trained before this layout keeps the deployment's save root. A deleted scenario's save root moves
+  to ``reef-scenarios-archive/``.
+- The deployment runs one Slime job at a time: the jobs of its scenarios take turns on the training GPUs. A task or
+  dataset job of another scenario stops the rollout engines of the scenario before it.
 
 .. warning::
 

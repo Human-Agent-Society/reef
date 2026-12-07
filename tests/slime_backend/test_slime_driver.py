@@ -25,14 +25,18 @@ from reef.train.local_jobs import JOB_FILE
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend import driver
 from reef.train.slime_backend.component import (
+    ARCHIVED_SCENARIO_ROOTS,
     DRIVER_FILE,
     DRIVER_RESULT_FILE,
     NO_ROLLOUT_ENGINES,
+    SCENARIO_FILE,
+    SCENARIO_ROOTS,
     SERVING_LOG,
     STARTUP_JOB_ARGUMENTS,
     SlimeSettings,
     SlimeStart,
     SlimeTrainingComponent,
+    scenario_save_root,
     settings_to_json,
 )
 from reef.train.slime_backend.launch import slime_arguments
@@ -44,18 +48,21 @@ SETTINGS = SlimeSettings(
     ray_address="ray://head:10001",
     namespace="test",
 )
-#: A driver that records one checkpoint of rollout 0 and the job's metrics, as ``SlimeJobRunner`` does.
+#: A driver that records one checkpoint of rollout 0 and the job's metrics, as ``SlimeJobRunner`` does, in the save
+#: root of the last ``--save-hf`` and ``--save`` of its arguments, as Slime's parser takes them.
 SAVING_DRIVER = """
 import json, sys
 from pathlib import Path
 from reef.storage.durable_files import write_json
+from reef.train.slime_backend.dataset import save_root
 directory = Path(sys.argv[1])
 settings = json.loads((directory / "driver.json").read_text())
-start = directory.parent.parent / "reef-starts" / "rollout_0"
+paths = dict(a[2:].split("=", 1) for a in settings["arguments"] if a.startswith("--save"))
+start = save_root(paths["save-hf"]) / "reef-starts" / "rollout_0"
 start.mkdir(parents=True)
 (start / "start.json").write_text(json.dumps(
     {"rollout_id": 0, "objective": None, "algorithm_state": {}, "schedule_state": None}))
-megatron = directory.parent.parent / "megatron"
+megatron = Path(paths["save"])
 (megatron / "iter_0000000").mkdir(parents=True)
 (megatron / "latest_checkpointed_iteration.txt").write_text("0")
 # The component reads the file while the driver runs, so the driver replaces it whole, as LocalJobComponent.save_checkpoint does.
@@ -133,10 +140,12 @@ def test_a_jobs_driver_reports_its_checkpoints_and_the_next_job_continues_them(t
         assert [(checkpoint.step, checkpoint.metrics) for checkpoint in status.checkpoints] == [
             (2, {"train/loss": 0.5})
         ]
-        # The driver started from the deployment's settings.
-        assert status.metrics == {"arguments": list(SETTINGS.arguments)}
+        # The driver started from the deployment's settings, with the checkpoint paths of the scenario's save root.
+        driver_settings = component.save_root_settings(scenario_save_root(component.root, "s"))
+        assert driver_settings.arguments[: len(SETTINGS.arguments)] == SETTINGS.arguments
+        assert status.metrics == {"arguments": list(driver_settings.arguments)}
         directory = component.job_directory("job-0")
-        assert read_json(directory / DRIVER_FILE) == settings_to_json(SETTINGS)
+        assert read_json(directory / DRIVER_FILE) == settings_to_json(driver_settings)
         # The next job continues the rollout that the driver saved; the startup weights load only on a first start.
         with pytest.raises(ValueError, match="only before the first saved rollout"):
             component.submit(sft_job(component, "job-1"))
@@ -196,9 +205,62 @@ def test_relative_checkpoint_paths_name_the_same_save_root_in_the_service_and_in
         component.submit(sft_job(component))
         status = finished(component, "job-0")
         assert status.state == "finished", status.error
-        # The next job continues the rollout that the driver saved in the component's own save root.
-        assert Path(status.checkpoints[0].path) == component.starts_root / "rollout_0"
+        # The next job continues the rollout that the driver saved in the scenario's save root, under the component's.
+        scenario_root = scenario_save_root(component.root, "s")
+        assert Path(status.checkpoints[0].path) == scenario_root / "reef-starts" / "rollout_0"
+        assert (scenario_root / "megatron" / "iter_0000000").is_dir()
         component.submit(sft_job(component, "job-1", status.checkpoints[0].path))
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_each_scenario_trains_in_a_save_root_of_its_own(tmp_path, parsed):
+    options = {
+        "hf-checkpoint": "/models/test",
+        "save": str(tmp_path / "megatron"),
+        "save-hf": str(tmp_path / "hf/{rollout_id}"),
+    }
+    component = Component(replace(SETTINGS, arguments=tuple(slime_arguments({"training_backend_options": options}))))
+    component.script = PARSING_DRIVER
+    component.start_jobs()
+
+    def trained(scenario: str, job_id: str) -> str:
+        component.submit(replace(sft_job(component, job_id), scenario=scenario))
+        status = finished(component, job_id)
+        assert status.state == "finished", status.error
+        return status.checkpoints[0].path
+
+    try:
+        assert component.shares_scenarios and not component.concurrent_jobs
+        roots = {scenario: scenario_save_root(component.root, scenario) for scenario in ("math", "code/v2")}
+        assert roots["code/v2"].parent == component.root / SCENARIO_ROOTS and roots["code/v2"].name.startswith(
+            "code-v2-"
+        )
+        # Both scenarios start from the startup weights, each in its own save root, with its own rollout 0.
+        math, code = trained("math", "job-0"), trained("code/v2", "job-1")
+        for scenario, checkpoint in (("math", math), ("code/v2", code)):
+            assert Path(checkpoint) == roots[scenario] / "reef-starts" / "rollout_0"
+            assert read_json(roots[scenario] / SCENARIO_FILE) == {"scenario": scenario}
+        arguments = read_json(component.job_directory("job-1") / DRIVER_FILE)["arguments"]
+        assert arguments[-2:] == [
+            f"--save={roots['code/v2'] / 'megatron'}",
+            f"--save-hf={roots['code/v2'] / 'hf/{rollout_id}'}",
+        ]
+        # Each scenario continues its own checkpoints only, and the startup weights only before its first rollout.
+        with pytest.raises(ValueError, match="is a checkpoint of scenario 'math'"):
+            component.check_job(replace(sft_job(component, "job-2", math), scenario="code/v2"))
+        with pytest.raises(ValueError, match="only before the first saved rollout"):
+            component.check_job(replace(sft_job(component, "job-2"), scenario="math"))
+        component.check_job(replace(sft_job(component, "job-2", math), scenario="math"))
+        outside = tmp_path / "elsewhere" / "reef-starts" / "rollout_0"
+        SlimeStart(0, None, {}, None).write(outside)
+        with pytest.raises(ValueError, match="in no save root"):
+            component.check_job(replace(sft_job(component, "job-2", str(outside)), scenario="math"))
+        # A deleted scenario's save root moves aside, so a new scenario of that name starts from the startup weights.
+        component.archive_scenario("math")
+        assert not roots["math"].exists() and len(list((component.root / ARCHIVED_SCENARIO_ROOTS).iterdir())) == 1
+        component.check_job(replace(sft_job(component, "job-2"), scenario="math"))
     finally:
         component.close()
 

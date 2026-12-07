@@ -38,7 +38,7 @@ from reef.core.snapshot import RootSource
 from reef.core.trajectory.atif import trajectory_reward
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
 from reef.execution.executor import ExecutorFuture, base
-from reef.storage.durable_files import write_json
+from reef.storage.durable_files import read_json, write_json
 from reef.train.component import ScenarioRoot, TrainingJob
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE
@@ -74,6 +74,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
     checkpoint_record_path,
     retention_options,
 )
+from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
 from reef.train.types import JobData, trajectories
@@ -1479,8 +1480,13 @@ def test_the_rollout_group_starts_before_the_workers_and_they_train_on_its_gpus(
         def close(self):
             events.append("rollout-close")
 
+    def record(args, root):
+        # The component's save root records the session: the job's directory is in its jobs.
+        assert root == tmp_path
+        return "session-lease"
+
     monkeypatch.setattr(slime_component, "SlimeRolloutGroup", RolloutGroup)
-    monkeypatch.setattr(slime_component, "serving_record", lambda args, root: "session-lease")
+    monkeypatch.setattr(slime_component, "serving_record", record)
     # The arguments give Slime's rollout engines GPUs.
     build_calls["args"].rollout_num_gpus = 2
     component = start_slime_runner(settings(), *first_job(tmp_path), serving=True)
@@ -1502,6 +1508,26 @@ def test_the_rollout_group_starts_before_the_workers_and_they_train_on_its_gpus(
     with pytest.raises(RuntimeError, match="workers failed to start"):
         start_slime_runner(settings(), *first_job(tmp_path), serving=True)
     assert events == ["start", "rollout-start:session-lease", "adopt:session-bundles", "rollout-close", "close"]
+
+
+@pytest.mark.unit
+def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(tmp_path, monkeypatch) -> None:
+    running: set[str] = set()
+    disposed: list[str] = []
+    retired: list[str] = []
+    monkeypatch.setattr(slime_component, "serving_session", lambda args: f"rollout:{args.save}")
+    monkeypatch.setattr(slime_component, "serving_exists", lambda session: session in running)
+    monkeypatch.setattr(slime_component, "dispose_serving", lambda session, timeout_s: disposed.append(session))
+    monkeypatch.setattr(slime_component, "retire_lease", lambda lease, processes: retired.append(lease))
+    math, code = SimpleNamespace(save="/roots/math/megatron"), SimpleNamespace(save="/roots/code/megatron")
+    lease = slime_component.serving_record(math, tmp_path)
+    running.add("rollout:/roots/math/megatron")
+    # The scenario's own session that still runs keeps its lease.
+    assert slime_component.serving_record(math, tmp_path) == lease and disposed == []
+    # Another scenario's job disposes the running session first: one session holds the rollout GPUs at a time.
+    other = slime_component.serving_record(code, tmp_path)
+    assert other != lease and (disposed, retired) == (["rollout:/roots/math/megatron"], [lease])
+    assert read_json(tmp_path / SERVING_FILE) == {"session": "rollout:/roots/code/megatron", "lease": other}
 
 
 @pytest.mark.unit
