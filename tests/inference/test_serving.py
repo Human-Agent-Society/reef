@@ -25,8 +25,14 @@ from reef.core.errors import ReefError
 from reef.core.served_models import ServedArtifact
 from reef.core.weight_layout import ADAPTER_DIR
 from reef.inference.deployment import InferenceService
-from reef.inference.engine_groups import EngineGroupLauncher, EngineGroupsRuntime
+from reef.inference.engine_groups import (
+    EngineGroupLauncher,
+    EngineGroupsRuntime,
+    engine_group_model,
+    engine_group_name,
+)
 from reef.inference.interfaces import InferenceHandler, RuntimeContractError, full_weight_name
+from reef.inference.remote.config import ENGINE_GROUP_NAME
 from reef.inference.residency import (
     AdapterCapacityExhaustedError,
     AdapterResidencyError,
@@ -34,6 +40,11 @@ from reef.inference.residency import (
     parse_adapter_name,
 )
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, OpenedEngines, ServingEngines
+
+
+def full(number: int) -> str:
+    """The name of the full-weight engine group ``number`` of the test model."""
+    return engine_group_name("full", number, "test-model")
 
 
 class ServiceEngines(RunningEngines):
@@ -368,8 +379,10 @@ def test_a_base_root_loads_the_base_models_directory_as_full_weights(engines, tm
     serving.recover_engines()
     assert engines.loads()[-1] == ("load", "full", None, version, model)
 
-    # A model path that is no directory on this host cannot be loaded again: the activation fails and changes nothing.
-    hub = opened(FullWeightServingRuntime(RunningEngines(Engines()), Handler(), model_path="Qwen/Qwen3-8B"))
+    # A model that is no directory on this host and no Hugging Face repository cannot be loaded again: the activation
+    # fails and changes nothing.
+    gone = str(tmp_path / "gone")
+    hub = opened(FullWeightServingRuntime(RunningEngines(Engines()), Handler(), model_path=gone))
     with pytest.raises(ReefError, match="is no directory on this host"):
         hub.activate_checkpoint(base)
     assert hub.served_artifact_id is None
@@ -670,13 +683,13 @@ class GroupLauncher(EngineGroupLauncher):
     def stop_all(self) -> None:
         self.stops_of_all += 1
 
-    def start_group(self, name: str) -> FullWeightServingRuntime:
+    def start_group(self, name: str, model: str) -> FullWeightServingRuntime:
         if self.refuse_start:
             raise ReefError("no GPUs are free")
         url = f"{GROUPS_URL}/groups/{name}"
         self.engines[name] = GroupEngines(url)
         self.engines[name].backend.fail_load = self.fail_loads
-        group = FullWeightServingRuntime(self.engines[name], self.handler_for(url), model_path="test-model")
+        group = FullWeightServingRuntime(self.engines[name], self.handler_for(url), model_path=model)
         group.open()
         return group
 
@@ -694,13 +707,54 @@ def group_route(name: str, artifact_id: str, version: str) -> ServedArtifact:
     return ServedArtifact(artifact_id, f"{GROUPS_URL}/groups/{name}", full_weight_name("test-model", version))
 
 
+def test_an_engine_group_name_carries_the_model_of_its_engines():
+    for model in ("toy", "Qwen/Qwen3-8B", "/models/qwen 3", "a" * 150):
+        name = engine_group_name("adapter", 12, model)
+        # The name is one URL path segment that the component accepts.
+        assert ENGINE_GROUP_NAME.fullmatch(name) and engine_group_model(name) == model
+    for name in ("default", "full-1", "full-x-dG95", "other-1-dG95", "full-1-!!", "full-01-dG95"):
+        assert engine_group_model(name) is None
+    for kind, number in (("shared", 1), ("full", 0), ("full", True)):
+        with pytest.raises(ValueError, match="kind full or adapter and a positive number"):
+            engine_group_name(kind, number, "toy")
+    with pytest.raises(ValueError, match="too long"):
+        engine_group_name("full", 1, "m" * 200)
+
+
+def test_engine_groups_start_each_checkpoint_on_engines_of_its_scenarios_model(tmp_path):
+    launcher = GroupLauncher()
+    serving = EngineGroupsRuntime(launcher)
+    a, b, _ = checkpoints(tmp_path)
+    serving.set_owner_sequence(7)
+    serving.open()
+    assert serving.serves_scenario_models
+    serving.set_scenario_model("code", "org/coder")
+    loaded_a = serving.activate_checkpoint(a, scenario="math")
+    loaded_b = serving.activate_checkpoint(b, scenario="code")
+    coder = engine_group_name("full", 2, "org/coder")
+    # The group's name carries its model, and the route names the load of that model.
+    assert list(serving.groups) == [full(1), coder]
+    assert serving.groups[coder].model_path == "org/coder"
+    assert serving.served_artifact("b", "code") == ServedArtifact(
+        "b", f"{GROUPS_URL}/groups/{coder}", full_weight_name("org/coder", loaded_b)
+    )
+    assert serving.served_artifact("a", "math") == group_route(full(1), "a", loaded_a)
+    # A scenario without a checkpoint answers with its model's name.
+    serving.set_scenario_model("chat", "org/chat")
+    assert serving.served_model_name("chat") == "org/chat" and serving.served_model_name("idle") == "test-model"
+    # A scenario that names no model any more uses the deployment's model again for its next group.
+    serving.set_scenario_model("chat", None)
+    assert serving.model_of("chat") == "test-model"
+    serving.shutdown()
+
+
 def test_engine_groups_serve_each_scenario_in_groups_of_its_own(tmp_path):
     launcher = GroupLauncher()
     serving = EngineGroupsRuntime(launcher)
     a, b, c = checkpoints(tmp_path)
     # A process that opens nothing finds a handler for each group's URL. Building the runtime touched no engine.
-    assert serving.handler_for(f"{GROUPS_URL}/groups/full-1") is not None
-    assert serving.handler_for("http://other.example/groups/full-1") is None
+    assert serving.handler_for(f"{GROUPS_URL}/groups/{full(1)}") is not None
+    assert serving.handler_for(f"http://other.example/groups/{full(1)}") is None
     assert (serving.served_artifact_capacity, serving.serving_slots) == (2, 1)
     assert serving.binds_per_scenario and serving.shared_by_training_scenarios and not serving.serves_any_artifact
     with pytest.raises(ReefError, match="not open"):
@@ -714,27 +768,27 @@ def test_engine_groups_serve_each_scenario_in_groups_of_its_own(tmp_path):
     # Two scenarios serve their checkpoints in two groups, each on its own engines.
     loaded_a = serving.activate_checkpoint(a, scenario="math")
     loaded_b = serving.activate_checkpoint(b, scenario="code")
-    route_a, route_b = group_route("full-1", "a", loaded_a), group_route("full-2", "b", loaded_b)
+    route_a, route_b = group_route(full(1), "a", loaded_a), group_route(full(2), "b", loaded_b)
     assert serving.served_artifact("a", "math") == route_a and serving.served_artifact("b", "code") == route_b
     assert serving.served_artifact("a", "code") is None
     assert (
         serving.served_model_name("math") == route_a.model_name and serving.served_model_name("other") == "test-model"
     )
-    assert launcher.engines["full-1"].backend.generate() == (a.local_path, a.local_path)
-    assert launcher.engines["full-2"].backend.generate() == (b.local_path, b.local_path)
+    assert launcher.engines[full(1)].backend.generate() == (a.local_path, a.local_path)
+    assert launcher.engines[full(2)].backend.generate() == (b.local_path, b.local_path)
     # The GPUs hold two groups, so a third checkpoint gets none, and no group changes.
     with pytest.raises(
         ReefError, match=r"each of the 2 engine groups .* artifact 'c' of scenario 'math' has no group"
     ):
         serving.serve_artifact(c, scenario="math", serving_config={})
-    assert list(launcher.engines) == ["full-1", "full-2"] and launcher.stopped == []
+    assert list(launcher.engines) == [full(1), full(2)] and launcher.stopped == []
 
     # A new checkpoint of a scenario loads into its group in place; selecting it again loads nothing.
     loaded_c = serving.activate_checkpoint(c, scenario="math")
-    loads = len(launcher.engines["full-1"].backend.loads())
+    loads = len(launcher.engines[full(1)].backend.loads())
     assert serving.activate_checkpoint(c, scenario="math") == loaded_c
-    assert len(launcher.engines["full-1"].backend.loads()) == loads and list(launcher.engines) == ["full-1", "full-2"]
-    route_c = group_route("full-1", "c", loaded_c)
+    assert len(launcher.engines[full(1)].backend.loads()) == loads and list(launcher.engines) == [full(1), full(2)]
+    route_c = group_route(full(1), "c", loaded_c)
     assert serving.served_artifact("c", "math") == route_c and serving.served_artifact("a", "math") is None
     # Only the route of a group's last verified load stops the group: the route of the replaced load stops nothing.
     serving.stop_serving(route_a)
@@ -742,9 +796,9 @@ def test_engine_groups_serve_each_scenario_in_groups_of_its_own(tmp_path):
 
     # A stopped group frees its GPUs: the active checkpoint of its scenario is gone, and a new group can start.
     serving.stop_serving(route_b)
-    assert launcher.stopped == ["full-2"] and serving.served_model_name("code") == "test-model"
+    assert launcher.stopped == [full(2)] and serving.served_model_name("code") == "test-model"
     route_beside = serving.serve_artifact(b, scenario="math", serving_config={})
-    assert route_beside is not None and route_beside.url == f"{GROUPS_URL}/groups/full-3"
+    assert route_beside is not None and route_beside.url == f"{GROUPS_URL}/groups/{full(3)}"
     assert serving.served_model_name("math") == route_c.model_name
 
 
@@ -760,12 +814,12 @@ def test_a_load_that_fails_in_a_new_group_stops_the_group_and_binds_nothing(tmp_
     serving.activate_checkpoint(a, scenario="math")
     active = serving.active["math"]
     # Each start takes a new name, also one that failed.
-    assert active == "full-2"
+    assert active == full(2)
     launcher.fail_loads = True
     with pytest.raises(RuntimeError, match="one replica changed"):
         serving.serve_artifact(b, scenario="math", serving_config={})
     # The failed group stopped, and the active checkpoint keeps its group.
-    assert launcher.stopped == ["full-3"] and list(serving.groups) == [active]
+    assert launcher.stopped == [full(3)] and list(serving.groups) == [active]
     assert serving.served_artifact("b", "math") is None and serving.served_artifact("a", "math") is not None
 
 
@@ -773,28 +827,28 @@ def test_an_in_place_load_that_fails_keeps_the_last_verified_route_as_the_group_
     launcher = GroupLauncher()
     serving = opened(EngineGroupsRuntime(launcher))
     a, b, _ = checkpoints(tmp_path)
-    route_a = group_route("full-1", "a", serving.activate_checkpoint(a, scenario="math"))
-    launcher.engines["full-1"].backend.fail_load = True
+    route_a = group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math"))
+    launcher.engines[full(1)].backend.fail_load = True
     with pytest.raises(RuntimeError, match="one replica changed"):
         serving.activate_checkpoint(b, scenario="math")
     # The group must restore a, so it gives no route, and a stays its active checkpoint and recovery target.
     assert serving.served_artifact("a", "math") is None and serving.served_artifact("b", "math") is None
-    assert serving.bindings["full-1"].route == route_a and serving.active == {"math": "full-1"}
+    assert serving.bindings[full(1)].route == route_a and serving.active == {"math": full(1)}
     serving.stop_serving(route_a)
-    assert launcher.stopped == ["full-1"] and serving.active == {}
+    assert launcher.stopped == [full(1)] and serving.active == {}
 
 
 def test_engine_groups_stop_only_the_groups_that_no_retained_route_uses(tmp_path):
     launcher = GroupLauncher(capacity=3)
     serving = opened(EngineGroupsRuntime(launcher))
     a, b, c = checkpoints(tmp_path)
-    route_a = group_route("full-1", "a", serving.activate_checkpoint(a, scenario="math"))
+    route_a = group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math"))
     route_b = serving.serve_artifact(b, scenario="math", serving_config={})
-    route_c = group_route("full-3", "c", serving.activate_checkpoint(c, scenario="code"))
+    route_c = group_route(full(3), "c", serving.activate_checkpoint(c, scenario="code"))
     assert route_b is not None
     # A route uses a group through its URL and model name, whatever artifact it names.
     serving.release_unreferenced_artifacts([ServedArtifact("alias", route_a.url, route_a.model_name), route_c])
-    assert launcher.stopped == ["full-2"] and serving.served_artifact("b", "math") is None
+    assert launcher.stopped == [full(2)] and serving.served_artifact("b", "math") is None
     assert serving.served_artifact("a", "math") == route_a and serving.served_artifact("c", "code") == route_c
 
 

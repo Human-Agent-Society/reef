@@ -651,8 +651,8 @@ def test_the_default_start_is_a_base_root_and_the_base_start_names_the_startup_w
 
 @pytest.mark.unit
 def test_a_trainer_starts_from_the_startup_weights_only_for_a_root_of_the_configured_inputs(tmp_path, stacks) -> None:
-    """Slime's workers load ``hf_checkpoint`` and cannot load a snapshot, so a scenario trains only when its root came
-    from the default start of the configured inputs; the refusal names both."""
+    """Slime's workers load ``hf_checkpoint`` and cannot load a snapshot, so a driver's workers train a scenario only
+    when its root came from the default start of their inputs and model; the refusal names both."""
     model = tmp_path / "model"
     model.mkdir()
     stack = stacks(tmp_path, hf_checkpoint=str(model))
@@ -661,7 +661,7 @@ def test_a_trainer_starts_from_the_startup_weights_only_for_a_root_of_the_config
     assert stack.component.root_start(root) == stack.component.base_start
     changed = ScenarioRoot(Artifact.local(model), RootSource("default", inputs={"model": "/models/other"}))
     with pytest.raises(
-        ValueError, match=r"from the inputs \{'model': .*\}, but .* came from the inputs \{'model': '/models/other'\}"
+        ValueError, match=r"train the model '.*model' only, but .* came from the model '/models/other'"
     ):
         stack.component.root_start(changed)
     item = ScenarioRoot(Artifact.local(model), RootSource("item", item="upload-1", uri="file:///upload/", version=""))

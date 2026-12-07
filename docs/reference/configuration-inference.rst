@@ -40,7 +40,7 @@ Choose where the engines run
      - Each engine group runs one engine: its GPU count equals its tensor parallel size.
    * - Other GPU hosts
      - ``inference.remote.components``
-     - Adapters serve on the first component only. A trainer's rollout engines need exactly one component.
+     - A trainer's rollout engines need exactly one component.
    * - No engine (supervised training only)
      - ``inference.backend: none``
      - See `Train without an inference engine <configuration-training.rst#train-without-an-inference-engine>`__.
@@ -51,11 +51,16 @@ To set up the remote host, see `Serve from a remote GPU host
 Share the GPUs among scenarios
 ------------------------------
 
-An engine group is the engines that serve one set of weights on GPUs of their own. With full-weight snapshots, Reef
-starts a group for each version that a scenario serves: its active version, and each version that it serves beside
-that one. A group starts when its version first serves, and stops when no route uses the version any more. So
-scenarios that train full weights share one deployment, each on its own engines. With adapter snapshots, one group
-serves the adapters of every scenario.
+An engine group is the engines that serve one set of weights on GPUs of their own. Each group runs the model of
+its scenario: the model that the scenario names, else the deployment's ``inference.model-path``. A recipe file names
+the scenario's model (`The model <configuration-recipe.rst#the-model>`__).
+
+- With full-weight snapshots, Reef starts a group for each version that a scenario serves: its active version, and
+  each version that it serves beside that one. A group starts when its version first serves, and stops when no
+  route uses the version any more. So scenarios that train full weights share one deployment, each on its own
+  engines.
+- With adapter snapshots, Reef starts a group for each model when a scenario of that model first serves. The group
+  serves the adapters of every scenario of its model, and runs until Reef stops.
 
 The profile sets the size of each group, and ``inference.num-gpus`` the GPUs that the groups on this host share:
 
@@ -76,7 +81,8 @@ The profile sets the size of each group, and ``inference.num-gpus`` the GPUs tha
 - On other hosts, each entry of ``inference.remote.components`` has its ``url`` and, optionally, ``num-gpus``. A
   component without ``num-gpus`` has room for one group. Start each host with the same ``--num-gpus``.
 - When no GPUs are free, a version that needs a new group does not serve: the serving status reports the error,
-  and the scenario keeps the version that it served. Stop serving another version to free its group.
+  and the scenario keeps the version that it served. Stop serving another version to free its group. An adapter
+  group frees its GPUs only when Reef stops.
 - The older ``inference.remote.url`` and ``slot-urls`` still work. Each URL is a component without ``num-gpus``.
 
 Pass native engine options

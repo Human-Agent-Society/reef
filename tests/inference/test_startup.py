@@ -39,7 +39,7 @@ from reef.core.errors import ScenarioDeletedError
 from reef.core.messages import MessageError
 from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
 from reef.inference.engine_clients import DeploymentEngineClients
-from reef.inference.engine_groups import EngineGroupLauncher, EngineGroupsRuntime, GroupBinding
+from reef.inference.engine_groups import EngineGroupLauncher, EngineGroupsRuntime, GroupBinding, engine_group_name
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.interfaces import (
     FixedEngineClients,
@@ -65,6 +65,11 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 STATUS = "/reef/scenarios/math/inference/status"
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hello"}]}
+
+
+def full(number: int) -> str:
+    """The name of the full-weight engine group ``number`` of the test model."""
+    return engine_group_name("full", number, "test-model")
 
 
 class PausedRuntime(StubInferenceRuntime):
@@ -1287,10 +1292,10 @@ def test_engine_groups_keep_a_withdrawn_checkpoint_until_its_stop_and_then_load_
         def stop_all(self):
             return
 
-        def start_group(self, name):
+        def start_group(self, name, model):
             engines = GroupEngines(f"{self.base_url}/groups/{name}")
             self.engines[name] = engines
-            group = FullWeightServingRuntime(engines, self.inference_handler, model_path=self.model_path)
+            group = FullWeightServingRuntime(engines, self.inference_handler, model_path=model)
             group.open()
             return group
 
@@ -1307,25 +1312,25 @@ def test_engine_groups_keep_a_withdrawn_checkpoint_until_its_stop_and_then_load_
         assert worker.run_once()
         artifact_id = control.get_or_create_scenario("math").serving_artifact_id()
         [served] = set(routes.read_scenario("math").values())
-        assert runtime.bindings == {"full-1": GroupBinding("math", artifact_id, served)}
-        assert served.url == "http://components.example/groups/full-1"
+        assert runtime.bindings == {full(1): GroupBinding("math", artifact_id, served)}
+        assert served.url == f"http://components.example/groups/{full(1)}"
 
         # The scenario serves nothing. Its withdrawn route waits for its stop, so the release of what no route uses
         # runs and keeps the checkpoint in its group.
         assert control.serving.set_served("math", {}) == {"served": {}}
         assert not worker.run_once()
-        assert not worker.release_due and list(runtime.bindings) == ["full-1"]
+        assert not worker.release_due and list(runtime.bindings) == [full(1)]
 
         # The stop stops the group, and the worker forgets its activation. The same artifact then loads again into
         # a new group, under the route of the new load.
         routes.schedule_stop(ScheduledStop(served, 0), control_lease_number=control.publisher.lease_number)
         assert worker.run_once()
-        assert runtime.bindings == {} and worker.activated == {} and launcher.stopped == ["full-1"]
+        assert runtime.bindings == {} and worker.activated == {} and launcher.stopped == [full(1)]
         control.serving.set_served("math", {artifact_id: 100})
         assert worker.run_once()
         restored = routes.read_scenario("math")["active"]
-        assert restored == runtime.bindings["full-2"].route and restored.url.endswith("/groups/full-2")
-        assert len(launcher.engines["full-2"].backend.loads()) == 1
+        assert restored == runtime.bindings[full(2)].route and restored.url.endswith(f"/groups/{full(2)}")
+        assert len(launcher.engines[full(2)].backend.loads()) == 1
     finally:
         worker.stop()
         control.close()

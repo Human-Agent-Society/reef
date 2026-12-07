@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
-from reef.artifact.base_root import BASE_FILE, BaseRoot
+from reef.artifact.base_root import BASE_FILE, MODEL_INPUT, BaseRoot
 from reef.artifact.repository import DefaultStart
 from reef.core.weight_layout import ArtifactFormat
 from reef.storage.data.job_data import JobDataKind
@@ -192,6 +192,19 @@ class SlimeFacts(TrainingBackendFacts):
         inputs = self.default_start_inputs
         return DefaultStart(files={BASE_FILE: BaseRoot(inputs).to_text()}, inputs=inputs)
 
+    @property
+    def trains_scenario_models(self) -> bool:
+        """True: a scenario's jobs start Slime's workers with the scenario's model (``--hf-checkpoint``)."""
+        return True
+
+    def model_start(self, model: str) -> DefaultStart:
+        """A base root of ``default_start_inputs`` with ``model`` as the model: a directory of this host by its
+        resolved path, else as written, such as a Hugging Face repository."""
+        directory = Path(model).expanduser()
+        named = str(directory.resolve()) if directory.is_dir() else model
+        inputs = {**self.default_start_inputs, MODEL_INPUT: named}
+        return DefaultStart(files={BASE_FILE: BaseRoot(inputs).to_text()}, inputs=inputs)
+
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
         return slime_parameters_schema(kind)
 
@@ -201,8 +214,11 @@ class SlimeFacts(TrainingBackendFacts):
         return (PUBLISHED_START,)
 
     def check_root_start(self, root: ScenarioRoot) -> None:
-        configured = dict(self.default_start_inputs)
-        if root.source.kind != "default" or dict(root.source.inputs) != configured:
+        """Refuse a root that came from no default start, or from one of other inputs than ``default_start_inputs``
+        apart from the model (``model_start``)."""
+        configured = {name: value for name, value in self.default_start_inputs.items() if name != MODEL_INPUT}
+        inputs = {name: value for name, value in root.source.inputs.items() if name != MODEL_INPUT}
+        if root.source.kind != "default" or MODEL_INPUT not in root.source.inputs or inputs != configured:
             started = (
                 f"the item {root.source.item!r}"
                 if root.source.kind == "item"

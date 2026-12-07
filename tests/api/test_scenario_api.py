@@ -21,7 +21,9 @@ from reef.artifact import (
     GitLFSRepositoryBackendFactory,
     InMemoryRepositoryBackend,
 )
+from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.components import ScenarioComponents
+from reef.artifact.repository import DefaultStart
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.recipe import Recipe
 from reef.control.scenario.admission import ScenarioLimits
@@ -463,9 +465,61 @@ def test_a_deployment_that_trains_weights_starts_each_scenario_from_its_backends
         recipes=FixedRecipe(TestPolicyRecipe()),
     )
     try:
-        with pytest.raises(ReefError, match="trains weights from the model of its training backend"):
+        # The stub backend trains only its own model.
+        with pytest.raises(ReefError, match=r"trains and serves weights of the model .* only"):
             dispatcher.create_scenario("math", ModelStart("other-model"))
         assert not dispatcher.has_scenario("math")
+    finally:
+        dispatcher.close()
+
+
+class ModelFacts(StubFacts):
+    """The facts of a stub backend that trains each scenario from the model that the scenario names."""
+
+    @property
+    def trains_scenario_models(self) -> bool:
+        return True
+
+    def model_start(self, model: str) -> DefaultStart:
+        return DefaultStart(inputs={**self.default_start_inputs, MODEL_INPUT: model})
+
+
+class ModelRuntime(StubInferenceRuntime):
+    """A stub runtime that serves each scenario with the model that the scenario names."""
+
+    @property
+    def serves_scenario_models(self) -> bool:
+        return True
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("runtime_serves_models", [False, True])
+def test_a_deployment_that_trains_each_scenarios_model_starts_a_scenario_from_the_model_that_it_names(
+    tmp_path, runtime_serves_models
+) -> None:
+    # Several scenarios train on one component, as on Slime, and the runtime serves each its own checkpoint.
+    runtime = (ModelRuntime if runtime_serves_models else StubInferenceRuntime)(shared_by_training_scenarios=True)
+    live = LiveObjects(runtime=runtime, training_facts=ModelFacts(StubTrainingComponent(shares_scenarios=True)))
+    dispatcher = Dispatcher(
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=live,
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
+    )
+    try:
+        if not runtime_serves_models:
+            # The backend trains the model, but the runtime cannot serve it.
+            with pytest.raises(ReefError, match=r"trains and serves weights of the model .* only"):
+                dispatcher.create_scenario("code", ModelStart("other-model"))
+            assert not dispatcher.has_scenario("code")
+            return
+        code, _ = dispatcher.create_scenario("code", ModelStart("other-model"))
+        # The deployment's own model, named or not, starts a scenario that names no model of its own.
+        math, _ = dispatcher.create_scenario("math", ModelStart("stub"))
+        physics, _ = dispatcher.create_scenario("physics")
+        assert (code.model, code.named_model) == ("other-model", "other-model")
+        assert [(scenario.model, scenario.named_model) for scenario in (math, physics)] == [("stub", None)] * 2
     finally:
         dispatcher.close()
 

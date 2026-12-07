@@ -112,9 +112,9 @@ class ServeRequest(Message):
     - ``redeploy`` (integer): a number from 0, ``time.time_ns()``, that makes the request new when a person asked to
       deploy the engines again (RFC #1299); the engines then start again for the same selection too. Left out when
       null. Readers check only whether it is present; a comparison of payloads leaves it out.
-    - ``model`` (string): the non-empty model that the scenario names (``Scenario.model``), which answers its snapshot
-      without weights; left out for a snapshot with weights, and when the scenario names none and the runtime's own
-      model answers.
+    - ``model`` (string): the non-empty model that the scenario named when it was created (``Scenario.named_model``):
+      it answers a snapshot without weights, and the runtime serves a snapshot's weights with it. Left out for a
+      scenario that uses the deployment's model.
 
     Purpose: control makes it in ``ServedModelsPublisher.desired``; inference's ``ServingWorker`` starts it and
     publishes its routes, and the startup status (``startup_status``) reads the models that it serves.

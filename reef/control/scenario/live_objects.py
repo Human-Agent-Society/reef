@@ -336,9 +336,11 @@ def component_facts(live: LiveObjects) -> dict[str, TrainingBackendFacts]:
 def default_start(recipe: Recipe, live: LiveObjects, model: str | None = None) -> DefaultStart:
     """The content of a new scenario's root snapshot when no artifact item starts the scenario.
 
-    ``model`` is None, or the model that the scenario names (``ModelStart``), which the start's inputs then hold as
-    ``MODEL_INPUT``. A deployment that trains weights starts every scenario from the model of its training
-    backend, so it refuses a ``model`` with ``ReefError``.
+    ``model`` is None, or the model that the scenario names (``ModelStart``). The weights component then starts
+    from that model (``TrainingBackendFacts.model_start``), and a deployment that trains no weights records it as
+    the input ``MODEL_INPUT``. A model that equals the deployment's starts as a scenario without one does. Raise
+    ``ReefError`` for another model on a deployment whose training backend trains only its own model
+    (``trains_scenario_models``) or whose runtime serves only its own model (``serves_scenario_models``).
 
     Each component that the deployment declares starts from the default start of the recipe that trains it, when
     that recipe has one of its own: a harness recipe's seed tree (``HarnessEvolutionRecipe.default_start``). Any
@@ -348,27 +350,41 @@ def default_start(recipe: Recipe, live: LiveObjects, model: str | None = None) -
     the files of each component under its name, and each input as ``<component>.<input>``. A deployment with no
     component starts empty.
     """
-    if model is not None and live.training_facts is not None:
-        raise ReefError(
-            "this deployment trains weights from the model of its training backend, so a scenario names no model of "
-            "its own; create the scenario without model"
-        )
-    start = component_default_start(recipe, live)
-    if model is None:
-        return start
-    return DefaultStart(files=start.files, inputs={**start.inputs, MODEL_INPUT: model})
+    facts = live.training_facts
+    if facts is None:
+        start = component_default_start(recipe, live)
+        return start if model is None else DefaultStart(files=start.files, inputs={**start.inputs, MODEL_INPUT: model})
+    if model is not None and model != facts.default_start_inputs.get(MODEL_INPUT):
+        runtime = live.runtime
+        if not facts.trains_scenario_models or (runtime is not None and not runtime.serves_scenario_models):
+            raise ReefError(
+                f"this deployment trains and serves weights of the model {facts.default_start_inputs.get(MODEL_INPUT)!r} "
+                "only, so a scenario names no other model; create the scenario without model"
+            )
+        return component_default_start(recipe, live, model)
+    return component_default_start(recipe, live)
 
 
-def component_default_start(recipe: Recipe, live: LiveObjects) -> DefaultStart:
-    """The default start of the components that ``live`` declares, as ``default_start`` describes it, without a
-    scenario's model."""
+def root_model(inputs: Mapping[str, str]) -> str | None:
+    """The model that the inputs of a root's default start name: ``MODEL_INPUT``, or the weights component's
+    ``<component>.model`` in a start of several components; None when they name none."""
+    return inputs.get(MODEL_INPUT, inputs.get(f"{WEIGHTS_COMPONENT}.{MODEL_INPUT}"))
+
+
+def component_default_start(recipe: Recipe, live: LiveObjects, model: str | None = None) -> DefaultStart:
+    """The default start of the components that ``live`` declares, as ``default_start`` describes it: the weights
+    component from ``model`` when it is not None (``TrainingBackendFacts.model_start``), else from its
+    configuration."""
     recipes = {child.trained_component: child for _, child in component_recipes(recipe)}
     sources: dict[str, DefaultStart] = {}
     for component, facts in component_facts(live).items():
         trainer = recipes.get(component)
-        sources[component] = (
-            trainer.default_start() if isinstance(trainer, HarnessEvolutionRecipe) else facts.default_start()
-        )
+        if isinstance(trainer, HarnessEvolutionRecipe):
+            sources[component] = trainer.default_start()
+        elif model is not None and facts is live.training_facts:
+            sources[component] = facts.model_start(model)
+        else:
+            sources[component] = facts.default_start()
     if len(sources) <= 1:
         return next(iter(sources.values()), DefaultStart())
     return DefaultStart(

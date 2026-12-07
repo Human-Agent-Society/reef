@@ -42,7 +42,9 @@ from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import UpstreamStatusError
 from reef.core.served_models import ScenarioModel, ServedArtifact
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.inference.interfaces import InferenceArtifact, InferenceOwnerLostError, RuntimeLoadId, full_weight_name
+from reef.inference.remote.runtime import ComponentEngines
 from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
 
@@ -206,7 +208,8 @@ def inference_component(tmp_path):
 
     The client carries no serving-owner sequence. The receiver accepts its calls only until a control plane starts
     engines with request pinning; after that, the test gives the client the owner's sequence."""
-    from reef.inference.remote.config import DEFAULT_ENGINE_GROUP, engine_group_url
+    from reef.inference.engine_groups import engine_group_name
+    from reef.inference.remote.config import engine_group_url
     from reef.inference.remote.service import RemoteControl
 
     log_path = tmp_path / "component.log"
@@ -230,8 +233,9 @@ def inference_component(tmp_path):
             time.sleep(0.05)
         assert int(listening[1]) != 0
         url = f"http://127.0.0.1:{listening[1]}"
-        # The serving runtime controls and serves the component's default engine group.
-        control = RemoteControl(engine_group_url(url, DEFAULT_ENGINE_GROUP), TOKENS["REEF_REMOTE_CONTROL_TOKEN"])
+        # The serving runtime serves the scenario's adapters in the adapter group of the model, its first group.
+        group = engine_group_name("adapter", 1, MODEL)
+        control = RemoteControl(engine_group_url(url, group), TOKENS["REEF_REMOTE_CONTROL_TOKEN"])
         while True:
             assert component.poll() is None, log_path.read_text()[-4000:]
             try:
@@ -368,7 +372,7 @@ def served_adapters(tmp_path) -> list[Path]:
 
 
 def wait_for_serving(
-    dispatcher: Dispatcher, inference: AdapterServingRuntime, *, adapter: bool = True
+    dispatcher: Dispatcher, inference: AdapterGroupsRuntime, *, adapter: bool = True
 ) -> ServedArtifact:
     """Wait for the selected artifact and return its published route: with ``adapter``, also wait for this
     runtime's recovery of its adapter. A base root has no adapter. The route counts when it names what the runtime
@@ -390,25 +394,35 @@ def wait_for_serving(
     pytest.fail("the selected adapter did not start serving")
 
 
-def owner_sequence(inference: AdapterServingRuntime) -> int:
+def model_group(inference: AdapterGroupsRuntime) -> AdapterServingRuntime:
+    """The adapter group of the scenario's model, which serves its adapters."""
+    group = inference.group_of(SCENARIO)
+    assert group is not None, "the scenario's model has no adapter group"
+    return group
+
+
+def owner_sequence(inference: AdapterGroupsRuntime) -> int:
     """The serving-owner sequence that this control plane's runtime sends with each control call to the component."""
-    return inference.engines.service.control.owner_sequence
+    engines = model_group(inference).engines
+    assert isinstance(engines, ComponentEngines)
+    return engines.service.control.owner_sequence
 
 
-def generate(inference: AdapterServingRuntime, served: ServedArtifact) -> dict:
+def generate(inference: AdapterGroupsRuntime, served: ServedArtifact) -> dict:
     """Send one native generation to the route ``served`` and return the engines' answer.
 
     The request is the one that the inference service makes for a route: the runtime's handler addresses it to the
     route's model name and names that route to the receiver. ``UpstreamStatusError`` when the receiver or the
     engines refuse it."""
-    handler = inference.inference_handler
+    handler = inference.handler_for(served.url)
+    assert handler is not None
     request = handler.address_model({}, served.model_name)
     payload = handler.client.payload(request, [1, 2, 3], {"max_new_tokens": 1}, stream=False)
     artifact = InferenceArtifact(served.artifact_id, served_model=served.model_name)
     return asyncio.run(handler.post_json(handler.client.generate_path, payload, artifact=artifact))
 
 
-def refusal_status(inference: AdapterServingRuntime, served: ServedArtifact) -> int:
+def refusal_status(inference: AdapterGroupsRuntime, served: ServedArtifact) -> int:
     """The HTTP status with which the component refuses a generation for the route ``served``."""
     with pytest.raises(UpstreamStatusError) as refused:
         generate(inference, served)
@@ -431,7 +445,7 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
             scenario = dispatcher.get_or_create_scenario(SCENARIO)
             base_route = wait_for_serving(dispatcher, inference, adapter=False)
             assert inference.serving_adapter_runtime_load_id(SCENARIO) is None
-            initial = inference.base_version
+            initial = model_group(inference).base_version
             # The route of the base root names the base model under the load ID that the owner gave it. The receiver
             # admits a request only under such a bound name.
             assert inference.served_model_name(SCENARIO) == full_weight_name(MODEL, initial)
@@ -439,7 +453,7 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
                 scenario.serving_artifact_id(), control.url, full_weight_name(MODEL, initial)
             )
             assert served_adapters(tmp_path) == []
-            assert inference.base_url == control.url
+            assert model_group(inference).base_url == control.url
             # The receiver pins requests, so it accepts a control call only with the owner's sequence.
             with pytest.raises(InferenceOwnerLostError):
                 control.call("GET", "runtime-load-ids")
@@ -496,7 +510,7 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
             assert owner_sequence(inference) > first_owner
             control.owner_sequence = owner_sequence(inference)
             restored = inference.serving_adapter_runtime_load_id(SCENARIO)
-            base = RuntimeLoadId.parse(inference.base_version)
+            base = RuntimeLoadId.parse(model_group(inference).base_version)
             assert base.incarnation != RuntimeLoadId.parse(initial).incarnation
             assert restored == str(RuntimeLoadId(base.incarnation, base.sequence + 1))
             assert restored != published

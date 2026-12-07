@@ -257,6 +257,24 @@ def download_huggingface_snapshot(
     return DownloadedSnapshot(local_path=local_path, version=version)
 
 
+def model_directory(model: str) -> Path:
+    """The local directory of the model that ``model`` names: the directory itself, ``~`` expanded, when it is one
+    on this host, else the snapshot of the Hugging Face repository ``org/model`` that it names
+    (``parse_huggingface_source``), which Hugging Face downloads once into its cache.
+
+    Raise ``ArtifactSourceError`` when ``model`` is neither: a path of this host that is no directory, a name of
+    another form, or a repository that does not download.
+    """
+    directory = Path(model).expanduser()
+    if directory.is_dir():
+        return directory.resolve()
+    # A path of this host names no repository, even when it does not exist: a repository is org/model.
+    repository = model.strip().removeprefix("hf://").split("@", 1)[0]
+    if model.startswith(("/", "~", ".")) or repository.count("/") != 1:
+        raise ArtifactSourceError(f"the model {model!r} is no directory on this host and no Hugging Face repository")
+    return download_huggingface_snapshot(parse_huggingface_source(model)).local_path
+
+
 @dataclass(frozen=True)
 class HuggingFaceRevision:
     """One commit of a Hugging Face model repo (RFC #995).

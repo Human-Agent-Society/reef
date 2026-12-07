@@ -43,10 +43,13 @@ Creates a scenario, or returns an existing one.
        service token sets it.
 
    ``model`` : string
-       The model that the scenario serves, such as a provider's model name; default the deployment's model. Reef
-       sends each of the scenario's requests to the provider under this name. A scenario's model is set when it is
-       created. A deployment that trains weights takes no ``model``: its training backend's model starts every
-       scenario.
+       The model that the scenario serves; default the deployment's model. A scenario's model is set when it is
+       created.
+
+       - On a provider, Reef sends each of the scenario's requests under this name.
+       - On engines, the model is a Hugging Face repository or a directory that the engine hosts and the training
+         host see. The scenario's engines load it, and Slime trains it in the scenario's own save root.
+       - A deployment whose training backend trains only its own model, Tinker or Spindle, takes no other model.
 
 **Response:** 201 for a new scenario, 200 for an existing one, with ``{scenario, owner, components}``, and
 ``artifact_id`` for one component. With ``recipe``, the answer also holds the stored ``recipe``. ``components`` maps each component to its active artifact. A new scenario's
@@ -61,8 +64,8 @@ then mounts no recipe.
 
    400
        An unknown key or wrong type, ``model`` with ``artifact_id``, an item that is not an artifact or has no
-       ``source_uri``, an invalid layout, an owner that cannot change, a refused ``recipe``, ``model`` on a
-       deployment that trains weights, or a second scenario of a weight-training deployment that cannot share
+       ``source_uri``, an invalid layout, an owner that cannot change, a refused ``recipe``, a ``model`` that the
+       deployment cannot train or serve, or a second scenario of a weight-training deployment that cannot share
        training.
    403
        ``recipe`` without the service token.

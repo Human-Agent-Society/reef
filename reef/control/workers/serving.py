@@ -454,9 +454,11 @@ class ServingWorker(QueueWorker):
         components = scenario_components(self.live)
         # The runtime reports each artifact's startup phases to the item's progress (RFC #1283).
         reporter = QueueStartupReporter(self.queue, item, self.worker_id)
-        # Before the activation, so that an engine that starts for the artifact starts with the override.
+        # Before the activation, so that an engine that starts for the artifact starts with the override and with the
+        # scenario's model.
         serving_config = dict(request.serving_config)
         runtime.apply_serving_config(item.scenario, serving_config)
+        runtime.set_scenario_model(item.scenario, request.model)
         has_weight_component = components.loaded_component is not None
         # The artifacts are resolved here, so that the threads only call the runtime.
         beside_artifacts: dict[str, Artifact] = {

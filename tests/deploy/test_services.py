@@ -69,7 +69,7 @@ from reef.deploy.cli import build_serve_parser
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
-from reef.inference.serving import AdapterServingRuntime
+from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.samples.service import RECORD_SELECTION_KIND, SAMPLES_QUEUE, SamplesWorker, Selection, request_selection
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.scenario.store import ScenarioSettings
@@ -611,7 +611,7 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
         assert built == [] and live.training_component is None
         assert isinstance(live.training_facts, TinkerFacts)
         # Tinker's snapshots hold no weight files, so the engines load what the deployment's weights plugin fetches.
-        assert isinstance(live.runtime, AdapterServingRuntime)
+        assert isinstance(live.runtime, AdapterGroupsRuntime)
         weights = scenario_components(live).components["weights"]
         assert weights.loaded and isinstance(weights.layout, TrainingArtifactLayout)
         assert not weights.layout.resolves_references

@@ -24,7 +24,7 @@ from reef.core.errors import ReefError, RuntimeConfigError
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat, WeightFiles
 from reef.inference import deployment as deployment_module
 from reef.inference.deployment import InferenceConnection, InferenceService
-from reef.inference.engine_groups import EngineGroupsRuntime
+from reef.inference.engine_groups import AdapterGroupsRuntime, EngineGroupsRuntime, engine_group_name
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.engines.vllm.chat import VLLMInferenceHandler
 from reef.inference.http import ProviderRequestHeaders
@@ -302,6 +302,11 @@ def remote_settings(url: str, **values) -> RemoteInferenceSettings:
 def group_url(component_url: str) -> str:
     """The URL of the default engine group, which a single-model runtime uses, on the component at ``component_url``."""
     return engine_group_url(component_url, DEFAULT_ENGINE_GROUP)
+
+
+def full(number: int, model: str = "Qwen/Qwen3-8B") -> str:
+    """The name of the full-weight engine group ``number`` whose engines run ``model``."""
+    return engine_group_name("full", number, model)
 
 
 def default_group(server: RemoteInferenceServer) -> EngineGroup:
@@ -643,15 +648,11 @@ def test_a_full_adapter_capacity_keeps_the_incumbent_scenario_available(componen
         starts = len(component[3])
         with pytest.raises(AdapterCapacityExhaustedError):
             runtime.activate_checkpoint(Artifact.local(saved_adapter(tmp_path / "code")), scenario="code")
-        assert len(component[3]) == starts and not runtime.recovery_pending
+        group = runtime.group_of("math")
+        assert len(component[3]) == starts and group is not None and not group.recovery_pending
         served = runtime.served_artifact(artifact.artifact_id, "math")
         assert served is not None
-        assert (
-            pinned_request(group_url(component[0]), server.engine, served.model_name, adapter=served.model_name)[
-                "text"
-            ]
-            == "AAA"
-        )
+        assert pinned_request(served.url, server.engine, served.model_name, adapter=served.model_name)["text"] == "AAA"
     finally:
         runtime.shutdown()
 
@@ -701,25 +702,26 @@ def test_adapter_restore_retries_every_scenario_after_a_partial_failure(
             return original(self, *args, **kwargs)
 
         monkeypatch.setattr(FakeEngines, original.__name__, once)
-        runtime.backend.abort()
+        # Both scenarios use the deployment's model, so one group serves both adapters.
+        group = runtime.group_of("math")
+        assert group is not None and group is runtime.group_of("code")
+        group.backend.abort()
         with pytest.raises((ReefError, RuntimeError)):
-            runtime.recover_engines()
-        assert runtime.recovery_pending
+            group.recover_engines()
+        assert group.recovery_pending
         assert all(
             runtime.served_artifact(artifact.artifact_id, scenario) is None for scenario, artifact in artifacts.items()
         )
-        runtime.recover_engines()
-        assert not runtime.recovery_pending
+        group.recover_engines()
+        assert not group.recovery_pending
         starts = len(component[3])
-        runtime.recover_engines()
+        group.recover_engines()
         assert len(component[3]) == starts, "a stale health failure must not restart an already restored stack"
         for scenario, marker in (("math", "A"), ("code", "B")):
             served = runtime.served_artifact(artifacts[scenario].artifact_id, scenario)
             assert served is not None
             assert (
-                pinned_request(group_url(component[0]), server.engine, served.model_name, adapter=served.model_name)[
-                    "text"
-                ]
+                pinned_request(served.url, server.engine, served.model_name, adapter=served.model_name)["text"]
                 == marker * 3
             )
     finally:
@@ -780,8 +782,9 @@ def test_pinned_runtime_recovers_without_repeating_a_broken_pause(
 
     try:
         runtime.activate_checkpoint(artifact, scenario="math")
-        # Full weights serve in the scenario's own engine group, adapters in the component's default group.
-        serving = runtime.groups[runtime.active["math"]] if layout == "full" else runtime
+        # Full weights serve in the checkpoint's own engine group, adapters in the group of the scenario's model.
+        serving = runtime.groups[runtime.active["math"]] if layout == "full" else runtime.group_of("math")
+        assert serving is not None
         group = server.groups[serving.base_url.rsplit("/", 1)[1]]
         previous = len(component[3])
 
@@ -833,23 +836,20 @@ def test_a_pinned_runtime_retries_a_partial_engine_start(
 
     monkeypatch.setattr(target, original.__name__, once)
     try:
+        # Serving starts a group at an activation. A group that did not start stops, and frees its GPUs for the next
+        # activation's group.
+        runtime.open()
         if layout == "adapter":
-            # Adapter serving starts the default group's engines when it opens, and a second open retries.
-            with pytest.raises(RuntimeError, match="temporary startup failure"):
-                runtime.open()
-            runtime.open()
+            artifact = Artifact.local(saved_adapter(tmp_path / "weights"))
         else:
-            # Full-weight serving starts a group at an activation. A group that did not start stops, and frees its
-            # GPUs for the next activation's group.
-            runtime.open()
             (tmp_path / "weights").mkdir()
             artifact = Artifact.local(tmp_path / "weights")
-            with pytest.raises(RuntimeError, match="temporary startup failure"):
-                runtime.activate_checkpoint(artifact, scenario="math")
-            assert runtime.groups == {} and not server.groups["full-1"].reserved_gpus
+        with pytest.raises(RuntimeError, match="temporary startup failure"):
             runtime.activate_checkpoint(artifact, scenario="math")
-            assert list(runtime.groups) == ["full-2"]
-            assert runtime.served_artifact(artifact.artifact_id, "math") is not None
+        assert runtime.groups == {} and not server.groups[engine_group_name(layout, 1, "toy")].reserved_gpus
+        runtime.activate_checkpoint(artifact, scenario="math")
+        served = runtime.served_artifact(artifact.artifact_id, "math")
+        assert served is not None and served.url == engine_group_url(component[0], engine_group_name(layout, 2, "toy"))
         assert attempts >= 2
     finally:
         runtime.shutdown()
@@ -1547,8 +1547,6 @@ class CustomHandler(SGLangInferenceHandler):
             TOKENS,
             "cannot use these options: kv_transfer_config$",
         ),
-        # Adapter engines serve every scenario on one component.
-        ({"remote": SLOTS}, TOKENS, "engines that load adapters serve every scenario on the first of"),
         ({"remote": {**SLOTS, "slot-urls": "https://b.example"}}, TOKENS, "slot-urls must be a list of URLs"),
         (
             {"remote": SLOTS, "artifact_format": ArtifactFormat("full").to_dict(), "options": {"enable-lmcache": 1}},
@@ -1576,18 +1574,21 @@ def test_adapter_runtime_starts_the_engines_and_loads_each_published_adapter_thr
     runtime = RuntimeRegistry().build(
         serving_config(url, adapter_capacity=2), model_path="Qwen/Qwen3-8B", environ=TOKENS
     )
-    assert isinstance(runtime, AdapterServingRuntime)
-    assert runtime.per_scenario_adapters and runtime.shared_by_training_scenarios
-    # Building the runtime touches no engine; control opens it. The engines start paused, then serve the base
-    # model under the runtime's first version.
+    assert isinstance(runtime, AdapterGroupsRuntime)
+    assert runtime.per_scenario_adapters and runtime.shared_by_training_scenarios and runtime.serves_scenario_models
+    # Building the runtime touches no engine; control opens it, which starts no engine either.
     assert events == []
     runtime.set_owner_sequence(1)
     runtime.open()
+    assert events == []
+    # The first activation of the model starts its group. The engines start paused, then serve the base model under
+    # the group's first version, and then load the adapter.
+    version = runtime.activate_checkpoint(Artifact.local(saved_adapter(tmp_path / "job-1")), scenario="math")
+    group_name = engine_group_name("adapter", 1, "Qwen/Qwen3-8B")
     # No setting asked for it: the factory always has the component keep each request on its weights.
-    assert default_group(server).pins.enabled
+    assert server.groups[group_name].pins.enabled
     assert started_engines(events[0]) == ("sglang", "Qwen/Qwen3-8B", 1, 2, "placement-2")
     assert events[1:4] == ["health", "pause", "resume"]
-    version = runtime.activate_checkpoint(Artifact.local(saved_adapter(tmp_path / "job-1")), scenario="math")
     _, layout, name, loaded, contents, served = events[-2]
     assert (layout, name, loaded, contents) == (
         "adapter",
@@ -1597,14 +1598,13 @@ def test_adapter_runtime_starts_the_engines_and_loads_each_published_adapter_thr
     )
     assert served.parent == work_dir and events[-1] == "resume"
     assert runtime.serving_adapter_runtime_load_id("math") == version
-    arguments = runtime.inference_handler.post_arguments(
-        InferenceArtifact("artifact"), "/generate", {"input_ids": [1]}
-    )
+    handler = runtime.handler_for(engine_group_url(url, group_name))
+    assert isinstance(handler, SGLangInferenceHandler)
+    arguments = handler.post_arguments(InferenceArtifact("artifact"), "/generate", {"input_ids": [1]})
     assert (arguments["url"], arguments["headers"]["Authorization"]) == (
-        f"{group_url(url)}/generate",
+        f"{engine_group_url(url, group_name)}/generate",
         f"Bearer {INFERENCE_TOKEN}",
     )
-    assert isinstance(runtime.inference_handler, SGLangInferenceHandler)
     # The engines are the inference component's: a control that stops leaves them serving.
     runtime.shutdown()
     assert "close" not in events
@@ -1630,7 +1630,7 @@ def test_full_weight_runtime_loads_a_published_checkpoint_through_the_component(
     (weights / "config.json").write_text("{}")
     artifact = Artifact.local(weights)
     version = runtime.activate_checkpoint(artifact, scenario="math")
-    assert server.groups["full-1"].pins.enabled
+    assert server.groups[full(1)].pins.enabled
     assert started_engines(events[0]) == ("sglang", "Qwen/Qwen3-8B", 1, None, "placement-2")
     # Without prefix sharing the engines pause in place, which keeps no prefix cache.
     assert events[0][1]["pause_mode"] == "in_place"
@@ -1639,7 +1639,7 @@ def test_full_weight_runtime_loads_a_published_checkpoint_through_the_component(
     # The route names this load, and the component admits requests under that name only.
     served = runtime.served_artifact(artifact.artifact_id, "math")
     assert served is not None and served.model_name == full_weight_name("Qwen/Qwen3-8B", version)
-    assert served.url == engine_group_url(url, "full-1") and server.groups["full-1"].pins.full_load_id == version
+    assert served.url == engine_group_url(url, full(1)) and server.groups[full(1)].pins.full_load_id == version
     runtime.shutdown()
     assert "close" not in events
 
@@ -1669,19 +1669,22 @@ def test_a_base_root_reaches_the_component_as_the_base_models_files_or_as_no_loa
     # The base root binds the load of the base model's files, which the component admits.
     served = full.served_artifact(base.artifact_id, "math")
     assert served is not None and served.model_name == full_weight_name(str(model), version)
-    assert server.groups["full-1"].pins.full_load_id == version
+    assert server.groups[engine_group_name("full", 1, str(model))].pins.full_load_id == version
     full.shutdown()
 
     adapters = RuntimeRegistry().build(serving_config(url, adapter_capacity=2), model_path=str(model), environ=TOKENS)
     adapters.set_owner_sequence(2)
     adapters.open()
     calls = len(events)
-    assert adapters.activate_checkpoint(base, scenario="math") == adapters.base_version
-    assert events[calls:] == []
+    loaded = adapters.activate_checkpoint(base, scenario="math")
+    group = adapters.group_of("math")
+    # The activation starts the model's group, whose engines serve the base model already: it loads nothing.
+    assert group is not None and loaded == group.base_version
+    assert not [event for event in events[calls:] if event[0] == "load"]
     # The adapter engines serve the base model under the load ID that this owner gave the new engines, and the
     # component admits the base root's route under that ID only.
     served = adapters.served_artifact(base.artifact_id, "math")
-    assert served is not None and served.model_name == full_weight_name(str(model), adapters.base_version)
+    assert served is not None and served.model_name == full_weight_name(str(model), group.base_version)
     assert adapters.served_model_name("math") == served.model_name
     assert pinned_request(served.url, server.engine, served.model_name)["text"] == "basebasebase"
     with pytest.raises(urllib.error.HTTPError) as refused:
@@ -1715,7 +1718,7 @@ def test_engine_groups_serve_each_scenario_on_the_components_that_have_room(comp
         )
         # Building the runtime touches no engine. The first component holds one group of one GPU, the other two.
         assert isinstance(runtime, EngineGroupsRuntime) and runtime.served_artifact_capacity == 3
-        for group_at in (engine_group_url(url, "full-1"), engine_group_url(other_url, "full-9")):
+        for group_at in (engine_group_url(url, full(1)), engine_group_url(other_url, full(9))):
             handler = runtime.handler_for(group_at)
             assert isinstance(handler, SGLangInferenceHandler)
             arguments = handler.post_arguments(InferenceArtifact("artifact"), "/generate", {"input_ids": [1]})
@@ -1724,7 +1727,7 @@ def test_engine_groups_serve_each_scenario_on_the_components_that_have_room(comp
                 f"Bearer {INFERENCE_TOKEN}",
             )
         assert runtime.handler_for("https://elsewhere.example/groups/full-1") is None
-        assert runtime.handler_for(engine_group_url(url, "full-1") + "/x") is None
+        assert runtime.handler_for(engine_group_url(url, full(1)) + "/x") is None
         assert events == [] and services == []
         runtime.set_owner_sequence(1)
         runtime.open()
@@ -1745,21 +1748,21 @@ def test_engine_groups_serve_each_scenario_on_the_components_that_have_room(comp
             beside,
         ]
         assert [None if route is None else route.url for route in routes] == [
-            engine_group_url(url, "full-1"),
-            engine_group_url(other_url, "full-2"),
-            engine_group_url(other_url, "full-3"),
+            engine_group_url(url, full(1)),
+            engine_group_url(other_url, full(2)),
+            engine_group_url(other_url, full(3)),
         ]
         # Each group keeps each request on its own weights, and the components hold all their GPUs now.
-        assert server.groups["full-1"].pins.enabled and other.groups["full-2"].pins.enabled
-        assert (server.groups["full-1"].reserved_gpus, other.free_gpus(EngineGroup("probe"))) == (1, 0)
+        assert server.groups[full(1)].pins.enabled and other.groups[full(2)].pins.enabled
+        assert (server.groups[full(1)].reserved_gpus, other.free_gpus(EngineGroup("probe"))) == (1, 0)
         with pytest.raises(ReefError, match="has no group"):
             runtime.serve_artifact(artifacts[3], scenario="code", serving_config={})
         # A stopped group frees its GPUs, and the next group starts there.
         assert beside is not None
         runtime.stop_serving(beside)
-        assert not other.groups["full-3"].reserved_gpus
+        assert not other.groups[full(3)].reserved_gpus
         moved = runtime.serve_artifact(artifacts[3], scenario="code", serving_config={})
-        assert moved is not None and moved.url == engine_group_url(other_url, "full-4")
+        assert moved is not None and moved.url == engine_group_url(other_url, full(4))
         runtime.shutdown()
         assert "close" not in events[-3:]
         # A new owner stops every group of the components before its scenarios load again.
@@ -1776,6 +1779,74 @@ def test_engine_groups_serve_each_scenario_on_the_components_that_have_room(comp
         successor.open()
         assert not any(group.backend for group in (*server.groups.values(), *other.groups.values()))
         successor.shutdown()
+
+
+def test_adapter_groups_serve_each_base_model_in_a_group_of_its_own(component, server, tmp_path, monkeypatch):
+    monkeypatch.setattr(FakeEngines, "recover", lambda engines: 0)
+    url, events = component[0], component[1]
+    other = RemoteInferenceServer(
+        engine=server.engine,
+        control_token=CONTROL_TOKEN,
+        inference_token=INFERENCE_TOKEN,
+        work_dir=tmp_path / "other",
+        num_gpus=1,
+    )
+    with serving(other.application()) as other_url:
+        runtime = RuntimeRegistry().build(
+            serving_config(
+                remote={"components": [{"url": url}, {"url": other_url}], "startup-timeout-s": 30},
+                engine=server.engine,
+                num_gpus=1,
+                adapter_capacity=2,
+            ),
+            model_path="toy",
+            environ=TOKENS,
+        )
+        assert isinstance(runtime, AdapterGroupsRuntime)
+        runtime.set_owner_sequence(1)
+        runtime.open()
+        # A scenario that names no model uses the deployment's model.
+        runtime.set_scenario_model("code", "org/coder")
+        adapters = {}
+        for scenario, marker in (("math", "A"), ("code", "B"), ("physics", "C")):
+            path = saved_adapter(tmp_path / scenario)
+            (path / ADAPTER_DIR / "marker.txt").write_text(marker)
+            adapters[scenario] = Artifact.local(path)
+        try:
+            runtime.activate_checkpoint(adapters["math"], scenario="math")
+            runtime.activate_checkpoint(adapters["code"], scenario="code")
+            # The scenarios of one model share its group, which serves each scenario's adapter.
+            runtime.activate_checkpoint(adapters["physics"], scenario="physics")
+            assert runtime.group_of("physics") is runtime.group_of("math")
+            assert runtime.group_of("code") is not runtime.group_of("math")
+            # Each group's engines start with its model, on a component that has room.
+            starts = [event for event in events if event[0] == "start"]
+            assert [started_engines(event)[1] for event in starts] == ["toy", "org/coder"]
+            routes = {
+                scenario: runtime.served_artifact(adapter.artifact_id, scenario)
+                for scenario, adapter in adapters.items()
+            }
+            assert {scenario: None if route is None else route.url for scenario, route in routes.items()} == {
+                "math": engine_group_url(url, engine_group_name("adapter", 1, "toy")),
+                "code": engine_group_url(other_url, engine_group_name("adapter", 2, "org/coder")),
+                "physics": engine_group_url(url, engine_group_name("adapter", 1, "toy")),
+            }
+            for scenario, route in routes.items():
+                assert route is not None and runtime.served_model_name(scenario) == route.model_name
+            # The fake engines answer from the engines that started last: those of the code group.
+            code = routes["code"]
+            assert code is not None
+            assert pinned_request(code.url, server.engine, code.model_name, adapter=code.model_name)["text"] == "BBB"
+            assert set(runtime.adapter_residency_status()) == {"toy", "org/coder"}
+            # Both components hold a group, so a third model has none.
+            runtime.set_scenario_model("chat", "org/chat")
+            with pytest.raises(ReefError, match="serves another base model"):
+                runtime.activate_checkpoint(adapters["math"], scenario="chat")
+            assert len(runtime.groups) == 2
+        finally:
+            runtime.shutdown()
+        # The groups' engines keep running for the next owner, which stops them.
+        assert "close" not in events
 
 
 @pytest.mark.parametrize(
@@ -1804,7 +1875,7 @@ def test_prefix_sharing_keeps_the_cache_to_one_set_of_weights(component, server,
     runtime.set_owner_sequence(1)
     runtime.open()
     # The scenario's checkpoints serve in its engine group, which its first activation starts.
-    group_at = engine_group_url(url, "full-1")
+    group_at = engine_group_url(url, full(1, "toy"))
     artifacts = []
     for marker in "AB":
         (tmp_path / marker).mkdir()
@@ -1846,7 +1917,7 @@ def test_prefix_sharing_keeps_the_cache_to_one_set_of_weights(component, server,
             assert engine.generation_started.wait(5)
             # No pause has drained this request, so the component refuses a load.
             with pytest.raises(RuntimeError, match="409"):
-                load_marker(runtime.groups["full-1"].backend, tmp_path, "B", "owner:9")
+                load_marker(runtime.groups[full(1, "toy")].backend, tmp_path, "B", "owner:9")
             pauses = events.count("pause")
             activation = pool.submit(runtime.activate_checkpoint, artifacts[1], scenario="math")
             try:
@@ -1901,7 +1972,7 @@ def test_the_serving_runtime_reloads_its_snapshot_into_the_engines_of_a_restarte
     (weights / "config.json").write_text("{}")
     version = runtime.activate_checkpoint(Artifact.local(weights), scenario="math")
     restart(server)
-    runtime.groups["full-1"].recover_engines()
+    runtime.groups[full(1)].recover_engines()
     assert len(services) == 2
     _, layout, _, loaded, contents, _ = [event for event in events if event[0] == "load"][-1]
     assert (layout, loaded, contents) == ("full", version, {"config.json": "{}"})

@@ -64,6 +64,8 @@ from pathlib import Path
 from statistics import fmean
 from typing import Any
 
+from reef.artifact.base_root import MODEL_INPUT
+from reef.artifact.sources import model_directory
 from reef.core.job_data import TaskSample
 from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate, needs_rendering, rendered_job_data
 from reef.core.weight_layout import ArtifactFormat
@@ -99,6 +101,11 @@ from reef.train.slime_backend.objectives.score_centering import ScoreCenteringSe
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, TrainingBatchProcessor
+from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import (
+    DERIVED_FLAGS,
+    LAYOUT_MODEL_TYPES,
+    explicit_flag_names,
+)
 from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job, slime_payload_steps
 from reef.train.slime_backend.reef_adapters.startup import (
@@ -160,8 +167,13 @@ SERVING_DISPOSE_TIMEOUT_S = 120.0
 SCENARIO_ROOTS = "reef-scenarios"
 #: Under the component's save root, the save roots of deleted scenarios (``archive_scenario``).
 ARCHIVED_SCENARIO_ROOTS = "reef-scenarios-archive"
-#: In a save root, the name of the scenario whose jobs train there: ``{"scenario": <name>}``.
+#: In a save root, the scenario whose jobs train there and, when the scenario names one, its model:
+#: ``{"scenario": <name>, "model": <model>}``.
 SCENARIO_FILE = "reef-scenario.json"
+#: In the starts, the prefix of the start of a scenario model's startup weights (``model_base_start``).
+MODEL_BASE_PREFIX = "base-model-"
+#: In the start of a scenario model's startup weights, the model: ``{"model": <model>}``.
+MODEL_FILE = "model.json"
 #: The loss family that leaves the training signal to Slime (``reef.train.slime_backend.objectives.native``).
 SLIME_NATIVE_FAMILY = "slime"
 #: The Slime option that starts no rollout engine, for a job that rolls nothing out.
@@ -255,11 +267,17 @@ class SlimeJobs(LocalJobComponent):
         """The startup weights, when ``root`` came from the default start of this configuration; else ``ValueError``.
 
         Slime's workers load ``hf_checkpoint`` when they start and cannot load a snapshot, so they train a scenario
-        only when its root came from the same configured inputs. The method reads the root's source and none of its
-        files: a base root (``SlimeFacts.default_start``) and a root that an older Reef wrote with the model's
-        files or an untrained adapter start the same job.
+        only when its root came from the same configured inputs, with the same model. The method reads the root's
+        source and none of its files: a base root (``SlimeFacts.default_start``) and a root that an older Reef wrote
+        with the model's files or an untrained adapter start the same job.
         """
         self.facts.check_root_start(root)
+        model, configured = root.source.inputs[MODEL_INPUT], self.facts.default_start_inputs[MODEL_INPUT]
+        if model != configured:
+            raise ValueError(
+                f"these workers train the model {configured!r} only, but the scenario's root snapshot came from the "
+                f"model {model!r}"
+            )
         return self.base_start
 
     def import_start(self, artifact_dir: Path) -> str:
@@ -953,6 +971,13 @@ class SlimeTrainingComponent(SlimeJobs):
     ``SCENARIO_ROOTS`` for the startup weights, else the save root that holds the start's checkpoint, which is
     ``root`` itself for a scenario that trained there before save roots were per scenario. Each save root names its
     scenario (``SCENARIO_FILE``) once a job ran there, and a job of another scenario cannot train there.
+
+    A scenario that names its own model (``SlimeFacts.model_start``) starts from the startup weights of that model
+    (``model_base_start``), and its save root records the model. Its jobs' drivers get ``--hf-checkpoint`` of the
+    model's local directory (``model_directory``), so the workers load, tokenize and derive the architecture of that
+    model (``hf_architecture_arguments``). Such a job is refused while ``training.options`` writes a flag that Reef
+    derives (``DERIVED_FLAGS``): the deployment's flags describe the deployment's model. Its run fails for a model
+    whose config has a type of which Reef does not derive the layout (``LAYOUT_MODEL_TYPES``).
     """
 
     def __init__(self, settings: SlimeSettings) -> None:
@@ -988,13 +1013,53 @@ class SlimeTrainingComponent(SlimeJobs):
         rollout_id = continued_rollout_id(job, self.job_directory(job.job_id), Path(args.save))
         check_start_checkpoint(args, rollout_id, parameters.load_optimizer_state)
 
+    def root_start(self, root: ScenarioRoot) -> str:
+        """The startup weights of the model that ``root`` names: the base start for the deployment's model, else
+        that model's own (``model_base_start``). ``ValueError`` for a root that the facts refuse."""
+        self.facts.check_root_start(root)
+        model = root.source.inputs[MODEL_INPUT]
+        if model == self.facts.default_start_inputs[MODEL_INPUT]:
+            return self.base_start
+        return str(self.model_base_start(model))
+
+    def model_base_start(self, model: str) -> Path:
+        """The start of the startup weights of ``model``, another model than the deployment's: a directory of the
+        starts named ``MODEL_BASE_PREFIX`` and the first 12 hexadecimal digits of the model's SHA-256, with the start
+        of no rollout and ``MODEL_FILE``. The call writes it when it does not exist."""
+        directory = self.starts_root / f"{MODEL_BASE_PREFIX}{hashlib.sha256(model.encode()).hexdigest()[:12]}"
+        if not (directory / START_STATE).exists():
+            write_json(directory / MODEL_FILE, {"model": model})
+            SlimeStart(None, None, {}, None).write(directory)
+        return directory
+
+    def is_base_start(self, start: Path) -> bool:
+        """Whether ``start`` is the start of the startup weights of the deployment's model or of a scenario's."""
+        return start == self.base_start_dir or (
+            start.parent == self.starts_root and start.name.startswith(MODEL_BASE_PREFIX)
+        )
+
     def save_root_of(self, job: TrainingJob) -> Path:
         """The save root that ``job`` trains in: its scenario's (``scenario_save_root``) for a start of the startup
-        weights (``base_start``), else the save root of the start's checkpoint, ``<save root>/reef-starts/<start>``."""
+        weights (``is_base_start``), else the save root of the start's checkpoint, ``<save root>/reef-starts/<start>``.
+        """
         start = Path(job.start)
-        if start == self.base_start_dir:
+        if self.is_base_start(start):
             return scenario_save_root(self.root, job.scenario)
         return start.parent.parent
+
+    def model_of(self, job: TrainingJob) -> str | None:
+        """The model that ``job`` trains when it is not the deployment's, else None: the model of its start of a
+        scenario model's startup weights, or the model that the save root of its start records."""
+        start = Path(job.start)
+        if start == self.base_start_dir:
+            return None
+        if self.is_base_start(start):
+            model = read_json(start / MODEL_FILE)
+            if model is None:
+                raise ValueError(f"the start {start} of a model's startup weights names no model in {MODEL_FILE}")
+            return str(model["model"])
+        record = read_json(start.parent.parent / SCENARIO_FILE)
+        return None if record is None or "model" not in record else str(record["model"])
 
     def check_start_root(self, job: TrainingJob) -> None:
         """Raise ``ValueError`` unless ``job`` starts from the startup weights or from a start of a save root of this
@@ -1002,7 +1067,7 @@ class SlimeTrainingComponent(SlimeJobs):
         start = Path(job.start)
         root = self.save_root_of(job)
         own = root == self.root or root.parent == self.root / SCENARIO_ROOTS
-        if start != self.base_start_dir and (not own or start.parent != root / "reef-starts"):
+        if not self.is_base_start(start) and (not own or start.parent != root / "reef-starts"):
             raise ValueError(
                 f"the start {job.start} is in no save root of {self.root}: the workers train only from the "
                 "checkpoints of the component's own save roots"
@@ -1033,9 +1098,10 @@ class SlimeTrainingComponent(SlimeJobs):
             args.load = moved(args.load)
         return args
 
-    def save_root_settings(self, root: Path) -> SlimeSettings:
+    def save_root_settings(self, root: Path, model_dir: Path | None = None) -> SlimeSettings:
         """The settings of a job's driver in the save root ``root``: the deployment's, followed by each flag whose
-        path ``save_root_args`` moved, which Slime's parser takes over the earlier one."""
+        path ``save_root_args`` moved and, for ``model_dir``, the local directory of a scenario's model, by
+        ``--hf-checkpoint``. Slime's parser takes the last value of a flag."""
         args = self.save_root_args(root)
         flags = (
             ("save", args.save, self.args.save),
@@ -1044,7 +1110,21 @@ class SlimeTrainingComponent(SlimeJobs):
             ("load", args.load, self.args.load),
         )
         moved = [f"--{flag}={value}" for flag, value, deployment in flags if value != deployment]
+        if model_dir is not None:
+            moved.append(f"--hf-checkpoint={model_dir}")
         return replace(self.settings, arguments=(*self.settings.arguments, *moved))
+
+    def check_job(self, job: TrainingJob) -> None:
+        """``SlimeJobs.check_job``; a job of a scenario's own model (``model_of``) is also refused while the
+        deployment's arguments write a flag that Reef derives from each model's config (``DERIVED_FLAGS``)."""
+        super().check_job(job)
+        model = self.model_of(job)
+        written = sorted(explicit_flag_names(self.settings.arguments) & DERIVED_FLAGS)
+        if model is not None and written:
+            raise ValueError(
+                f"the scenario trains the model {model!r}, but training.options sets {', '.join(written)} for the "
+                "deployment's model; remove them, and Reef derives them from each model's config"
+            )
 
     def archive_scenario(self, scenario: str) -> None:
         """Move the save root of ``scenario`` under ``ARCHIVED_SCENARIO_ROOTS``, so that a new scenario of that
@@ -1111,9 +1191,20 @@ class SlimeTrainingComponent(SlimeJobs):
         owner = save_root_scenario(root)
         if owner is not None and owner != job.scenario:
             raise RuntimeError(f"the save root {root} trains scenario {owner!r}, not {job.scenario!r}")
+        model = self.model_of(job)
         root.mkdir(parents=True, exist_ok=True)
-        write_json(root / SCENARIO_FILE, {"scenario": job.scenario})
-        write_json(directory / DRIVER_FILE, settings_to_json(self.save_root_settings(root)))
+        write_json(root / SCENARIO_FILE, {"scenario": job.scenario, **({} if model is None else {"model": model})})
+        # A Hugging Face model downloads into this host's cache before its driver starts.
+        model_dir = None if model is None else model_directory(model)
+        if model_dir is not None:
+            config = read_json(model_dir / "config.json") or {}
+            model_type = config.get("text_config", config).get("model_type")
+            if model_type not in LAYOUT_MODEL_TYPES:
+                raise ValueError(
+                    f"the scenario's model {model!r} is of the type {model_type!r}, whose layout Reef does not derive; "
+                    f"a scenario trains another model than the deployment's of the types {sorted(LAYOUT_MODEL_TYPES)}"
+                )
+        write_json(directory / DRIVER_FILE, settings_to_json(self.save_root_settings(root, model_dir)))
         (directory / DRIVER_RESULT_FILE).unlink(missing_ok=True)
         with open(directory / DRIVER_LOG, "ab") as log:
             # The job's directory as the working directory: ``python -m`` puts it first on the import path, where
