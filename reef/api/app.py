@@ -39,7 +39,7 @@ from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
-from reef.control.scenario.live_objects import harness_adapter
+from reef.control.scenario.live_objects import harness_adapter, refuses_images
 from reef.inference.interfaces import InferenceHandler
 from reef.routing.manifest import RoutingAdapter, RoutingRequestError, RoutingSnapshot, check_policy_change
 from reef.routing.preview import PreviewSettings, RoutingPreviewClient
@@ -377,6 +377,7 @@ def create_app(
                     upstream_api_key=upstream_api_key,
                     inference_timeout_s=inference_timeout_s,
                     for_codex=harness_adapter(dispatcher.live) == "codex",
+                    refuses_images=refuses_images(dispatcher.live),
                     inference_handler=inference_handler,
                     connection_limit=inference_connection_limit,
                 )

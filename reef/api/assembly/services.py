@@ -52,7 +52,13 @@ from reef.api.inference.routed import ReplicaRecords, add_replica_routing
 from reef.api.inference.service import ServedModelsCache, add_inference_routes, deployment_replica
 from reef.api.web import service_application
 from reef.config.settings import ServiceSettings
-from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, deployment_checks, harness_adapter
+from reef.control.scenario.live_objects import (
+    ServedEndpoint,
+    close_runtimes,
+    deployment_checks,
+    harness_adapter,
+    refuses_images,
+)
 from reef.control.workers.serving import ServingWorker
 from reef.execution.workers import SERVICE_NAMES
 from reef.observability import build_record_observer
@@ -114,6 +120,7 @@ class InferenceApp(ServiceApp):
                 inference_timeout_s=settings.inference_timeout_s,
                 for_codex=deployment_adapter(settings) == "codex",
                 connection_limit=settings.inference_connection_limit,
+                refuses_images=refuses_images(live),
             ),
         )
         if settings.routing_manifest is not None:

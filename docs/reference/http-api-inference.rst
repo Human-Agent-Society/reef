@@ -60,6 +60,8 @@ with the served adapter.
 **Errors:**
 
 - 400: a body that is not a JSON object or that the handler refuses, or a streaming rollout call.
+- 400: a recorded call with an image, when the deployment trains weights, because training renders text only.
+  Reef calls no engine and stores no record.
 - 404: a scenario that does not exist or serves nothing.
 - 503: while the artifact starts, the JSON ``{"error": {"type": "inference_starting", ...}}`` with
   ``Retry-After: 30``; after a failed start, type ``inference_start_failed``. Also when Reef cannot write the

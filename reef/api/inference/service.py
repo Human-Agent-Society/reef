@@ -23,6 +23,8 @@ Routes:
 
 Rules:
 
+- A recorded call with an image, when the deployment refuses images
+  (``reef.control.scenario.live_objects.refuses_images``): 400, before any engine call.
 - A body that the engine's handler refuses (``request_payload``): 400.
 - No row: 503 while its artifact starts or after startup fails; 404 for an unknown model.
   A replica that cannot read ``served_models`` and has no recent cached read answers 503.
@@ -77,6 +79,7 @@ from reef.core.errors import INFERENCE_ABORT_ERROR, ReefError, UpstreamStatusErr
 from reef.core.messages import MessageError
 from reef.core.records_types import ROLLOUT_HEADER, AgentRecord, RequestType
 from reef.core.served_models import ACTIVE, CACHE_SECONDS, ServedArtifact
+from reef.core.trajectory.atif import has_image_content
 from reef.core.values import JsonValue
 from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.interfaces import (
@@ -403,6 +406,8 @@ class InferenceReplica:
     ``engines`` gives the handler of each row's engine; ``timeout_seconds`` is the positive time that the replica
     waits for an engine; ``for_codex`` is whether streams are rewritten for a Codex client. ``connections`` is the
     replica's own outbound session (``ProviderConnections``), which it gives to each handler that answers a request.
+    ``refuses_images`` is whether the deployment refuses image content
+    (``reef.control.scenario.live_objects.refuses_images``).
 
     Purpose: ``add_inference_routes`` routes model requests to ``answer`` and status reads to ``startup_status``, and
     opens ``connections`` when the app starts and closes them when it stops.
@@ -414,6 +419,7 @@ class InferenceReplica:
     timeout_seconds: float = 300.0
     for_codex: bool = False
     connections: ProviderConnections = field(default_factory=ProviderConnections)
+    refuses_images: bool = False
 
     def __post_init__(self) -> None:
         if not self.timeout_seconds > 0:
@@ -707,6 +713,10 @@ class InferenceReplica:
         except HeaderError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
         payload = await read_object(request)
+        if record and self.refuses_images and has_image_content(payload):
+            raise web.HTTPBadRequest(
+                text="the request holds an image, and the deployment's recipe does not train on images"
+            )
         binding_id = request.headers.get(BINDING_HEADER)
         attempt_id = request.headers.get(ATTEMPT_HEADER)
         strict = single_attempt
@@ -1042,6 +1052,7 @@ def deployment_replica(
     upstream_api_key: str | None,
     inference_timeout_s: float,
     for_codex: bool,
+    refuses_images: bool = False,
     inference_handler: InferenceHandler | None = None,
     connection_limit: int | None = None,
 ) -> InferenceReplica:
@@ -1053,6 +1064,8 @@ def deployment_replica(
     another URL through a proxy that sends ``upstream_api_key`` (``inference.upstream_api_key``).
     ``inference_handler``, when given, answers every request instead. The replica's provider connections open at
     most ``connection_limit`` connections at once (``inference.connection_limit``), or any number when it is None.
+    ``refuses_images`` is whether the deployment refuses image content
+    (``reef.control.scenario.live_objects.refuses_images``).
     """
     timeout_seconds = inference_timeout_s if runtime is None else runtime.inference_timeout_s
     engines: EngineClients = (
@@ -1067,6 +1080,7 @@ def deployment_replica(
         timeout_seconds,
         for_codex,
         ProviderConnections(connection_limit),
+        refuses_images=refuses_images,
     )
 
 
