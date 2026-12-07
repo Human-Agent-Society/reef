@@ -8,7 +8,7 @@ For each attempt, ``make_job_data`` writes the teacher's request into the sample
 the demonstration, then the environment's feedback when the deployment enables it, in the reprompt template of
 the reference (lasgroup/SDPO at ``7c457fc1b1f6``, ``verl/trainer/config/sdpo.yaml``). An attempt whose teacher
 would read nothing more than the student gets the weight 0. The stage renders no tokens: the training service
-renders each request with the model's chat template, and puts the student's reply tokens after it.
+renders each request with the model's chat template, and puts the reply tokens that serving sampled after it.
 """
 
 from __future__ import annotations

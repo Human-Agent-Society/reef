@@ -295,6 +295,62 @@ def test_an_offloaded_worker_checks_its_own_environment_before_it_builds_the_mod
     assert started == ["critic"]
 
 
+#: This rank's place in the model's parallel layout: tensor-parallel rank 1 of a dense model.
+TENSOR_RANK_ONE = types.SimpleNamespace(
+    get_tensor_model_parallel_rank=lambda: 1,
+    get_pipeline_model_parallel_rank=lambda: 0,
+    get_expert_model_parallel_world_size=lambda: 1,
+    get_data_parallel_rank=lambda with_context_parallel: 0,
+)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ckpt_step", [4, None])
+def test_an_actor_continues_the_moving_teacher_of_the_rollout_that_it_loads(monkeypatch, tmp_path, ckpt_step) -> None:
+    module = _load_train_actor(monkeypatch)
+    monkeypatch.setattr(module, "mpu", TENSOR_RANK_ONE)
+    monkeypatch.setattr(module, "restore_scheduler_progress", lambda *_args: None)
+    continued: list[Path] = []
+    monkeypatch.setattr(module, "continue_process_teacher", continued.append)
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    monkeypatch.setattr(base, "init", lambda self, args, role, **_kwargs: 5, raising=False)
+    worker = object.__new__(module.ReefMegatronTrainRayActor)
+    worker.opt_param_scheduler = None
+    environment = {"disable_grad_buffers_cpu_backup": False, "disable_param_buffers_cpu_backup": False}
+    args = SlimeArguments(
+        offload_train=False, train_env_vars={}, load=str(tmp_path), ckpt_step=ckpt_step, finetune=False, **environment
+    )
+
+    worker.init(args, "actor")
+
+    # A job that continues a saved rollout loads its Megatron checkpoint, and the teacher continues the copy in it.
+    expected = [tmp_path / "iter_0000004" / "distill_teacher" / "tp01_pp000.pt"] if ckpt_step is not None else []
+    assert continued == expected
+
+
+@pytest.mark.unit
+def test_an_actor_saves_the_moving_teacher_into_the_rollouts_checkpoint_before_megatron(monkeypatch, tmp_path) -> None:
+    module = _load_train_actor(monkeypatch)
+    monkeypatch.setattr(module, "mpu", TENSOR_RANK_ONE)
+    monkeypatch.setattr(module, "process_teacher_saves", lambda: True)
+    events: list[tuple[str, object]] = []
+    monkeypatch.setattr(module, "save_process_teacher", lambda _actor, path: events.append(("teacher", path)))
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    monkeypatch.setattr(
+        base,
+        "save_model",
+        lambda self, rollout_id, force_sync=False: events.append(("megatron", rollout_id)),
+        raising=False,
+    )
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.args = types.SimpleNamespace(save=str(tmp_path))
+    actor.role = "actor"
+
+    actor.save_model(7)
+
+    assert events == [("teacher", tmp_path / "iter_0000007" / "distill_teacher" / "tp01_pp000.pt"), ("megatron", 7)]
+
+
 @pytest.mark.unit
 def test_the_worker_reports_its_parallel_layout_and_only_its_own_metrics(monkeypatch) -> None:
     module = _load_train_actor(monkeypatch)

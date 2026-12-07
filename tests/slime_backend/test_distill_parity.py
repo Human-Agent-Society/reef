@@ -25,6 +25,7 @@ from tests.support.distill_cpu import student_and_teacher_rows as _rows
 from tests.support.reference_algorithms import distill
 
 from reef.train.slime_backend.objectives.distill import DistillAlgorithmSettings
+from reef.train.slime_backend.objectives.distill import teacher as teacher_module
 from reef.train.slime_backend.objectives.distill.objective import (
     chunked_token_divergence,
     restricted_divergence,
@@ -38,7 +39,10 @@ from reef.train.slime_backend.objectives.distill.teacher import (
     CurrentWeights,
     MovingCopy,
     SeparateCheckpoint,
+    continue_process_teacher,
     mix_teacher_weights,
+    process_teacher_weights,
+    save_process_teacher,
     teacher_weights,
 )
 from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids, global_log_sum_exp, native_topk_ids
@@ -357,6 +361,92 @@ def test_a_frozen_copy_keeps_the_seed() -> None:
     assert actor.model["w"].tolist() == [6.0, 6.0, 6.0]
     with pytest.raises(ValueError, match=r"\[0, 1\)"):
         MovingCopy(1.0)
+    with pytest.raises(ValueError, match="across_jobs must be a bool"):
+        MovingCopy(0.05, across_jobs="true")
+    with pytest.raises(ValueError, match="loaded_teacher_file must be a Path"):
+        MovingCopy(0.05, loaded_teacher_file="tp00_pp000.pt")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("update_rate", [0.0, 0.05])
+def test_a_copy_saved_with_each_checkpoint_continues_across_the_workers_of_a_run(update_rate: float, tmp_path) -> None:
+    deltas = (1.0, 2.0, 4.0)
+    # One worker trains every step: the teacher of each step's pass.
+    actor = FakeActor()
+    teacher = MovingCopy(update_rate, across_jobs=True)
+    expected = []
+    for delta in deltas:
+        teacher.switch_in(actor)
+        expected.append(actor.model["w"].clone())
+        teacher.switch_out(actor)
+        actor.train_step(delta)
+
+    # One worker for each step, as each job of a run has: it loads the weights and the copy that the job before saved.
+    weight, saved = 1.0, None
+    for step, delta in enumerate(deltas):
+        actor = FakeActor(weight)
+        teacher = MovingCopy(update_rate, across_jobs=True, loaded_teacher_file=saved)
+        teacher.switch_in(actor)
+        assert torch.equal(actor.model["w"], expected[step]), step
+        teacher.switch_out(actor)
+        actor.train_step(delta)
+        saved = tmp_path / f"iter_{step:07d}" / "distill_teacher" / "tp00_pp000.pt"
+        teacher.save(actor, saved)
+        weight = float(actor.model["w"][0])
+    assert [path.name for path in saved.parent.iterdir()] == ["tp00_pp000.pt"]  # no partial file is left
+
+
+@pytest.mark.unit
+def test_a_checkpoint_without_a_saved_copy_seeds_the_copy_from_its_weights(tmp_path, caplog) -> None:
+    actor = FakeActor(3.0)
+    teacher = MovingCopy(
+        0.05, across_jobs=True, loaded_teacher_file=tmp_path / "iter_0000004" / "distill_teacher" / "tp00_pp000.pt"
+    )
+    teacher.switch_in(actor)
+    assert actor.model["w"].tolist() == [3.0, 3.0, 3.0]
+    assert "holds no moving teacher" in caplog.text
+
+
+@pytest.mark.unit
+def test_a_copy_of_one_job_starts_from_the_jobs_weights_and_saves_nothing(tmp_path) -> None:
+    saved = tmp_path / "tp00_pp000.pt"
+    torch.save({"w": torch.full((3,), 1.0), "steps": torch.tensor([0])}, saved)
+    actor = FakeActor(3.0)
+    teacher = MovingCopy(0.0, loaded_teacher_file=saved)
+    teacher.switch_in(actor)
+    assert actor.model["w"].tolist() == [3.0, 3.0, 3.0]  # the saved copy is not read
+    teacher.switch_out(actor)
+    teacher.save(actor, tmp_path / "next" / "tp00_pp000.pt")
+    assert not (tmp_path / "next").exists()
+
+
+@pytest.mark.unit
+def test_a_saved_copy_of_other_tensors_is_refused(tmp_path) -> None:
+    saved = tmp_path / "tp00_pp000.pt"
+    torch.save({"other": torch.zeros(3)}, saved)
+    with pytest.raises(ValueError, match="other tensors than the model"):
+        MovingCopy(0.05, across_jobs=True, loaded_teacher_file=saved).switch_in(FakeActor())
+
+
+@pytest.mark.unit
+def test_the_teacher_of_a_worker_continues_from_the_checkpoint_that_the_worker_loaded(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(teacher_module, "_TEACHER", None)
+    monkeypatch.setattr(teacher_module, "process_loaded_teacher_file", None)
+    loaded = tmp_path / "iter_0000004" / "distill_teacher" / "tp00_pp000.pt"
+    continue_process_teacher(loaded)
+    teacher = process_teacher_weights(DistillAlgorithmSettings(teacher_update_rate=0.05, teacher_across_jobs=True))
+    assert isinstance(teacher, MovingCopy)
+    assert teacher.loaded_teacher_file == loaded
+
+
+@pytest.mark.unit
+def test_a_worker_without_a_teacher_saves_no_copy(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A worker whose steps ran no teacher pass has no teacher, and its checkpoint holds no copy.
+    monkeypatch.setattr(teacher_module, "_TEACHER", None)
+    save_process_teacher(FakeActor(), tmp_path / "tp00_pp000.pt")
+    assert not (tmp_path / "tp00_pp000.pt").exists()
 
 
 @pytest.mark.unit
@@ -393,6 +483,8 @@ def test_the_current_weights_need_no_switch() -> None:
 @pytest.mark.unit
 def test_the_settings_pick_the_teacher_weights() -> None:
     assert isinstance(teacher_weights(DistillAlgorithmSettings(teacher_update_rate=1.0)), CurrentWeights)
+    assert not teacher_weights(DistillAlgorithmSettings(teacher_update_rate=0.02)).across_jobs
+    assert teacher_weights(DistillAlgorithmSettings(teacher_update_rate=0.02, teacher_across_jobs=True)).across_jobs
     assert isinstance(teacher_weights(DistillAlgorithmSettings(teacher_update_rate=0.02)), MovingCopy)
     assert isinstance(teacher_weights(DistillAlgorithmSettings(teacher_update_rate=0.0)), MovingCopy)
     separate = teacher_weights(DistillAlgorithmSettings(teacher="separate", teacher_checkpoint="/models/teacher"))

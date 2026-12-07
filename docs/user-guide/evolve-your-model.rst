@@ -326,8 +326,13 @@ vLLM integration serves full weights only. Each adapter load pauses generation, 
 Limits
 ------
 
-- The teacher of a one-step job is the model as the step starts. Each job starts its own training workers, so
-  ``teacher-update-rate`` has an effect only when a job holds several steps.
+- By default, the self-teacher starts again with each job. Each job starts its own training workers, and the
+  self-teacher is a copy of the weights that the job starts with. So ``teacher-update-rate`` moves the copy only
+  between the steps of one job.
+- ``teacher-across-jobs: true`` removes that limit. Each rollout's checkpoint also holds the copy, and the next job
+  continues it. The copy then moves once per optimizer step through the whole run. The checkpoint holds the copy in
+  float32, which adds four bytes per model parameter. At ``teacher-update-rate: 0`` the copy does not move, and the
+  checkpoint holds it in the model's dtype. SDPO, whose job is one step, sets ``teacher-across-jobs``; SDFT does not.
 - A separate teacher (``teacher: separate``), the teacher's values at K tokens (``top-k`` above 0) and score centering
   are options of the shared distillation library. With one of them, the two functions call the library's own.
 
