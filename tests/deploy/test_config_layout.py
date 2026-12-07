@@ -242,6 +242,45 @@ def test_a_deployment_file_holds_no_recipe_section(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("section", "replacement"),
+    [
+        ({"harness": {"executor": "local"}}, "harness.executor moved: set sandbox.harness-runs.provider"),
+        ({"harness": {"sandbox": {"limits": {}}}}, "harness.sandbox moved: set sandbox.harness-runs"),
+        ({"harness": {"agent": {"sandbox": "bwrap"}}}, "harness.agent.sandbox moved: set sandbox.harness-agent"),
+        ({"generator": {"tasks-root": "/tmp/t", "environment": "e2b"}}, "generator.environment moved"),
+    ],
+)
+def test_a_setting_that_moved_to_the_sandbox_section_is_refused(tmp_path, section, replacement):
+    raw = {"inference": {"model-path": "/models/demo"}, **section}
+    with pytest.raises(DeployConfigError, match=replacement):
+        orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+
+
+def test_the_sandbox_section_reaches_the_service_settings(tmp_path):
+    raw = {
+        "inference": {"model-path": "/models/demo"},
+        "sandbox": {
+            "tasks": {"provider": "e2b"},
+            "harness-runs": {"provider": "host", "egress_hosts": ["api.e2b.dev"]},
+            "harness-agent": {"provider": "none"},
+        },
+    }
+    resolved, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+    settings = service_config_from_mapping(resolved)
+    assert settings.task_sandbox_provider == "e2b"
+    assert settings.harness_run_sandbox == {"provider": "host", "egress_hosts": ["api.e2b.dev"]}
+    assert settings.harness_agent_sandbox == {"provider": "none"}
+    defaults = service_config_from_mapping(
+        orchestrator.resolve_deployment_config({"inference": {"model-path": "/m"}}, None, tmp_path / "c.yaml")[0]
+    )
+    assert (defaults.task_sandbox_provider, defaults.harness_run_sandbox, defaults.harness_agent_sandbox) == (
+        "docker",
+        {},
+        None,
+    )
+
+
+@pytest.mark.parametrize(
     "key",
     ["recipe.implementation", "recipe.jobs.job-samples", "activation.module", "pipeline.jobs.config.job_samples"],
 )

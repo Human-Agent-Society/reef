@@ -23,6 +23,7 @@ from reef.core.config import ConfigArgument, config_arguments, config_metadata, 
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.trials import TrialObserver
 from reef.evaluation.service.worker import ON_STOP_CHOICES, check_finish_timeout
+from reef.execution.sandbox.task_environment import checked_task_environment
 from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
 from reef.storage.data.segments import SegmentStore
 from reef.storage.data.store import JOB_DIRECTORY_TTL_SECONDS, DataStore
@@ -373,6 +374,40 @@ class ServiceSettings:
             "harness tree on docker. Other environments do not use it."
         ),
     )
+    #: The provider of the sandboxes of Harbor task trials, which the evaluations and the generator run: a
+    #: ``PROBED_TASK_ENVIRONMENTS`` name. An evaluation request that names no provider takes it.
+    task_sandbox_provider: str = config_option(
+        "docker",
+        public_path=("sandbox", "tasks", "provider"),
+        help=(
+            "Where Harbor task trials run, for the evaluations and the generator: docker, e2b or modal. An "
+            "evaluation request that names no environment uses it."
+        ),
+    )
+    #: The sandbox of each run of a harness recipe: ``provider`` and that provider's options
+    #: (``reef.execution.sandbox.config.build_executor``).
+    harness_run_sandbox: Mapping[str, Any] = config_option(
+        default_factory=dict,
+        public_path=("sandbox", "harness_runs"),
+        help=(
+            "Where the runs of a harness recipe run: provider (none, host, e2b, modal or a "
+            "package.module:ClassName; default none) and its options. none runs on the Reef host without "
+            "isolation; host is the host's sandbox, bubblewrap on Linux and Seatbelt on macOS. Options: "
+            "egress_hosts, limits and env_from for host; the provider's options, forward_ports and env_from for a "
+            "cloud sandbox."
+        ),
+    )
+    #: The sandbox of a harness method's own coding agent: ``provider`` and that provider's options
+    #: (``reef.train.harness_backend.agent.settings.agent_settings``); None for the default.
+    harness_agent_sandbox: Mapping[str, Any] | None = config_option(
+        None,
+        public_path=("sandbox", "harness_agent"),
+        help=(
+            "Where a harness method's own coding agent (harness.agent) runs: provider (host, none, e2b, modal or a "
+            "package.module:ClassName) and its options. Unset runs the agent in the host's sandbox where the "
+            "host has one, and runs no agent where it has none."
+        ),
+    )
     #: The rollouts that one process of the evaluation service runs at once, across evaluations. Each one holds a
     #: sandbox of its task.
     evaluation_max_sandboxes: int = config_option(
@@ -658,6 +693,13 @@ class ServiceSettings:
     execution_config: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
+        checked_task_environment(self.task_sandbox_provider, "sandbox.tasks.provider")
+        for sandbox, name in (
+            (self.harness_run_sandbox, "harness_runs"),
+            (self.harness_agent_sandbox, "harness_agent"),
+        ):
+            if sandbox is not None and not isinstance(sandbox, Mapping):
+                raise ValueError(f"sandbox.{name} must be an object")
         if self.routing_manifest is not None and (
             not isinstance(self.routing_manifest, str) or not self.routing_manifest
         ):

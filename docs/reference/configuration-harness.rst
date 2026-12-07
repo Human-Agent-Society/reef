@@ -39,8 +39,8 @@ What the section sets
      - ``harness.models``, ``harness.model_metadata`` (`The models <#the-models>`__)
    * - The coding agent of a method
      - ``harness.agent`` (`The coding agent <#the-coding-agent>`__)
-   * - Where the runs of a harness recipe run
-     - ``harness.executor``, ``harness.sandbox`` (`The run sandbox <#the-run-sandbox>`__)
+   * - Where the runs of a harness recipe and the coding agent run
+     - ``sandbox.harness-runs``, ``sandbox.harness-agent`` (`The sandboxes <#the-sandboxes>`__)
 
 The models
 ----------
@@ -63,19 +63,30 @@ check. Use underscore keys in ``agent``.
 - Reef installs the adapter's pinned binary unless you give one.
 - An agent on the harness's own adapter with no ``binary`` runs on ``harness.binary``.
 
-The run sandbox
----------------
+The sandboxes
+-------------
 
-Two settings choose the sandboxes:
+The deployment file's ``sandbox`` section sets where a harness deployment runs programs. Each subsection names a
+``provider``, with the provider's options beside it:
 
-- The coding agent uses the local sandbox, unless ``harness.agent.sandbox`` or ``REEF_AGENT_SANDBOX`` selects another.
-- ``harness.executor`` selects where the runs of a harness recipe run (default ``local``). When it is not
-  ``local``, the ``harness.sandbox`` object configures the runs.
+.. code:: yaml
+
+   sandbox:
+     harness-runs:          # the runs of a harness recipe
+       provider: host       # none (default), host, e2b, modal, or package.module:ClassName
+       egress_hosts: [api.e2b.dev]
+     harness-agent:         # the coding agent of a method (harness.agent)
+       provider: host       # host, none, e2b, modal, or package.module:ClassName
+
+- ``none`` runs the program on the Reef host without isolation.
+- ``host`` is the host's sandbox: bubblewrap on Linux, Seatbelt on macOS.
+- Without ``sandbox.harness-agent``, the coding agent runs in the host's sandbox where the host has one, and the
+  method answers in text where it has none.
 
 Limits:
 
 - ``env_from`` passes specific host variables that are not empty.
-- On the local sandbox executor, any ``egress_hosts`` entry opens the whole network.
+- On the host sandbox, any ``egress_hosts`` entry opens the whole network.
 - E2B and Modal allow outbound internet, and refuse a nonempty ``egress_hosts`` or ``limits``.
 
 For sandbox setup, see `Sandboxes <../developer-guide/production-interfaces.rst#sandbox>`__.

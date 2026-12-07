@@ -175,7 +175,7 @@ requires the same candidates, parents, minibatches, and validation means at ever
   charges every metric call that upstream charges, so the budget means the same.
 - **A new cache.** A change of the evaluation context starts a new cache. The context is the served model and the
   named models, the adapter and its version, the harness binary (`harness.binary`), the scorer, the run settings
-  (`task_timeout_s`, `forbid_residue`), and the run executor (`harness.executor`, `harness.sandbox`).
+  (`task_timeout_s`, `forbid_residue`), and the run sandbox (`sandbox.harness-runs`).
 - **The training minibatch** is recorded traffic through the service, not a direct evaluation call. The driver
   scores it once, and the method reads the score from the transcript.
 - **The validation set.** `evolution.evaluation.tasks` is data, not configuration, so `recipe.yaml` ships it empty and

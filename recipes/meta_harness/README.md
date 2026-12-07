@@ -79,7 +79,7 @@ Deployment file ([`serve.yaml`](examples/terminal_bench/serve.yaml),
 
 - `harness.models.proposer`: the proposer. The method refuses the served model, and the recipe refuses a deployment
   that does not declare the proposer.
-- `harness.adapter: terminus` and `harness.executor: sandbox`: evolve Terminus 2 code, with `components: [extension]`
+- `harness.adapter: terminus` and `sandbox.harness-runs.provider: host`: evolve Terminus 2 code, with `components: [extension]`
   in the recipe file, as the example does.
 
 ## Results

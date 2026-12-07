@@ -305,7 +305,7 @@ Every harness recipe can also learn from other sources of runs:
   ``recipe.config.evolution.evaluation.scorer: reef.evaluation.harness:VerifierRewardScorer`` and
   ``pipeline.jobs.module: reef.train.jobs.traces:TrainTaskJobData``. Then
   `upload the task directories <../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-tasks>`__ with
-  a ``train`` or ``eval`` assignment, evaluation tasks first. They need Docker and ``harness.executor: local``.
+  a ``train`` or ``eval`` assignment, evaluation tasks first. They need Docker and ``sandbox.harness-runs.provider: none``.
 
 ``GET /reef/harness/artifacts`` has a row for each job, and the page of a job shows its request, patch, metrics and
 result.

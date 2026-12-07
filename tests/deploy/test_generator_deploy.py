@@ -182,7 +182,7 @@ def test_the_designer_asks_in_the_api_the_section_names_or_the_upstreams(
     ("section", "environment", "needs"),
     [
         ({}, "docker", ["reef_eval", "harbor", "docker"]),
-        ({"environment": "e2b"}, "e2b", ["reef_eval", "harbor", "E2B_API_KEY", "e2b", "dockerfile_parse"]),
+        ({"provider": "e2b"}, "e2b", ["reef_eval", "harbor", "E2B_API_KEY", "e2b", "dockerfile_parse"]),
     ],
 )
 def test_the_generator_environment_reaches_the_checks_the_rollouts_and_the_readiness(
@@ -191,7 +191,8 @@ def test_the_generator_environment_reaches_the_checks_the_rollouts_and_the_readi
     deployment = {
         "reef": {"host": "127.0.0.1", "port": 8900},
         "inference": {"upstream-url": "http://localhost:8000", "upstream-model": "m"},
-        "generator": {"tasks-root": str(tmp_path / "tasks"), **section},
+        "generator": {"tasks-root": str(tmp_path / "tasks")},
+        "sandbox": {"tasks": section},
     }
     resolved, _ = resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")
     settings = service_config_from_mapping(resolved)
@@ -203,6 +204,19 @@ def test_the_generator_environment_reaches_the_checks_the_rollouts_and_the_readi
     assert [probe.name for probe in built.probes] == needs
 
 
-def test_an_unknown_generator_environment_is_a_config_error() -> None:
-    with pytest.raises(DeployConfigError, match=r"generator\.environment must be docker or e2b"):
-        attach_generator_process(config(environment="singularity"))
+def test_the_generator_environment_moved_to_the_sandbox_section(tmp_path: Path) -> None:
+    deployment = {
+        "inference": {"upstream-url": "http://localhost:8000", "upstream-model": "m"},
+        "generator": {"tasks-root": str(tmp_path / "tasks"), "environment": "e2b"},
+    }
+    with pytest.raises(DeployConfigError, match=r"generator\.environment moved: set sandbox\.tasks\.provider"):
+        resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")
+
+
+def test_an_unknown_task_sandbox_provider_is_a_config_error(tmp_path: Path) -> None:
+    deployment = {
+        "inference": {"upstream-url": "http://localhost:8000", "upstream-model": "m"},
+        "sandbox": {"tasks": {"provider": "singularity"}},
+    }
+    with pytest.raises(ValueError, match=r"sandbox\.tasks\.provider must be docker or e2b"):
+        resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")

@@ -9,7 +9,7 @@ from typing import ClassVar, Self
 from reef.execution.sandbox.process import SandboxProgram
 from reef.execution.sandbox.remote import RemoteExecutor, RemoteSession
 
-#: The reference a deployment writes in ``harness.executor`` or ``harness.agent.sandbox``.
+#: The reference a deployment writes in ``sandbox.harness-runs.provider`` or ``sandbox.harness-agent.provider``.
 STAND_IN_PROVIDER = "tests.support.remote_sandbox_plugin:StandInRemoteExecutor"
 
 

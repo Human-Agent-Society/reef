@@ -21,8 +21,6 @@ inference:
 # The generator: checks the agent's tasks and runs the calibration rollouts, with the harbor command line.
 generator:
   tasks-root: ${REEF_AUTOENVSCALING_STATE_DIR}/tasks
-  # The checks and the calibration rollouts run in E2B, so the host needs no Docker.
-  environment: e2b
   # Calibration rollouts in flight: the first 4 rollouts of a candidate run at once.
   concurrency: 4
   # The agent of the calibration rollouts: the training rollouts' agent, so both measure the same thing.
@@ -65,3 +63,7 @@ storage:
   artifact-cache-dir: ${REEF_AUTOENVSCALING_STATE_DIR}/artifact-cache
   agent-record-dir: ${REEF_AUTOENVSCALING_STATE_DIR}/agent-record
   task-file-dir: ${REEF_AUTOENVSCALING_STATE_DIR}/task-files
+# The checks and the calibration rollouts run in E2B, so the host needs no Docker.
+sandbox:
+  tasks:
+    provider: e2b

@@ -90,7 +90,7 @@ def model_endpoint():
 @pytest.mark.parametrize("adapter,api", [("pi", "openai"), ("codex", "responses")])
 def test_real_agent_rollout_through_generic_executor(adapter, api, model_endpoint, tmp_path):
     descriptor = get_adapter(adapter)
-    configured = build_executor({"executor": "e2b", "sandbox": {"forward_ports": [model_endpoint]}})
+    configured = build_executor({"provider": "e2b", "forward_ports": [model_endpoint]})
     executor, _ = configured.for_program(AdapterProgram(descriptor))
     binding = ModelBinding(
         base_url=f"http://127.0.0.1:{model_endpoint}",
@@ -115,7 +115,7 @@ def test_real_agent_rollout_through_generic_executor(adapter, api, model_endpoin
 
 
 def test_remote_inputs_are_readonly_and_timeout_retires_children(tmp_path):
-    executor, _ = build_executor({"executor": "e2b"}).for_program(AdapterProgram(get_adapter("pi")))
+    executor, _ = build_executor({"provider": "e2b"}).for_program(AdapterProgram(get_adapter("pi")))
     assert isinstance(executor, E2BExecutor)
     session = replace(executor, binary="python3", timeout_s=90).open()
     root = tmp_path / "rollout"
@@ -168,7 +168,7 @@ def test_the_evaluation_worker_scores_a_real_remote_rollout(model_endpoint, tmp_
     """The harness backend's evaluation rollouts and the rollouts a method scores with ``tools.evaluate`` run
     through this same worker."""
     descriptor = get_adapter("pi")
-    configured = build_executor({"executor": "e2b", "sandbox": {"forward_ports": [model_endpoint]}})
+    configured = build_executor({"provider": "e2b", "forward_ports": [model_endpoint]})
     executor, _ = configured.for_program(AdapterProgram(descriptor))
     binding = ModelBinding(
         base_url=f"http://127.0.0.1:{model_endpoint}",

@@ -274,14 +274,16 @@ def deployment_objects(settings: ServiceSettings, env: Mapping[str, str], *, run
 
 
 def deployment_harness(settings: ServiceSettings) -> HarnessDeploymentSettings | None:
-    """The deployment's ``harness`` section, parsed; ``None`` for a deployment without one, which evolves no
-    harness. Raise ``ConfigError`` for a section that ``HarnessDeploymentSettings`` refuses."""
+    """The deployment's ``harness`` section, parsed, with its ``sandbox.harness-runs`` and ``sandbox.harness-agent``;
+    ``None`` for a deployment without one, which evolves no harness. Raise ``ConfigError`` for a section that
+    ``HarnessDeploymentSettings`` refuses."""
     if settings.harness_settings is None:
         return None
     try:
-        return HarnessDeploymentSettings.from_config(settings.harness_settings or {}, setting="harness")
+        section = HarnessDeploymentSettings.from_config(settings.harness_settings or {}, setting="harness")
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
+    return replace(section, run_sandbox=settings.harness_run_sandbox, agent_sandbox=settings.harness_agent_sandbox)
 
 
 def deployment_adapter(settings: ServiceSettings) -> str | None:
@@ -793,6 +795,7 @@ def build_app(
     )
     evaluations = ArtifactEvaluations(
         dispatcher,
+        task_sandbox_provider=settings.task_sandbox_provider,
         new_artifacts=new_artifacts,
         sources=ArtifactSources.from_setting(settings.artifact_sources),
         requires_prepared_templates=settings.evaluation_require_prepared_templates,

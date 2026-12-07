@@ -53,8 +53,16 @@ DEPLOYMENT_SECTIONS = frozenset(
         "task_import",
         "observability",
         "harness",
+        "sandbox",
     }
 )
+#: The settings that moved to the ``sandbox`` section: each old public path, and what a deployment file sets instead.
+MOVED_SETTINGS: Mapping[tuple[str, ...], str] = {
+    ("harness", "executor"): "sandbox.harness-runs.provider (local is now none, and sandbox is now host)",
+    ("harness", "sandbox"): "sandbox.harness-runs, beside its provider",
+    ("harness", "agent", "sandbox"): "sandbox.harness-agent.provider (bwrap and seatbelt are now host)",
+    ("generator", "environment"): "sandbox.tasks.provider",
+}
 #: Public paths whose values move to another resolved path: the recipe's own fields, and the deployment's runtime.
 SECTION_PATHS: Mapping[tuple[str, ...], tuple[str, ...]] = {
     ("recipe", "config"): ("reef", "data"),
@@ -93,7 +101,10 @@ def deployment_config_arguments() -> tuple[ConfigArgument, ...]:
 
 
 def _take(values: dict[str, Any], path: tuple[str, ...]) -> Any:
+    """Remove the value at ``path`` from ``values`` and return it, or ``_MISSING``. An object between the section and
+    the value that the removal leaves empty is removed too, so it does not read as an unknown field."""
     node = values
+    parents: list[tuple[dict[str, Any], str]] = []
     for index, part in enumerate(path):
         spellings = tuple(dict.fromkeys((part, part.replace("_", "-"))))
         present = [name for name in spellings if name in node]
@@ -103,7 +114,14 @@ def _take(values: dict[str, Any], path: tuple[str, ...]) -> Any:
             return _MISSING
         key = present[0]
         if index == len(path) - 1:
-            return node.pop(key)
+            value = node.pop(key)
+            # The section itself stays: an empty known section is allowed.
+            for parent, name in reversed(parents[1:]):
+                if parent[name]:
+                    break
+                parent.pop(name)
+            return value
+        parents.append((node, key))
         node = node[key]
         if not isinstance(node, dict):
             raise DeployConfigError(f"{'.'.join(path[:index + 1])} must be an object")
@@ -118,10 +136,11 @@ def _put(values: dict[str, Any], path: tuple[str, ...], value: Any) -> None:
 
 
 def _unknown(values: Mapping[str, Any], prefix: str = "") -> list[str]:
+    """The path of each value left in ``values``: each leaf, and each empty object."""
     paths = []
     for key, value in values.items():
         path = f"{prefix}.{key}" if prefix else str(key)
-        if isinstance(value, Mapping):
+        if isinstance(value, Mapping) and value:
             paths.extend(_unknown(value, path))
         else:
             paths.append(path)
@@ -132,13 +151,19 @@ def translate_layout(config: Mapping[str, Any], *, recipe: bool = False) -> dict
     """Translate a deployment file's public sections to the resolved deployment layout; with ``recipe``, the sections
     of a recipe object (``RECIPE_SECTIONS``) alone.
 
-    Raise ``DeployConfigError`` for an unknown section or field, and for a deployment file with a recipe section:
-    a scenario mounts its recipe.
+    Raise ``DeployConfigError`` for an unknown section or field, for a setting that moved (``MOVED_SETTINGS``), and
+    for a deployment file with a recipe section: a scenario mounts its recipe.
     """
     try:
         pending = copy.deepcopy(stage_config_in_pipeline(config))
     except RecipeConfigError as exc:
         raise DeployConfigError(str(exc)) from exc
+    for path, replacement in MOVED_SETTINGS.items():
+        node: Any = pending
+        for part in path:
+            node = node.get(part) if isinstance(node, Mapping) else None
+        if node is not None:
+            raise DeployConfigError(f"{'.'.join(path)} moved: set {replacement}")
     # A section name, like a field name, can use a hyphen for an underscore.
     given = {section.replace("-", "_") for section in pending}
     if recipe:
@@ -171,12 +196,17 @@ def translate_layout(config: Mapping[str, Any], *, recipe: bool = False) -> dict
         value = _take(pending, path)
         if value is not _MISSING:
             _put(resolved, target, value)
-    # Empty known sections are allowed; unknown empty objects are still typos.
+    # Empty known sections and subsections are allowed; unknown empty objects are still typos.
+    subsections = {
+        ".".join(part.replace("-", "_") for part in (argument.public_path or argument.path)[:end])
+        for argument in (*service_config_arguments(), *recipe_config_arguments(), *deployment_config_arguments())
+        for end in range(2, len(argument.public_path or argument.path))
+    }
     for section, content in pending.items():
         if not isinstance(content, Mapping):
             raise DeployConfigError(f"{section} must be an object")
-        if content:
-            paths = _unknown({section: content}) or [f"{section}.{key}" for key in content]
+        paths = [path for path in _unknown({section: content}) if path.replace("-", "_") not in subsections]
+        if content and paths:
             raise DeployConfigError(f"unknown config fields: {', '.join(paths)}; {LAYOUT_HINT}")
     return resolved
 

@@ -194,12 +194,12 @@ class HarnessTrainingComponent(LocalJobComponent):
     ) -> Self:
         """The component of the deployment whose ``harness`` section is ``settings``, on ``models``.
 
-        Build the run executor of ``harness.executor`` and ``harness.sandbox``, and the agent settings of
-        ``harness.agent``: an agent on the harness's own adapter that names no binary runs on ``harness.binary``. ``environ`` holds the variables that a sandbox and the agent's isolation read. Raise
+        Build the run executor of ``sandbox.harness-runs`` (``settings.run_sandbox``), and the agent settings of
+        ``harness.agent`` and ``sandbox.harness-agent`` (``settings.agent_sandbox``): an agent on the harness's own adapter that names no binary runs on ``harness.binary``. ``environ`` holds the variables that a sandbox and the agent's isolation read. Raise
         ``ConfigError`` for a setting that names no usable executor or agent.
         """
         try:
-            executor = build_executor({"executor": settings.executor, "sandbox": settings.sandbox}, environ=environ)
+            executor = build_executor(settings.run_sandbox, environ=environ)
             section = settings.agent
             if (
                 section is not None
@@ -209,7 +209,9 @@ class HarnessTrainingComponent(LocalJobComponent):
             ):
                 # An agent on the harness's own adapter runs on the harness's binary unless it names its own.
                 section = {**section, "binary": settings.binary}
-            agent = agent_settings(section, environ, state_dir=Path(settings.state_dir).expanduser())
+            agent = agent_settings(
+                section, settings.agent_sandbox, environ, state_dir=Path(settings.state_dir).expanduser()
+            )
             return cls(settings, models, executor=executor, agent=agent, worker_executor=worker_executor)
         except (InternalError, ConfigError):
             raise
@@ -272,11 +274,11 @@ class HarnessTrainingComponent(LocalJobComponent):
         if (
             settings.task_directories(self.descriptor)
             and not self.descriptor.takes_task_directory
-            and self.settings.executor != "local"
+            and self.settings.run_sandbox.get("provider", "none") != "none"
         ):
             raise ValueError(
                 "Harbor task directories run in their own containers, which are the runs' boundary: "
-                "set harness.executor to local in the deployment"
+                "set sandbox.harness-runs.provider to none in the deployment"
             )
         built = JobObjects(settings, method, scorer, collector, policy_class)
         self.built_objects[key] = built
@@ -460,14 +462,7 @@ class HarnessTrainingComponent(LocalJobComponent):
             models=models,
             binary=binary,
             binary_setting=deployment.binary,
-            executor_setting=json.dumps(
-                {
-                    "executor": deployment.executor,
-                    "sandbox": None if deployment.sandbox is None else dict(deployment.sandbox),
-                },
-                sort_keys=True,
-                default=str,
-            ),
+            executor_setting=json.dumps(dict(deployment.run_sandbox), sort_keys=True, default=str),
             task_timeout_s=evaluation.task_timeout_s,
             task_repeats=evaluation.repeats,
             executor=executor,

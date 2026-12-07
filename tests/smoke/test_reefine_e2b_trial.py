@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("REEF_TEST_E2B") != "1", reason="
 
 
 def test_reefine_scripted_trial_uses_node_in_the_shared_session(tmp_path):
-    executor, _ = build_executor({"executor": "e2b"}).for_program(AdapterProgram(get_adapter("pi")))
+    executor, _ = build_executor({"provider": "e2b"}).for_program(AdapterProgram(get_adapter("pi")))
     assert isinstance(executor, E2BExecutor)
     session = executor.open()
     root = tmp_path / "trial"

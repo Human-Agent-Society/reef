@@ -29,7 +29,7 @@ under ``.reef/``. In production, the same deployment file runs. You only choose 
      - ``inference``
    * - `The task sandboxes <#run-tasks-in-sandboxes>`__
      - Docker, E2B or Modal
-     - ``harness``
+     - ``sandbox``
    * - `Access and monitoring <#secure-and-observe>`__
      - Tokens, a proxy for TLS, logs, Weights & Biases, OpenTelemetry
      - ``reef``, ``observability``
@@ -427,8 +427,9 @@ row.
 Run tasks in sandboxes
 ----------------------
 
-Reef runs tasks in sandboxes in two places: the evaluation of a new version, and the evaluation runs of a harness
-recipe. Choose a provider:
+Reef runs tasks in sandboxes in three places: the evaluation of a new version, the generator's checks and rollouts,
+and the evaluation runs of a harness recipe. The ``sandbox`` section of the deployment file chooses the provider of
+each. Choose a provider:
 
 .. list-table::
    :header-rows: 1
@@ -440,7 +441,7 @@ recipe. Choose a provider:
    * - Docker
      - A running Docker daemon
      - None
-     - The default of an evaluation
+     - The default of ``sandbox.tasks.provider``
    * - E2B
      - ``reef-infra[e2b]``
      - ``E2B_API_KEY``
@@ -450,7 +451,15 @@ recipe. Choose a provider:
      - ``MODAL_TOKEN_ID``, ``MODAL_TOKEN_SECRET``
      - A sandbox lives 24 hours at most
 
-An evaluation names its provider in ``environment``:
+``sandbox.tasks.provider`` sets the provider of the evaluations and the generator:
+
+.. code:: yaml
+
+   sandbox:
+     tasks:
+       provider: e2b
+
+An evaluation can name another provider in ``environment``:
 
 .. code:: bash
 
@@ -458,12 +467,13 @@ An evaluation names its provider in ``environment``:
      "$REEF_URL/reef/scenarios/demo/evaluations" \
      -d '{"artifact_id": "<artifact_id>", "harness": {"name": "terminus-2"}, "environment": "e2b"}'
 
-A harness recipe uses ``harness.executor`` of the deployment file: ``local``, ``sandbox``, ``e2b`` or ``modal``.
+A harness recipe uses ``sandbox.harness-runs.provider`` of the deployment file: ``none``, ``host``, ``e2b`` or
+``modal``.
 
 One evaluation process runs ``evaluation.max-sandboxes`` sandboxes at once, 4 by default. Set it to the provider's
 quota divided by the number of evaluation processes. E2B and Modal refuse ``egress_hosts`` and ``limits`` of the
 harness section. `Evaluation <../reference/http-api-evaluation.rst>`__ gives the request in full,
-`Harness settings <../reference/configuration-harness.rst>`__ the executor keys, and
+`Harness settings <../reference/configuration-harness.rst>`__ the harness sandbox keys, and
 `Sandboxes <../developer-guide/production-interfaces.rst#sandbox>`__ the base class for another provider.
 
 Secure and observe

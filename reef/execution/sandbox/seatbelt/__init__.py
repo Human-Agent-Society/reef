@@ -70,15 +70,14 @@ class SeatbeltExecutor(SandboxExecutor):
     def preflight(self) -> None:
         if shutil.which("sandbox-exec") is None:
             raise SandboxUnavailableError(
-                "the macOS sandbox executor requires sandbox-exec on PATH; set harness.executor: local for "
-                "development"
+                "the macOS host sandbox requires sandbox-exec on PATH; set the provider to none for development"
             )
         if self.network not in ("default", "isolated"):
             raise SandboxUnavailableError(f"unknown sandbox network {self.network!r}; use 'default' or 'isolated'")
         if self.limits.memory_bytes:
             # setrlimit(RLIMIT_AS) fails on macOS, so the limit would fail every launch instead of bounding it.
             raise SandboxUnavailableError(
-                "macOS cannot limit a run's address space; remove harness.sandbox.limits.memory_bytes"
+                "macOS cannot limit a run's address space; remove sandbox.harness-runs.limits.memory_bytes"
             )
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory).resolve()
