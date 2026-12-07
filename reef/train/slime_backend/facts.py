@@ -71,7 +71,8 @@ def option_values(arguments: Sequence[str], flag: str) -> list[str] | None:
 class SlimeFacts(TrainingBackendFacts):
     """The facts of one Slime deployment: the model that it starts from and the LoRA that it trains, if any.
 
-    Values: ``hf_checkpoint`` is the non-empty ``--hf-checkpoint``. ``lora_rank`` is ``--megatron-lora-rank``, an
+    Values: ``hf_checkpoint`` is the non-empty ``--hf-checkpoint``, or None for a deployment that names no model,
+    where each scenario names its own (``model_start``). ``lora_rank`` is ``--megatron-lora-rank``, an
     int that is at least 0; 0 trains all the weights. With a rank of 0, ``lora_alpha`` and ``lora_target_modules``
     are None. With a positive rank, ``lora_alpha`` is a positive int (``--megatron-lora-alpha``, the rank when the
     option is absent) and ``lora_target_modules`` are the Megatron Bridge targets of
@@ -93,14 +94,14 @@ class SlimeFacts(TrainingBackendFacts):
     ``SlimeJobs`` makes one from its parsed arguments (``from_parsed``) and answers from it.
     """
 
-    hf_checkpoint: str
+    hf_checkpoint: str | None
     lora_rank: int = 0
     lora_alpha: int | None = None
     lora_target_modules: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.hf_checkpoint, str) or not self.hf_checkpoint:
-            raise ValueError("SlimeFacts.hf_checkpoint must be a non-empty string")
+        if self.hf_checkpoint is not None and (not isinstance(self.hf_checkpoint, str) or not self.hf_checkpoint):
+            raise ValueError("SlimeFacts.hf_checkpoint must be a non-empty string or None")
         if isinstance(self.lora_rank, bool) or not isinstance(self.lora_rank, int) or self.lora_rank < 0:
             raise ValueError("SlimeFacts.lora_rank must be an int that is at least 0")
         if self.lora_rank == 0:
@@ -120,12 +121,12 @@ class SlimeFacts(TrainingBackendFacts):
     def from_arguments(cls, arguments: Sequence[str]) -> Self:
         """The facts of the Slime argument list ``arguments``, read as written, without Slime's parser.
 
-        Each option is read by its full name (``option_values``). ``ValueError``: ``--hf-checkpoint`` is absent, or
-        a LoRA option is no value of ``SlimeFacts``.
+        Each option is read by its full name (``option_values``). Without ``--hf-checkpoint`` the deployment names no
+        model. ``ValueError``: ``--hf-checkpoint`` has no value, or a LoRA option is no value of ``SlimeFacts``.
         """
         checkpoint = option_values(arguments, "--hf-checkpoint")
-        if not checkpoint:
-            raise ValueError("Slime's options name no --hf-checkpoint, the model that the workers start from")
+        if checkpoint == []:
+            raise ValueError("Slime's --hf-checkpoint names no model")
         rank_values = option_values(arguments, "--megatron-lora-rank")
         alpha_values = option_values(arguments, "--megatron-lora-alpha")
         targets = option_values(arguments, "--megatron-lora-target-modules")
@@ -136,7 +137,9 @@ class SlimeFacts(TrainingBackendFacts):
             raise ValueError(f"--megatron-lora-rank and --megatron-lora-alpha are integers: {exc}") from exc
         if rank > 0 and alpha is None:
             alpha = rank
-        return cls(checkpoint[0], rank, alpha, None if targets is None else tuple(targets))
+        return cls(
+            None if checkpoint is None else checkpoint[0], rank, alpha, None if targets is None else tuple(targets)
+        )
 
     @classmethod
     def from_parsed(cls, args: SlimeArguments, *, lora: bool) -> Self:
@@ -176,19 +179,25 @@ class SlimeFacts(TrainingBackendFacts):
 
     @property
     def default_start_inputs(self) -> Mapping[str, str]:
-        """The configuration that decides the startup weights: the model, and with LoRA the adapter's settings."""
-        model = str(Path(self.hf_checkpoint).expanduser().resolve())
+        """The configuration that decides the startup weights: the model, when the deployment names one, and with LoRA
+        the adapter's settings."""
+        named = (
+            {} if self.hf_checkpoint is None else {MODEL_INPUT: str(Path(self.hf_checkpoint).expanduser().resolve())}
+        )
         if self.lora_rank == 0:
-            return {"model": model}
+            return named
         return {
-            "model": model,
+            **named,
             "lora_rank": str(self.lora_rank),
             "lora_alpha": str(self.lora_alpha),
             "lora_target_modules": ",".join(sorted(hf_lora_target_modules(self.lora_target_modules))),
         }
 
     def default_start(self) -> DefaultStart:
-        """A base root of ``default_start_inputs``: the startup weights are the model's, with no adapter."""
+        """A base root of ``default_start_inputs``: the startup weights are the model's, with no adapter.
+        ``ValueError`` when the deployment names no model: each scenario starts from its own (``model_start``)."""
+        if self.hf_checkpoint is None:
+            raise ValueError("this Slime deployment names no model, so each scenario names the model that it trains")
         inputs = self.default_start_inputs
         return DefaultStart(files={BASE_FILE: BaseRoot(inputs).to_text()}, inputs=inputs)
 

@@ -1,5 +1,7 @@
 # The minimal recipe of serve.yaml beside this file. Once Reef serves, mount it on the client's scenario:
 #   reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
+# The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of this host.
+model: Qwen/Qwen2.5-1.5B-Instruct
 recipe:
   implementation: recipes.minimal.recipe:MinimalRecipe
   config:

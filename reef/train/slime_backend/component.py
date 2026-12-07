@@ -89,7 +89,7 @@ from reef.train.slime_backend.checkpoints import (
 )
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.dataset import DATASET_FILE, DatasetSettings, save_root
-from reef.train.slime_backend.facts import SLIME_COMPONENT, SlimeFacts
+from reef.train.slime_backend.facts import SLIME_COMPONENT, SlimeFacts, option_values
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import (
@@ -182,6 +182,39 @@ NO_ROLLOUT_ENGINES = "--rollout-num-gpus=0"
 #: requires and each job's options set (``SLIME_JOB_OPTIONS``). No job trains with them: each job's own arguments,
 #: which its check and its driver parse, hold the job's values.
 STARTUP_JOB_ARGUMENTS = ("--rollout-batch-size=1", "--num-rollout=1")
+
+
+def startup_architecture_arguments(arguments: Sequence[str]) -> tuple[str, ...]:
+    """The stand-in architecture flags of the startup parse of the Slime options ``arguments``: none when they name
+    a model (``--hf-checkpoint``), whose config gives them; else a dense or MoE layout that every parallel size of
+    the options divides, so that the parse checks every option that does not depend on the model. Each job's driver
+    parses the options again with its scenario's model. Flags that ``arguments`` write come later and win.
+    """
+    if option_values(arguments, "--hf-checkpoint") is not None:
+        return ()
+
+    def size(flag: str) -> int:
+        values = option_values(arguments, flag)
+        return int(values[0]) if values else 0
+
+    tensor = max(size("--tensor-model-parallel-size"), 1)
+    pipeline = max(size("--pipeline-model-parallel-size"), 1)
+    first, last = size("--decoder-first-pipeline-num-layers"), size("--decoder-last-pipeline-num-layers")
+    stages = max(pipeline - (first > 0) - (last > 0), 1)
+    layers_per_stage = 4 * max(size("--num-layers-per-virtual-pipeline-stage"), 1)
+    heads = 8 * tensor
+    stand_ins = [
+        f"--num-layers={first + last + stages * layers_per_stage}",
+        f"--hidden-size={128 * heads}",
+        f"--num-attention-heads={heads}",
+        f"--ffn-hidden-size={512 * heads}",
+    ]
+    experts = size("--expert-model-parallel-size")
+    if experts > 1:
+        stand_ins.append(f"--num-experts={8 * experts}")
+    return tuple(stand_ins)
+
+
 #: The teacher options that the deployment's teacher engine sets, by name without the family prefix.
 TEACHER_OPTIONS = frozenset({"teacher-url", "teacher-model-path", "teacher-timeout"})
 
@@ -272,7 +305,7 @@ class SlimeJobs(LocalJobComponent):
         with the model's files or an untrained adapter start the same job.
         """
         self.facts.check_root_start(root)
-        model, configured = root.source.inputs[MODEL_INPUT], self.facts.default_start_inputs[MODEL_INPUT]
+        model, configured = root.source.inputs[MODEL_INPUT], self.facts.default_start_inputs.get(MODEL_INPUT)
         if model != configured:
             raise ValueError(
                 f"these workers train the model {configured!r} only, but the scenario's root snapshot came from the "
@@ -983,9 +1016,16 @@ class SlimeTrainingComponent(SlimeJobs):
     def __init__(self, settings: SlimeSettings) -> None:
         self.settings = settings
         args, retention = prepare_slime_arguments(
-            (*STARTUP_JOB_ARGUMENTS, *settings.arguments, NO_ROLLOUT_ENGINES), execution=settings.execution
+            (
+                *STARTUP_JOB_ARGUMENTS,
+                *startup_architecture_arguments(settings.arguments),
+                *settings.arguments,
+                NO_ROLLOUT_ENGINES,
+            ),
+            execution=settings.execution,
         )
-        prepare_checkpoint_storage(args, retention)
+        # Without a deployment model, the driver of each job checks the storage with the model of its scenario.
+        prepare_checkpoint_storage(args, retention, check_capacity=args.hf_checkpoint is not None)
         #: The arguments of each loss family, options and algorithm options that a checked job named, by the family's
         #: name or reference (``loss_family_reference``) and the two options as canonical JSON.
         self.family_args: dict[tuple[str, str], SlimeArguments] = {}
@@ -1018,7 +1058,7 @@ class SlimeTrainingComponent(SlimeJobs):
         that model's own (``model_base_start``). ``ValueError`` for a root that the facts refuse."""
         self.facts.check_root_start(root)
         model = root.source.inputs[MODEL_INPUT]
-        if model == self.facts.default_start_inputs[MODEL_INPUT]:
+        if model == self.facts.default_start_inputs.get(MODEL_INPUT):
             return self.base_start
         return str(self.model_base_start(model))
 
@@ -1138,7 +1178,8 @@ class SlimeTrainingComponent(SlimeJobs):
 
     def loss_family_args(self, family: SlimeAlgorithm, parameters: SlimeJobParameters) -> SlimeArguments:
         """The arguments that a job's driver gives the workers of ``family``, for a job whose parameters are
-        ``parameters`` (``job_slime_arguments``), without rollout engines.
+        ``parameters`` (``job_slime_arguments``), without rollout engines. A deployment that names no model is checked
+        with the stand-in architecture of its startup parse (``startup_architecture_arguments``).
 
         ``ValueError``: the family or the options cannot run with the deployment's arguments. The result is kept for
         each family and options.
@@ -1150,7 +1191,16 @@ class SlimeTrainingComponent(SlimeJobs):
             settings = self.settings
             try:
                 family_args, _, _ = job_slime_arguments(
-                    replace(settings, arguments=(*settings.arguments, NO_ROLLOUT_ENGINES)), family, parameters
+                    replace(
+                        settings,
+                        arguments=(
+                            *startup_architecture_arguments(settings.arguments),
+                            *settings.arguments,
+                            NO_ROLLOUT_ENGINES,
+                        ),
+                    ),
+                    family,
+                    parameters,
                 )
             except RuntimeError as exc:
                 raise ValueError(

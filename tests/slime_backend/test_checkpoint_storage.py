@@ -534,6 +534,16 @@ def test_preflight_checks_free_space_and_pins_actor_and_critic_paths(
 
 
 @pytest.mark.unit
+def test_a_deployment_that_names_no_model_pins_its_paths_without_a_capacity_check(tmp_path: Path) -> None:
+    """Nothing estimates its checkpoint: each job's driver checks the storage with its scenario's model."""
+    args = slime_args(tmp_path)
+    with pytest.raises(ValueError, match="cannot estimate one paired checkpoint"):
+        prepare_checkpoint_storage(args, RetentionSettings())
+    storage = prepare_checkpoint_storage(args, RetentionSettings(), check_capacity=False)
+    assert args.save == str(storage.megatron_root) == str(tmp_path / "checkpoints" / "megatron")
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("no_save_optim", [False, True])
 def test_the_storage_of_a_run_records_whether_it_saves_the_optimizer_state(
     tmp_path: Path, monkeypatch, no_save_optim: bool

@@ -156,11 +156,10 @@ def weight_recipe_config(
     The config holds the recipe's own settings (``recipe.config``), the deployment's model path, the recipe's
     ``activation`` and ``pipeline`` sections, and the options of the recipe's algorithm (``recipe.algorithm``) as its
     ``algorithm`` section. ``load_recipe(recipe_type, config, env, field_values=values)`` builds
-    the recipe from the result, as each service does. ``ValueError``: ``reef.model_path`` is empty.
+    the recipe from the result, as each service does. A deployment that names no model gives none.
     ``RecipeConfigError``: a setting is not a field of the recipe.
     """
-    model_path = _require_non_empty(settings.model_path, "reef.model_path")
-    recipe_config = training_recipe_config(recipe_type, recipe.recipe_config, model_path=model_path)
+    recipe_config = training_recipe_config(recipe_type, recipe.recipe_config, model_path=settings.model_path or None)
     if recipe.activation_settings is not None:
         recipe_config["activation"] = dict(recipe.activation_settings)
     if recipe.pipeline_settings is not None:
@@ -184,10 +183,9 @@ def composed_recipe_config(
     settings: ServiceSettings,
 ) -> dict[str, Any]:
     """The config of ``recipe_type``, a composite that trains weights through one of its components of class
-    ``weight_type``: ``config`` with the deployment's model path as every component's model, and the recipe's
+    ``weight_type``: ``config`` with the deployment's model path, when it names one, as every component's model, and the recipe's
     ``pipeline`` section and algorithm options (``recipe.algorithm``) in that component's config. Raise
     ``ValueError`` for a key that the composite does not read."""
-    model_path = _require_non_empty(settings.model_path, "inference.model_path")
     unknown = sorted(
         key for key in config if key not in COMPOSED_RECIPE_KEYS and key not in recipe_type.config_sections
     )
@@ -196,7 +194,8 @@ def composed_recipe_config(
             f"reef.{unknown[0]} is not a setting of {recipe_type.__name__}; a component's settings go under "
             "components.<name>.config"
         )
-    config = {**config, "model": {**dict(config.get("model", {})), "path": model_path}}
+    if settings.model_path:
+        config = {**config, "model": {**dict(config.get("model", {})), "path": settings.model_path}}
     weight_sections: dict[str, Any] = {}
     if recipe.pipeline_settings is not None:
         weight_sections["pipeline"] = dict(recipe.pipeline_settings)
@@ -254,13 +253,13 @@ def deployment_objects(settings: ServiceSettings, env: Mapping[str, str], *, run
     runtime of the ``inference`` section, and, with ``runs_training``, the training component
     (``connect_weight_objects``). Any other deployment holds the runtime of ``inference.runtime``, else the proxy
     to ``inference.upstream-url``, else the proxy that ``REEF_UPSTREAM_URL`` names in ``env``, else none. The
-    harness objects come after (``harness_components``). Raise ``ValueError`` for a deployment that trains weights
-    and names no model path.
+    harness objects come after (``harness_components``).
     """
     if settings.training_backend is not None:
         return connect_weight_objects(
             settings,
-            model_path=_require_non_empty(settings.model_path, "inference.model_path"),
+            # A deployment that names no model trains and serves each scenario's own (RFC #1972).
+            model_path=settings.model_path or "",
             runs_training=runs_training,
         )
     runtime = (

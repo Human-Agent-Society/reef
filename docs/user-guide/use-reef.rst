@@ -268,7 +268,7 @@ the header ``x-reef-scenario`` to your scenario. Send one report for each run, w
 Your model
 ~~~~~~~~~~
 
-The model is in the deployment file. Change these lines together:
+With Slime, the recipe file names the model; with Tinker, the deployment file does. Change these lines:
 
 .. list-table::
    :header-rows: 1
@@ -277,17 +277,14 @@ The model is in the deployment file. Change these lines together:
      - Line
      - Set
    * - Slime
-     - ``inference.model-path``
-     - The directory of a Hugging Face model on this host
-   * - Slime
-     - The lines of ``training.options`` below the comment ``# Qwen2.5 architecture flags beyond the sizes that Reef
-       reads from the model's config.``
-     - The model's architecture flags and ``padded-vocab-size``
+     - ``model`` of ``recipe.yaml``
+     - A Hugging Face repository, or the directory of a model on this host. Reef reads its architecture from its
+       config: Llama, Mistral, Qwen2 and Qwen3 models need no architecture flag.
    * - Slime
      - ``inference.num-gpus``; ``actor-num-gpus-per-node`` and ``num-gpus-per-node`` of ``training.options``
      - The GPUs that serve, the GPUs that train, and their sum
    * - Tinker
-     - ``inference.model-path``
+     - ``inference.model-path`` of ``serve.yaml``
      - A model that Tinker offers, such as ``Qwen/Qwen3-8B``
 
 Then check the file. This prints each setting with its source, and starts nothing:

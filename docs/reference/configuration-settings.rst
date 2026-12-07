@@ -236,7 +236,7 @@ Request providers and engines that serve trained weights.
        Reserved. Startup refuses a value, because Reef starts or names its engines itself.
 
    ``inference.model-path`` : string : unset
-       Local model directory or Hugging Face repository ID.
+       Local model directory or Hugging Face repository ID: the model of a scenario that names none. Unset with Slime, each scenario names its model (the recipe file's model).
 
    ``inference.backend`` : string : unset
        Managed inference engine: sglang (default), vllm, or none. none trains without an inference engine.

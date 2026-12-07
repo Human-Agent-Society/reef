@@ -7,15 +7,15 @@ the trained weights. The `inference settings <configuration-settings.rst#inferen
 A minimal example
 -----------------
 
-This ``inference`` section of a deployment file (``serve.yaml``) serves a model on one SGLang engine. The same file
-sets ``training.backend``, because engines serve the weights of a weight-training deployment.
+This ``inference`` section of a deployment file (``serve.yaml``) serves each scenario on one SGLang engine. The same
+file sets ``training.backend``, because engines serve the weights of a weight-training deployment. It names no model:
+each engine group runs the model of its scenario's recipe file.
 
 .. code:: yaml
 
    inference:
      serving: engines
      backend: sglang
-     model-path: Qwen/Qwen2.5-1.5B-Instruct
      num-gpus: 1
      tensor-parallel-size: 1
      options:

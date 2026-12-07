@@ -7,8 +7,9 @@ command line. Explicit launcher values always win and remain subject to
 Slime's normal mismatch validation. The sizes come from any config; the layout
 flags (the MLP, the norm, the position embeddings and the biases) only from the
 config of a model type whose layout Reef knows (``LAYOUT_MODEL_TYPES``), so a
-scenario of such a model needs no flag of its own (RFC #1972). Slime reads the
-vocabulary size from the config itself.
+scenario of such a model needs no flag of its own (RFC #1972). The padded
+vocabulary size is the config's vocabulary size, unless the arguments write
+either vocabulary flag.
 """
 
 from __future__ import annotations
@@ -26,8 +27,8 @@ QKV_BIAS_MODEL_TYPES = frozenset({"qwen2", "qwen2_moe"})
 #: The model types that normalize the query and key of each attention head.
 QK_LAYERNORM_MODEL_TYPES = frozenset({"qwen3", "qwen3_moe"})
 #: The flags that describe a model's architecture: those that ``hf_architecture_arguments`` derives from a config
-#: when the arguments do not write them, the vocabulary size, which Slime reads from the config, and the older
-#: spelling of the rotary position embeddings.
+#: when the arguments do not write them, the vocabulary size, from which Slime pads its own, and the older spelling of
+#: the rotary position embeddings.
 DERIVED_FLAGS = frozenset(
     {
         "--num-layers",
@@ -46,6 +47,7 @@ DERIVED_FLAGS = frozenset(
         "--attention-dropout",
         "--hidden-dropout",
         "--num-experts",
+        "--padded-vocab-size",
         "--vocab-size",
         "--swiglu",
         "--normalization",
@@ -158,6 +160,10 @@ def hf_architecture_arguments(arguments: Sequence[str], config: Any) -> list[str
             if value is not None:
                 result.append(f"--num-experts={value}")
                 break
+
+    vocab_size = getattr(language, "vocab_size", None)
+    if vocab_size is not None and not explicit & {"--padded-vocab-size", "--vocab-size"}:
+        result.append(f"--padded-vocab-size={vocab_size}")
 
     model_type = getattr(language, "model_type", None)
     if model_type in LAYOUT_MODEL_TYPES:

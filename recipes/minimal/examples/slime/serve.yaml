@@ -9,8 +9,8 @@ reef:
   run-dir: ${REEF_MINIMAL_STATE_DIR:?}/run
   # The engine loads the model before /healthz answers.
   ready-timeout: 3600
+# The deployment names no model: the recipe file names the scenario's model, which its engines serve and Slime trains.
 inference:
-  model-path: ~/models/Qwen2.5-1.5B-Instruct
   num-gpus: 1
   tensor-parallel-size: 1
   options:
@@ -32,13 +32,7 @@ training:
     tensor-model-parallel-size: 1
     pipeline-model-parallel-size: 1
     seq-length: 2048
-    # Qwen2.5 architecture flags beyond the sizes that Reef reads from the model's config.
-    padded-vocab-size: 151936
-    position-embedding-type: rope
-    swiglu: true
-    disable-bias-linear: true
-    add-qkv-bias: true
-    normalization: RMSNorm
+    # Reef reads the architecture of each scenario's model from its config: no architecture flag here.
 storage:
   artifact-repository: ${REEF_MINIMAL_STATE_DIR:?}/artifacts.git
   artifact-work-dir: ${REEF_MINIMAL_STATE_DIR:?}/artifact-work

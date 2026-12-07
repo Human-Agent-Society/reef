@@ -45,7 +45,8 @@ The deployment file holds no recipe. Each scenario mounts its recipe from a sepa
 
 The deployment's model is the model of each scenario that names none. A scenario names its own model in its recipe
 file (`The model <configuration-recipe.rst#the-model>`__). A provider deployment can leave out
-``inference.upstream-model``: each scenario must then name its model, and Reef refuses a scenario that names none.
+``inference.upstream-model``, and a Slime deployment ``inference.model-path``: each scenario must then name its model,
+and Reef refuses a scenario that names none.
 
 The sections
 ------------

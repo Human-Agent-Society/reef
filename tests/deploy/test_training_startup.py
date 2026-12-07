@@ -102,6 +102,19 @@ def test_cli_and_yaml_share_native_option_parsing(tmp_path):
         assert reef["inference_backend"] == "sglang"
 
 
+def test_a_slime_deployment_names_no_model_and_each_scenario_names_its_own(tmp_path):
+    modelless = {"training": {"backend": "slime", "options": {"micro-batch-size": 2}}}
+    config, _ = resolve_deployment_config(modelless, {}, tmp_path / "serve.yaml")
+    reef = config["reef"]
+    # No model on the deployment: Slime gets no --hf-checkpoint, and each job's driver gets its scenario's model.
+    assert reef.get("model_path") is None and reef["training_backend_options"] == {"micro-batch-size": 2}
+    component, http = validate_processes(config, "test")
+    assert component["name"] == INFERENCE_COMPONENT_PROCESS and http["depends_on"] == [component["name"]]
+    # A model in the Slime options needs the same model on the deployment.
+    with pytest.raises(DeployConfigError, match=r"inference\.model-path names none"):
+        resolve_deployment_config(modelless, {"training.options.hf-checkpoint": "org/coder"}, tmp_path / "other.yaml")
+
+
 @pytest.mark.parametrize(
     "override,match",
     [

@@ -98,7 +98,9 @@ def parsed(tmp_path, monkeypatch):
     monkeypatch.setattr(slime_component, "prepare_slime_arguments", prepare)
     # The job's loss family keeps the parsed arguments as they are.
     monkeypatch.setattr(slime_component, "loss_family_arguments", lambda args, family, arguments: (args, None))
-    monkeypatch.setattr(slime_component, "prepare_checkpoint_storage", lambda args, retention: None)
+    monkeypatch.setattr(
+        slime_component, "prepare_checkpoint_storage", lambda args, retention, check_capacity=True: None
+    )
     # The LoRA module loads Megatron's LoRA stack; the component reads only whether the actor trains one.
     lora = types.ModuleType("reef.train.slime_backend.reef_adapters.megatron.lora")
     lora.megatron_lora_enabled = lambda args: False  # type: ignore[attr-defined]

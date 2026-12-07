@@ -83,8 +83,10 @@ def assemble_training_processes(config: dict[str, Any]) -> None:
     if settings.teacher_model_path and not backend.supports_teacher_engine:
         raise DeployConfigError("selected training backend does not support a teacher engine")
     model = config_value(config, "reef", "model_path")
-    if not isinstance(model, str) or not model:
-        raise DeployConfigError("weight training requires --inference.model-path")
+    if (not isinstance(model, str) or not model) and not backend.trains_scenario_models:
+        raise DeployConfigError(
+            "this training backend trains the model of the deployment only: set --inference.model-path"
+        )
     if not settings.host.strip() or not 1 <= settings.port <= 65535:
         raise DeployConfigError("weight training requires a non-empty --reef.host and valid --reef.port")
     if settings.training_ready_timeout <= 0 or settings.inference_timeout_s <= 0:

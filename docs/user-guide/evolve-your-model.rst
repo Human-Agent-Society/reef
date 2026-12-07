@@ -323,7 +323,9 @@ Use your own model
 `Choose a recipe <recipes.rst>`__ and start from the two files of its example. Keep their GPU layout, loss flags and
 batch sizes.
 
-- In ``serve.yaml``, set ``inference.model-path`` and persistent checkpoint paths.
+- In ``recipe.yaml``, set ``model``. In ``serve.yaml``, set persistent checkpoint paths. An example whose
+  ``serve.yaml`` names ``inference.model-path`` and architecture flags describes that one model: replace both, or
+  remove both and name the model in ``recipe.yaml``.
 - In ``recipe.yaml``, set ``recipe.jobs.job-samples`` and the
   `checkpoint cadence <operate.rst#set-the-checkpoint-cadence>`__. Mount the file again after each change.
 - Use one chat template for training and serving. A sample that does not render does not train.

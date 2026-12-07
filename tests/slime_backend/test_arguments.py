@@ -372,6 +372,32 @@ def test_slime_parses_tensor_parallel_arguments_without_the_workers_cuda_variabl
 
 
 @pytest.mark.unit
+def test_slimes_logger_and_faulthandler_keep_the_process_stderr_after_the_parse(monkeypatch, capfd) -> None:
+    """Slime configures its logger in the parse, and Megatron enables faulthandler on import: both outlive it."""
+    from slime.observability import logging_utils
+
+    from reef.train.slime_backend.reef_adapters import slime_arguments, startup
+    from reef.train.slime_backend.reef_adapters.megatron import hf_arguments
+
+    streams = []
+    descriptors = []
+
+    def parse_args(add_custom_arguments):
+        descriptors.append(sys.stderr.fileno())
+        print("parsed", file=sys.stderr)
+        return argparse.Namespace()
+
+    monkeypatch.setattr(logging_utils, "configure_logger", lambda: streams.append(sys.stderr))
+    monkeypatch.setitem(sys.modules, "slime.utils.arguments", SimpleNamespace(parse_args=parse_args))
+    monkeypatch.setattr(hf_arguments, "add_hf_architecture_arguments", lambda arguments: list(arguments))
+    monkeypatch.setattr(slime_arguments, "finalize_reef_slime_args", lambda args, arguments: None)
+    startup.parse_slime_args(["--num-rollout=1"])
+    assert streams == [sys.stderr]
+    assert descriptors == [sys.stderr.fileno()]
+    assert "parsed" in capfd.readouterr().err
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("size", [None, 0, -1, True])
 def test_fixed_batching_requires_a_positive_microbatch_size(size) -> None:
     with pytest.raises(ValueError, match="Fixed batching needs a positive micro_batch_size"):
