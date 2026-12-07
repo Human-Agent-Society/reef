@@ -1,7 +1,7 @@
 """The samples service: it turns a scenario's new records into samples through the ``samples`` work queue.
 
 ``worker`` holds the queue protocol (``request_selection``), the ``SampleProducers`` contract and the
-``SamplesWorker``. The service runs the record-to-sample stages (``reef.samples``).
+``SamplesWorker``. The service runs the samples classes (``reef.samples``).
 """
 
 from reef.samples.service.worker import (

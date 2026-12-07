@@ -1,67 +1,122 @@
 Write a recipe
 ==============
 
-A recipe is a training method: a Python class that a deployment selects with ``recipe.implementation``.
-Reef does the rest of the work. It records the model calls, stores the samples, starts the jobs,
-and saves and serves each new version of the model.
+A recipe tells Reef how to learn from your agent's runs. This page writes a whole recipe, ``minimal``, tests it in
+memory and mounts it on a scenario. Copy it to start your own.
 
-A recipe that trains weights has three parts. You write each part as one class or one method:
+- **You will:** write the classes of a recipe, test them without a server or a GPU, and mount the recipe.
+- **You need:** a Reef source checkout with its development environment
+  (`Development <../contributing/development.rst>`__). To mount the recipe: a running deployment that trains
+  weights (`Use Reef <../user-guide/use-reef.rst>`__).
 
-.. list-table::
-   :header-rows: 1
+``minimal`` (`recipes/minimal/ <../../recipes/minimal/recipe.py>`__) fine-tunes the model on each agent run that
+passes your check. Each section below adds one class, in the same order: when Reef calls the class, what it gets,
+what it returns, and the code. The full contract of each class is in
+`Recipe classes <../reference/recipe-classes.rst>`__.
 
-   * - Part
-     - You write
-     - It receives
-     - It returns
-   * - 1. `What a client reports <#part-1-the-report-type>`__
-     - A ``ReportBase`` dataclass, given by ``Recipe.report_type``
-     - The body of ``POST /reef/report``
-     - The parsed report. Control refuses a body that does not parse, with 400.
-   * - 2. `Which samples a report makes <#part-2-the-samples-of-a-report>`__
-     - ``make_sample(context)`` of a ``ReportSamples`` subclass
-     - ``ReportContext``: the report and the model calls of its runs
-     - A sample, or ``SkippedReport``
-   * - 3. `How a job trains <#part-3-the-objective>`__
-     - The ``objective`` in ``default_parameters()``: a built-in name, or your objective class
-     - The samples of one job
-     - A ``TrainingSignal``; the loss family then computes the loss
+How Reef runs a recipe
+----------------------
 
-Part 2 is like the ``__getitem__`` of a PyTorch ``Dataset``: it turns raw data into training examples.
-Part 3 is like the loss of a custom trainer.
-Each part has a default, so a recipe writes only the parts that it changes.
-`Other parts <#other-parts>`__ lists the optional hooks, such as the data of a job.
+.. figure:: ../assets/recipe-by-service-light.svg
+   :alt: The classes of a recipe at their steps of the loop. Control parses each report with the class report. The samples service calls make_sample of the class samples. A jobs class may arrange the samples of a job. The training service calls the class algorithm. Control calls accepts of the class evaluation, which decides whether the new version serves.
 
-The minimal recipe
-------------------
+Your agent calls the model through Reef, and Reef stores each call. When a run ends, your agent reports how good the
+run was. Control receives the report and puts the next piece of work in a queue. The samples, training and
+evaluation services each take work from their queue, do it, and give the result back to control. Control and these
+services are four of the seven services of a deployment (`Services <../reference/services.rst>`__).
 
-``recipes/minimal/recipe.py`` writes each part once, in its smallest form. Copy it to start a new recipe.
-A client reports every run with the score of its own check, and the recipe trains only the runs that pass:
+A recipe names four classes, one for each step of this loop. You usually write two of them, the report and the
+samples, and name a class that Reef has for the other two. One more class, ``jobs``, belongs to the samples: it builds
+the data of one job, and its default takes the samples as they come.
+
+.. code:: text
+
+   # control, for each POST /reef/report
+   report = recipe.report.from_dict(body)                # the report: check what the client sent
+
+   # samples service, for each stored report
+   sample = recipe.samples.make_sample(context)          # the samples: turn a report into training data
+
+   # control, when enough samples wait
+   data = recipe.jobs.make_job_data(samples, data_id)    # the jobs: one job of the samples; the default takes them as they come
+
+   # training service, for each job
+   signal = recipe.algorithm.prepare_job(data, state)    # the algorithm: how the job trains; state is what the job before returned
+   checkpoint = backend.train(data, signal)
+
+   # control, for each new version: when training publishes it, or when its evaluation finishes
+   if recipe.evaluation.accepts(scores):                 # the evaluation: whether the version serves
+       serve(version)
+
+The last step is simplified. Which method control calls at each moment depends on the kind of class:
+`When control asks <../reference/recipe-classes.rst#when-control-asks>`__.
+
+The recipe class names one class for each step. This is the whole recipe class of ``minimal``
+(`recipe.py <../../recipes/minimal/recipe.py>`__):
 
 .. code:: python
 
-   """The minimal weight recipe: fine-tune the served model on the agent runs that pass the client's check."""
+   from __future__ import annotations
+
+   from dataclasses import dataclass
+
+   from recipes.minimal.report import RunReport
+   from recipes.minimal.samples import PassedRuns
+   from reef.evaluation.activation import AlwaysActivate
+   from reef.recipe import WeightTrainingRecipe
+
+
+   @dataclass(frozen=True, kw_only=True)
+   class MinimalRecipe(WeightTrainingRecipe):
+       """Fine-tune the served model on each agent run that passes the client's check.
+
+       Values: the fields of ``WeightTrainingRecipe``; ``name`` is ``minimal``.
+       Purpose: a deployment selects it as ``recipes.minimal.recipe:MinimalRecipe``. A client reports every run with
+       the score of its check (``RunReport``). Each run that scores at least ``min_score`` becomes one trajectory sample
+       (``PassedRuns``), and each job trains the built-in ``sft`` algorithm on its samples.
+       """
+
+       name: str = "minimal"
+
+       # control: what a report holds. Control refuses a report that this type does not parse.
+       report = RunReport
+       # samples: what a report becomes. The samples service calls PassedRuns.make_sample once for each report.
+       samples = PassedRuns
+       # training: the built-in sft algorithm. Every job trains, with cross-entropy on each reply of the model.
+       algorithm = "sft"
+       # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
+       evaluation = AlwaysActivate
+
+``minimal`` writes two classes, ``RunReport`` and ``PassedRuns``. It names the built-in ``sft`` algorithm and
+``AlwaysActivate``, and it keeps the default ``jobs`` class of a weight recipe, ``DistillJobData``. Despite its
+name, that class distils nothing: it takes the samples as they come. The recipe class is a frozen, keyword-only dataclass.
+It subclasses ``WeightTrainingRecipe`` because it trains model weights. A recipe that evolves a harness subclasses
+``HarnessEvolutionRecipe`` (`A recipe that evolves a harness`_).
+
+The report
+----------
+
+When a run ends, your agent sends a report to ``POST /reef/report``. Control parses the report with your report
+class before it stores the report.
+
+The class is a frozen dataclass that subclasses ``Report``. Each field is one field of the report. The field
+``score`` comes from the body's ``score``, and every other field comes from ``metadata.<field>``. A field without a
+default is required.
+
+``minimal`` needs one thing from the client: the score that your check gave the run
+(`report.py <../../recipes/minimal/report.py>`__):
+
+.. code:: python
 
    from __future__ import annotations
 
-   from collections.abc import Mapping
    from dataclasses import dataclass
-   from typing import Any, Self
 
-   from reef.core.config import config_option
-   from reef.core.job_data import Sample, SampleKind
-   from reef.core.plugins import PluginSettings
-   from reef.core.reports import ReportBase
-   from reef.recipe import WeightTrainingRecipe
-   from reef.samples import ReportContext, ReportSamples, SkippedReport
-   from reef.samples.context import PipelineContext
-   from reef.train.pipeline import PipelineSpec
-   from reef.train.sample2job import DistillJobData
+   from reef.core.reports import Report
 
 
-   # 1. What a client reports: one run and the score of the client's check.
    @dataclass(frozen=True)
-   class RunReport(ReportBase):
+   class RunReport(Report):
        """The report of one agent run.
 
        Values: ``score`` is the report's top-level ``score``, a finite number that the client's check gave the run.
@@ -70,413 +125,538 @@ A client reports every run with the score of its own check, and the recipe train
 
        score: float
 
+A report without a score now gets 400 with the message ``score is required``. A report also names the receipts of
+the model calls that it is about, in ``references``. Reef reads them itself, so the class has no field for them. The
+allowed field types, and rules between fields, are in `Recipe classes <../reference/recipe-classes.rst#report>`__.
+
+The samples
+-----------
+
+After control stores a report, the samples service calls ``make_sample(context)`` of your samples class once for
+that report. ``context`` holds the report and the model calls of the runs that it is about:
+
+- ``context.parsed_report`` is the report, parsed with your report class. ``context.score`` is its score.
+- ``context.inferences`` holds every model call of those runs, oldest first. In each call, ``payload["messages"]``
+  is the request and ``payload["response"]`` is the model's answer, in the form of the API that the client called
+  (Chat Completions, Responses or Messages).
+- ``context.ends`` holds the last call of each run. For a run of several calls, its request holds the whole run.
+- To read the text of a reply, use ``recorded_response(call.payload)`` from ``reef.samples.samples``: on Slime and
+  Tinker, Reef records the reply in one form, whatever API the client called. A rule on the replies of a run reads
+  every call, such as ``max(len(recorded_response(call.payload)) for call in context.inferences)``.
+
+The other members of ``context`` are in `Recipe classes <../reference/recipe-classes.rst#samples>`__.
+
+``make_sample`` returns one ``Sample``: one piece of training data. For a report that should not train, it returns
+``SkippedReport(reason)``. The base class ``ReportSamples`` already returns a useful sample: the run's calls as one
+trajectory, in which each reply of the model is a step that trains. So ``minimal`` only decides which runs train
+(`samples.py <../../recipes/minimal/samples.py>`__):
+
+.. code:: python
+
+   from __future__ import annotations
+
+   from dataclasses import dataclass
+
+   from reef.core.config import config_option
+   from reef.core.job_data import Sample
+   from reef.core.plugins import PluginSettings
+   from reef.samples import ReportContext, ReportSamples, SkippedReport
+
 
    @dataclass(frozen=True)
    class PassedRunsSettings(PluginSettings):
-       """The config of ``PassedRuns``, under ``pipeline.record2sample.config``: the lowest score that trains."""
+       """The settings of ``PassedRuns``, which a deployment sets under ``recipe.samples``."""
 
        min_score: float = config_option(1.0, help="The lowest report score whose run trains; a lower one trains nothing.")
 
 
-   # 2. Which samples a report makes: one trajectory sample of each run that passed.
    class PassedRuns(ReportSamples):
        """Each run whose score is at least ``min_score`` becomes one trajectory sample: every reply of the served model
        in the run. A run with a lower score trains nothing."""
 
-       def __init__(self, context: PipelineContext, settings: PassedRunsSettings) -> None:
-           super().__init__(context)
-           self.min_score = settings.min_score
-
-       @classmethod
-       def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
-           return cls(context, PassedRunsSettings.parse(config, plugin_class=cls))
+       settings_type = PassedRunsSettings
+       settings: PassedRunsSettings
 
        def make_sample(self, context: ReportContext) -> Sample | SkippedReport:
-           if context.score is None or context.score < self.min_score:
-               return SkippedReport(f"the score {context.score} is below min_score {self.min_score}")
+           if context.score is None or context.score < self.settings.min_score:
+               return SkippedReport(f"the score {context.score} is below min_score {self.settings.min_score}")
+           # The default sample: the run's calls as one trajectory, in which each reply of the model is a trained step.
            return super().make_sample(context)
 
+A run below ``min_score`` trains nothing, and every other run becomes one trajectory.
 
-   # 3. How a job trains: the built-in sft objective, cross-entropy on each reply.
-   @dataclass(frozen=True, kw_only=True)
-   class MinimalRecipe(WeightTrainingRecipe):
-       """Fine-tune the served model on each agent run that passes the client's check.
+To give a class a setting:
 
-       Values: the fields of ``WeightTrainingRecipe``; ``name`` is ``minimal``.
-       Purpose: a deployment selects it as ``recipes.minimal.recipe:MinimalRecipe``. A client reports every run with
-       the score of its check (``RunReport``). Each run that scores at least ``min_score`` becomes one trajectory sample
-       (``PassedRuns``), and each job trains the built-in ``sft`` objective on its samples.
+#. Declare a frozen dataclass that subclasses the settings of the base class: ``PluginSettings`` for a samples
+   class, ``JobsSettings`` (``from reef.train.jobs import JobsSettings``) for a jobs class. ``JobsSettings``
+   holds ``job-samples`` and ``buffer-size``: a jobs class whose settings subclass only ``PluginSettings`` fails on
+   ``recipe.jobs.job-samples`` as an unknown field.
+#. Give each field a default and a help text with ``config_option(default, help=...)``.
+#. Name the dataclass in the class attribute ``settings_type``. The class reads the values in ``self.settings``.
+
+The recipe file sets ``min_score`` as ``recipe.samples.min-score`` (`Run the recipe`_). ``make_sample`` must not
+call the network or a model. A class that needs a model judge, groups of reports, or samples without a report uses
+another base class (`Recipe classes <../reference/recipe-classes.rst#samples>`__).
+
+The job
+-------
+
+The samples wait in the sample store. When enough samples wait, control makes one training job of them. The recipe
+file sets how many: ``recipe.jobs.job-samples``. By default the job takes the samples as they come, so ``minimal``
+writes nothing for this step.
+
+The job's data is a ``JobData``: an ID, ``data_id``, and the samples that the job trains, in order. Control gives
+each job its ID. A job that control starts when enough samples wait has the ID ``<scenario>:data:<number>``, where
+the number counts the jobs of the scenario. A job that a training request starts has the ID
+``<scenario>:request:<request id>``. The training service and the job's records use this ID.
+
+A recipe that must arrange the samples of a job names a jobs class in the attribute ``jobs``: a subclass of ``Jobs``
+(``from reef.train.jobs import Jobs``). Name the class after the data that it makes, such as GEPA's
+``MinibatchJobData``. Its ``make_job_data(samples, data_id)`` gets the waiting samples, oldest first, and the ID that
+control chose. It returns a ``JobData`` with that same ID and the samples in the order to train them. For example,
+TTT-Discover arranges one step as groups of rollouts (`jobs.py <../../recipes/tttd/jobs.py>`__), and GEPA makes each
+job one minibatch (`jobs.py <../../recipes/gepa/jobs.py>`__).
+
+The algorithm
+-------------
+
+The training service trains each job with your algorithm. An algorithm has two parts:
+
+- ``prepare_job(data, state)`` runs once for each job, before the training. It gets all the samples of the job and
+  ``state``, what ``prepare_job`` of the job before returned (empty for the first job). It returns a
+  ``TrainingSignal``: whether the job trains, the next state, and optionally one advantage for each trajectory, in
+  the order of the job's data.
+- The loss runs at each optimizer step, on the training backend, where the model is.
+
+A job names its algorithm in its ``objective`` parameter: a built-in name such as ``sft``, or a reference
+``package.module:Class``. Control sets it from the recipe's ``algorithm``.
+
+``minimal`` names ``"sft"``, an algorithm that Reef has. On Slime, the name selects the class ``SftAlgorithm``
+(`sft.py <../../reef/train/slime_backend/objectives/sft.py>`__; it subclasses ``SlimeAlgorithm`` of
+``reef.train.slime_backend.objectives.base``). This is the start of the class. It also overrides
+``shape_sample_row``, which gives the reward 0 to a trajectory that records no reward:
+
+.. code:: python
+
+   class SftAlgorithm(SlimeAlgorithm):
+       """Train each response token that the loss mask selects, with the same weight. Rollout log probs are not necessary."""
+
+       name = "sft"
+       loss_type = "sft_loss"
+       advantages = "forbidden"
+       # The target is fixed and the loss reads no old-policy log probs. Thus each pass trains the same loss.
+       supports_multiple_epochs = True
+       forbidden_advantages_message = (
+           "sft ignores advantages: Slime's sft_loss trains each response token with the same weight. "
+           "It would silently discard the advantages of the payload. For a reward-weighted objective, "
+           "use a loss family that reads advantages."
+       )
+
+       def validate_specific_args(self, args: Namespace, source: str) -> None:
+           return None
+
+- ``name`` is the name that a recipe writes in ``algorithm``.
+- ``loss_type`` selects Slime's own ``sft_loss``: the cross-entropy on each token of the model's replies.
+- ``advantages = "forbidden"`` fails a job whose ``prepare_job`` returns advantages, because this loss would ignore
+  them. The class keeps the default ``prepare_job``, so every job trains.
+- ``validate_specific_args`` is required on Slime. It checks the backend's arguments, and here it accepts all.
+
+On Tinker, the same name selects a cross-entropy loss of Tinker. Most recipes start with ``"sft"``.
+
+A recipe with its own loss writes a class for its training backend. SDFT's class subclasses ``DistillAlgorithm`` of
+``reef.train.slime_backend.objectives.distill``, which holds the rest of the Slime contract. It keeps the default
+``prepare_job`` and names two functions that run on the GPU workers
+(`slime/algorithm.py <../../recipes/sdft/slime/algorithm.py>`__):
+
+.. code:: python
+
+   class SdftAlgorithm(DistillAlgorithm):
+       """The ``sdft`` algorithm: a per-token divergence between the model and its self-teacher.
+
+       Values: the attributes of ``DistillAlgorithm``; ``name`` is ``sdft`` and the settings are ``SdftSettings``.
+       ``before_train`` and ``loss`` name the two functions of ``worker.py``. A job trains its data once: the teacher
+       is the policy at the start of the job, so a second pass over the data would distil a teacher that the first
+       pass already moved away from.
+       Purpose: ``SDFTRecipe.algorithm`` names it, and a job's ``objective`` parameter selects it by its reference. Each
+       worker imports the two functions when it starts.
        """
 
-       name: str = "minimal"
+       name = "sdft"
+       settings_type = SdftSettings
+       # GPU workers, before they train the job's samples: the self-teacher scores the student's reply of each sample.
+       before_train = "recipes.sdft.slime.worker:sdft_actor_pre_train"
+       # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
+       loss = "recipes.sdft.slime.worker:sdft_loss"
 
-       @property
-       def report_type(self) -> type[ReportBase]:
-           return RunReport
+A Tinker algorithm gives its loss in another form, so a recipe that supports both backends names one class for each.
+`Write an algorithm <write-an-algorithm.rst>`__ explains both forms and how to test an algorithm. `Evolve a model
+<../user-guide/evolve-your-model.rst>`__ writes the SDFT loss in full.
 
-       @classmethod
-       def pipeline_spec(cls) -> PipelineSpec:
-           return PipelineSpec(record2sample=PassedRuns, sample2job=DistillJobData)
+The evaluation
+--------------
 
-       @classmethod
-       def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
-           return {"trajectory": {"objective": "sft"}}
+Each job makes a new version of the model. The recipe's ``evaluation`` class decides whether the version serves,
+unless a rule replaces it (`Who decides`_). It subclasses ``Evaluation`` (``from reef.core.evaluation import Evaluation, VersionScores``) and has two members:
 
-``pipeline_spec()`` gives the recipe's two stages: the record-to-sample stage of part 2,
-and ``DistillJobData``, which puts the waiting samples into one job as they come.
-The deployment file of its example, on Tinker:
+- ``sides``: which scores the decision reads. ``()`` reads none, and ``("candidate",)``, the default, reads the
+  scores of the new version.
+- ``accepts(scores)``: True when the version serves. It decides from ``scores`` alone.
 
-.. code:: yaml
+``sides`` sets when control calls ``accepts``: with ``()``, when a training step publishes the version, with empty
+scores; with ``("candidate",)``, when an evaluation of the version finishes, with its scores. `When control asks
+<../reference/recipe-classes.rst#when-control-asks>`__ gives both cases, and those of an activation rule.
 
-   # The minimal recipe on Tinker: LoRA training on the Tinker service, no local GPU. See recipes/minimal/README.md.
-   reef:
-     host: 127.0.0.1
-     port: 8900
-     token: ${REEF_TOKEN}
-     # Tinker saves the first checkpoint and fetches the tokenizer before /healthz answers.
-     ready-timeout: 600
-   inference:
-     model-path: Qwen/Qwen3-8B
-   recipe:
-     implementation: recipes.minimal.recipe:MinimalRecipe
-   pipeline:
-     record2sample:
-       config:
-         # A run trains when its check scores it 1 or more.
-         min-score: 1.0
-     sample2job:
-       config:
-         # A job starts when four runs that passed wait.
-         job-samples: 4
-   training:
-     backend: tinker
-     options:
-       state-dir: ${REEF_MINIMAL_STATE_DIR}/tinker
-       # One optimizer step trains the four runs of a job.
-       batch-size: 4
-   storage:
-     artifact-repository: ${REEF_MINIMAL_STATE_DIR}/artifacts.git
-     artifact-work-dir: ${REEF_MINIMAL_STATE_DIR}/artifact-work
-     artifact-cache-dir: ${REEF_MINIMAL_STATE_DIR}/artifact-cache
-     agent-record-dir: ${REEF_MINIMAL_STATE_DIR}/agent-record
+The evaluation of a new version runs the tasks of the scenario's ``eval`` split
+(`HTTP API: evaluation <../reference/http-api-evaluation.rst>`__). Import them first:
+`upload the task directories <../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-tasks>`__ with
+an ``eval`` assignment.
 
-- ``recipe.implementation`` names the class as ``package.module:ClassName``.
-- ``pipeline.record2sample.config`` holds the settings of the part 2 stage, here ``min-score``.
-- ``pipeline.sample2job.config.job-samples`` is the job size: an automatic job starts when this many samples wait.
-  A weight recipe has no default. ``buffer-size`` is the most samples that one automatic job takes;
-  it defaults to ``job-samples``.
-- ``training.backend`` selects the backend, such as ``slime`` or ``tinker``, and ``training.options`` holds its options.
-  The backend cuts a job's data into optimizer steps (``batch-size`` on Tinker, ``global-batch-size`` on Slime).
-  See `Train model weights <../user-guide/evolve-your-model.rst>`__ and `Train with Tinker <../user-guide/tinker.rst>`__.
+The scenario's ``artifact_evaluation`` setting sets how to run the tasks: the agent, the runs of each task, and
+optionally a subset of the tasks. Without it, no evaluation runs, and a class that reads scores never lets a version
+serve. Only a runtime that answers from any version can evaluate one, such as Tinker: on Slime with SGLang, Reef
+refuses ``artifact_evaluation``, so a Slime recipe uses a class that reads no scores, or the activation rule
+``never``. Set it on the scenario, for example with Terminus 2 as the agent and two runs of each task:
 
-Part 1: the report type
------------------------
+.. code:: bash
 
-The report type is the contract between the recipe and its clients. Control parses each report with it before it
-stores the report. A report that does not parse gets 400, and the message names the field.
+   curl -sS -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+     -d '{"artifact_evaluation": {"harness": {"name": "terminus-2"}, "rollouts_per_task": 2}}' \
+     http://127.0.0.1:8900/reef/scenarios/demo/update
 
-- Write a frozen dataclass that subclasses ``ReportBase``, and return the class from the property ``report_type``.
-- The field ``score`` is the report's top-level ``score``. Every other field is ``metadata.<field>`` of the report.
-- A field has the type ``float``, ``int``, ``str``, ``bool`` or ``Mapping[str, str]``, optionally ``| None``.
-  A field without a default is required.
-- Override ``validate()`` for a rule between fields, and raise ``ReportValidationError``.
-- The stage of part 2 gets the parsed report as ``context.parsed_report``.
+The keys of ``artifact_evaluation`` are those of an evaluation request without ``artifact_id``
+(`POST .../evaluations <../reference/http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__).
 
-Without a report type (``None``, the default), control checks only the score and the references of a report.
-The shared types are in `reef/core/reports/ <../../reef/core/reports/__init__.py>`__,
-such as ``TeacherContextReport``, which the distillation recipes use.
+``minimal`` uses ``AlwaysActivate``, an activation rule that reads no scores, so each new version serves at once. A recipe that wants a minimum quality reads the scores of the new version. This class accepts a version whose
+mean score is at least a half (`test_evaluation.py <../../tests/recipes/minimal/test_evaluation.py>`__):
 
-Part 2: the samples of a report
--------------------------------
+.. code:: python
 
-Subclass ``ReportSamples`` and override ``make_sample(context)``. The samples service calls it once for each report
-that parses, when the report and the calls that it references are stored.
+   class PassingVersions(Evaluation):
+       """Accept a new version when its mean score on the evaluation tasks is at least a half."""
 
-``context`` is a ``ReportContext``:
+       # The decision reads the scores of the new version. Reef runs the evaluation tasks with it first.
+       sides = ("candidate",)
 
-- ``parsed_report``: the report, as the report type parsed it. ``report`` is the stored record, and
-  ``report.payload`` the body as the client sent it.
-- ``score``: the report's score, or ``None``.
-- ``inferences``: the model calls of the runs that the report references, oldest first.
-  Each is an ``AgentRecord``: ``payload["messages"]`` is the request, and ``payload["response"]`` the model's answer.
-- ``ends``: the last call of each run. The request of a last call holds the whole run.
+       def accepts(self, scores: VersionScores) -> bool:
+           return scores.mean_score is not None and scores.mean_score >= 0.5
 
-Return one of these:
+A version that is not accepted is stored, and does not serve. A weight recipe cannot compare the new version with
+the current one: Reef scores only the new version, and a weight recipe whose class names the side ``current`` fails
+when Python defines the class (``TypeError``).
 
-- ``super().make_sample(context)``: the default, one trajectory sample of the runs, in which each reply of the
-  served model is a trained step.
-- A sample that you make, such as the default sample with metadata for the objective.
-  OPD adds the request of its teacher this way (`recipes/opd/stages.py <../../recipes/opd/stages.py>`__):
+Who decides
+~~~~~~~~~~~
 
-  .. code:: python
+For a weight recipe, the recipe class's ``evaluation`` decides, unless a rule replaces it:
 
-     sample = student_sample(self.assembly, context, 0.0)
-     return sample.with_metadata(teacher=TeacherRequest(max_tokens=self.max_teacher_tokens).as_json())
+#. A scenario's ``activation`` setting, a built-in rule (`Scenario updates
+   <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__), replaces everything below it.
+#. Else the recipe file's ``activation`` section, a rule with its config
+   (`The activation section <../reference/configuration-recipe.rst#the-activation-section>`__), replaces the class.
+#. Else the recipe class's ``evaluation`` decides.
 
-- ``SkippedReport(reason)``: the report trains nothing.
+An `activation rule <../reference/glossary.rst#activation-rule>`__ (``ActivationRule``) subclasses ``Evaluation``
+and can take a config. Reef has three: ``always`` (``AlwaysActivate``), ``never`` (``NeverActivate``) and
+``evaluated`` (``EvaluatedActivation``). The recipe class builds its ``evaluation`` without config, so it can name
+``AlwaysActivate`` or ``NeverActivate``, but not ``EvaluatedActivation``: that rule needs ``min_mean_score``, and the
+recipe fails to load. Name ``evaluated`` in the recipe file's ``activation`` section instead.
 
-Raise ``ValueError`` for a report that breaks the recipe's contract, such as a missing field that only the stage
-checks. ``make_sample`` runs on the samples service's thread, so it makes no network or model calls.
-A stage that asks a model judge subclasses ``JudgedSamples``, which runs the judge on its own worker.
+For your recipe's own decision, write an ``Evaluation``: ``sides`` and ``accepts``. Write an ``ActivationRule`` only
+for a rule that recipe files name with a config (`Activation rule <production-interfaces.rst#activation-rule>`__).
+Control asks a rule with ``activates`` and ``activates_evaluated``, not with ``accepts``
+(`When control asks <../reference/recipe-classes.rst#when-control-asks>`__). The other classes that Reef has are in
+`Recipe classes <../reference/recipe-classes.rst#evaluation>`__.
 
-The stage's settings are a ``PluginSettings`` dataclass of ``config_option`` fields, which ``from_config`` parses.
-A deployment writes them under ``pipeline.record2sample.config``. An unknown key fails the deployment at startup.
-
-Part 3: the objective
+Start your own recipe
 ---------------------
 
-``default_parameters()`` gives the parameters of each job by the kind of its samples, ``trajectory`` or ``task``.
-The parameters are part of each job's identity, so the result is the same at every call.
-``recipe.config.job-parameters`` goes over them, and a training request's ``parameters`` go over that.
-The parameter ``objective`` names what each job trains:
+Start from a copy of ``minimal`` in your Reef checkout, and change one class at a time. Run these steps from the
+root of the checkout, with the name of your recipe, a Python identifier such as ``strict``, in place of ``<name>``.
 
-- A built-in objective: ``sft`` (cross-entropy on the trained steps) on every backend, and ``slime_dataset`` on Slime.
-- Your own objective: one class for each backend that the recipe supports, which the recipe class declares in
-  ``objectives`` by reference. SDFT provides ``sdft`` on Slime
-  (`recipes/sdft/recipe.py <../../recipes/sdft/recipe.py>`__):
+.. container:: steps
 
-  .. code:: python
+   #. Copy the recipe, and the test template of `Write the test`_:
 
-     objectives: ClassVar[Mapping[str, RecipeObjectives]] = {
-         "slime": RecipeObjectives(
-             {"sdft": "recipes.sdft.slime:SdftObjective"}, {"sdft": "recipes.sdft.slime:SdftAlgorithm"}
-         ),
-     }
+      .. code:: bash
 
-  The key is the backend: ``slime``, or ``tinker`` for Tinker and Spindle.
-  The first table names the objectives, and the second names the loss families.
-  The backend imports a referenced module when a job first uses its name.
-- Another recipe's objective, by its ``package.module:ClassName`` reference.
+         cp -R recipes/minimal recipes/<name>
+         mkdir -p tests/recipes/<name>
+         touch tests/recipes/<name>/__init__.py
+         cp tests/recipes/minimal/test_recipe.py tests/recipes/<name>/
 
-An objective subclasses ``SlimeObjective`` or ``TinkerObjective``. It declares its ``name`` and its ``loss_family``,
-and implements ``prepare(data, state)``. The training service calls ``prepare`` once for each job, with all the
-samples of the job and the state that the job before returned. It returns a ``TrainingSignal``: ``train`` or
-``skip``, the next state, metrics, and optionally one advantage for each trajectory.
-SDFT's objective (`recipes/sdft/slime/__init__.py <../../recipes/sdft/slime/__init__.py>`__):
+   #. Change each ``recipes.minimal`` and ``recipes/minimal`` to your package. The copy still imports
+      ``recipes.minimal``: until you change it, Python runs the classes of ``minimal``, not yours, and the test still
+      passes. The command changes the imports of ``__init__.py`` and ``recipe.py``, the ``implementation`` of
+      ``examples/slime/recipe.yaml`` and ``examples/tinker/recipe.yaml``, and the paths in comments:
 
-.. code:: python
+      .. code:: bash
 
-   class SdftObjective(SlimeObjective):
-       name = "sdft"
-       loss_family = "sdft"
-       # The teacher is the policy at the start of the step; a second pass over
-       # the data would distil a teacher the first pass already moved away from.
-       supports_multiple_epochs = False
+         grep -rlE --exclude-dir=__pycache__ 'recipes[./]minimal' recipes/<name> |
+           xargs perl -pi -e 's{recipes([./])minimal}{recipes$1<name>}g'
 
-       def prepare(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
-           samples = trajectories(data)
-           steps = next_steps(state)
-           return TrainingSignal("train", {"steps": steps}, {"steps": steps, "samples": len(samples)})
+   #. Rename the rest by hand:
 
-The loss family computes the loss of each optimizer step from the model's output.
-On Slime it runs in the Megatron workers. `Loss families <loss-families.rst>`__ is its contract.
+      - The class ``MinimalRecipe``, in ``recipe.py``, ``__init__.py`` and the two ``implementation`` values.
+      - ``name: str = "minimal"`` in ``recipe.py``: the name of your recipe.
+      - ``"minimal"`` in ``EXAMPLE`` of ``tests/recipes/<name>/test_recipe.py``, so that the test reads your recipe
+        files.
+      - ``REEF_MINIMAL_STATE_DIR`` in the two ``serve.yaml`` files and in the test, and the word "minimal" in the
+        docstrings.
 
-An objective obeys these rules:
+      This command must then print nothing. It skips ``README.md``, which you rewrite in the last step:
 
-- ``prepare`` does not change its inputs. The training service keeps the returned state with the job's checkpoint.
-  A ``skip`` job trains nothing and saves no checkpoint.
-- The module that defines the objective imports no torch, Ray, Slime or Tinker at module scope.
-  A process without the GPU stack imports it to read ``loss_family``.
-- A job with more than one epoch needs ``supports_multiple_epochs = True``.
-- The training service renders trajectory samples with the model's chat template. Match the
-  `serving template arguments <../reference/configuration-inference.rst#chat-template-arguments>`__.
-  On Slime, the ``sft`` family needs ``training.options.loss-type: sft_loss``.
+      .. code:: bash
 
-Test the recipe without a GPU
------------------------------
+         grep -rn --exclude-dir=__pycache__ --exclude=README.md -e MinimalRecipe -e '"minimal"' \
+           -e 'recipes[./]minimal' recipes/<name> tests/recipes/<name>
 
-``reef.testing.OfflinePipeline`` runs the recipe's stages in memory, with no server, model or GPU.
-``from_deployment`` loads a deployment file as ``reef serve`` does. Then a test makes model calls and reports,
-and reads what the recipe makes of them. The minimal recipe's test
-(`tests/recipes/minimal/test_minimal_recipe.py <../../tests/recipes/minimal/test_minimal_recipe.py>`__):
+   #. Change your classes, one at a time. After each change, change the runs and the assertions of the test to
+      match it, and run the test (`Write the test`_).
 
-.. code:: python
+   #. Write ``recipes/<name>/README.md`` for your recipe (template: `recipes/AGENTS.md <../../recipes/AGENTS.md>`__).
+      Add the two deployment files of ``examples/`` to the expected set of
+      ``test_user_facing_example_deployments_are_discovered`` in
+      `test_sao_configs.py <../../tests/recipes/sao/test_sao_configs.py>`__.
 
-   @pytest.mark.unit
-   def test_a_run_trains_only_when_its_check_passes(environment) -> None:
-       pipeline = OfflinePipeline.from_deployment(EXAMPLE)
-       for run in range(5):
-           question = {"role": "user", "content": f"What is {run} + 2?"}
-           first = pipeline.call([question], "Let me add them.")
-           # The last run gives a wrong answer.
-           answer = str(run + 2) if run < 4 else "0"
-           last = pipeline.call(
-               [question, {"role": "assistant", "content": "Let me add them."}, {"role": "user", "content": "Go on."}],
-               answer,
-           )
-           # The client reports the last call of the run, with the score of its check.
-           pipeline.report([last], score=1.0 if answer == str(run + 2) else 0.0)
+The last test finds every YAML file with a ``reef:`` section under ``recipes/`` and ``tutorials/``, and fails when
+the set differs. It then loads each one with its recipe file. The module skips where ``torch`` is not installed, and
+CI installs it: a file that you leave out passes on a machine without torch and fails in CI.
 
-       # The run that failed made no sample. Each sample holds both replies of one run.
-       samples = pipeline.samples()
-       assert len(samples) == 4
-       assert isinstance(samples[0], TrajectorySample)
-       replies = [step["message"] for step in samples[0].trajectory["steps"] if step["source"] == "agent"]
-       assert replies == ["Let me add them.", "2"]
-
-       # Four samples make one job, which trains the built-in sft objective.
-       job = pipeline.next_job()
-       assert job is not None and len(job.data.samples) == 4
-       assert job.parameters == {"objective": "sft"}
-       assert pipeline.prepare(job, "tinker").action == "train"
-
-       # Control refuses a report without a score, as RunReport requires one.
-       with pytest.raises(ReportValidationError, match="score is required"):
-           pipeline.report([first])
-
-- ``call(messages, reply)`` records one model call and returns its receipt.
-  A call whose messages extend an earlier call's messages and reply continues that run.
-- ``report(references, score=..., metadata=...)`` checks the report as control does, and raises
-  ``ReportValidationError`` where control returns 400.
-- ``samples()`` returns the samples that wait for a job, ``next_job()`` the next automatic job,
-  and ``prepare(job, backend)`` the result of the job's objective. The loss does not run.
-
-Put the tests in ``tests/recipes/<name>/``.
-`test_sao_configs.py <../../tests/recipes/sao/test_sao_configs.py>`__ checks each deployment file under ``recipes/``;
-add a new deployment file to its list of examples.
-
-The client side
----------------
-
-A client, such as an agent harness, calls the model through Reef and then reports on the run:
-
-1. It sends each model call to ``/v1/chat/completions`` with the header ``x-reef-scenario``.
-   The response header ``x-reef-agent-record-id`` is the call's receipt.
-2. When the run ends, it sends ``POST /reef/report`` with the receipt of the run's last call in ``references``,
-   and the fields of the recipe's report type.
-
-``reef_client`` is the Python client. It has no dependency on Reef:
-
-.. code:: python
-
-   from reef_client import ReefClient
-
-   client = ReefClient("http://127.0.0.1:8900", token="reef-local")
-   body, receipt = client.inference_with_record(
-       "demo", "/v1/chat/completions", {"model": "Qwen/Qwen3-8B", "messages": messages}
-   )
-   client.report("demo", {"score": 1.0}, references=[receipt])
-
-``GET /reef/scenarios/{scenario}/contract`` returns ``report_schema``: the JSON Schema of the report body that the
-scenario's recipe accepts, or ``null`` when the recipe declares no report type.
-A client can check its reports against it before it sends them.
-
-Other parts
------------
-
-Each of these parts has a default, and most recipes keep it.
-
-.. list-table::
-   :header-rows: 1
-
-   * - Part
-     - Write it when
-     - Hook
-   * - The data of a job
-     - A job needs more than its samples as they come, such as the demonstration of a group (SDPO)
-     - A ``Sample2Job`` subclass with ``make_job_data(samples, data_id) -> JobData``, in ``pipeline_spec()``
-   * - Groups of reports
-     - Reports train together, such as the rollouts of one prompt (TTTD)
-     - A ``ReportGrouping`` with ``placement`` and ``decide`` (`reports.py <../../reef/samples/reports.py>`__)
-   * - Stale samples
-     - The samples stay valid after the served model changes, such as SFT targets
-     - ``goes_stale = False``, or ``is_stale(samples, served)``, on the stage
-   * - Samples without a report
-     - The recipe trains on each call, or makes its own tasks
-     - A ``Record2Sample`` subclass (`base.py <../../reef/samples/base.py>`__), such as ``InferenceRecordSamples``;
-       see `Task generators <task-generators.rst>`__
-   * - The activation rule
-     - A new version serves only after a check, such as an evaluation
-     - The deployment's `activation section <../reference/configuration-recipe.rst#the-activation-section>`__,
-       or an ``ActivationRule`` subclass
-   * - The components
-     - A version holds more than the weights
-     - ``build_components(scenario)`` and ``default_start()``; see `Scenario components <components.rst>`__
-   * - Recipe settings
-     - A setting belongs to the recipe, not to one stage
-     - A field of the recipe class with ``config_field(default, help=...)``, under ``recipe.config``
-
-A deployment can replace a stage class with ``pipeline.record2sample.module`` or ``pipeline.sample2job.module``.
-The docstring of each base class is its full contract.
-
-Each part runs in one process. A split deployment needs the recipe package in each of them:
-
-.. list-table::
-   :header-rows: 1
-
-   * - Process
-     - Runs
-   * - control
-     - The report type (part 1), the data of each job, the activation rule
-   * - samples
-     - The record-to-sample stage (part 2)
-   * - training
-     - The objective and the loss family (part 3)
-   * - inference
-     - The components that it serves
-
-`Services <../reference/services.rst>`__ says what each service does and which work queues connect them.
-
-Harness recipes
----------------
-
-A recipe that evolves a harness uses ``reef.recipe.harness:HarnessEvolutionRecipe`` and its built-in stages.
-It writes these parts in place of parts 2 and 3. See `Write a harness method <write-a-harness-method.rst>`__.
-
-.. list-table::
-   :header-rows: 1
-
-   * - Part
-     - Hook
-     - Selected by
-   * - The method: it edits the harness tree into a candidate, once for each job
-     - ``Method.run(job)``
-     - ``recipe.config.evolution.method``
-   * - The task scorer: the score of one evaluation run
-     - ``TaskScorer.score(task, result)``
-     - ``recipe.config.evolution.evaluation.scorer``
-   * - The task collector: the trace prompts that become evaluation tasks
-     - ``TaskCollector.collect(samples)``
-     - ``recipe.config.evolution.evaluation.collector``
-
-To train weights and evolve a harness in one scenario, use a
-`composite recipe <../reference/configuration-recipe.rst#composite-recipes>`__.
-
-Package and run
----------------
-
-A recipe is a package with this layout. Only ``README.md``, ``__init__.py`` and ``recipe.py`` are required:
+The files of a recipe package:
 
 .. code:: text
 
    recipes/<name>/
-     README.md          what the recipe trains and how to run it (template: recipes/AGENTS.md)
-     __init__.py        exports the recipe class
-     recipe.py          the recipe class
-     stages.py          the recipe's own stages
-     report.py          the recipe's own report type
-     slime/             the Slime objective and loss family
-     tinker.py          the Tinker objective
-     examples/<example>/
-       serve.yaml       a deployment of the recipe
+     README.md            what the recipe trains and how to run it (template: recipes/AGENTS.md)
+     __init__.py          exports the recipe class
+     recipe.py            the recipe class
+     report.py            the report class
+     samples.py           the samples class and its settings
+     jobs.py              a jobs class, when the recipe arranges a job
+     slime/algorithm.py   the algorithm on Slime, and slime/worker.py its loss
+     tinker.py            the algorithm on Tinker
+     evaluation.py        the evaluation class
+     examples/            serve.yaml (the deployment), recipe.yaml (the recipe file), and optionally run.sh or a client script
    tests/recipes/<name>/  the recipe's tests
 
-A harness recipe has ``method.py``, the ``Method``, in place of ``recipe.py``.
-A beta recipe is under ``recipes/beta/<name>/``.
+Only ``README.md``, ``__init__.py`` and ``recipe.py`` are required. A beta recipe goes in ``recipes/beta/<name>/``.
 
-To run the recipe:
+Where the package can be
+~~~~~~~~~~~~~~~~~~~~~~~~
 
-1. Make the package importable in each process. ``reef serve`` finds the package in the directory of the
-   deployment file or in a parent directory. It adds that directory to the import path of each process that it
-   starts. A process on another host needs the package too. The Reef wheel does not include ``recipes/``.
-2. Check the file. The command imports the recipe class and prints each setting with its source.
-   It starts no process:
+Python imports only one package named ``recipes``: the first that it finds on the import path. In a Reef checkout,
+that is the cookbook of the checkout, so:
 
-   .. code:: bash
+- **Inside the checkout**, put the recipe in ``recipes/<name>/``. ``reef serve`` and
+  ``OfflinePipeline.from_deployment`` find the cookbook from the deployment file: the nearest directory above it
+  with a ``pyproject.toml`` and a ``recipes/__init__.py``.
+- **Outside the checkout**, give the recipe its own top-level package, such as ``my_recipes/<name>/``, and name it
+  as ``my_recipes.<name>.recipe:MyRecipe``. Install the package, or put its parent directory on ``PYTHONPATH``. Do
+  not name it ``recipes``: when the cookbook of a checkout comes first on the import path, such as when you run
+  from the checkout, ``recipes.<name>`` fails with ``No module named``.
 
-      reef serve -c serve.yaml --print-config
+`Choose the implementation <../reference/configuration-recipe.rst#choose-the-implementation>`__ gives the rule.
 
-   The processes check the settings of the stages when they start.
-3. Start it with ``reef serve -c serve.yaml``. `Recipe configuration <../reference/configuration-recipe.rst>`__
-   describes the ``recipe``, ``pipeline`` and ``activation`` sections, and the recipe catalog's pages
-   (`Recipes <../user-guide/recipes.rst>`__) give a complete deployment of each recipe.
+Write the test
+--------------
+
+Test the classes before you mount the recipe. ``reef.testing.OfflinePipeline`` runs a recipe in memory, with no
+server, no GPU and no model:
+
+- ``OfflinePipeline.from_deployment(serve, recipe)`` loads a deployment file and a recipe file, as ``reef serve``
+  and ``reef scenario mount`` load them. ``OfflinePipeline(recipe, backend="slime")`` takes a recipe object instead.
+- ``call(messages, reply)`` stores one model call and returns its receipt.
+- ``report(references, score=..., metadata=...)`` checks and stores one report. It raises
+  ``ReportValidationError`` where control answers 400.
+- ``samples()`` returns the samples that the next job takes, oldest first. These are the first samples that wait,
+  at most ``recipe.jobs.buffer-size`` of them, which is ``job-samples`` by default.
+- ``next_job()`` returns the next job, or None while fewer than ``job-samples`` samples wait.
+- ``prepare(job)`` returns the result of the algorithm's ``prepare_job`` for that job.
+
+``samples()`` stops at the size of a job, so the number of samples alone does not test your samples class. Five
+runs that all pass also give four. Check which runs became samples, as this test of ``minimal`` does. It sends five
+runs, the first of which fails, and checks that the job holds the four runs that pass. A samples class that trained
+every run would fail it. Your copy is ``tests/recipes/<name>/test_recipe.py`` (`Start your own recipe`_):
+
+.. code:: python
+
+   """The minimal recipe in memory, with the public test tool ``reef.testing.OfflinePipeline``."""
+
+   from pathlib import Path
+
+   import pytest
+
+   from reef.core.reports import ReportValidationError
+   from reef.testing import OfflinePipeline
+
+   EXAMPLE = Path(__file__).resolve().parents[3] / "recipes" / "minimal" / "examples" / "tinker"
+
+
+   @pytest.fixture
+   def pipeline(monkeypatch, tmp_path):
+       # The variables that serve.yaml reads. Nothing starts, so the values are placeholders.
+       monkeypatch.setenv("REEF_TOKEN", "test-token")
+       monkeypatch.setenv("TINKER_API_KEY", "test-key")
+       monkeypatch.setenv("REEF_MINIMAL_STATE_DIR", str(tmp_path))
+       return OfflinePipeline.from_deployment(EXAMPLE / "serve.yaml", EXAMPLE / "recipe.yaml")
+
+
+   @pytest.mark.unit
+   def test_only_the_runs_that_pass_train(pipeline):
+       # Five runs. The first one fails its check, and the other four pass.
+       questions = [f"What is {run} + 2?" for run in range(5)]
+       for run, question in enumerate(questions):
+           receipt = pipeline.call([{"role": "user", "content": question}], str(run + 2))
+           pipeline.report([receipt], score=0.0 if run == 0 else 1.0)
+
+       # The next job takes the first four samples (job-samples: 4). The run that failed made no sample, so they are
+       # the four runs that passed. A samples class that trained every run would give the first four runs.
+       trained = [sample.trajectory["steps"][0]["message"] for sample in pipeline.samples()]
+       assert trained == questions[1:]
+       job = pipeline.next_job()
+       assert job is not None and len(job.data.samples) == 4
+       # The job trains the built-in sft algorithm, and no samples wait after it.
+       assert job.parameters == {"objective": "sft"}
+       assert pipeline.prepare(job).action == "train"
+       assert pipeline.next_job() is None
+
+       # Control refuses a report without a score, as RunReport requires one.
+       with pytest.raises(ReportValidationError, match="score is required"):
+           pipeline.report([receipt])
+
+A sample of ``minimal`` is a trajectory: its first step is the run's first message, so ``trained`` holds the
+question of each run that became a sample. For your own rule, put a run that the rule refuses before the runs that
+it accepts, and check the list. Test the boundary values too, such as a score just under and just at your minimum,
+and a run of several calls if your rule reads more than one.
+
+``OfflinePipeline`` never asks the evaluation class. Test it on its own: build the ``VersionScores`` that Reef
+gives it, and call ``accepts`` (`test_evaluation.py <../../tests/recipes/minimal/test_evaluation.py>`__):
+
+.. code:: python
+
+   @pytest.mark.unit
+   def test_a_version_serves_when_its_mean_score_is_at_least_a_half():
+       # Two evaluation tasks with two runs each: the scores are given task by task.
+       tasks = ["add", "subtract"]
+       three_of_four = [RolloutScore.scored(value) for value in (1.0, 0.0, 1.0, 1.0)]
+       one_of_four = [RolloutScore.scored(value) for value in (0.0, 0.0, 1.0, 0.0)]
+       assert PassingVersions().accepts(VersionScores(candidate=RolloutScores.by_task(tasks, three_of_four)))
+       assert not PassingVersions().accepts(VersionScores(candidate=RolloutScores.by_task(tasks, one_of_four)))
+       # A run that the sandbox could not run has no score. When no run has a score, the mean is None.
+       no_run = [RolloutScore.failed()] * 4
+       assert not PassingVersions().accepts(VersionScores(candidate=RolloutScores.by_task(tasks, no_run)))
+
+The test imports ``Evaluation``, ``RolloutScore``, ``RolloutScores`` and ``VersionScores`` from
+``reef.core.evaluation``. Run the tests from the root of the checkout:
+
+.. code:: bash
+
+   python -m pytest tests/recipes/<name> -q
+
+Keep the tests under ``tests/`` of the checkout. pytest then reads the settings of the checkout's
+``pyproject.toml``, which declare the ``unit`` mark and set ``--import-mode=importlib``. A test outside the checkout
+runs without them, and pytest warns that ``unit`` is an unknown mark.
+
+The test reads the deployment file of the Tinker example, so it needs no GPU and no Tinker account. Its jobs are for
+the Tinker backend. A recipe whose algorithm is a class reads a deployment file of the backend that the class
+subclasses (`Write an algorithm <write-an-algorithm.rst#test-it>`__).
+
+Run the recipe
+--------------
+
+A scenario runs a recipe when you mount a recipe file on it. The recipe file (``recipe.yaml``) names the recipe
+class and sets the settings of its classes (`recipe.yaml <../../recipes/minimal/examples/slime/recipe.yaml>`__):
+
+.. code:: yaml
+
+   recipe:
+     implementation: recipes.minimal.recipe:MinimalRecipe
+     samples:
+       # A run trains when its check scores it 1 or more.
+       min-score: 1.0
+     jobs:
+       # A job starts when four runs that passed wait: one optimizer step, training.config.global_batch_size.
+       job-samples: 4
+
+- ``recipe.samples`` fills the settings of the samples class: ``min-score`` becomes ``min_score`` of
+  ``PassedRunsSettings``. The recipe file writes keys with hyphens.
+- ``recipe.jobs.job-samples`` is the number of samples of one job. On Slime, one job is one optimizer step, so the
+  deployment's batch size must be the same number. In the example's ``serve.yaml``, edit
+  ``training.config.global_batch_size``: ``training.options.global-batch-size`` reads it.
+
+`The recipe file <../reference/configuration-recipe.rst>`__ lists every section. Mount the file on a scenario of a
+running deployment:
+
+.. code:: bash
+
+   reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
+
+Reef checks the recipe and answers 400 for a recipe that fails a check, such as an algorithm that the training
+backend cannot run. After a mount, the command prints the recipe that the scenario now runs:
+
+.. code:: text
+
+   {
+     "scenario": "demo",
+     "recipe": {
+       "implementation": "recipes.minimal.recipe:MinimalRecipe",
+       "samples": {
+         "min-score": 1.0
+       },
+       "jobs": {
+         "job-samples": 4
+       }
+     }
+   }
+
+Then let your agent call and report runs, such as with the example client
+(`client.py <../../recipes/minimal/examples/client.py>`__). Read the samples that wait for the next job:
+
+.. code:: bash
+
+   curl -sS -H "Authorization: Bearer $REEF_TOKEN" http://127.0.0.1:8900/reef/scenarios/demo/next-job
+
+After three runs that scored 1 and one that scored 0, three samples wait. The run that failed made none:
+
+.. code:: text
+
+   {"scenario": "demo", "component": null, "training_mode": "auto", "samples": [
+     {"sample_id": "demo.9d986613bd87404faacf1f2da55f531f:0", "kind": "trajectory", "group": null, "component": "", "train_count": 0},
+     {"sample_id": "demo.670f0421a32148b6a70a32b16694bb9c:0", "kind": "trajectory", "group": null, "component": "", "train_count": 0},
+     {"sample_id": "demo.b37f834ac8b14aeb84aa91676b37849d:0", "kind": "trajectory", "group": null, "component": "", "train_count": 0}]}
+
+When the fourth sample arrives, control starts a job and the list is empty again. ``GET .../samples`` lists every
+stored sample (`Samples and jobs <../reference/http-api-training.rst>`__). `Use Reef <../user-guide/use-reef.rst>`__
+runs ``minimal`` from the first call to a served version.
+
+You can mount another recipe at any time: a running job finishes, and the next job uses the new recipe.
+
+A recipe that evolves a harness
+-------------------------------
+
+A harness is the text that an agent runs with: its rules, skills and prompts. A harness recipe improves that text
+instead of the weights. A version is a tree of text files. The recipe subclasses ``HarnessEvolutionRecipe``, and the
+same classes fill the same steps. Two of them work differently:
+
+- The algorithm is a ``HarnessAlgorithm``. Its ``run(job)`` gets a workspace with a copy of the tree that serves
+  (``harness/``) and the traces of the job (``material/``). It edits the tree in place.
+- The evaluation runs inside the same training job, right after ``run``. An accepted tree becomes the new version, and
+  one that is not accepted is dropped. The activation rule then decides whether the new version serves.
+
+The base recipe already names a report class and a samples class: each reported run becomes one trace, and one trace
+starts one job. So a harness recipe often writes only its algorithm. `Evolve a harness
+<../user-guide/evolve-your-harness.rst>`__ writes GEPA in full, and `its memory example
+<../user-guide/evolve-your-harness-memory.rst>`__ writes ReasoningBank. The rules of ``run`` are in `Recipe classes
+<../reference/recipe-classes.rst#harness-algorithm>`__.
+
+Where to go next
+----------------
+
+- `Evolve a model <../user-guide/evolve-your-model.rst>`__: a weight recipe with its own samples and loss, SDFT.
+- `Evolve a harness <../user-guide/evolve-your-harness.rst>`__: a harness recipe, GEPA.
+- `Recipe classes <../reference/recipe-classes.rst>`__: the full contract of each class, and the classes that Reef has.
+- `Write an algorithm <write-an-algorithm.rst>`__: every member of an algorithm on Slime and Tinker.
+- `The recipes that ship <../user-guide/recipes.rst>`__: what each recipe trains.
+- Less common parts: a recipe for each component (``CompositeRecipe``), a task generator
+  (`Generated tasks <../reference/configuration-generated-tasks.rst>`__), and the task scorer and collector of a
+  harness recipe (`configuration-recipe.rst <../reference/configuration-recipe.rst>`__).

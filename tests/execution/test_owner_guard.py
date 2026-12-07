@@ -1,0 +1,129 @@
+"""The owner guard runs one command and retires its process group when the owner goes away."""
+
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from tests.support.polling import written_pid
+
+from reef.execution import owner_guard
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+
+#: A command that ignores SIGTERM, writes its process ID to the file named by its first argument, and waits.
+STUBBORN = (
+    "import os, signal, sys, time\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+    "time.sleep(60)\n"
+)
+
+
+def start_guard(*options: str) -> tuple[subprocess.Popen[bytes], int]:
+    """A guard that runs the arguments after ``--`` in ``options``, and the write end of its owner pipe."""
+    read_fd, write_fd = os.pipe()
+    try:
+        guard = subprocess.Popen(
+            [sys.executable, str(owner_guard.SCRIPT), str(read_fd), *options],
+            pass_fds=(read_fd,),
+            start_new_session=True,
+        )
+    finally:
+        os.close(read_fd)
+    return guard, write_fd
+
+
+def gone(pid: int) -> bool:
+    """Whether ``pid`` names no process within 5 s; a process that init has not reaped yet still counts."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_a_closed_owner_pipe_kills_a_command_that_ignores_sigterm_after_the_grace(tmp_path: Path) -> None:
+    pid_file = tmp_path / "pid"
+    guard, owner = start_guard("--grace-seconds", "0.2", "--", sys.executable, "-c", STUBBORN, str(pid_file))
+    command = written_pid(pid_file)
+    started = time.monotonic()
+    os.close(owner)
+
+    assert guard.wait(timeout=10) == -signal.SIGKILL
+    assert time.monotonic() - started >= 0.2
+    assert gone(command)
+
+
+def test_a_timeout_retires_the_group_while_the_owner_is_present(tmp_path: Path) -> None:
+    pid_file = tmp_path / "pid"
+    guard, owner = start_guard("--timeout-seconds", "0.3", "--", sys.executable, "-c", STUBBORN, str(pid_file))
+    command = written_pid(pid_file)
+    try:
+        assert guard.wait(timeout=10) == -signal.SIGKILL
+        assert gone(command)
+    finally:
+        os.close(owner)
+
+
+def test_the_command_keeps_its_own_double_dash_and_option_like_arguments() -> None:
+    read_fd, write_fd = os.pipe()
+    try:
+        result = subprocess.run(
+            [sys.executable, str(owner_guard.SCRIPT), str(read_fd), "--", "printf", "%s|", "--", "--timeout-seconds"],
+            pass_fds=(read_fd,),
+            start_new_session=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    assert (result.returncode, result.stdout) == (0, "--|--timeout-seconds|")
+
+
+@pytest.mark.parametrize(("exit_code", "expected"), [(0, 0), (3, 3), (-signal.SIGTERM, 128 + signal.SIGTERM)])
+def test_the_guard_exits_with_the_status_of_a_command_that_exits(exit_code: int, expected: int) -> None:
+    ending = f"os.kill(os.getpid(), {-exit_code})" if exit_code < 0 else f"sys.exit({exit_code})"
+    guard, owner = start_guard("--", sys.executable, "-c", f"import os, sys\n{ending}")
+    try:
+        assert guard.wait(timeout=10) == expected
+    finally:
+        os.close(owner)
+
+
+def test_retire_group_after_exit_stops_a_descendant_that_outlives_the_command(tmp_path: Path) -> None:
+    pid_file = tmp_path / "pid"
+    script = f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {STUBBORN!r}, {str(pid_file)!r}])\n"
+    guard, owner = start_guard(
+        "--grace-seconds", "0.1", "--retire-group-after-exit", "--", sys.executable, "-c", script
+    )
+    try:
+        descendant = written_pid(pid_file)
+        assert guard.wait(timeout=10) == -signal.SIGKILL
+        assert gone(descendant)
+    finally:
+        os.close(owner)
+
+
+def test_stop_on_signal_retires_the_group_when_the_guard_is_terminated(tmp_path: Path) -> None:
+    pid_file = tmp_path / "pid"
+    guard, owner = start_guard(
+        "--grace-seconds", "0.1", "--stop-on-signal", "--", sys.executable, "-c", STUBBORN, str(pid_file)
+    )
+    try:
+        command = written_pid(pid_file)
+        guard.send_signal(signal.SIGTERM)
+        assert guard.wait(timeout=10) == -signal.SIGKILL
+        assert gone(command)
+    finally:
+        os.close(owner)

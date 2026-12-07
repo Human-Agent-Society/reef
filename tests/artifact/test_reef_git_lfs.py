@@ -32,7 +32,8 @@ from reef.artifact import (
 )
 from reef.artifact.composite import compose_snapshot, link_or_copy
 from reef.artifact.git_client import GitClient
-from reef.artifact.git_lfs import HUB_REFS, LocalLFSObjects, _GitWorkspace, local_directory, same_file, token_config
+from reef.artifact.git_lfs import token_config
+from reef.artifact.git_lfs_workspace import HUB_REFS, GitWorkspace, LocalLFSObjects, local_directory, same_file
 from reef.core.plugins import PluginConfigError
 
 
@@ -914,8 +915,8 @@ def copies_of(root: Path, byte_count: int) -> int:
 def test_a_checkpoint_on_one_host_is_stored_and_served_with_one_copy_of_its_weights(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With a local repository, the trainer's export is copied once, into the LFS storage. The repository and the
-    materialized snapshot of every service on the host link that one object."""
+    """With a local repository, the trainer's export becomes the repository's LFS object: no byte is copied. The
+    materialized snapshot of every service on the host links that one object, also after the export is removed."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     byte_count = 4 * 1024 * 1024
@@ -932,20 +933,63 @@ def test_a_checkpoint_on_one_host_is_stored_and_served_with_one_copy_of_its_weig
     export.mkdir()
     (export / "model.safetensors").write_bytes(weights)
     training.store_content("job:1", export)
-    assert copies_of(tmp_path, byte_count) == 2
+    stored = next((tmp_path / "artifacts.git" / "lfs" / "objects").rglob("*/*/*"))
+    assert same_file(stored, export / "model.safetensors")
+    assert copies_of(tmp_path, byte_count) == 1
     published = control.publish_stored(
         StoredFiles(content="job:1"), metadata={"artifact_id": "a1"}, expected_parent=root
     )
     control.discard_content("job:1")
+    shutil.rmtree(export)
     # Two services read the snapshot: each cache entry is a link to the stored object, not a copy.
     for reader in (inference, training):
         served = reader.materialize(published).local_path
         assert served is not None and (served / "model.safetensors").read_bytes() == weights
-    assert copies_of(tmp_path, byte_count) == 2
-    stored = next((tmp_path / "artifacts.git" / "lfs" / "objects").rglob("*/*/*"))
+    assert copies_of(tmp_path, byte_count) == 1
     assert same_file(stored, served / "model.safetensors")
     # The control process still holds none of the bytes.
     assert copies_of(tmp_path / "control", byte_count) == 0
+
+
+@pytest.mark.integration
+def test_a_weight_file_with_another_name_is_copied_and_both_ways_give_the_clean_filters_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A trainer's export and an import of a person's model hold the same files. The export's weight file has no
+    other name, so it becomes the LFS object, read-only. The import's weight file is a link to the person's own
+    file, so the LFS clean filter copies it, and the person's file stays writable. Both contents have one tree."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    weights = os.urandom(64 * 1024)
+    person_model = tmp_path / "person" / "model.safetensors"
+    person_model.parent.mkdir()
+    person_model.write_bytes(weights)
+    trees, weight_files = [], []
+    for name in ("export", "import"):
+        directory = tmp_path / name
+        directory.mkdir()
+        if name == "export":
+            (directory / "model.safetensors").write_bytes(weights)
+        else:
+            link_or_copy(str(person_model), str(directory / "model.safetensors"))
+        (directory / "empty.bin").write_bytes(b"")
+        (directory / "config.json").write_text("{}")
+        remote = tmp_path / f"{name}.git"
+        backend = GitLFSRepositoryBackend(
+            "agent", remote, work_dir=tmp_path / f"{name}-work", cache_dir=tmp_path / f"{name}-cache"
+        )
+        backend.register(root_tree(tmp_path / f"{name}-root", {"config.json": "{}"}), metadata={})
+        backend.store_content("job:1", directory)
+        trees.append(run_git("rev-parse", f"{backend.content_commit('job:1')}^{{tree}}", cwd=remote))
+        stored = next(path for path in (remote / "lfs" / "objects").rglob("*/*/*") if path.is_file())
+        assert stored.read_bytes() == weights
+        weight_files.append((stored, directory / "model.safetensors"))
+    assert trees[0] == trees[1]
+    (export_object, export_file), (import_object, import_file) = weight_files
+    assert same_file(export_object, export_file) and stat.S_IMODE(export_object.stat().st_mode) == 0o444
+    assert not same_file(import_object, import_file) and same_file(import_file, person_model)
+    person_model.write_bytes(b"changed")
+    assert import_object.read_bytes() == weights
 
 
 @pytest.mark.integration
@@ -1247,9 +1291,9 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
             )
 
     pushing, release = Event(), Event()
-    push, push_with_lease = _GitWorkspace.push, _GitWorkspace.force_push_with_lease
+    push, push_with_lease = GitWorkspace.push, GitWorkspace.force_push_with_lease
 
-    def pause(workspace: _GitWorkspace) -> None:
+    def pause(workspace: GitWorkspace) -> None:
         if workspace.work_dir != writer_work_dir:
             return
         # The LFS pre push hook uploads the clone's objects: the repository holds them, and no ref yet.
@@ -1262,12 +1306,12 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
         pushing.set()
         assert release.wait(30)
 
-    def paused_push(workspace: _GitWorkspace, *refs: str, uploads_lfs: bool = True) -> None:
+    def paused_push(workspace: GitWorkspace, *refs: str, uploads_lfs: bool = True) -> None:
         if not any(ref.startswith(":") for ref in refs):
             pause(workspace)
         push(workspace, *refs, uploads_lfs=uploads_lfs)
 
-    def paused_push_with_lease(workspace: _GitWorkspace, lease: str, *refs: str, uploads_lfs: bool = True) -> None:
+    def paused_push_with_lease(workspace: GitWorkspace, lease: str, *refs: str, uploads_lfs: bool = True) -> None:
         pause(workspace)
         push_with_lease(workspace, lease, *refs, uploads_lfs=uploads_lfs)
 
@@ -1299,8 +1343,8 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
             return listed
 
     lfs_objects = LocalLFSObjects(remote)
-    monkeypatch.setattr(_GitWorkspace, "push", paused_push)
-    monkeypatch.setattr(_GitWorkspace, "force_push_with_lease", paused_push_with_lease)
+    monkeypatch.setattr(GitWorkspace, "push", paused_push)
+    monkeypatch.setattr(GitWorkspace, "force_push_with_lease", paused_push_with_lease)
     with ThreadPoolExecutor(1) as pool:
         if starts == "before the pass":
             started = pool.submit(write)

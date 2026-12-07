@@ -1,5 +1,7 @@
-# Reefine (beta). From the repository root, with PYTHONPATH set to the checkout:
+# Reefine (beta). From the repository root, with PYTHONPATH set to the checkout, start it and then mount the recipe
+# file beside it on your scenario:
 #   reef serve -c recipes/beta/reefine/examples/configs/serve.yaml --model ollama/gemma4:26b
+#   reef scenario mount my-harness recipes/beta/reefine/examples/configs/recipe.yaml --url http://127.0.0.1:8901
 reef:
   host: 127.0.0.1
   port: 8901
@@ -7,59 +9,20 @@ reef:
   token: ${REEF_TOKEN}
   run-dir: ~/.reef/reefine/stack
 
-recipe:
-  implementation: recipes.beta.reefine:ReefineRecipe
-  # The recipe uses the upstream runtime's model for evaluation as well as serving.
-
-  config:
-    evolution:
-      adapter: pi
-      # The recipe's method, recipes.beta.reefine:ReefineMethod, answers each request. A coding agent (pi) does
-      # it: the agent edits the step's tree, runs the changed harness to prove it, and stops. Jailed with
-      # bubblewrap and pasta where the host has them; without them the served model answers in text, unless
-      # agent.sandbox (or REEF_AGENT_SANDBOX) is a cloud sandbox (e2b with E2B_API_KEY, or modal with Modal's
-      # token), or none, which runs the agent unisolated (trusted clients only).
-      agent:
-        timeout_s: 1800
-      # The method's own settings. trial_timeout_s bounds each trial of the agent.
-      # multimodal is the gateway for images, embeddings, speech and decisions: the agent's trials reach it with
-      # its key, unrecorded. The key is REEF_MULTIMODAL_API_KEY or
-      # --recipe.config.evolution.method.config.multimodal.api_key, else the upstream's when the upstream is this
-      # gateway; without one those routes answer 501. For another gateway: preset: openai-compatible and its url.
-      method:
-        module: recipes.beta.reefine:ReefineMethod
-        config:
-          trial_timeout_s: 300
-          multimodal:
-            preset: openrouter
-            api_key: ${REEF_MULTIMODAL_API_KEY}
-      # Each step's workspace (its tree, material, calls and output) and the history of every candidate, one
-      # directory per scenario. It stays outside the
-      # checkout: with agent.sandbox none the agent works in a step's directory, and pi reads every AGENTS.md
-      # and CLAUDE.md in the directories above it.
-      state_dir: ~/.reef/reefine/harness
-      # No binary: at startup reef installs the descriptor's pinned pi under
-      # ~/.local/share/reef-harness/pi. Set evolution.binary to a path to use an install of your own instead.
-      evaluation:
-        # The floor runs the candidate alone on the health task and publishes it when the task passes: it checks
-        # that the tree still works (the model binding, the tools, the extensions load), not that the requested
-        # change does; the step page's design and review and the person judge the change itself.
-        policy: floor
-        scorer: recipes.beta.reefine.scorer:AnswerScorer
-        # On an adapter whose prompt is a Harbor task directory (terminus), the recipe runs the health task as
-        # the directory recipes/beta/reefine/health instead, scored by its verifier's reward.
-        tasks:
-          - '[health] Run the shell command `echo reef-ok` with your shell tool and reply with its exact output
-            as a plain word alone on the last line.'
-      # No seed: the first tree is the recipe's own (recipes/beta/reefine/seed), the starter skill.
-    # One step per request and no failure driven step between them: the measurement counts a step per request.
-    training-mode: manual
-
-# An evolved extension runs in pi's process with your privileges, so a person activates it.
-activation:
-  module: always
-  config:
-    review_kinds: [extension]
+harness:
+  adapter: pi
+  # The recipe's method, recipes.beta.reefine:ReefineMethod, answers each request. A coding agent (pi) does
+  # it: the agent edits the step's tree, runs the changed harness to prove it, and stops. Jailed with
+  # bubblewrap and pasta where the host has them; without them the served model answers in text, unless
+  # agent.sandbox (or REEF_AGENT_SANDBOX) is a cloud sandbox (e2b with E2B_API_KEY, or modal with Modal's
+  # token), or none, which runs the agent unisolated (trusted clients only).
+  agent:
+    timeout_s: 1800
+  # Each step's workspace (its tree, material, calls and output) and the history of every candidate, one
+  # directory per scenario. It stays outside the
+  # checkout: with agent.sandbox none the agent works in a step's directory, and pi reads every AGENTS.md
+  # and CLAUDE.md in the directories above it.
+  state_dir: ~/.reef/reefine/harness
 
 inference:
   upstream-url: ${REEF_UPSTREAM_URL:?}

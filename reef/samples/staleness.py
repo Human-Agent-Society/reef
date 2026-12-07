@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
+from typing import Any
 
 from reef.core.job_data import Sample, TrajectorySample
 
@@ -21,8 +22,9 @@ class ServedArtifacts:
     any. A commit number never recurs, so it names one point of the served history. All are empty or 0 for a scenario
     that serves no artifact of its own. The constructor refuses equal neighbors and a negative or non-int
     ``commit_number``.
-    Purpose: ``Scenario.served_artifacts`` makes it. The samples service gives it to ``Record2Sample.is_stale`` and
-    stores ``commit_number`` when its judgment is done; control waits for that before an automatic job.
+    Purpose: ``Scenario.served_artifacts`` makes it. The samples service judges the samples against it
+    (``lags_behind``) and stores ``commit_number`` when its judgment is done; control waits for that before an
+    automatic job.
     """
 
     artifact_ids: tuple[str, ...] = ()
@@ -35,6 +37,19 @@ class ServedArtifacts:
         if isinstance(self.commit_number, bool) or not isinstance(self.commit_number, int) or self.commit_number < 0:
             raise ValueError(f"commit_number must be a non-negative int, got {self.commit_number!r}")
 
+    def to_json(self) -> dict[str, Any]:
+        """These served artifacts as a JSON object, which ``from_json`` reads back. ``beside_artifact_ids`` is sorted."""
+        return {
+            "artifact_ids": list(self.artifact_ids),
+            "beside_artifact_ids": sorted(self.beside_artifact_ids),
+            "commit_number": self.commit_number,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> ServedArtifacts:
+        """The value that ``to_json`` wrote. ``KeyError``, ``TypeError`` or ``ValueError`` for a malformed value."""
+        return cls(tuple(value["artifact_ids"]), frozenset(value["beside_artifact_ids"]), value["commit_number"])
+
 
 def lags_behind(samples: Sequence[Sample], served: ServedArtifacts, max_artifact_lag: int) -> bool:
     """Whether the data of a sample of ``samples`` lags more than ``max_artifact_lag`` artifacts behind the artifact
@@ -42,16 +57,17 @@ def lags_behind(samples: Sequence[Sample], served: ServedArtifacts, max_artifact
 
     A ``TrajectorySample`` lags when the artifact that produced it (``TrajectorySample.artifact_id``) is unknown, is
     not in ``served.artifact_ids``, or has more than ``max_artifact_lag`` artifacts after its last position there. A
-    trajectory of an artifact that the scenario serves beside its active selection does not lag. A ``TaskSample``
-    never lags: the algorithm rolls it out with the weights that it trains. With an empty ``served.artifact_ids``
-    no sample lags.
+    trajectory of an artifact that the scenario serves beside its active selection does not lag, nor does one whose
+    turns no model sampled (``TrajectorySample.policy_sampled``), such as a demonstration. A ``TaskSample`` never
+    lags: the algorithm rolls it out with the weights that it trains. With an empty ``served.artifact_ids`` no
+    sample lags.
     """
     if not served.artifact_ids:
         return False
     newest_position = len(served.artifact_ids) - 1
     positions = {artifact_id: position for position, artifact_id in enumerate(served.artifact_ids)}
     for sample in samples:
-        if not isinstance(sample, TrajectorySample):
+        if not isinstance(sample, TrajectorySample) or not sample.policy_sampled:
             continue
         produced = sample.artifact_id
         if produced is not None and produced in served.beside_artifact_ids:

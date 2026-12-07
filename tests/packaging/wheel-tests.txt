@@ -34,7 +34,6 @@ tests/harness/test_evolution_executor_ray.py
 tests/harness/test_harbor_tasks.py
 tests/harness/test_harness_contracts.py
 tests/harness/test_harness_run.py
-tests/harness/test_harness_evolve_runner.py
 tests/harness/test_harness_model_route.py
 tests/harness/test_harness_read.py
 tests/harness/test_harness_render.py
@@ -47,17 +46,18 @@ tests/harness/test_native_loop.py
 tests/harness/test_native_serve.py
 tests/harness/test_task_rollout_runner.py
 tests/harness/test_tree_checks.py
-tests/inference/sglang/test_inference_control.py
-tests/inference/sglang/test_sglang_chat_capture.py
+tests/inference/engines/sglang/test_inference_control.py
+tests/inference/engines/sglang/test_sglang_chat_capture.py
 tests/inference/test_adapter_names.py
 tests/inference/test_adapter_residency.py
+tests/inference/test_chat_stream.py
 tests/inference/test_http.py
 tests/inference/test_inference_admission.py
 tests/inference/test_inference_features.py
 tests/inference/test_inference_recovery.py
 tests/inference/test_runtime_kinds.py
 tests/inference/test_runtime_load_id.py
-tests/inference/vllm/test_vllm_chat_capture.py
+tests/inference/engines/vllm/test_vllm_chat_capture.py
 tests/observability/test_record_tracing.py
 tests/observability/test_wandb_tracking.py
 tests/recipes/ace/test_ace.py
@@ -114,7 +114,6 @@ tests/deploy/test_startup_diagnostics.py
 tests/deploy/test_training_startup.py
 tests/deploy/test_worker_resource_config.py
 tests/api/harness/test_harness_channel.py
-tests/api/harness/test_harness_example.py
 tests/api/harness/test_harness_recipe.py
 tests/api/harness/test_harness_requests.py
 tests/api/harness/test_harness_step_record.py
@@ -163,7 +162,6 @@ tests/api/test_request_page.py
 tests/api/test_routes_off_loop.py
 tests/api/test_runtime_ownership.py
 tests/api/test_scenario_api.py
-tests/api/test_service_guard.py
 tests/api/test_step_record_history.py
 tests/api/test_train_admission.py
 tests/api/test_training_backends.py

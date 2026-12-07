@@ -22,7 +22,7 @@ from reef.execution.workers import ServiceWorker
 from reef.samples.service import RECORD_SELECTION_KIND, RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE
 from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, SERVING_KIND, SERVING_QUEUE
 from reef.storage.coordination.work_queue import WorkQueue
-from reef.train.job_queue import JOBS_QUEUE
+from reef.train.service.worker import JOBS_QUEUE
 from reef.train.training_requests import TRAINING_REQUESTS_QUEUE
 
 logger = logging.getLogger(__name__)

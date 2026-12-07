@@ -9,13 +9,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from reef.api.training import training_recipe_config
+from reef.api.assembly.server import DeploymentRecipes, deployment_objects
+from reef.config.loading import DeployConfigError
+from reef.config.parsing import service_config_from_mapping
 from reef.deploy import orchestrator
-from reef.deploy.config_utils import DeployConfigError
 from reef.deploy.execution import validate_processes
 from reef.deploy.inference import INFERENCE_COMPONENT_PROCESS, command_line_config
 from reef.deploy.orchestrator import _Stack, resolve_deployment_config
-from reef.recipe.loading import load_recipe
 
 OPENCLAW = "recipes.openclawrl.recipe:OpenClawRLRecipe"
 
@@ -23,14 +23,20 @@ OPENCLAW = "recipes.openclawrl.recipe:OpenClawRLRecipe"
 def method_config():
     return {
         "inference": {"model-path": "/models/policy"},
-        "recipe": {"implementation": OPENCLAW, "config": {}},
-        "pipeline": {
-            "record2sample": {
-                "config": {"prm_url": "http://external:23001", "prm_tokenizer_path": "/models/judge"},
-            },
-        },
-        "training": {"options": {"global-batch-size": 1}},
+        "training": {"backend": "slime", "options": {"global-batch-size": 1}},
     }
+
+
+#: The recipe that a scenario mounts: OpenClaw-RL, whose process reward model is an external endpoint.
+OPENCLAW_RECIPE = {
+    "implementation": OPENCLAW,
+    "config": {},
+    "pipeline": {
+        "samples": {
+            "config": {"prm_url": "http://external:23001", "prm_tokenizer_path": "/models/judge"},
+        },
+    },
+}
 
 
 @pytest.mark.parametrize("section", ["service", "services"])
@@ -55,68 +61,38 @@ def test_cli_cannot_reintroduce_process_configuration(tmp_path, flag, from_file)
         resolve_deployment_config(raw, {flag: "uni"}, tmp_path / "serve.yaml")
 
 
-def test_recipe_endpoint_follows_cli_over_yaml_without_launching_a_process(tmp_path):
+def test_recipe_endpoint_launches_no_process(tmp_path):
     from recipes.openclawrl.recipe import OpenClawRLRecipe
-    from reef.api.assembly import _recipe_owned_settings
-    from reef.deploy.service_config import service_config_from_mapping
 
-    raw = method_config()
-    config, _ = resolve_deployment_config(
-        raw,
-        {
-            "pipeline.record2sample.config.prm_url": "http://other:9000",
-            "pipeline.record2sample.config.prm_tokenizer_path": "/models/other",
-        },
-        tmp_path / "serve.yaml",
-    )
+    config, _ = resolve_deployment_config(method_config(), None, tmp_path / "serve.yaml")
     component, http = validate_processes(config, "test")
     assert component["name"] == INFERENCE_COMPONENT_PROCESS
     assert http["name"] == "reef"
     assert not component.get("depends_on")
     assert component["executor"] == http["executor"] == "uni"
     assert http["depends_on"] == [component["name"]]
-    settings = service_config_from_mapping(config)
-    recipe_config = training_recipe_config(
-        OpenClawRLRecipe, _recipe_owned_settings(settings), model_path=settings.model_path
-    )
-    recipe_config["pipeline"] = settings.pipeline_settings
-    recipe = load_recipe(OpenClawRLRecipe, recipe_config, {})
-    assert recipe.stages().record2sample.config == {
-        "prm_url": "http://other:9000",
-        "prm_tokenizer_path": "/models/other",
+    recipe = DeploymentRecipes(service_config_from_mapping(config), {}).load(OPENCLAW_RECIPE)
+    assert isinstance(recipe, OpenClawRLRecipe)
+    # The samples stage of the recipe reads the endpoint.
+    assert recipe.stages().samples.config == {
+        "prm_url": "http://external:23001",
+        "prm_tokenizer_path": "/models/judge",
     }
-    assert raw["pipeline"]["record2sample"]["config"]["prm_url"] == "http://external:23001"
-    assert "services" not in raw
 
 
 @pytest.mark.parametrize("field", ["prm", "user-simulator"])
-@pytest.mark.parametrize("cli", [False, True])
-def test_recipe_rejects_model_service_launch_options(tmp_path, field, cli):
-    raw = method_config()
-    overrides = None
-    if cli:
-        overrides = {f"recipe.config.{field}.model-path": "/models/auxiliary"}
-    else:
-        raw["recipe"]["config"][field] = {"model-path": "/models/auxiliary"}
+def test_recipe_rejects_model_service_launch_options(tmp_path, field):
+    config, _ = resolve_deployment_config(method_config(), None, tmp_path / "serve.yaml")
+    recipe = {**OPENCLAW_RECIPE, "config": {field: {"model-path": "/models/auxiliary"}}}
     with pytest.raises(DeployConfigError, match="unknown"):
-        resolve_deployment_config(raw, overrides, tmp_path / "serve.yaml")
+        DeploymentRecipes(service_config_from_mapping(config), {}).load(recipe)
 
 
 def test_declared_runtime_starts_http_without_upstream_fields(tmp_path):
-    from reef.api.assembly import _load_deployment
-    from reef.deploy.service_config import service_config_from_mapping
-
-    raw = {
-        "recipe": {
-            "implementation": "reef.recipe.base:Recipe",
-            "runtime": {"type": "inference_proxy", "base-url": "http://localhost:8000"},
-        },
-    }
+    raw = {"inference": {"runtime": {"type": "inference_proxy", "base-url": "http://localhost:8000"}}}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert [process["name"] for process in validate_processes(config, "test")] == ["reef"]
-    _, live = _load_deployment(
-        raw["recipe"]["implementation"], service_config_from_mapping(config), {}, runs_training=True
-    )
+    live = deployment_objects(service_config_from_mapping(config), {}, runs_training=True)
     assert live.runtime.base_url == "http://localhost:8000"
 
 
@@ -135,9 +111,11 @@ def test_reef_shutdown_and_startup_failure_leave_external_prm_running(tmp_path, 
             sys.executable,
             "-u",
             "-c",
-            "from http.server import HTTPServer, SimpleHTTPRequestHandler; "
-            "server=HTTPServer(('127.0.0.1',0),SimpleHTTPRequestHandler); "
-            "print(server.server_port,flush=True); server.serve_forever()",
+            (
+                "from http.server import HTTPServer, SimpleHTTPRequestHandler; "
+                "server=HTTPServer(('127.0.0.1',0),SimpleHTTPRequestHandler); "
+                "print(server.server_port,flush=True); server.serve_forever()"
+            ),
         ],
         cwd=tmp_path,
         stdout=subprocess.PIPE,
@@ -157,8 +135,6 @@ def test_reef_shutdown_and_startup_failure_leave_external_prm_running(tmp_path, 
 def _exercise_reef_lifecycle(tmp_path, external, fail_inference):
     port = int(external.stdout.readline())
     raw = method_config()
-    endpoint = f"http://127.0.0.1:{port}"
-    raw["pipeline"]["record2sample"]["config"]["prm_url"] = endpoint
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert [process["name"] for process in config["processes"]] == [INFERENCE_COMPONENT_PROCESS, "reef"]
     for process in config["processes"]:
@@ -196,7 +172,6 @@ def _exercise_reef_lifecycle(tmp_path, external, fail_inference):
         else:
             stack.start()
             assert all((tmp_path / process["name"]).exists() for process in config["processes"])
-            assert stack.config["pipeline"]["record2sample"]["config"]["prm_url"] == endpoint
     finally:
         stack.shutdown(grace=1)
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)

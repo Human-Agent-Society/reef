@@ -21,8 +21,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import signal
-import socket
 import subprocess
 import sys
 import textwrap
@@ -34,16 +34,17 @@ import pytest
 from tests.support.config_helpers import connect_training_objects
 from tests.support.stub_engine import adapter_weights_id
 
+from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import UpstreamStatusError
 from reef.core.served_models import ScenarioModel, ServedArtifact
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
 from reef.inference.interfaces import InferenceArtifact, InferenceOwnerLostError, RuntimeLoadId, full_weight_name
 from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
-from reef.train.jobs import JobLoopState
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODEL = "Qwen/Qwen3-8B"
@@ -207,10 +208,6 @@ def inference_component(tmp_path):
     engines with request pinning; after that, the test gives the client the owner's sequence."""
     from reef.inference.remote.service import RemoteControl
 
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    url = f"http://127.0.0.1:{port}"
     log_path = tmp_path / "component.log"
     env = {key: value for key, value in os.environ.items() if not key.startswith(("REEF_", "RAY_"))}
     # The component's Ray session declares two pretend GPUs and the stand-in runs no CUDA code. Ray refuses that
@@ -218,14 +215,21 @@ def inference_component(tmp_path):
     env.pop("CUDA_VISIBLE_DEVICES", None)
     env.update(TOKENS, PYTHONPATH=os.pathsep.join([str(REPO_ROOT), env.get("PYTHONPATH", "")]))
     command = [sys.executable, "-m", "reef.inference.remote", "--engine", ENGINE, "--host", "127.0.0.1"]
-    command += ["--port", str(port), "--work-dir", str(tmp_path / "remote-work"), "--ray-num-gpus", "2"]
+    # The component binds a free port before it names it, so no other process can take the port.
+    command += ["--port", "0", "--work-dir", str(tmp_path / "remote-work"), "--ray-num-gpus", "2"]
     with log_path.open("w") as log:
         component = subprocess.Popen(
             command, cwd=REPO_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
         )
-    control = RemoteControl(url, TOKENS["REEF_REMOTE_CONTROL_TOKEN"])
     try:
         deadline = time.monotonic() + 120
+        while (listening := re.search(r"^listening on 127\.0\.0\.1:(\d+)$", log_path.read_text(), re.M)) is None:
+            assert component.poll() is None, log_path.read_text()[-4000:]
+            assert time.monotonic() < deadline, "component did not bind:\n" + log_path.read_text()[-4000:]
+            time.sleep(0.05)
+        assert int(listening[1]) != 0
+        url = f"http://127.0.0.1:{listening[1]}"
+        control = RemoteControl(url, TOKENS["REEF_REMOTE_CONTROL_TOKEN"])
         while True:
             assert component.poll() is None, log_path.read_text()[-4000:]
             try:
@@ -248,9 +252,9 @@ def control_plane(tmp_path, monkeypatch, url, repository):
     """
     from recipes.tttd.recipe import TTTDRecipe
     from reef.control.dispatcher import Dispatcher
-    from reef.storage.sql.coordination import open_coordination
-    from reef.storage.sql.sqlite import SQLiteScenarioStorage
-    from reef.train.pipeline import PipelineSettings
+    from reef.recipe.stages import PipelineSettings
+    from reef.storage.sql.coordination.store import open_coordination
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
     if not REAL:
         monkeypatch.syspath_prepend(str(write_fake_sdk(tmp_path, MODEL)))
@@ -259,19 +263,19 @@ def control_plane(tmp_path, monkeypatch, url, repository):
     api_key = os.environ["TINKER_API_KEY"] if REAL else "fake-key"
     for name, value in {**TOKENS, "TINKER_API_KEY": api_key}.items():
         monkeypatch.setenv(name, value)
+    # The recipe's pipeline: the Dispatcher runs TTTD with it.
+    pipeline = {
+        "samples": {"config": {"groups_per_step": 1, "rollouts_per_group": 4}},
+        "jobs": {"config": {"job_samples": 4}},
+    }
     raw = {
-        "recipe": {"implementation": "recipes.tttd.recipe:TTTDRecipe"},
         # The serving executor of the component's SGLang stack. The engine, receiver and handler stay built in.
         "execution": {"rollout": SERVING_EXECUTOR},
-        "pipeline": {
-            "record2sample": {"config": {"groups_per_step": 1, "rollouts_per_group": 4}},
-            "sample2job": {"config": {"job_samples": 4}},
-        },
         "inference": {
             "model-path": MODEL,
             "backend": ENGINE,
             "num-gpus": 2,
-            "handler-factory": "reef.inference.sglang.chat:SGLangInferenceHandler",
+            "handler-factory": "reef.inference.engines.sglang.chat:SGLangInferenceHandler",
             "remote": {"url": url},
         },
         "training": {
@@ -286,20 +290,10 @@ def control_plane(tmp_path, monkeypatch, url, repository):
     }
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert [service["name"] for service in config["processes"]] == ["reef"]
-    component, inference = connect_training_objects(
-        service_config_from_mapping(config),
-        model_path=MODEL,
-        default_parameters={},
-        objectives=TTTDRecipe.objectives,
-    )
+    component, inference = connect_training_objects(service_config_from_mapping(config), model_path=MODEL)
     dispatcher = None
     try:
         dispatcher = Dispatcher(
-            TTTDRecipe(
-                pipeline_stages=PipelineSettings.from_setting(
-                    raw["pipeline"], spec=TTTDRecipe.pipeline_spec(), environ={}
-                ),
-            ),
             repository,
             live=LiveObjects(runtime=inference, training_component=component, training_facts=component.facts),
             local_artifact_dir=tmp_path / "staged",
@@ -307,6 +301,13 @@ def control_plane(tmp_path, monkeypatch, url, repository):
             # A file, as a deployment keeps it: a restarted control plane reads what the engines serve.
             coordination=open_coordination(
                 "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
+            ),
+            recipes=FixedRecipe(
+                TTTDRecipe(
+                    pipeline_stages=PipelineSettings.from_setting(
+                        pipeline, spec=TTTDRecipe.pipeline_spec(), environ={}
+                    ),
+                )
             ),
         )
         yield dispatcher, component, inference

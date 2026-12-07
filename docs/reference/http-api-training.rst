@@ -29,7 +29,14 @@ Queues a training request. A training commit uses it and stores ``training_reque
 
    ``samples`` : list
        Distinct IDs of samples of one kind for the job (``GET .../samples``). A stage that does not read requests
-       needs them. A request can train a sample again and ignores staleness.
+       needs them or ``sets``. A request can train a sample again and ignores staleness. The check reads no sample
+       content, so the recipe leaves out an upload that the samples class cannot render, as in an automatic job.
+
+   ``sets`` : list
+       Distinct trajectory sets for the job, each ``{name, scenario?}``: the trajectories of the scenario's owner in
+       the set ``name``, only the ones that ``scenario`` uses when it is given. Reef adds them to ``samples`` when it
+       stores the request, so a trajectory that joins the set later does not train. A retry of the request keeps the
+       samples of the first send.
 
    ``train_from`` : string
        The job's start; default the training start. Without it, jobs run one at a time and each checkpoint moves the
@@ -37,7 +44,8 @@ Queues a training request. A training commit uses it and stores ``training_reque
        allow (Tinker does). A waiting request blocks later ones.
 
    ``parameters`` : object
-       Weight recipes: job parameters over the recipe's, at most 16 KiB. Objects merge by key; other values
+       Weight recipes: job parameters over the recipe's, which are over the backend's own defaults, at most
+       16 KiB. Objects merge by key; other values
        replace. The backend checks them: `SlimeJobParameters <../../reef/train/slime_backend/parameters.py>`__ and
        `TinkerJobParameters <../../reef/train/tinker_backend/parameters.py>`__ list the keys, and ``GET
        .../contract`` gives the schema.
@@ -59,8 +67,8 @@ Queues a training request. A training commit uses it and stores ``training_reque
 
 - 400: an empty or long ``text``; no ``session`` or ``artifact_id``; a credential, an instruction override or a
   chat-template token in the text or ``requires`` (the error names the rule, not the text); missing ``samples``,
-  samples of two kinds, more than one job takes, or samples that do not train, such as eval tasks; an unknown
-  ``train_from``; ``parameters`` over 16 KiB; or no training backend.
+  samples of two kinds, more than one job takes, or samples that do not train, such as eval tasks; a set that holds
+  no trajectory, or a set named twice; an unknown ``train_from``; ``parameters`` over 16 KiB; or no training backend.
 - 404: an unknown scenario; a request never creates one.
 - 409: a known ``agent_record_id`` with other content.
 
@@ -97,6 +105,22 @@ Lists the scenario's jobs in the jobs queue, oldest first.
 ``sample_count``, ``sample_kind``, ``train_from_artifact_id``, ``request`` (``{id, text, parameters}``),
 ``checkpoints`` (``{step, path, content, metrics, changed_parts}`` by step), ``result`` (``{state, metrics}``),
 ``error``, ``created_at``, ``started_at`` and ``ended_at`` (ISO 8601 UTC), and ``experiment``, the tracker's run.
+
+``GET /reef/scenarios/{scenario}/requests``
+-------------------------------------------
+
+Lists the scenario's training requests (``POST /reef/train``) that the request queue keeps, oldest first. A request
+has no job until the trainer builds the job's data, so a client lists the requests to show a request that waits.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** no body.
+
+**Response:** 200 with ``{scenario, requests}`` and ``Cache-Control: no-store``. A request has ``id``, ``text``,
+``sample_count``, ``train_from``, ``created_at`` (ISO 8601 UTC), ``state`` and ``error``. ``state`` is ``queued``
+until a commit consumes the request; ``failed`` when its step failed or a person cancelled it, with ``error``
+(``cancelled by request`` for a cancel); else ``consumed``: the job whose ``request.id`` is the request's ID is in
+``GET .../jobs``. The queue keeps a consumed request for its retention time.
 
 ``POST /reef/scenarios/{scenario}/jobs/{job_id}/cancel``
 --------------------------------------------------------
@@ -172,7 +196,7 @@ component, train_count}``.
 ``GET /reef/scenarios/{scenario}/sample-processing``
 ----------------------------------------------------
 
-Lists the record-to-sample tasks of the samples service, newest first.
+Lists control's sample processing tasks, newest first: each one runs the recipe's samples class.
 
 **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 

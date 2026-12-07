@@ -1,32 +1,52 @@
 State Model: Records, Artifacts, and Operations
 ==============================================
 
-A scenario's state is its records, its artifacts and the commits that changed them. This page is for authors of
-storage or artifact backends and for debugging recovery; operators start with
-`recovery <../user-guide/operate.rst#restart-and-recovery>`__ and `backups <../user-guide/storage.rst#back-up-a-deployment>`__.
+This page explains what a scenario's state holds, in which order a commit changes it, and what recovery
+guarantees. It is for authors of storage or artifact backends, and for debugging recovery.
 
-How it works
-------------
+.. note::
 
-Records
-~~~~~~~
+   To run and recover a deployment, start with `Restart and recovery
+   <../user-guide/operate.rst#restart-and-recovery>`__ and `Back up a deployment
+   <../user-guide/production.rst#back-up-a-deployment>`__.
 
-Each trainer tracks the record IDs it consumed; consuming does not delete a record.
-Retention removes record bodies, and recovery cannot rebuild an evicted body.
+The parts of the state
+----------------------
 
-The snapshot chain
-~~~~~~~~~~~~~~~~~~
+A scenario's state is its records, its artifacts and the commits that changed them.
 
-An **artifact** is an immutable component output with an opaque ``artifact_id``. A **selection** maps components to
-artifacts. An **operation** records a change or a training outcome, skipped ones included; selecting an existing
-artifact adds an operation, not an artifact. Publishing to the repository does not change the active selection, and a
-snapshot's revision is not an artifact ID.
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Part
+     - What it is
+   * - Record
+     - One stored model call or report (`Record <../reference/glossary.rst#record>`__). Each trainer keeps the IDs
+       of the records it consumed. Consuming does not delete a record.
+   * - Artifact
+     - An immutable component output, with an opaque ``artifact_id``.
+   * - Selection
+     - A map from components to artifacts: which artifact each component uses.
+   * - Operation
+     - A change or a training outcome, skipped ones included. Selecting an existing artifact adds an operation, not
+       an artifact.
+   * - Commit
+     - One numbered entry in the scenario's commit history. It holds one operation, such as a training step, an
+       activation or an import.
+
+Two things are separate from the active selection:
+
+- Publishing to the repository does not change the active selection.
+- A snapshot's revision is not an artifact ID.
+
+Retention removes record bodies. Recovery cannot rebuild an evicted body.
 
 Commit ordering
-~~~~~~~~~~~~~~~
+---------------
 
-The scenario store's transaction is the commit point: it appends the commit and updates the samples' training counts
-together. A commit with a new artifact runs in this order:
+The transaction of the scenario store is the commit point. It appends the commit and updates the training counts of
+the samples together. A commit with a new artifact runs in this order:
 
 #. Publish the content and bind the artifact IDs.
 #. Append the commit, with the activation decision.
@@ -37,20 +57,22 @@ What you can rely on
 --------------------
 
 - Inference loads an artifact only after its commit is stored.
-- A failed pointer move does not undo the commit; later commits wait for the pointer.
-- Recovery reconciles history with the checkpoints, repairs repository pointers, and can adopt a checkpoint ahead of
-  history. Each trainer restores its state and consumed IDs, then rereads the retained records from the start,
-  skipping those IDs. The stored high-water mark is not a recovery cursor.
-- Training runs outside the transaction: a retried job reuses its result or reconciles its progress, and unsaved
+- A failed pointer move does not undo the commit. Later commits wait for the pointer.
+- Recovery reconciles the history with the checkpoints, repairs repository pointers, and can adopt a checkpoint
+  ahead of the history.
+- On recovery, each trainer restores its state and its consumed IDs. It then reads the retained records again from
+  the start, and skips those IDs. The stored high-water mark is not a recovery cursor.
+- Training runs outside the transaction. A retried job reuses its result or reconciles its progress. Unsaved
   optimizer work can run again (`checkpoint cadence <../user-guide/operate.rst#set-the-checkpoint-cadence>`__).
-- Prepare-and-commit cycles run one at a time, but external effects must still be idempotent or recoverable.
-  Expected commit numbers do not replace the single active control writer. Several trainers need durable history.
+- Prepare-and-commit cycles run one at a time. External effects must still be idempotent or recoverable.
+- Expected commit numbers do not replace the single active control writer. Several trainers need durable history.
 
-Reference
----------
+Where the contracts are
+-----------------------
 
-The docstrings state each contract: ``append_commit`` and ``recover`` in
-`ScenarioStore <../../reef/storage/scenario/store.py>`__, artifact binding and publication in
-`RepositoryBackend <../../reef/artifact/repository.py>`__, the commit steps in
-`ScenarioCommitter <../../reef/control/scenario/committer.py>`__, and retention in the
-`record store <../../reef/storage/scenario/records.py>`__.
+The docstrings state each contract:
+
+- ``append_commit`` and ``recover`` in `ScenarioStore <../../reef/storage/scenario/store.py>`__.
+- Artifact binding and publication in `RepositoryBackend <../../reef/artifact/repository.py>`__.
+- The commit steps in `ScenarioCommitter <../../reef/control/scenario/committer.py>`__.
+- Retention in the `record store <../../reef/storage/scenario/records.py>`__.

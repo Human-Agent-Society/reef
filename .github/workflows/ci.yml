@@ -76,8 +76,9 @@ jobs:
       - run: uv pip install --system --python python mypy aiohttp pyyaml huggingface_hub "harbor>=0.25,<0.26" "sqlalchemy>=2.0,<3" tomli-w
       - run: python -m mypy
 
+  # The suites start beside lint, not after it: lint takes about 1.5 minutes and fails rarely, so waiting for it
+  # delays every result more than it saves on the runs it fails. lint stays a required check of its own.
   select-tests:
-    needs: [lint]
     if: '!github.event.pull_request.draft'
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -125,6 +126,10 @@ jobs:
       REEF_TEST_POSTGRES_URL: ${{ matrix.suite == 'source' && 'postgresql://reef:reef_test@localhost:5432/reef_test' || '' }}
       REEF_REQUIRE_SANDBOX: ${{ matrix.suite == 'sandbox' && '1' || '0' }}
       COVERAGE_FILE: .coverage.${{ matrix.suite }}
+      # sys.monitoring measures line coverage with less overhead than the default trace function. On the source
+      # suite it took coverage's cost from 35 s to 5 s and counted the same statements. Python 3.12 has no branch
+      # coverage with this core; coverage.py raises an error if a branch setting asks for it.
+      COVERAGE_CORE: sysmon
     strategy:
       fail-fast: false
       matrix:
@@ -318,6 +323,24 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+      # The installed-wheel contracts repeat source-suite tests against the wheel. A pull request runs them when a
+      # change can make the wheel differ from the source tree (see the script); main pushes and manual runs always
+      # run them. Every other step of this job runs on every change.
+      - name: Select the installed-wheel contracts
+        id: wheel-suite
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # The contract steps run unless this step writes suite=skip, so a failure here cannot skip them.
+        run: |
+          set -o pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            if ! python .github/scripts/select_wheel_suite.py "$BASE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"; then
+              echo "::warning::The selection failed; running every installed-wheel contract."
+              echo "suite=full" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "suite=full" >> "$GITHUB_OUTPUT"
+          fi
       # Cache uv itself as well as packages; only a cold cache needs pip.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: uv-cache
@@ -416,7 +439,7 @@ jobs:
           source_root = Path(os.environ["GITHUB_WORKSPACE"])
           expected_backend_files = {
               str(path.relative_to(source_root))
-              for directory in ("reef/train/slime_backend", "reef/inference/sglang")
+              for directory in ("reef/train/slime_backend", "reef/inference/engines/sglang")
               for path in (source_root / directory).rglob("*")
               if path.suffix in {".cu", ".md", ".py"}
           }
@@ -428,14 +451,14 @@ jobs:
           assert {
               "reef/inference/interfaces.py", "reef/inference/registry.py", "reef/inference/serving.py",
               "reef/inference/http.py", "reef/inference/null.py", "reef/inference/remote/runtime.py",
-              "reef/train/component.py", "reef/train/jobs.py", "reef/train/local_jobs.py",
+              "reef/train/component.py", "reef/control/trainers/job_loop.py", "reef/train/local_jobs.py",
               "reef/train/slime_backend/component.py", "reef/execution/executor/base.py",
           } <= installed_files
           assert not any(path.startswith("reef/train/slime_backend/reef_adapters/sglang/") for path in installed_files)
           assert {
               entry.value for entry in reef.entry_points
               if entry.group == "sglang.srt.plugins" and entry.name == "reef"
-          } == {"reef.inference.sglang.plugin:install_sglang_plugin"}
+          } == {"reef.inference.engines.sglang.plugin:install_sglang_plugin"}
           inference = {
               canonicalize_name(requirement.name)
               for requirement in requirements
@@ -496,22 +519,27 @@ jobs:
       # The steps above checked the installation without extras. The E2B
       # contracts skip without the E2B SDK, so it is installed only now, at
       # the bounds of Reef's own e2b extra (pyproject.toml).
-      - run: uv pip install --system --python python pytest pytest-xdist==3.8.0 "psutil>=5.9" "harbor[e2b]>=0.25,<0.26" "e2b>=2.56" "connectrpc>=0.11.1,<0.14"
+      - if: steps.wheel-suite.outputs.suite != 'skip'
+        run: uv pip install --system --python python pytest pytest-xdist==3.8.0 "psutil>=5.9" "harbor[e2b]>=0.25,<0.26" "e2b>=2.56" "connectrpc>=0.11.1,<0.14"
       - name: Install the pinned ServeLearnBench bridge dependency
+        if: steps.wheel-suite.outputs.suite != 'skip'
         run: |
           uv pip install --system --python python -r recipes/ace/examples/servelearnbench/requirements.txt
           python -c "import servelearnbench"
       # A missing E2B SDK must fail here: pytest would skip the E2B contracts.
       - name: Require the E2B SDK
+        if: steps.wheel-suite.outputs.suite != 'skip'
         run: python -c "import connectrpc.errors, dockerfile_parse, e2b"
         working-directory: ${{ runner.temp }}
       # Exercise the repository cookbook as an external consumer of the
       # installed Reef wheel. Link recipes and test support without exposing
       # the source reef/ package on sys.path.
-      - run: |
+      - if: steps.wheel-suite.outputs.suite != 'skip'
+        run: |
           ln -s "$GITHUB_WORKSPACE/recipes" "$RUNNER_TEMP/recipes"
           ln -s "$GITHUB_WORKSPACE/tests" "$RUNNER_TEMP/tests"
       - name: Run installed-wheel contracts
+        if: steps.wheel-suite.outputs.suite != 'skip'
         run: |
           mapfile -t wheel_tests < "$GITHUB_WORKSPACE/tests/packaging/wheel-tests.txt"
           python -m pytest "${wheel_tests[@]/#/$GITHUB_WORKSPACE/}" \

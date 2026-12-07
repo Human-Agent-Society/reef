@@ -12,7 +12,18 @@ from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.train.component import SavedCheckpoint, TrainingJob
-from reef.train.job_queue import (
+from reef.train.service.messages import (
+    ArchiveCheckPayload,
+    ArtifactCheckPayload,
+    CheckPayload,
+    CheckResult,
+    JobCheckPayload,
+    JobPayload,
+    JobRequestSummary,
+    JobResult,
+    StoredCheckpoint,
+)
+from reef.train.service.worker import (
     CHECK_KIND_CONTRACT,
     CHECKS_CONTRACT,
     CHECKS_QUEUE,
@@ -24,17 +35,6 @@ from reef.train.job_queue import (
     check_kind,
     job_kind,
     listed_checkpoints,
-)
-from reef.train.messages import (
-    ArchiveCheckPayload,
-    ArtifactCheckPayload,
-    CheckPayload,
-    CheckResult,
-    JobCheckPayload,
-    JobPayload,
-    JobRequestSummary,
-    JobResult,
-    StoredCheckpoint,
 )
 
 

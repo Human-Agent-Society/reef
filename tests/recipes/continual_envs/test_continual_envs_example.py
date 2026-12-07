@@ -1,17 +1,17 @@
-"""The example deployment of the continual-environments recipe: it resolves, and its stages and generator start."""
+"""The example deployment of the continual-environments recipe: it resolves with its recipe file mounted, and its
+stages and generator start."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 import pytest
-import yaml
+from tests.support.config_helpers import mounted_deployment
 from tests.support.task_service_stubs import generator_state
 
 from recipes.beta.continual_envs import TrafficTaskGenerator
-from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
-from reef.recipe.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
+from reef.config.parsing import recipe_settings_from_mapping
+from reef.samples.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "recipes/beta/continual_envs/examples/terminalworld/serve.yaml"
 
@@ -29,11 +29,10 @@ def test_the_example_waits_for_whole_windows_of_traffic_and_builds_its_generator
     }
     for name, value in environ.items():
         monkeypatch.setenv(name, value)
-    resolved, _ = resolve_deployment_config(yaml.safe_load(EXAMPLE.read_text()), None, EXAMPLE)
-    stage = service_config_from_mapping(resolved).pipeline_settings["record2sample"]["config"]
-    settings = GeneratedTaskSettings.parse(
-        {**stage, "generator_url": "http://127.0.0.1:8910"}, plugin_class=GeneratedTaskSamples
-    )
+    stage = recipe_settings_from_mapping(mounted_deployment(EXAMPLE)).pipeline_settings["samples"]["config"]
+    # The generator process of the deployment's generator section, at its default host and port.
+    assert stage["generator-url"] == "http://127.0.0.1:8910"
+    settings = GeneratedTaskSettings.parse(stage, plugin_class=GeneratedTaskSamples)
     assert settings.source_records_per_round == settings.min_source_records_per_round == 64
     assert settings.source_tag == "source=traffic" and settings.pool_capacity > 0
     # The generation run ends inside the deadline of its generation, so a timeout cancels the run first.

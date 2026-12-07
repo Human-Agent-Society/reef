@@ -14,6 +14,8 @@ the commit's transaction. An ``eval`` task never trains: an evaluation runs it.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
 import tempfile
 from abc import ABC, abstractmethod
@@ -177,7 +179,7 @@ class SampleStore:
     ``state`` its training state.
 
     Purpose: ``ScenarioStorage.sample_store`` makes it for an open scenario. The listings and evaluations read it,
-    and ``reef.train.trainer_builder.build_trainers`` gives each trainer its ``TrainerSamples`` (``for_trainer``).
+    and ``reef.control.trainers.builder.build_trainers`` gives each trainer its ``TrainerSamples`` (``for_trainer``).
     """
 
     data: DataStore
@@ -259,6 +261,48 @@ class SampleStore:
                 uses.append(ItemUse(item.sequence, item, split))
         uses.sort(key=lambda use: use.sequence)
         return tuple(stored for batch in batched(uses, MAX_QUERY_LIMIT) for stored in self.stored(batch))
+
+    def listed(self, sample_ids: Sequence[str]) -> tuple[ListedSample, ...]:
+        """The samples of ``sample_ids`` that the scenario uses, without their content, one for each item, in the
+        order of their items, as ``read`` gives them. It reads ``MAX_QUERY_LIMIT`` at a time and no content, so a
+        request of tens of thousands of trajectories costs a query for each batch and holds no sample."""
+        uses: list[ItemUse] = []
+        for batch in batched(dict.fromkeys(sample_ids), MAX_QUERY_LIMIT):
+            splits = self.data.item_splits(self.owner, self.scenario, batch)
+            uses.extend(
+                ItemUse(item.sequence, item, "train" if "train" in splits[item.item_id] else "eval")
+                for item in self.data.read_many(self.owner, list(splits), content=False)
+                if item.kind in SAMPLE_KINDS
+            )
+        uses.sort(key=lambda use: use.sequence)
+        listed: list[ListedSample] = []
+        for chunk in batched(uses, MAX_QUERY_LIMIT):
+            counts = self.state.train_counts([use.item.item_id for use in chunk])
+            listed.extend(self.listed_sample(use, counts.get(use.item.item_id, {})) for use in chunk)
+        return tuple(listed)
+
+    def identity_digest(self, sample_ids: Sequence[str]) -> str:
+        """A SHA-256 over the identity of each item of ``sample_ids`` that the scenario uses, in the order of
+        ``read``: its ID, the digest of its content, the split of its use, and its metadata.
+
+        The call reads no content, so it costs a query for each batch and holds no sample. ``read`` gives equal
+        samples for two calls that give one digest, because it reads only these values and the content that the
+        content digest stands for. A caller can then reuse what it built from an earlier ``read``
+        (``reef.control.trainers.pipeline``).
+        """
+        identities: list[tuple[int, str]] = []
+        for batch in batched(dict.fromkeys(sample_ids), MAX_QUERY_LIMIT):
+            splits = self.data.item_splits(self.owner, self.scenario, batch)
+            for item in self.data.read_many(self.owner, list(splits), content=False):
+                split = "train" if "train" in splits[item.item_id] else "eval"
+                metadata = json.dumps(item.metadata, sort_keys=True, separators=(",", ":"), default=str)
+                identities.append((item.sequence, f"{item.item_id}\0{item.digest}\0{split}\0{metadata}"))
+        identities.sort()
+        digest = hashlib.sha256()
+        for _, identity in identities:
+            digest.update(identity.encode())
+            digest.update(b"\0\0")
+        return digest.hexdigest()
 
     def stored(self, uses: Sequence[ItemUse]) -> tuple[StoredSample, ...]:
         """The samples of the uses ``uses`` that are trajectories or tasks, with their train counts."""
@@ -347,6 +391,17 @@ class TrainerSamples:
 
     def read(self, sample_ids: Sequence[str]) -> tuple[StoredSample, ...]:
         return self.store.read(sample_ids)
+
+    def listed(self, sample_ids: Sequence[str]) -> tuple[ListedSample, ...]:
+        return self.store.listed(sample_ids)
+
+    def identity_digest(self, sample_ids: Sequence[str]) -> str:
+        return self.store.identity_digest(sample_ids)
+
+    @property
+    def data(self) -> DataStore:
+        """The deployment's data store, which keeps the job data directory of each training job."""
+        return self.store.data
 
     def imported_tasks(self, split: SplitName | None = None) -> tuple[StoredSample, ...]:
         return self.store.imported_tasks(split)

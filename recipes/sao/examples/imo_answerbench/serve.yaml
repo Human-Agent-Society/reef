@@ -3,7 +3,7 @@
 # SAO (Single-Rollout Asynchronous Optimization, arXiv:2607.07508) samples one
 # rollout per prompt with no comparison group, and trains on the global batch
 # size of them per optimizer step (the paper: 128). This smoke config sets
-# global_batch_size 1 and job_samples to match, so Reef submits a training job
+# global_batch_size 1 and recipe.yaml's job-samples to match, so Reef submits a training job
 # as soon as one rollout is scored. That is a different estimator from the
 # paper's, and it is only here so the loop is visible end to end on two GPUs. The value model
 # computes advantages in-backend via skip-observation GAE, so reef ships no
@@ -12,7 +12,7 @@
 # is the same as a critic-free run: one actor GPU and one serving GPU.
 #
 # Reduced-model smoke: 2 GPUs, Qwen2.5-1.5B-Instruct. Scale seq-length,
-# model, and GPU counts up for a real run; the objective settings below are the
+# model, and GPU counts up for a real run; the algorithm settings below are the
 # paper's reasoning-domain values and do not change with model size. Changing
 # the model family means updating the model-specific flags in training.options
 # (--padded-vocab-size, --add-qkv-bias, --normalization, ...) to match: Reef
@@ -20,7 +20,8 @@
 # models have no QKV bias, so pointing model_path at one while these flags
 # stay fails the HF-to-Megatron load.
 #
-# Started by run.sh; state under ./work.
+# Started by run.sh; state under ./work. run.sh then mounts recipe.yaml, the SAO recipe, on the drivers' scenario
+# (reef scenario mount sao-smoke recipe.yaml).
 
 reef:
   host: 127.0.0.1
@@ -35,16 +36,6 @@ inference:
   options:
     router-port: "30000"
   model-path: ~/models/Qwen2.5-1.5B-Instruct
-recipe:
-  implementation: recipes.sao.recipe:SAORecipe
-pipeline:
-  record2sample:
-    config:
-      max_artifact_lag: 18
-  sample2job:
-    config:
-      # The fewest samples of one job: one optimizer step of Slime's global batch.
-      job_samples: ${training.config.global_batch_size}
 training:
   backend: slime
   ready-timeout: 900
@@ -58,7 +49,7 @@ training:
     # filesystem before the stack boots (the critic doubles the training state).
     checkpoint_dir: work/checkpoints
     global_batch_size: 1               # smoke only; the paper trains 128 rollouts per optimizer step
-  # SAO objective as slime flags: --use-critic creates the value-model group;
+  # SAO algorithm as slime flags: --use-critic creates the value-model group;
   # the algorithm spec sets --custom-advantage-function-path (skip-observation
   # GAE) and --custom-pg-loss-function-path (hard-masked DIS calibration)
   # automatically. --eps-clip / --eps-clip-high are the mask's bounds.
@@ -97,15 +88,12 @@ training:
     optimizer: "adam"
     lr: "1e-6"
     lr-decay-style: "constant"
-    loss-type: "policy_loss"
     use-critic: true
     eps-clip: "0.3"
     eps-clip-high: "5.0"
     critic-steps-per-actor: "2"
     critic-lr: "5e-6"
     num-critic-only-steps: "10"
-    sao-length-adaptive-lambda: true
-    sao-lambda-alpha: "1.5"
     gamma: "1.0"
     lambd: "1.0"
     entropy-coef: "0.0"

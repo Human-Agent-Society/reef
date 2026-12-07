@@ -83,6 +83,10 @@ class ExecutionValidator(Plugin, ABC):
     def __call__(self, files: Mapping[str, str], executor: ProgramExecutor) -> None: ...
 
 
+class RenderError(ReefError):
+    """The tree cannot be rendered for this adapter. The shared render and an adapter's render steps raise it."""
+
+
 class AdapterRenderer(Plugin):
     """An adapter's own render steps, each given only the files of its concern.
 
@@ -256,6 +260,11 @@ INSTALL_KINDS = ("npm", "git", "uv")
 _INSTALL_PACKAGE_PATTERN = re.compile(r"^[@A-Za-z0-9._/-]+$")
 _INSTALL_VERSION_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 _INSTALL_REPOSITORY_PATTERN = re.compile(r"^https://[A-Za-z0-9._/-]+$")
+#: One more npm package of an npm install, as ``name@version``.
+_INSTALL_PACKAGE_SPEC_PATTERN = re.compile(r"^@?[A-Za-z0-9._/-]+@[A-Za-z0-9._-]+$")
+#: An npm install's command name, and the path of its file under the npm prefix once ``{cpu}`` is filled in.
+_INSTALL_COMMAND_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
+_INSTALL_COMMAND_PATH_PATTERN = re.compile(r"^[@A-Za-z0-9._-]+(?:/[@A-Za-z0-9._-]+)*$")
 
 
 @dataclass(frozen=True)
@@ -267,7 +276,13 @@ class InstallSpec:
     pinned ``version`` (what ``--version`` must report), and where the
     installed binary lands relative to the install prefix (``binary_path``).
     The ``git`` kind adds the ``repository`` to clone and the ``ref`` to
-    check out.
+    check out. The ``npm`` kind can add ``packages``, more npm packages as
+    ``name@version`` that the agent's npm bundle for a task container holds,
+    such as a tool that the agent runs. ``commands`` maps a command name to
+    a file under the bundle's npm prefix, where ``{cpu}`` is the container's
+    CPU as npm names it: the bundle links the command into its ``bin``, which
+    comes first on the agent's PATH (``reef.harness.harbor.agent_bundle``).
+    A package with ``bin`` entries of its own needs no ``commands``.
     """
 
     kind: str
@@ -276,6 +291,8 @@ class InstallSpec:
     binary_path: str
     repository: str = ""
     ref: str = ""
+    packages: tuple[str, ...] = ()
+    commands: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -388,7 +405,9 @@ class AdapterDescriptor:
     task_mcp: TaskMcpServers | None = None
     #: Config templates (``target`` and ``data``) that point this harness at a model endpoint,
     #: keyed by API dialect (``openai``, ``responses``, ``anthropic``): ``{base_url}``,
-    #: ``{api_key}`` and ``{model}`` substitute into string values. Reef appends
+    #: ``{api_key}``, ``{model}``, ``{context_window}``, ``{max_output_tokens}`` and ``{model_metadata}``
+    #: substitute into string keys and values, and a string that is one placeholder becomes its value
+    #: (``ModelBinding.config_overlays``). Reef appends
     #: the matching set when it runs evaluation runs, so the served tree
     #: never carries a provider binding.
     model_binding: Mapping[str, tuple[Mapping[str, Any], ...]] = field(default_factory=dict)
@@ -703,6 +722,25 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         ref = require_str(raw, "ref", f"{where} install")
         if not _INSTALL_VERSION_PATTERN.fullmatch(ref):
             raise DescriptorError(f"{where} install 'ref' {ref!r} must match {_INSTALL_VERSION_PATTERN.pattern}")
+    packages = raw.get("packages", [])
+    commands = raw.get("commands", {})
+    if (packages or commands) and kind != "npm":
+        raise DescriptorError(f"{where} install 'packages' and 'commands' are only for the npm kind")
+    if not isinstance(packages, list) or not all(
+        isinstance(spec, str) and _INSTALL_PACKAGE_SPEC_PATTERN.fullmatch(spec) for spec in packages
+    ):
+        raise DescriptorError(f"{where} install 'packages' must be a list of npm packages as name@version")
+    if not isinstance(commands, Mapping) or not all(
+        isinstance(name, str)
+        and isinstance(path, str)
+        and _INSTALL_COMMAND_PATTERN.fullmatch(name)
+        and _INSTALL_COMMAND_PATH_PATTERN.fullmatch(path.replace("{cpu}", "x64"))
+        and ".." not in path.split("/")
+        for name, path in commands.items()
+    ):
+        raise DescriptorError(
+            f"{where} install 'commands' must map command names to relative paths under the npm prefix"
+        )
     return InstallSpec(
         kind=kind,
         package=package,
@@ -710,6 +748,8 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         binary_path=require_str(raw, "binary_path", f"{where} install"),
         repository=repository,
         ref=ref,
+        packages=tuple(packages),
+        commands=dict(commands),
     )
 
 

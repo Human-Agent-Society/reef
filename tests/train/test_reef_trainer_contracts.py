@@ -6,11 +6,13 @@ from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent
 from tests.support.samples_service import make_samples
 from tests.support.threshold_pipeline import ThresholdJobData
 
+from reef.control.trainers.job_loop import JobLoop, JobLoopState
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.evaluation import UpdateCandidate
-from reef.train import JobData, PipelineContext, PreparedHarnessJob, Trainer, TrainingCommit, TrainingPipeline
+from reef.train import JobData, PipelineContext, PreparedHarnessJob, TrainingCommit
 from reef.train.component import SavedCheckpoint, TrainingComponent, TrainingJob
-from reef.train.jobs import JobLoop, JobLoopState
 
 
 class ExamplePipeline(TrainingPipeline):
@@ -20,7 +22,7 @@ class ExamplePipeline(TrainingPipeline):
 
     def __init__(self, context: PipelineContext, events: list[str]) -> None:
         # The stage gives the job size only: one report is one job.
-        super().__init__(context, sample2job=ThresholdJobData(context, None, 1))
+        super().__init__(context, jobs=ThresholdJobData(context, None, 1))
         self.events = events
         self.items: list[AgentRecord] = []
         self.pending: JobData | None = None
@@ -67,7 +69,7 @@ def test_training_pipeline_is_the_no_update_default() -> None:
     assert processor.ready(1) is False
     record = AgentRecord.create(scenario="math", request_type=RequestType.REPORT, payload={}, agent_record_id="r1")
     processor.push(record)
-    assert processor.record2sample.releasable_record_ids() == frozenset()
+    assert processor.stage.releasable_record_ids() == frozenset()
     # The default holds no units, so it never becomes ready and
     # build_job_data refuses on that ground — the same refusal every pipeline gives.
     with pytest.raises(RuntimeError, match="no job data ready"):
@@ -98,7 +100,7 @@ def test_prepared_step_enforces_its_single_outcome() -> None:
 def test_custom_pipelines_default_to_releasing_no_records() -> None:
     processor = ExamplePipeline(PipelineContext("math"), [])
 
-    assert processor.record2sample.releasable_record_ids() == frozenset()
+    assert processor.stage.releasable_record_ids() == frozenset()
 
 
 @pytest.mark.unit

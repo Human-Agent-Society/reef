@@ -5,12 +5,17 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import defaultdict
 
 from reef.artifact.repository import RepositoryBackendFactory
+from reef.control.scenario.access import ScenarioAccess
 from reef.control.workers.scenario_deletes import DeletedScenarioCleanup
+from reef.core.errors import ScenarioNotFoundError
+from reef.evaluation.service.messages import EVALUATION_ROLLOUT_KIND, TASK_TEMPLATE_KIND, item_position
+from reef.evaluation.service.worker import EVALUATIONS_QUEUE
 from reef.execution.workers import ServiceWorker
 from reef.storage.coordination.work_queue import WorkQueue
-from reef.train.job_queue import JOBS_QUEUE, discard_ended_content
+from reef.train.service.worker import JOBS_QUEUE, discard_ended_content
 
 logger = logging.getLogger(__name__)
 
@@ -27,9 +32,12 @@ class EndedWorkSweeper(ServiceWorker):
     ``interval_seconds`` are positive. A failed sweep is logged, and the next one runs after ``interval_seconds``,
     or at once after ``wake``. A sweep first cleans up the deleted scenarios (``DeletedScenarioCleanup.clean_up``),
     so their jobs end and their content goes before the rest of the sweep. Before a sweep deletes the items, it discards the stored content of the checkpoints
-    of the training jobs among them (``reef.train.job_queue.discard_ended_content``), so the artifact store keeps
+    of the training jobs among them (``reef.train.service.worker.discard_ended_content``), so the artifact store keeps
     no checkpoint that no commit took for longer than its job's item. A job item whose content could not be
     discarded stays for the next sweep, for at most one more retention time: then the sweep gives the content up.
+    The rollout and template items of an evaluation stay while the evaluation has not ended, and for
+    ``retention_seconds`` after its end, as ``scenarios`` reads the evaluations; without ``scenarios``, they get no
+    such hold. A settle of a running evaluation reads its items, so a deleted one would run again.
     After the items, the sweep frees the storage that discarded content still holds
     (``RepositoryBackendFactory.reclaim_discarded``): a discard only deletes the content's name, so its files stay
     until the next sweep.
@@ -47,6 +55,7 @@ class EndedWorkSweeper(ServiceWorker):
         retention_seconds: float,
         interval_seconds: float = SWEEP_INTERVAL_SECONDS,
         deletions: DeletedScenarioCleanup | None = None,
+        scenarios: ScenarioAccess | None = None,
     ) -> None:
         if retention_seconds <= 0 or interval_seconds <= 0:
             raise ValueError("retention_seconds and interval_seconds are positive")
@@ -55,6 +64,7 @@ class EndedWorkSweeper(ServiceWorker):
         self.retention_seconds = retention_seconds
         self.interval_seconds = interval_seconds
         self.deletions = deletions
+        self.scenarios = scenarios
         self.stopped = threading.Event()
         #: Set by ``wake`` and ``stop``: the thread sweeps at once, or ends.
         self.woken = threading.Event()
@@ -109,7 +119,8 @@ class EndedWorkSweeper(ServiceWorker):
                 ended_before=ended_before,
                 give_up_before=ended_before - self.retention_seconds,
             )
-            deleted = self.queue.delete_final(finished_before=ended_before, keep={JOBS_QUEUE: kept})
+            keep = {JOBS_QUEUE: kept, EVALUATIONS_QUEUE: self.kept_evaluation_items(ended_before)}
+            deleted = self.queue.delete_final(finished_before=ended_before, keep=keep)
         except Exception:
             logger.exception("could not delete the ended work items")
             deleted = 0
@@ -118,6 +129,49 @@ class EndedWorkSweeper(ServiceWorker):
         except Exception:
             logger.exception("could not free the storage of discarded content")
         return deleted
+
+    def kept_evaluation_items(self, ended_before: float) -> list[str]:
+        """The IDs of the rollout and template items that must stay: those of each evaluation that has an item that
+        ended before ``ended_before`` and that is queued or running, or that ended at or after ``ended_before``.
+
+        The items of an evaluation that its scenario no longer holds, or of a deleted scenario, go. An evaluation
+        whose scenario cannot be read keeps its items for the next sweep."""
+        if self.scenarios is None:
+            return []
+        # The items of each evaluation, by scenario, and the evaluations that have an item to delete.
+        evaluation_items: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+        expired: set[tuple[str, str]] = set()
+        for item in self.queue.items(EVALUATIONS_QUEUE, payload=False):
+            if item.kind not in (EVALUATION_ROLLOUT_KIND, TASK_TEMPLATE_KIND):
+                continue
+            evaluation_id = item_position(item.id)[0]
+            evaluation_items[item.scenario][evaluation_id].append(item.id)
+            if item.final and item.ended_at is not None and item.ended_at < ended_before:
+                expired.add((item.scenario, evaluation_id))
+        kept: list[str] = []
+        for scenario, items_by_evaluation in evaluation_items.items():
+            evaluation_ids = [
+                evaluation_id for evaluation_id in items_by_evaluation if (scenario, evaluation_id) in expired
+            ]
+            if not evaluation_ids:
+                continue
+            try:
+                with self.scenarios.locked(scenario, wait_for_newest_commit=False) as current:
+                    stored = [current.store.evaluations.read(evaluation_id) for evaluation_id in evaluation_ids]
+            except ScenarioNotFoundError:
+                continue
+            except Exception:
+                logger.exception("could not read the evaluations of %s; their work items stay", scenario)
+                kept.extend(
+                    item_id for evaluation_id in evaluation_ids for item_id in items_by_evaluation[evaluation_id]
+                )
+                continue
+            for evaluation in stored:
+                if evaluation is not None and (
+                    evaluation.finished_at is None or evaluation.finished_at >= ended_before
+                ):
+                    kept.extend(items_by_evaluation[evaluation.evaluation_id])
+        return kept
 
 
 __all__ = ["SWEEP_INTERVAL_SECONDS", "EndedWorkSweeper"]

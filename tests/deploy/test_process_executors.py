@@ -2,21 +2,22 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import sys
 import time
 from types import SimpleNamespace
 
 import pytest
 import yaml
+from tests.support.polling import written_pid
 
-from reef.deploy.config_utils import DeployConfigError
+from reef.config.loading import DeployConfigError
 from reef.deploy.execution import process_executor_config, validate_processes
 from reef.deploy.orchestrator import _Stack
 from reef.deploy.process import ProcessWorker, RayProcessWorker
 from reef.execution.executor import ExecutorLaunch
 from reef.execution.executor.config import executor_settings, role_executor_settings
 from reef.execution.executor.uniproc import UniProcExecutor
+from reef.execution.listener import bind_listener
 
 
 class RecordingExecutor(UniProcExecutor):
@@ -27,26 +28,21 @@ class RecordingExecutor(UniProcExecutor):
         super()._init_executor()
 
 
-def _port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def _server(port, **extra):
-    return {
-        "name": "prm",
-        "command": [sys.executable, "-m", "http.server", str(port), "--bind", "0.0.0.0"],
-        "endpoint": f"http://{{host}}:{port}",
-        "ready": f"curl -sf http://127.0.0.1:{port}/",
-        "ready_timeout": 15,
-        **extra,
-    }
+#: An HTTP server on the listening socket that the process inherits (``reef.execution.listener``).
+INHERITED_HTTP_SERVER = """
+import http.server, os, socket
+server = http.server.HTTPServer(("", 0), http.server.SimpleHTTPRequestHandler, bind_and_activate=False)
+server.socket.close()
+server.socket = socket.socket(fileno=int(os.environ["REEF_LISTENER_FD"]))
+server.serve_forever()
+"""
 
 
 def test_all_services_use_the_selected_executor_and_discover_endpoints(tmp_path):
     RecordingExecutor.created.clear()
-    port = _port()
+    # The stack passes this bound listener to the server process, so no other process can take its port.
+    listener = bind_listener("0.0.0.0", 0)
+    port = listener.getsockname()[1]
     config = {
         "executors": {"testing": {"backend": f"{__name__}:RecordingExecutor"}},
         "execution": {"services": "testing"},
@@ -57,17 +53,30 @@ def test_all_services_use_the_selected_executor_and_discover_endpoints(tmp_path)
                 "command": [sys.executable, "-c", "import time; time.sleep(120)"],
                 "depends_on": ["prm"],
             },
-            _server(port),
+            {
+                "name": "prm",
+                "command": [sys.executable, "-c", INHERITED_HTTP_SERVER],
+                "endpoint": f"http://{{host}}:{port}",
+                "ready": f"curl -sf http://127.0.0.1:{port}/",
+                "ready_timeout": 15,
+            },
         ],
     }
-    stack = _Stack(config, validate_processes(config, "test.yaml"), tmp_path, 20, tmp_path / "input.yaml")
+    stack = _Stack(
+        config,
+        validate_processes(config, "test.yaml"),
+        tmp_path,
+        20,
+        tmp_path / "input.yaml",
+        listeners={"prm": listener},
+    )
     try:
         stack.start()
         assert len(RecordingExecutor.created) == 2
         assert stack.config["endpoints"]["prm"] == f"http://127.0.0.1:{port}"
         child_config = yaml.safe_load((tmp_path / "reef" / "runtime.yaml").read_text())
         assert child_config["endpoints"]["prm"] == f"http://127.0.0.1:{port}"
-        from reef.deploy.config_utils import interpolate_config
+        from reef.config.loading import interpolate_config
 
         assert interpolate_config(child_config, child_config["reef"]["prm_url"]) == f"http://127.0.0.1:{port}"
         assert stack._is_alive("prm") and stack._is_alive("reef")
@@ -144,6 +153,20 @@ def test_ray_placement_is_carried_by_worker_options(tmp_path):
     assert selected.launch_timeout_s == 30
 
 
+def test_a_listener_passes_only_to_a_process_in_this_process_executor(tmp_path):
+    # A descriptor cannot reach a process that a Ray worker starts on its own node.
+    config = {"executors": {"gpu": {"backend": "ray"}}}
+    service = {"name": "prm", "command": "serve", "executor": "gpu"}
+    with bind_listener("127.0.0.1", 0) as listener:
+        with pytest.raises(ValueError, match="must run on uni execution"):
+            process_executor_config(config, service, tmp_path, 30, tmp_path / "config.yaml", listener=listener)
+        local = process_executor_config(
+            {}, {"name": "prm", "command": "serve"}, tmp_path, 30, tmp_path / "config.yaml", listener=listener
+        )
+        assert local.workers[0].worker_cls is ProcessWorker
+        assert local.workers[0].kwargs["listeners"] == {"prm": listener}
+
+
 def test_named_role_selectors_share_one_configuration_contract():
     config = {
         "executors": {"custom": {"backend": "my_package:Executor", "options": {"queue": "gpu"}}},
@@ -172,7 +195,7 @@ def test_slime_component_honors_the_training_role_and_explicit_flag_precedence(c
 
 
 def test_nested_endpoint_interpolation_supports_service_names_with_hyphens():
-    from reef.deploy.config_utils import interpolate_config
+    from reef.config.loading import interpolate_config
 
     config = {"reef": {"prm_url": "${endpoints.prm-sglang}"}, "endpoints": {"prm-sglang": "http://node:23001"}}
     assert interpolate_config(config, "--url=${reef.prm_url}") == "--url=http://node:23001"
@@ -216,12 +239,9 @@ def test_remote_service_dies_when_its_owner_lease_closes(tmp_path, ignores_term)
     worker = RayProcessWorker({}, [{"name": "prm", "command": command}], tmp_path, 10, tmp_path / "config.yaml")
     try:
         worker.start()
-        deadline = time.monotonic() + 10
-        while not pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert pid_file.exists()
-        child_pid = int(pid_file.read_text())
+        child_pid = written_pid(pid_file)
         os.close(worker._leases.pop())
+        deadline = time.monotonic() + 10
         while worker.status()["prm"] is None and time.monotonic() < deadline:
             time.sleep(0.05)
         assert worker.status()["prm"] is not None

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from aiohttp import web
 
-from reef.api.inference_service import InferenceReplica, add_inference_routes
+from reef.api.inference.service import InferenceReplica, add_inference_routes
 from reef.api.request_handling import RequestHandling
 from reef.api.routes.artifact_imports import register_artifact_import_routes
 from reef.api.routes.data import register_data_routes
@@ -23,6 +23,7 @@ from reef.api.routes.system import register_system_routes
 from reef.api.routes.tasks import register_task_routes
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
+from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.harness_imports import DirectImports
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 
@@ -33,12 +34,14 @@ def register_routes(
     request_handling: RequestHandling,
     replica: InferenceReplica | None,
     evaluations: ArtifactEvaluations,
+    evaluation_reads: EvaluationReads,
     imports: ArtifactImports,
     max_task_archive_bytes: int = DEFAULT_MAX_TASK_ARCHIVE_BYTES,
 ) -> None:
     """The routes of control's app, and the routes of the inference and data services when its process runs them.
 
     ``replica`` answers the model routes; it is None when the process does not run the inference service.
+    ``evaluations`` answers the evaluation writes and ``evaluation_reads`` the evaluation reads.
     ``max_task_archive_bytes`` is ``data.max_task_archive_bytes`` (``register_data_routes``).
     """
     if replica is not None:
@@ -56,7 +59,7 @@ def register_routes(
     register_sample_reads(app, request_handling=request_handling)
     register_next_job_route(app, request_handling=request_handling)
     register_artifact_import_routes(app, request_handling=request_handling, imports=imports)
-    register_evaluation_reads(app, evaluations=evaluations)
+    register_evaluation_reads(app, evaluation_reads=evaluation_reads)
     register_evaluation_writes(app, evaluations=evaluations)
 
 
@@ -64,7 +67,7 @@ def register_data_service_routes(
     app: web.Application,
     *,
     request_handling: RequestHandling,
-    evaluations: ArtifactEvaluations,
+    evaluation_reads: EvaluationReads,
     max_task_archive_bytes: int = DEFAULT_MAX_TASK_ARCHIVE_BYTES,
 ) -> None:
     """The routes of the data service's app: the data routes and the reads of what each scenario stores.
@@ -76,7 +79,7 @@ def register_data_service_routes(
     register_scenario_reads(app, request_handling=request_handling)
     register_task_routes(app, request_handling=request_handling)
     register_sample_reads(app, request_handling=request_handling)
-    register_evaluation_reads(app, evaluations=evaluations)
+    register_evaluation_reads(app, evaluation_reads=evaluation_reads)
 
 
 __all__ = ["register_data_service_routes", "register_routes"]

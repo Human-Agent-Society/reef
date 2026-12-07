@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import math
 import re
@@ -12,7 +13,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,62 +22,82 @@ from unittest.mock import Mock
 
 import pytest
 from reef_client.serve import CapturedTurn
+from sqlalchemy.exc import OperationalError
 from tests.support.polling import wait_until
+from tests.support.provider_streams import STREAMS, folded
 
 from reef.artifact.artifact import Artifact
+from reef.control.candidates import ScenarioCandidates
 from reef.core.errors import ReefError, UpstreamLimit
 from reef.core.evaluation import FAILED, EvaluationCall, EvaluationTrajectory, PolicyModel, RolloutScore
 from reef.core.messages import MessageError
 from reef.core.served_models import ServedArtifact
 from reef.core.snapshot import SnapshotRef
-from reef.evaluation import artifact_endpoint, rollout_worker
-from reef.evaluation.artifact_endpoint import CandidateArtifacts
-from reef.evaluation.rollout_worker import (
-    AGENT_CALLS_METADATA,
-    AGENT_TIMEOUT_ENV,
-    EVALUATION_ROLLOUT_KIND,
-    EVALUATIONS_CONTRACT,
-    EVALUATIONS_QUEUE,
-    PREPARED_DIGEST_RESULT,
-    PREPARED_IMAGES_RESULT,
-    TASK_TEMPLATE_KIND,
-    TASK_TEMPLATE_KIND_CONTRACT,
-    TREE_AGENT_TIMEOUT_S,
-    CandidateEndpoint,
-    CandidateEndpoints,
-    EvaluationRollout,
-    EvaluationRolloutWorker,
-    LocalCandidateEndpoints,
+from reef.evaluation.service import artifact_endpoint
+from reef.evaluation.service import calls as service_calls
+from reef.evaluation.service.artifact_endpoint import CandidateArtifacts
+from reef.evaluation.service.calls import (
     ModelCallRefusal,
     PendingCalls,
     RolloutCalls,
-    RolloutResult,
-    TaskTemplateResult,
-    TaskTemplateWorker,
-    TreeHarness,
-    agent_calls_kept,
-    agent_timeout_seconds,
-    check_finish_timeout,
     evaluation_call,
-    item_position,
     reply_summary,
-    rollout_item_id,
-    rollout_of,
-    run_while_held,
-    template_item_id,
     verifier_output,
 )
-from reef.evaluation.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
-from reef.evaluation.trials import EvaluationTrial, TrialObserver
+from reef.evaluation.service.endpoints import CandidateEndpoint, CandidateEndpoints, LocalCandidateEndpoints
+from reef.evaluation.service.harnesses import (
+    AGENT_TIMEOUT_ENV,
+    AGENT_TIMEOUT_MULTIPLIER_ENV,
+    TREE_AGENT_TIMEOUT_S,
+    TreeHarness,
+    agent_timeout_multiplier,
+    agent_timeout_seconds,
+)
+from reef.evaluation.service.messages import (
+    EVALUATION_ROLLOUT_KIND,
+    PREPARED_DIGEST_RESULT,
+    PREPARED_IMAGES_RESULT,
+    TASK_TEMPLATE_KIND,
+    EvaluationRollout,
+    RolloutResult,
+    TaskTemplateResult,
+    item_position,
+    rollout_item_id,
+    template_item_id,
+)
+from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
+from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
+from reef.evaluation.service.worker import (
+    AGENT_CALLS_METADATA,
+    CAPACITY_WAIT_ERROR,
+    EVALUATIONS_CONTRACT,
+    EVALUATIONS_QUEUE,
+    RETRY_WAIT_METADATA,
+    TASK_TEMPLATE_KIND_CONTRACT,
+    EvaluationRolloutWorker,
+    TaskTemplateWorker,
+    agent_calls_kept,
+    check_finish_timeout,
+    rollout_of,
+    run_while_held,
+)
 from reef.execution.sandbox.agentenv.build import AgentEnvBuildError
 from reef.execution.sandbox.task_environment import environment_config
-from reef.execution.workers import ItemFailedError, ServiceWorkers, WorkerStoppedError
+from reef.execution.workers import ItemDeferredError, ItemFailedError, ServiceWorkers, WorkerStoppedError
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkLeaseLostError, WorkQueue
-from reef.storage.sql.coordination import SQLiteCoordinationDatabase, SQLWorkQueue, memory_coordination
+from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue, memory_coordination
+
+
+def candidate_artifacts() -> Mock:
+    """A mock candidate provider whose ``hold_task`` holds nothing, as the default of ``CandidateArtifacts``."""
+    artifacts = Mock(spec=CandidateArtifacts)
+    artifacts.hold_task.side_effect = lambda path: nullcontext()
+    return artifacts
 
 
 def rollout(repeat: int = 0) -> EvaluationRollout:
@@ -96,7 +117,7 @@ def rollout(repeat: int = 0) -> EvaluationRollout:
 
 
 def test_each_rollout_opens_its_candidate_with_its_own_session_key(monkeypatch) -> None:
-    from reef.evaluation import rollout_worker
+    from reef.evaluation.service import endpoints as service_endpoints
 
     opened = []
 
@@ -111,8 +132,8 @@ def test_each_rollout_opens_its_candidate_with_its_own_session_key(monkeypatch) 
         def __exit__(self, *exc: object) -> None:
             return None
 
-    monkeypatch.setattr(rollout_worker, "ArtifactEndpoint", RecordedEndpoint)
-    artifacts = Mock(spec=CandidateArtifacts)
+    monkeypatch.setattr(service_endpoints, "ArtifactEndpoint", RecordedEndpoint)
+    artifacts = candidate_artifacts()
     artifacts.candidate.return_value = (Mock(), Mock())
     endpoints = LocalCandidateEndpoints(artifacts)
     for value in (rollout(0), rollout(1), rollout(0)):
@@ -120,6 +141,43 @@ def test_each_rollout_opens_its_candidate_with_its_own_session_key(monkeypatch) 
             pass
     # The repeats of one task are other conversations; an attempt again of one rollout is the same one.
     assert opened == ["evaluation:e1:2:0", "evaluation:e1:2:1", "evaluation:e1:2:0"]
+
+
+def test_the_default_endpoints_hold_the_task_directory_in_its_task_file_store(tmp_path) -> None:
+    artifacts = candidate_artifacts()
+    task = tmp_path / "add"
+    artifacts.candidate_task_version.return_value = (task, None)
+    events = []
+
+    @contextmanager
+    def hold(path):
+        events.append(("hold", path))
+        yield
+        events.append(("release", path))
+
+    artifacts.hold_task.side_effect = hold
+    endpoints = LocalCandidateEndpoints(artifacts)
+    with endpoints.held_task_version(rollout()) as (path, digest):
+        events.append(("trial", path))
+    assert (digest, events) == (None, [("hold", task), ("trial", task), ("release", task)])
+    # A task file store that has no room for the files makes the rollout wait, not fail.
+    artifacts.candidate_task_version.side_effect = OSError(errno.ENOSPC, "the task cache needs 10 more bytes")
+    with pytest.raises(ItemDeferredError, match="waiting for task file space"), endpoints.held_task_version(rollout()):
+        pass
+    artifacts.candidate_task_version.side_effect = OSError(errno.EIO, "the disk failed")
+    with pytest.raises(OSError, match="the disk failed"), endpoints.held_task_version(rollout()):
+        pass
+
+
+def test_the_scenario_candidates_hold_a_task_directory_in_the_deployments_task_file_store(tmp_path) -> None:
+    store = Mock()
+    candidates = Mock(data_store=Mock(task_files=store))
+    assert ScenarioCandidates.hold_task(candidates, tmp_path) is store.hold.return_value
+    store.hold.assert_called_once_with(tmp_path)
+    with ScenarioCandidates.hold_task(Mock(data_store=None), tmp_path):
+        pass
+    with LocalTaskFileStore(tmp_path / "files").hold(tmp_path):
+        pass
 
 
 class ServedWorker(EvaluationRolloutWorker):
@@ -139,6 +197,9 @@ class UnreachableEndpoints(CandidateEndpoints):
 
     def task_directory(self, rollout: EvaluationRollout) -> Path:
         return Path("/tasks") / rollout.task_name
+
+    def task_version(self, rollout: EvaluationRollout) -> tuple[Path, str | None]:
+        return self.task_directory(rollout), rollout.task_digest
 
     @contextmanager
     def open(self, rollout: EvaluationRollout, served: ServedArtifact | None) -> Iterator[CandidateEndpoint]:
@@ -228,6 +289,47 @@ def test_the_trial_observer_reads_a_failed_trial_and_its_failure_changes_nothing
     assert (failed in caplog.text) == failing
 
 
+class HeldTaskEndpoints(OpenEndpoints):
+    """``OpenEndpoints`` whose ``held_task_version`` records whether its block is open (``holding``)."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.holding = False
+
+    @contextmanager
+    def held_task_version(self, rollout: EvaluationRollout) -> Iterator[tuple[Path, str | None]]:
+        self.holding = True
+        try:
+            yield self.task_version(rollout)
+        finally:
+            self.holding = False
+
+
+class HoldCheckingLab(NoSandboxLab):
+    """A ``NoSandboxLab`` that records, at the end of each trial, whether ``endpoints`` hold the task directory."""
+
+    def __init__(self, root: Path, endpoints: HeldTaskEndpoints) -> None:
+        super().__init__(root)
+        self.endpoints = endpoints
+        self.held_at_end: list[bool] = []
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        row = await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+        self.held_at_end.append(self.endpoints.holding)
+        return row
+
+
+def test_the_endpoints_hold_the_task_directory_until_the_trial_ends(tmp_path):
+    endpoints = HeldTaskEndpoints(tmp_path / "tasks")
+    lab = HoldCheckingLab(tmp_path / "trials", endpoints)
+    worker = ServedWorker(memory_coordination().work_queue, endpoints, worker_id="w", lab=lab)
+    with pytest.raises(ReefError, match="the rollout reached no model"):
+        worker.score(rollout(), threading.Event(), 1)
+    # The verifier is the last step of a trial, so the hold covers it; the hold ends with the rollout.
+    assert lab.held_at_end == [True]
+    assert not endpoints.holding
+
+
 class SandboxErrorLab(NoSandboxLab):
     """A lab whose trial of a task in ``tasks`` (of every task when it is None) ends as Harbor records an error of the
     class ``exception_type`` that ended the trial, with the error ``error``. A trial of another task ends as
@@ -261,7 +363,9 @@ def test_a_rollout_whose_sandbox_found_no_capacity_waits_and_its_worker_runs_oth
     taken_at = time.time()
     assert worker.run_once()
     waiting = queue.read(EVALUATIONS_QUEUE, large.item_id())
-    assert (waiting.state, waiting.error) == ("queued", "waiting for sandbox capacity: no node has 12 vCPUs free")
+    # It waits outside the queue: final, marked to run again, and available at the end of its wait.
+    assert (waiting.state, waiting.error) == ("failed", CAPACITY_WAIT_ERROR)
+    assert waiting.metadata[RETRY_WAIT_METADATA] is True
     assert waiting.available_at >= taken_at + worker.first_deferral_seconds
     assert waiting.deferred_attempt_count == waiting.stopped_attempt_count == waiting.attempt_count == 1
     # The same worker starts the small rollout at once: only the refused rollout waits.
@@ -272,13 +376,29 @@ def test_a_rollout_whose_sandbox_found_no_capacity_waits_and_its_worker_runs_oth
 
 
 @pytest.mark.unit
+def test_a_rollout_that_its_worker_lost_is_not_parked(tmp_path):
+    queue = memory_coordination().work_queue
+    value = rollout()
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
+    lab = SandboxErrorLab(tmp_path / "t", "SandboxCapacityError", "full", frozenset({"none"}))
+    worker = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab)
+    held = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+    # A cancel ends the rollout while its worker parks it: the rollout stays cancelled, with no mark.
+    queue.cancel(EVALUATIONS_QUEUE, held.id, "cancelled by request")
+    worker.defer(held, "waiting for sandbox capacity: full")
+    cancelled = queue.read(EVALUATIONS_QUEUE, held.id)
+    assert (cancelled.state, cancelled.error) == ("failed", "cancelled by request")
+    assert not cancelled.metadata.get(RETRY_WAIT_METADATA)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("exception_type", "state", "error", "given_back"),
     [
         # A refusal for want of capacity at a sandbox's start, in Reef's names: E2B's and Modal's, and AgentENV
         # Compose's. The rollout waits, and the attempt does not count.
-        ("SandboxCapacityError", "queued", "waiting for sandbox capacity: {reason}", 1),
-        ("TransientStartError", "queued", "waiting for sandbox capacity: {reason}", 1),
+        ("SandboxCapacityError", "failed", CAPACITY_WAIT_ERROR, 1),
+        ("TransientStartError", "failed", CAPACITY_WAIT_ERROR, 1),
         # A sandbox request that the service refused as invalid: the rollout fails at once, with the reason.
         ("SandboxRequestError", "failed", "the sandbox service refused the sandbox: {reason}", 0),
         # Modal's own error, which comes from after the sandbox's creation, such as from a command of the agent: an
@@ -320,7 +440,7 @@ class AnsweringEndpoints(OpenEndpoints):
             """One request handler, constructed by this endpoint's server with only ``BaseHTTPRequestHandler`` state.
 
             ``do_POST`` accepts a body with a nonnegative integer ``Content-Length``, or an empty body without that header.
-            It reads that many bytes and returns HTTP 200 with JSON body ``{"choices": []}``.
+            It reads that many bytes and returns HTTP 200 with the JSON body of ``ANSWER``.
             The response has ``Content-Type: application/json`` and the body's byte length as ``Content-Length``.
             Invalid length conversion and I/O errors propagate. ``log_message`` ignores its arguments and writes nothing.
             Other request handling follows ``BaseHTTPRequestHandler``.
@@ -328,7 +448,7 @@ class AnsweringEndpoints(OpenEndpoints):
 
             def do_POST(self) -> None:
                 self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                body = b'{"choices": []}'
+                body = json.dumps(ANSWER[1]).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -388,7 +508,68 @@ def test_a_rollout_that_called_the_model_and_failed_finishes_with_its_reason(tmp
         "score": FAILED,
         "rewards": None,
         "error": "VerifierTimeoutError: the verifier ran past 600 s",
+        "trial_exception": None,
+        "truncated_calls": 0,
     }
+
+
+class TimedOutThenScoredLab(CalledThenFailedLab):
+    """A lab whose agent calls the model and runs out of the task's time, and whose verifier then scores what the agent
+    left: Harbor records ``AgentTimeoutError`` in the trial's ``result.json`` under ``root``, with a reward of 0.25."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+        trial = self.root / key
+        trial.mkdir(parents=True)
+        error = "AgentTimeoutError: the agent ran past 900 s"
+        result = {"exception_info": {"exception_type": "AgentTimeoutError", "exception_message": error}}
+        (trial / "result.json").write_text(json.dumps(result))
+        return RolloutRow(rewards={"reward": 0.25}, error=error, trial_uri=trial.as_uri())
+
+
+@pytest.mark.unit
+def test_a_scored_rollout_whose_agent_ran_out_of_time_keeps_the_class_of_the_error(tmp_path):
+    queue = memory_coordination().work_queue
+    value = replace(rollout(), agent={"name": "x", "kwargs": {"api_base": "{base_url}/v1"}})
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
+    lab = TimedOutThenScoredLab(tmp_path / "trials")
+    worker = ServedWorker(queue, AnsweringEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab)
+    assert worker.run_once() is True
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    # The score stands, and the result says that the time limit cut the rollout short.
+    assert (item.state, item.error) == ("finished", None)
+    assert item.result == {
+        "score": 0.25,
+        "rewards": {"reward": 0.25},
+        "error": None,
+        "trial_exception": "AgentTimeoutError",
+        "truncated_calls": 0,
+    }
+
+
+@pytest.mark.unit
+def test_the_calls_of_a_rollout_count_the_replies_that_the_token_limit_cut_short(tmp_path):
+    calls = RolloutCalls(OpenEndpoints(tmp_path), rollout(), 1, PendingCalls())
+    try:
+        for path, status, response in (
+            ("/v1/chat/completions", 200, {"choices": [{"finish_reason": "length"}]}),
+            ("/v1/chat/completions", 200, {"choices": [{"finish_reason": "stop"}]}),
+            ("/v1/responses", 200, {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}),
+            ("/v1/messages", 200, {"stop_reason": "max_tokens"}),
+            # A message names a stop at the context window.
+            ("/v1/messages", 200, {"stop_reason": "model_context_window_exceeded"}),
+            # A failed call has no reply, so it is not a truncated one.
+            ("/v1/chat/completions", 500, {"choices": [{"finish_reason": "length"}]}),
+        ):
+            calls.call_captured(turn(path, status, response))
+    finally:
+        calls.close()
+    # A call that ends after the trial is not kept, so it counts in neither count.
+    calls.call_captured(turn("/v1/chat/completions", 200, {"choices": [{"finish_reason": "length"}]}))
+    assert (calls.submitted, calls.truncated) == (6, 4)
 
 
 class CalledThenVerifierSandboxErrorLab(CalledThenFailedLab):
@@ -414,8 +595,8 @@ class CalledThenVerifierSandboxErrorLab(CalledThenFailedLab):
 @pytest.mark.parametrize(
     ("exception_type", "state", "error", "given_back"),
     [
-        # It waits for capacity and runs again.
-        ("SandboxCapacityError", "queued", "waiting for sandbox capacity: {reason}", 1),
+        # It waits for capacity outside the queue, and runs again.
+        ("SandboxCapacityError", "failed", CAPACITY_WAIT_ERROR, 1),
         # The verifier's sandbox request fails the same way again, so the rollout fails at once.
         ("SandboxRequestError", "failed", "the sandbox service refused the sandbox: {reason}", 0),
     ],
@@ -516,6 +697,31 @@ class ToolTaskEndpoints(OpenEndpoints):
             '[[environment.mcp_servers]]\nname = "search"\ntransport = "sse"\nurl = "http://search:8000/sse"\n'
         )
         return task
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "cancel_error", [None, OperationalError("cancel", {}, OSError("disconnected")), ValueError("bad cancel")]
+)
+def test_cleanup_after_a_failed_candidate_read(tmp_path, monkeypatch, cancel_error):
+    queue = SQLWorkQueue(SQLiteCoordinationDatabase(None))
+    worker = EvaluationRolloutWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="evaluation")
+
+    def unavailable(queue_name, item_id):
+        raise OSError("temporary queue read failure")
+
+    monkeypatch.setattr(queue, "read", unavailable)
+    if cancel_error is not None:
+        monkeypatch.setattr(queue, "cancel", Mock(side_effect=cancel_error))
+    if isinstance(cancel_error, ValueError):
+        with pytest.raises(ValueError, match="bad cancel") as caught:
+            worker.served_candidate(rollout(), threading.Event())
+        assert isinstance(caught.value.__context__, OSError)
+    else:
+        with pytest.raises(OSError, match="temporary queue read failure"):
+            worker.served_candidate(rollout(), threading.Event())
+    if cancel_error is None:
+        assert queue.take(SERVING_QUEUE, "inference", [SERVE_ARTIFACT_KIND]) is None
 
 
 @pytest.mark.unit
@@ -646,7 +852,7 @@ def test_a_rollout_ends_before_the_store_keeps_its_calls_and_the_stop_waits_for_
     calls.close()
     assert (pending.count, endpoints.calls) == (3, []), "close does not wait for a slow store"
     # Above the limit, the next rollout that ends waits until the store catches up.
-    monkeypatch.setattr(rollout_worker, "MAX_PENDING_CALLS", 1)
+    monkeypatch.setattr(service_calls, "MAX_PENDING_CALLS", 1)
     other = RolloutCalls(endpoints, rollout(1), 1, pending)
     other.call_captured(turn("/v1/chat/completions", 200, None))
     closing = threading.Thread(target=other.close)
@@ -693,7 +899,8 @@ def test_the_count_of_agent_calls_is_complete_when_the_store_keeps_each_counted_
         assert agent_calls_kept(ended(counts), {})
 
 
-RATE, PAYMENT = UpstreamLimit.RATE, UpstreamLimit.PAYMENT
+RATE, PAYMENT, ACCESS = UpstreamLimit.RATE, UpstreamLimit.PAYMENT, UpstreamLimit.ACCESS
+ANSWER = (200, {"choices": [{"message": {"role": "assistant", "content": "5"}, "finish_reason": "stop"}]}, {})
 
 
 @pytest.mark.unit
@@ -707,20 +914,24 @@ RATE, PAYMENT = UpstreamLimit.RATE, UpstreamLimit.PAYMENT
         # A wait that is no number of seconds, and a body that is no object, name no wait.
         (402, {"error": {"retry_after_seconds": True}}, ModelCallRefusal(PAYMENT, 402, None)),
         (429, [], ModelCallRefusal(RATE, 429, None)),
+        # A 401, and a 403 that names no other limit, refuse access.
+        (401, {"error": {"message": "invalid key"}}, ModelCallRefusal(ACCESS, 401, None)),
+        (403, {"error": {"code": "access_denied"}}, ModelCallRefusal(ACCESS, 403, None)),
         # A 200 answer is no refusal, whatever its body names; nor is another failure.
         (200, {"choices": [], "error": {"code": "payment_required"}}, None),
         (502, {"error": {"message": "the engine stopped"}}, None),
     ],
 )
-def test_rollout_calls_keep_the_refusal_of_the_last_call_only(status, response, refusal):
+def test_rollout_calls_read_each_refusal_and_a_later_answer_clears_only_a_rate_limit(status, response, refusal):
     calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
-    calls.call_captured(turn("/v1/chat/completions", 429, {"error": {"code": "rate_limit"}}))
     calls.call_captured(turn("/v1/chat/completions", status, response))
+    assert calls.last_call_refusal == refusal
+    calls.call_captured(turn("/v1/chat/completions", 200, ANSWER[1]))
     calls.close()
-    assert calls.last_refusal == refusal
+    kept = None if refusal is None or refusal.limit is RATE else refusal
+    assert (calls.all_refusals.last, calls.last_call_refusal) == (kept, None)
 
 
-ANSWER = (200, {"choices": [{"message": {"role": "assistant", "content": "5"}, "finish_reason": "stop"}]}, {})
 # A gateway's wrapping of the provider's 402: its code is text, and the provider's number is in its message.
 WRAPPED_402 = (
     402,
@@ -733,11 +944,16 @@ IN_FLIGHT = (
     {"Retry-After": "1"},
 )
 RATE_LIMITED_ERROR = re.compile(
-    r"the model provider refused the last model call with HTTP 429 \(rate_limit\)\. Retry after (\d+) s\."
+    r"the model provider refused \d+ of the rollout's model calls, the last one with HTTP 429 \(rate_limit\)\. "
+    r"Retry after (\d+) s\."
 )
 PAYMENT_ERROR = (
-    "the model provider refused the last model call with HTTP 402 (payment_required). "
+    "the model provider refused 1 of the rollout's model calls, the last one with HTTP 402 (payment_required). "
     "Check the provider balance or key limit, or reduce the request size before retrying."
+)
+ACCESS_ERROR = (
+    "the model provider refused 1 of the rollout's model calls, the last one with HTTP {status} (access_denied). "
+    "Check the provider key and its permissions before retrying."
 )
 
 
@@ -869,7 +1085,7 @@ def provider_rollouts(
     task = tmp_path / "tasks" / "add"
     task.mkdir(parents=True)
     (task / "task.toml").write_text("")
-    artifacts = Mock(spec=CandidateArtifacts)
+    artifacts = candidate_artifacts()
     artifacts.candidate.return_value = (
         ProviderRuntime(provider_url),
         Artifact(SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact-1"),
@@ -942,6 +1158,79 @@ def test_a_refused_last_call_fails_the_rollout_even_without_an_agent_error(tmp_p
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
+    ("replies", "error"),
+    [
+        # A later answer does not clear a refusal that reached the agent.
+        ([ANSWER, WRAPPED_402, ANSWER], PAYMENT_ERROR),
+        # A key revoked during the rollout: the agent stops on the 401.
+        ([ANSWER, (401, {"error": {"message": "invalid key"}}, {})], ACCESS_ERROR.format(status=401)),
+        # A 403 that names no spending cap refuses access.
+        ([ANSWER, (403, {"error": {"message": "Forbidden"}}, {}), ANSWER], ACCESS_ERROR.format(status=403)),
+    ],
+)
+def test_a_refusal_that_reached_the_agent_fails_the_rollout_once_whatever_calls_follow(tmp_path, replies, error):
+    lab = CallingLab(len(replies), reward=0.0)
+    with scripted_provider(replies) as (url, bodies):
+        queue, (value,), worker, _ = provider_rollouts(tmp_path, url, lab)
+        assert worker.run_once()
+    # The provider got each call once: the endpoint sends no refusal of payment or access again.
+    assert lab.statuses == [status for status, _, _ in replies] and len(bodies) == len(replies)
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert (item.state, item.attempt_count, item.result, item.error) == ("failed", 1, None, error)
+
+
+@pytest.mark.unit
+def test_a_rate_limit_that_the_endpoint_sent_again_to_an_answer_keeps_the_score(tmp_path, monkeypatch):
+    monkeypatch.setattr(artifact_endpoint, "RATE_LIMIT_FIRST_WAIT_SECONDS", 0.01)
+    busy = (429, {"error": {"message": "busy"}}, {"Retry-After": "0"})
+    lab = CallingLab(2, reward=0.0)
+    with scripted_provider([ANSWER, busy, ANSWER]) as (url, bodies):
+        queue, (value,), worker, _ = provider_rollouts(tmp_path, url, lab)
+        assert worker.run_once()
+    # The agent never saw the 429, so the verifier's 0 is a score of the model.
+    assert lab.statuses == [200, 200] and len(bodies) == 3
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert (item.state, RolloutScore.from_json(item.result["score"]).value) == ("finished", 0.0)
+
+
+#: A 429 that the endpoint tries ``RATE_LIMIT_TRIES`` times, so that the agent gets it.
+BUSY = [(429, {"error": {"message": "busy"}}, {"Retry-After": "0"})] * artifact_endpoint.RATE_LIMIT_TRIES
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("replies", "statuses", "error"),
+    [
+        # The agent sends a rate-limited call again on its own, so a later answer means that it lost no step.
+        ([ANSWER, *BUSY, ANSWER], [200, 429, 200], None),
+        ([ANSWER, *BUSY], [200, 429], RATE_LIMITED_ERROR),
+        # An agent does not send a refusal of payment or access again, so a later answer does not clear it.
+        ([ANSWER, WRAPPED_402, ANSWER], [200, 402, 200], PAYMENT_ERROR),
+        ([ANSWER, (401, {"error": {"message": "invalid key"}}, {}), ANSWER], [200, 401, 200], "access_denied"),
+    ],
+)
+def test_a_later_answer_clears_a_rate_limit_that_reached_the_agent_but_no_other_refusal(
+    tmp_path, monkeypatch, replies, statuses, error
+):
+    monkeypatch.setattr(artifact_endpoint, "RATE_LIMIT_FIRST_WAIT_SECONDS", 0.01)
+    lab = CallingLab(len(statuses), reward=0.0)
+    with scripted_provider(replies) as (url, bodies):
+        queue, (value,), worker, _ = provider_rollouts(tmp_path, url, lab)
+        assert worker.run_once()
+    assert lab.statuses == statuses and len(bodies) == len(replies)
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    if error is None:
+        assert (item.state, RolloutScore.from_json(item.result["score"]).value) == ("finished", 0.0)
+        return
+    assert (item.state, item.attempt_count, item.result) == ("failed", 1, None)
+    if isinstance(error, re.Pattern):
+        assert error.fullmatch(item.error) is not None
+    else:
+        assert error in item.error
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
     ("replies", "tool_calls", "fails_after_refusal", "expected_state", "expected_error"),
     [
         # Main-loop 402 masked by a trailing 200 OK auxiliary title-generation call (no tools).
@@ -1002,7 +1291,7 @@ def timed_turn(
         request["tools"] = with_tools
     elif with_tools:
         request["tools"] = [{"type": "function", "function": {"name": "bash"}}]
-    response: dict[str, object] | None = None
+    response: dict[str, object] | None = ANSWER[1] if status == 200 else None
     if status == 402:
         response = {"error": {"code": "payment_required"}}
     elif status == 429:
@@ -1014,9 +1303,9 @@ def timed_turn(
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("turns", "expected_refusal", "expected_answered"),
+    ("turns", "refused", "expected_answered"),
     [
-        # Transient recovered 429s (1/4, 4/9, and 7/10) followed by 200 OK main-loop completion clear last_refusal.
+        # The agent sent each 429 again on its own, and a later main-loop call answered: 1 of 4, 4 of 9, 7 of 10.
         ([(200, True), (429, True), (200, True), (200, True)], None, 3),
         (
             [
@@ -1049,20 +1338,50 @@ def timed_turn(
             None,
             3,
         ),
-        # A trailing 200 OK auxiliary call (no tools or empty tools list) does not clear a terminal 402 on the main loop.
-        ([(402, True), (200, False)], ModelCallRefusal(PAYMENT, 402, None), 0),
-        ([(200, True), (402, True), (200, False)], ModelCallRefusal(PAYMENT, 402, None), 1),
-        ([(200, True), (402, True), (200, [])], ModelCallRefusal(PAYMENT, 402, None), 1),
+        # A trailing 200 OK auxiliary call (no tools or empty tools list) does not clear a 402 on the main loop.
+        ([(402, True), (200, False)], (ModelCallRefusal(PAYMENT, 402, None), 1), 0),
+        ([(200, True), (402, True), (200, False)], (ModelCallRefusal(PAYMENT, 402, None), 1), 1),
+        ([(200, True), (402, True), (200, [])], (ModelCallRefusal(PAYMENT, 402, None), 1), 1),
+        # A refused auxiliary call does not fail a main loop that the provider answered.
+        ([(402, False), (200, True), (200, True)], None, 2),
+        # A 429 with no later main-loop answer counts, also after an auxiliary answer.
+        ([(200, True), (429, True)], (ModelCallRefusal(RATE, 429, None), 1), 1),
+        ([(429, True), (200, False)], (ModelCallRefusal(RATE, 429, None), 1), 0),
+        # An answer clears the 429s before it, but no payment refusal.
+        ([(402, True), (429, True), (200, True)], (ModelCallRefusal(PAYMENT, 402, None), 1), 1),
+        ([(429, True), (402, True), (429, True)], (ModelCallRefusal(RATE, 429, None), 3), 0),
     ],
 )
-def test_rollout_calls_keep_recovered_transient_429s_and_ignore_trailing_auxiliary_calls(
-    turns, expected_refusal, expected_answered
+def test_rollout_calls_count_lasting_refusals_and_unanswered_rate_limits_and_ignore_auxiliary_calls(
+    turns, refused, expected_answered
 ):
     calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
     for index, (status, with_tools) in enumerate(turns):
         calls.call_captured(timed_turn(status, 1000.0 + index, 0.2, with_tools=with_tools))
     calls.close()
-    assert (calls.last_refusal, calls.answered) == (expected_refusal, expected_answered)
+    expected_refusal = None if refused is None else refused[0].reason(refused[1])
+    assert (calls.refusal(trial_failed=False), calls.answered) == (expected_refusal, expected_answered)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("turns", "refused"),
+    [
+        # A failed trial counts a refused last auxiliary call.
+        ([(200, True), (402, False)], (ModelCallRefusal(PAYMENT, 402, None), 1)),
+        ([(200, True), (429, False)], (ModelCallRefusal(RATE, 429, None), 1)),
+        # It does not count a refused auxiliary call that another call followed.
+        ([(402, False), (200, True), (429, False), (200, True)], None),
+        ([(402, False), (429, True), (200, True)], None),
+        ([(200, False), (200, True)], None),
+    ],
+)
+def test_a_failed_trial_counts_a_refused_last_call_when_no_tool_bearing_refusal_counts(turns, refused):
+    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
+    for index, (status, with_tools) in enumerate(turns):
+        calls.call_captured(timed_turn(status, 1000.0 + index, 0.2, with_tools=with_tools))
+    calls.close()
+    assert calls.refusal(trial_failed=True) == (None if refused is None else refused[0].reason(refused[1]))
 
 
 @pytest.mark.unit
@@ -1073,6 +1392,8 @@ def test_rollout_calls_keep_recovered_transient_429s_and_ignore_trailing_auxilia
         ([(200, 0, 10), (429, 10, 1), (200, 11, 10)], None),
         # A short failure in a long run of calls leaves the score: 10 s of 1000 s.
         ([(200, 0, 500), (502, 500, 10), (200, 510, 490)], None),
+        # So do a few short failures: 30 s of 1000 s.
+        ([(200, 0, 300), (502, 300, 10), (200, 310, 300), (503, 610, 10), (500, 620, 10), (200, 630, 370)], None),
         # A call that waited out the request timeout took much of the time: 300 s of 1000 s.
         (
             [(200, 0, 400), (502, 400, 300), (200, 700, 300)],
@@ -1093,6 +1414,26 @@ def test_rollout_calls_name_a_service_failure_that_took_the_last_call_or_much_of
         calls.call_captured(timed_turn(status, 1000.0 + started_at, duration_s))
     calls.close()
     assert calls.service_failure() == failure
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("route", "ending"), list(STREAMS))
+def test_a_stream_that_ends_before_its_terminal_event_is_a_failed_call_of_the_service(route, ending):
+    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
+    request = {"messages": [], "stream": True, "tools": [{"type": "function", "function": {"name": "bash"}}]}
+    calls.call_captured(timed_turn(200, 1000.0, 10.0, with_tools=True))
+    calls.call_captured(
+        CapturedTurn("", route, 200, request, folded(STREAMS[route, ending]), None, True, 1.0, at=1011.0)
+    )
+    calls.close()
+    if ending == "complete":
+        assert (calls.answered, calls.service_failure()) == (2, None)
+    else:
+        assert calls.answered == 1
+        assert calls.service_failure() == (
+            "the inference service failed 1 of 2 model calls, the last one among them, which took 1 s of 11 s of "
+            "model calls; the rollout has no score"
+        )
 
 
 @pytest.mark.unit
@@ -1158,7 +1499,7 @@ def test_a_rate_limit_longer_than_a_call_can_wait_fails_the_rollout_once_and_sen
 
 @pytest.mark.unit
 @pytest.mark.parametrize("spending_cap", [True, False])
-def test_only_an_openrouter_spending_cap_403_fails_the_rollout_once(tmp_path, spending_cap):
+def test_a_403_fails_the_rollout_once_as_a_spending_cap_or_a_refusal_of_access(tmp_path, spending_cap):
     metadata = {"metadata": {"limit_source": "openrouter_workspace_budget"}} if spending_cap else {}
     lab = CallingLab(1, reward=0.0)
     with scripted_provider([(403, {"error": {"code": 403, "message": "Forbidden", **metadata}}, {})]) as (url, bodies):
@@ -1166,15 +1507,37 @@ def test_only_an_openrouter_spending_cap_403_fails_the_rollout_once(tmp_path, sp
         assert worker.run_once()
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert lab.statuses == [403] and len(bodies) == 1
+    assert (item.state, item.attempt_count) == ("failed", 1)
     if spending_cap:
-        assert (item.state, item.attempt_count) == ("failed", 1)
         assert item.error == (
-            "the model provider refused the last model call with HTTP 403 (payment_required). "
-            "Check the provider's spending cap, or wait until it resets, before retrying."
+            "the model provider refused 1 of the rollout's model calls, the last one with HTTP 403 "
+            "(payment_required). Check the provider's spending cap, or wait until it resets, before retrying."
         )
         assert kept_codes(worker, artifacts) == [(403, "payment_required")]
         return
-    # Any other 403 fails the attempt as before, and the queue runs the rollout again.
+    # Any other 403 refuses access, so another sandbox would meet the same refusal.
+    assert (item.error, kept_codes(worker, artifacts)) == (ACCESS_ERROR.format(status=403), [(403, "access_denied")])
+
+
+#: OpenRouter's 403 for an input that its moderation flagged.
+MODERATED_403 = {
+    "error": {
+        "code": 403,
+        "message": "the input was flagged",
+        "metadata": {"reasons": ["violence"], "flagged_input": "...", "provider_name": "p", "model_slug": "m"},
+    }
+}
+
+
+@pytest.mark.unit
+def test_a_moderation_403_refuses_no_access_and_fails_only_the_attempt(tmp_path):
+    lab = CallingLab(1, reward=0.0)
+    with scripted_provider([(403, MODERATED_403, {})]) as (url, bodies):
+        queue, (value,), worker, artifacts = provider_rollouts(tmp_path, url, lab)
+        assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    # The provider refused the content, not the key: the queue runs the rollout again, as after any failed attempt.
+    assert lab.statuses == [403] and len(bodies) == 1
     assert (item.state, item.attempt_count, kept_codes(worker, artifacts)) == ("queued", 1, [(403, None)])
 
 
@@ -1204,7 +1567,7 @@ def test_the_verifier_output_keeps_valid_calls_and_trajectories_and_skips_the_re
     (judge / "trajectory-b.json").write_text(json.dumps(ATIF))
     (judge / "trajectory-a.json").write_text('{"schema_version": "ATIF-v1.4"}')
     (judge / "trajectory-c.json").symlink_to(tmp_path / "secret.json")
-    monkeypatch.setattr("reef.evaluation.rollout_worker.MAX_VERIFIER_CALLS", 2)
+    monkeypatch.setattr("reef.evaluation.service.calls.MAX_VERIFIER_CALLS", 2)
 
     calls, trajectories, skipped = verifier_output(tmp_path, rollout(), 2)
 
@@ -1225,7 +1588,7 @@ def test_the_verifier_output_skips_a_file_over_the_byte_limit(tmp_path, monkeypa
     judge.mkdir(parents=True)
     (judge / "calls.jsonl").write_text(judge_call())
     (judge / "trajectory.json").write_text(json.dumps(ATIF))
-    monkeypatch.setattr("reef.evaluation.rollout_worker.MAX_VERIFIER_BYTES", len(judge_call()) + 10)
+    monkeypatch.setattr("reef.evaluation.service.calls.MAX_VERIFIER_BYTES", len(judge_call()) + 10)
     calls, trajectories, skipped = verifier_output(tmp_path, rollout(), 1)
     assert (len(calls), trajectories, skipped) == (1, [], 1)
 
@@ -1246,7 +1609,7 @@ def test_a_verifier_output_that_cannot_be_kept_is_logged_and_changes_nothing(tmp
 @pytest.mark.unit
 @pytest.mark.parametrize(("event", "error"), [("lease_lost", WorkLeaseLostError), ("stopped", WorkerStoppedError)])
 def test_a_running_trial_is_cancelled_once_the_worker_loses_the_rollout_or_stops(monkeypatch, event, error):
-    monkeypatch.setattr("reef.evaluation.rollout_worker.LEASE_CHECK_S", 0.01)
+    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
     cancelled = threading.Event()
 
     async def endless_trial():
@@ -1329,7 +1692,7 @@ def test_a_template_item_waits_again_for_a_template_that_found_no_free_builder(m
 )
 def test_a_template_item_fails_as_retryable_when_its_template_is_not_ready(monkeypatch, tmp_path, outcome, message):
     pytest.importorskip("e2b")
-    monkeypatch.setattr("reef.evaluation.rollout_worker.TEMPLATE_WAIT_S", 0.0)
+    monkeypatch.setattr("reef.evaluation.service.worker.TEMPLATE_WAIT_S", 0.02)
     monkeypatch.setattr("reef.execution.sandbox.e2b.build_task_template", TemplateBuilds(outcome))
     queue = memory_coordination().work_queue
     value = e2b_rollout()
@@ -1341,14 +1704,103 @@ def test_a_template_item_fails_as_retryable_when_its_template_is_not_ready(monke
     assert item.state == "queued" and message in str(item.error)
 
 
+#: The ways in which a ``DeadlineBuilder`` outlives the deadline of a template attempt.
+DEADLINE_BEHAVIORS = ("waiting", "late_result", "busy")
+
+
+class DeadlineBuilder(TaskTemplateBuilder):
+    """A ``TaskTemplateBuilder`` that tests the deadline of one template attempt: it outlives a short deadline in the
+    way that ``behavior`` names.
+
+    Values: ``behavior`` is one of ``DEADLINE_BEHAVIORS``. ``calls`` lists the task name of each ``build`` call, in
+    call order; it starts empty. ``cancelled`` is set exactly when a ``build`` call received cancellation; it starts
+    clear.
+    Operations: ``build(scenario, task_name, task_directory)`` first appends ``task_name`` to ``calls``. Then:
+
+    - ``busy``: the first call raises ``TimeoutError`` (no free builder); each later call returns None at once.
+    - ``waiting``: the call sleeps 0.1 s and returns None. On cancellation it sets ``cancelled`` and raises
+      ``CancelledError`` again.
+    - ``late_result``: as ``waiting``, but on cancellation it sets ``cancelled`` and returns None. The worker must
+      not take this return as a ready template.
+
+    The constructor raises ``ValueError`` for another ``behavior``.
+    Purpose: ``test_a_template_attempt_stops_at_its_deadline`` gives it to a ``TaskTemplateWorker`` and reads
+    ``calls`` and ``cancelled``.
+    """
+
+    def __init__(self, behavior: str) -> None:
+        if behavior not in DEADLINE_BEHAVIORS:
+            raise ValueError(f"behavior must be one of {DEADLINE_BEHAVIORS}, not {behavior!r}")
+        self.behavior = behavior
+        self.calls: list[str] = []
+        self.cancelled = threading.Event()
+
+    async def build_for_version(
+        self, owner: str | None, scenario: str, task_name: str, task_directory: Path, *, task_digest: str | None
+    ) -> None:
+        self.calls.append(task_name)
+        if self.behavior == "busy":
+            if len(self.calls) == 1:
+                raise TimeoutError("builder busy")
+            return
+        try:
+            await asyncio.sleep(0.1)
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            if self.behavior == "waiting":
+                raise
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("behavior", DEADLINE_BEHAVIORS)
+def test_a_template_attempt_stops_at_its_deadline(monkeypatch, tmp_path, behavior):
+    monkeypatch.setattr("reef.evaluation.service.worker.TEMPLATE_WAIT_S", 0.02)
+    builder = DeadlineBuilder(behavior)
+    queue = memory_coordination().work_queue
+    value = e2b_rollout()
+    item_id = template_item_id(value.evaluation_id, value.task_index)
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
+    worker = TaskTemplateWorker(queue, OpenEndpoints(tmp_path), builder, worker_id="w")
+    assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, item_id)
+    assert (item.state, item.attempt_count, builder.calls) == ("queued", 1, [value.task_name])
+    assert "was not ready" in str(item.error)
+    assert builder.cancelled.is_set() == (behavior != "busy")
+
+
 class RecordedBuilder(TaskTemplateBuilder):
     """A ``TaskTemplateBuilder`` that keeps the arguments of each build in ``builds`` and builds nothing."""
 
     def __init__(self) -> None:
         self.builds: list[tuple[str, str, Path]] = []
 
-    async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
+    async def build_for_version(
+        self, owner: str | None, scenario: str, task_name: str, task_directory: Path, *, task_digest: str | None
+    ) -> None:
         self.builds.append((scenario, task_name, task_directory))
+
+
+@pytest.mark.unit
+def test_an_expired_task_lookup_starts_no_template_build(tmp_path, monkeypatch):
+    monkeypatch.setattr("reef.evaluation.service.worker.TEMPLATE_WAIT_S", 0.02)
+    endpoints = OpenEndpoints(tmp_path)
+    resolve = endpoints.task_version
+
+    def slow_lookup(rollout):
+        time.sleep(0.05)
+        return resolve(rollout)
+
+    monkeypatch.setattr(endpoints, "task_version", slow_lookup)
+    queue = memory_coordination().work_queue
+    value = e2b_rollout()
+    item_id = template_item_id(value.evaluation_id, value.task_index)
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
+    builder = RecordedBuilder()
+    worker = TaskTemplateWorker(queue, endpoints, builder, worker_id="w")
+    assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, item_id)
+    assert item.state == "queued" and "was not ready" in str(item.error)
+    assert builder.builds == []
 
 
 @pytest.mark.unit
@@ -1378,34 +1830,15 @@ class OwnedEndpoints(OpenEndpoints):
 
 class OwnerBuilder(TaskTemplateBuilder):
     """A builder that finds templates by owner: it keeps ``(owner, scenario, task_name)`` of each build in ``builds``
-    and builds nothing. Its three-argument ``build`` fails the test, since the worker gives the owner."""
+    and builds nothing."""
 
     def __init__(self) -> None:
         self.builds: list[tuple[str | None, str, str]] = []
 
-    async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
-        raise AssertionError("the worker calls build_for_owner")
-
-    async def build_for_owner(self, owner: str | None, scenario: str, task_name: str, task_directory: Path) -> None:
+    async def build_for_version(
+        self, owner: str | None, scenario: str, task_name: str, task_directory: Path, *, task_digest: str | None
+    ) -> None:
         self.builds.append((owner, scenario, task_name))
-
-
-class OwnerDockerfileBuilder(DockerfileTemplateBuilder):
-    """The Dockerfile builder with legacy owner-based registry selection."""
-
-    async def build_for_owner(self, owner: str | None, scenario: str, task_name: str, task_directory: Path) -> None:
-        pass
-
-
-class CustomDockerfileBuilder(DockerfileTemplateBuilder):
-    """The Dockerfile builder with a legacy name-based build."""
-
-    async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
-        raise AssertionError("pinned work must skip the legacy build")
-
-
-class InheritedDockerfileBuilder(DockerfileTemplateBuilder):
-    """The Dockerfile builder with the default build hooks."""
 
 
 @pytest.mark.unit
@@ -1444,7 +1877,7 @@ def test_a_template_item_builds_for_the_owner_of_the_scenarios_record_and_never_
 def test_a_template_item_gives_the_builder_its_pinned_task_digest(tmp_path):
     versions = []
 
-    class VersionBuilder(OwnerDockerfileBuilder):
+    class VersionBuilder(DockerfileTemplateBuilder):
         async def build_for_version(self, owner, scenario, task_name, task_directory, *, task_digest):
             versions.append((owner, task_name, task_digest))
 
@@ -1469,49 +1902,24 @@ def test_a_template_item_gives_the_builder_its_pinned_task_digest(tmp_path):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("builder_type", [OwnerBuilder, OwnerDockerfileBuilder, CustomDockerfileBuilder])
-def test_a_queued_pinned_template_never_uses_a_legacy_builder(tmp_path, builder_type):
-    class VersionEndpoints(OwnedEndpoints):
-        def task_version(self, rollout):
-            return self.task_directory(rollout), rollout.task_digest
-
-    queue = memory_coordination().work_queue
-    owner = "workspace-7"
-    value = replace(e2b_rollout(), owner=owner, task_digest="1" * 64)
-    item_id = template_item_id(value.evaluation_id, value.task_index)
-    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
-    builder = builder_type()
-    worker = TaskTemplateWorker(queue, VersionEndpoints(tmp_path / "tasks", owner), builder, worker_id="w")
-    assert worker.run_once() is True
-    item = queue.read(EVALUATIONS_QUEUE, item_id)
-    assert (item.state, item.attempt_count) == ("failed", 1)
-    assert "does not support pinned task files" in str(item.error)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("returns_mismatch", [False, True])
-def test_a_pinned_rollout_refuses_name_only_or_mismatched_resolution(tmp_path, returns_mismatch):
+def test_a_pinned_rollout_refuses_a_mismatched_resolution(tmp_path):
     class WrongVersionEndpoints(OwnedEndpoints):
         def task_version(self, rollout):
             return self.task_directory(rollout), "0" * 64
 
-    endpoint_type = WrongVersionEndpoints if returns_mismatch else OwnedEndpoints
-    endpoints = endpoint_type(tmp_path, "workspace-7")
+    endpoints = WrongVersionEndpoints(tmp_path, "workspace-7")
     worker = EvaluationRolloutWorker(memory_coordination().work_queue, endpoints, worker_id="w")
     value = replace(rollout(), task_digest="1" * 64)
-    message = "returned different files" if returns_mismatch else "does not support pinned task files"
-    with pytest.raises(ItemFailedError, match=message):
+    with pytest.raises(ItemFailedError, match="returned different files"):
         worker.score(value, threading.Event(), 1)
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("pinned", [False, True])
-@pytest.mark.parametrize(
-    "resolver", ["base", "legacy", "inherited_legacy", "version", "explicit", "legacy_after_version"]
-)
+@pytest.mark.parametrize("resolver", ["base", "explicit"])
 def test_template_and_trial_resolve_the_same_local_task(tmp_path, pinned, resolver):
-    current, custom, explicit, admitted = (tmp_path / name for name in ("current", "custom", "explicit", "admitted"))
-    for directory in (current, custom, explicit, admitted):
+    current, explicit, admitted = (tmp_path / name for name in ("current", "explicit", "admitted"))
+    for directory in (current, explicit, admitted):
         directory.mkdir()
         (directory / "task.toml").write_text("")
 
@@ -1520,34 +1928,13 @@ def test_template_and_trial_resolve_the_same_local_task(tmp_path, pinned, resolv
 
         open = OpenEndpoints.open
 
-    class NameBasedEndpoints(Endpoints):
-        """Endpoints whose legacy resolver always selects the custom directory."""
-
-        def task_directory(self, rollout):
-            return custom
-
-    class InheritedNameBasedEndpoints(NameBasedEndpoints):
-        """Endpoints that inherit the custom legacy resolver."""
-
-    class VersionEndpoints(NameBasedEndpoints):
-        """Endpoints that delegate explicit version resolution to the built-in resolver."""
-
-        def task_version(self, rollout):
-            return super().task_version(rollout)
-
-    class ExplicitVersionEndpoints(NameBasedEndpoints):
+    class ExplicitVersionEndpoints(Endpoints):
         """Endpoints that resolve unpinned versions to their own directory and known digest."""
 
         def task_version(self, rollout):
             if rollout.task_digest is None:
-                return explicit, custom_digest
+                return explicit, explicit_digest
             return super().task_version(rollout)
-
-    class NewNameBasedEndpoints(VersionEndpoints):
-        """Endpoints that replace the legacy hook below an inherited version resolver."""
-
-        def task_directory(self, rollout):
-            return custom
 
     class Builder(RecordedBuilder):
         """A builder that records the directory and digest passed to preparation."""
@@ -1563,46 +1950,26 @@ def test_template_and_trial_resolve_the_same_local_task(tmp_path, pinned, resolv
             assert Path(task_path) == expected[0]
             return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
 
-    artifacts = Mock(spec=CandidateArtifacts)
+    artifacts = candidate_artifacts()
     artifacts.task_owner.return_value = None
-    artifacts.candidate_task.return_value = current
-    current_digest, admitted_digest, custom_digest = "0" * 64, "1" * 64, "2" * 64
+    current_digest, admitted_digest, explicit_digest = "0" * 64, "1" * 64, "2" * 64
     artifacts.candidate_task_version.return_value = (current, current_digest)
     artifacts.candidate_task_for_digest.return_value = admitted
-    endpoint_type = {
-        "base": Endpoints,
-        "legacy": NameBasedEndpoints,
-        "inherited_legacy": InheritedNameBasedEndpoints,
-        "version": VersionEndpoints,
-        "explicit": ExplicitVersionEndpoints,
-        "legacy_after_version": NewNameBasedEndpoints,
-    }[resolver]
-    endpoints = endpoint_type(artifacts)
+    endpoints = {"base": Endpoints, "explicit": ExplicitVersionEndpoints}[resolver](artifacts)
     value = replace(e2b_rollout(), task_digest=admitted_digest if pinned else None)
     queue = memory_coordination().work_queue
     item_id = template_item_id(value.evaluation_id, value.task_index)
     queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
     prepared = []
     assert TaskTemplateWorker(queue, endpoints, Builder(), worker_id="template").run_once()
-    template = queue.read(EVALUATIONS_QUEUE, item_id)
-    worker = ServedWorker(queue, endpoints, worker_id="rollout", lab=Lab(tmp_path / "trials"))
-
-    if pinned and resolver not in ("base", "version", "explicit"):
-        assert template.state == "failed" and "must override task_version" in template.error
-        assert not prepared
-        with pytest.raises(ItemFailedError, match="must override task_version"):
-            worker.score(value, threading.Event(), 1)
-        return
-
-    assert template.state == "finished"
+    assert queue.read(EVALUATIONS_QUEUE, item_id).state == "finished"
     if pinned:
         assert prepared == [(admitted, admitted_digest)]
     elif resolver == "base":
         assert prepared == [(current, current_digest)]
-    elif resolver == "explicit":
-        assert prepared == [(explicit, custom_digest)]
     else:
-        assert prepared == [(custom, None)]
+        assert prepared == [(explicit, explicit_digest)]
+    worker = ServedWorker(queue, endpoints, worker_id="rollout", lab=Lab(tmp_path / "trials"))
     with pytest.raises(ReefError, match="the rollout reached no model: the sandbox did not start"):
         worker.score(replace(value, requires_prepared_templates=True), threading.Event(), 1)
 
@@ -1697,9 +2064,6 @@ class ImageBuilder(TaskTemplateBuilder):
 
     def __init__(self, images: object) -> None:
         self.images = images
-
-    async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
-        raise AssertionError("the worker calls build_for_version")
 
     async def build_for_version(self, owner, scenario, task_name, task_directory, *, task_digest):
         return self.images
@@ -1845,14 +2209,30 @@ def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_b
     assert rollout_of(memory_coordination().work_queue.append(template)) == tree
 
     # The rollout result as ``run_item`` wrote it: ``{score, rewards, error}``, null too.
-    scored = RolloutResult(RolloutScore(0.5), {"reward": 0.5, "steps": 3})
-    failed = RolloutResult(RolloutScore(None), None, "the agent timed out")
-    assert scored.to_json() == {"score": 0.5, "rewards": {"reward": 0.5, "steps": 3}, "error": None}
-    assert failed.to_json() == {"score": FAILED, "rewards": None, "error": "the agent timed out"}
-    for result in (scored, failed):
+    scored = RolloutResult(RolloutScore(0.5), {"reward": 0.5, "steps": 3}, truncated_calls=0)
+    failed = RolloutResult(RolloutScore(None), None, "the agent timed out", truncated_calls=0)
+    cut_short = RolloutResult(RolloutScore(0.5), {"reward": 0.5}, None, "AgentTimeoutError", 2)
+    new_keys = {"trial_exception": None, "truncated_calls": 0}
+    assert scored.to_json() == {"score": 0.5, "rewards": {"reward": 0.5, "steps": 3}, "error": None} | new_keys
+    assert failed.to_json() == {"score": FAILED, "rewards": None, "error": "the agent timed out"} | new_keys
+    assert cut_short.to_json() == {
+        "score": 0.5,
+        "rewards": {"reward": 0.5},
+        "error": None,
+        "trial_exception": "AgentTimeoutError",
+        "truncated_calls": 2,
+    }
+    for refused in (True, -1, "2"):
+        with pytest.raises(MessageError, match="truncated_calls"):
+            RolloutResult.from_json({"score": 1.0, "truncated_calls": refused})
+    for result in (scored, failed, cut_short):
         assert RolloutResult.from_json(result.to_json()) == result
-    # A result that an older Reef stored has only its score.
-    assert RolloutResult.from_json({"score": 1.0}) == RolloutResult(RolloutScore(1.0))
+    # A result that an older Reef stored has only its score: how its trial ended is unknown, not "no error".
+    older = RolloutResult.from_json({"score": 1.0})
+    assert older == RolloutResult(RolloutScore(1.0))
+    assert (older.trial_exception, older.truncated_calls) == (None, None)
+    with pytest.raises(MessageError, match="truncated_calls"):
+        RolloutResult.from_json({"score": 1.0, "trial_exception": "AgentTimeoutError"})
 
     # The template result: ``{}`` without images, else the images and the digest that the builder made them for.
     images = TaskTemplateResult.from_json({PREPARED_IMAGES_RESULT: [PREPARED_ENTRY], PREPARED_DIGEST_RESULT: None})
@@ -1971,7 +2351,7 @@ def add_rollout(queue: WorkQueue, value: EvaluationRollout) -> None:
 def test_a_stopping_worker_requeues_or_finishes_the_rollouts_that_it_runs(
     tmp_path, monkeypatch, on_stop, finish_timeout_s, state, error
 ):
-    monkeypatch.setattr("reef.evaluation.rollout_worker.LEASE_CHECK_S", 0.01)
+    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
     queue = memory_coordination().work_queue
     value = held_rollout(2, "add")
     add_rollout(queue, value)
@@ -1997,7 +2377,7 @@ def test_a_stopping_worker_requeues_or_finishes_the_rollouts_that_it_runs(
     assert (item.state, item.error) == (state, error)
     assert lab.cleaned_up["add"].is_set() == (on_stop == "requeue")
     if on_stop == "finish":
-        assert item.result == {"score": 1.0, "rewards": {"reward": 1.0}, "error": None}
+        assert item.result == RolloutResult(RolloutScore(1.0), {"reward": 1.0}, truncated_calls=0).to_json()
         assert not worker.rollouts_cancelled.is_set()
     assert worker.cancel_timer is None and (timer is None or not timer.is_alive())
 
@@ -2026,7 +2406,7 @@ class GatedCutoffWorker(ServedWorker):
 def test_a_stopping_worker_keeps_the_rollout_that_finishes_in_time_and_gives_back_the_one_that_runs_at_the_cutoff(
     tmp_path, monkeypatch
 ):
-    monkeypatch.setattr("reef.evaluation.rollout_worker.LEASE_CHECK_S", 0.01)
+    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
     # Each rollout has one attempt: a stop that counted as an attempt would leave it none.
     queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 1})
     in_time, at_cutoff, fresh = held_rollout(0, "in-time"), held_rollout(1, "at-cutoff"), held_rollout(2, "fresh")
@@ -2057,7 +2437,7 @@ def test_a_stopping_worker_keeps_the_rollout_that_finishes_in_time_and_gives_bac
 
     finished = queue.read(EVALUATIONS_QUEUE, in_time.item_id())
     assert (finished.state, finished.attempt_count, finished.stopped_attempt_count) == ("finished", 1, 0)
-    assert finished.result == {"score": 1.0, "rewards": {"reward": 1.0}, "error": None}
+    assert finished.result == RolloutResult(RolloutScore(1.0), {"reward": 1.0}, truncated_calls=0).to_json()
     given_back = queue.read(EVALUATIONS_QUEUE, at_cutoff.item_id())
     assert (given_back.state, given_back.error) == ("queued", "the worker stopped")
     assert (given_back.attempt_count, given_back.stopped_attempt_count) == (1, 1)
@@ -2112,7 +2492,9 @@ class SlowCancelBuilder(TaskTemplateBuilder):
         self.started = threading.Event()
         self.saw_end = False
 
-    async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
+    async def build_for_version(
+        self, owner: str | None, scenario: str, task_name: str, task_directory: Path, *, task_digest: str | None
+    ) -> None:
         self.started.set()
         try:
             await asyncio.sleep(3600)
@@ -2123,7 +2505,7 @@ class SlowCancelBuilder(TaskTemplateBuilder):
 
 @pytest.mark.unit
 def test_the_cutoff_of_the_rollouts_does_not_wait_for_the_stop_of_the_template_worker(tmp_path, monkeypatch):
-    monkeypatch.setattr("reef.evaluation.rollout_worker.LEASE_CHECK_S", 0.01)
+    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
     queue = memory_coordination().work_queue
     value = held_rollout(2, "add")
     add_rollout(queue, value)
@@ -2251,6 +2633,59 @@ def test_tree_harness_refuses_invalid_agent_timeout_env(raw: str) -> None:
         TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_ENV: raw})
 
 
+@pytest.mark.unit
+def test_tree_harness_agent_timeout_multiplier_scales_task_timeout(tmp_path: Path) -> None:
+    """``REEF_AGENT_TIMEOUT_MULTIPLIER`` multiplies the task's ``[agent].timeout_sec`` into ``override_timeout_sec``,
+    the command timeout and a longer E2B sandbox lifetime; it leaves a task without a limit unbounded, and
+    ``REEF_AGENT_TIMEOUT_SECONDS`` caps the scaled limit."""
+    unbounded_task = tmp_path / "unbounded"
+    unbounded_task.mkdir()
+    (unbounded_task / "task.toml").write_text("", encoding="utf-8")
+    task = tmp_path / "task"
+    task.mkdir()
+    (task / "task.toml").write_text("[agent]\ntimeout_sec = 1200\n", encoding="utf-8")
+
+    scaled_tree = TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: "2.5"})
+    scaled = scaled_tree.agent(tmp_path / "scaled", task_directory=task)
+    assert scaled["override_timeout_sec"] == 3000.0
+    assert cast(Mapping[str, object], scaled["kwargs"])["timeout_s"] == 3000.0
+    scaled_lifetime = environment_config("e2b", task, scaled)["kwargs"]["sandbox_timeout_secs"]
+    task_lifetime = environment_config("e2b", task, {})["kwargs"]["sandbox_timeout_secs"]
+    assert isinstance(scaled_lifetime, int) and isinstance(task_lifetime, int)
+    assert scaled_lifetime == task_lifetime + 1800
+
+    unbounded = scaled_tree.agent(tmp_path / "scaled-unbounded", task_directory=unbounded_task)
+    assert "override_timeout_sec" not in unbounded
+    assert cast(Mapping[str, object], unbounded["kwargs"])["timeout_s"] == TREE_AGENT_TIMEOUT_S
+
+    shorter = TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: "0.5"})
+    assert shorter.agent(tmp_path / "shorter", task_directory=task)["override_timeout_sec"] == 600.0
+
+    capped_tree = TreeHarness(
+        "opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: "2.5", AGENT_TIMEOUT_ENV: "2000"}
+    )
+    assert capped_tree.agent(tmp_path / "capped", task_directory=task)["override_timeout_sec"] == 2000.0
+    assert (
+        capped_tree.agent(tmp_path / "capped-unbounded", task_directory=unbounded_task)["override_timeout_sec"]
+        == 2000.0
+    )
+    loose_cap = TreeHarness(
+        "opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: "2.5", AGENT_TIMEOUT_ENV: "7200"}
+    )
+    assert loose_cap.agent(tmp_path / "loose", task_directory=task)["override_timeout_sec"] == 3000.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("raw", ["", " ", "0", "-2", "abc", "nan", "inf"])
+def test_tree_harness_refuses_invalid_agent_timeout_multiplier(raw: str) -> None:
+    """``agent_timeout_multiplier`` and ``TreeHarness`` reject a ``REEF_AGENT_TIMEOUT_MULTIPLIER`` that is not a
+    positive finite number."""
+    with pytest.raises(ValueError, match=AGENT_TIMEOUT_MULTIPLIER_ENV):
+        agent_timeout_multiplier({AGENT_TIMEOUT_MULTIPLIER_ENV: raw})
+    with pytest.raises(ValueError, match=AGENT_TIMEOUT_MULTIPLIER_ENV):
+        TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: raw})
+
+
 class RecordingAgentLab(TaskLab):
     """A ``TaskLab`` double that records the agent and environment overrides passed to ``run`` and returns no calls.
 
@@ -2300,6 +2735,9 @@ class TimedTaskEndpoints(CandidateEndpoints):
         content = f"[agent]\ntimeout_sec = {self.task_timeout_sec}\n" if self.task_timeout_sec is not None else ""
         (task / "task.toml").write_text(content, encoding="utf-8")
         return task
+
+    def task_version(self, rollout: EvaluationRollout) -> tuple[Path, str | None]:
+        return self.task_directory(rollout), rollout.task_digest
 
     @contextmanager
     def open(self, rollout: EvaluationRollout, served: ServedArtifact | None) -> Iterator[CandidateEndpoint]:

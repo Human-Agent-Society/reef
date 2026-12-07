@@ -1,0 +1,13 @@
+# The tttd recipe of serve-tinker.yaml beside this file, with the reduced grid. Mount it on the task's scenario,
+# tttd-<task>, once Reef serves:
+#   reef scenario mount tttd-erdos-min-overlap recipes/tttd/examples/tttd/recipe-tinker.yaml --token reef-local
+recipe:
+  implementation: recipes.tttd.recipe:TTTDRecipe
+  # The step grid. The job stage reads it from here, and so does harness/harbor_agent.py, so the harness and the
+  # stack cannot disagree about the step. serve-tinker.yaml's batch-size is its product.
+  samples:
+    groups-per-step: 2
+    rollouts-per-group: 3
+  jobs:
+    # One job is the whole grid, groups-per-step x rollouts-per-group samples: the same value as batch-size.
+    job-samples: 6

@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import pytest
 
-from reef.api.serving import ENGINES, NONE, TRAINER, prepare_engine_serving, serving_mode, serving_runtime_config
-from reef.api.settings import ServiceSettings
+from reef.api.assembly.serving import (
+    ENGINES,
+    NONE,
+    TRAINER,
+    prepare_engine_serving,
+    serving_mode,
+    serving_runtime_config,
+)
+from reef.config.settings import ServiceSettings
 from reef.core.errors import DeployConfigError
 from reef.core.weight_layout import ArtifactFormat
-from reef.inference.sglang.chat import SGLangInferenceHandler
+from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.train.slime_backend.launch import SlimeDeployment
 from reef.train.tinker_backend.launch import TinkerDeployment
 
@@ -17,13 +24,11 @@ ADAPTER = ArtifactFormat("adapter", 16, ("all",))
 
 
 def tinker(**changes) -> ServiceSettings:
-    return ServiceSettings(
-        recipe=RECIPE, training_backend="tinker", training_backend_options={"state-dir": "state"}, **changes
-    )
+    return ServiceSettings(training_backend="tinker", training_backend_options={"state-dir": "state"}, **changes)
 
 
 def slime(**changes) -> ServiceSettings:
-    return ServiceSettings(recipe=RECIPE, training_backend="slime", **changes)
+    return ServiceSettings(training_backend="slime", **changes)
 
 
 def test_without_settings_each_backend_serves_in_its_default_mode():
@@ -40,7 +45,7 @@ def test_without_settings_each_backend_serves_in_its_default_mode():
         {"tensor_parallel_size": 2},
         {"inference_options": {"context-length": 4096}},
         {"inference_remote": {"url": "https://gpu-host.example"}},
-        {"inference_handler_factory": "reef.inference.sglang.chat:SGLangInferenceHandler"},
+        {"inference_handler_factory": "reef.inference.engines.sglang.chat:SGLangInferenceHandler"},
         {"inference_handler_config": {"tool_call_parser": "qwen25"}},
         {"inference_prefix_sharing": True},
         {"inference_max_loaded_adapters": 4},
@@ -80,7 +85,7 @@ def test_engine_serving_runs_the_settings_engines_for_the_components_artifact_fo
         inference_remote={"url": "https://gpu-host.example"},
         inference_max_loaded_adapters=3,
         inference_prefix_sharing=True,
-        inference_handler_factory="reef.inference.sglang.chat:SGLangInferenceHandler",
+        inference_handler_factory="reef.inference.engines.sglang.chat:SGLangInferenceHandler",
         inference_handler_config={"tool_call_parser": "qwen25"},
         inference_timeout_s=60.0,
         execution_config={"execution": {"rollout": {"backend": "ray", "options": {"queue": "gpu"}}}},
@@ -130,7 +135,7 @@ def test_engines_load_tinker_snapshots_from_their_sampler_paths():
     # A Tinker artifact holds only its manifest: the engines load the adapter that TinkerSamplerWeights downloads.
     assert config["artifact_format"] == ArtifactFormat("adapter", 32, ("all",)).to_dict()
     assert config["weights"] == {
-        "module": "reef.tinker.weights:TinkerSamplerWeights",
+        "module": "reef.integration.tinker.weights:TinkerSamplerWeights",
         "config": {
             "cache_dir": "state/sampler-weights",
             "api_key_env": "TINKER_API_KEY",

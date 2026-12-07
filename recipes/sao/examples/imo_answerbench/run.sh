@@ -8,8 +8,12 @@ cd "$(dirname "$0")"
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1}
 mkdir -p work
 
+# The deployment file, and the recipe file beside it: recipe-30b.yaml for serve-30b.yaml.
+SAO_SERVE_YAML="${SAO_SERVE_YAML:-serve.yaml}"
+SAO_RECIPE_YAML="${SAO_RECIPE_YAML:-recipe${SAO_SERVE_YAML#serve}}"
+
 # Start the Reef training stack, stop it again when this script exits.
-python3 -m reef serve -c "$PWD/${SAO_SERVE_YAML:-serve.yaml}" > work/reef.log 2>&1 &
+python3 -m reef serve -c "$PWD/$SAO_SERVE_YAML" > work/reef.log 2>&1 &
 reef_pid=$!
 trap 'kill "$reef_pid" 2>/dev/null || true; wait "$reef_pid" 2>/dev/null || true' EXIT
 trap 'exit 130' INT
@@ -24,6 +28,9 @@ if ! kill -0 "$reef_pid" 2>/dev/null; then
     echo "Reef failed to start. See $PWD/work/reef.log" >&2
     exit 1
 fi
+
+# The drivers' scenario runs the SAO recipe; the token is the one the deployment file writes.
+python3 -m reef scenario mount sao-smoke "$PWD/$SAO_RECIPE_YAML" --token reef-local
 
 # run.py is the Harbor smoke loop; stream.py is the paper-shaped streaming driver.
 python3 "${SAO_DRIVER:-run.py}"

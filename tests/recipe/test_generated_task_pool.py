@@ -18,16 +18,16 @@ from tests.recipe.support import (
     train_job,
 )
 
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
-from reef.recipe.generated_tasks.generator import RolledOutTask
-from reef.recipe.generated_tasks.pool import PoolReview, RetiredTask, pool_reviews, retired_tasks, task_uses
-from reef.recipe.generated_tasks.results import rollout_results
-from reef.recipe.generated_tasks.stages import GeneratedTaskSamples, GeneratedTaskSettings
-from reef.recipe.generated_tasks.training import TaskUse, task_items
+from reef.samples.generated_tasks.generator import RolledOutTask
+from reef.samples.generated_tasks.pool import PoolReview, RetiredTask, pool_reviews, retired_tasks, task_uses
+from reef.samples.generated_tasks.results import rollout_results
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings, GeneratedTaskStage
+from reef.samples.generated_tasks.training import TaskUse, task_items
 from reef.storage.data.tasks import TaskStore
 from reef.storage.scenario.samples import TrainerSamples, stage_item_id
-from reef.train.pipeline import TrainingPipeline
 
 TASK_A, TASK_B, TASK_C = "harbor-00000-000", "harbor-00000-001", "harbor-00000-002"
 #: The review keys of a band and a spread, AutoEnvScaling's: a review retires a task whose pass rate is outside 0.25 to
@@ -39,21 +39,21 @@ def pool_pipeline(
     tmp_path: Path, task_generator: ScriptedGenerator, *, job_samples: int = 2, **config: object
 ) -> TrainingPipeline:
     """A generated-task pipeline (``rounds``) of one round unless ``config`` sets ``rounds``, whose jobs take
-    ``job_samples`` tasks each. ``config`` adds to ``pipeline.record2sample.config``, such as the pool's keys."""
+    ``job_samples`` tasks each. ``config`` adds to ``pipeline.samples.config``, such as the pool's keys."""
     built, _ = rounds(
         tmp_path, task_generator, **{"rounds": 1, "job_samples": job_samples, "buffer_size": job_samples, **config}
     )
     return built
 
 
-def task_stage(stages: TrainingPipeline) -> GeneratedTaskSamples:
-    stage = stages.record2sample
-    assert isinstance(stage, GeneratedTaskSamples)
+def task_stage(stages: TrainingPipeline) -> GeneratedTaskStage:
+    stage = stages.stage
+    assert isinstance(stage, GeneratedTaskStage)
     return stage
 
 
 def trainer_samples(stages: TrainingPipeline) -> TrainerSamples:
-    samples = task_stage(stages).samples
+    samples = task_stage(stages).trainer_samples
     assert samples is not None
     return samples
 
@@ -518,12 +518,16 @@ def test_a_restart_keeps_the_pool_order_and_leaves_retired_tasks_out(tmp_path: P
 
 
 @pytest.mark.unit
-def test_a_restart_makes_the_next_samples_that_a_stop_left_out(tmp_path: Path) -> None:
+def test_a_restart_makes_the_next_samples_that_a_stop_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     config = {"pool_capacity": 2, "review_interval": 0}
     first = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0, 1)]), **config)
-    train(first, "job-1")
+    names = submit(first)
     # The service stops after the job's end saved the uses and before the pipeline stored the next samples.
-    task_stage(first).made.clear()
+    monkeypatch.setattr(first, "carry_out", lambda decisions: None)
+    first.job_ended(finished_job("job-1", dict.fromkeys(names, (1.0, 0.0))))
+    monkeypatch.undo()
     assert waiting(first) == []
     first.close()
     again = pool_pipeline(tmp_path, ScriptedGenerator(), **config)

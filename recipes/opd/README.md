@@ -1,9 +1,35 @@
 # OPD
 
 On-policy distillation ([Thinking Machines Lab](https://thinkingmachines.ai/blog/on-policy-distillation/)) trains a
-student on its own responses, scored token by token by a frozen teacher. The reference implementation is the
+student model on its own responses. A frozen teacher scores each token of each response, so the student moves toward
+the teacher without answer labels. The reference implementation is the
 [tinker-cookbook distillation recipe](https://github.com/thinking-machines-lab/tinker-cookbook/tree/dfe4d77e8e8c/tinker_cookbook/recipes/distillation)
 at `dfe4d77e8e8c`; Reef runs it on Slime.
+
+- **You will:** distil Qwen3-32B into a Qwen3-8B-Base SFT student on math prompts for 55 updates, and score AIME'24.
+- **You need:**
+  - The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
+  - Eight 80 GB GPUs for the example.
+  - One of two teachers:
+    - a teacher engine: the `teacher` section starts a frozen SGLang model on its own GPUs. It must use the student's
+      tokenizer, and Slime's `rollout-temperature` must be 1;
+    - a teacher checkpoint (`recipe.algorithm.teacher-checkpoint`) with the student's architecture, parallel layout and token ids.
+  - Sequences that fit the teacher's context. A scoring failure stops training before the step.
+
+## Run the example
+
+Download the models, write the chat template and prepare the data as
+[OPD on mathematical reasoning](examples/math/README.md#setup-once) says. Then:
+
+```bash
+export OPD_MODEL_PATH=/work/models/Qwen3-8B-Base-SFT
+export OPD_TEACHER_PATH=/work/models/Qwen3-32B
+export OPD_RUN_DIR=/work/opd
+recipes/opd/examples/math/run.sh
+```
+
+The example writes the AIME'24 scores to `$OPD_RUN_DIR/results`. To check the stack first, set
+`OPD_STEPS=1 OPD_EVAL_REPEATS=1`.
 
 ## What it trains
 
@@ -22,44 +48,28 @@ KL between student and teacher, with one optimizer step per batch. A reported sc
 
 To learn from demonstrations, use [SDFT](../sdft/README.md).
 
-## Requirements
-
-- The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
-- Eight 80 GB GPUs for the example.
-- One of two teachers:
-  - a teacher engine: the `teacher` section starts a frozen SGLang model on its own GPUs. It must use the student's
-    tokenizer, and Slime's `rollout-temperature` must be 1;
-  - a teacher checkpoint (`opd-teacher-checkpoint`) with the student's architecture, parallel layout and token ids.
-- Sequences that fit the teacher's context. A scoring failure stops training before the step.
-
-## Run the example
-
-Download the models, write the chat template and prepare the data as
-[OPD on mathematical reasoning](examples/math/README.md#setup-once) says. Then:
-
-```bash
-export OPD_MODEL_PATH=/work/models/Qwen3-8B-Base-SFT
-export OPD_TEACHER_PATH=/work/models/Qwen3-32B
-export OPD_RUN_DIR=/work/opd
-recipes/opd/examples/math/run.sh
-```
-
-The example distils Qwen3-32B into a Qwen3-8B-Base SFT student for 55 updates. It writes the AIME'24 scores to
-`$OPD_RUN_DIR/results`. `OPD_STEPS=1 OPD_EVAL_REPEATS=1` checks the stack.
-
 ## Configuration
 
-- `teacher.model-path` and `teacher.num-gpus`: the teacher engine. Set `training.options.opd-teacher: separate`
-  and leave out `opd-teacher-checkpoint`.
-- `pipeline.sample2job.config.job-samples`: set it to Slime's `global-batch-size`. Sample the next batch after the
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+
+- `recipe.algorithm.teacher`: `separate` with a teacher engine (the deployment file's `teacher` section). The engine
+  takes the place of `recipe.algorithm.teacher-checkpoint`: set only one of the two.
+- `recipe.jobs.job-samples`: set it to Slime's `global-batch-size`. Sample the next batch after the
   new artifact serves.
-- `pipeline.record2sample.config.max-teacher-tokens`: the longest teacher sequence that trains (0, no limit, by
+- `recipe.samples.max-teacher-tokens`: the longest teacher sequence that trains (0, no limit, by
   default).
-- `training.options`: the `--opd-*` flags of the
-  [distillation base](../../reef/train/slime_backend/distill/algorithm.py). The defaults are the method's
-  ([`OpdSettings`](slime/__init__.py)); another divergence changes the method. `opd-advantage-clip: 1.0` bounds the
-  teacher-student log-prob difference in the gradient to `[-1, 1]`; it needs the default
-  `opd-top-k-distribution: renormalized`.
+- `recipe.algorithm`: the options of the
+  [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py). Each is the Slime flag
+  `opd-<name>`. The defaults are the method's ([`OpdSettings`](slime/algorithm.py)). Another divergence changes the
+  method, and the workers then run the general hooks of the distillation base.
+  - `advantage-clip: 1.0` bounds the teacher-student log-prob difference in the gradient to `[-1, 1]`. It needs the
+    default `top-k-distribution: renormalized`.
+
+Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
+
+- `teacher.model-path` and `teacher.num-gpus`: the teacher engine.
+- `training.options.global-batch-size`: the samples of one optimizer step. The example sets it from
+  `training.config.global_batch_size`.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the `teacher` section and the
 other keys.
@@ -71,14 +81,16 @@ other keys.
 
 ## Files
 
+Each file holds the part of the method that one service runs:
+
 ```text
 opd/
-  __init__.py            exports the recipe and its stage; registers the opd objective
-  recipe.py              OPDRecipe: the report contract TeacherContextReport, the opd objective, the stages
-  stages.py              OPDSamples: the student's call, whose rendered sequence the teacher scores
+  __init__.py            exports the recipe and its samples stage
+  recipe.py              OPDRecipe: the class of each step; the report is TeacherContextReport
+  samples.py             samples service: the student's call, whose rendered sequence the teacher scores
   slime/
-    __init__.py          the Slime loss family: OPD's defaults on the distillation base
-    objective.py         the worker hooks: the distillation loss and the teacher pass
+    algorithm.py         training service: OPD's settings; a teacher engine scores the batch here
+    worker.py            GPU workers: the pass of a teacher checkpoint before each step, and the loss of each step
   examples/
     math/                DeepMath prompts and AIME'24 evaluation through a reef_client driver
 ```

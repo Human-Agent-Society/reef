@@ -1,27 +1,17 @@
 # Task evaluators
 
-Run these commands from `recipes/tttd/examples/guidance_ttt/`.
-Start one judge per port. Set `GUIDANCE_JUDGE_URL` for the host harness and
-`GUIDANCE_JUDGE_CONTAINER_URL` for Harbor's Docker container.
-The latter defaults to `http://host.docker.internal:8082` for the three new tasks.
-The judge must listen on an interface reachable through that host gateway.
+Each Guidance-TTT task needs its judge: a service that scores candidate programs. This page starts the judge of each
+task and checks it.
 
-The services accept multipart `POST /submit` with `pid`, `lang`, and `code`.
-They return a submission ID in `sid`. `GET /result/<sid>` returns the result.
-`GET /health` checks the Reef server. Bootstrap verification checks the evaluator itself.
+Run these commands from `recipes/tttd/examples/guidance_ttt/`. Start one judge per port:
 
-| Field | Meaning |
-|---|---|
-| `status` | `done`, `error` for a rejected candidate, or `environment_error` |
-| `valid` | All required correctness checks passed |
-| `score` | Finite, nonnegative training reward |
-| `scoreUnbounded` | Raw task metric used to rank valid archive entries |
-| `trainingRewardOnInvalid` | Whether an invalid candidate retains a partial training reward |
+- Set `GUIDANCE_JUDGE_URL` for the host harness.
+- Set `GUIDANCE_JUDGE_CONTAINER_URL` for Harbor's Docker container. For the three new tasks, it defaults to
+  `http://host.docker.internal:8082`. The judge must listen on an interface that this host gateway reaches.
 
-An infrastructure error stops the training step. It never becomes a candidate reward.
-Run candidate evaluators on dedicated workers without model-provider credentials.
-The Lasso adapter uses a fresh network-disabled Docker container for each candidate.
-AHC delegates execution limits to ALE-Bench. TriMul uses a separate H100 worker.
+Run candidate evaluators on dedicated workers without model-provider credentials. The Lasso adapter uses a fresh
+network-disabled Docker container for each candidate. AHC gives the execution limits to ALE-Bench. TriMul uses a
+separate H100 worker.
 
 ## Polyomino Packing
 
@@ -50,8 +40,11 @@ The upstream SimpleTES checkout is pinned to
 `47d3413da1d85dc24341219d47452d2601e56a57`.
 Its evaluator owns the 17 cases, float64 requirement, `1e-6` objective tolerance,
 and inverse geometric-mean timing score. The candidate is a Python wrapper
-with `CPP_CODE`, not a standalone C++ file. The adapter imposes a 600-second
+with `CPP_CODE`, not a standalone C++ file.
+
+The adapter imposes a 600-second
 wall-clock limit, four CPU cores, and 16 GiB of memory per candidate.
+
 Hardware and thread settings affect timing. These defaults do not guarantee
 that a new run reproduces the paper's absolute timing.
 
@@ -121,3 +114,19 @@ GUIDANCE_TASK=lasso_path python smoke.py
 Repeat with the selected task. This command performs one real evaluator call
 and creates a verified seed archive. It does not call a model or start training.
 A failed bootstrap returns a nonzero exit status.
+
+## The judge API
+
+The services accept multipart `POST /submit` with `pid`, `lang`, and `code`. They return a submission ID in `sid`.
+`GET /result/<sid>` returns the result. `GET /health` checks the Reef server; the bootstrap check checks the evaluator
+itself.
+
+| Field | Meaning |
+|---|---|
+| `status` | `done`, `error` for a rejected candidate, or `environment_error` |
+| `valid` | All required correctness checks passed |
+| `score` | Finite, nonnegative training reward |
+| `scoreUnbounded` | Raw task metric used to rank valid archive entries |
+| `trainingRewardOnInvalid` | Whether an invalid candidate retains a partial training reward |
+
+An infrastructure error stops the training step. It never becomes a candidate reward.

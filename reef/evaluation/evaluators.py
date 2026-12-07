@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from reef.core.evaluation import RolloutScores
+from reef.core.evaluation import RolloutScores, pair_rollouts
 
 
 @dataclass(frozen=True)
@@ -40,13 +40,8 @@ def compare_scores(candidate: RolloutScores, current: RolloutScores) -> ScoreCom
     The rollouts of a pair rank by their values. A pair with a failed side is dropped: the environment, not
     either policy, decided it. ``ValueError`` when the two did not run the same tasks the same number of times.
     """
-    if [task for task, _ in candidate.tasks] != [
-        task for task, _ in current.tasks
-    ] or candidate.count != current.count:
-        raise ValueError("compared artifacts run the same tasks the same number of times")
-
     wins = losses = ties = dropped = 0
-    for mine, theirs in zip(candidate.rollouts(), current.rollouts(), strict=True):
+    for mine, theirs in pair_rollouts(candidate, current):
         if mine.value is None or theirs.value is None:
             dropped += 1
         elif mine.value > theirs.value:

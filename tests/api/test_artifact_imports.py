@@ -29,13 +29,14 @@ from reef.artifact import (
 from reef.artifact.artifact import training_starts_of
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
+from reef.control.scenario.factory import FixedRecipe
+from reef.control.trainers.job_loop import JobLoopState
+from reef.control.trainers.trainer import Trainer
 from reef.core.errors import CommitPendingError, ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SnapshotStart
-from reef.train.jobs import JobLoopState
-from reef.train.trainer import Trainer
 
 
 def weights(directory: Path, content: bytes = b"w9") -> Path:
@@ -162,7 +163,7 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
     )
 
     # The artifact is then an ordinary row: it serves and trains as any other.
-    activated = value.activate("math", imported.artifact_id)
+    activated = value.serving.activate("math", imported.artifact_id)
     assert scenario.serving_artifact_id() == imported.artifact_id == activated.artifact_id
     value.train_from("math", imported.artifact_id)
     # The training start names the imported artifact's snapshot; the training service imports it for a job.
@@ -172,12 +173,12 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
     # A restart keeps the chain tip at the last training step and lists the imports.
     component = ImportingComponent(tmp_path / "restarted-export")
     restarted = Dispatcher(
-        TestPolicyRecipe(),
         backend_factory,
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "restarted-staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
     try:
         scenario = restarted.get_or_create_scenario("math")

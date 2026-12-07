@@ -24,6 +24,7 @@ from reef.artifact import (
 )
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core import ReefError, RequestType
 from reef.core.records_types import ROLLOUT_HEADER
@@ -32,12 +33,17 @@ from reef.harness.sync import HARNESS_COMPONENT, HarnessFiles
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler, InferenceStream, RuntimeLoadMismatchError
 from reef.recipe import Recipe
+from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.samples import NoSamples
 from reef.samples.service import SAMPLES_QUEUE
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import TrainingCommit
-from reef.train.pipeline import PipelineSettings, PipelineSpec
+
+#: The longest wait for a part of a proxied stream. It only ends a test that would hang: the order in which the
+#: upstream writes and the test reads proves when the proxy forwards. On a busy machine one frame can take more
+#: than two seconds.
+STREAM_WAIT_SECONDS = 10.0
 
 
 class ContractInferenceHandler(InferenceHandler):
@@ -59,7 +65,7 @@ class WeightRecipe(Recipe):
 
 
 class ServedRecipeSamples(NoSamples):
-    """A record-to-sample stage that only the recipe of one test names, so the test can tell whose stages a trainer
+    """A samples class that only the recipe of one test names, so the test can tell whose stages a trainer
     runs."""
 
 
@@ -83,12 +89,12 @@ def weight_dispatcher(tmp_path, *, training: bool = False):
     """A dispatcher of weight scenarios that a stub runtime serves; ``training`` gives them a training component.
     The commit history is durable, so a commit's activation queues a serving request."""
     return Dispatcher(
-        WeightRecipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(runtime=serving_runtime()) if training else LiveObjects(runtime=serving_runtime()),
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(WeightRecipe()),
     )
 
 
@@ -103,7 +109,6 @@ def serving_dispatcher(tmp_path, *, inference_timeout_s: float = 300.0) -> Dispa
     """A dispatcher of the record-only recipe whose runtime serves the created scenario "chat"; a /v1 call answers
     only for a scenario that exists. A commit's activation queues a serving request."""
     dispatcher = Dispatcher(
-        Recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(runtime=serving_runtime(inference_timeout_s=inference_timeout_s)),
         local_artifact_dir=tmp_path / "local",
@@ -211,19 +216,19 @@ def test_a_release_header_on_a_report_neither_selects_nor_binds_the_scenarios_st
 
 @pytest.mark.unit
 def test_the_dispatcher_builds_a_scenarios_trainers_from_the_served_recipe(tmp_path) -> None:
-    stages = PipelineSettings.from_setting(None, spec=PipelineSpec(record2sample=ServedRecipeSamples), environ={})
+    stages = PipelineSettings.from_setting(None, spec=PipelineSpec(samples=ServedRecipeSamples), environ={})
     dispatcher = Dispatcher(
-        Recipe(name="tttd", pipeline_stages=stages),
         InMemoryRepositoryBackend.factory(),
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(Recipe(name="tttd", pipeline_stages=stages)),
     )
 
     scenario = dispatcher.get_or_create_scenario("discovery")
 
     # The scenario's one trainer runs the stages that the served recipe names.
     [component_trainer] = scenario.trainers
-    assert type(component_trainer.trainer.pipeline.record2sample) is ServedRecipeSamples
+    assert type(component_trainer.trainer.pipeline.samples) is ServedRecipeSamples
 
 
 @pytest.mark.unit
@@ -464,19 +469,23 @@ def test_http_app_forwards_inference_stream_before_upstream_finishes(tmp_path) -
                 assert response.headers["X-Upstream-Response"] == "preserved"
                 assert "x-reef-agent-record-id" not in response.headers
 
-                first = await asyncio.wait_for(response.content.readexactly(len(first_chunk)), timeout=1)
+                first = await asyncio.wait_for(
+                    response.content.readexactly(len(first_chunk)), timeout=STREAM_WAIT_SECONDS
+                )
                 assert first == first_chunk
                 assert dispatcher.get_or_create_scenario("chat").records.replay("chat") == ()
 
                 finish_upstream.set()
-                metadata_frame = await asyncio.wait_for(response.content.readuntil(b"\n\n"), timeout=1)
+                metadata_frame = await asyncio.wait_for(
+                    response.content.readuntil(b"\n\n"), timeout=STREAM_WAIT_SECONDS
+                )
                 metadata = json.loads(metadata_frame.removeprefix(b"data: "))
                 agent_record_id = metadata["reef"]["agent_record_id"]
 
                 records = dispatcher.get_or_create_scenario("chat").records.replay("chat")
                 assert len(records) == 1
                 assert records[0].agent_record_id == agent_record_id
-                assert await asyncio.wait_for(response.read(), timeout=1) == final_chunk
+                assert await asyncio.wait_for(response.read(), timeout=STREAM_WAIT_SECONDS) == final_chunk
                 assert records[0].payload["response"]["stream"] is True
                 assert records[0].payload["response"]["complete"] is True
                 assert records[0].payload["response"]["status"] == 200
@@ -548,7 +557,9 @@ def test_responses_stream_is_forwarded_and_attaches_its_receipt_to_response_comp
         await response.write(delta)
         await response.write(completed + (b"data: [DONE]\n\n" if tail == "done" else b""))
         if tail == "open":
-            await asyncio.wait_for(release.wait(), 5)
+            # The upstream keeps the stream open until the test has read the body: the proxy must end it at
+            # response.completed.
+            await release.wait()
         return response
 
     async def run() -> None:
@@ -557,7 +568,7 @@ def test_responses_stream_is_forwarded_and_attaches_its_receipt_to_response_comp
             response = await client.post("/v1/responses", headers={"x-reef-scenario": "chat"}, json=payload)
             assert response.status == 200
             try:
-                body = await asyncio.wait_for(response.read(), 2)
+                body = await asyncio.wait_for(response.read(), STREAM_WAIT_SECONDS)
             finally:
                 release.set()
             assert body.startswith(delta)
@@ -611,7 +622,6 @@ def test_published_candidate_is_used_after_inference_startup(tmp_path) -> None:
 
     repository_backend = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     dispatcher = Dispatcher(
-        Recipe(),
         repository_backend,
         live=LiveObjects(runtime=serving_runtime()),
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
@@ -1069,7 +1079,6 @@ def test_default_local_artifact_root_is_cleaned_up_with_repository(tmp_path) -> 
 @pytest.mark.unit
 def test_artifact_ids_are_independent_and_ignore_results_without_candidates(tmp_path) -> None:
     dispatcher = Dispatcher(
-        Recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(),
@@ -1104,7 +1113,6 @@ def test_artifact_publication_failure_leaves_runtime_unchanged(tmp_path) -> None
             raise ArtifactPublicationError("repository failed")
 
     dispatcher = Dispatcher(
-        Recipe(),
         FailingBackend.factory(directory=tmp_path / "repository"),
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(),
@@ -1259,12 +1267,12 @@ def test_a_record_names_the_served_artifact_and_keeps_the_artifact_the_client_ru
         return {"ok": True}
 
     dispatcher = Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(runtime=serving_runtime()),
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
     artifacts = [dispatcher.get_or_create_scenario("chat").serving_artifact_id()]
     for version in (1, 2):

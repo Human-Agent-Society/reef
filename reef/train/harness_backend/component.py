@@ -10,7 +10,8 @@ its ``JobLoop``; a training worker runs it here, and control commits the selecte
   offline job.
 - ``component`` and ``previous_job_id``, the fields of every ``TrainingJob``: the scenario component that the job
   evolves, and the last job whose end the trainer committed, whose harness state the job continues.
-- ``parameters``, which the harness stage gives (``TraceJobData.job_parameters``): ``evaluation_tasks``, the eval
+- ``parameters``: ``harness``, what the scenario's recipe gives each job (``HarnessJobSettings``): the method, the
+  evaluation and the limits. The harness stage adds (``TraceJobData.job_parameters``) ``evaluation_tasks``, the eval
   split of the scenario's imported tasks, which the job evaluates on instead of its configured tasks, when the
   stage names it; and ``request``, the training request that the job runs
   (``reef.core.training_request.request_parameter``), or ``None``. A job that an earlier Reef queued holds
@@ -20,15 +21,16 @@ A job's directory keeps ``outcome.json``: the job's outcome, with the count of j
 ``HarnessState`` after it; and ``tree/``, its selected tree. A job continues the state after ``previous_job_id``,
 so the harness state follows the jobs that control committed: a job that ran but whose end no commit recorded
 changes no later job.
-Under ``EvolutionSettings.component_state_dir(scenario, component)`` the component keeps the history and job records
+Under ``HarnessDeploymentSettings.component_state_dir(scenario, component)`` the component keeps the history and job records
 of the backend. No other process reads these directories: the training worker copies a running job's progress into
 the job's queue item (``job_progress``) and stores an ended job's record directory in the artifact store
 (``job_records``), and the component itself moves a deleted scenario's directory aside (``archive_scenario``).
 
-The component builds itself (RFC #1390). ``HarnessTrainingComponent.from_settings`` builds the method, the scorer,
-the collector, the run executor and the agent settings that the ``evolution`` section names; the component then
-builds, for each scenario component at its first job, the backend with its history, its evaluator, its tasks and
-its bound agent, and for each job the selection policy. No recipe takes part.
+The component builds itself (RFC #1390). ``HarnessTrainingComponent.from_settings`` builds the run executor and the
+agent settings that the deployment's ``harness`` section names. For each job, the component builds the method, the
+scorer and the collector that the job's ``harness`` parameter names (``JobObjects``), and the backend of the job's
+scenario component with its history, its evaluator, its tasks and its bound agent. It keeps both while the next
+jobs name the same settings. No recipe takes part.
 """
 
 from __future__ import annotations
@@ -37,26 +39,32 @@ import json
 import shutil
 import uuid
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Self
 
 from reef.core.errors import ConfigError, InternalError, ReefError
-from reef.core.evaluation import CandidateEvaluationPlugin, UpdateCandidate
+from reef.core.evaluation import CandidateEvaluationPlugin, Evaluation, UpdateCandidate
+from reef.core.plugins import PluginConfigError, resolve_plugin_class
 from reef.core.training_request import request_from_parameters
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
 from reef.evaluation.harness import (
+    POLICY_CLASSES,
     ComparePolicy,
+    EvaluationPolicy,
     EvaluationTasks,
     FloorPolicy,
     HarnessTaskEvaluator,
     History,
     NoEvaluationPolicy,
+    PublicationPolicy,
     TaskCollector,
     TaskScorer,
     evaluation_selection,
+    policy_name_of,
 )
+from reef.execution.executor.config import ExecutorSettings
 from reef.execution.sandbox.config import build_executor
 from reef.execution.sandbox.process import ProgramExecutor
 from reef.harness.adapters.descriptor import AdapterDescriptor
@@ -68,12 +76,17 @@ from reef.storage.data.job_data import JobDataKind
 from reef.storage.durable_files import read_json, write_json
 from reef.train.backend import ArtifactTextFiles
 from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob
-from reef.train.harness_backend.agent.settings import AgentSettings, agent_settings
-from reef.train.harness_backend.backend import HarnessBackend, JobLimits
-from reef.train.harness_backend.contract import Method
+from reef.train.harness_backend.agent.settings import DEFAULT_ADAPTER, AgentSettings, agent_settings
+from reef.train.harness_backend.backend import HarnessBackend
+from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.harness_backend.facts import HARNESS_COMPONENT, HarnessFacts
 from reef.train.harness_backend.records import JobRecord
-from reef.train.harness_backend.settings import HarnessSettings, configured_tasks, plugin_name
+from reef.train.harness_backend.settings import (
+    HarnessDeploymentSettings,
+    HarnessJobSettings,
+    configured_tasks,
+    plugin_name,
+)
 from reef.train.harness_backend.state import HarnessState
 from reef.train.local_jobs import JOB_FILE, LocalJobComponent
 
@@ -99,19 +112,38 @@ def previous_job(submitted: Mapping[str, Any]) -> str | None:
     return submitted.get("previous_job_id")
 
 
+@dataclass(frozen=True)
+class JobObjects:
+    """The objects that a harness job's ``harness`` parameter names, built.
+
+    Values: ``settings`` are the job's ``HarnessJobSettings``. ``method`` is the ``HarnessAlgorithm`` of
+    ``settings.method``. ``scorer`` scores each run, ``None`` only when the evaluation policy is ``none`` and the
+    jobs are not offline. ``collector`` picks the prompts that collection adds, ``None`` for the default.
+    ``policy_class`` is the ``Evaluation`` class that decides whether the job's tree is kept: the class of
+    ``settings.evaluation_class``, whose policy name (``policy_name_of``) is ``settings.evaluation.policy``, else
+    the built-in class of that policy.
+    Purpose: ``HarnessTrainingComponent.job_objects`` builds them once for each settings, and builds the job's
+    backend and selection policy from them.
+    """
+
+    settings: HarnessJobSettings
+    method: HarnessAlgorithm
+    scorer: TaskScorer | None
+    collector: TaskCollector | None
+    policy_class: type[Evaluation]
+
+
 class HarnessTrainingComponent(LocalJobComponent):
     """The training component whose jobs are harness evolution jobs: each job runs the method once.
 
-    Values: ``settings`` is the deployment's harness configuration, and ``models`` its models. ``method`` is the
-    deployment's ``Method``. ``scorer`` scores each run, ``None`` when the evaluation policy is ``none`` and the
-    jobs are not offline. ``collector`` picks the prompts that collection adds, ``None`` for the default.
-    ``executor`` runs the runs, not yet bound to the adapter's program. ``agent`` is ``evolution.agent`` read,
-    ``None`` when no coding agent runs; a method that ``runs_agent`` needs one unless it ``runs_without_agent``.
-    ``facts`` are the ``HarnessFacts`` of ``settings``: the name, the artifact format, the sharing of scenarios, the
-    default start's inputs and the tree checks are its answers. ``descriptor`` is ``facts.descriptor``, the adapter
-    that ``settings.evolution.adapter`` names. The component's root is
-    ``settings.evolution.training_dir()``: it holds ``jobs/``, one directory per job (``LocalJobComponent``), and
-    ``starts/``, the trees that ``import_start`` took. A job's weights never exist: its snapshots are trees, so
+    Values: ``settings`` is the deployment's ``harness`` section, and ``models`` its models. ``executor`` runs the
+    runs, not yet bound to the adapter's program. ``agent`` is ``harness.agent`` read, ``None`` when no coding agent
+    runs; a job whose method ``runs_agent`` needs one unless the method ``runs_without_agent``. ``worker_executor``
+    places the run workers (``execution.evolution``). ``facts`` are the ``HarnessFacts`` of ``settings``: the name,
+    the artifact format, the sharing of scenarios and the tree checks are its answers. ``descriptor`` is
+    ``facts.descriptor``, the adapter that ``settings.adapter`` names. The component's root is
+    ``settings.training_dir()``: it holds ``jobs/``, one directory per job (``LocalJobComponent``), and ``starts/``,
+    the trees that ``import_start`` took. A job's weights never exist: its snapshots are trees, so
     ``artifact_format`` is ``None``. A job depends only on its start, data and parameters, and on the state of its
     scenario component, which this component keeps per scenario; so scenarios share it. ``status`` of a job that
     raised carries the job's metrics and error.
@@ -119,69 +151,85 @@ class HarnessTrainingComponent(LocalJobComponent):
     The model under test reaches the method as ``services.models.served``, and the adapter's ``model_binding``
     templates write it into each evaluation run, so neither the seed nor a kept tree ever carries a provider.
 
-    Purpose: the service builds one for each harness recipe of the deployment (``from_settings``, in
-    ``reef.api.assembly.with_harness_components``); the dispatcher queues its jobs, and the training service
-    runs them. Code that already holds the method and the scorer as objects calls the constructor.
+    Purpose: a training service whose deployment has a ``harness`` section builds one (``from_settings``, in
+    ``reef.api.assembly.server.with_harness_components``); the dispatcher queues its jobs, and the training service
+    runs them.
     """
 
     def __init__(
         self,
-        settings: HarnessSettings,
+        settings: HarnessDeploymentSettings,
         models: HarnessModels,
         *,
-        method: Method,
         executor: ProgramExecutor,
-        scorer: TaskScorer | None = None,
-        collector: TaskCollector | None = None,
         agent: AgentSettings | None = None,
+        worker_executor: ExecutorSettings | None = None,
     ) -> None:
-        if not isinstance(method, Method):
-            raise ValueError("harness evolution requires a Method")
-        if method.runs_agent and not method.runs_without_agent and agent is None:
-            raise ConfigError(
-                f"{type(method).__name__} runs a coding agent: set evolution.agent, with a sandbox this host "
-                "can run (sandbox: none runs the agent without isolation)"
-            )
-        if scorer is None and settings.evaluation.policy != "none":
-            raise ValueError("harness evolution requires a scorer unless the evaluation policy is none")
-        if scorer is None and settings.runs_offline:
-            # An offline job plays the imported train tasks and scores each run.
-            raise ConfigError("offline runs score each train task, so they need evaluation.scorer")
         facts = HarnessFacts.from_settings(settings)
-        if scorer is not None:
-            evaluation_selection(scorer, settings.worker_executor)
-        root = settings.evolution.training_dir()
+        root = settings.training_dir()
         super().__init__(root / "jobs")
         self.settings = settings
         self.models = models
-        self.method = method
-        self.scorer = scorer
-        self.collector = collector
         self.executor = executor
         self.agent = agent
+        self.worker_executor = worker_executor or ExecutorSettings()
         self.facts = facts
         self.descriptor = facts.descriptor
         self.starts_root = root / "starts"
-        #: Each scenario component's backend, made at its first job.
-        self.backends: dict[tuple[str, str], HarnessBackend] = {}
+        #: The objects of each job settings that a job named, by ``HarnessJobSettings.key``.
+        self.built_objects: dict[str, JobObjects] = {}
+        #: Each scenario component's backend, with the key of the job settings it was built for.
+        self.backends: dict[tuple[str, str], tuple[str, HarnessBackend]] = {}
         #: The backend that runs each job now, by the job's ID.
         self.running_backends: dict[str, HarnessBackend] = {}
 
     @classmethod
-    def from_settings(cls, settings: HarnessSettings, models: HarnessModels, *, environ: Mapping[str, str]) -> Self:
-        """The component of the deployment whose configuration is ``settings``, on ``models``.
+    def from_settings(
+        cls,
+        settings: HarnessDeploymentSettings,
+        models: HarnessModels,
+        *,
+        environ: Mapping[str, str],
+        worker_executor: ExecutorSettings | None = None,
+    ) -> Self:
+        """The component of the deployment whose ``harness`` section is ``settings``, on ``models``.
 
-        Build what the sections name: the ``Method`` of ``evolution.method``, the ``TaskScorer`` and the
-        ``TaskCollector`` of ``evolution.evaluation``, the run executor of ``evolution.executor`` and
-        ``evolution.sandbox``, and the agent settings of ``evolution.agent``. ``environ`` holds the variables that
-        a sandbox and the agent's isolation read. Raise ``ConfigError`` for a setting that names no usable plugin,
-        executor or agent.
+        Build the run executor of ``harness.executor`` and ``harness.sandbox``, and the agent settings of
+        ``harness.agent``: an agent on the harness's own adapter that names no binary runs on ``harness.binary``. ``environ`` holds the variables that a sandbox and the agent's isolation read. Raise
+        ``ConfigError`` for a setting that names no usable executor or agent.
         """
-        evolution, evaluation = settings.evolution, settings.evaluation
         try:
-            if evolution.method is None:
-                raise ValueError("evolution.method must name the Method that evolves the tree")
-            method = Method.from_setting(evolution.method, setting="evolution.method")
+            executor = build_executor({"executor": settings.executor, "sandbox": settings.sandbox}, environ=environ)
+            section = settings.agent
+            if (
+                section is not None
+                and settings.binary is not None
+                and "binary" not in section
+                and section.get("adapter", DEFAULT_ADAPTER) == settings.adapter
+            ):
+                # An agent on the harness's own adapter runs on the harness's binary unless it names its own.
+                section = {**section, "binary": settings.binary}
+            agent = agent_settings(section, environ, state_dir=Path(settings.state_dir).expanduser())
+            return cls(settings, models, executor=executor, agent=agent, worker_executor=worker_executor)
+        except (InternalError, ConfigError):
+            raise
+        except (TypeError, ValueError, ReefError) as exc:
+            raise ConfigError(str(exc)) from exc
+
+    def job_objects(self, settings: HarnessJobSettings) -> JobObjects:
+        """The objects that ``settings`` name, built at the first job that names them, then kept.
+
+        Raise ``ValueError`` for a method, a scorer, a collector or an evaluation class that ``settings`` cannot
+        build, for a method that runs a coding agent when the deployment has none, and for a job that needs a
+        scorer and names none: a job with that ``harness`` parameter fails its check.
+        """
+        key = settings.key()
+        built = self.built_objects.get(key)
+        if built is not None:
+            return built
+        evaluation = settings.evaluation
+        try:
+            method = HarnessAlgorithm.from_setting(settings.method, setting="evolution.method")
             scorer = (
                 None
                 if evaluation.scorer is None
@@ -192,15 +240,57 @@ class HarnessTrainingComponent(LocalJobComponent):
                 if evaluation.collector is None
                 else TaskCollector.from_setting(evaluation.collector, setting="evolution.evaluation.collector")
             )
-            executor = build_executor({"executor": evolution.executor, "sandbox": evolution.sandbox}, environ=environ)
-            agent = agent_settings(evolution.agent, environ, state_dir=Path(evolution.state_dir).expanduser())
-            return cls(
-                settings, models, method=method, executor=executor, scorer=scorer, collector=collector, agent=agent
+            policy_class = (
+                POLICY_CLASSES[evaluation.policy]
+                if settings.evaluation_class is None
+                else resolve_plugin_class(
+                    settings.evaluation_class,
+                    builtins={},
+                    base=Evaluation,  # type: ignore[type-abstract]  # the base is a value; the result is concrete
+                    setting="the recipe's evaluation",
+                )
             )
-        except (InternalError, ConfigError):
-            raise
-        except (TypeError, ValueError, ReefError) as exc:
-            raise ConfigError(str(exc)) from exc
+        except (PluginConfigError, ConfigError, ReefError, TypeError) as exc:
+            raise ValueError(str(exc)) from exc
+        if policy_name_of(policy_class) != evaluation.policy:
+            raise ValueError(
+                f"the recipe's evaluation {policy_class.__name__} is a {policy_name_of(policy_class)!r} policy: "
+                f"evolution.evaluation.policy must be {policy_name_of(policy_class)}, not {evaluation.policy}"
+            )
+        if method.runs_agent and not method.runs_without_agent and self.agent is None:
+            raise ValueError(
+                f"{type(method).__name__} runs a coding agent: set harness.agent in the deployment, with a sandbox "
+                "this host can run (sandbox: none runs the agent without isolation)"
+            )
+        if scorer is None and evaluation.policy != "none":
+            raise ValueError("harness evolution requires a scorer unless the evaluation policy is none")
+        if scorer is None and settings.offline:
+            # An offline job plays the imported train tasks and scores each run.
+            raise ValueError("offline runs score each train task, so they need evaluation.scorer")
+        if scorer is not None:
+            evaluation_selection(scorer, self.worker_executor)
+        if (
+            settings.task_directories(self.descriptor)
+            and not self.descriptor.takes_task_directory
+            and self.settings.executor != "local"
+        ):
+            raise ValueError(
+                "Harbor task directories run in their own containers, which are the runs' boundary: "
+                "set harness.executor to local in the deployment"
+            )
+        built = JobObjects(settings, method, scorer, collector, policy_class)
+        self.built_objects[key] = built
+        return built
+
+    def add_job_objects(self, objects: JobObjects) -> None:
+        """Make the jobs whose ``harness`` parameter is ``objects.settings`` run with ``objects``, in place of the
+        objects that ``job_objects`` would build: for code that holds the method or the scorer as Python objects,
+        such as an example's driver."""
+        self.built_objects[objects.settings.key()] = objects
+
+    def objects_of(self, job: TrainingJob) -> JobObjects:
+        """The objects of ``job``'s ``harness`` parameter (``job_objects``); ``ValueError`` without a usable one."""
+        return self.job_objects(HarnessJobSettings.from_json(job.parameters.get("harness")))
 
     @property
     def name(self) -> str:
@@ -227,6 +317,7 @@ class HarnessTrainingComponent(LocalJobComponent):
 
     def check_job(self, job: TrainingJob) -> None:
         job_component(job)
+        self.objects_of(job)
         tasks = job.parameters.get("evaluation_tasks")
         if tasks is not None and (not isinstance(tasks, list) or not all(isinstance(task, str) for task in tasks)):
             raise ValueError("parameters.evaluation_tasks of a harness job must be a list of task paths or null")
@@ -271,74 +362,90 @@ class HarnessTrainingComponent(LocalJobComponent):
             return status
         return JobStatus(job_id, "failed", status.checkpoints, metrics=outcome["metrics"], error=outcome["error"])
 
-    def backend_for(self, scenario: str, component: str) -> HarnessBackend:
-        """The backend of ``component``'s jobs in ``scenario``: made at the first job, then kept."""
+    def backend_for(self, scenario: str, component: str, objects: JobObjects) -> HarnessBackend:
+        """The backend of ``component``'s jobs in ``scenario`` with ``objects``: made at the first job, then kept
+        while the jobs name the same settings. A job with other settings closes the kept backend and makes a new one
+        on the same history and job records."""
         key = (scenario, component)
-        if key not in self.backends:
-            self.backends[key] = self.build_backend(scenario, component)
-        return self.backends[key]
+        kept = self.backends.get(key)
+        if kept is not None and kept[0] == objects.settings.key():
+            return kept[1]
+        if kept is not None:
+            kept[1].close()
+        backend = self.build_backend(scenario, component, objects)
+        self.backends[key] = (objects.settings.key(), backend)
+        return backend
 
     def check_tree(self, tree: HarnessTree) -> None:
         """Raise ``ValueError`` for a tree that fails validation for the deployment's adapter."""
         self.facts.check_tree(tree)
 
-    def build_policy(self, backend: HarnessBackend) -> CandidateEvaluationPlugin:
-        """The selection policy that ``evolution.evaluation.policy`` names, measuring through ``backend``."""
-        evaluation = self.settings.evaluation
-        if evaluation.policy == "compare":
-            return ComparePolicy(backend, statistic=evaluation.statistic, min_margin=evaluation.min_margin)
-        if evaluation.policy == "floor":
-            return FloorPolicy(backend, floor_score=evaluation.floor_score)
-        return NoEvaluationPolicy()
+    def build_policy(self, backend: HarnessBackend, objects: JobObjects) -> CandidateEvaluationPlugin:
+        """The publication policy of a job with ``objects``, measuring through ``backend``: ``objects.policy_class``.
+        A publication policy is built as the built-in policy that it inherits, with the settings of the job's
+        ``evolution.evaluation``. Any other ``Evaluation`` is built without arguments and runs as an
+        ``EvaluationPolicy``."""
+        evaluation = objects.settings.evaluation
+        policy_class = objects.policy_class
+        if not issubclass(policy_class, PublicationPolicy):
+            return EvaluationPolicy(backend, policy_class())
+        if issubclass(policy_class, ComparePolicy):
+            return policy_class(backend, statistic=evaluation.statistic, min_margin=evaluation.min_margin)
+        if issubclass(policy_class, FloorPolicy):
+            return policy_class(backend, floor_score=evaluation.floor_score)
+        if issubclass(policy_class, NoEvaluationPolicy):
+            return policy_class()
+        raise ConfigError(
+            f"{policy_class.__name__} inherits none of ComparePolicy, FloorPolicy and NoEvaluationPolicy"
+        )
 
-    def build_backend(self, scenario: str, component: str) -> HarnessBackend:
+    def build_backend(self, scenario: str, component: str, objects: JobObjects) -> HarnessBackend:
         """A new backend of ``component`` in ``scenario``: the binary installed, the history, the evaluator, the
         tasks, the records and the coding agent bound. It reads no snapshots: each job names its head.
 
         Raise ``ConfigError`` when the state directory cannot hold the history, when the deployment has no
         inference runtime, and for a task manifest that names no eval task.
         """
-        evolution, evaluation = self.settings.evolution, self.settings.evaluation
+        settings, evaluation = objects.settings, objects.settings.evaluation
         # Each component of a composed scenario keeps its own history and records.
-        root = evolution.component_state_dir(scenario, component)
+        root = self.settings.component_state_dir(scenario, component)
         try:
             history = History.open(root / HISTORY_DIR)
         except OSError as exc:
-            raise ConfigError(f"evolution.state_dir cannot hold {root}: {exc}") from exc
+            raise ConfigError(f"harness.state_dir cannot hold {root}: {exc}") from exc
         models = self.models.bindings(scenario)
-        evaluator = None if self.scorer is None else self.build_evaluator(models, history, self.scorer)
+        evaluator = None if objects.scorer is None else self.build_evaluator(models, history, objects)
         return HarnessBackend(
             descriptor=self.descriptor,
-            method=self.method,
+            method=objects.method,
             # Only a method that runs the agent through its services gets it bound here.
-            agent=self.agent.bind() if self.agent is not None and self.method.runs_agent else None,
+            agent=self.agent.bind() if self.agent is not None and objects.method.runs_agent else None,
             evaluator=evaluator,
             tasks=EvaluationTasks(
                 seed_tasks=configured_tasks(evaluation),
                 collect_failures=evaluation.collect_failures,
-                collector=self.collector,
+                collector=objects.collector,
                 max_collected=evaluation.max_collected_tasks,
                 max_collected_per_client=evaluation.max_collected_per_client,
             ),
             history=history,
             models=models,
-            limits=JobLimits(
-                max_steps=evolution.max_steps,
-                max_failure_streak=evolution.max_failure_streak,
-                max_model_calls_per_step=evolution.max_model_calls_per_step,
-                max_runs_per_step=evolution.max_runs_per_step,
-            ),
+            limits=settings.limits,
             records=JobRecord(root / JOB_RECORDS_DIR),
-            task_directories=self.settings.task_directories(self.descriptor),
+            task_directories=settings.task_directories(self.descriptor),
         )
 
-    def build_evaluator(self, models: ModelBindings, history: History, scorer: TaskScorer) -> HarnessTaskEvaluator:
-        """The run evaluator: the adapter's binary installed, the worker pool placed, ``scorer`` bound."""
-        evolution, evaluation = self.settings.evolution, self.settings.evaluation
+    def build_evaluator(self, models: ModelBindings, history: History, objects: JobObjects) -> HarnessTaskEvaluator:
+        """The run evaluator: the adapter's binary installed, the worker pool placed, the scorer of ``objects``
+        bound."""
+        deployment, evaluation = self.settings, objects.settings.evaluation
+        scorer = objects.scorer
+        if scorer is None:
+            raise ValueError("the run evaluator needs the job's scorer")
         descriptor: AdapterDescriptor = self.descriptor
-        executor, binary = self.executor.for_program(AdapterProgram(descriptor), binary=evolution.binary)
+        executor, binary = self.executor.for_program(AdapterProgram(descriptor), binary=deployment.binary)
         executor.preflight()
-        selection, requirements = evaluation_selection(scorer, self.settings.worker_executor)
+        selection, requirements = evaluation_selection(scorer, self.worker_executor)
         # The evaluation context names the scorer by its setting. A scorer built in Python has no setting: its
         # class and the instance name it, so no other scorer reuses its scores, and a restart reuses none of them.
         setting = evaluation.scorer
@@ -352,11 +459,11 @@ class HarnessTrainingComponent(LocalJobComponent):
             scorer_name=scorer_name,
             models=models,
             binary=binary,
-            binary_setting=evolution.binary,
+            binary_setting=deployment.binary,
             executor_setting=json.dumps(
                 {
-                    "executor": evolution.executor,
-                    "sandbox": None if evolution.sandbox is None else dict(evolution.sandbox),
+                    "executor": deployment.executor,
+                    "sandbox": None if deployment.sandbox is None else dict(deployment.sandbox),
                 },
                 sort_keys=True,
                 default=str,
@@ -368,7 +475,7 @@ class HarnessTrainingComponent(LocalJobComponent):
             worker_selection=selection,
             worker_requirements=requirements,
             history=history,
-            task_directories=self.settings.task_directories(descriptor),
+            task_directories=objects.settings.task_directories(descriptor),
             agent_host=evaluation.agent_host,
         )
 
@@ -424,7 +531,8 @@ class HarnessTrainingComponent(LocalJobComponent):
         # The row of a request's job names the request, so its request page settles on that row.
         named = {} if request is None else {"training_request": {"id": request.id, **request.to_json()}}
         component = job_component(job)
-        backend = self.backend_for(job.scenario, component)
+        objects = self.objects_of(job)
+        backend = self.backend_for(job.scenario, component, objects)
         ended_jobs, state = self.state_after(job.previous_job_id or parameters.get("previous_job"))
         tree = HarnessTree.read(Path(job.start))
         # The tree's checksum names the head: a job needs no artifact ID of its start.
@@ -448,7 +556,9 @@ class HarnessTrainingComponent(LocalJobComponent):
                 if not isinstance(candidate, UpdateCandidate):
                     raise TypeError("a harness job's candidate must be an UpdateCandidate")
                 try:
-                    result = backend.settle_job(prepared, self.build_policy(backend).evaluate_and_decide(candidate))
+                    result = backend.settle_job(
+                        prepared, self.build_policy(backend, objects).evaluate_and_decide(candidate)
+                    )
                 except BaseException:
                     backend.abort_job(prepared)
                     raise
@@ -501,15 +611,15 @@ class HarnessTrainingComponent(LocalJobComponent):
         """Close the backends of ``scenario`` and move its directory of history and job records to
         ``archived/<scenario>`` beside it. A scenario ID is deleted once and never used again."""
         for key in [key for key in self.backends if key[0] == scenario]:
-            self.backends.pop(key).close()
-        directory = self.settings.evolution.scenario_state_dir(scenario)
+            self.backends.pop(key)[1].close()
+        directory = self.settings.scenario_state_dir(scenario)
         if directory.exists():
             destination = directory.parent / "archived" / directory.name
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(directory), str(destination))
 
     def close_resources(self) -> None:
-        for backend in self.backends.values():
+        for _, backend in self.backends.values():
             backend.close()
         self.backends.clear()
 
@@ -519,5 +629,6 @@ __all__ = [
     "HISTORY_DIR",
     "JOB_RECORDS_DIR",
     "HarnessTrainingComponent",
+    "JobObjects",
     "job_component",
 ]

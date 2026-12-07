@@ -1,6 +1,6 @@
 """Convert Reef wire payloads into Slime's external rollout format.
 
-``to_slime_rollout_data`` resolves the payload's loss family, lets the family
+``to_slime_rollout_data`` checks that the payload names the loss family that trains it, lets the family
 build its rollout data (``SlimeAlgorithm.build_rollout_data``), and enforces
 what every family shares: the producing artifact of each row and the family's
 advantage contract. The shared policy row is ``reef.train.slime_backend.policy_rows``.
@@ -11,16 +11,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from reef.train.objectives import RecipeObjectives
-from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.loss_families import UnknownLossFamilyError, resolve_loss_family
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 
 
-def to_slime_rollout_data(payload: Mapping[str, Any], objectives: RecipeObjectives) -> dict:
-    """Validate and convert Reef rows into Slime's external rollout payload.
-
-    The payload's ``loss`` resolves through ``objectives``, the recipe's declaration, first.
-    """
+def to_slime_rollout_data(payload: Mapping[str, Any], family: SlimeAlgorithm) -> dict:
+    """Validate and convert Reef rows into Slime's external rollout payload, for the loss family ``family`` that
+    trains it. The payload's ``loss`` must be the family's ``loss_family``."""
     if not isinstance(payload, Mapping):
         raise ValueError("Reef training payload must be an object")
 
@@ -31,16 +27,12 @@ def to_slime_rollout_data(payload: Mapping[str, Any], objectives: RecipeObjectiv
         )
 
     loss = payload.get("loss")
-    if not isinstance(loss, str):
-        raise ValueError(f"unsupported Reef training loss: {loss!r}")
-    try:
-        spec = resolve_loss_family(loss, objectives)
-    except UnknownLossFamilyError as exc:
-        raise ValueError(f"unsupported Reef training loss: {loss!r} ({exc})") from exc
+    if loss != family.loss_family:
+        raise ValueError(f"unsupported Reef training loss: {loss!r}; the loss family {family.loss_family!r} trains it")
 
-    data = spec.build_rollout_data(payload, samples)
+    data = family.build_rollout_data(payload, samples)
     _attach_producing_artifact_ids(data, payload, samples)
-    _enforce_spec_advantages(spec, payload)
+    _enforce_spec_advantages(family, payload)
     return data
 
 

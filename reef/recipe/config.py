@@ -8,7 +8,9 @@ from typing import Any
 
 import yaml
 
+from reef.core.plugins import PluginConfigError
 from reef.recipe.errors import RecipeConfigError
+from reef.recipe.stages import pipeline_section
 
 
 def load_recipe_config(path: str | Path) -> dict[str, Any]:
@@ -36,8 +38,49 @@ def recipe_config_from_mapping(loaded: Any) -> dict[str, Any]:
     return config
 
 
+#: The keys of a file's ``recipe`` section that hold the config of a recipe's stage, and the key of that stage in
+#: the ``pipeline`` section.
+RECIPE_STAGE_KEYS: Mapping[str, str] = {"samples": "samples", "jobs": "jobs"}
+
+
+def stage_config_in_pipeline(config: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of ``config``, a file's sections, with ``recipe.samples`` and ``recipe.jobs`` moved into ``pipeline``.
+
+    ``recipe.samples`` becomes ``pipeline.samples.config``, the config of the recipe's samples class, and
+    ``recipe.jobs`` becomes ``pipeline.jobs.config``, the config of its jobs class. The rest of the file is copied as
+    it is. ``RecipeConfigError``: ``recipe``, ``pipeline`` or a stage section is not an object, the ``pipeline``
+    section has a key that names no stage, or the file sets the config of one stage in both places.
+    """
+    resolved = dict(config)
+    if isinstance(resolved.get("pipeline"), Mapping):
+        try:
+            resolved["pipeline"] = pipeline_section(resolved["pipeline"])
+        except PluginConfigError as exc:
+            raise RecipeConfigError(str(exc)) from exc
+    recipe = resolved.get("recipe")
+    if not isinstance(recipe, Mapping) or not any(key in recipe for key in RECIPE_STAGE_KEYS):
+        return resolved
+    recipe = dict(recipe)
+    stages = resolved.get("pipeline") or {}
+    if not isinstance(stages, Mapping):
+        raise RecipeConfigError("pipeline must be an object")
+    pipeline = dict(stages)
+    for key, stage in RECIPE_STAGE_KEYS.items():
+        if key not in recipe:
+            continue
+        stage_section = pipeline.get(stage) or {}
+        if not isinstance(stage_section, Mapping):
+            raise RecipeConfigError(f"pipeline.{stage} must be an object")
+        if "config" in stage_section:
+            raise RecipeConfigError(f"recipe.{key} and pipeline.{stage}.config both set the {stage} config; keep one")
+        pipeline[stage] = {**stage_section, "config": recipe.pop(key)}
+    resolved["recipe"] = recipe
+    resolved["pipeline"] = pipeline
+    return resolved
+
+
 def recipe_config_from_section(section: Any, path: str, framework_sections: tuple[str, ...] = ()) -> dict[str, Any]:
-    """Read a ``{implementation, config, runtime}`` section into a flat recipe config, before validation.
+    """Read a ``{implementation, config, report}`` section into a flat recipe config, before validation.
 
     ``path`` names the section in error messages: ``recipe`` in a file, or
     ``components.<name>`` in a composite recipe. A field under ``config`` goes
@@ -54,9 +97,9 @@ def recipe_config_from_section(section: Any, path: str, framework_sections: tupl
             "see the configuration layout in docs/reference/configuration.rst"
         )
     for key in section:
-        if key not in ("implementation", "config", "runtime"):
+        if key not in ("implementation", "config", "report"):
             raise RecipeConfigError(
-                f"{path}.{key} is not accepted: {path} takes implementation, config and runtime; "
+                f"{path}.{key} is not accepted: {path} takes implementation, config and report; "
                 f"recipe fields go under {path}.config"
             )
     supplied = section.get("config", {})
@@ -76,8 +119,8 @@ def recipe_config_from_section(section: Any, path: str, framework_sections: tupl
     for name in sections:
         if name in resolved and not isinstance(resolved[name], Mapping):
             raise RecipeConfigError(f"{path}.config.{name} must be an object")
-    if "runtime" in section:
-        resolved["runtime"] = section["runtime"]
+    if section.get("report") is not None:
+        resolved["report"] = section["report"]
     return resolved
 
 
@@ -85,13 +128,13 @@ def recipe_config_from_file_layout(loaded: Any) -> dict[str, Any]:
     """Read a recipe file's public sections into a flat recipe config.
 
     The file selects its class under ``recipe.implementation``, its fields under
-    ``recipe.config`` and its runtime under ``recipe.runtime``. A standalone
-    file names its model in the ``inference`` section; a deployment supplies
-    its already resolved runtime instead.
+    ``recipe.config``, the config of its stages under ``recipe.samples`` and
+    ``recipe.jobs`` (``stage_config_in_pipeline``) and its report type under ``recipe.report``. A standalone file
+    names its model in the ``inference`` section; a deployment supplies its already resolved runtime instead.
     """
     if not isinstance(loaded, Mapping):
         raise RecipeConfigError("recipe config must be a YAML object")
-    config = dict(loaded)
+    config = stage_config_in_pipeline(loaded)
     resolved = recipe_config_from_section(config.get("recipe"), "recipe")
     for section in ("execution", "executors", "pipeline", "activation"):
         if section in config:

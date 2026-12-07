@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -11,25 +12,23 @@ from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingCompon
 from tests.support.serving import wait_for_serving
 
 from reef.artifact import Artifact, DefaultStart, DirectorySource, InMemoryRepositoryBackend
-from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
-from reef.control.scenario.factory import ItemStart
+from reef.control.scenario.factory import FixedRecipe, ItemStart
 from reef.control.scenario.registry import InstanceState
+from reef.control.trainers.job_loop import JobLoopState
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginReference
 from reef.core.snapshot import ItemIdentity, RootSource
 from reef.harness.adapters import get_adapter
-from reef.harness.sync import HARNESS_COMPONENT, HarnessFiles
-from reef.recipe import CompositeRecipe, Recipe, RecipeConfigError
-from reef.recipe.harness import HarnessLayout
+from reef.recipe import Recipe, RecipeConfigError
+from reef.recipe.stages import PipelineSettings
 from reef.samples import NoSamples
 from reef.storage.scenario.commits import SCENARIO_METADATA_KEY
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingComponent
-from reef.train.jobs import JobLoopState
-from reef.train.pipeline import PipelineSettings
-from reef.train.sample2job import NoJobData
+from reef.train.harness_backend.facts import HarnessFacts
+from reef.train.jobs import NoJobData
 
 
 def test_dispatcher_constructor_has_no_redundant_scenario_binding_stores() -> None:
@@ -451,12 +450,12 @@ def weights_dispatcher(tmp_path, backend_factory, model: str) -> Dispatcher:
     """A dispatcher of the test policy recipe whose training component's default start is the model ``model``."""
     component = _RootImportingComponent(model)
     return Dispatcher(
-        TestPolicyRecipe(),
         backend_factory,
         live=live_objects(component, StubInferenceRuntime(shared_by_training_scenarios=True)),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
 
 
@@ -552,23 +551,6 @@ class _NoArtifactStarts(_RootImportingComponent):
         return self.base_start
 
 
-class ItemTreeRecipe(Recipe):
-    """A recipe with Recipe's fields that serves an importable pi harness and runs no training jobs.
-
-    Scenario creation tests use its fixed default tree and harness layout as a composite's second component.
-    """
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        descriptor = get_adapter("pi")
-        harness = ComponentSpec(
-            files=HarnessFiles(descriptor), kind="harness_plugin", layout=HarnessLayout(descriptor)
-        )
-        return ScenarioComponents({HARNESS_COMPONENT: harness})
-
-    def default_start(self) -> DefaultStart:
-        return DefaultStart(files={"rules.md": "default rules"})
-
-
 @pytest.mark.unit
 @pytest.mark.parametrize("component", ["weights", "harness"])
 @pytest.mark.parametrize("accepts_item", [False, True])
@@ -576,8 +558,12 @@ def test_composite_item_roots_are_checked_before_registration(
     tmp_path: Path, component: str, accepts_item: bool
 ) -> None:
     training = _RootImportingComponent("base-model") if accepts_item else _NoArtifactStarts("base-model")
-    live = live_objects(training, StubInferenceRuntime(shared_by_training_scenarios=True))
-    recipe = CompositeRecipe(components={"weights": TestPolicyRecipe(), "harness": ItemTreeRecipe()})
+    # The deployment declares a pi harness beside the weights, which no job trains.
+    live = replace(
+        live_objects(training, StubInferenceRuntime(shared_by_training_scenarios=True)),
+        harness_facts=HarnessFacts(get_adapter("pi")),
+    )
+    recipe = TestPolicyRecipe()
     backend_factory = InMemoryRepositoryBackend.factory()
     directory = tmp_path / "item"
     directory.mkdir()
@@ -593,11 +579,11 @@ def test_composite_item_roots_are_checked_before_registration(
         component,
     )
     dispatcher = Dispatcher(
-        recipe,
         backend_factory,
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
     try:
         if accepts_item:
@@ -653,11 +639,11 @@ def test_an_item_root_is_checked_by_the_layout_and_the_training_start_before_it_
 
     component = _NoArtifactStarts("base-model")
     pinned = Dispatcher(
-        TestPolicyRecipe(),
         InMemoryRepositoryBackend.factory(),
         live=live_objects(component, StubInferenceRuntime(shared_by_training_scenarios=True)),
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
     try:
         with pytest.raises(ValueError, match="trains only its configured weights"):
@@ -671,14 +657,12 @@ def test_an_item_root_is_checked_by_the_layout_and_the_training_start_before_it_
 def test_a_stage_that_refuses_its_config_fails_the_scenario_with_a_recipe_config_error(tmp_path: Path) -> None:
     """The scenario factory builds the trainers from the recipe's stages, and reports a stage's refusal as an error
     of the recipe's config."""
-    stages = PipelineSettings(
-        record2sample=PluginReference(NoSamples, {"typo": 1}), sample2job=PluginReference(NoJobData, {})
-    )
+    stages = PipelineSettings(samples=PluginReference(NoSamples, {"typo": 1}), jobs=PluginReference(NoJobData, {}))
     dispatcher = Dispatcher(
-        Recipe(pipeline_stages=stages),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(Recipe(pipeline_stages=stages)),
     )
     try:
         with pytest.raises(RecipeConfigError, match="typo"):

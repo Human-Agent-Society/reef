@@ -13,22 +13,22 @@ import pytest
 import ray
 from ray.exceptions import RayTaskError
 
-from reef.inference import process
-from reef.inference.process import (
+from reef.inference.engines import process
+from reef.inference.engines.process import (
     PORT_CONFLICT_SPREAD,
     EngineStartup,
     PortConflictError,
     check_server_owner,
     ports_in_use,
 )
-from reef.inference.sglang import launch as sglang_launch
-from reef.inference.sglang.config import SGLangSettings
-from reef.inference.sglang.launch import SGLangCluster, SGLangEngineGroup
-from reef.inference.vllm import engine as vllm_engine
-from reef.inference.vllm.config import VLLMSettings
-from reef.inference.vllm.engine import ReefVLLMEngine
-from reef.inference.vllm.launch import VLLMEngineGroup
-from reef.inference.vllm.worker import VLLMWorker
+from reef.inference.engines.sglang import launch as sglang_launch
+from reef.inference.engines.sglang.config import SGLangSettings
+from reef.inference.engines.sglang.launch import SGLangCluster, SGLangEngineGroup
+from reef.inference.engines.vllm import engine as vllm_engine
+from reef.inference.engines.vllm.config import VLLMSettings
+from reef.inference.engines.vllm.engine import ReefVLLMEngine
+from reef.inference.engines.vllm.launch import VLLMEngineGroup
+from reef.inference.engines.vllm.worker import VLLMWorker
 
 NOT_READY = RuntimeError("inference process did not become ready")
 #: The tests' release window, in fake seconds; ports are checked again every second.

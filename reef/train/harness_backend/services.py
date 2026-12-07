@@ -35,7 +35,7 @@ class JobServices(Services):
     ``evaluate`` starts in the job, 0 for no bound. ``runs_run`` counts
     the runs started so far, also those of a call whose scorer raised,
     so a method that retries after an error stays within the bound.
-    Purpose: the backend makes one per job and passes it to ``Method.run``.
+    Purpose: the backend makes one per job and passes it to ``HarnessAlgorithm.run``.
     """
 
     def __init__(
@@ -101,7 +101,7 @@ class JobServices(Services):
 
     def run_agent(self, prompt: str, *, tree: HarnessTree, model: str) -> AgentOutcome:
         if self.agent_execution is None:
-            raise RuntimeError("no coding agent runs for this method: it needs runs_agent and evolution.agent")
+            raise RuntimeError("no coding agent runs for this method: it needs runs_agent and harness.agent")
         return run_agent(self.agent_execution, self.workspace, self, prompt, tree=tree, model=model)
 
 

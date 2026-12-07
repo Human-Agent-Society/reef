@@ -14,6 +14,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import (
+    DeclaredFacts,
     RunningEngines,
     StubFacts,
     StubInferenceRuntime,
@@ -23,10 +24,12 @@ from tests.support.runtime_stubs import (
 from tests.support.serving import Engines
 
 from reef.api.app import create_app
-from reef.api.inference_service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
+from reef.api.inference.service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
 from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import Artifact, SnapshotRef
+from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers import serving
 from reef.control.workers.serving import ServingWorker
@@ -48,6 +51,7 @@ from reef.inference.startup import StartupFailedError, StartupStoppedError, rede
 from reef.recipe.base import Recipe
 from reef.recipe.composite import CompositeRecipe
 from reef.storage.coordination.served_models import (
+    INFERENCE_OWNER_QUEUE,
     REDEPLOY,
     REPLACED,
     SERVE_ARTIFACT_KIND,
@@ -56,8 +60,8 @@ from reef.storage.coordination.served_models import (
     STOP_SERVING_KIND,
 )
 from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
-from reef.storage.sql.coordination import memory_coordination, open_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination, open_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 STATUS = "/reef/scenarios/math/inference/status"
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hello"}]}
@@ -121,16 +125,16 @@ def startup(tmp_path):
     coordination = memory_coordination()
     storage = SQLiteScenarioStorage(tmp_path / "records")
     control = Dispatcher(
-        recipe,
         backends,
         live=live,
         scenario_storage=storage,
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
+        recipes=FixedRecipe(recipe),
     )
     worker = ServingWorker(
-        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
     inference = build_inference_app(coordination.served_models, storage, FixedEngineClients(Answer()), tokens=None)
     try:
@@ -211,22 +215,27 @@ def test_full_weight_worker_restores_its_component_after_a_failed_load_and_takeo
     engines = Engines()
     runtime = FullWeightServingRuntime(RunningEngines(engines), Answer(), model_path="test-model")
     weights = TestPolicyRecipe()
-    recipe = CompositeRecipe(components={"weights": weights, "records": Recipe()}) if composite else weights
-    # Control and inference hold the facts of the training backend, and no training component.
-    live = LiveObjects(runtime=runtime, training_facts=StubFacts(StubTrainingComponent()))
+    recipe = CompositeRecipe(components={"weights": weights, "harness": Recipe()}) if composite else weights
+    # Control and inference hold the facts of the training backend, and no training component. A composite's
+    # deployment also declares a harness, which no job trains.
+    live = LiveObjects(
+        runtime=runtime,
+        training_facts=StubFacts(StubTrainingComponent()),
+        harness_facts=DeclaredFacts(ComponentSpec(files=TextFileTree()), name="harness") if composite else None,
+    )
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = memory_coordination()
     control = Dispatcher(
-        recipe,
         backends,
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
+        recipes=FixedRecipe(recipe),
     )
     worker = ServingWorker(
-        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
     try:
         control.create_scenario("math")
@@ -259,7 +268,6 @@ def test_full_weight_worker_restores_its_component_after_a_failed_load_and_takeo
         attached = AttachedEngines(engines)
         restarted = WaitingRuntime(attached)
         worker = ServingWorker(
-            recipe,
             replace(live, runtime=restarted),
             backends,
             coordination,
@@ -415,9 +423,8 @@ def test_a_standby_recovers_completed_selections_after_the_owner_stops(startup, 
     runtime.release.set()
     assert worker.run_once()
     replacement = PausedRuntime()
-    recipe = TestPolicyRecipe()
     live = live_objects(StubTrainingComponent(tmp_path / "replacement"), replacement)
-    standby = ServingWorker(recipe, live, worker.backends, control.coordination, worker_id="standby")
+    standby = ServingWorker(live, worker.backends, control.coordination, worker_id="standby")
 
     async def run() -> None:
         async with TestClient(TestServer(inference_app)) as client:
@@ -463,7 +470,7 @@ def test_a_new_owner_removes_the_routes_at_another_url_before_it_opens_its_runti
 
     monkeypatch.setattr(replacement, "open", open_slowly)
     live = live_objects(StubTrainingComponent(tmp_path / "replacement"), replacement)
-    standby = ServingWorker(TestPolicyRecipe(), live, worker.backends, control.coordination, worker_id="standby")
+    standby = ServingWorker(live, worker.backends, control.coordination, worker_id="standby")
     # As in production, the replica reaches a row at a URL that its runtime does not serve through a plain proxy.
     clients = DeploymentEngineClients(replacement, provider_key=None, timeout_seconds=5)
     inference_app = build_inference_app(routes, control.storage, clients, tokens=None)
@@ -515,7 +522,7 @@ def test_a_new_owner_offers_its_runtime_only_the_routes_at_its_url(startup, tmp_
     monkeypatch.setattr(replacement, "adopt", lambda served: offered.append(served) or adopts)
     monkeypatch.setattr(replacement, "activate_checkpoint", activate_checkpoint)
     live = live_objects(StubTrainingComponent(tmp_path / "replacement"), replacement)
-    standby = ServingWorker(TestPolicyRecipe(), live, worker.backends, control.coordination, worker_id="standby")
+    standby = ServingWorker(live, worker.backends, control.coordination, worker_id="standby")
     try:
         assert standby.run_once()
     finally:
@@ -542,9 +549,8 @@ def test_a_fresh_owner_opens_the_runtime_before_cleanup(startup, tmp_path):
     )
     worker.stop()
     replacement = PausedRuntime()
-    recipe = TestPolicyRecipe()
     live = live_objects(StubTrainingComponent(tmp_path / "replacement"), replacement)
-    standby = ServingWorker(recipe, live, worker.backends, control.coordination, worker_id="standby")
+    standby = ServingWorker(live, worker.backends, control.coordination, worker_id="standby")
     try:
         assert standby.run_once()
         assert replacement.opens == 1 and replacement.stops == [served]
@@ -699,12 +705,12 @@ def test_an_offline_training_runtime_has_no_startup_request(tmp_path):
     live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
     coordination = memory_coordination()
     control = Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=coordination,
         components=frozenset({"control"}),
+        recipes=FixedRecipe(recipe),
     )
     try:
         control.create_scenario("math")
@@ -724,16 +730,16 @@ def served_scenarios(tmp_path, recipe, live, *scenarios):
     coordination = memory_coordination()
     storage = SQLiteScenarioStorage(tmp_path / "records")
     control = Dispatcher(
-        recipe,
         backends,
         live=live,
         scenario_storage=storage,
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
+        recipes=FixedRecipe(recipe),
     )
     worker = ServingWorker(
-        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
     try:
         for scenario in scenarios:
@@ -871,16 +877,16 @@ def stoppable(tmp_path, monkeypatch, request):
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = memory_coordination()
     control = Dispatcher(
-        recipe,
         backends,
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
+        recipes=FixedRecipe(recipe),
     )
     worker = ServingWorker(
-        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
     try:
         yield control, worker, runtime
@@ -899,7 +905,7 @@ def test_a_redeploy_stops_the_held_start_and_the_next_control_round_keeps_it(sto
     held = threading.Thread(target=worker.run_once)
     held.start()
     assert runtime.entered.wait(2)
-    control.redeploy("math")
+    control.serving.redeploy("math")
     redeploy = routes.current_request("math")
     assert redeploy.id != first.id and REDEPLOY in redeploy.payload
     # The held start stops within seconds, not when the engine would have started.
@@ -947,7 +953,7 @@ def test_retirement_preserves_an_endpoint_that_another_slot_serves(stoppable, mo
     routes = control.coordination.served_models
     served = routes.read_scenario("math")["active"]
     selection = routes.current_request("math").payload["selection"]
-    control.set_served("math", {})
+    control.serving.set_served("math", {})
     if standalone:
         monkeypatch.setattr(runtime, "serve_artifact", lambda artifact, scenario, serving_config: served)
         worker.queue.append(
@@ -960,7 +966,7 @@ def test_retirement_preserves_an_endpoint_that_another_slot_serves(stoppable, mo
             )
         )
     else:
-        control.set_served("math", {served.artifact_id: 100})
+        control.serving.set_served("math", {served.artifact_id: 100})
 
     finishing = threading.Event()
     publish = threading.Event()
@@ -1002,33 +1008,36 @@ def test_retirement_preserves_an_endpoint_that_another_slot_serves(stoppable, mo
 
 
 @pytest.mark.unit
-def test_a_cancelled_serve_item_stops_the_start_of_its_artifact(tmp_path, monkeypatch):
+@pytest.mark.parametrize("lost_queue", [SERVING_QUEUE, INFERENCE_OWNER_QUEUE])
+def test_lease_loss_stops_the_start_of_a_candidate(tmp_path, monkeypatch, lost_queue):
     # Two slots, so that each item runs on its own thread.
     runtime = StoppableRuntime(2)
     runtime.release.set()
     recipe = TestPolicyRecipe()
     live = live_objects(StubTrainingComponent(tmp_path / "checkpoints", shares_scenarios=True), runtime)
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-    # A short lease, so that the worker finds the cancellation within the test.
-    coordination = memory_coordination(lease_seconds=0.3)
+    # A lease short enough that the worker finds the cancellation within the test, and long enough that a
+    # renewal on a busy CI machine does not miss it: at 0.3 s the owner lost its lease and the test failed.
+    coordination = memory_coordination(lease_seconds=2.0)
     control = Dispatcher(
-        recipe,
         backends,
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
+        recipes=FixedRecipe(recipe),
     )
     worker = ServingWorker(
-        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
-    started, stopped = threading.Event(), threading.Event()
+    started, stopped, release = threading.Event(), threading.Event(), threading.Event()
 
     def serve_artifact(artifact, scenario, serving_config):
         started.set()
         while not stopping():
-            time.sleep(0.02)
+            if release.wait(0.02):
+                return
         stopped.set()
         raise StartupStoppedError
 
@@ -1042,13 +1051,17 @@ def test_a_cancelled_serve_item_stops_the_start_of_its_artifact(tmp_path, monkey
         worker.queue.append(NewWork(SERVING_QUEUE, "evaluation-candidate", "math", SERVE_ARTIFACT_KIND, payload))
         assert worker.run_once()
         assert started.wait(5)
-        worker.queue.cancel(SERVING_QUEUE, "evaluation-candidate", "the rollout stopped waiting")
+        item_id = "evaluation-candidate" if lost_queue == SERVING_QUEUE else worker.owner.item.id
+        worker.queue.cancel(lost_queue, item_id, "the claim ended")
         assert stopped.wait(5)
         worker.item_threads[-1].join(5)
-        # The cancellation stays the item's end.
         item = worker.queue.read(SERVING_QUEUE, "evaluation-candidate")
-        assert (item.state, item.error) == ("failed", "the rollout stopped waiting")
+        if lost_queue == SERVING_QUEUE:
+            assert (item.state, item.error) == ("failed", "the claim ended")
+        else:
+            assert item.state != "finished"
     finally:
+        release.set()
         worker.stop()
         control.close()
 
@@ -1117,7 +1130,7 @@ def stop_all_serving(control, worker, runtime):
     assert worker.run_once()
     artifact_id = control.get_or_create_scenario("math").serving_artifact_id()
     [served] = set(control.coordination.served_models.read_scenario("math").values())
-    assert control.set_served("math", {}) == {"served": {}}
+    assert control.serving.set_served("math", {}) == {"served": {}}
     return artifact_id, served
 
 
@@ -1129,7 +1142,7 @@ def test_a_redeploy_of_a_scenario_that_serves_nothing_starts_no_engine(startup):
     withdrawn = routes.current_request("math")
     assert withdrawn.state == "finished" and not withdrawn.payload
 
-    control.redeploy("math")
+    control.serving.redeploy("math")
     control.publisher.run_once()
     assert routes.current_request("math").id == withdrawn.id
     # The worker has no serving work, and the runtime activated only the first start.
@@ -1147,16 +1160,16 @@ def deployment(tmp_path, runtime):
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None)
     control = Dispatcher(
-        recipe,
         backends,
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
+        recipes=FixedRecipe(recipe),
     )
     worker = ServingWorker(
-        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
     return control, worker
 
@@ -1180,7 +1193,7 @@ def test_a_restart_of_a_scenario_that_serves_nothing_starts_no_engine(tmp_path):
         assert not restarted.get_or_create_scenario("math").serves
         restarted.publisher.run_once()
         assert not restarted_worker.run_once()
-        restarted.redeploy("math")
+        restarted.serving.redeploy("math")
         assert not restarted_worker.run_once()
         assert routes.current_request("math").id == withdrawn.id
         assert restarted_runtime.opens == 0 and restarted_runtime.activated == []
@@ -1207,17 +1220,17 @@ def test_a_scenario_that_stopped_all_serving_activates_the_same_artifact_again(s
 
     # Before the stop of its endpoint is due, the engine still serves the artifact: the route comes back, and the
     # runtime loads nothing.
-    assert control.set_served("math", {artifact_id: 100}) == {"served": {artifact_id: 100}}
+    assert control.serving.set_served("math", {artifact_id: 100}) == {"served": {artifact_id: 100}}
     assert worker.run_once()
     assert routes.read_scenario("math")["active"] == served
     assert len(runtime.activated) == 1 and runtime.stops == []
 
     # After the runtime stopped the endpoint, the same artifact needs a new activation.
-    control.set_served("math", {})
+    control.serving.set_served("math", {})
     routes.schedule_stop(ScheduledStop(served, 0), control_lease_number=control.publisher.lease_number)
     assert worker.run_once()
     assert runtime.stops == [served]
-    control.set_served("math", {artifact_id: 100})
+    control.serving.set_served("math", {artifact_id: 100})
     assert worker.run_once()
     assert len(runtime.activated) == 2
     assert routes.read_scenario("math")["active"] == served
@@ -1251,7 +1264,7 @@ def test_checkpoint_slots_keep_a_withdrawn_checkpoint_until_its_stop_and_then_lo
 
         # The scenario serves nothing. Its withdrawn route waits for its stop, so the release of what no route uses
         # runs and keeps the checkpoint in its slot.
-        assert control.set_served("math", {}) == {"served": {}}
+        assert control.serving.set_served("math", {}) == {"served": {}}
         assert not worker.run_once()
         assert not worker.release_due and runtime.bindings == {artifact_id: served}
 
@@ -1260,7 +1273,7 @@ def test_checkpoint_slots_keep_a_withdrawn_checkpoint_until_its_stop_and_then_lo
         routes.schedule_stop(ScheduledStop(served, 0), control_lease_number=control.publisher.lease_number)
         assert worker.run_once()
         assert runtime.bindings == {} and worker.activated == {} and first.backend.events[-1] == "pause"
-        control.set_served("math", {artifact_id: 100})
+        control.serving.set_served("math", {artifact_id: 100})
         assert worker.run_once()
         restored = routes.read_scenario("math")["active"]
         assert restored == runtime.bindings[artifact_id] and restored != served and restored.url == served.url

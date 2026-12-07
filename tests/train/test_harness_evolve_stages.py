@@ -13,23 +13,24 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from tests.support.harness_stages import harness_stages
 from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import task_for
 
 from reef.artifact import SnapshotRef
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import TaskSample
 from reef.core.reports import ReportValidationError
 from reef.core.tasks import write_harbor_task
-from reef.core.trajectories import recorded_payload, recorded_payloads, source_record_id
-from reef.recipe.harness import HarnessEvolutionRecipe
+from reef.core.trajectory.atif import recorded_payload, recorded_payloads, source_record_id
 from reef.samples.context import PipelineContext
-from reef.samples.traces import InferenceSamples, TraceSamples
+from reef.samples.reports import ReportSamples
+from reef.samples.traces import InferenceSamples
 from reef.storage.data.store import NewItem
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id
-from reef.train.pipeline import PipelineSettings, TrainingPipeline
-from reef.train.sample2job.traces import TraceJobData, TrainTaskJobData
+from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
 from reef.train.types import JobData
 
 
@@ -54,56 +55,16 @@ def _report(agent_record_id: str, score: object, references: list[str], feedback
     )
 
 
-#: The ``pipeline`` section that evolves on recorded inference traffic alone, without reports.
-INFERENCE_STAGES = {
-    "record2sample": {"module": "reef.samples.traces:InferenceSamples"},
-}
-
-
-def harness_stages(
-    *, inference: bool = False, buffer_size: int | None = None, job_samples: int | None = None
-) -> PipelineSettings:
-    """The harness evolution stages as a deployment's ``pipeline`` section configures them."""
-    section: dict = dict(INFERENCE_STAGES) if inference else {}
-    sizes = {"buffer_size": buffer_size, "job_samples": job_samples}
-    stage_config = {key: value for key, value in sizes.items() if value is not None}
-    if stage_config:
-        section["sample2job"] = {"config": stage_config}
-    return PipelineSettings.from_setting(section, spec=HarnessEvolutionRecipe.pipeline_spec(), environ={})
-
-
-def reports_pipeline(
-    context: PipelineContext, buffer_size: int | None = None, job_samples: int | None = None
-) -> TrainingPipeline:
-    """Harness traces from reported scores: the default stages, built directly."""
-    return TrainingPipeline(
-        context,
-        record2sample=TraceSamples(context),
-        sample2job=TraceJobData(context, buffer_size, job_samples),
-    )
-
-
-def records_pipeline(
-    context: PipelineContext, buffer_size: int | None = None, job_samples: int | None = None
-) -> TrainingPipeline:
-    """Harness traces from recorded inference traffic, unscored: the inference stages, built directly."""
-    return TrainingPipeline(
-        context,
-        record2sample=InferenceSamples(),
-        sample2job=TraceJobData(context, buffer_size, job_samples),
-    )
-
-
 def _processor() -> TrainingPipeline:
-    return harness_stages().build(PipelineContext("s"))
+    return TrainingPipeline.of(harness_stages(), PipelineContext("s"))
 
 
 def test_the_default_stages_train_reports_and_the_inference_stages_train_records() -> None:
-    reported = harness_stages(buffer_size=6, job_samples=2).build(PipelineContext("s"))
-    assert (type(reported.record2sample), type(reported.sample2job)) == (TraceSamples, TraceJobData)
+    reported = TrainingPipeline.of(harness_stages(buffer_size=6, job_samples=2), PipelineContext("s"))
+    assert (type(reported.samples), type(reported.jobs)) == (ReportSamples, TraceJobData)
     assert reported.buffer_size == 6
-    recorded = harness_stages(inference=True, job_samples=2).build(PipelineContext("s"))
-    assert (type(recorded.record2sample), type(recorded.sample2job)) == (InferenceSamples, TraceJobData)
+    recorded = TrainingPipeline.of(harness_stages(inference=True, job_samples=2), PipelineContext("s"))
+    assert (type(recorded.samples), type(recorded.jobs)) == (InferenceSamples, TraceJobData)
     assert recorded.buffer_size == 2, "the buffer takes one job's data"
 
 
@@ -129,7 +90,7 @@ def test_trace_processor_batches_a_failed_trace() -> None:
     assert sample.metadata.get("reward") == 0.0
     assert recorded_payload(sample)["messages"][0]["content"] == "skill"
     processor.acknowledge(batch.data_id)
-    retention = processor.record2sample.releasable_record_ids()
+    retention = processor.stage.releasable_record_ids()
     assert "rep-1" in retention
 
 
@@ -198,12 +159,12 @@ def test_trace_processor_rejects_a_report_without_references() -> None:
 
 
 def test_trace_processor_has_no_judge_hook() -> None:
-    for stage in (TrainingPipeline, TraceSamples, TraceJobData):
+    for stage in (TrainingPipeline, ReportSamples, TraceJobData):
         assert not hasattr(stage, "judge")
 
 
 def test_trace_processor_has_no_training_preparation_hook() -> None:
-    for stage in (TrainingPipeline, TraceSamples, TraceJobData):
+    for stage in (TrainingPipeline, ReportSamples, TraceJobData):
         assert not hasattr(stage, "next_commit")
         assert not hasattr(stage, "prepare")
 
@@ -218,13 +179,13 @@ def test_trace_processor_refuses_a_non_finite_score() -> None:
 
 
 def _record_processor() -> TrainingPipeline:
-    return harness_stages(inference=True).build(PipelineContext("s"))
+    return TrainingPipeline.of(harness_stages(inference=True), PipelineContext("s"))
 
 
 def test_record_driven_processor_batches_every_n_inferences_unscored() -> None:
     """The report-free policy: recorded traffic alone forms the batch, in
     arrival order, with score None on every sample."""
-    processor = harness_stages(inference=True, job_samples=2).build(PipelineContext("s"))
+    processor = TrainingPipeline.of(harness_stages(inference=True, job_samples=2), PipelineContext("s"))
     first = {"messages": [{"role": "user", "content": "first"}]}
     second = {"messages": [{"role": "user", "content": "second"}]}
     processor.push(_inference("inf-1", first))
@@ -239,7 +200,7 @@ def test_record_driven_processor_batches_every_n_inferences_unscored() -> None:
     assert {s.metadata.get("reward") for s in batch.samples} == {None}
 
     # The stored samples consume their records; the job data consumes the samples.
-    retention = processor.record2sample.releasable_record_ids()
+    retention = processor.stage.releasable_record_ids()
     assert retention == frozenset({"inf-1", "inf-2"})
 
     consumed = processor.acknowledge(batch.data_id)
@@ -251,7 +212,7 @@ def test_record_driven_processor_releases_reports_untouched() -> None:
     processor = _record_processor()
     processor.push(_report("rep-1", 0.0, ["inf-0"], feedback="ignored"))
     assert not processor.ready(1)
-    retention = processor.record2sample.releasable_record_ids()
+    retention = processor.stage.releasable_record_ids()
     assert retention == frozenset({"rep-1"})
 
     processor.push(_inference("inf-1", {"messages": []}))
@@ -262,7 +223,7 @@ def test_record_driven_processor_releases_reports_untouched() -> None:
 
 
 def test_record_driven_processor_overflow_stays_pending_for_the_next_batch() -> None:
-    processor = harness_stages(inference=True, job_samples=2).build(PipelineContext("s"))
+    processor = TrainingPipeline.of(harness_stages(inference=True, job_samples=2), PipelineContext("s"))
     for index in range(3):
         processor.push(_inference(f"inf-{index}", {"messages": []}))
     batch = processor.build_job_data(2)
@@ -288,7 +249,7 @@ def add_tasks(samples: SampleStore, root: Path, split: str, *names: str) -> None
 def offline_pipeline(samples: SampleStore, *, job_samples: int, buffer_size: int | None = None) -> TrainingPipeline:
     """An offline pipeline of the scenario whose samples are ``samples``, in ``auto``."""
     context = PipelineContext("offline", samples=samples.for_trainer(""))
-    return TrainingPipeline(context, sample2job=TrainTaskJobData(context, buffer_size, job_samples))
+    return TrainingPipeline(context, jobs=TrainTaskJobData(context, buffer_size, job_samples))
 
 
 def task_names(data: JobData) -> list[str]:
@@ -325,8 +286,8 @@ def test_one_job_holds_traces_or_train_tasks_never_both(tmp_path: Path) -> None:
     context = PipelineContext("s", samples=samples.for_trainer(""))
     pipeline = TrainingPipeline(
         context,
-        record2sample=TraceSamples(context),
-        sample2job=TrainTaskJobData(context, 4, 1),
+        samples=ReportSamples(context),
+        jobs=TrainTaskJobData(context, 4, 1),
     )
     pipeline.push(_inference("inf-1", {"messages": []}))
     pipeline.push(_report("rep-1", 0.0, ["inf-1"]))

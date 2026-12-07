@@ -127,22 +127,31 @@ Reads one evaluation.
        ``queued``, ``running``, ``finished`` or ``failed``.
 
    ``request``, ``created_at``, ``finished_at`` : object, number
-       The normalized request, and Unix seconds.
+       The normalized request, and Unix seconds. When the evaluation pinned its task files,
+       ``request.task_digests`` lists the accepted file digest of each task: entry ``i`` is the digest of
+       ``request.task_names[i]``. An evaluation without file pins has no ``task_digests``. The list of evaluations
+       and the summaries leave it out.
 
    ``policy_evaluation`` : object
        ``{harness, model, scores}`` when finished.
 
    ``mean_score``, ``benchmark_scores`` : number, list
        The mean of the scored rollouts (a missing score does not count as 0), or of the benchmark means with
-       ``benchmark`` averaging; and each benchmark's task count and mean.
+       ``benchmark`` averaging; and each benchmark's task count and mean. With ``benchmark`` averaging,
+       ``mean_score`` is null until every benchmark has a score.
 
    ``error`` : string or null
        Why it failed.
 
    ``progress`` : object or null
-       ``total``, ``ended`` (without cancelled), ``scored``, ``failed``, ``cancelled``, ``running``, ``mean_score``,
-       ``eta_seconds`` and ``benchmarks``. With ``score_levels=true``, ``score_levels`` counts ``full`` (≥ 1),
-       ``part``, ``zero`` (≤ 0), ``failed`` and ``pending``. It stays after the queue deletes the rollouts.
+       ``total``, ``ended`` (without cancelled), ``scored``, ``failed``, ``cancelled``, ``running``,
+       ``trial_end_known``, ``timed_out``, ``truncated``, ``mean_score``, ``eta_seconds`` and ``benchmarks``.
+       ``trial_end_known`` counts the scored rollouts whose result records how the trial ended; a rollout that an
+       older Reef scored does not record it. Among those, ``timed_out`` counts the rollouts whose agent ran out of the
+       task's time, and ``truncated`` the rollouts with ``truncated_calls`` above 0. Each benchmark has the same
+       counts. Progress that an older Reef kept reads ``0`` for all three. With
+       ``score_levels=true``, ``score_levels`` counts ``full`` (≥ 1), ``part``, ``zero`` (≤ 0), ``failed`` and
+       ``pending``. It stays after the queue deletes the rollouts.
 
 ``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts``
 -----------------------------------------------------------------------
@@ -158,12 +167,39 @@ first).
 **Response:** 200 with ``{scenario, evaluation_id, rollouts}``, plus ``total`` and ``offset`` with ``limit``, and
 ``task_means`` of a filtered or score-sorted page. A rollout has its task, index, repeat, ``state`` (also
 ``waiting``), attempt counts, times, ``score`` (null until it ends, ``"failed"`` when scoring failed), ``rewards``,
-``error``, and ``calls`` and ``verifier_calls`` as ``{count, failed, prompt_tokens, completion_tokens}``.
+``error``, ``trial_exception`` (the class of the error that ended the trial, such as ``AgentTimeoutError``),
+``truncated_calls`` (null for an older result or a rollout with no result), and ``calls`` and ``verifier_calls``
+as ``{count, failed, prompt_tokens, completion_tokens}``.
 
-A rollout waits for capacity from 30 seconds, doubling to 10 minutes, without using an attempt. A call refused with
+``truncated_calls`` counts the agent calls of the attempt that gave the result whose finish reason shows that a token
+limit cut the reply short. ``calls.count`` adds the calls of every attempt, so after a retry it can count truncated
+calls of an earlier attempt that ``truncated_calls`` leaves out. The finish reasons are ``length`` (Chat
+Completions), ``max_output_tokens`` (Responses), and ``max_tokens`` or ``model_context_window_exceeded`` (Messages). A Chat Completions ``length`` can also be a stop at the context window,
+which the reply does not tell apart; it counts. A Responses call that would pass the context window gets an error, not
+a reply, so it does not count.
+
+A rollout that finds no sandbox capacity waits from 30 seconds, doubling to 10 minutes, without using an attempt. It
+shows as ``waiting`` and takes no place of ``max_concurrent_rollouts``, so another ready rollout of the evaluation runs
+meanwhile; after its wait, it runs again when the limit lets it. A cancel ends it as cancelled. A call refused with
 429 runs again up to five attempts, after ``Retry-After``, within 60 seconds and the inference timeout; a 502, 503,
-504 or an answer cut before its first byte, up to four. 5xx failures make an attempt invalid when the last call
+504 or an answer cut before its first byte, up to four. The service fails a call that answers 5xx. It also fails a
+call that answers 200 without a complete answer. A complete answer reaches its terminal event, which sets the
+``finish_reason`` of a chat completion, the ``stop_reason`` of a message, or the ``completed`` or ``incomplete``
+status of a response. These answers are not complete:
+
+- a stream that a closed connection ends before its terminal event;
+- a stream that sends an error event, before or after its terminal event;
+- an engine abort (``finish_reason`` ``abort``), or a chat choice whose ``finish_reason`` is ``error``.
+
+A buffered 200 answer that holds its terminal field is complete. Such failures make an attempt invalid when the last call
 failed or failed calls took 5% of the time between the first and the last call.
+
+A payment or access refusal that reaches the agent fails the rollout with a null score, also when a later call
+succeeds. A rate-limit refusal fails it only when no later call of the same kind succeeds. When the agent declares
+tools, only calls with tools count; a refused last call without tools also fails a trial that ended with an error.
+The endpoint answers a 401, and a 403 that names no spending cap and no flagged input, with the code
+``access_denied``. A 403 spending cap is a payment refusal. An OpenRouter 403 for flagged input fails only the
+attempt.
 
 ``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/calls``
 ---------------------------------------------------------------------------------------------------
@@ -225,8 +261,10 @@ empty when the queue no longer holds the rollout. Each trajectory has ``extra.re
        without tools, such as a title, gets none.
 
    ``evaluation`` : object
-       ``{evaluation_id, task, task_index, repeat, attempt, caller, conversation, scored}``. A verifier trajectory
-       has ``file`` in place of ``conversation``, no reward, and ``scored: false``.
+       ``{evaluation_id, task, task_index, repeat, attempt, caller, conversation, scored}``. ``scored`` is true
+       exactly when the conversation carries a numeric reward, including zero; a failed score gives
+       ``scored: false``. A verifier trajectory has ``file`` in place of ``conversation``, no reward, and
+       ``scored: false``.
 
 **Errors:**
 

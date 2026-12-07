@@ -13,8 +13,8 @@ from typing import Any
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.recipe.base import WeightTrainingRecipe
+from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.storage.scenario.samples import SAMPLE_KINDS, SampleKind
-from reef.train.pipeline import PipelineSettings, PipelineSpec
 
 
 @dataclass(frozen=True)
@@ -31,10 +31,10 @@ class TestPolicyRecipe(WeightTrainingRecipe):
         if self.pipeline_stages is None:
             # One report is one job, and a report of several model calls trains as one sample.
             section = {
-                "record2sample": {
+                "samples": {
                     "config": {"accept_multi_turn_policy_samples": True, "max_artifact_lag": self.max_artifact_lag}
                 },
-                "sample2job": {"config": {"job_samples": 1}},
+                "jobs": {"config": {"job_samples": 1}},
             }
             stages = PipelineSettings.from_setting(section, spec=self.pipeline_spec(), environ={})
             object.__setattr__(self, "pipeline_stages", stages)
@@ -45,5 +45,5 @@ class TestPolicyRecipe(WeightTrainingRecipe):
         return PipelineSpec(ThresholdSamples, ThresholdJobData)
 
     @classmethod
-    def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
+    def default_parameters(cls, algorithm_backend: str | None) -> Mapping[SampleKind, Mapping[str, Any]]:
         return {kind: {"objective": "sft"} for kind in SAMPLE_KINDS}

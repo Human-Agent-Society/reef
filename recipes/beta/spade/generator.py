@@ -46,7 +46,7 @@ from recipes.beta.spade.generation import (
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import HarborTask
 from reef.harness.harbor.rollouts import rewards_of
-from reef.recipe.generated_tasks.generator import (
+from reef.samples.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
     GeneratorState,
@@ -181,8 +181,8 @@ class SpadeTaskGenerator(TaskGenerator):
         generator_url = str(config.get("generator_url", "") or "")
         if not generator_url or "${" in generator_url:
             raise PluginConfigError(
-                "SpadeTaskGenerator needs generator_url: ${endpoints.generator} when the deployment has a "
-                "generator section"
+                "SpadeTaskGenerator needs generator_url: the address of the deployment's generator, "
+                "http://<generator.host>:<generator.port>"
             )
         skills = config.get("skills", ())
         skill_names = skills.split(",") if isinstance(skills, str) else skills

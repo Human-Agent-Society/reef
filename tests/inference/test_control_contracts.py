@@ -4,14 +4,14 @@ import pytest
 
 from reef.core.served_models import ServedArtifact
 from reef.execution.executor.failure import ExecutorFailureListener
+from reef.inference.engines.recovery import InferenceEngineGroup
+from reef.inference.engines.sglang.engine import ReefSGLangEngine
+from reef.inference.engines.vllm.engine import ReefVLLMEngine
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.interfaces import AdapterEngine, InferenceBackend, InferenceEngine, InferenceRuntime
 from reef.inference.null import NullInferenceRuntime
-from reef.inference.recovery import InferenceEngineGroup
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, SavedWeightServingRuntime
-from reef.inference.sglang.engine import ReefSGLangEngine
 from reef.inference.tinker import TinkerInferenceRuntime
-from reef.inference.vllm.engine import ReefVLLMEngine
 
 
 @pytest.mark.parametrize(

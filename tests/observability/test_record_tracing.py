@@ -14,17 +14,18 @@ from tests.support.sse_streams import FakeStream
 
 from reef.api.streaming import stream_record
 from reef.artifact import InMemoryRepositoryBackend
+from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.core import AgentRecord, RequestType
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import SnapshotRef
-from reef.deploy.service_config import service_config_from_mapping
 from reef.observability import TracingSettings, build_record_observer
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.observer import ObservedScenarioStorage, RecordObserver
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 # -- configuration -----------------------------------------------------------
 
@@ -91,10 +92,10 @@ def test_tracing_settings_parses_every_setting() -> None:
 @pytest.mark.unit
 def test_service_config_carries_the_tracing_section() -> None:
     settings = service_config_from_mapping(
-        {"reef": {"recipe": "recipe"}, "observability": {"tracing": {"enabled": True, "endpoint": "http://c:4318"}}}
+        {"reef": {}, "observability": {"tracing": {"enabled": True, "endpoint": "http://c:4318"}}}
     )
     assert settings.tracing_config == {"enabled": True, "endpoint": "http://c:4318"}
-    assert service_config_from_mapping({"reef": {"recipe": "recipe"}}).tracing_config == {}
+    assert service_config_from_mapping({"reef": {}}).tracing_config == {}
 
 
 @pytest.mark.unit
@@ -438,12 +439,12 @@ def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -
     observer = _CapturingObserver()
     component = ImportingComponent(tmp_path / "checkpoints")
     dispatcher = Dispatcher(
-        TestPolicyRecipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), observer),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
     try:
         served = dispatcher.get_or_create_scenario("math").serving_artifact_id()

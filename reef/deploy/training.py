@@ -5,15 +5,13 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from typing import Any
 
-from reef.api.serving import ENGINES, NONE, prepare_engine_serving, serving_mode
-from reef.api.settings import ServiceSettings
-from reef.api.training import training_deployment_for
-from reef.deploy.config_utils import DeployConfigError, config_value
+from reef.api.assembly.serving import ENGINES, NONE, prepare_engine_serving, serving_mode
+from reef.config.loading import DeployConfigError, config_value
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
+from reef.config.training import training_deployment_for
 from reef.deploy.inference import local_inference_component, reef_server_process
-from reef.deploy.service_config import service_config_from_mapping
 from reef.inference.remote.config import RemoteInferenceSettings
-from reef.recipe.composite import CompositeRecipe
-from reef.recipe.registry import recipe_class_for
 
 
 def local_model_required(config: dict[str, Any]) -> bool:
@@ -51,8 +49,8 @@ def validate_no_inference(settings: ServiceSettings) -> None:
 
     The deployment trains on uploaded or imported data and serves no request.
     Engine settings and GPUs therefore have no engine to configure, and a
-    teacher, candidate evaluation, task generation and the other components
-    of a composite recipe would call a model that nothing serves.
+    teacher, candidate evaluation, task generation and the runs of a harness
+    would call a model that nothing serves.
     """
     values = asdict(settings)
     configured = [name for key, name in NO_INFERENCE_REFUSED_SETTINGS if values[key]]
@@ -62,10 +60,9 @@ def validate_no_inference(settings: ServiceSettings) -> None:
         raise DeployConfigError(
             f"inference.backend: none runs no inference engine and serves no requests; remove {', '.join(configured)}"
         )
-    recipe = recipe_class_for(settings.recipe)
-    if recipe is not None and issubclass(recipe, CompositeRecipe):
+    if settings.harness_settings is not None:
         raise DeployConfigError(
-            "inference.backend: none cannot serve a composite recipe: its other components call the served model"
+            "inference.backend: none cannot evolve a harness: the harness runs call the served model"
         )
 
 
@@ -103,7 +100,9 @@ def assemble_training_processes(config: dict[str, Any]) -> None:
             "automatic weight training requires managed inference; remove upstream provider settings"
         )
     if config.get("reef", {}).get("runtime"):
-        raise DeployConfigError("weight training selects its serving through inference.serving; remove recipe.runtime")
+        raise DeployConfigError(
+            "weight training selects its serving through inference.serving; remove inference.runtime"
+        )
     if settings.inference_url:
         raise DeployConfigError("inference.url is reserved: Reef starts or names the serving engines itself")
     component = None

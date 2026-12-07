@@ -16,6 +16,8 @@ from types import ModuleType
 
 import pytest
 
+from reef.deploy.scenario_cli import recipe_object
+
 pytestmark = pytest.mark.unit
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -319,9 +321,11 @@ class TestHarness:
         assert context.metadata["openclawrl"]["turns"] == 2
         assert context.metadata["openclawrl"]["failure"] is None
         assert context.metadata["openclawrl"]["scenario"].startswith("openclawrl-stream-")
-        # The harness creates its scenario on Reef before hermes makes its first call.
+        # The harness creates its scenario on Reef, with the recipe file mounted, before hermes makes its first call.
         scenario = context.metadata["openclawrl"]["scenario"]
-        assert created == [("/reef/scenarios", scenario, {"name": scenario})]
+        assert created == [("/reef/scenarios", scenario, {"name": scenario, "recipe": agent_module.mounted_recipe()})]
+        # The same recipe object as reef scenario mount reads from the file.
+        assert agent_module.mounted_recipe() == recipe_object(agent_module.RECIPE_FILE)
         # One position, one tagged conversation: the processor correlates on
         # this rather than on whatever transcript hermes resends.
         assert stamped == [f"{context.metadata['openclawrl']['scenario']}-s0"]

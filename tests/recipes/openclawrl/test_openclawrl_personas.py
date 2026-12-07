@@ -16,10 +16,10 @@ from recipes.openclawrl.examples.openclawrl.user_sim.personas import (
     student_style_violations,
     student_violations,
 )
-from recipes.openclawrl.judging import OpenClawRLJudgingSettings
-from recipes.openclawrl.stages import OpenClawRLJobSettings, OpenClawRLSamples
+from recipes.openclawrl.jobs import OpenClawRLJobSettings
+from recipes.openclawrl.samples import OpenClawRLJudgingSettings, OpenClawRLSamples
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.samples.staleness import ServedArtifacts
-from reef.train.pipeline import TrainingPipeline
 
 CLEAN_REPLY = """Sure, here is the working.
 
@@ -140,8 +140,8 @@ def test_openclawrl_processor_drops_unfillable_stale_artifact_candidates() -> No
     stage = OpenClawRLSamples(OpenClawRLJudgingSettings(), worker=worker)
     processor = TrainingPipeline(
         context,
-        record2sample=stage,
-        sample2job=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
+        samples=stage,
+        jobs=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
     )
     # Two stale leftovers from before a weight swap, then a fresh generation.
     _judged_turns(processor, worker, ["v1", "v1", "v2", "v2", "v2"])
@@ -164,8 +164,8 @@ def test_openclawrl_processor_keeps_single_artifact_queue_intact() -> None:
     stage = OpenClawRLSamples(OpenClawRLJudgingSettings(), worker=worker)
     processor = TrainingPipeline(
         context,
-        record2sample=stage,
-        sample2job=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
+        samples=stage,
+        jobs=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
     )
     _judged_turns(processor, worker, ["v1", "v1"])
     # All-one-artifact queue below batch size: nothing is dropped, not ready yet.

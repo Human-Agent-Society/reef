@@ -48,9 +48,8 @@ Reads the state of the deployment and of each loaded scenario that trains.
        Per scenario: ``commit_number``, ``artifacts`` (each component's ``active`` and ``training_start``),
        ``served_artifact_id`` (null until a route is published), ``training_mode``, ``last_training_commit``,
        ``job_data_ready``, ``artifact_head_sync``, ``inference_admission`` and ``pipeline``, the state of the
-       training pipeline. ``processor`` is the older name of ``pipeline`` and holds the same object. Optional:
-       ``training_jobs``, ``finished_jobs``, ``adapter_runtime_load_id`` and ``components``, the same block for each
-       trainer of a scenario with several.
+       training pipeline. Optional: ``training_jobs``, ``finished_jobs``, ``adapter_runtime_load_id`` and
+       ``components``, the same block for each trainer of a scenario with several.
 
    ``serving`` : object
        The adapter residency that the runtime of the weights reports, as ``{"adapters": ...}``; empty when the

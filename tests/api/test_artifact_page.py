@@ -26,8 +26,8 @@ from tests.support.harness_jobs import UNCHANGED, harness_recipe
 from tests.support.harness_service import catalog, harness_dispatcher, report_records, wait_for_rows
 
 from reef.api.app import create_app
-from reef.api.artifact_page import build_artifact_page, served_step
-from reef.api.page_layout import status_label
+from reef.api.pages.artifact import build_artifact_page, served_step
+from reef.api.pages.layout import status_label
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import before_artifact_id, result_of
 from reef.core.plugins import PluginReference
@@ -35,8 +35,8 @@ from reef.evaluation.activation import AlwaysActivate
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree, TreePatch
 
-MODULE = Path(__file__).parents[2] / "reef" / "api" / "artifact_page.py"
-LAYOUT = Path(__file__).parents[2] / "reef" / "api" / "page_layout.py"
+MODULE = Path(__file__).parents[2] / "reef" / "api" / "pages" / "artifact.py"
+LAYOUT = Path(__file__).parents[2] / "reef" / "api" / "pages" / "layout.py"
 
 OLD_CODE = "export default function hello(pi) {\n  if (1 < 2) return;\n}\n"
 NEW_CODE = 'export default function hello(pi) {\n  if (1 < 2) return;\n  pi.on("session_start", () => {});\n}\n'
@@ -345,7 +345,7 @@ def test_the_page_carries_the_shared_layout_and_links_the_other_steps_with_the_q
     query = {"scenario": "a b", "token": "t&<"}
     page = build_artifact_page(0, [creation, row], link_query=query)
     page.encode("ascii")
-    logo = (MODULE.parents[2] / "docs" / "assets" / "reef-logo-light.svg").read_text().strip()
+    logo = (MODULE.parents[3] / "docs" / "assets" / "reef-logo-light.svg").read_text().strip()
     # The same logo the request page carries, which its own test pins against the same file.
     assert logo in page
     assert page.startswith("<!doctype html>") and '<html lang="en">' in page
@@ -407,7 +407,7 @@ def test_the_page_names_each_state_and_metric_in_the_words_the_request_page_uses
     }
     metrics = {
         "selected": {"selected": True},
-        "rejected": {"selected": False},
+        "rejected": {"selected": False, "paired": 0, "dropped": 2},
         "skipped": {"skipped": UNCHANGED},
         "inactive": {"selected": True},
     }
@@ -425,6 +425,10 @@ def test_the_page_names_each_state_and_metric_in_the_words_the_request_page_uses
         # The hero's tone drives the palette, so the card headline and the pill agree.
         assert f'<main class="tone-{css_class}">' in page
         assert status_label(state) == label
+        if state == "rejected":
+            result = _section(page, "Result")
+            assert "<dt>Complete pairs</dt><dd>0</dd>" in result
+            assert "<dt>Dropped pairs</dt><dd>2</dd>" in result
     # The creation row is no step's result; it reads as the starting point.
     assert '<span class="creation">Starting point</span>' in _hero(build_artifact_page(0, [creation]))
 
@@ -621,7 +625,7 @@ def test_an_activated_step_reads_selected_and_adds_no_row(tmp_path: Path) -> Non
     try:
         scenario = dispatcher.get_or_create_scenario(SCENARIO)
         artifact_id = list(reversed(catalog(scenario)))[4]["artifact_id"]
-        assert dispatcher.activate(SCENARIO, artifact_id).artifact_id == artifact_id
+        assert dispatcher.serving.activate(SCENARIO, artifact_id).artifact_id == artifact_id
         rows = list(reversed(catalog(scenario)))
         assert len(rows) == 5 and rows[4]["active"] is True and rows[1]["active"] is False
         assert result_of(rows[4]) == "selected"

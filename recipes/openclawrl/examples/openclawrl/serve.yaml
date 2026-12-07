@@ -25,6 +25,9 @@
 # chain never runs — declaring --advantage-estimator here would be inert and
 # would only mislead anyone debugging from the config.
 #
+# The recipe is in recipe.yaml beside this file: the stream harness mounts it on
+# each stream's scenario when it creates the scenario.
+#
 # Prerequisites:
 #   HF model directory at inference.model-path (bridge mode loads HF weights
 #   directly; no torch_dist conversion needed).
@@ -38,14 +41,14 @@ inference:
   num-gpus: "1"
   tensor-parallel-size: "1"
   options:
-    router-port: "23000"
-    context-length: "65536"
+    router-port: 23000
+    context-length: 65536
     reasoning-parser: "qwen3-thinking"
     tool-call-parser: "qwen25"
   model-path: /root/models/Qwen3-4B-Thinking-2507
   timeout-s: 7200
   handler-factory: >-
-    reef.inference.sglang.chat:SGLangInferenceHandler
+    reef.inference.engines.sglang.chat:SGLangInferenceHandler
   handler-config:
     tool_call_parser: qwen25
     # The native /generate path has engine sampling defaults (T=1.0), not
@@ -57,33 +60,6 @@ inference:
       top_p: 0.95
       top_k: 20
       max_new_tokens: 8192
-recipe:
-  implementation: recipes.openclawrl.recipe:OpenClawRLRecipe
-pipeline:
-  # The judging stage: sessions correlated, and each turn judged by the PRM.
-  record2sample:
-    config:
-      # The recipe consumes this external service; Reef does not launch or schedule it.
-      prm_url: http://127.0.0.1:23001
-      prm_tokenizer_path: /root/models/Qwen3-4B-Thinking-2507
-      # Thinking-model PRM under judge load: single votes need minutes. Upstream
-      # never times judge calls out (httpx timeout=None); 3600s is effectively
-      # that while still freeing a truly wedged socket. 300s was punishing long
-      # turns: votes timed out -> 0.0 -> no verdict, so degenerate long replies
-      # escaped the -1 upstream would deliver. (The directive teacher no longer
-      # calls this server at all — candidates go to the train actor's Megatron
-      # teacher pass, which computes exact log-probs on the trainer's own
-      # tempered scale.)
-      prm_timeout_s: 3600
-      prm_max_hint_candidates: 3
-  sample2job:
-    config:
-      # The fewest samples of one job: one optimizer step of Slime's global batch.
-      job_samples: ${training.config.global_batch_size}
-      # The judged population, one JSON line per job (upstream's
-      # OPENCLAW_PRM_RECORD_FILE). A job's reward mean cannot distinguish
-      # "the judges disagree" from "the judges never ran".
-      prm_record_file: /var/lib/reef/prm-records.jsonl
 training:
   backend: slime
   ready-timeout: 900
@@ -143,17 +119,11 @@ training:
     weight-decay: "0.1"
     adam-beta1: "0.9"
     adam-beta2: "0.98"
-    loss-type: "custom_loss"
     eps-clip: "0.2"
     eps-clip-high: "0.28"
     entropy-coef: "0.0"
     n-samples-per-prompt: "1"
     num-steps-per-rollout: "1"
-    openclawrl-w-rl: "1.0"
-    openclawrl-w-opd: "1.0"
-    openclawrl-adv-diff-clip: "1.0"
-    openclawrl-hint-selection: "sequence_optimal"
-    openclawrl-subset-mode: "student"
     rollout-temperature: "0.6"
     padded-vocab-size: "151936"
     position-embedding-type: "rope"

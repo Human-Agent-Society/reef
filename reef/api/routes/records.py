@@ -6,8 +6,8 @@ from urllib.parse import quote
 from aiohttp import web
 
 from reef.api.auth import page_query
+from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
-from reef.api.routes.payload import read_object
 from reef.core.records_types import RequestType
 
 #: The most a record import takes in one request. A one-million-token trajectory is about 5 MB of JSON, so one

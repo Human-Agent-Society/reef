@@ -1,5 +1,10 @@
-"""``reef/README.md`` maps every package of ``reef/``, and its diagram is the drawing of its table."""
+"""``reef/README.md`` maps every package of ``reef/``, and its diagram is the drawing of its table.
 
+Parts of the same kind keep the same layout: each queue service, each SQL store, each serving engine and each
+weight-training backend.
+"""
+
+import ast
 import importlib
 import shutil
 from pathlib import Path
@@ -119,3 +124,72 @@ def test_a_page_with_a_missing_layer_or_a_malformed_line_is_refused(structure: M
         structure.read_structure(PAGE.replace("### Control\n", ""))
     with pytest.raises(structure.PageFormatError, match="write a package as"):
         structure.read_structure(PAGE.replace("- **`api/`**:", "- `api/`:"))
+
+
+#: The services that run their queues from ``<package>/service/worker.py``, by service name.
+SERVICE_WORKERS = {
+    "samples": "reef/samples/service/worker.py",
+    "training": "reef/train/service/worker.py",
+    "evaluation": "reef/evaluation/service/worker.py",
+}
+#: The module of each role that every serving engine under ``reef/inference/engines/`` has.
+ENGINE_ROLES = {"backend", "chat", "config", "control", "engine", "launch", "process", "service", "worker"}
+
+#: The modules that every weight-training backend has, each with the same name (RFC #1867).
+WEIGHT_BACKEND_ROLES = {
+    "checkpoints",
+    "component",
+    "facts",
+    "launch",
+    "objectives",
+    "parameters",
+    "rollouts",
+    "schedule",
+    "signals",
+}
+
+
+def package_names(directory: Path) -> set[str]:
+    return {path.name for path in directory.iterdir() if (path / "__init__.py").is_file()}
+
+
+@pytest.mark.unit
+def test_each_queue_service_defines_the_contracts_of_its_queues_in_its_service_worker() -> None:
+    from reef.api.contracts import QUEUES
+
+    for service, path in SERVICE_WORKERS.items():
+        tree = ast.parse((REPO_ROOT / path).read_text(encoding="utf-8"))
+        defined = {
+            target.id
+            for node in tree.body
+            if isinstance(node, (ast.Assign, ast.AnnAssign))
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "QueueContract"
+            for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+            if isinstance(target, ast.Name)
+        }
+        module = importlib.import_module(path.removesuffix(".py").replace("/", "."))
+        queues = {getattr(module, name).name for name in defined}
+        assert queues == {queue.name for queue in QUEUES if service in queue.consumers}, service
+
+
+@pytest.mark.unit
+def test_the_sql_package_has_one_subpackage_for_each_store() -> None:
+    storage = REPO_ROOT / "reef/storage"
+    assert package_names(storage / "sql") == package_names(storage) - {"sql"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("engine", ["sglang", "vllm"])
+def test_each_serving_engine_has_a_module_for_each_role(engine: str) -> None:
+    modules = {path.stem for path in (REPO_ROOT / "reef/inference/engines" / engine).glob("*.py")}
+    assert ENGINE_ROLES - modules == set()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("backend", ["slime_backend", "tinker_backend"])
+def test_each_weight_backend_has_a_module_for_each_role(backend: str) -> None:
+    directory = REPO_ROOT / "reef/train" / backend
+    modules = {path.stem for path in directory.glob("*.py")} | package_names(directory)
+    assert WEIGHT_BACKEND_ROLES - modules == set()

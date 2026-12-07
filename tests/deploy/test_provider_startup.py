@@ -13,18 +13,19 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 import pytest
+import yaml
+from tests.support.polling import reef_server_url
 
 import reef
 from reef.cli import main
+from reef.config.loading import DeployConfigError, load_config
+from reef.config.parsing import service_config_from_mapping
 from reef.deploy import orchestrator
-from reef.deploy.config_utils import DeployConfigError, load_config
 from reef.deploy.execution import validate_processes
 from reef.deploy.inference import assemble_provider_processes
-from reef.deploy.service_config import service_config_from_mapping
 
 
 @pytest.fixture
@@ -88,7 +89,7 @@ def test_provider_settings_use_shared_types_and_reach_the_child(tmp_path, monkey
     assert settings.tokens == ("test-reef-secret",)
     assert settings.port == 9001 and settings.host == "127.0.0.1"
     assert settings.allow_implicit_scenario_creation is False
-    assert settings.recipe == "recipe" and settings.model_path is None
+    assert settings.model_path is None
     assert config["processes"][0]["ready"][-1] == "http://127.0.0.1:9001/healthz"
     assert captured_stack["run_dir"] == tmp_path / ".reef/run"
     assert captured_stack["started"] and captured_stack["stopped"]
@@ -194,14 +195,14 @@ def test_invalid_readiness_commands_are_rejected(ready):
         (["--inference.upstream-url", "http://localhost:8000"], "requires --inference.upstream-url"),
         (["--model", "bare-model"], "requires --inference.upstream-url"),
         (["--model", "ollama/demo", "--inference.upstream-url", "file:///private/provider-secret"], "HTTP\\(S\\)"),
-        (["--model", "ollama/demo", "--reef.port", "0"], "between 1 and 65535"),
+        (["--model", "ollama/demo", "--reef.port", "65536"], "between 1 and 65535"),
         (["--model", "ollama/demo", "--reef.port", "nope"], "reef.port"),
         (["--model", "ollama/demo", "--reef.host", ""], "must be non-empty"),
         (["--model", "ollama/demo", "--no-config"], "unknown configuration flag"),
         (["--model", "ollama/demo", "--inference.model-path", "org/model"], "cannot be combined"),
         (
             ["--model", "ollama/demo", "--recipe.implementation", "missing.module:Recipe"],
-            "cannot import recipe reference",
+            "sets a recipe, and the deployment file holds none",
         ),
         (["--model", "ollama/demo", "--upstream-modle", "typo"], "unknown configuration flag"),
         (["--model", "ollama/demo", "--services", "[]"], "unknown configuration flag"),
@@ -227,7 +228,6 @@ def test_invalid_provider_inputs_fail_before_downloads_or_processes(tmp_path, mo
 def test_provider_probe_uses_a_reachable_bind_address(host, probe_host):
     config = {
         "reef": {
-            "recipe": "recipe",
             "host": host,
             "token": "test-token",
             "upstream_url": "http://localhost:8000",
@@ -240,7 +240,7 @@ def test_provider_probe_uses_a_reachable_bind_address(host, probe_host):
 
 
 def provider_config(**reef):
-    return {"reef": {"recipe": "recipe", "upstream_url": "http://localhost:8000", "upstream_model": "demo", **reef}}
+    return {"reef": {"upstream_url": "http://localhost:8000", "upstream_model": "demo", **reef}}
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.10", "reef.internal"])
@@ -292,11 +292,6 @@ def provider_service(tmp_path):
     thread.start()
     log_path = tmp_path / "launch.log"
     try:
-        # The provider holds its port now, so the system cannot choose that port for Reef.
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        base_url = f"http://127.0.0.1:{port}"
         with log_path.open("w") as log:
             process = subprocess.Popen(
                 [
@@ -308,8 +303,9 @@ def provider_service(tmp_path):
                     f"http://127.0.0.1:{provider.server_port}",
                     "--inference.upstream-model",
                     "demo",
+                    # reef serve binds a free port before it starts the server, so no other process can take it.
                     "--reef.port",
-                    str(port),
+                    "0",
                     "--reef.token",
                     "test-token",
                 ],
@@ -319,16 +315,11 @@ def provider_service(tmp_path):
                 stderr=subprocess.STDOUT,
             )
             try:
-                deadline = time.monotonic() + 30
-                while True:
-                    assert process.poll() is None, log_path.read_text()
-                    try:
-                        with urlopen(f"{base_url}/healthz", timeout=1) as response:
-                            assert response.status == 200
-                        break
-                    except (OSError, URLError):
-                        assert time.monotonic() < deadline, log_path.read_text()
-                        time.sleep(0.1)
+                base_url = reef_server_url(process, log_path, timeout_seconds=30)
+                port = int(base_url.rsplit(":", 1)[1])
+                assert port != 0
+                with urlopen(f"{base_url}/healthz", timeout=5) as response:
+                    assert response.status == 200
                 yield base_url, requests, log_path
             finally:
                 process.send_signal(signal.SIGTERM)
@@ -385,28 +376,51 @@ def test_provider_cli_serves_and_records_feedback_without_yaml_or_gpu_imports(pr
 
 
 @pytest.mark.integration
-def test_readme_client_example_runs_twice_on_one_reef_server(provider_service):
-    pytest.importorskip("httpx", reason="the README example uses httpx")
+def test_readme_quickstart_runs_twice_on_one_reef_server(provider_service):
     base_url, requests, log_path = provider_service
     root = Path(__file__).resolve().parents[2]
-    env = {**os.environ, "REEF_TOKEN": "test-token", "MODEL_PATH": "demo"}
-    # The second run repeats the scenario creation of the first run.
-    for name in ("README.md", "README.zh.md"):
-        blocks = re.findall(r"^```python\n(.*?)^```$", (root / name).read_text(encoding="utf-8"), re.M | re.S)
-        assert len(blocks) == 1 and blocks[0].count("http://127.0.0.1:8900") == 1, name
-        run = subprocess.run(
-            [sys.executable, "-c", blocks[0].replace("http://127.0.0.1:8900", base_url)],
+    env = {**os.environ, "REEF_TOKEN": "test-token"}
+
+    def run(commands: str) -> str:
+        done = subprocess.run(
+            ["bash", "-euc", commands.replace("http://127.0.0.1:8900", base_url)],
             env=env,
             capture_output=True,
             text=True,
             timeout=60,
         )
-        assert run.returncode == 0, f"{name}\n{run.stderr}\n{log_path.read_text()}"
+        assert done.returncode == 0, f"{commands}\n{done.stderr}\n{log_path.read_text()}"
+        return done.stdout
+
+    # The second run repeats the scenario creation of the first run.
+    for name in ("README.md", "README.zh.md"):
+        blocks = re.findall(r"^```bash\n(.*?)^```$", (root / name).read_text(encoding="utf-8"), re.M | re.S)
+        # The blocks of the second terminal: H of the first one, the wait for ready, the call that keeps RECEIPT, the
+        # report on RECEIPT and the records. They run in one shell, as in the terminal.
+        terminal = [block for block in blocks if '"$H"' in block]
+        assert terminal[0].startswith("H="), name
+        assert ["/inference/status" in block for block in terminal] == [True, False, False], name
+        assert '"request_type": "report"' in run("\n".join(terminal)), name
     forwarded = [(path, key, payload["model"]) for path, key, payload in requests]
     assert forwarded == [("/v1/chat/completions", "Bearer test-upstream-key", "demo")] * 2
     headers = {"Authorization": "Bearer test-token"}
-    with urlopen(Request(f"{base_url}/reef/scenarios/hello-reef/records", headers=headers), timeout=15) as response:
+    with urlopen(Request(f"{base_url}/reef/scenarios/hello/records", headers=headers), timeout=15) as response:
         records = json.load(response)["records"]
     receipts = [record["agent_record_id"] for record in records if record["request_type"] == "inference"]
     reports = [(record["score"], record["references"]) for record in records if record["request_type"] == "report"]
-    assert len(receipts) == 2 and reports == [(0.0, [receipt]) for receipt in receipts]
+    assert len(receipts) == 2 and reports == [(1.0, [receipt]) for receipt in receipts]
+
+
+def test_port_zero_resolves_to_a_bound_port_for_serving_and_to_a_free_example_for_checking(tmp_path):
+    raw = {"inference": {"upstream-url": "http://127.0.0.1:9", "upstream-model": "demo"}, "reef": {"port": 0}}
+    config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "reef.yaml")
+    assert config["reef"]["port"] != 0
+    assert config["processes"][0]["endpoint"].endswith(f":{config['reef']['port']}")
+    (tmp_path / "reef.yaml").write_text(yaml.safe_dump(raw))
+    loaded = orchestrator.load_deployment(str(tmp_path / "reef.yaml"), None)
+    with loaded.listener as listener:
+        assert loaded.resolved["reef"]["port"] == listener.getsockname()[1] != 0
+    with pytest.raises(DeployConfigError, match="needs an IP address"):
+        orchestrator.load_deployment(str(tmp_path / "reef.yaml"), {"reef.host": "localhost"})
+    with pytest.raises(DeployConfigError, match=r"needs reef\.host to be an IP address"):
+        orchestrator.resolve_deployment_config(raw, {"reef.host": "localhost"}, tmp_path / "reef.yaml")

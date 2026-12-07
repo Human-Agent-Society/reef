@@ -4,8 +4,8 @@ Upstream's ``gepa.optimize`` and the Reef method run the same synthetic task
 with deterministic scoring and a deterministic reflection model, from the
 same seed. The Reef side runs whole steps on the real backend: a fake pi
 binary answers each problem with a token that its rules and the problem
-encode, the step's evaluation scores the validation set, and the compare
-policy on the mean decides. Every draw upstream makes must land in the same
+encode, the step's evaluation scores the validation set, and the recipe's
+policy, ``ValidationMeanPolicy``, decides. Every draw upstream makes must land in the same
 place here: which parent it picks, which training problems it shows the
 reflection model, whether the child is accepted, and what the archive ends
 up holding. Runs only where the upstream package is installed; it is a
@@ -29,10 +29,9 @@ gepa = pytest.importorskip("gepa")
 
 from gepa.core.adapter import EvaluationBatch
 from gepa.core.state import GEPAState
-from recipes.gepa import GEPA, Feedback, GEPASettings
+from recipes.gepa import GEPA, Feedback, GEPASettings, ValidationMeanPolicy
+from recipes.gepa.algorithm import ARCHIVE_FILE, archive_for_job
 from recipes.gepa.archive import Archive
-from recipes.gepa.method import ARCHIVE_FILE, archive_for_job
-from reef.evaluation.harness import ComparePolicy
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree import HarnessTree
 from reef.train.harness_backend.state import HarnessState
@@ -166,12 +165,12 @@ def run_reef(tmp_path: Path, iterations: int) -> tuple[Archive, dict[int, dict[s
     recipe, live = rebuilt_recipe(recipe, live, models={"reflection": Reflector("http://model.test", "reflection")})
     artifacts = TreeArtifacts(recipe.seed)
     backend = build_harness_backend(recipe, live, "fidelity", artifacts)
-    policy = ComparePolicy(backend, statistic="mean")
+    policy = ValidationMeanPolicy(backend)
 
     def committed_archive(state: dict[str, Any], text: str) -> Archive:
         archive = HarnessState.from_json(state).method_files.get(ARCHIVE_FILE)
         return archive_for_job(
-            archive, backend.history, validation, {"rules.md": text}, repeats=recipe.evaluation.repeats
+            archive, backend.history, validation, {"rules.md": text}, repeats=recipe.evaluation_settings.repeats
         )
 
     state = dict(HarnessState().to_json())

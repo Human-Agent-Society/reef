@@ -9,7 +9,7 @@ import pytest
 
 import reef.deploy.orchestrator as orchestrator
 from reef.cli import main as cli_main
-from reef.deploy.config_utils import DeployConfigError, load_config
+from reef.config.loading import DeployConfigError, load_config
 from reef.deploy.execution import validate_processes
 from reef.deploy.process import _command_argv
 
@@ -26,7 +26,7 @@ def test_relative_config_uses_working_directory_not_installation(tmp_path: Path,
     installed.mkdir()
     _write(installed, "reef: {recipe: wrong}\n")
     _write(tmp_path, "reef: {recipe: selected}\n")
-    monkeypatch.setattr("reef.deploy.config_utils.PROJECT_ROOT", installed)
+    monkeypatch.setattr("reef.config.loading.PROJECT_ROOT", installed)
     monkeypatch.chdir(tmp_path)
 
     assert load_config("stack.yaml")["reef"]["recipe"] == "selected"
@@ -155,7 +155,7 @@ def test_required_environment_values_resolve_and_optional_values_can_be_empty(tm
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("example", ["tutorials/evolve-your-harness", "recipes/beta/reefine/examples"])
+@pytest.mark.parametrize("example", ["recipes/beta/reefine/examples"])
 def test_example_missing_environment_fails_before_launch_without_traceback(example, monkeypatch, capsys) -> None:
     for name in ("REEF_UPSTREAM_URL", "REEF_UPSTREAM_MODEL", "REEF_UPSTREAM_API_KEY"):
         monkeypatch.delenv(name, raising=False)
@@ -166,7 +166,7 @@ def test_example_missing_environment_fails_before_launch_without_traceback(examp
     monkeypatch.setattr(orchestrator, "resolve_model_paths", must_not_run)
     monkeypatch.setattr(orchestrator, "_Stack", must_not_run)
     # The example belongs to the checkout even when Reef is imported from an installed wheel.
-    path = Path(__file__).resolve().parents[2] / example / "configs" / "deployment.yaml"
+    path = Path(__file__).resolve().parents[2] / example / "configs" / "serve-demo.yaml"
     with pytest.raises(SystemExit) as caught:
         cli_main(["serve", "-c", str(path)])
     assert caught.value.code == 2

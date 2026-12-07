@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 from reef_client.client import ReefClient, ReefClientError
+from reef_client.provider_protocol import ANTHROPIC_CLIENT_HEADERS, response_events
 from reef_client.serve import RECEIPT_HEADER
 
 from recipes.beta.autoenvscaling.sources import SESSION_BUDGET_CHARS, SessionSource, render_session
@@ -44,7 +45,6 @@ from reef.harness.gateway import AgentGateway, AgentTool, refuse, relay
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.vendor_install import AdapterProgram
 from reef.harness.tree import HarnessTree
-from reef.inference.provider_protocol import ANTHROPIC_CLIENT_HEADERS, response_events
 from reef.samples.generator.designer import (
     HARBOR_OUTPUT_TEXT,
     SYSTEM_PROMPT,

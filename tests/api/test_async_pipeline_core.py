@@ -4,7 +4,7 @@ import asyncio
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from threading import Event
+from threading import Condition, Event
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -15,15 +15,19 @@ from tests.support.serving import wait_for_serving
 from reef.api.app import create_app
 from reef.artifact import Artifact, ArtifactPublicationError, InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.operational_metrics import OperationalMetrics
+from reef.control.scenario.factory import FixedRecipe
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, ReefError, RequestType
-from reef.core.trajectories import source_record_id
+from reef.core.trajectory.atif import source_record_id
 from reef.inference.interfaces import InferenceHandler
 from reef.observability import ExperimentLogger, ExperimentTracker
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.samples.service import ProducedSamples, Selection
+from reef.samples.staleness import ServedArtifacts
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SavedCheckpoint, TrainingJob
-from reef.train.job_queue import JobQueueComponent
-from reef.train.trainer import Trainer
+from reef.train.service.worker import JobQueueComponent
 
 _ASYNC_WAIT_TIMEOUT_S = 10.0
 _ASYNC_WAIT_POLL_S = 0.01
@@ -145,13 +149,13 @@ def start_dispatcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         component = DurableComponent(tmp_path / "checkpoints", **component_options)
         factory = (backend_type or InMemoryRepositoryBackend).factory(directory=tmp_path / "repository")
         dispatcher = Dispatcher(
-            TestPolicyRecipe(max_artifact_lag=max_artifact_lag),
             factory,
             live=live_objects(component, component.inference),
             local_artifact_dir=tmp_path / "staged",
             experiment_tracker=experiment_tracker,
             scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
             coordination=memory_coordination(),
+            recipes=FixedRecipe(TestPolicyRecipe(max_artifact_lag=max_artifact_lag)),
         )
         opened.append((component, dispatcher))
         return component, dispatcher
@@ -213,6 +217,56 @@ def _hold_job_submission(monkeypatch: pytest.MonkeyPatch) -> tuple[Event, Event]
 
     monkeypatch.setattr(JobQueueComponent, "submit", held)
     return started, release
+
+
+class SamplesHold:
+    """A hold on control's samples step (``Trainer.produce_samples``) that a test closes and opens.
+
+    Values: ``closed`` is whether a new step waits before it reads records; ``running`` is the number of steps that
+    passed the hold and run now. Each step passes the hold while it is open. ``close`` returns when no step runs,
+    so no step that passed the hold before ``close`` reads a record that the test stores after it. ``open`` lets
+    the waiting steps go on. A step that waits ``_ASYNC_WAIT_TIMEOUT_S`` raises ``TimeoutError``, and so does a
+    ``close`` whose running steps do not end within that time.
+
+    Purpose: a test that keeps records unread while a job trains installs it before it stores the records.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.condition = Condition()
+        self.closed = False
+        self.running = 0
+        produce_samples = Trainer.produce_samples
+        hold = self
+
+        def held_samples(
+            trainer: Trainer, selection: Selection | None = None, served: ServedArtifacts | None = None
+        ) -> ProducedSamples:
+            with hold.condition:
+                if not hold.condition.wait_for(lambda: not hold.closed, _ASYNC_WAIT_TIMEOUT_S):
+                    raise TimeoutError("test did not release the held samples worker")
+                hold.running += 1
+            try:
+                return produce_samples(trainer, selection, served)
+            finally:
+                with hold.condition:
+                    hold.running -= 1
+                    hold.condition.notify_all()
+
+        monkeypatch.setattr(Trainer, "produce_samples", held_samples)
+
+    def close(self) -> None:
+        """Hold each new step, and return when no step runs; ``TimeoutError`` when a step still runs after
+        ``_ASYNC_WAIT_TIMEOUT_S``."""
+        with self.condition:
+            self.closed = True
+            if not self.condition.wait_for(lambda: self.running == 0, _ASYNC_WAIT_TIMEOUT_S):
+                raise TimeoutError("a samples step that began before the hold did not end")
+
+    def open(self) -> None:
+        """Let the held steps and each new step run."""
+        with self.condition:
+            self.closed = False
+            self.condition.notify_all()
 
 
 def _wait_for_error(dispatcher: Dispatcher) -> str:
@@ -442,24 +496,19 @@ def test_operational_sample_wait_ignores_a_matching_backlog_before_training() ->
 
 
 def test_periodic_metrics_report_backlog_during_training_without_status_reads(start_dispatcher, monkeypatch) -> None:
-    monkeypatch.setattr(Dispatcher, "operational_metrics_interval_seconds", 0.01)
+    monkeypatch.setattr(OperationalMetrics, "interval_seconds", 0.01)
     tracker = OperationalExperimentTracker()
+    # The hold is in place before the dispatcher starts, so it sees each samples step.
+    samples_hold = SamplesHold(monkeypatch)
     # The root snapshot answers the second pair while the first job trains, so that pair trains one artifact behind.
     _, dispatcher = start_dispatcher(experiment_tracker=tracker, max_artifact_lag=1)
     # The trainer's cycle executes while it submits the first job: hold the submission.
     started, release = _hold_job_submission(monkeypatch)
     _submit_pair(dispatcher)
     assert started.wait(_ASYNC_WAIT_TIMEOUT_S)
-    # The samples service has not read the second pair yet: hold it, so that the pair's two records are the backlog.
-    samples_release = Event()
-    produce_samples = Trainer.produce_samples
-
-    def held_samples(self: Trainer, selection=None, served=None) -> bool:
-        if not samples_release.wait(_ASYNC_WAIT_TIMEOUT_S):
-            raise TimeoutError("test did not release the held samples service")
-        return produce_samples(self, selection, served)
-
-    monkeypatch.setattr(Trainer, "produce_samples", held_samples)
+    # The samples worker must not read the second pair, so that the pair's two records are the backlog. A step
+    # that began before the hold could read them: the hold waits for it to end before the pair is stored.
+    samples_hold.close()
     _submit_pair(dispatcher, "2")
     sample = wait_for_operational_sample(tracker, {"records/unread_count": 2, "training/execution/active": 1})
     assert sample["training/execution/active"] == 1
@@ -472,7 +521,7 @@ def test_periodic_metrics_report_backlog_during_training_without_status_reads(st
     assert "pipeline/ready_samples" in sample
     assert (sample["pipeline/job_samples"], sample["pipeline/buffer_size"]) == (1, 1)
     assert not tracker.events
-    samples_release.set()
+    samples_hold.open()
     release.set()
     _wait_for_jobs(dispatcher, 2)
     dispatcher.close()
@@ -485,7 +534,7 @@ def test_periodic_metrics_report_backlog_during_training_without_status_reads(st
 
 
 def test_periodic_metrics_keep_failures_after_training_recovery(start_dispatcher, monkeypatch) -> None:
-    monkeypatch.setattr(Dispatcher, "operational_metrics_interval_seconds", 0.01)
+    monkeypatch.setattr(OperationalMetrics, "interval_seconds", 0.01)
     tracker = OperationalExperimentTracker()
     _, dispatcher = start_dispatcher(experiment_tracker=tracker)
     # Control's submission of the job to the jobs queue fails until the test restores it.
@@ -504,7 +553,7 @@ def test_periodic_metrics_keep_failures_after_training_recovery(start_dispatcher
     monkeypatch.setattr(JobQueueComponent, "submit", submit)
     dispatcher.local_workers.wake(dispatcher.get_or_create_scenario("math"))
     _wait_for_jobs(dispatcher, 1)
-    dispatcher.record_operational_metrics()
+    dispatcher.operational_metrics.record()
     final = [metrics for namespace, metrics in tracker.loggers["math"].logged if namespace == "operations"][-1]
     assert final["training/error"] == 0
     assert final["training/failed_attempts_total"] == len(failures)

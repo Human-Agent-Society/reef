@@ -10,7 +10,8 @@ from pathlib import Path
 
 from reef.core.tasks import HarborTask, HarborTaskConflictError, HarborTaskError, read_harbor_task, write_harbor_task
 from reef.harness.harbor.rollouts import RolloutTurn, TaskRollout
-from reef.recipe.generated_tasks.stages import TASK_STORE_NAME, StoredGeneratorState
+from reef.samples.generated_tasks.samples import StoredGeneratorState
+from reef.samples.generated_tasks.training import TASK_STORE_NAME
 from reef.samples.generator import (
     DesignerRequest,
     DuplicateTaskError,
@@ -22,7 +23,7 @@ from reef.samples.generator import (
     WrittenTask,
     content_hash,
 )
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 DOCUMENT = {
     "instruction": (

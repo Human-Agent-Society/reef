@@ -77,9 +77,10 @@ class RunConfig:
             raise ValueError(f"unknown GUIDANCE_TASK {task!r}; choose {', '.join(TASKS)}")
         config_path = Path(os.environ.get("GUIDANCE_CONFIG", EXAMPLE_DIR / "serve.yaml")).resolve()
         stack = yaml.safe_load(config_path.read_text())
-        grid = stack["pipeline"]["record2sample"]["config"]
+        recipe_path = Path(os.environ.get("GUIDANCE_RECIPE", EXAMPLE_DIR / "recipe.yaml")).resolve()
+        grid = yaml.safe_load(recipe_path.read_text())["recipe"]["samples"]
         training = stack["training"]["config"]
-        groups, rollouts = int(grid["groups_per_step"]), int(grid["rollouts_per_group"])
+        groups, rollouts = int(grid["groups-per-step"]), int(grid["rollouts-per-group"])
         if groups < 1 or rollouts < 2:
             raise ValueError("Guidance-TTT needs at least one group and two rollouts per group")
         if int(stack["training"]["options"]["global-batch-size"]) != groups * rollouts:

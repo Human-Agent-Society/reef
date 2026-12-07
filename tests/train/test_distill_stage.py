@@ -1,6 +1,6 @@
 """The shared distillation processor: the student's call plus the teacher's request, one sample per report.
 
-Torch/ray free. The record-to-sample stage renders nothing: a sample is the student's call as an ATIF trajectory
+Torch/ray free. The samples class renders nothing: a sample is the student's call as an ATIF trajectory
 with the teacher's request in its metadata. ``CharTemplate`` stands in for the training component's chat template
 to check the teacher sequence that the component renders; a test subclass stands in for a recipe's composition.
 """
@@ -12,16 +12,16 @@ from typing import Any
 import pytest
 from tests.support.chat_templates import CharTemplate
 
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
-from reef.core.chat_rendering import TeacherRequest, rendered_job_data
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import TeacherContextReport
-from reef.core.trajectories import source_record_id
+from reef.core.trajectory.atif import source_record_id
+from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.samples.distill import DistillSamples, DistillSamplesSettings
 from reef.samples.samples import recorded_response
 from reef.train import PipelineContext
-from reef.train.pipeline import TrainingPipeline
-from reef.train.sample2job import DistillJobData
+from reef.train.jobs import DistillJobData
 from reef.train.types import JobData
 
 QUESTION = "What is the boiling point of water?"
@@ -73,12 +73,12 @@ def report_record(
     )
 
 
-def distill_pipeline(record2sample_type: type[DistillSamples] = DistillSamples, **config: Any) -> TrainingPipeline:
+def distill_pipeline(samples_type: type[DistillSamples] = DistillSamples, **config: Any) -> TrainingPipeline:
     context = PipelineContext("science", TeacherContextReport)
     return TrainingPipeline(
         context,
-        record2sample=record2sample_type(context, DistillSamplesSettings(**config)),
-        sample2job=DistillJobData(context, None, None),
+        samples=samples_type(context, DistillSamplesSettings(**config)),
+        jobs=DistillJobData(context, None, None),
     )
 
 

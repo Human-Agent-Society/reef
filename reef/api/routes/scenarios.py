@@ -1,19 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 
 from aiohttp import web
 
-from reef.api.inference_service import TrafficWeights
+from reef.api.auth import holds_service_token
+from reef.api.inference.service import TrafficWeights
+from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
-from reef.api.routes.payload import read_object
-from reef.api.wire import contract_with_older_keys
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.records_types import RequestType
 from reef.storage.data.store import check_owner
-from reef.train.job_queue import cancel_scenario_job
+from reef.train.service.worker import cancel_scenario_job
 
 
 def register_scenario_reads(app: web.Application, *, request_handling: RequestHandling) -> None:
@@ -81,7 +82,7 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
     async def scenario_contract(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
         contract = request_handling.dispatcher.scenario_contract(scenario)
-        return web.json_response(contract_with_older_keys(contract), headers={"Cache-Control": "no-store"})
+        return web.json_response(contract, headers={"Cache-Control": "no-store"})
 
     app.router.add_get("/reef/scenarios", list_scenarios)
     app.router.add_get("/reef/scenarios/{scenario}/settings", scenario_settings)
@@ -105,15 +106,25 @@ def register_scenario_writes(
 
     The create route takes ``serves``, a boolean that is true by default. With false, the new scenario serves
     nothing: no artifact answers its inference requests until an update sets ``served`` to one or more artifacts
-    (``Dispatcher.set_served``). An update with an empty ``served`` makes a scenario serve nothing again."""
+    (``ScenarioServing.set_served``). An update with an empty ``served`` makes a scenario serve nothing again.
+
+    Create and update take ``recipe``: the recipe that the scenario mounts (``ScenarioSettings.recipe``), or null
+    to unmount it. A mounted recipe runs in the control process, so only a request with the service token sets it
+    (``holds_service_token``); another request gets 403."""
+
+    def require_service_token(request: web.Request) -> None:
+        if not holds_service_token(request):
+            raise web.HTTPForbidden(
+                text="only the service token sets recipe: a mounted recipe runs in the control process"
+            )
 
     async def create_scenario(request: web.Request) -> web.Response:
         payload = await read_object(request)
-        unknown = sorted(set(payload) - {"name", "owner", "artifact_id", "component", "serves"})
+        unknown = sorted(set(payload) - {"name", "owner", "artifact_id", "component", "serves", "recipe"})
         if unknown:
             raise web.HTTPBadRequest(
-                text=f"unknown keys {unknown}: a scenario is created from name, owner, artifact_id, component and "
-                "serves; artifact_id names the artifact item of the owner that a new scenario starts from"
+                text=f"unknown keys {unknown}: a scenario is created from name, owner, artifact_id, component, "
+                "serves and recipe; artifact_id names the artifact item of the owner that a new scenario starts from"
             )
         name = payload.get("name")
         if not isinstance(name, str) or not name.strip():
@@ -132,6 +143,10 @@ def register_scenario_writes(
         if component is not None and artifact_id is None:
             raise web.HTTPBadRequest(text="component names where artifact_id lands: give artifact_id too")
         dispatcher = request_handling.dispatcher
+        if "recipe" in payload:
+            require_service_token(request)
+            # A refused recipe registers no scenario.
+            await asyncio.to_thread(dispatcher.check_recipe, name, payload["recipe"])
         target = None if component is None else component.strip()
         # An existing scenario keeps its root: creation is idempotent.
         item_id = artifact_id.strip() if isinstance(artifact_id, str) and not dispatcher.has_scenario(name) else None
@@ -141,16 +156,23 @@ def register_scenario_writes(
                 imports.create_from_item, dispatcher, name, owner or name, target, item_id, serves=serves
             )
         else:
-            scenario, created = await asyncio.to_thread(dispatcher.create_scenario, name, serves=serves)
+            scenario, created = await asyncio.to_thread(
+                functools.partial(dispatcher.create_scenario, name, serves=serves, recipe=payload.get("recipe"))
+            )
         if owner is not None:
             # The default owner is the scenario's own name. A new owner loads the scenario again.
             await asyncio.to_thread(dispatcher.set_scenario_owner, name, owner)
+            scenario = await asyncio.to_thread(dispatcher.registry.require, name)
+        mounted: dict[str, object] = {}
+        if "recipe" in payload:
+            mounted = await asyncio.to_thread(dispatcher.set_recipe, name, payload["recipe"])
             scenario = await asyncio.to_thread(dispatcher.registry.require, name)
         components = dict(scenario.artifact_selection().artifact_ids)
         answer: dict[str, object] = {
             "scenario": scenario.name,
             "owner": dispatcher.scenario_owner(name),
             "components": components,
+            **mounted,
         }
         if len(components) == 1:
             answer["artifact_id"] = next(iter(components.values()))
@@ -165,13 +187,16 @@ def register_scenario_writes(
             "serving_config",
             "served",
             "component",
-            "record2sample_config",
+            "samples_config",
+            "recipe",
         }
         if not payload or set(payload) - settings:
             raise ValueError(
-                "expected training_mode, artifact_evaluation, activation, serving_config, served or "
-                "record2sample_config settings"
+                "expected training_mode, artifact_evaluation, activation, serving_config, served, "
+                "samples_config or recipe settings"
             )
+        if "recipe" in payload:
+            require_service_token(request)
         component = payload.get("component")
         if "component" in payload and ("served" not in payload or not isinstance(component, str) or not component):
             raise ValueError("component is the non-empty name of the component whose served artifacts change")
@@ -179,6 +204,9 @@ def register_scenario_writes(
             raise ValueError("expected training_mode 'auto' or 'manual'")
         name = request.match_info["scenario"]
         result: dict[str, object] = {"scenario": name}
+        if "recipe" in payload:
+            # First, so that the other settings apply to the scenario that runs the new recipe.
+            result.update(await asyncio.to_thread(request_handling.dispatcher.set_recipe, name, payload["recipe"]))
         if "training_mode" in payload:
             result.update(
                 await asyncio.to_thread(request_handling.dispatcher.set_training_mode, name, payload["training_mode"])
@@ -194,17 +222,19 @@ def register_scenario_writes(
                     request_handling.dispatcher.set_serving_config, name, payload["serving_config"]
                 )
             )
-        if "record2sample_config" in payload:
+        if "samples_config" in payload:
             result.update(
                 await asyncio.to_thread(
-                    request_handling.dispatcher.set_record2sample_config, name, payload["record2sample_config"]
+                    request_handling.dispatcher.set_samples_config, name, payload["samples_config"]
                 )
             )
         if "served" in payload:
             if not isinstance(payload["served"], dict):
                 raise ValueError("served must map artifact IDs to weights that sum to 100, or be empty")
             served = TrafficWeights.from_json(payload["served"]).by_artifact
-            result.update(await asyncio.to_thread(request_handling.dispatcher.set_served, name, served, component))
+            result.update(
+                await asyncio.to_thread(request_handling.dispatcher.serving.set_served, name, served, component)
+            )
         return web.json_response(result)
 
     async def delete_scenario(request: web.Request) -> web.Response:
@@ -230,12 +260,12 @@ def register_scenario_writes(
         if not isinstance(commit_number, int) or isinstance(commit_number, bool) or commit_number < 0:
             raise ValueError("restore commit_number must be a non-negative integer")
         scenario = request.match_info["scenario"]
-        components = await asyncio.to_thread(request_handling.dispatcher.restore, scenario, commit_number)
+        components = await asyncio.to_thread(request_handling.dispatcher.serving.restore, scenario, commit_number)
         return web.json_response({"scenario": scenario, "components": dict(components)})
 
     async def redeploy_scenario(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
-        await asyncio.to_thread(request_handling.dispatcher.redeploy, scenario)
+        await asyncio.to_thread(request_handling.dispatcher.serving.redeploy, scenario)
         return web.json_response({"scenario": scenario})
 
     async def cancel_job(request: web.Request) -> web.Response:

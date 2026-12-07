@@ -1,31 +1,23 @@
 # The minimal recipe on Tinker: LoRA training on the Tinker service, no local GPU. See recipes/minimal/README.md.
+# Start it, then mount the recipe file beside it on the client's scenario:
+#   reef serve -c recipes/minimal/examples/tinker/serve.yaml
+#   reef scenario mount demo recipes/minimal/examples/tinker/recipe.yaml
 reef:
   host: 127.0.0.1
   port: 8900
-  token: ${REEF_TOKEN}
+  token: ${REEF_TOKEN:?}
   # Tinker saves the first checkpoint and fetches the tokenizer before /healthz answers.
   ready-timeout: 600
 inference:
   model-path: Qwen/Qwen3-8B
-recipe:
-  implementation: recipes.minimal.recipe:MinimalRecipe
-pipeline:
-  record2sample:
-    config:
-      # A run trains when its check scores it 1 or more.
-      min-score: 1.0
-  sample2job:
-    config:
-      # A job starts when four runs that passed wait.
-      job-samples: 4
 training:
   backend: tinker
   options:
-    state-dir: ${REEF_MINIMAL_STATE_DIR}/tinker
+    state-dir: ${REEF_MINIMAL_STATE_DIR:?}/tinker
     # One optimizer step trains the four runs of a job.
     batch-size: 4
 storage:
-  artifact-repository: ${REEF_MINIMAL_STATE_DIR}/artifacts.git
-  artifact-work-dir: ${REEF_MINIMAL_STATE_DIR}/artifact-work
-  artifact-cache-dir: ${REEF_MINIMAL_STATE_DIR}/artifact-cache
-  agent-record-dir: ${REEF_MINIMAL_STATE_DIR}/agent-record
+  artifact-repository: ${REEF_MINIMAL_STATE_DIR:?}/artifacts.git
+  artifact-work-dir: ${REEF_MINIMAL_STATE_DIR:?}/artifact-work
+  artifact-cache-dir: ${REEF_MINIMAL_STATE_DIR:?}/artifact-cache
+  agent-record-dir: ${REEF_MINIMAL_STATE_DIR:?}/agent-record

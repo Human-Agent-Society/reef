@@ -8,7 +8,7 @@ Each package's ``__init__.py`` explains how to use and extend the package. Put t
 Extending Reef
 --------------
 
-- `Recipes <../developer-guide/write-a-recipe.rst>`__ and `harness methods <../developer-guide/write-a-harness-method.rst>`__
-- `Training backends <../developer-guide/training-backends.rst>`__ and `serving runtimes <../developer-guide/serving-runtimes.rst>`__
-- `Harness adapters <../developer-guide/harness-adapters.rst>`__ and `task generators <../developer-guide/task-generators.rst>`__
-- `Snapshot components <../developer-guide/components.rst>`__ and `worker executors <../developer-guide/executors.rst>`__
+- `Recipes <../developer-guide/write-a-recipe.rst>`__ and `harness methods <../developer-guide/write-a-recipe.rst#a-recipe-that-evolves-a-harness>`__
+- `Training backends <../developer-guide/production-interfaces.rst#training-backend>`__ and `serving runtimes <../developer-guide/production-interfaces.rst#serving-runtime>`__
+- `Harness adapters <../user-guide/connect-an-agent.rst#write-an-adapter>`__ and `task generators <../developer-guide/write-a-recipe.rst#where-to-go-next>`__
+- `Snapshot components <../developer-guide/write-a-recipe.rst#where-to-go-next>`__ and `worker executors <../developer-guide/production-interfaces.rst#sandbox>`__

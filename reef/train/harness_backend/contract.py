@@ -1,6 +1,6 @@
 """The method contract of harness evolution: what a method implements, and what each job gives it.
 
-A method is a :class:`Method`. Each job gives it one :class:`MethodJob`:
+A method is a :class:`HarnessAlgorithm`. Each job gives it one :class:`HarnessJob`:
 the job's :class:`~reef.train.harness_backend.workspace.Workspace`, where the
 harness's components and the job's material are files, and the
 :class:`Services`, the services that Reef runs for the method: model calls, the
@@ -37,7 +37,7 @@ class AgentOutcome:
 
     Values: ``exit_code`` is the agent's exit status, ``None`` when it did
     not exit by itself. ``timed_out`` is True when it ran past
-    ``evolution.agent.timeout_s``. ``error`` is why it could not start,
+    ``harness.agent.timeout_s``. ``error`` is why it could not start,
     ``None`` when it started. Exactly one holds: an exit code, a time out or
     an error. ``seconds`` ≥ 0 is how long the run took.
     Purpose: ``Services.run_agent`` returns it; the method decides what the run
@@ -100,13 +100,13 @@ class AgentExecution:
 class Services(ABC):
     """What a method may do in one job besides editing its workspace.
 
-    Purpose: the backend makes one per job and passes it to ``Method.run``.
+    Purpose: the backend makes one per job and passes it to ``HarnessAlgorithm.run``.
     """
 
     @property
     @abstractmethod
     def models(self) -> ModelBindings:
-        """The model bindings: ``served`` (the model under test) and every ``evolution.models`` entry.
+        """The model bindings: ``served`` (the model under test) and every ``harness.models`` entry.
 
         Every call spends from the job's budget
         (``evolution.max_model_calls_per_step``) and lands in the job's call
@@ -121,7 +121,7 @@ class Services(ABC):
     @property
     @abstractmethod
     def agent(self) -> AgentExecution | None:
-        """The deployment's coding agent (``evolution.agent``), bound to its adapter for the job's scenario.
+        """The deployment's coding agent (``harness.agent``), bound to its adapter for the job's scenario.
 
         ``None`` when no agent runs for the method: the method does not set
         ``runs_agent``, or the deployment configures no agent. ``run_agent``
@@ -155,7 +155,7 @@ class Services(ABC):
 
     @abstractmethod
     def run_agent(self, prompt: str, *, tree: HarnessTree, model: str) -> AgentOutcome:
-        """Run the deployment's coding agent (``evolution.agent``) once in the job's workspace, and wait for it.
+        """Run the deployment's coding agent (``harness.agent``) once in the job's workspace, and wait for it.
 
         The agent works in the workspace's root: it may write ``harness/``,
         ``state/``, ``scratch/`` and ``output/``, and it reads ``material/``
@@ -166,14 +166,14 @@ class Services(ABC):
         loopback gateway that spends from the job's budget and records each
         call; the gateway also serves ``check`` and ``evaluate`` on the
         workspace's trees. Raise ``RuntimeError`` when no agent runs for the
-        method (it needs ``runs_agent`` and ``evolution.agent``), ``KeyError``
+        method (it needs ``runs_agent`` and ``harness.agent``), ``KeyError``
         when ``model`` names no binding, and ``ValueError`` when ``tree`` does
         not render for the agent's adapter.
         """
 
 
 @dataclass(frozen=True)
-class MethodJob:
+class HarnessJob:
     """What one job gives a method.
 
     Values: ``workspace`` is the job's directories: the head tree in
@@ -181,7 +181,7 @@ class MethodJob:
     and the harness's components are files there. ``services`` are the services
     that Reef runs for the method in this job: model calls, the call record,
     the tree check, the evaluation and the coding agent.
-    Purpose: the backend makes one per job and passes it to ``Method.run``.
+    Purpose: the backend makes one per job and passes it to ``HarnessAlgorithm.run``.
     """
 
     workspace: Workspace
@@ -189,11 +189,11 @@ class MethodJob:
 
     def __post_init__(self) -> None:
         if not isinstance(self.workspace, Workspace) or not isinstance(self.services, Services):
-            raise TypeError("MethodJob needs a Workspace and Services")
+            raise TypeError("HarnessJob needs a Workspace and Services")
 
 
-class Method(ConfiguredPlugin, ABC):
-    """Base class of a harness evolution method.
+class HarnessAlgorithm(ConfiguredPlugin, ABC):
+    """The base class of a harness recipe's ``algorithm``: the method that evolves the harness tree.
 
     Values: ``runs_agent`` is True for a method that runs the deployment's
     coding agent (``Services.run_agent`` or ``Services.agent``); only such a
@@ -215,7 +215,7 @@ class Method(ConfiguredPlugin, ABC):
     runs_without_agent: ClassVar[bool] = False
 
     @abstractmethod
-    def run(self, job: MethodJob) -> None:
+    def run(self, job: HarnessJob) -> None:
         """Edit ``job.workspace.harness`` into this job's candidate, or leave it unchanged to skip the job.
 
         Say what the job did in ``output/``: ``job.workspace.write_output``
@@ -223,4 +223,4 @@ class Method(ConfiguredPlugin, ABC):
         """
 
 
-__all__ = ["AgentExecution", "AgentOutcome", "Method", "MethodJob", "Services"]
+__all__ = ["AgentExecution", "AgentOutcome", "HarnessAlgorithm", "HarnessJob", "Services"]

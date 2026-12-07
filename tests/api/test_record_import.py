@@ -3,91 +3,21 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field, replace
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.inference import wait_for_inference
-from tests.support.runtime_stubs import (
-    RecordedJob,
-    RecordingComponent,
-    StubFacts,
-    StubInferenceRuntime,
-    job_sized_stages,
-)
-from tests.support.samples import made_task
+from tests.support.record_import import LearningRecipe, dispatcher_for, imported, inference_payload
+from tests.support.runtime_stubs import StubInferenceRuntime
 
 from reef.api.app import create_app
 from reef.api.routes.records import MAX_RECORD_IMPORT_BYTES
-from reef.artifact import InMemoryRepositoryBackend
-from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core.reports import ScoredRolloutReport
 from reef.inference.interfaces import InferenceHandler
 from reef.recipe import Recipe
-from reef.recipe.base import WeightTrainingRecipe
-from reef.samples import ReportSamples
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
-from reef.train import JobData
-from reef.train.job_queue import TrainingJobWorker
-from reef.train.pipeline import PipelineSpec
-from reef.train.sample2job import Sample2Job, Sample2JobSettings
+from reef.train.service.worker import TrainingJobWorker
 
 HEADERS = {"x-reef-scenario": "s", "Authorization": "Bearer import-test-token"}
-
-
-def inference_payload(text):
-    return {
-        "model": "example-model",
-        "messages": [{"role": "user", "content": text}],
-        "response": {"choices": [{"message": {"role": "assistant", "content": f"answer:{text}"}}]},
-        "metadata": {"source": "fixture"},
-    }
-
-
-def imported(record_id, payload=None, request_type="inference"):
-    return {
-        "agent_record_id": record_id,
-        "request_type": request_type,
-        "payload": inference_payload(record_id) if payload is None else payload,
-    }
-
-
-class FeedbackSamples(ReportSamples):
-    def make_sample(self, context):
-        return made_task(context.report.agent_record_id, metadata=context.inferences[0].payload)
-
-
-class FeedbackJobData(Sample2Job):
-    @classmethod
-    def from_config(cls, config, *, context, record2sample, environ):
-        settings = Sample2JobSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples)
-
-    def make_job_data(self, samples, data_id):
-        return JobData(data_id, samples)
-
-
-@dataclass(frozen=True, kw_only=True)
-class LearningRecipe(WeightTrainingRecipe):
-    """A weight recipe that makes one sample of each scored report and trains two samples in a job.
-    ``dispatcher_for`` gives its scenarios a ``RecordingComponent`` that keeps the jobs in ``batches``."""
-
-    batches: list[RecordedJob] = field(default_factory=list)
-
-    def __post_init__(self) -> None:
-        if self.pipeline_stages is None:
-            object.__setattr__(self, "pipeline_stages", job_sized_stages(self.pipeline_spec(), job_samples=2))
-        super().__post_init__()
-
-    @classmethod
-    def pipeline_spec(cls):
-        return PipelineSpec(FeedbackSamples, FeedbackJobData)
-
-    @property
-    def report_type(self):
-        return ScoredRolloutReport
 
 
 def served_live() -> LiveObjects:
@@ -103,25 +33,6 @@ class EchoHandler(InferenceHandler):
     async def inference(self, artifact, path, payload):
         self.calls += 1
         return inference_payload(payload["messages"][0]["content"])["response"]
-
-
-def dispatcher_for(tmp_path, recipe, live=None):
-    """A dispatcher for ``recipe`` on ``live``. A ``LearningRecipe`` also gets a ``RecordingComponent``, whose jobs
-    the dispatcher's training worker runs, and a stub runtime when ``live`` has none."""
-    if isinstance(recipe, LearningRecipe):
-        component = RecordingComponent(recipe.batches)
-        live = replace(
-            LiveObjects(runtime=StubInferenceRuntime()) if live is None else live,
-            training_component=component,
-            training_facts=StubFacts(component),
-        )
-    return Dispatcher(
-        recipe,
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=live,
-        scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
-        coordination=memory_coordination(),
-    )
 
 
 async def wait_for_training(scenario, recipe, count):
@@ -360,7 +271,8 @@ def test_imported_reports_follow_the_recipes_report_schema(tmp_path):
 
 
 def test_batch_admission_is_atomic_and_ordered(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, LearningRecipe())
+    recipe = LearningRecipe()
+    dispatcher = dispatcher_for(tmp_path, recipe)
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher, tokens="import-test-token"))) as client:
@@ -420,7 +332,7 @@ def test_batch_admission_is_atomic_and_ordered(tmp_path):
             )
             assert response.status == 413
             assert scenario.records.read("s", "large") is None
-            assert not dispatcher.recipe.batches
+            assert not recipe.batches
 
     try:
         asyncio.run(run())

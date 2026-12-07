@@ -5,13 +5,12 @@ from pathlib import Path
 
 import pytest
 import yaml
-from tests.support.config_helpers import deployment_layout
+from tests.support.config_helpers import deployment_layout, resolved_recipe
 
+from reef.config.parsing import service_config_from_mapping
 from reef.deploy.execution import process_executor_selection, validate_processes
 from reef.deploy.inference import INFERENCE_COMPONENT_PROCESS
-from reef.deploy.service_config import service_config_from_mapping
 from reef.execution.executor.config import role_executor_settings, select_executor
-from reef.recipe.config import recipe_config_from_file_layout
 from reef.train.slime_backend.launch import SlimeDeployment, slime_arguments
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,16 +24,9 @@ SERVICE_CONFIGS = (
     "recipes/beta/continual_envs/examples/terminalworld/serve.yaml",
     "recipes/tttd/examples/tttd/serve.yaml",
     "recipes/tttd/examples/guidance_ttt/serve.yaml",
-    "tutorials/evolve-your-harness/configs/serve.yaml",
-    "tutorials/evolve-your-harness/configs/serve-native.yaml",
-    "tutorials/evolve-your-harness/configs/deployment.yaml",
+    "recipes/beta/reefine/examples/configs/serve.yaml",
+    "recipes/beta/reefine/examples/configs/serve-demo.yaml",
 )
-EVOLUTION_CONFIGS = (
-    "tutorials/evolve-your-harness/configs/serve.yaml",
-    "tutorials/evolve-your-harness/configs/serve-native.yaml",
-    "tutorials/evolve-your-harness/configs/deployment.yaml",
-)
-
 TRAINING_CONFIGS = (
     "recipes/sao/examples/imo_answerbench/serve.yaml",
     "recipes/beta/coral/examples/coral_demo/serve.yaml",
@@ -45,9 +37,8 @@ TRAINING_CONFIGS = (
 
 def slime_flags(config):
     """The ``--name=value`` arguments the Reef server gives Slime for a resolved example."""
-    settings = asdict(service_config_from_mapping(config))
-    runtime = SlimeDeployment().component_config(settings, default_parameters={}, objectives={})
-    arguments = slime_arguments(runtime["settings"], loss_family="", environ={})
+    runtime = SlimeDeployment().component_config(asdict(service_config_from_mapping(config)))
+    arguments = slime_arguments(runtime["settings"])
     return dict(argument.removeprefix("--").split("=", 1) for argument in arguments if "=" in argument)
 
 
@@ -105,23 +96,8 @@ def test_examples_select_service_executors_from_resources_and_slime_workers_on_r
         assert select_executor(role_executor_settings(config, "training"), role="training").settings.backend == "ray"
 
 
-@pytest.mark.parametrize("relative", EVOLUTION_CONFIGS)
-def test_cpu_evolution_examples_select_uni_then_mp_without_changing_isolation(relative):
-    config = recipe_config_from_file_layout(yaml.safe_load((ROOT / relative).read_text()))
-    evolution = config["evolution"]
-    assert config["execution"]["evolution"]["workers"] == 1
-    assert set(config["execution"]["evolution"]) == {"workers"}
-    assert not {"rollout_workers", "worker_executor", "worker_resources"} & evolution.keys()
-    assert evolution.get("executor", "local") == "local"
-    for workers, expected in ((1, "uni"), (2, "mp")):
-        config["execution"]["evolution"]["workers"] = workers
-        settings = role_executor_settings(config, "evolution")
-        assert settings.backend == "auto"
-        assert select_executor(settings, role="evolution").settings.backend == expected
-
-
 def test_gepa_allows_backend_selection_without_default_resource_boilerplate():
-    config = yaml.safe_load((ROOT / "recipes/gepa/examples/aime/gepa.yaml").read_text())
+    config = yaml.safe_load((ROOT / "recipes/gepa/examples/aime/serve.yaml").read_text())
     execution = config["execution"]["evolution"]
     assert set(execution) == {"backend", "workers"}
     assert execution["backend"] == "${REEF_GEPA_EXECUTOR}"
@@ -147,9 +123,10 @@ def test_openclawrl_isolates_external_models_from_reef_training():
         assert int(command[command.index("--tp") + 1]) == len(pools[name])
         assert "RAY_ADDRESS" not in compose[name].get("environment", {})
     prm = compose["prm"]["command"]
-    judging = config["pipeline"]["record2sample"]["config"]
-    assert judging["prm_url"] == f"http://127.0.0.1:{prm[prm.index('--port') + 1]}"
-    assert judging["prm_tokenizer_path"] == prm[prm.index("--model-path") + 1]
+    # The judging stage of the recipe file that each stream's scenario mounts.
+    judging = resolved_recipe(root / "recipe.yaml")["pipeline"]["samples"]["config"]
+    assert judging["prm-url"] == f"http://127.0.0.1:{prm[prm.index('--port') + 1]}"
+    assert judging["prm-tokenizer-path"] == prm[prm.index("--model-path") + 1]
     assert compose["reef"]["depends_on"] == {"prm": {"condition": "service_healthy"}}
     flags = slime_flags(config)
     training_gpus = int(flags.get("actor-num-nodes", "1")) * int(flags["actor-num-gpus-per-node"])

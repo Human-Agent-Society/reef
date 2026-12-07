@@ -4,7 +4,9 @@
 # other nodes of the same Ray cluster (RAY_ADDRESS), TP4 per engine. Group
 # size 1, SAO_BATCH (128) rollouts of different prompts per optimizer step,
 # fed by stream.py with SAO_IN_FLIGHT rollouts open. Each step's checkpoint
-# reaches the engines as weight files. Generation window 24k.
+# reaches the engines as weight files. Generation window 24k. Started by run.sh with
+# SAO_SERVE_YAML=serve-30b-multi.yaml SAO_DRIVER=stream.py; run.sh then mounts recipe-30b-multi.yaml, the SAO
+# recipe, on the drivers' scenario.
 
 reef:
   host: 127.0.0.1
@@ -32,16 +34,6 @@ inference:
     chunked-prefill-size: "8192"
     max-running-requests: "32"
   model-path: ~/models/Qwen3-30B-A3B-Thinking-2507
-recipe:
-  implementation: recipes.sao.recipe:SAORecipe
-pipeline:
-  record2sample:
-    config:
-      max_artifact_lag: 4
-  sample2job:
-    config:
-      # The fewest samples of one job: one optimizer step of Slime's global batch.
-      job_samples: ${training.config.global_batch_size}
 training:
   backend: slime
   ready-timeout: 1800
@@ -107,7 +99,6 @@ training:
     reef-checkpoint-max-storage: "1500GB"
     lr: "1e-6"
     lr-decay-style: "constant"
-    loss-type: "policy_loss"
     use-critic: true
     eps-clip: "0.3"
     eps-clip-high: "5.0"
@@ -118,8 +109,6 @@ training:
     # that the last job trained.
     critic-save-interval: "100000"
     num-critic-only-steps: "10"
-    sao-length-adaptive-lambda: true
-    sao-lambda-alpha: "1.5"
     gamma: "1.0"
     lambd: "1.0"
     entropy-coef: "0.0"

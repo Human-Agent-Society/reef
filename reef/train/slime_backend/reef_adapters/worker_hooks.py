@@ -5,22 +5,21 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from reef.train.learning_rate import LearningRateScheduleState
-from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.distill import DistillAlgorithm
-from reef.train.slime_backend.loss_families import (
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
+from reef.train.slime_backend.objectives.distill import DistillAlgorithm
+from reef.train.slime_backend.objectives.loss_families import (
     UnknownLossFamilyError,
-    reset_objective_paths,
     resolve_args_loss_family,
     resolve_objective_paths,
 )
 
 #: ``--custom-loss-function-path`` of a custom-loss family with score centering on;
 #: the family's own path moves to ``args.reef_score_centering_base_loss_path``.
-SCORE_CENTERED_CUSTOM_LOSS_PATH = "reef.train.slime_backend.score_centering.term.score_centered_custom_loss"
+SCORE_CENTERED_CUSTOM_LOSS_PATH = "reef.train.slime_backend.objectives.score_centering.term.score_centered_custom_loss"
 
 _WORKER_METRICS: dict[str, float] = {}
 _WORKER_STEP_METRICS: list[dict[str, float]] = []
@@ -29,6 +28,8 @@ _WORKER_STEP_METRICS: list[dict[str, float]] = []
 #: under the ``train/step`` step key; the flat merge above keeps only the
 #: last, this keeps them all for experiment trackers that plot every step.
 WORKER_STEP_METRICS_KEY = "train_steps"
+#: Reserved for the actor's count in the metrics RPC. The runner removes it before reporting metrics.
+OPTIMIZER_UPDATES_METRIC = "_reef_optimizer_updates"
 
 
 @dataclass
@@ -37,10 +38,27 @@ class AppliedLearningRate:
 
     ``value`` is ``None`` while no recipe-selected learning-rate schedule is
     active. Slime logs its own scheduler's rate (``train/lr-pg_*``), which the
-    schedule overrides.
+    schedule overrides. ``step_start_samples`` is Slime's scheduler sample count
+    at the latest observation, or None before the first attempt.
+    ``completed_updates`` is the nonnegative count of successful updates observed in this rollout.
+    The before-step hook sets the rate. The actor reports the final update count.
     """
 
-    value: float | None = None
+    value: float | None = field(init=False, default=None)
+    step_start_samples: int | None = field(init=False, default=None)
+    completed_updates: int = field(init=False, default=0)
+
+    def begin_rollout(self) -> None:
+        """Clear the applied rate and start with no observed updates."""
+        self.value = None
+        self.step_start_samples = None
+        self.completed_updates = 0
+
+    def observe(self, samples: int) -> None:
+        """Count the pending attempt if Slime advanced its scheduler, then record the counter."""
+        if self.step_start_samples is not None and samples > self.step_start_samples:
+            self.completed_updates += 1
+        self.step_start_samples = samples
 
 
 APPLIED_LEARNING_RATE = AppliedLearningRate()
@@ -133,7 +151,7 @@ def _install_external_batch_keys(args) -> None:
         return
 
     def get_batch(data_iterator, keys, *call_args, **kwargs):
-        # Read per call: a job may switch the worker's loss family.
+        # Read per call: the hook reads the loss family that ``args`` names.
         spec = _loss_family_spec(args)
         declared = spec.external_batch_keys if spec is not None else ()
         external_keys = dict.fromkeys((*declared, *getattr(args, "reef_external_batch_keys", ())))
@@ -342,7 +360,7 @@ def _install_pg_primitive(args) -> None:
     def compute_cispo_loss(ppo_kl, log_probs, advantages, eps_clip, eps_clip_high):
         # ``advantage_estimator`` was already routed to "cispo" driver-side
         # (``configure_reef_loss_args``) for a family that registers a
-        # primitive; a job may switch to a family that does not.
+        # primitive; Slime's own CISPO runs for a family that does not.
         path = args.custom_pg_loss_function_path
         if not path:
             return current(ppo_kl, log_probs, advantages, eps_clip, eps_clip_high)
@@ -361,10 +379,10 @@ def _install_score_centering(args) -> None:
         return
     from slime.backends.megatron_utils import loss
 
-    from reef.train.slime_backend.score_centering.term import add_score_centering
+    from reef.train.slime_backend.objectives.score_centering.term import add_score_centering
 
-    # Installed whatever the startup family's loss type: a job may switch to a
-    # policy-loss family, and the wrapper only runs for Slime's policy loss.
+    # Installed whatever the family's loss type: the wrapper only runs for
+    # Slime's policy loss.
     current = loss.policy_loss_function
     if not getattr(current, "_reef_score_centering", False):
 
@@ -393,30 +411,16 @@ def route_score_centered_loss(args) -> None:
         raise RuntimeError(f"score centering adds to a policy-gradient loss, not --loss-type {args.loss_type}")
 
 
-def switch_loss_family(args) -> None:
-    """Re-point an actor worker's family hooks after a job switched ``args.loss_family``.
-
-    The family's job arguments are already on ``args``; this clears the
-    previous family's objective hooks, resolves the new family's, and routes
-    score centering onto its loss. Hooks installed at init read ``args`` per
-    call and follow.
-    """
-    reset_objective_paths(args)
-    args.reef_score_centering_base_loss_path = None
-    resolve_objective_paths(args)
-    if args.score_centering:
-        route_score_centered_loss(args)
-
-
 def apply_learning_rate_schedule(args, rollout_id, step_id, model, optimizer, opt_param_scheduler) -> None:
     """Slime's before-train-step hook: set the step's rate from the schedule the recipe selected.
 
     ``args.reef_learning_rate_schedule_state`` is the job's schedule state (the
     schedule and the steps it completed before the job), or ``None`` to leave
     Slime's configured scheduler in charge. ``step_id`` counts the job's
-    optimizer steps from 0. Megatron's scheduler keeps its own count, so a
-    checkpoint still loads under the startup options.
+    attempts from 0. Slime advances its native sample counter only after an update.
+    Read that counter to identify successful attempts.
     """
+    samples_before_hook = opt_param_scheduler.num_steps if args.reef_learning_rate_schedule_state is not None else None
     chained_hook_path = args.reef_chained_before_train_step_hook_path
     if chained_hook_path:
         from slime.utils.misc import load_function
@@ -427,7 +431,15 @@ def apply_learning_rate_schedule(args, rollout_id, step_id, model, optimizer, op
         APPLIED_LEARNING_RATE.value = None
         return
     schedule_state = LearningRateScheduleState.from_dict(schedule_state_record)
-    learning_rate = schedule_state.schedule.learning_rate(schedule_state.completed_steps + step_id)
+    if step_id == 0:
+        APPLIED_LEARNING_RATE.begin_rollout()
+    if samples_before_hook is not None:
+        APPLIED_LEARNING_RATE.observe(samples_before_hook)
+    # The chained hook can adjust the scheduler between optimizer attempts.
+    APPLIED_LEARNING_RATE.step_start_samples = opt_param_scheduler.num_steps
+    learning_rate = schedule_state.schedule.learning_rate(
+        schedule_state.completed_steps + APPLIED_LEARNING_RATE.completed_updates
+    )
     for param_group in optimizer.param_groups:
         param_group["lr"] = learning_rate * param_group.get("lr_mult", 1.0)
     APPLIED_LEARNING_RATE.value = learning_rate
@@ -474,6 +486,8 @@ def record_worker_metrics(metrics: Mapping[str, Any]) -> None:
     into the durable training-job marker with ``allow_nan=False``.
     """
     for name, value in metrics.items():
+        if name == OPTIMIZER_UPDATES_METRIC:
+            continue
         if name.endswith("explained_variance_valid") and value == 0:
             _WORKER_METRICS.pop(name.removesuffix("_valid"), None)
         if isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value):
@@ -485,14 +499,18 @@ def record_worker_step(metrics: Mapping[str, Any]) -> None:
     numeric = {
         str(name): float(value)
         for name, value in metrics.items()
-        if isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+        if name != OPTIMIZER_UPDATES_METRIC
+        and isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and math.isfinite(value)
     }
     if numeric:
         _WORKER_STEP_METRICS.append(numeric)
 
 
-def drain_worker_metrics() -> dict[str, Any]:
-    metrics: dict[str, Any] = dict(_WORKER_METRICS)
+def drain_worker_metrics() -> dict[str, int | float | list[dict[str, float]]]:
+    """Drain numeric metrics and the ordered per-step metric mappings."""
+    metrics: dict[str, int | float | list[dict[str, float]]] = dict(_WORKER_METRICS)
     _WORKER_METRICS.clear()
     if _WORKER_STEP_METRICS:
         metrics[WORKER_STEP_METRICS_KEY] = list(_WORKER_STEP_METRICS)

@@ -1,7 +1,9 @@
 """Artifact-agnostic contracts for evaluating and selecting candidate updates.
 
-An evaluation runs rollouts and gives their scores (``RolloutScores``). A publication policy reads the scores
-and decides whether a snapshot is published; training on tasks assembles the same rollouts into samples.
+An evaluation runs rollouts and gives their scores (``RolloutScores``). ``Evaluation`` is the base class of a
+recipe's ``evaluation``: it reads the scores of a new version (``VersionScores``) and decides whether Reef accepts
+the version. A publication policy of a harness recipe and an activation rule of a weight recipe are both
+evaluations; training on tasks assembles the same rollouts into samples.
 """
 
 from __future__ import annotations
@@ -11,11 +13,11 @@ import heapq
 import math
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from reef.core.job_data import FILES_DIGEST_PATTERN, TrajectorySample
 from reef.core.values import JsonValue, require_integer, require_text
@@ -80,7 +82,7 @@ class RolloutScores:
     Values: ``tasks`` is a non-empty tuple of ``(task, scores)`` pairs, in run order. ``task`` is a non-empty
     string; a task may appear more than once. ``scores`` is a non-empty tuple of ``RolloutScore`` values, one
     for each run of the task, and every task has the same number of them (``count``). Purpose: an evaluation
-    gives it; a publication policy reads it, such as ``compare_scores`` and ``check_floor``.
+    gives it; a publication policy reads it, such as ``compare_scores``, ``PairedMeans`` and ``check_floor``.
     """
 
     tasks: tuple[tuple[str, tuple[RolloutScore, ...]], ...]
@@ -152,10 +154,77 @@ def mean_score(scores: Iterable[RolloutScore]) -> float | None:
     return math.fsum(values) / len(values) if values else None
 
 
+def pair_rollouts(candidate: RolloutScores, current: RolloutScores) -> Iterator[tuple[RolloutScore, RolloutScore]]:
+    """Pair each candidate rollout with the current rollout for the same task and repeat.
+
+    Raise ``ValueError`` if the task order or repeat count differs.
+    """
+    if [task for task, _ in candidate.tasks] != [
+        task for task, _ in current.tasks
+    ] or candidate.count != current.count:
+        raise ValueError("compared artifacts run the same tasks the same number of times")
+    return zip(candidate.rollouts(), current.rollouts(), strict=True)
+
+
+@dataclass(frozen=True)
+class PairedMeans:
+    """The mean scores of two versions over the rollout pairs that both versions scored.
+
+    Values: ``paired`` and ``dropped`` are non-negative ints. ``paired`` counts the complete pairs: the pairs of
+    ``pair_rollouts`` in which neither rollout failed. ``dropped`` counts the other pairs. ``candidate_mean`` and
+    ``current_mean`` are the means of each side's scores on the complete pairs: finite numbers when ``paired`` is
+    positive, and both None when it is 0.
+    Operations: ``of(candidate, current)`` is the value for two ``RolloutScores``; ``ValueError`` when
+    ``pair_rollouts`` cannot pair them. ``difference`` is ``candidate_mean - current_mean``, or None when ``paired``
+    is 0.
+    Purpose: the one mean comparison of two versions. ``VersionScores.paired_means`` and the ``compare`` policy
+    with ``statistic: mean`` make it, and an ``Evaluation`` reads it. Each side's mean over its own scored rollouts
+    (``mean_score``) is no comparison, because the two sides can cover different tasks.
+    """
+
+    candidate_mean: float | None
+    current_mean: float | None
+    paired: int
+    dropped: int
+
+    def __post_init__(self) -> None:
+        for count in (self.paired, self.dropped):
+            require_integer(count, "a paired count", minimum=0)
+        means = (self.candidate_mean, self.current_mean)
+        if self.paired == 0:
+            if means != (None, None):
+                raise ValueError("paired means without a complete pair are None")
+        elif any(
+            isinstance(mean, bool) or not isinstance(mean, (int, float)) or not math.isfinite(mean) for mean in means
+        ):
+            raise ValueError("paired means over complete pairs are finite numbers")
+
+    @classmethod
+    def of(cls, candidate: RolloutScores, current: RolloutScores) -> PairedMeans:
+        pairs = list(pair_rollouts(candidate, current))
+        complete_pairs = [(mine, theirs) for mine, theirs in pairs if not mine.is_failed and not theirs.is_failed]
+        return cls(
+            mean_score(mine for mine, _ in complete_pairs),
+            mean_score(theirs for _, theirs in complete_pairs),
+            len(complete_pairs),
+            len(pairs) - len(complete_pairs),
+        )
+
+    @property
+    def difference(self) -> float | None:
+        if self.candidate_mean is None or self.current_mean is None:
+            return None
+        return self.candidate_mean - self.current_mean
+
+
 def mean_benchmark_score(benchmark_means: Iterable[float | None]) -> float | None:
-    """Give each benchmark with a score equal weight. Return None if none have a score."""
-    means = [score for score in benchmark_means if score is not None]
-    return math.fsum(means) / len(means) if means else None
+    """The mean of ``benchmark_means``, with equal weight for each benchmark. Return None if a benchmark has no
+    score, because the mean of the other benchmarks does not cover the collection."""
+    means = list(benchmark_means)
+    scored_means = [mean for mean in means if mean is not None]
+    if not scored_means or len(scored_means) < len(means):
+        return None
+    return math.fsum(scored_means) / len(scored_means)
 
 
 #: How an evaluation on a collection computes its mean score: ``task`` is the mean of every rollout, and ``benchmark``
@@ -262,7 +331,7 @@ class EvaluationCollection:
 
     def mean_score(self, scores: RolloutScores) -> float | None:
         """The mean score of ``scores`` by ``average``: the mean of every rollout for ``task``; for ``benchmark``, the
-        mean of the benchmark means that are not None, or None when there is none."""
+        mean of the benchmark means, or None when a benchmark mean is None."""
         if self.average == "task":
             return mean_score(scores.rollouts())
         return mean_benchmark_score(entry["mean_score"] for entry in self.benchmark_scores(scores))
@@ -874,6 +943,76 @@ class SelectionDecision:
         }
 
 
+#: The versions that an evaluation scores, in pairing order: the new version, and the version that it would
+#: replace.
+EVALUATION_SIDES: tuple[str, ...] = ("candidate", "current")
+
+
+@dataclass(frozen=True)
+class VersionScores:
+    """The scores that an ``Evaluation`` decides from.
+
+    Values: ``candidate`` holds the score of each evaluation run of the new version, or None when no task ran
+    with it. ``current`` holds the scores of the version that the new one would replace, on the same tasks, or
+    None when the evaluation did not run that version.
+    Operations: ``mean_score`` and ``current_mean_score`` are ``mean_score`` of each side's rollouts: the score of
+    one version, or None for a side that is None or has no scored run. The two means are no comparison: each side
+    averages its own scored runs, so they can cover different tasks. ``paired_means()`` is the comparison:
+    ``PairedMeans.of(candidate, current)``, or None when a side is None; ``ValueError`` when the sides do not run
+    the same tasks the same number of times.
+    Purpose: Reef makes it from an evaluation of a new version, and ``Evaluation.accepts`` reads it.
+    """
+
+    candidate: RolloutScores | None = None
+    current: RolloutScores | None = None
+
+    def __post_init__(self) -> None:
+        for side in (self.candidate, self.current):
+            if side is not None and not isinstance(side, RolloutScores):
+                raise TypeError("the scores of a version are RolloutScores or None")
+
+    @property
+    def mean_score(self) -> float | None:
+        return None if self.candidate is None else mean_score(self.candidate.rollouts())
+
+    @property
+    def current_mean_score(self) -> float | None:
+        return None if self.current is None else mean_score(self.current.rollouts())
+
+    def paired_means(self) -> PairedMeans | None:
+        if self.candidate is None or self.current is None:
+            return None
+        return PairedMeans.of(self.candidate, self.current)
+
+
+class Evaluation(ABC):
+    """The base class of a recipe's ``evaluation``: decides whether Reef accepts a version that training made.
+
+    Values: ``sides`` names the versions whose scores the decision reads, a start of ``EVALUATION_SIDES``.
+    ``("candidate",)``, the default, is the new version. ``("candidate", "current")`` adds the version that the new
+    one would replace, on the same tasks. ``()`` is a decision without scores: no evaluation task runs.
+    Operations: ``accepts(scores)`` is true when Reef accepts the version. ``scores`` holds the sides that the
+    class names, and the method decides from it alone.
+    Purpose: a recipe names a subclass in its attribute ``evaluation``, and Reef builds the class without
+    arguments. For a weight recipe, an accepted version serves; Reef scores the new version on the scenario's
+    evaluation tasks (``artifact_evaluation``), and only the candidate side exists. For a harness recipe, an
+    accepted tree is kept as a new version; the job scores the sides on the tasks of ``evolution.evaluation``.
+    ``ActivationRule`` and the publication policies of ``reef.evaluation.harness`` are the subclasses that Reef has.
+    """
+
+    sides: ClassVar[tuple[str, ...]] = ("candidate",)
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        sides = cls.sides
+        if not isinstance(sides, tuple) or sides != EVALUATION_SIDES[: len(sides)]:
+            raise TypeError(f"{cls.__name__}.sides is (), ('candidate',) or ('candidate', 'current'), not {sides!r}")
+
+    @abstractmethod
+    def accepts(self, scores: VersionScores) -> bool:
+        """Whether Reef accepts the version whose scores are ``scores``."""
+
+
 class CandidateSelector(ABC):
     """Turn an evaluation result into a select-or-reject decision.
 
@@ -1075,7 +1214,7 @@ class EvaluationCallTotals:
     not 200, from 0 to ``count``. ``prompt_tokens`` and ``completion_tokens`` are the sums of the known token counts
     of the calls, integers from 0; a call whose count is None adds nothing.
 
-    Purpose: ``ArtifactEvaluations.rollouts_json`` adds up the calls of each rollout into one; the rollouts route
+    Purpose: ``EvaluationReads.rollouts_json`` adds up the calls of each rollout into one; the rollouts route
     answers it with ``to_json``.
     """
 
@@ -1121,6 +1260,7 @@ __all__ = [
     "EvaluationCollection",
     "EvaluationResult",
     "EvaluationTrajectory",
+    "PairedMeans",
     "PolicyEvaluation",
     "PolicyHarness",
     "PolicyModel",
@@ -1132,4 +1272,5 @@ __all__ = [
     "UpdateCandidate",
     "mean_benchmark_score",
     "mean_score",
+    "pair_rollouts",
 ]

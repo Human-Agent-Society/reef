@@ -10,6 +10,7 @@ import contextlib
 import os
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,9 @@ from typing import Any, TextIO
 
 import yaml
 
-from reef.deploy.config_utils import interpolate_config
+from reef.config.loading import interpolate_config
+from reef.execution import owner_guard
+from reef.execution.listener import LISTENER_FD_ENV
 
 DEFAULT_GRACE_TIMEOUT_SECONDS = 30
 _PROCESS_REAP_TIMEOUT = 5
@@ -53,6 +56,10 @@ class ProcessWorker:
     so it sees end of file when this worker closes the write end or dies. ``shutdown`` closes and clears
     them after its termination attempts (SIGTERM, the grace period, SIGKILL and a bounded wait to reap each
     leader), whether or not every process was confirmed to have exited.
+
+    ``listeners`` maps a process name to the listening socket that the process serves on (``reef.execution.
+    listener``). The process inherits the socket under ``LISTENER_FD_ENV``; this worker closes its own copy once
+    it has tried to start the process, so only the child holds the port afterwards.
     """
 
     def __init__(
@@ -63,9 +70,11 @@ class ProcessWorker:
         ready_timeout_default: int,
         config_path: str | Path,
         source_root: Path | None = None,
+        listeners: Mapping[str, socket.socket] | None = None,
     ) -> None:
         self.config = config
         self.processes = processes
+        self.listeners = dict(listeners or {})
         self.run_dir = run_dir.resolve()
         self.ready_timeout_default = ready_timeout_default
         self.config_path = Path(config_path).resolve()
@@ -126,6 +135,14 @@ class ProcessWorker:
         if managed_http:
             read_descriptor, write_descriptor = os.pipe()
             env["REEF_ROUTING_OWNER_FD"] = str(read_descriptor)
+        listener = self.listeners.pop(name, None)
+        if listener is not None:
+            env[LISTENER_FD_ENV] = str(listener.fileno())
+        inherited = tuple(
+            descriptor
+            for descriptor in (read_descriptor, None if listener is None else listener.fileno())
+            if descriptor is not None
+        )
         try:
             proc = self._spawn(
                 command,
@@ -134,7 +151,7 @@ class ProcessWorker:
                 stdout=log_fp,
                 stderr=subprocess.STDOUT,
                 start_new_session=os.name == "posix",
-                **({"pass_fds": (read_descriptor,)} if read_descriptor is not None else {}),
+                **({"pass_fds": inherited} if inherited else {}),
             )
         except OSError as exc:
             if write_descriptor is not None:
@@ -143,6 +160,8 @@ class ProcessWorker:
         finally:
             if read_descriptor is not None:
                 os.close(read_descriptor)
+            if listener is not None:
+                listener.close()
         if write_descriptor is not None:
             self.routing_owner_descriptors.append(write_descriptor)
         self._procs[name] = proc
@@ -260,6 +279,10 @@ class ProcessWorker:
         for descriptor in self.routing_owner_descriptors:
             os.close(descriptor)
         self.routing_owner_descriptors.clear()
+        # A listener whose process never started is released with the deployment.
+        for listener in self.listeners.values():
+            listener.close()
+        self.listeners.clear()
         for fp in self._log_fps.values():
             with contextlib.suppress(Exception):
                 fp.close()
@@ -366,7 +389,17 @@ class RayProcessWorker(ProcessWorker):
         read_fd, write_fd = os.pipe()
         try:
             proc = subprocess.Popen(
-                [sys.executable, "-m", "reef.deploy.guard", str(read_fd), *command],
+                [
+                    sys.executable,
+                    str(owner_guard.SCRIPT),
+                    str(read_fd),
+                    "--grace-seconds",
+                    "1",
+                    "--stop-on-signal",
+                    "--retire-group-after-exit",
+                    "--",
+                    *command,
+                ],
                 pass_fds=(read_fd,),
                 **options,
             )

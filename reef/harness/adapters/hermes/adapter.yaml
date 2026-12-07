@@ -14,7 +14,7 @@ name: hermes
 binary: hermes
 # The vendor's channel is a git checkout installed editable into a venv:
 # PyPI is stale and upstream refuses wheel builds. Harness evolution startup
-# installs it for the runs unless evolution.binary names a binary.
+# installs it for the runs unless harness.binary names a binary.
 install:
   kind: git
   package: hermes-agent

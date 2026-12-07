@@ -112,8 +112,9 @@ def test_sigterm_during_startup_stops_the_reef_server_process(tmp_path: Path) ->
         text=True,
     )
     try:
+        # write_text makes the file before it writes the PID: wait for the PID, not for the file.
         deadline = time.monotonic() + 10
-        while not pid_file.exists():
+        while not (pid_file.exists() and pid_file.read_text()):
             assert process.poll() is None
             assert time.monotonic() < deadline
             time.sleep(0.01)

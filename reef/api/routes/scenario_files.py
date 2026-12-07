@@ -14,7 +14,7 @@ from reef.api.request_handling import RequestHandling
 from reef.api.routes.data import download_seconds
 from reef.control.operations.scenario_files import artifact_file, artifact_files
 from reef.core.errors import ScenarioNotFoundError
-from reef.train.job_queue import scenario_jobs
+from reef.train.service.worker import scenario_jobs, scenario_requests
 
 
 def register_scenario_file_routes(app: web.Application, *, request_handling: RequestHandling) -> None:
@@ -44,8 +44,16 @@ def register_scenario_file_routes(app: web.Application, *, request_handling: Req
         listing = await asyncio.to_thread(scenario_jobs, dispatcher.queue, scenario)
         return web.json_response({"scenario": scenario, "jobs": listing}, headers={"Cache-Control": "no-store"})
 
+    async def requests(request: web.Request) -> web.Response:
+        scenario = request.match_info["scenario"]
+        if not await asyncio.to_thread(dispatcher.has_scenario, scenario):
+            raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+        listing = await asyncio.to_thread(scenario_requests, dispatcher.queue, scenario)
+        return web.json_response({"scenario": scenario, "requests": listing}, headers={"Cache-Control": "no-store"})
+
     add_signed_download(app, "/reef/scenarios/{scenario}/artifacts/{artifact_id}/files", files)
     app.router.add_get("/reef/scenarios/{scenario}/jobs", jobs)
+    app.router.add_get("/reef/scenarios/{scenario}/requests", requests)
 
 
 __all__ = ["register_scenario_file_routes"]

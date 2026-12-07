@@ -167,11 +167,16 @@ class Relay:
             protocol_version = "HTTP/1.1"
 
             def answer(self, status: int, body: bytes = b"") -> None:
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    # Reef closed the connection, as a pump that stops does with its long polls. A request that
+                    # this answer gave out goes out again after REOFFER_SECONDS (``take``).
+                    self.close_connection = True
 
             def allowed(self) -> bool:
                 if self.headers.get("x-relay-secret") != relay.secret:
@@ -238,8 +243,12 @@ class Relay:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, required=True, help="the loopback port the sandbox's processes call")
-    parser.add_argument("--tunnel-port", type=int, required=True, help="the port Reef polls from outside")
+    parser.add_argument(
+        "--port", type=int, required=True, help="the loopback port the sandbox's processes call; 0 binds a free port"
+    )
+    parser.add_argument(
+        "--tunnel-port", type=int, required=True, help="the port Reef polls from outside; 0 binds a free port"
+    )
     parser.add_argument("--secret-file", required=True)
     parser.add_argument("--tunnel-host", default="0.0.0.0")
     args = parser.parse_args()
@@ -248,7 +257,8 @@ def main() -> None:
     tunnel = ThreadingHTTPServer((args.tunnel_host, args.tunnel_port), relay.tunnel_handler())
     local.daemon_threads = tunnel.daemon_threads = True
     threading.Thread(target=local.serve_forever, daemon=True).start()
-    print("relay ready", flush=True)
+    # Port 0 binds a free port: the line names the bound ports.
+    print(f"relay ready port={local.server_address[1]} tunnel-port={tunnel.server_address[1]}", flush=True)
     tunnel.serve_forever()
 
 

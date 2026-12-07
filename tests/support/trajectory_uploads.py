@@ -24,19 +24,20 @@ from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_service import DataWorker, data_jobs
 from reef.control.operations.data_transfer import ArchiveWriters
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.recipe import Recipe
 from reef.recipe.base import WeightTrainingRecipe
-from reef.samples import NoSamples, Record2Sample
+from reef.recipe.stages import PipelineSpec
+from reef.samples import NoSamples, Samples
 from reef.samples.context import PipelineContext
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.task_import import DataScenarioStorage
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.data import SQLiteDataStore
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import JobData
-from reef.train.pipeline import PipelineSpec
-from reef.train.sample2job import Sample2Job, Sample2JobSettings
+from reef.train.jobs import Jobs, JobsSettings
 
 TOKEN = "upload-test-token"
 HEADERS = {"x-reef-scenario": "s", "Authorization": f"Bearer {TOKEN}"}
@@ -82,7 +83,7 @@ async def upload_trajectories(
     )
 
 
-class UploadJobData(Sample2Job):
+class UploadJobData(Jobs):
     accepts_trajectories = True
 
     @classmethod
@@ -91,10 +92,10 @@ class UploadJobData(Sample2Job):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        samples: Samples,
         environ: Mapping[str, str],
     ) -> Self:
-        settings = Sample2JobSettings.parse(config, plugin_class=cls)
+        settings = JobsSettings.parse(config, plugin_class=cls)
         return cls(context, settings.buffer_size, settings.job_samples)
 
     def make_job_data(self, samples, data_id):
@@ -122,7 +123,7 @@ class UploadRecipe(WeightTrainingRecipe):
     starts from ``start``.
     """
 
-    batch_stage: type[Sample2Job] = UploadJobData
+    batch_stage: type[Jobs] = UploadJobData
     task_stage: type[NoSamples] = NoSamples
     batches: list[RecordedJob] = field(default_factory=list)
     #: The content of a new scenario's root snapshot.
@@ -174,12 +175,12 @@ def dispatcher_for(
     coordination = memory_coordination()
     storage = SQLiteScenarioStorage(tmp_path / "records", task_files=task_files, data=data)
     dispatcher = Dispatcher(
-        recipe,
         factory or InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(data_store=data) if live is None else replace(live, data_store=data),
         scenario_storage=DataScenarioStorage(storage, data),
         record_storage=storage,
         coordination=coordination,
+        recipes=FixedRecipe(recipe),
     )
     # The data service runs the data jobs, as assembly runs it.
     dispatcher.workers.add(

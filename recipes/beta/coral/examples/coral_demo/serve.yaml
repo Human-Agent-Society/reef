@@ -2,7 +2,8 @@
 # two for the actor and two for two single-GPU serving engines.
 # Every value is literal except the two run.sh computes: CORAL_TTT_STATE_DIR
 # (the absolute root all durable state hangs off) and REEF_INFERENCE_HOST
-# (this machine's IP, which the serving engines bind to).
+# (this machine's IP, which the serving engines bind to). Once Reef serves, run.sh mounts recipe.yaml, the CORAL
+# recipe, on the demo's scenario (reef scenario mount coral-demo recipe.yaml).
 
 reef:
   host: 127.0.0.1
@@ -16,16 +17,7 @@ inference:
   tensor-parallel-size: "1"
   model-path: work/model
   timeout-s: 7200
-  handler-factory: reef.inference.sglang.chat:SGLangInferenceHandler
-recipe:
-  implementation: recipes.beta.coral.recipe:CoralRecipe
-pipeline:
-  record2sample:
-    config:
-      group_size: 2        # two scored siblings release a training group
-  sample2job:
-    config:
-      job_samples: 4       # one optimizer step: the same value as global-batch-size
+  handler-factory: reef.inference.engines.sglang.chat:SGLangInferenceHandler
 training:
   backend: slime
   ready-timeout: 3600
@@ -53,7 +45,8 @@ training:
     reef-checkpoint-policy: "${training.config.checkpoint_retention.policy}"
     num-rollout: "${training.config.steps}"
     rollout-batch-size: "2"
-    n-samples-per-prompt: "${pipeline.record2sample.config.group_size}"
+    # The group-size of recipe.yaml.
+    n-samples-per-prompt: "2"
     global-batch-size: "4"
     actor-num-gpus-per-node: "${training.config.num_gpus}"
     num-gpus-per-node: "4"
@@ -65,7 +58,6 @@ training:
     optimizer: "adam"
     lr: "4e-5"
     lr-decay-style: "constant"
-    loss-type: "custom_loss"
     kl-coef: "0.1"
     rollout-temperature: "1"
     rollout-max-response-len: "4096"

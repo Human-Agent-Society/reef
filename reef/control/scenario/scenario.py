@@ -13,12 +13,13 @@ from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotResto
 from reef.artifact.sources import SourceFiles
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.committer import ComponentArtifact, ScenarioCommitter
+from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.core.activation import ActivationRule
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import RECORDS_COMPONENT
 from reef.core.errors import ReefError
 from reef.core.records_types import AgentRecord
-from reef.core.reports import ReportBase
+from reef.core.reports import Report
 from reef.core.served_models import ScenarioModel, ServedBesideArtifact
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import ItemIdentity, RootSource
@@ -32,7 +33,6 @@ from reef.storage.scenario.commits import SCENARIO_METADATA_KEY, CommitRecord
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.store import ScenarioStore
 from reef.train.component import TrainingComponent
-from reef.train.trainer import ComponentTrainer, Trainer
 from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import TrainingCommit
 
@@ -59,15 +59,18 @@ class Scenario:
         recovered_head_record: CommitRecord | None = None,
         experiment_observer: CommitExperimentObserver | None = None,
         training_requests: ScenarioTrainingRequests | None = None,
-        record2sample_config: Mapping[str, Mapping[str, Any]] | None = None,
+        samples_config: Mapping[str, Mapping[str, Any]] | None = None,
+        recipe_setting: Mapping[str, Any] | None = None,
     ) -> None:
         #: The scenario's training requests; None for a scenario built without a training request queue, which takes
         #: no request.
         self.training_requests = training_requests
-        #: The scenario's ``ScenarioSettings.record2sample_config`` that its trainers were built with.
-        self.record2sample_config: Mapping[str, Mapping[str, Any]] = (
-            {} if record2sample_config is None else record2sample_config
-        )
+        #: The scenario's ``ScenarioSettings.samples_config`` that its trainers were built with.
+        self.samples_config: Mapping[str, Mapping[str, Any]] = {} if samples_config is None else samples_config
+        #: The scenario's ``ScenarioSettings.recipe`` that its trainers, its activation rule and its report type were
+        #: built from; None for a scenario that mounts none. A process that loaded the scenario compares it with the
+        #: stored setting (``CommitFollower.newer``).
+        self.recipe_setting = recipe_setting
         self.operations = OperationMetrics(
             ("ingest/write", "serve/request"),
             counters=(
@@ -180,7 +183,7 @@ class Scenario:
         return {} if component is None else self._serving_config.component(component)
 
     @property
-    def report_type(self) -> type[ReportBase] | None:
+    def report_type(self) -> type[Report] | None:
         """The recipe's declared report contract, enforced at ingress when set."""
         return self._binding.report_type
 
@@ -275,7 +278,7 @@ class Scenario:
             raise ValueError("training_mode must be 'auto' or 'manual'")
         stepping = self.stepping_trainers()
         unsupported = [
-            f"{component_trainer.component} ({type(component_trainer.trainer.pipeline.sample2job).__name__})"
+            f"{component_trainer.component} ({type(component_trainer.trainer.pipeline.jobs).__name__})"
             for component_trainer in stepping
             if training_mode not in component_trainer.trainer.pipeline.supported_training_modes
         ]
@@ -441,9 +444,21 @@ class Scenario:
         return len(set(ids) - consumed)
 
     def refresh_requests(self) -> None:
-        """Give every trainer the queued requests that no commit consumed (``ScenarioTrainingRequests.give``)."""
-        if self.training_requests is not None:
-            self.training_requests.give(component_trainer.trainer for component_trainer in self.trainers)
+        """Give every trainer the queued requests that none of the trainers consumed, and finish the items of those
+        that one consumed (``ScenarioTrainingRequests.settle``). A trainer's commit, or its recovery, consumes a
+        request."""
+        if self.training_requests is None:
+            return
+        queued = self.training_requests.queued()
+        ids = [request.id for request in queued]
+        consumed: set[str] = set()
+        for component_trainer in self.trainers:
+            consumed |= component_trainer.trainer.consumed_among(ids)
+        self.training_requests.settle(consumed)
+        pending = tuple(request for request in queued if request.id not in consumed)
+        failures = self.training_requests.failures()
+        for component_trainer in self.trainers:
+            component_trainer.trainer.queue_requests(pending, failures)
 
     def served_component(self) -> str | None:
         """The loaded component, the pulled file component, or the sole component; None when several could serve."""
@@ -679,8 +694,9 @@ class Scenario:
 def validate_component_trainers(
     trainers: tuple[ComponentTrainer, ...], components: ScenarioComponents
 ) -> tuple[ComponentTrainer, ...]:
-    """Check that the trainers match ``components``: each names a declared component, and a scenario that declares
-    no component has exactly one trainer, bound to ``records``."""
+    """Check that the trainers match ``components``: each names a declared component or ``records``, the trainer of
+    a recipe that trains no component, and a scenario that declares no component has exactly one trainer, bound to
+    ``records``."""
     if not trainers or any(not isinstance(component_trainer, ComponentTrainer) for component_trainer in trainers):
         raise ReefError("a scenario requires at least one ComponentTrainer")
     names = [component_trainer.component for component_trainer in trainers]
@@ -692,7 +708,7 @@ def validate_component_trainers(
                 f"a scenario serving no component has one trainer bound to {RECORDS_COMPONENT!r}, not {names}"
             )
         return trainers
-    unknown = [name for name in names if name not in components.names]
+    unknown = [name for name in names if name not in components.names and name != RECORDS_COMPONENT]
     if unknown:
         raise ReefError(f"scenario trainers name components the scenario does not serve: {unknown}")
     return trainers

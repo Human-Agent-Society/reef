@@ -9,8 +9,8 @@ import pytest
 from sqlalchemy import event, func, select
 from tests.support.conversations import conversation
 
-from reef.api.assembly import build_dispatcher
-from reef.api.settings import ServiceSettings
+from reef.api.assembly.server import build_dispatcher
+from reef.config.settings import ServiceSettings
 from reef.storage.data.segments import (
     LocalSegmentStore,
     SegmentLine,
@@ -21,8 +21,10 @@ from reef.storage.data.segments import (
 from reef.storage.data.store import NewItem
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import record_item
-from reef.storage.sql import data as sql_data
-from reef.storage.sql.data import PostgresDataStore, SQLiteDataStore
+from reef.storage.sql.data import compaction
+from reef.storage.sql.data import store as sql_data
+from reef.storage.sql.data import writes
+from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 
 ATIF = {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}}
 
@@ -54,7 +56,8 @@ def open_store(request, tmp_path):
 @pytest.fixture(autouse=True)
 def create_segments(monkeypatch):
     """Each ``create`` call of these tests writes its trajectory items as a segment, whatever their size."""
-    monkeypatch.setattr(sql_data, "CREATE_SEGMENT_BYTES", 0)
+    monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", 0)
+    monkeypatch.setattr(compaction, "CREATE_SEGMENT_BYTES", 0)
 
 
 def waiting_rows(store) -> tuple[int, int]:
@@ -108,8 +111,9 @@ def test_new_trajectory_items_go_to_one_segment_and_read_back(open_store, tmp_pa
 def test_small_new_trajectory_items_wait_in_the_database_for_one_segment(open_store, monkeypatch, tmp_path):
     created = [trajectory(f"t{number}", str(number)) for number in range(3)]
     size = len(json.dumps(created[0].content, separators=(",", ":")))
-    monkeypatch.setattr(sql_data, "CREATE_SEGMENT_BYTES", 2 * size)
-    monkeypatch.setattr(sql_data, "PACK_BYTES", 3 * size)
+    monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", 2 * size)
+    monkeypatch.setattr(compaction, "CREATE_SEGMENT_BYTES", 2 * size)
+    monkeypatch.setattr(compaction, "PACK_BYTES", 3 * size)
     with closing(open_store()) as store:
         # One item for each call, as a stage stores its samples.
         for item in created[:2]:
@@ -140,7 +144,7 @@ def test_a_failed_revision_releases_only_its_unpublished_segments(open_store, mo
 
         with pytest.raises(RuntimeError, match="source interrupted"):
             store.replace_trajectories("acme", interrupted(), ["old"])
-        monkeypatch.setattr(sql_data, "UNUSED_SEGMENT_SECONDS", -1)
+        monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
         store.maintain()
         assert segment_files(tmp_path) == committed
         assert store.read("acme", "old").content == old.content
@@ -167,7 +171,7 @@ def test_maintain_moves_waiting_content_into_segments_and_reads_stay_exact(open_
         created = [*items, trajectory("t1", "kept in the database")]
         store.create("acme", created)
         assert waiting_rows(store) == (1, 3)
-    monkeypatch.setattr(sql_data, "PACK_BYTES", 1)
+    monkeypatch.setattr(compaction, "PACK_BYTES", 1)
     with closing(open_store()) as store:
         store.maintain()
         assert waiting_rows(store) == (0, 0)
@@ -193,7 +197,7 @@ def test_maintain_reads_the_waiting_content_of_postgres_a_few_rows_at_a_time(pos
     items = calls(1, 2, 3)
     with closing(PostgresDataStore(url, task_files, schema=schema)) as store:
         store.create("acme", items)
-    monkeypatch.setattr(sql_data, "PACK_BYTES", 1)
+    monkeypatch.setattr(compaction, "PACK_BYTES", 1)
     segments = LocalSegmentStore(tmp_path / "segments")
     with closing(PostgresDataStore(url, task_files, schema=schema, segments=segments)) as store:
         content_cursors = []
@@ -219,13 +223,14 @@ def test_maintain_merges_the_segments_of_small_writes_and_reads_stay_exact(open_
         for item in created:
             store.create("acme", [item])
         assert [len(path.read_text().splitlines()) for path in segment_files(tmp_path)] == [1, 1, 1]
-        monkeypatch.setattr(sql_data, "CREATE_SEGMENT_BYTES", 2**20)
-        monkeypatch.setattr(sql_data, "PACK_BYTES", 2 * size)
+        monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", 2**20)
+        monkeypatch.setattr(compaction, "CREATE_SEGMENT_BYTES", 2**20)
+        monkeypatch.setattr(compaction, "PACK_BYTES", 2 * size)
         store.maintain()
         # The two oldest fill one segment; the third waits for more. The old segments stay for a reader.
         assert sorted(len(path.read_text().splitlines()) for path in segment_files(tmp_path)) == [1, 1, 1, 2]
         assert [item.content for item in store.query("acme")] == [item.content for item in created]
-        monkeypatch.setattr(sql_data, "UNUSED_SEGMENT_SECONDS", -1)
+        monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
         store.maintain()
         assert sorted(len(path.read_text().splitlines()) for path in segment_files(tmp_path)) == [1, 2]
         assert [item.content for item in store.read_many("acme", ["t2", "t0"])] == [
@@ -235,7 +240,7 @@ def test_maintain_merges_the_segments_of_small_writes_and_reads_stay_exact(open_
 
 
 def test_maintain_deletes_only_segments_that_no_row_uses(open_store, monkeypatch, tmp_path):
-    monkeypatch.setattr(sql_data, "UNUSED_SEGMENT_SECONDS", -1)
+    monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
     with closing(open_store()) as store:
         store.create("acme", [trajectory("t1", "one")])
         store.create("acme", [trajectory("t2", "two"), trajectory("t3", "three")])
@@ -257,7 +262,7 @@ def test_maintain_deletes_only_segments_that_no_row_uses(open_store, monkeypatch
 
 
 def test_a_restored_item_reads_its_content_from_the_segment_that_its_delete_kept(open_store, monkeypatch, tmp_path):
-    monkeypatch.setattr(sql_data, "UNUSED_SEGMENT_SECONDS", -1)
+    monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
     with closing(open_store()) as store:
         (created,) = store.create("acme", [trajectory("t1", "one")])
         store.delete("acme", "t1")
@@ -279,7 +284,6 @@ def test_a_store_without_segments_refuses_to_guess_moved_content(open_store):
 
 def test_the_deployment_gives_its_segment_store_to_the_data_store(tmp_path):
     settings = ServiceSettings(
-        recipe="recipe",
         agent_record_dir=str(tmp_path / "records"),
         artifact_repository=str(tmp_path / "artifacts.git"),
         artifact_work_dir=str(tmp_path / "work"),
@@ -294,13 +298,13 @@ def test_the_deployment_gives_its_segment_store_to_the_data_store(tmp_path):
         dispatcher.close()
     assert len(list((tmp_path / "records" / "segments").glob("*/*.jsonl"))) == 1
     with pytest.raises(ValueError, match="segment_backend"):
-        ServiceSettings(recipe="recipe", segment_backend="unknown")
+        ServiceSettings(segment_backend="unknown")
 
 
 def test_a_replaced_trajectory_goes_to_a_new_segment_and_maintain_deletes_the_old_one(
     open_store, monkeypatch, tmp_path
 ):
-    monkeypatch.setattr(sql_data, "UNUSED_SEGMENT_SECONDS", -1)
+    monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
     with closing(open_store()) as store:
         store.create("acme", [trajectory("t1", "a long copy")])
         (old_segment,) = segment_files(tmp_path)
@@ -317,8 +321,9 @@ def test_a_replaced_trajectory_goes_to_a_new_segment_and_maintain_deletes_the_ol
 def test_pack_preserves_a_concurrent_trajectory_replacement(open_store, monkeypatch):
     original = trajectory("t", "A" * 1024)
     replacement = trajectory("t", "B")
-    monkeypatch.setattr(sql_data, "CREATE_SEGMENT_BYTES", 8192)
-    monkeypatch.setattr(sql_data, "PACK_BYTES", 1024)
+    monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", 8192)
+    monkeypatch.setattr(compaction, "CREATE_SEGMENT_BYTES", 8192)
+    monkeypatch.setattr(compaction, "PACK_BYTES", 1024)
     with closing(open_store()) as store:
         store.create("acme", [original])
         write = store.write_segment
@@ -329,7 +334,7 @@ def test_pack_preserves_a_concurrent_trajectory_replacement(open_store, monkeypa
             return places
 
         monkeypatch.setattr(store, "write_segment", replace_before_publish)
-        assert store.pack("acme") == 0
+        assert store.segment_compaction.pack("acme") == 0
         assert store.read("acme", "t").content == replacement.content
 
 
@@ -338,8 +343,9 @@ def test_merging_small_segments_counts_only_the_items_still_at_their_old_locatio
         for item_id in ("first", "second"):
             store.create("acme", [trajectory(item_id, "original")])
         sizes = [path.stat().st_size for path in segment_files(tmp_path)]
-        monkeypatch.setattr(sql_data, "CREATE_SEGMENT_BYTES", sum(sizes))
-        monkeypatch.setattr(sql_data, "PACK_BYTES", sum(sizes) - len(sizes))
+        monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", sum(sizes))
+        monkeypatch.setattr(compaction, "CREATE_SEGMENT_BYTES", sum(sizes))
+        monkeypatch.setattr(compaction, "PACK_BYTES", sum(sizes) - len(sizes))
         write = store.write_segment
 
         def delete_before_publish(partition, lines):
@@ -348,7 +354,7 @@ def test_merging_small_segments_counts_only_the_items_still_at_their_old_locatio
             return places
 
         monkeypatch.setattr(store, "write_segment", delete_before_publish)
-        assert store.merge_small_segments("acme") == 1
+        assert store.segment_compaction.merge_small_segments("acme") == 1
         assert store.read("acme", "second").content == trajectory("second", "original").content
 
 
@@ -384,12 +390,12 @@ def test_create_refuses_a_staged_segment_that_cleanup_reclaimed(open_store, monk
 
                 monkeypatch.setattr(partition.store, "delete", unlink_then_fail)
                 with pytest.raises(OSError, match="after unlink"):
-                    store.delete_unused_segments()
+                    store.segment_compaction.delete_unused_segments()
             else:
-                assert store.delete_unused_segments() == 1
+                assert store.segment_compaction.delete_unused_segments() == 1
             return places
 
-        monkeypatch.setattr(sql_data, "UNUSED_SEGMENT_SECONDS", -1)
+        monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
         monkeypatch.setattr(store, "write_segment", reclaim_before_publish)
         with pytest.raises(SegmentNotFoundError):
             store.create("acme", [trajectory("t", "A")])
@@ -423,8 +429,8 @@ def test_cleanup_waits_for_a_postgres_reader_of_a_replaced_segment(postgres_conf
         try:
             assert selected.wait(10)
             store.replace_trajectory("acme", "t", b.content)
-            monkeypatch.setattr(sql_data, "UNUSED_SEGMENT_SECONDS", -1)
-            cleanup = pool.submit(store.delete_unused_segments)
+            monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
+            cleanup = pool.submit(store.segment_compaction.delete_unused_segments)
             with pytest.raises(TimeoutError):
                 cleanup.result(timeout=0.15)
         finally:

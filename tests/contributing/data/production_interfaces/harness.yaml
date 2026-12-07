@@ -1,0 +1,20 @@
+# A harness deployment that names its plug points: the adapter, and a cloud sandbox class of its own.
+# The class is a test double of this repository. The guide "Production interfaces" shows lines of this file, and
+# tests/contributing/test_guide_code_blocks.py loads it.
+reef:
+  host: 127.0.0.1
+  port: 8900
+  token: ${REEF_TOKEN}
+harness:
+  # The harness adapter: a built-in name, or a name of the reef.harness_adapters entry point group.
+  adapter: pi
+  # Where the evaluation runs execute: local, sandbox, e2b, modal, or a RemoteExecutor class.
+  executor: tests.support.remote_sandbox_plugin:StandInRemoteExecutor
+  # The options of the executor: its from_config gets this section.
+  sandbox:
+    region: eu
+
+inference:
+  upstream-url: https://api.openai.com
+  upstream-api-key: ${REEF_UPSTREAM_API_KEY}
+  upstream-model: gpt-4o

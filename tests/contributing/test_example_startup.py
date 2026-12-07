@@ -40,6 +40,10 @@ mode = os.environ['REEF_TEST_MODE']
 if sys.argv[1:] == ['run.py']:
     Path('work/workload-started').touch()
     raise SystemExit(9 if mode == 'workload-error' else 0)
+if sys.argv[1:4] == ['-m', 'reef', 'scenario']:
+    # The launcher mounts the example's recipe file on its scenario once Reef answers.
+    Path('work/recipe-mounted').write_text(' '.join(sys.argv[4:]))
+    raise SystemExit(0)
 Path('work/service.pid').write_text(str(os.getpid()))
 print('example startup output', flush=True)
 if mode in ('exit', 'exit-success', 'stale-ready', 'hanging-probe'):
@@ -68,7 +72,8 @@ if mode == 'hanging-probe':
     raise SystemExit(28)
 if mode == 'stale-ready':
     # Answer only after Reef has exited, independent of process scheduling.
-    while not Path('work/service.pid').exists():
+    # The file can exist before it holds the PID: wait for the text.
+    while not (Path('work/service.pid').exists() and Path('work/service.pid').read_text()):
         time.sleep(0.01)
     pid = int(Path('work/service.pid').read_text())
     while True:
@@ -111,6 +116,10 @@ raise SystemExit(0 if mode in ('ready', 'workload-error') and Path('work/service
         expected = {"ready": 0, "workload-error": 9, "signal": 143}.get(mode, 1)
         assert process.returncode == expected, stderr
         assert (tmp_path / "work/workload-started").exists() == (mode in ("ready", "workload-error"))
+        if example != "recipes/basic" and mode in ("ready", "workload-error"):
+            # The record-only basic example mounts no recipe; the SAO example mounts recipe.yaml before its workload.
+            mounted = (tmp_path / "work/recipe-mounted").read_text()
+            assert mounted == f"mount sao-smoke {tmp_path}/recipe.yaml --token reef-local"
         if mode not in ("ready", "workload-error", "signal"):
             assert "Reef failed to start" in stderr
             assert str(tmp_path / "work/reef.log") in stderr

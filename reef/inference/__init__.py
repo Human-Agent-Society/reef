@@ -2,10 +2,15 @@
 
 The modules at the package root hold the contracts and their coordination:
 ``interfaces`` the request, runtime and backend contracts; ``deployment`` the
-inference component; ``registry`` the serving runtime kinds; ``serving``,
-``residency`` and ``recovery`` the serving of saved weights on engines. They
-import no concrete integration. ``engine_clients`` picks the handler of each
-``served_models`` row for a separate inference service.
+inference component; ``registry`` the serving runtime kinds; ``serving`` and
+``residency`` the serving of saved weights on engines. They import no concrete
+integration. ``engine_clients`` picks the handler of each ``served_models`` row
+for a separate inference service.
+
+``engines`` runs serving engines on this machine: ``engines.sglang`` and
+``engines.vllm``, each with the same module for each role, on the shared
+``engines.control``, ``engines.worker``, ``engines.process`` and
+``engines.recovery``. ``remote`` controls engines on another machine.
 
 Each integration owns native engine launch, request adaptation, loading saved
 weight files and its worker lifecycle. The serving runtimes of
@@ -16,7 +21,8 @@ Import this package without loading optional inference or training frameworks.
 Concrete integrations stay in their own subpackages and never import a training
 backend. Service assembly selects implementations and supplies runtime resources.
 
-``provider_protocol`` holds the provider wire format that the proxy, the model
-clients and the recorders share: headers, Server-Sent Events, stream folding
-and token usage. It imports only the standard library.
+The provider wire format that the proxy, the model clients and the recorders
+share (model-call routes, headers, Server-Sent Events, stream folding and token
+usage) is ``reef_client.provider_protocol``, so Reef and the capture proxy of
+reef-client apply one copy of each rule.
 """

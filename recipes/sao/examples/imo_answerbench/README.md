@@ -1,75 +1,132 @@
-# SAO on Reef
+# SAO on IMOAnswerBench
 
-This example implements the harness side of
-[Single-Rollout Asynchronous Optimization](https://arxiv.org/abs/2607.07508).
-SAO samples one rollout per prompt and grades each on its own. There is no
-comparison group and no barrier: a scored rollout joins the next optimizer
-step without waiting for siblings, and the next request is served by the
-updated weights. The method itself is the `sao`
-recipe package (`recipes/sao/`). This directory holds the loop around it: three
-IMOAnswerBench problems as Harbor tasks, a Harbor agent that runs six scored
-rollouts per problem through Reef, and `run.py`, which runs the tasks in order.
+This example trains a model with the [`sao` recipe](../../README.md) on IMOAnswerBench problems. Each prompt gets one
+scored rollout, and each scored rollout trains at once. The page gives a two-GPU smoke run, the paper-scale
+configurations, and a completed comparison with GRPO(+DIS).
 
-The [`sao` recipe README](../../README.md) documents
-the recipe's configuration, and
-[Evolve your model](../../../../docs/user-guide/evolve-your-model.rst) walks
-through the training stack this example starts. This README records the
-example's implementation details, its distance from the paper's protocol, and
-a completed comparison against GRPO at the paper's model scale.
+- **You will:** solve three IMOAnswerBench problems in order with Qwen2.5-1.5B-Instruct. Each problem is served by
+  the weights that the previous problem trained.
+- **You need:** the GPU environment of [Evolve your model](../../../../docs/user-guide/evolve-your-model.rst), two
+  GPUs, and Docker.
 
-```text
-harbor/               three IMOAnswerBench problems as Harbor tasks, run in order by run.py
-  imo-4/                problem_idx 4 (gold: 2^{u-2})
-  imo-8/                problem_idx 8 (gold: -2023/2024^2)
-  imo-12/               problem_idx 12 (gold: 1/2)
-    task.toml             metadata, timeouts, resource limits
-    instruction.md        the problem text and the \boxed{} instruction
-    environment/          the Python image the verifier runs in
-    tests/
-      test.sh             runs the verifier
-      grade.py            extracts \boxed{}, checks it against the gold answer
-harness/              agent harness (imports reef_client, not reef)
-  __init__.py           lazily exports HarborAgent
-  agent.py              HarborAgent: six scored rollouts per problem, one report each
-  grader.py             \boxed{} extraction and the strict equivalence rule, shared with stream.py and evaluate.py
-  report.py             posts Harbor's verifier reward against the trial's receipts
-serve.yaml            smoke stack config (batch 1): Reef + Ray + Slime/Megatron + SGLang, critic on the actor GPU
-serve-30b.yaml        Qwen3-30B-A3B-Thinking-2507 on two 8-GPU nodes (one trains, one serves), fed by stream.py
-serve-30b-multi.yaml  the same model with data-parallel training nodes and separate serving engines, batch 128
-run.py                the loop, written out: solve, verify, report, task by task
-run.sh                starts the Reef training stack, then runs run.py or SAO_DRIVER
-stream.py             the paper-shaped streaming driver: one rollout per prompt, many prompts in flight
-export_problems.py    writes the problems JSONL that stream.py and evaluate.py read
-evaluate.py           held-out evaluation of a served model with the training grader
-plot_stream.py        training reward and held-out accuracy of one streaming run
-plot_paper.py         held-out accuracy and training dynamics against optimizer step (the Results figure)
-plot_curve.py         held-out accuracy per checkpoint, one panel per benchmark
-pyproject.toml        makes the harness importable
-results/              held-out accuracy and training curves of the batch-128 comparison
+## Setup (once)
+
+In the GPU environment (Ray, Slime, and CUDA builds of torch, SGLang, and Megatron), from this directory:
+
+```bash
+pip install -e .
+hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ~/models/Qwen2.5-1.5B-Instruct
 ```
 
-## The harness
+Harbor runs the verifier of each task in its own container, so `run.py` needs `docker`. When the stack runs inside
+the reef image, add the Docker socket to the `docker run` line of Evolve your model:
 
-`HarborAgent` receives one problem per Harbor trial as its `instruction`,
-looks up the gold answer, and runs `ROLLOUTS` (six) attempts at it. Each
-attempt is one chat request at `temperature=1.0, top_p=1.0` with a
-2048-token generation window. The agent extracts the last `\boxed{}` from the
-completion and compares it with the gold answer under the strict equivalence
-rule the Harbor verifier uses: an exact match after whitespace and `$` are
-stripped, or a numeric evaluation of simple LaTeX (fractions, roots, π) within
-a relative tolerance of `1e-6`. The reward is binary, 1.0 for a correct answer
-and 0.0 otherwise. The rule is copied into `harness/grader.py` rather than
-imported from the task, because the harness is installed on its own into
-reef-eval's environment; `stream.py` and `evaluate.py` grade with the same
-module.
+```bash
+docker run --gpus all --network host --ipc host --shm-size 32g -it \
+  -v ~/models:/root/models \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v "$REPO":"$REPO" -w "$REPO" \
+  reef bash
+# inside: apt-get update && apt-get install -y docker.io
+```
 
-The last completion is written to `/workspace/answer.txt`, where the Harbor
-verifier (`harbor/imo-*/tests/grade.py`) scores it independently and records
-the trial's reward.
+Mount the repository at its host path (`-v "$REPO":"$REPO"`, not `/workspace/Reef`). Harbor's sibling containers
+bind-mount trial directories by path, and those paths must mean the same thing to the host Docker daemon.
 
-## The changes needed for Reef
+## Run
 
-The rollout loop in `HarborAgent.run` contains the two integration points:
+```bash
+./run.sh
+```
+
+`run.sh` does these steps:
+
+1. It starts `reef serve -c serve.yaml`, with its state under `./work`, and waits for `/healthz`. It stops waiting
+   if Reef exits.
+2. It mounts `recipe.yaml` on the drivers' scenario: `reef scenario mount sao-smoke recipe.yaml`.
+3. It runs `run.py`. For each task in order, reef-eval's `Lab.run` runs one rollout: the agent makes six rollouts
+   and reports each one when it has a score. Then Harbor's verifier scores the last completion.
+
+For each task, `run.py` prints `[N] imo-K: reward ...` and then `trained: N/M rollouts committed`. Exiting or
+interrupting the script also stops its Reef process.
+
+Ray, Slime, Megatron, and SGLang take minutes to start. If startup fails, read `work/reef.log`. Set the startup
+limits with `training.ready-timeout` and `reef.ready-timeout` in `serve.yaml`. On the first start, Reef loads the
+Hugging Face weights directly and writes the Megatron checkpoint that later starts load.
+
+Nothing has to be exported. The service URL, token, scenario, rollout count, and generation window are constants in
+`harness/agent.py`, and match `serve.yaml`. The task list is `TASKS` in `run.py`.
+
+> **Note:** `serve.yaml` trains with a batch of one rollout. This is a smoke test of the loop, not the paper's
+> setup. Read [Batch size is not group size](#batch-size-is-not-group-size) before you read its numbers.
+
+### The GPUs
+
+`serve.yaml` describes a two-GPU stack:
+
+- One GPU holds the Megatron actor and the critic, which shares the actor's GPU.
+- One GPU holds the SGLang engine, which serves `Qwen2.5-1.5B-Instruct`.
+
+Training and serving never share a GPU. `reef serve` starts the training and the inference component on one Ray
+cluster, and starts and stops that Ray runtime: you need no `ray start` and no fixed Ray port.
+
+`run.sh` sets the GPU pool to
+`CUDA_VISIBLE_DEVICES=0,1` by default; set it at launch to use other GPUs. To use an existing cluster, set
+`RAY_ADDRESS`. Then the cluster's node configuration controls GPU visibility, and Reef leaves the cluster running
+on exit.
+
+### Change the settings
+
+`training.options` in `serve.yaml` holds the model and Slime settings. `recipe.algorithm` in `recipe.yaml` holds the
+SAO options. Command-line overrides use the same paths, for example `--training.options.lr 0.000002`.
+
+For a larger model, change `inference.model-path`, the GPU counts and parallelism flags, and `--seq-length` and
+`--rollout-max-response-len` in `serve.yaml`. The objective flags are the paper's values for reasoning tasks and do
+not change with model size. `training.config.global_batch_size` sets both the batch size and Slime's
+`--global-batch-size`. Each rollout sample is its own data-parallel unit.
+
+### Read the versions and the metrics
+
+Each scored rollout publishes one `training` entry to the scenario's versions:
+
+```bash
+curl -s -H "Authorization: Bearer reef-local" \
+    http://127.0.0.1:8900/reef/scenarios/sao-smoke/artifacts
+```
+
+The training reports these metrics:
+
+- `pg_clipfrac`: the fraction of tokens that the DIS mask removed.
+- `critic/explained_variance`: meaningful only with more than one sample per step.
+- `grad_norm` of the actor and of the critic.
+- The asynchrony metrics `sao/producing_artifacts`, `sao/queue_age_s_*`, and `sao/effective_token_rate`.
+
+To keep them for each committed step, set `observability.wandb.enabled: true` in `serve.yaml` and export
+`WANDB_API_KEY`. `observability.wandb.directory` is where the run files go.
+
+## How it works
+
+### The harness
+
+`HarborAgent` gets one problem per Harbor trial as its `instruction`, looks up the gold answer, and makes six attempts
+(`ROLLOUTS`). Each attempt is one chat request at `temperature=1.0, top_p=1.0` with a 2048-token generation window.
+
+The agent extracts the last `\boxed{}` of the completion and compares it with the gold answer. The reward is 1.0 for a
+correct answer and 0.0 otherwise.
+
+The comparison uses the strict rule of the Harbor verifier: an exact match after whitespace and `$` are removed, or
+a numeric evaluation of simple LaTeX (fractions, roots, π) within a relative tolerance of `1e-6`.
+
+The rule is copied
+into `harness/grader.py`, not imported from the task, because the harness installs on its own into reef-eval's
+environment. `stream.py` and `evaluate.py` grade with the same module.
+
+The agent writes the last completion to `/workspace/answer.txt`. The Harbor verifier
+(`harbor/imo-*/tests/grade.py`) scores it on its own and records the reward of the trial.
+
+### The changes needed for Reef
+
+The rollout loop in `HarborAgent.run` holds the two integration points:
 
 ```python
 response, agent_record_id = await asyncio.to_thread(self._ask_reef, instruction)
@@ -79,21 +136,19 @@ score = 1.0 if answers_equal(gold, predicted) else 0.0
 self._client.report(SCENARIO, {"score": score, "references": [agent_record_id]}, recipe=RECIPE)
 ```
 
-1. Send inference through a scenario-scoped Reef endpoint
-   (`inference_with_record`) and keep the returned `agent_record_id` as the
-   generation receipt.
-2. After the local grader computes the reward, report it against that exact
-   receipt. The dispatcher collects the global batch size of reports into
-   one training step; this smoke config sets
+1. Send inference through a scenario-scoped Reef endpoint (`inference_with_record`). Keep the returned
+   `agent_record_id` as the receipt of the generation.
+2. After the local grader computes the reward, report it against that exact receipt. The dispatcher collects the
+   global batch size of reports into one training step. The smoke config sets
    `training.config.global_batch_size: 1`, so each report is one step.
 
-A third piece runs after the trial. Harbor writes `result.json` when the
-verifier finishes, and a watcher thread posts the verifier's reward as one
-more report, referencing all six receipts (`harness/report.py`; the report id
-is derived from the trial id, so a repeated post changes nothing). That report
-does not train, because its references have already trained and the `sao`
-recipe does not accept multi-reference samples. It records the trial's verdict
-against the same receipts.
+A third part runs after the trial. Harbor writes `result.json` when the verifier finishes. A watcher thread then
+posts the verifier's reward as one more report, which references all six receipts (`harness/report.py`). The report
+ID comes from the trial ID, so a repeated post changes nothing.
+
+That report does not train: its references have
+trained already, and the `sao` recipe does not accept samples with more than one reference. It records the result of
+the trial against the same receipts.
 
 The runtime flow is:
 
@@ -114,169 +169,67 @@ reef-eval starts one Harbor trial for the next problem
   -> the next rollout is served by the updated weights
 ```
 
-## Included paper problems
+### The included problems
 
-The three tasks are IMOAnswerBench (`Hwilner/imo-answerbench`) problems
-`problem_idx` 4, 8, and 12, the slice the paper-scale run below used. They
-were chosen because the untrained model neither always solves nor always
-fails them under the strict grader, so the rewards carry a signal. Each
-`instruction.md` is the problem text followed by the instruction to put the
-final answer in `\boxed{}`. The verifier applies the same extraction and
-equivalence rule as the agent to `/workspace/answer.txt`. No LLM judge is
-involved anywhere in the loop.
-
-## Setup (once)
-
-The training stack needs the GPU environment described in
-[Evolve your model](../../../../docs/user-guide/evolve-your-model.rst): Ray,
-Slime, and CUDA builds of torch, SGLang, and Megatron. Inside it,
-from this directory:
-
-```bash
-pip install -e .
-hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ~/models/Qwen2.5-1.5B-Instruct
-```
-
-`run.py` also needs `docker`: Harbor runs each task's verifier in its own
-container. The `docker run` line in Evolve your model does not provide that,
-so when the stack itself runs inside the reef image, extend it:
-
-```bash
-docker run --gpus all --network host --ipc host --shm-size 32g -it \
-  -v ~/models:/root/models \
-  -v /var/run/docker.sock:/var/run/docker.sock \
-  -v "$REPO":"$REPO" -w "$REPO" \
-  reef bash
-# inside: apt-get update && apt-get install -y docker.io
-```
-
-Mount the repo at its host path (`-v "$REPO":"$REPO"`, not `/workspace/Reef`):
-Harbor's sibling containers bind-mount trial directories by path, and those
-paths must mean the same thing to the host docker daemon.
-
-## Run
-
-```bash
-./run.sh
-```
-
-The launcher waits for Reef's health endpoint and stops waiting if Reef
-exits. Configure training startup with `training.ready-timeout` and HTTP startup
-with `reef.ready-timeout` in `serve.yaml`; startup errors are in `work/reef.log`. Exiting or interrupting
-the script also stops its Reef process.
-
-`run.sh` starts `reef serve -c serve.yaml` with its state under `./work`,
-waits for `/healthz`, and runs `run.py`. `serve.yaml` describes a two-GPU
-stack: one GPU for the Megatron actor and the critic, which shares the
-actor's GPU, and one GPU for the SGLang serving engine, which serves
-`Qwen2.5-1.5B-Instruct`. On the first start Reef
-loads the Hugging Face weights directly and writes the Megatron checkpoint
-that later starts load. Ray, Slime, Megatron, and SGLang take minutes to come
-up; `work/reef.log` has the service log if startup fails.
-
-The config omits `services`. Slime trains inside the Reef server, and
-`reef serve` starts a local inference component for the SGLang engine on the
-same Ray cluster. No manual wiring is needed. Serving records no tokens or
-log-probabilities: the training component renders each rollout with the
-model's chat template, and the actor computes the old-policy log-probabilities
-that SAO needs with the weights of the job's start.
-`training.options` still holds the model and algorithm settings. CLI overrides
-use the same paths, for example `--training.options.lr 0.000002`.
-
-Reef starts and stops the shared Ray runtime automatically; no `ray start`
-or fixed Ray port is needed. `run.sh` defaults the local cluster's GPU pool to
-`CUDA_VISIBLE_DEVICES=0,1`; override it at launch to choose different GPUs.
-To use an existing cluster, set `RAY_ADDRESS`; that cluster's node configuration
-controls GPU visibility, and Reef leaves it running on exit. Training and
-serving never share a GPU: Reef reserves the actor's GPUs, and the inference
-component takes the engine's GPUs.
-
-`run.py` is the loop, written out. For each task in order, reef-eval's `Lab.run`
-executes one rollout: the agent runs its six rollouts, reporting each one as
-it is scored, then Harbor's verifier scores the last completion. The ordering
-is the experiment: task `N+1` is served by the weights task `N` produced.
-
-Nothing has to be exported. The service URL, token, scenario, rollout count,
-and generation window are constants at the top of `harness/agent.py`, and
-the port and token they use are the ones written in `serve.yaml`. The task
-list is `TASKS` in `run.py`.
-
-### Reading the snapshot chain and the metrics
-
-Each scored rollout publishes one `training` entry to the scenario's version
-chain:
-
-```bash
-curl -s -H "Authorization: Bearer reef-local" \
-    http://127.0.0.1:8900/reef/scenarios/sao-smoke/artifacts
-```
-
-The runtime reports `pg_clipfrac` (the fraction of tokens the DIS mask
-removed), `critic/explained_variance` (meaningful only with more than one sample per
-step), actor and critic `grad_norm`, and the asynchrony telemetry
-`sao/producing_artifacts`, `sao/queue_age_s_*`, and
-`sao/effective_token_rate`. Set `observability.wandb.enabled: true` in
-`serve.yaml` and export `WANDB_API_KEY` to keep them per committed step;
-`observability.wandb.directory` is where the run files go.
-
-### A larger model
-
-Change `inference.model-path`, the GPU counts and parallelism flags, and
-`--seq-length` and `--rollout-max-response-len` in `serve.yaml`. The
-objective flags are the paper's reasoning-domain values and do not change
-with model size. `training.config.global_batch_size` sets both the batch
-size and Slime's `--global-batch-size`; each rollout sample is its own
-data-parallel unit.
+The three tasks are IMOAnswerBench (`Hwilner/imo-answerbench`) problems `problem_idx` 4, 8, and 12. Under the strict
+grader, the untrained model neither always solves nor always fails them, so the rewards carry a signal. Each
+`instruction.md` is the problem text and the instruction to put the final answer in `\boxed{}`. No LLM judge is in
+the loop.
 
 ## Paper fidelity
 
 The integration reproduces:
 
-- single-rollout sampling, one rollout per prompt with no comparison group and
-  no slowest-sample barrier, with the global batch size of such rollouts per
-  optimizer step (the paper uses 128; this smoke config sets
+- single-rollout sampling: one rollout per prompt, with no comparison group and no barrier on the slowest sample, and
+  the global batch size of such rollouts per optimizer step (the paper uses 128; this smoke config sets
   `global_batch_size: 1`, see below);
 - a value model that shares the actor's GPUs and two critic steps per actor step
-  (`--critic-steps-per-actor=2`), trained at the paper's value learning rate
-  of `5e-6` (`--critic-lr=5e-6`) with the paper's 10-step value warmup
-  (`--num-critic-only-steps=10`: the first ten optimizer steps fit the
-  zero-initialized value head before any policy update);
-- value targets from Monte-Carlo returns (λ = 1) and policy advantages from
-  the length-adaptive λ with α = 1.5, built by skip-observation GAE in the
-  training backend, so the Reef payload carries no advantages;
-- the DIS per-token loss with the reasoning-domain mask bounds 0.3 and 5.0.
-  The ratio is computed against the old-policy log-probabilities that the
-  actor computes with the weights of the job's start, not against the
-  engine's log-probabilities: Slime refuses `--use-rollout-logprobs`. With
-  `max_artifact_lag: 0` the two policies are the same weights; above 0 the ratio
-  does not measure the gap to the weights that sampled the rollout;
-- sampling at `temperature=1.0, top_p=1.0`, a constant policy learning rate
-  of `1e-6`, and no entropy bonus.
+  (`--critic-steps-per-actor=2`), trained at the paper's value learning rate of `5e-6` (`--critic-lr=5e-6`) with the
+  paper's 10-step value warmup (`--num-critic-only-steps=10`: the first ten optimizer steps fit the zero-initialized
+  value head before any policy update);
+- value targets from Monte-Carlo returns (λ = 1) and policy advantages from the length-adaptive λ with α = 1.5,
+  built by skip-observation GAE in the training backend, so the Reef payload carries no advantages;
+- the DIS per-token loss with the reasoning-domain mask bounds 0.3 and 5.0. The ratio is computed against the
+  old-policy log-probabilities that the actor computes with the weights at the start of the job, not against the
+  engine's log-probabilities: Slime refuses `--use-rollout-logprobs`.
+
+  With `max_artifact_lag: 0` the two policies are the same weights. Above 0, the ratio does not measure the gap to the
+  weights that sampled the rollout;
+- sampling at `temperature=1.0, top_p=1.0`, a constant policy learning rate of `1e-6`, and no entropy bonus.
 
 ### Batch size is not group size
 
-The paper trains with "a batch size of 128, a group size of 1" (§4.1): one
-rollout per prompt, 128 prompts per optimizer step. Single-rollout is a
-statement about the group, not about the step. `run.py` and `serve.yaml` set
-`global_batch_size: 1`, which is a different estimator:
-each optimizer step is one REINFORCE sample with a critic baseline. That is
-the smallest instance of the paper's loop and a good smoke test, but the gradient of one rollout at the
-paper's learning rate is mostly noise, and two of its diagnostics are
-degenerate at that size: `critic/explained_variance` is
-`1 - Var(R - V) / Var(R)` over the batch, which is identically 0 for one
-sample, and the per-step reward is a coin flip. The streaming protocol below
-uses the paper's shape at a budget of two nodes.
+The paper trains with "a batch size of 128, a group size of 1" (§4.1): one rollout per prompt, 128 prompts per
+optimizer step. "Single rollout" is a statement about the group, not about the step.
+
+`run.py` and `serve.yaml` set `global_batch_size: 1`, which is a different estimator: each optimizer step is one
+REINFORCE sample with a critic baseline. It is the smallest instance of the paper's loop and a good smoke test. But
+it is not the paper's setup:
+
+- At the paper's learning rate, the gradient of one rollout is mostly noise.
+- The critic gets one sample per step, so it cannot learn a baseline. The paper's argument for single-rollout
+  training rests on the value model doing that job.
+- `critic/explained_variance` is `1 - Var(R - V) / Var(R)` over the batch, which is always 0 for one sample.
+- The reward of each step is a coin flip.
+
+The smoke config also serves Qwen2.5-1.5B-Instruct with a 2048-token window, trains on the benchmark's own problems,
+and starts from the public instruction-tuned checkpoint. For a run whose numbers you will read, use the recipe
+default of 128 (`SAO_BATCH` in the paper-scale configs). The runs in [Results](#results) use the paper's model and
+batch shape, and list their remaining differences.
+
+## Run at paper scale
 
 ### The streaming protocol
 
-`stream.py` keeps `SAO_IN_FLIGHT` requests open at all times, each on a
-problem drawn from a training pool, grades each completion with the
-verifier's rule and reports it against its receipt; `serve-30b.yaml` takes
-the optimizer step size from `SAO_BATCH` (`training.config.global_batch_size`,
-the driver's `--global-batch-size`). Held-out problem indices
-are never served, and `evaluate.py` scores the base and the trained weights
-on them afterwards with fresh samples. `serve-30b.yaml` needs two 8-GPU
-nodes in one Ray cluster: set `RAY_ADDRESS` to that cluster's head.
+`stream.py` keeps `SAO_IN_FLIGHT` requests open at all times, each on a problem from a training pool. It grades each
+completion with the verifier's rule and reports it against its receipt. Held-out problem indices are never served.
+`evaluate.py` then scores the base and the trained weights on them, with fresh samples.
+
+- `serve-30b.yaml` takes the size of an optimizer step from `SAO_BATCH` (`training.config.global_batch_size`, the
+  driver's `--global-batch-size`). `recipe-30b.yaml` takes the size of a job from it.
+- `serve-30b.yaml` needs two 8-GPU nodes in one Ray cluster. Set `RAY_ADDRESS` to that cluster's head.
+- The host-side scripts need `aiohttp`, `datasets` and `matplotlib`. Install them with `pip install -e ".[stream]"`
+  from this directory.
 
 ```bash
 python export_problems.py work/imo_answerbench.jsonl          # problem_idx, problem, gold
@@ -290,25 +243,19 @@ python plot_stream.py results/curve.png --records work/records/stream-*.jsonl \
     --eval base=work/eval-base.jsonl sao=work/eval-sao.jsonl --batch 8
 ```
 
-The host-side scripts need `aiohttp`, `datasets` and `matplotlib`; install
-them with `pip install -e ".[stream]"` from this directory.
+### The batch-128 runs
 
-The batch-128 SAO runs in Results use `serve-30b-multi.yaml` on an existing
-Ray cluster (`RAY_ADDRESS`): `SAO_TRAIN_NODES` 8-GPU nodes host the actor,
-tensor parallel 8 per node and data parallel across nodes with the critic on
-the actor GPUs, and `SAO_ROLLOUT_GPUS` GPUs on other nodes host the engines,
-tensor parallel 4 each. The runs kept `SAO_CKPT_DIR` on shared storage with
-the retention cap set in the stack file, so Reef's service reads the exports
-that the training nodes write. `SAO_PROGRESS_FILE`
-paces the driver on the trainer: write the number of completed optimizer
-steps into it from a host that sees `SAO_CKPT_DIR`, for example the highest
-exported step, `ls "$SAO_CKPT_DIR/hf" | sort -n | tail -1`. The problems
-JSONL has the same columns as `export_problems.py` writes, here filled from
-the DeepMath pools described in Results. The GRPO(+DIS) control is not part
-of the recipe: it ran the same topology with a loss family that keeps the
-DIS primitive and takes Slime's group-relative advantages without a critic,
-16 prompts of 8 rollouts per step with each prompt's group reported
-together; the Results tables record its configuration and numbers.
+The batch-128 SAO runs in Results use `serve-30b-multi.yaml` on an existing Ray cluster (`RAY_ADDRESS`):
+
+- `SAO_TRAIN_NODES` 8-GPU nodes hold the actor: tensor parallel 8 in each node, data parallel across the nodes, and
+  the critic on the actor GPUs.
+- `SAO_ROLLOUT_GPUS` GPUs on other nodes hold the engines, tensor parallel 4 each.
+- The runs kept `SAO_CKPT_DIR` on shared storage with the retention cap of the stack file, so Reef's service reads
+  the exports that the training nodes write.
+- `SAO_PROGRESS_FILE` paces the driver on the trainer. From a host that sees `SAO_CKPT_DIR`, write the number of
+  completed optimizer steps into it, for example the highest exported step: `ls "$SAO_CKPT_DIR/hf" | sort -n | tail -1`.
+- The problems JSONL has the columns that `export_problems.py` writes, here filled from the DeepMath pools of
+  Results.
 
 ```bash
 export RAY_ADDRESS=<head>:6379 SAO_TRAIN_NODES=4 SAO_ROLLOUT_GPUS=<engine GPUs> SAO_CKPT_DIR=<shared dir>
@@ -316,29 +263,31 @@ SAO_BATCH=128 SAO_IN_FLIGHT=256 SAO_SERVE_YAML=serve-30b-multi.yaml SAO_DRIVER=s
 SAO_PROBLEMS=work/deepmath.jsonl SAO_PROGRESS_FILE=work/progress SAO_BUDGET=12800 ./run.sh
 ```
 
-The cookbook configuration is a functional smoke rather than the paper's
-setup: it serves Qwen2.5-1.5B-Instruct with a 2048-token generation window,
-trains on the benchmark's own problems, starts from the public
-instruction-tuned checkpoint, and runs one optimizer step per rollout
-(`global_batch_size: 1`). That last point matters more than the model size. The paper
-trains with a batch of 128 rollouts from 128 prompts per step (§4.1); "single
-rollout" refers to one rollout per prompt, not one rollout per update. A batch
-of one gives the critic a single sample per step, so it cannot learn a
-baseline and the advantages it feeds the policy are noise; the paper's
-argument for single-rollout training rests on the value model doing that
-job. Use the recipe default (128, or `SAO_BATCH` in the paper-scale configs)
-for any run whose numbers are meant to be read. The runs in Results use the paper's
-model and batch shape and list their remaining deviations.
+The GRPO(+DIS) control is not part of the recipe. It ran the same topology with a loss family that keeps the DIS
+primitive and takes Slime's group-relative advantages without a critic: 16 prompts of 8 rollouts per step, with the
+group of each prompt reported together. The Results tables record its configuration and numbers.
 
 ## Results
 
-In this setting, with no tools, the public checkpoint, the DeepMath pool, and 128 rollouts per step, SAO trained stably. At step 80 it was 5 to 13 points above GRPO(+DIS) on the three held-out sets, and by step 140 GRPO(+DIS) had fallen to 9.6% AIME, 5.4% HMMT and 9.9% IMO-AnswerBench, because it shortened its answers until held-out accuracy collapsed. Against the untrained model, SAO gained 2 to 4 points on AIME and IMO and was flat on HMMT, within the per-checkpoint intervals. The paper’s absolute numbers, obtained with a Python tool, an SFT initialisation, and about 1,000 steps, are not reachable here; the Limitations subsection explains why.
+In this setting, with no tools, the public checkpoint, the DeepMath pool, and 128 rollouts per step, SAO trained
+stably. At step 80 it was 5 to 13 points above GRPO(+DIS) on the three held-out sets, and by step 140 GRPO(+DIS) had
+fallen to 9.6% AIME, 5.4% HMMT and 9.9% IMO-AnswerBench, because it shortened its answers until held-out accuracy
+collapsed.
+
+Against the untrained model, SAO gained 2 to 4 points on AIME and IMO and was flat on HMMT, within the per-checkpoint
+intervals. The paper’s absolute numbers, obtained with a Python tool, an SFT initialisation, and about 1,000 steps, are
+not reachable here; the Limitations subsection explains why.
 
 ### Setup and evaluation
 
 We started from the public Qwen3-30B-A3B-Thinking-2507 checkpoint, without additional SFT. Training and evaluation used plain chain of thought, no tools, and a final answer in `\boxed{}`.
 
-The main training set, called the mid-pass pool, contains 1,107 DeepMath-103K problems with difficulty ≥ 7 and integer answers. Selection used estimated base pass rates in [0.125, 0.75], from at least three earlier samples per problem at a 24k window. That estimate averaged 0.51. At the 32k training window, we measured about 0.70 at step 0 because the earlier estimate counted truncations as failures.
+The main training set, called the mid-pass pool, contains 1,107 DeepMath-103K problems with difficulty ≥ 7 and integer
+answers. Selection used estimated base pass rates in [0.125, 0.75], from at least three earlier samples per problem at
+a 24k window.
+
+That estimate averaged 0.51. At the 32k training window, we measured about 0.70 at step 0 because the earlier estimate
+counted truncations as failures.
 
 Both objectives used the paper’s settings where applicable:
 
@@ -356,7 +305,12 @@ Both objectives used the paper’s settings where applicable:
 | Topology | Actor tensor-parallel 8 with `SAO_TRAIN_NODES=4`; critic on the actor GPUs; serving engines tensor-parallel 4 |
 | Driver and step time | `stream.py`; about 10 minutes per SAO step and 3 minutes per GRPO step |
 
-Held-out accuracy measures strict boxed-answer equivalence, without an LLM judge. Evaluation used a 128k generation window, temperature 1.0, and top-p 1.0. AIME 2025 and HMMT February 2025 each contain 30 problems evaluated with eight samples per problem. IMO-AnswerBench contains 400 problems evaluated with two samples each. We kept SAO checkpoints every 20 optimizer steps and GRPO(+DIS) checkpoints at steps 40 and 80.
+Held-out accuracy measures strict boxed-answer equivalence, without an LLM judge. Evaluation used a 128k generation
+window, temperature 1.0, and top-p 1.0. AIME 2025 and HMMT February 2025 each contain 30 problems evaluated with eight
+samples per problem.
+
+IMO-AnswerBench contains 400 problems evaluated with two samples each. We kept SAO checkpoints every 20 optimizer steps
+and GRPO(+DIS) checkpoints at steps 40 and 80.
 
 ### Observed held-out results
 
@@ -386,13 +340,25 @@ All accuracies below are percentages.
 | GRPO(+DIS), rerun | 140 | 9.6 | 5.4 | 9.9 |
 | Pooled, eight SAO checkpoints (both seeds, steps 20 to 99) | | 82.9 | 66.2 | 50.8 |
 
-SAO seed 0 and the first GRPO(+DIS) run each completed 99 steps before failing during step-100 artifact publication; with publication disabled, the GRPO(+DIS) rerun (same pool, same seed and prompt order) ran 144 steps and was stopped, with checkpoints every 20 steps. We continued from seed 0’s saved step-99 weights with a fresh critic and optimizer, including 10 critic-only warmup steps. The continuation uses a +99 plotting offset. Seed 1 ended at step 61. Seeds differ only in prompt order, with the same order for a given seed value.
+SAO seed 0 and the first GRPO(+DIS) run each completed 99 steps before failing during step-100 artifact publication;
+with publication disabled, the GRPO(+DIS) rerun (same pool, same seed and prompt order) ran 144 steps and was stopped,
+with checkpoints every 20 steps.
+
+We continued from seed 0’s saved step-99 weights with a fresh critic and optimizer, including 10 critic-only warmup
+steps. The continuation uses a +99 plotting offset. Seed 1 ended at step 61. Seeds differ only in prompt order, with
+the same order for a given seed value.
 
 Several SAO checkpoints gained 2 to 4 points over base on AIME and IMO. HMMT fluctuated around base, including below-base checkpoints. The pooled scores suggest the same overall pattern, but checkpoints are correlated and are not independent measurements.
 
 After the restart with a fresh critic and optimizer, the continuation drifted, with training reward falling from 0.83 to about 0.80 and response length and truncation rising over its 47 steps; its held-out points at steps 119 and 139 sit near the base rate, and we stopped it without reading it as a result for or against SAO.
 
-GRPO(+DIS) matches SAO through step 40 in both of its runs (the two runs agree within about 4 points at their shared steps 40 and 80), then falls below SAO on all three sets by step 80: 5 to 13 points below, depending on the run and the set. The rerun reaches 9.6 / 5.4 / 9.9 by step 140, between a tenth and a fifth of the base rate, with its mean response length under 1k tokens. Its training reward on the pool also falls after step 100, from about 0.90 to between 0.55 and 0.75.
+GRPO(+DIS) matches SAO through step 40 in both of its runs (the two runs agree within about 4 points at their shared
+steps 40 and 80), then falls below SAO on all three sets by step 80: 5 to 13 points below, depending on the run and the
+set.
+
+The rerun reaches 9.6 / 5.4 / 9.9 by step 140, between a tenth and a fifth of the base rate, with its mean response
+length under 1k tokens. Its training reward on the pool also falls after step 100, from about 0.90 to between 0.55 and
+0.75.
 
 ### Training observations and interpretation
 Training metrics are per-step means over 128 rollouts, smoothed over four steps. On the mid-pass pool, SAO reward rose from 0.70 at step 0 to 0.83 at step 99. Mean response length stayed between 15k and 18k tokens, and truncation fell from 5% to 2%. Both seeds showed the same pattern over their observed runs.
@@ -444,7 +410,13 @@ We ran two SAO seeds and two GRPO(+DIS) runs of one seed on the mid-pass pool. T
 
 The GRPO(+DIS) collapse belongs to this setting; the proposed mechanism remains a hypothesis. The paper’s GRPO(+DIS) stays stable and finishes four IMO points behind SAO. Its vanilla GRPO collapses around step 160.
 
-Three of four runs ended in engine watchdog kills. Two followed publication pauses exceeding the SGLang scheduler's 300-second watchdog; seed 1 failed after a weight update at step 61, with cause unresolved. Checkpoints use shared storage with a retention cap. `serve-30b-multi.yaml` now sets `save-interval` and `critic-save-interval` very large. The component does not read `save-interval`: it saves and publishes the actor after every job. The large `critic-save-interval` keeps the critic from saving. The weight-update path in this configuration has not been hardened.
+Three of four runs ended in engine watchdog kills. Two followed publication pauses exceeding the SGLang scheduler's
+300-second watchdog; seed 1 failed after a weight update at step 61, with cause unresolved. Checkpoints use shared
+storage with a retention cap.
+
+`serve-30b-multi.yaml` now sets `save-interval` and `critic-save-interval` very large. The component does not read
+`save-interval`: it saves and publishes the actor after every job. The large `critic-save-interval` keeps the critic
+from saving. The weight-update path in this configuration has not been hardened.
 
 Both 30B configurations keep `no-save-optim`. Each job's driver then rebuilds the fp32 master weights from the saved bf16 weights and starts Adam again. With one optimizer step per job at lr 1e-6, most actor weights do not change ([#1624](https://github.com/Human-Agent-Society/reef/issues/1624)). These configurations train as intended only when the optimizer state carries from job to job ([#1663](https://github.com/Human-Agent-Society/reef/issues/1663)).
 
@@ -469,3 +441,37 @@ grader, without Python:
 Both variants lost the base model's reasoning without recovering the paper's
 SFT number. The paper's data curation, filtering, and mixing are unpublished,
 so matching that number was not pursued further.
+
+## Files
+
+```text
+harbor/               three IMOAnswerBench problems as Harbor tasks, run in order by run.py
+  imo-4/                problem_idx 4 (gold: 2^{u-2})
+  imo-8/                problem_idx 8 (gold: -2023/2024^2)
+  imo-12/               problem_idx 12 (gold: 1/2)
+    task.toml             metadata, timeouts, resource limits
+    instruction.md        the problem text and the \boxed{} instruction
+    environment/          the Python image the verifier runs in
+    tests/
+      test.sh             runs the verifier
+      grade.py            extracts \boxed{}, checks it against the gold answer
+harness/              agent harness (imports reef_client, not reef)
+  __init__.py           lazily exports HarborAgent
+  agent.py              HarborAgent: six scored rollouts per problem, one report each
+  grader.py             \boxed{} extraction and the strict equivalence rule, shared with stream.py and evaluate.py
+  report.py             posts Harbor's verifier reward against the trial's receipts
+serve.yaml            smoke stack config (batch 1): Reef + Ray + Slime/Megatron + SGLang, critic on the actor GPU
+serve-30b.yaml        Qwen3-30B-A3B-Thinking-2507 on two 8-GPU nodes (one trains, one serves), fed by stream.py
+serve-30b-multi.yaml  the same model with data-parallel training nodes and separate serving engines, batch 128
+recipe*.yaml          the SAO recipe of each stack config, which run.sh mounts on the drivers' scenario, sao-smoke
+run.py                the loop, written out: solve, verify, report, task by task
+run.sh                starts the Reef training stack, then runs run.py or SAO_DRIVER
+stream.py             the paper-shaped streaming driver: one rollout per prompt, many prompts in flight
+export_problems.py    writes the problems JSONL that stream.py and evaluate.py read
+evaluate.py           held-out evaluation of a served model with the training grader
+evaluation_stats.py   accuracy statistics that the plotting scripts share
+plot_stream.py        training reward and held-out accuracy of one streaming run
+plot_paper.py         held-out accuracy and training dynamics against optimizer step (the Results figure)
+pyproject.toml        makes the harness importable
+results/              held-out accuracy and training curves of the batch-128 comparison
+```

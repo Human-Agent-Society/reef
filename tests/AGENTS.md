@@ -11,8 +11,8 @@ module before adding another. Keep new test modules out of the `tests/` root.
 | `core/`, `control/` | Shared value contracts, scenario lifecycle, dispatcher coordination, and commit recovery |
 | `execution/`, `inference/`, `train/` | Worker executors, inference contracts and integrations, and the training pipeline |
 | `sandbox/` | Shared execution, environment contracts, isolation, file transfer, and cleanup |
-| `slime_backend/`, `tinker_backend/` | Contracts specific to a training backend |
-| `samples/` | The record-to-sample stage of the training pipeline, the samples service, and the generator |
+| `slime_backend/`, `tinker_backend/`, `spindle_backend/` | Contracts specific to a training backend |
+| `samples/` | The samples class of the training pipeline, the samples worker, and the generator |
 | `evaluation/`, `harness/`, `observability/` | Candidate evaluation, harness execution, and tracking |
 | `recipe/` | Shared recipe contracts and built-in recipes from `reef/recipe/` |
 | `recipes/<recipe>/` | Cookbook methods and their examples; use the method name for beta recipes too |
@@ -33,7 +33,7 @@ Two suites group related modules in subdirectories:
 
 | Subdirectory | Responsibility |
 | --- | --- |
-| `inference/sglang/`, `inference/vllm/` | Behavior of one serving engine |
+| `inference/engines/sglang/`, `inference/engines/vllm/` | Behavior of one serving engine |
 | `api/harness/` | Harness routes, the evolution recipe, client sync, and vendor installs |
 | `api/inference/` | Inference routes, served artifacts, traffic weights, and streams |
 
@@ -73,6 +73,10 @@ during a directory-only migration.
 Update it when moving a listed module or adding a wheel-compatible contract.
 These tests run outside the checkout and must not import Reef from source.
 The source and sandbox jobs still collect all of `tests/`.
+A pull request runs these contracts when a change can make the wheel differ
+from the source tree, or can make the listed modules, their helpers, or recipes
+need a package outside the wheel; `.github/scripts/select_wheel_suite.py`
+lists those changes. Pushes to `main` always run them.
 
 Run `python .github/scripts/check_test_layout.py` from the repository root.
 The check rejects misplaced test modules and invalid wheel-suite entries; it

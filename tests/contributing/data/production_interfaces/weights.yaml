@@ -1,0 +1,27 @@
+# A weight-training deployment that names a class of its own at each plug point; its recipe file,
+# weights.recipe.yaml, names the activation rule. Each class is a test double of this repository. The guide
+# "Production interfaces" shows lines of this file, and tests/contributing/test_guide_code_blocks.py loads it.
+reef:
+  host: 127.0.0.1
+  port: 8900
+  token: ${REEF_TOKEN}
+training:
+  # The training backend: a TrainingDeployment class.
+  backend: tests.support.training_deployment:LocalDeployment
+  options:
+    lora-rank: 8
+inference:
+  model-path: Qwen/Qwen3-8B
+  # The serving runtime: a RuntimeFactory class. The factory gets serving-config as its config.
+  serving: tests.support.training_deployment:LocalServingFactory
+  serving-config:
+    replicas: 2
+storage:
+  # Records and work queues on PostgreSQL.
+  record-backend: postgres
+  record-database-url: ${REEF_RECORD_DATABASE_URL}
+  # The artifact backend: a ConfigurableRepositoryBackendFactory class. Its from_config gets config.
+  artifact-backend:
+    module: tests.support.artifact_backend_plugin:MemoryArtifactBackend
+    config:
+      label: demo

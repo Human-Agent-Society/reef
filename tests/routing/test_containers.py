@@ -19,8 +19,9 @@ from pathlib import Path
 import pytest
 import yaml
 from tests.routing.routing_fakes import routing_manifest
+from tests.support.polling import written_pid
 
-from reef.routing.containers import (
+from reef.routing.managed.containers import (
     BUILD_RECIPE_LABEL,
     IMAGE_BUILD_RECIPE,
     IMAGE_CACHE_TAG,
@@ -37,9 +38,9 @@ from reef.routing.containers import (
     GuardedCommand,
     image_build_arguments,
 )
-from reef.routing.registry import DeploymentOwnership, DeploymentRegistry, RoutingOwnershipError
-from reef.routing.renderer import MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV, ManagedRoutingRender, generate
-from reef.routing.settings import RoutingDeploymentSettings
+from reef.routing.managed.registry import DeploymentOwnership, DeploymentRegistry, RoutingOwnershipError
+from reef.routing.managed.renderer import MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV, ManagedRoutingRender, generate
+from reef.routing.managed.settings import RoutingDeploymentSettings
 
 pytestmark = pytest.mark.unit
 
@@ -600,10 +601,12 @@ def test_a_stop_request_ends_the_build_and_its_process_group(tmp_path: Path) -> 
     docker = tmp_path / "docker"
     runtime = fake_docker(docker, build="hang")
     started = time.monotonic()
+    build_pid = docker / "build.pid"
     with pytest.raises(InterruptedError):
-        runtime.resolve_image(tmp_path / "build.log", 60, lambda: (docker / "build.pid").exists())
+        # Stop once the build wrote its PID, not once the file exists: write_text makes the file first.
+        runtime.resolve_image(tmp_path / "build.log", 60, lambda: build_pid.exists() and bool(build_pid.read_text()))
     assert time.monotonic() - started < 15
-    wait_until_gone(int((docker / "build.pid").read_text()))
+    wait_until_gone(int(build_pid.read_text()))
     assert [call["arguments"][:2] for call in docker_calls(docker)][-1] == ["buildx", "build"]
 
 
@@ -717,11 +720,7 @@ def test_command_loses_owner_and_reaps_child(tmp_path: Path) -> None:
         ],
         30,
     )
-    deadline = time.monotonic() + 5
-    while not pid_path.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert pid_path.exists()
-    child_pid = int(pid_path.read_text())
+    child_pid = written_pid(pid_path)
     command.close()
     assert command.process.returncode != 0
     with pytest.raises(ProcessLookupError):
@@ -786,8 +785,8 @@ def test_owner_sigkill_closes_lease_without_inheriting_lock(tmp_path: Path) -> N
     controller_pid = tmp_path / "controller.pid"
     program = f"""
 import os, sys, time
-from reef.routing.containers import GuardedCommand
-from reef.routing.registry import DeploymentRegistry
+from reef.routing.managed.containers import GuardedCommand
+from reef.routing.managed.registry import DeploymentRegistry
 from pathlib import Path
 registry = DeploymentRegistry("killed", root=Path({str(tmp_path)!r}))
 registry.acquire()
@@ -891,8 +890,8 @@ def test_sigkill_during_mutation_blocks_immediate_replacement(ownership: Deploym
     program = f"""
 import sys
 from pathlib import Path
-from reef.routing.containers import DockerComposeRuntime
-from reef.routing.registry import DeploymentOwnership
+from reef.routing.managed.containers import DockerComposeRuntime
+from reef.routing.managed.registry import DeploymentOwnership
 ownership =DeploymentOwnership({ownership.deployment_id!r}, {ownership.owner_id!r}, {ownership.generation!r}, Path({str(ownership.configuration_directory)!r}))
 DockerComposeRuntime(sys.executable).mutate(["-c", "import os,time; open({str(command_pid)!r}, 'w').write(str(os.getpid())); time.sleep(30)"], ownership, 30)
 """

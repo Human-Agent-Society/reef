@@ -1,4 +1,10 @@
-"""The start of a prepared task image (``reef.execution.sandbox.prepared_images``) on AgentENV.
+"""AgentENV's create call of a sandbox, and the start of a prepared task image
+(``reef.execution.sandbox.prepared_images``) on AgentENV.
+
+``create_sandbox`` sends one create call, from a template (``POST /sandboxes``) or from an image
+(``POST /sandboxes-cold``). It asks AgentENV to hold the call until a worker can place the sandbox, and waits for the
+answer until the start's deadline. It sends the call once: only a refusal that proves that AgentENV made no sandbox
+lets the caller ask again.
 
 ``start_prepared_image`` starts an environment with a prepared image from the image's template when the template is
 ready. Otherwise it starts the image itself with AgentENV's ``POST /sandboxes-cold`` (``ColdSandbox``), also after
@@ -14,7 +20,6 @@ import asyncio
 import json
 import logging
 import math
-import random
 import re
 import time
 from abc import ABC, abstractmethod
@@ -42,16 +47,13 @@ READY_LIMIT_SECONDS = 600.0
 DEFAULT_READY_SECONDS = 20.0
 #: The longest wait for AgentENV's state of a prepared image's template, in seconds.
 TEMPLATE_STATUS_WAIT_SECONDS = 5.0
-#: The statuses with which AgentENV refuses a cold start for want of a free worker now (429, 503): it made no
-#: sandbox, and a later start can pass. Any other failure can leave a sandbox that still starts, such as a gateway's
-#: 502 or 504, a lost connection, or a payload error while reading a 201 body, or has a lasting cause, so the start
-#: is sent once.
-CAPACITY_STATUSES = (429, 503)
-#: Bounded in-place retries and jittered exponential backoff limits when AgentENV refuses a cold start with HTTP 503
-#: (no free worker now, proving no sandbox was created).
-COLD_START_MAX_ATTEMPTS = 3
-COLD_START_FIRST_WAIT_SECONDS = 2.0
-COLD_START_MAX_WAIT_SECONDS = 30.0
+#: The ``error_code`` of AgentENV's HTTP 503 when no worker can place a sandbox now. AgentENV gives it before it
+#: allocates, so the refusal made no sandbox, and a later create can pass.
+CAPACITY_ERROR_CODE = "sandbox_capacity_unavailable"
+#: The seconds before a create call's deadline at which AgentENV's hold of the call ends (``Prefer: wait``): the
+#: time for AgentENV's refusal, or for a sandbox placed at the end of the hold, to reach Reef before Reef stops
+#: waiting.
+ANSWER_MARGIN_SECONDS = 10.0
 #: The names of E2B's network options (``SandboxNetworkOpts`` of the E2B SDK) in AgentENV's sandbox request.
 NETWORK_FIELDS = {
     "allow_out": "allowOut",
@@ -77,10 +79,106 @@ def is_missing_snapshot(status: int | None, message: str, template_id: str) -> b
     return re.search(pattern, message) is not None
 
 
+def is_capacity_refusal(status: int, answer: object) -> bool:
+    """Whether AgentENV's answer to a create call, with the HTTP status ``status`` and the JSON value ``answer`` of its
+    body (None for a body that is not JSON), refused the sandbox for want of capacity now, before it allocated one.
+
+    That holds for HTTP 429, and for HTTP 503 with a JSON object whose ``error_code`` is ``CAPACITY_ERROR_CODE``. Only
+    that field is read. Any other answer is no proof, such as a proxy's 503 page or a 503 for a reset upstream connection: a proxy
+    can give it after AgentENV began to make the sandbox."""
+    if status == 429:
+        return True
+    if status != 503 or not isinstance(answer, dict):
+        return False
+    return answer.get("error_code") == CAPACITY_ERROR_CODE
+
+
+def network_body(network: Mapping[str, object]) -> dict[str, object]:
+    """The network options ``network``, with the names of the E2B SDK, under the names of AgentENV's create call
+    (``NETWORK_FIELDS``). Raise ``ValueError`` for an option without such a name: the call cannot carry it, and the
+    sandbox would be less isolated than asked."""
+    unknown = set(network) - set(NETWORK_FIELDS)
+    if unknown:
+        raise ValueError(f"AgentENV's create call cannot apply the network options {', '.join(sorted(unknown))}")
+    return {NETWORK_FIELDS[name]: value for name, value in network.items()}
+
+
+class SandboxCreateError(InternalError):
+    """A create call to AgentENV (``create_sandbox``) gave its caller no sandbox that it holds.
+
+    Values: the message names the call and the answer. ``status`` is the HTTP status of AgentENV's answer, or None when
+    no answer was read: none came by the deadline, the connection was lost, or the body could not be read. ``detail``
+    is the string ``message`` of the answer's JSON object, or empty when the body has none.
+    Purpose: ``create_sandbox`` raises it for each answer that is neither a sandbox, a refusal for want of capacity,
+    nor a bad request; the trial raises it when it cannot connect to the sandbox of a 201. After such an answer,
+    AgentENV can still hold a sandbox, which it deletes at the end of the sandbox's lifetime. So no caller sends the
+    call again after this error, and it is no refusal for want of capacity: a rollout does not wait in the queue for
+    it. ``create_sandbox`` also sets one, which it does not raise, as the cause of the ``SandboxRequestError`` of an
+    HTTP 400, to keep that answer's status and detail. The trial's start reads ``status`` and ``detail`` to tell
+    AgentENV's answer of a missing snapshot (``is_missing_snapshot``).
+    """
+
+    def __init__(self, message: str, status: int | None = None, detail: str = "") -> None:
+        super().__init__(message)
+        self.status = status
+        self.detail = detail
+
+
+async def create_sandbox(templates: AgentEnvTemplates, path: str, body: Mapping[str, object], deadline: float) -> str:
+    """Send one create call, ``POST`` of the JSON ``body`` to ``path`` of ``templates``' deployment, and return the ID
+    of the new sandbox: the non-empty ``sandboxID`` of an HTTP 201.
+
+    ``path`` is ``/sandboxes`` (from a template, E2B's call) or ``/sandboxes-cold`` (from an image). ``deadline`` is a
+    ``time.monotonic()`` time. The call waits for its answer until then, and its header ``Prefer: wait=<seconds>``
+    (RFC 7240) asks AgentENV to hold it while no worker can place the sandbox, until ``ANSWER_MARGIN_SECONDS`` before
+    ``deadline``. That wait is independent of the sandbox's lifetime in ``body``. The header and the API key go only to
+    ``templates.api_url``: a redirect is not followed.
+
+    The call is sent at most once. Raise ``TimeoutError``, and send nothing, when ``deadline`` has passed. Raise
+    ``SandboxCapacityError`` for a refusal for want of capacity (``is_capacity_refusal``), and
+    ``SandboxRequestError`` for HTTP 400; AgentENV made no sandbox for either. Raise ``SandboxCreateError`` for every
+    other answer, also a redirect or a 201 without a sandbox ID, and when no answer could be read by ``deadline``.
+    """
+    seconds_left = deadline - time.monotonic()
+    if seconds_left <= 0:
+        raise TimeoutError(f"the deadline of AgentENV's POST {path} passed before it was sent")
+    hold_seconds = max(math.floor(seconds_left - ANSWER_MARGIN_SECONDS), 0)
+    try:
+        async with (
+            aiohttp.ClientSession(
+                headers={"X-API-Key": templates.api_key, "Prefer": f"wait={hold_seconds}"},
+                timeout=aiohttp.ClientTimeout(total=seconds_left),
+            ) as session,
+            session.post(f"{templates.api_url}{path}", json=dict(body), allow_redirects=False) as response,
+        ):
+            status = response.status
+            text = await response.text(errors="replace")
+    except TimeoutError as error:
+        raise SandboxCreateError(f"AgentENV did not answer POST {path} in time") from error
+    except aiohttp.ClientError as error:
+        raise SandboxCreateError(f"AgentENV's POST {path} lost its answer: {error!r}") from error
+    try:
+        answer: object = json.loads(text)
+    except ValueError:
+        answer = None
+    message = answer.get("message") if isinstance(answer, dict) else None
+    detail = message if isinstance(message, str) else ""
+    if status == 201:
+        sandbox_id = answer.get("sandboxID") if isinstance(answer, dict) else None
+        if isinstance(sandbox_id, str) and sandbox_id:
+            return sandbox_id
+        raise SandboxCreateError(f"AgentENV's POST {path} made a sandbox and named no sandbox ID", status, detail)
+    refusal = f"AgentENV refused POST {path} (HTTP {status}): {text[-BUILD_OUTPUT_TAIL_CHARS:].strip()}".strip()
+    if is_capacity_refusal(status, answer):
+        raise SandboxCapacityError(refusal)
+    if status == 400:
+        raise SandboxRequestError(refusal) from SandboxCreateError(refusal, status, detail)
+    raise SandboxCreateError(refusal, status, detail)
+
+
 class ColdSandboxError(InternalError):
-    """AgentENV did not start a sandbox from a prepared image, or the sandbox did not pass its start. A start does not
-    send its request again after this error, so it never makes a second sandbox for an answer that it could not
-    read."""
+    """The sandbox that a cold start of a prepared image made did not pass its start: the connect to it, or the
+    image's start (``run_image_start``), failed. The start deleted the sandbox and does not send its request again."""
 
 
 @dataclass(frozen=True)
@@ -110,10 +208,9 @@ class ColdSandbox:
             raise ValueError(f"a cold sandbox starts an image by digest, not {self.image!r}")
         if self.timeout_seconds < 1:
             raise ValueError("a cold sandbox needs a lifetime of at least 1 s")
-        unknown = set(self.network or {}) - set(NETWORK_FIELDS)
-        if unknown:
-            # A network option that the request cannot carry would leave the sandbox less isolated than asked.
-            raise ValueError(f"a cold sandbox cannot apply the network options {', '.join(sorted(unknown))}")
+        if self.network is not None:
+            # Raises for an option that the request cannot carry.
+            network_body(self.network)
 
     def body(self) -> dict[str, object]:
         """The JSON body of the request."""
@@ -127,7 +224,7 @@ class ColdSandbox:
             "envVars": dict(self.env_vars),
         }
         if self.network is not None:
-            body["network"] = {NETWORK_FIELDS[name]: value for name, value in self.network.items()}
+            body["network"] = network_body(self.network)
         if self.cpu_count is not None:
             body["cpuCount"] = self.cpu_count
         if self.memory_mb is not None:
@@ -135,76 +232,8 @@ class ColdSandbox:
         return body
 
     async def create(self, templates: AgentEnvTemplates, wait_seconds: float) -> str:
-        """Send the request to ``templates``' deployment within ``wait_seconds``, a positive number, and return the ID
-        of the new sandbox (HTTP 201).
-
-        Raise ``SandboxCapacityError`` for a status of ``CAPACITY_STATUSES`` (429 immediately; 503 retries in place
-        up to ``COLD_START_MAX_ATTEMPTS`` times with jittered exponential backoff within ``wait_seconds`` because
-        AgentENV created no sandbox; no request is sent after ``wait_seconds``, also when a wait ends late), and ``SandboxRequestError`` immediately for HTTP 400. Raise ``ColdSandboxError``
-        immediately after a single send for any other answer, such as 401, 403, 500, or a gateway's 502 or 504, and
-        when no answer came in time, the connection was lost, or reading the response body failed. After those,
-        AgentENV can still start the sandbox, whose ID the caller does not know; AgentENV deletes it at the end of its
-        lifetime. A redirect is such an answer too: the request is not sent again, to the same host or another one,
-        with the API key."""
-        deadline = time.monotonic() + wait_seconds
-        backoff_seconds = COLD_START_FIRST_WAIT_SECONDS
-        attempt = 0
-        exhausted_message = ""
-        while True:
-            remaining = deadline - time.monotonic()
-            if attempt > 0 and remaining <= 0:
-                # The wait ended later than asked. No time is left, so the last 503 stands and nothing is sent.
-                raise SandboxCapacityError(exhausted_message)
-            attempt += 1
-            try:
-                async with (
-                    aiohttp.ClientSession(
-                        headers={"X-API-Key": templates.api_key}, timeout=aiohttp.ClientTimeout(total=remaining)
-                    ) as session,
-                    session.post(
-                        f"{templates.api_url}/sandboxes-cold", json=self.body(), allow_redirects=False
-                    ) as response,
-                ):
-                    if response.status == 201:
-                        answer = await response.json()
-                        sandbox_id = answer.get("sandboxID") if isinstance(answer, dict) else None
-                        if not isinstance(sandbox_id, str) or not sandbox_id:
-                            raise ColdSandboxError(
-                                f"AgentENV started a sandbox of {self.image} and named no sandbox ID"
-                            )
-                        return sandbox_id
-                    status = response.status
-                    text = (await response.text())[-BUILD_OUTPUT_TAIL_CHARS:].strip()
-            except TimeoutError as error:
-                raise ColdSandboxError(f"AgentENV did not answer the cold start of {self.image} in time") from error
-            except (aiohttp.ClientError, json.JSONDecodeError) as error:
-                raise ColdSandboxError(f"the cold start of {self.image} lost its answer: {error!r}") from error
-            message = f"AgentENV refused a sandbox of {self.image} (HTTP {status}): {text}"
-            if status not in CAPACITY_STATUSES:
-                if status == 400:
-                    raise SandboxRequestError(message)
-                raise ColdSandboxError(message)
-            if status == 429:
-                raise SandboxCapacityError(message)
-            # HTTP 503 proves AgentENV allocated no sandbox; retry in place with bounded jittered backoff.
-            exhausted_message = (
-                f"AgentENV cold start of {self.image} failed after {attempt} attempts (HTTP 503): {text}"
-            )
-            if attempt >= COLD_START_MAX_ATTEMPTS:
-                raise SandboxCapacityError(exhausted_message)
-            delay_seconds = min(backoff_seconds, COLD_START_MAX_WAIT_SECONDS) * random.uniform(0.5, 1.0)
-            if time.monotonic() + delay_seconds >= deadline:
-                raise SandboxCapacityError(exhausted_message)
-            logger.warning(
-                "AgentENV cold start of %s received HTTP 503 on attempt %d/%d (%s); retrying in %.2f s",
-                self.image,
-                attempt,
-                COLD_START_MAX_ATTEMPTS,
-                text,
-                delay_seconds,
-            )
-            await asyncio.sleep(delay_seconds)
-            backoff_seconds = min(backoff_seconds * 2.0, COLD_START_MAX_WAIT_SECONDS)
+        """Send one cold create within the remaining ``wait_seconds`` and return its sandbox ID."""
+        return await create_sandbox(templates, "/sandboxes-cold", self.body(), time.monotonic() + wait_seconds)
 
 
 class PreparedImageHost(ABC):
@@ -218,8 +247,8 @@ class PreparedImageHost(ABC):
 
     @abstractmethod
     async def start_from_template(self, template_id: str) -> bool:
-        """Create the sandbox from the template ``template_id``, hold it, and return True. Return False, and hold no
-        sandbox, only when AgentENV answered that its worker has no snapshot of the template
+        """Start from ``template_id`` within the host's launch deadline. Hold the sandbox and return True.
+        Return False, and hold no sandbox, only when AgentENV answered that its worker has no snapshot of the template
         (``is_missing_snapshot``). Raise any other failure as the create call raises it."""
 
     @abstractmethod
@@ -250,10 +279,15 @@ class PreparedImageHost(ABC):
 
 
 async def start_prepared_image(
-    host: PreparedImageHost, templates: AgentEnvTemplates, prepared: PreparedImage, deadline: float
+    host: PreparedImageHost,
+    templates: AgentEnvTemplates,
+    prepared: PreparedImage,
+    deadline: float,
+    create_deadline: float | None = None,
 ) -> None:
     """Start the sandbox of ``host`` from ``prepared`` on ``templates``' deployment, without a template build, by
-    ``deadline``: the ``time.monotonic()`` time of the end of the environment's start time limit.
+    ``deadline``: the ``time.monotonic()`` time of the end of the environment's start time limit. Each create call
+    waits for capacity and for its answer at most until ``create_deadline``, an earlier time (``create_sandbox``).
 
     When AgentENV reads the template ``prepared.template_id`` as ready (``template_is_ready``), the sandbox starts from
     it, as from any template (``PreparedImageHost.start_from_template``): its snapshot already ran the image's start.
@@ -263,18 +297,18 @@ async def start_prepared_image(
     a refusal for want of capacity waits, and no cold start follows another answer, another template's answer, or an
     answer that did not come.
 
-    The cold start (``ColdSandbox``) waits for its answer until ``deadline``, retrying only HTTP 503 in place and
-    sending every other answer once. Then the image's start runs (``run_image_start``). When the start fails after
-    AgentENV made the sandbox, also when it is cancelled, the host deletes the sandbox before this raises. Raise what
-    ``ColdSandbox.create`` raises, and ``ColdSandboxError`` for a later failure.
+    The cold start (``ColdSandbox``) is sent once. Then the image's start runs (``run_image_start``). When the start
+    fails after AgentENV made the sandbox, also when it is cancelled, the host deletes the sandbox before this raises.
+    Raise what ``ColdSandbox.create`` raises, and ``ColdSandboxError`` for a later failure.
     """
-    if prepared.template_id is not None and await template_is_ready(templates, prepared.template_id, deadline):
+    create_deadline = deadline if create_deadline is None else min(deadline, create_deadline)
+    if prepared.template_id is not None and await template_is_ready(templates, prepared.template_id, create_deadline):
         if await host.start_from_template(prepared.template_id):
             return
         logger.info(
             "AgentENV has no snapshot of the template %s; starting %s cold", prepared.template_id, prepared.image
         )
-    sandbox_id = await host.cold_sandbox(prepared.image).create(templates, max(deadline - time.monotonic(), 1.0))
+    sandbox_id = await host.cold_sandbox(prepared.image).create(templates, create_deadline - time.monotonic())
     try:
         await host.attach_sandbox(sandbox_id)
         await run_image_start(host, prepared, deadline)
@@ -354,10 +388,8 @@ async def run_image_start(host: PreparedImageHost, prepared: PreparedImage, dead
 
 
 __all__ = [
-    "CAPACITY_STATUSES",
-    "COLD_START_FIRST_WAIT_SECONDS",
-    "COLD_START_MAX_ATTEMPTS",
-    "COLD_START_MAX_WAIT_SECONDS",
+    "ANSWER_MARGIN_SECONDS",
+    "CAPACITY_ERROR_CODE",
     "DEFAULT_READY_SECONDS",
     "NETWORK_FIELDS",
     "READY_LIMIT_SECONDS",
@@ -366,7 +398,11 @@ __all__ = [
     "ColdSandbox",
     "ColdSandboxError",
     "PreparedImageHost",
+    "SandboxCreateError",
+    "create_sandbox",
+    "is_capacity_refusal",
     "is_missing_snapshot",
+    "network_body",
     "run_image_start",
     "start_prepared_image",
     "template_is_ready",

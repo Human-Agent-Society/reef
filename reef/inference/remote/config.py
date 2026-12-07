@@ -94,6 +94,9 @@ class RemoteInferenceSettings:
       deployment resolution. Resolution fills it with ``inference.model-path``
       as the file names it, before this host downloads anything, because a
       local snapshot path means nothing on the component's host.
+    - ``shared_filesystem`` is True when every component sees the control plane's files at the same paths, as a
+      component on the control plane's host does. A full-weight load then sends the snapshot's path, and the
+      component, started with ``--shared-filesystem``, reads the files in place. False uploads the files.
 
     The values come from the ``inference.remote`` section, whose presence runs
     the engines that ``inference.backend`` names on the components. Service
@@ -135,6 +138,14 @@ class RemoteInferenceSettings:
             "Each one serves one more full-weight checkpoint; adapter artifacts refuse it."
         ),
     )
+    shared_filesystem: bool = config_option(
+        False,
+        help=(
+            "Whether the components see the control plane's files at the same paths. A full-weight load then "
+            "sends the path instead of uploading the files; each component must run with --shared-filesystem. "
+            "reef serve sets it for the component that it starts on its own host."
+        ),
+    )
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "url", component_url(self.url, "inference.remote.url"))
@@ -168,6 +179,8 @@ class RemoteInferenceSettings:
             raise ValueError("inference.remote.startup-timeout-s must be a positive number")
         if self.model_path is not None and (not isinstance(self.model_path, str) or not self.model_path.strip()):
             raise ValueError("inference.remote.model-path must be a non-empty string")
+        if not isinstance(self.shared_filesystem, bool):
+            raise ValueError("inference.remote.shared-filesystem must be true or false")
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> RemoteInferenceSettings:
@@ -196,6 +209,7 @@ class RemoteInferenceSettings:
             "startup_timeout_s": self.startup_timeout_s,
             "model_path": self.model_path,
             "slot_urls": slot_urls,
+            "shared_filesystem": self.shared_filesystem,
         }
 
     def token(self, variable: str, environ: Mapping[str, str]) -> str:

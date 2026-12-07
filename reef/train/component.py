@@ -15,7 +15,7 @@ of a training deployment (``build_training_component``). The same factory states
 run the component reads them, and a new scenario's root snapshot holds the default start that they write.
 
 Only the training service builds the component. Control holds the facts and the jobs queue
-(``reef.train.job_queue``): it names the snapshot that a job starts from (``SnapshotStart``), and the training
+(``reef.train.service.worker``): it names the snapshot that a job starts from (``SnapshotStart``), and the training
 service makes the component's start of it when it takes the job.
 """
 
@@ -33,7 +33,7 @@ from typing import Any, Literal, cast
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import base_root_of
-from reef.artifact.components import ArtifactLayout
+from reef.artifact.components import ArtifactLayout, ComponentSpec
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.repository import DefaultStart
 from reef.core.config import ConfiguredFactory
@@ -67,8 +67,8 @@ class SnapshotStart:
     ``from_text(text)`` is None for a text without the prefix, which is a component's own start, and raises
     ``ValueError`` for a text with the prefix that ``to_text`` did not write.
 
-    Purpose: control's ``reef.train.job_queue.JobQueueComponent`` makes the text as the start of a job. The
-    training service reads it when it takes the job (``reef.train.job_queue.resolved_job``): it gives the job's
+    Purpose: control's ``reef.train.service.worker.JobQueueComponent`` makes the text as the start of a job. The
+    training service reads it when it takes the job (``reef.train.service.worker.resolved_job``): it gives the job's
     component of the snapshot to ``TrainingComponent.root_start`` (with ``root``) or ``import_start``.
     """
 
@@ -366,7 +366,7 @@ class TrainingBackendFacts(ABC):
 
     Purpose: control builds no training component. The scenario factory writes the root snapshot of a new scenario
     from ``default_start`` and checks an item root with ``check_root_start`` (``reef.control.scenario.live_objects``).
-    Control's view of the jobs queue (``reef.train.job_queue.JobQueueComponent``) answers a trainer from the facts
+    Control's view of the jobs queue (``reef.train.service.worker.JobQueueComponent``) answers a trainer from the facts
     and asks the training service for the rest. The inference service reads ``artifact_format``.
     """
 
@@ -410,10 +410,46 @@ class TrainingBackendFacts(ABC):
         scenario's first job from a root that holds these files (``TrainingComponent.root_start``).
         """
 
+    def component_spec(self) -> ComponentSpec:
+        """The scenario component that the backend's jobs train, as the facts alone declare it: its files, its
+        kind and its import layout. The default declares none of these; the deployment's live objects add what
+        only they know, such as the kind of the weights that the runtime serves
+        (``reef.control.scenario.live_objects.scenario_components``)."""
+        return ComponentSpec()
+
     @abstractmethod
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
         """The JSON Schema of the complete parameters of a job of ``kind`` samples, or None when the backend
         declares none (``TrainingComponent.parameters_schema``)."""
+
+    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
+        """The backend's own default parameters of a job of ``kind`` samples; an empty mapping for none.
+
+        Each key is a parameter of this backend. Its value is the one that a job of ``kind`` trains with when
+        neither the recipe nor the training request names the parameter. The result validates against
+        ``parameters_schema(kind)``, and it is the same at every call, because a job's parameters are part of its
+        identity. The default declares none: a backend that reads its own defaults when it runs a job needs no
+        value here.
+
+        The value is a function of the backend's settings, as ``parameters_schema`` is, so the facts state it and
+        the component answers the same.
+
+        Purpose: the job loop merges the result under the parameters of each job that it submits
+        (``reef.control.trainers.job_loop.JobLoop.submit``), so a job's parameters name every value that trains it. They stay out
+        of the job's ID (``JobLoop.job_id``).
+        """
+        return {}
+
+    @property
+    def algorithm_backend(self) -> str | None:
+        """The ``WeightAlgorithm.backend`` key of the algorithm classes that the backend runs, or None for a backend
+        that runs only its built-in algorithms. The default is None.
+
+        Purpose: a weight recipe names the class of its algorithm for each backend. Control gives each job the
+        reference of the class of this key as its ``objective`` (``WeightTrainingRecipe.parameters_by_kind``), and
+        refuses a recipe that has no such class (``reef.control.scenario.live_objects.check_recipe_objects``).
+        """
+        return None
 
     @property
     @abstractmethod
@@ -422,7 +458,7 @@ class TrainingBackendFacts(ABC):
         ``check_root_start`` and ``check_import_start`` read; None when they read the whole component.
 
         Control makes local only these files of a start before it calls the two checks
-        (``ScenarioRoot.files``, ``reef.train.job_queue.JobQueueComponent``), so a check of weights fetches no
+        (``ScenarioRoot.files``, ``reef.train.service.worker.JobQueueComponent``), so a check of weights fetches no
         weight file. A named file that the component does not have is missing from the directory, as it would be
         from a whole copy. An empty tuple means that the checks read no file.
         """
@@ -528,6 +564,14 @@ class TrainingComponent(ABC):
         example a Tinker manifest that Tinker's sampler serves).
         """
 
+    @property
+    def run_scope(self) -> str | None:
+        """Identify the runs reached by cancel. Different scopes must have disjoint runs for each job ID.
+
+        The default is None when the component cannot prove that two workers reach independent runs.
+        """
+        return None
+
     def root_start(self, root: ScenarioRoot) -> str:
         """The start of the first job of a trainer whose scenario has the root snapshot ``root``.
 
@@ -581,7 +625,7 @@ class TrainingComponent(ABC):
         """Raise ``ValueError`` for a job this component cannot train. The default accepts every job.
 
         The training service calls it for control before control adds the job to the jobs queue
-        (``reef.train.job_queue.TrainingCheckWorker``), so a refused job never waits in the queue and consumes no
+        (``reef.train.service.worker.TrainingCheckWorker``), so a refused job never waits in the queue and consumes no
         sample. ``submit`` checks the job again. A component that cannot roll out tasks refuses a job of
         ``TaskSample`` values here.
         """
@@ -595,6 +639,14 @@ class TrainingComponent(ABC):
         ``check_job`` still checks each job.
         """
         return None
+
+    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
+        """The component's own default parameters of a job of ``kind`` samples; an empty mapping for none.
+
+        It equals the ``job_defaults`` of the facts of the same settings, which defines the value
+        (``TrainingBackendFacts.job_defaults``). The default declares none.
+        """
+        return {}
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """Raise ``ValueError`` unless the component can train jobs whose data are ``TaskSample`` values, with ``parameters``.
@@ -664,7 +716,7 @@ class TrainingComponent(ABC):
         kept none, the default.
 
         The training worker stores the directory in the artifact store of the job's scenario when the job ends
-        (``reef.train.job_queue.job_records_content``), where control reads it for its pages.
+        (``reef.train.service.worker.job_records_content``), where control reads it for its pages.
         """
         return None
 

@@ -1,7 +1,7 @@
 # SAO at the paper's model scale: Qwen3-30B-A3B-Thinking-2507 on 16 GPUs,
 # two 8-GPU nodes of one Ray cluster (RAY_ADDRESS). Eight GPUs train (a TP8
 # actor, the critic on the same GPUs) and eight serve (one TP8 engine). The
-# objective settings are the paper's reasoning-domain values
+# algorithm settings are the paper's reasoning-domain values
 # (arXiv:2607.07508 §4.1). The batch follows
 # the paper's shape too: a group size of 1 (one rollout per prompt) and an
 # optimizer step over SAO_BATCH rollouts of different prompts, fed by
@@ -10,7 +10,8 @@
 # Checkpoints and artifacts go to SAO_CKPT_DIR. The training node writes the
 # checkpoints and the Reef server reads them, so both must see that directory.
 #
-# Started by run.sh with SAO_SERVE_YAML=serve-30b.yaml SAO_DRIVER=stream.py.
+# Started by run.sh with SAO_SERVE_YAML=serve-30b.yaml SAO_DRIVER=stream.py; run.sh then mounts recipe-30b.yaml,
+# the SAO recipe, on the drivers' scenario.
 
 reef:
   host: 127.0.0.1
@@ -37,16 +38,6 @@ inference:
     chunked-prefill-size: "4096"
     max-running-requests: "16"
   model-path: ~/models/Qwen3-30B-A3B-Thinking-2507
-recipe:
-  implementation: recipes.sao.recipe:SAORecipe
-pipeline:
-  record2sample:
-    config:
-      max_artifact_lag: 18
-  sample2job:
-    config:
-      # The fewest samples of one job: one optimizer step of Slime's global batch.
-      job_samples: ${training.config.global_batch_size}
 training:
   backend: slime
   ready-timeout: 1800
@@ -109,15 +100,12 @@ training:
     reef-checkpoint-min-free-space-fraction: "0.03"
     lr: "1e-6"
     lr-decay-style: "constant"
-    loss-type: "policy_loss"
     use-critic: true
     eps-clip: "0.3"
     eps-clip-high: "5.0"
     critic-steps-per-actor: "2"
     critic-lr: "5e-6"
     num-critic-only-steps: "10"
-    sao-length-adaptive-lambda: true
-    sao-lambda-alpha: "1.5"
     gamma: "1.0"
     lambd: "1.0"
     entropy-coef: "0.0"

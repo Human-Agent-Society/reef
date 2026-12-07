@@ -260,7 +260,7 @@ def test_a_sandboxed_deployment_is_refused_at_the_shared_boundary(tmp_path: Path
     # terminus isolates runs in Harbor's container, which cannot nest in
     # a local sandbox. Every caller of run_task is told, not just one backend.
     descriptor = get_adapter("terminus")
-    with pytest.raises(TaskRunError, match=r"cannot run under evolution\.executor: sandbox"):
+    with pytest.raises(TaskRunError, match=r"cannot run under harness\.executor: sandbox"):
         run_task(
             descriptor,
             render(TREE),
@@ -275,7 +275,7 @@ def test_a_sandboxed_deployment_is_refused_at_the_shared_boundary(tmp_path: Path
 def test_an_extension_cannot_reach_a_local_process(tmp_path: Path) -> None:
     descriptor = get_adapter("terminus")
     files = render({**TREE, "extensions/agent.py": "class Agent: pass\n"})
-    with pytest.raises(TaskRunError, match=r"extension requires evolution\.executor: sandbox"):
+    with pytest.raises(TaskRunError, match=r"extension requires harness\.executor: sandbox"):
         run_task(descriptor, files, "hello-world", binary="must-never-be-launched")
 
 

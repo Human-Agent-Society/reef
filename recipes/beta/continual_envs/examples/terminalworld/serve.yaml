@@ -10,6 +10,9 @@
 # generators:write) through the shell. REEF_CONTINUAL_ENVS_STATE_DIR is where this deployment keeps its state, and
 # REEF_CONTINUAL_ENVS_MODEL_PATH a local copy of Qwen/Qwen3.5-9B. REEF_PLATFORM_URL is the Platform's URL, and
 # REEF_GENERATION_SPEC and REEF_GENERATION_GENERATOR name the generation spec and the generator of this run.
+# Start it, then mount the recipe file beside it on the scenario of the traffic:
+#   reef serve -c recipes/beta/continual_envs/examples/terminalworld/serve.yaml
+#   reef scenario mount traffic recipes/beta/continual_envs/examples/terminalworld/recipe.yaml
 # Export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True too: the trainer runs out of memory on a long sample without it.
 reef:
   host: 127.0.0.1
@@ -35,89 +38,6 @@ inference:
 generator:
   tasks-root: ${REEF_CONTINUAL_ENVS_STATE_DIR}/tasks
   environment: docker
-recipe:
-  implementation: reef.recipe.generated_tasks:GeneratedTaskRecipe
-  config:
-    job_parameters:
-      # Slime's own loop trains the rollouts: each task is one prompt group of n-samples-per-prompt rollouts.
-      objective: slime_dataset
-      # The Harbor rollouts inside Slime's loop, on Slime's rollout engines at the job's start weights.
-      harbor:
-        # Rollouts in flight, each in its own container of this host's Docker.
-        concurrency: 24
-        environment: docker
-        # Qwen3.5 with thinking off ends each generation prompt with an empty think block the history drops.
-        scaffold_tolerance: 8
-        # The agent of the training rollouts: the agent that serves the traffic, so both measure the same thing.
-        agent:
-          # A rollout whose context fills ends and is scored; terminus-2 gives it no reward, which trains as 0.
-          import_path: reef.samples.generator.terminus:VerifiedTerminus2
-          model_name: openai/{model}
-          kwargs:
-            api_base: "{base_url}/v1"
-            # The tasks have no network, so the recorder cannot install.
-            record_terminal_session: false
-            # No compaction: a summarized history does not assemble into one sample.
-            enable_summarize: false
-            # Only the limit Harbor names to the model after a cut reply; on chat completions it caps nothing.
-            model_info: {max_input_tokens: 48000, max_output_tokens: 16384, input_cost_per_token: 0.0, output_cost_per_token: 0.0}
-            llm_kwargs:
-              api_key: "{api_key}"
-              max_tokens: 16384
-              # Thinking off: a thinking model's rollout trains only its last turn.
-              extra_body:
-                chat_template_kwargs:
-                  enable_thinking: false
-# The config of the generated-task recipe's two stages. Each config is the stage's own, keyed as the stage reads it.
-pipeline:
-  # The rounds: one window of traffic each, and one generation run of its failed sessions.
-  record2sample:
-    config:
-      # A window is 64 sessions of traffic. A round starts only when a whole window waits, so a round never runs
-      # on a part of a window or on none.
-      source_tag: source=traffic
-      source_records_per_round: 64
-      min_source_records_per_round: 64
-      # The next round starts when the last one ends, so the generation of a window runs while the tasks of the
-      # earlier windows train.
-      jobs_per_round: 0
-      rounds: 1000
-      # One generation waits for one task job's tasks of the runs that work (the generator's min_tasks).
-      generation_deadline_seconds: 28800
-      generation_attempts: 2
-      # The candidates of one generation are checked at the same time, each in its own Docker containers.
-      validation_concurrency: 8
-      generator_url: ${endpoints.generator}
-      # The stage requires a description; the generator does not read it.
-      description: terminal tasks built from the failed sessions of live terminal traffic
-      # The training pool: a task trains again until a review finds its pass rate outside the band. A review reads
-      # the last 32 rewards of a task, one job of its rollouts.
-      pool_capacity: 256
-      review_interval: 16
-      review_window: 32
-      review_band_low: 0.0625
-      review_band_high: 0.9375
-      generator:
-        module: recipes.beta.continual_envs:TrafficTaskGenerator
-        config:
-          service_url: ${REEF_PLATFORM_URL}
-          spec: ${REEF_GENERATION_SPEC}
-          generator: ${REEF_GENERATION_GENERATOR}
-          # A session that the judge scored at most 0.5 is a failure; 1.0 sends every scored session.
-          max_score: 0.5
-          # Each failure gives two environments, and each environment the tasks of its task types.
-          params:
-            per_failure: 2
-          # A generation returns once one task job's tasks passed; the runs go on, and their later tasks train in
-          # later rounds. A run whose stage counts do not change for 2 hours is stuck and is cancelled.
-          min_tasks: 8
-          stall_seconds: 7200
-  # One task job holds exactly 8 tasks: one Slime rollout, one optimizer step. A job of fewer tasks than
-  # rollout-batch-size would fill its rollout with its first tasks again, and they would train more than once.
-  sample2job:
-    config:
-      buffer_size: 8
-      job_samples: 8
 training:
   backend: slime
   ready-timeout: 3600
@@ -202,7 +122,6 @@ training:
     # Each rollout's advantage is its reward minus its task's mean reward, with no std division.
     advantage-estimator: grpo
     disable-grpo-std-normalization: true
-    loss-type: policy_loss
     # REINFORCE on the log-prob of each sampled token, with no PPO ratio; score centering requires it.
     pg-loss-type: reinforce
     # Truncated importance sampling: each token's weight is p_train / p_rollout, clipped to [0, 2].

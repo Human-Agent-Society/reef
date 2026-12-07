@@ -2,14 +2,17 @@
 
 ``prepare_slime_arguments`` runs before any placement group or GPU worker
 exists. It separates Reef's checkpoint retention options, parses the rest
-through Slime, applies the startup loss family and Reef's adjustments, and
-refuses arguments, and a worker environment, the component cannot run with.
-``load_start_checkpoint`` points the workers at the checkpoint that a job continues, and
-``job_runtime_env`` is the Ray environment of the workers.
+through Slime, applies Reef's adjustments, and refuses arguments, and a worker
+environment, the component cannot run with. ``loss_family_arguments`` makes a
+copy of those arguments for the loss family of one job, and refuses a family
+that cannot run with them. ``load_start_checkpoint`` points the workers at the
+checkpoint that a job continues, and ``job_runtime_env`` is the Ray environment
+of the workers.
 """
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import sys
@@ -18,12 +21,15 @@ from pathlib import Path
 from typing import Any
 
 from reef.execution.sandbox.task_environment import TASK_IMAGES_VARIABLE
-from reef.train.slime_backend.loss_families import UnknownLossFamilyError, loss_family_reference, resolve_loss_family
+from reef.train.slime_backend.facts import option_values
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
+from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, loss_family_reference
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.executors.config import slime_executor_class
 from reef.train.slime_backend.reef_adapters.preflight import (
     configure_critic_args_hook,
     configure_rollout_runtime,
+    validate_advantage_computation,
     validate_slime_args,
     validate_training_worker_environment,
 )
@@ -40,44 +46,57 @@ logger = logging.getLogger(__name__)
 
 
 def prepare_slime_arguments(
-    arguments: Sequence[str], *, loss_family: str, recipe: str, execution: Mapping[str, Any]
-) -> tuple[SlimeArguments, object | None, RetentionSettings]:
-    """Return the workers' Slime arguments, the startup loss family's driver config and the checkpoint retention.
+    arguments: Sequence[str], *, execution: Mapping[str, Any]
+) -> tuple[SlimeArguments, RetentionSettings]:
+    """Return the deployment's Slime arguments, without a loss family, and the checkpoint retention.
 
     ``arguments`` are the native Slime arguments with Reef's retention
-    options. ``loss_family`` is the startup loss family, by name or
-    dotted reference; ``recipe`` names the recipe in error messages.
-    ``execution`` holds the deployment's ``execution`` and ``executors``
-    sections. Raise ``RuntimeError`` for an unknown loss family, before Slime
-    parses anything, and ``ValueError`` or ``RuntimeError`` for arguments,
-    or a worker environment, the component cannot run with.
+    options. ``execution`` holds the deployment's ``execution`` and
+    ``executors`` sections. Raise ``ValueError`` or ``RuntimeError`` for
+    arguments, or a worker environment, the component cannot run with.
+    ``loss_family_arguments`` adds the loss family of a job.
     """
-    try:
-        spec = resolve_loss_family(loss_family)
-    except UnknownLossFamilyError as exc:
-        raise RuntimeError(f"recipe {recipe!r} declares unsupported loss family {loss_family!r}: {exc}") from exc
     retention, remaining = retention_options(arguments)
-    loss_family_config, slime_arguments = spec.parse_driver_options(remaining)
-    args = parse_slime_args(slime_arguments)
-    configure_executors(args, execution, slime_arguments)
+    args = parse_slime_args(remaining)
+    configure_executors(args, execution, remaining)
     validate_tracking_args(args)
     use_megatron_bridge_first_start_load(args)
-    spec.apply_driver_options(args, loss_family_config)
-    stamp_loss_family_reference(args, loss_family)
-    # Imported here: the argument module reaches the Megatron LoRA stack (test_dependency_boundaries).
-    from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args
-
-    configure_reef_loss_args(args)
-    spec.validate_backend_args(args, recipe=recipe)
-    validate_slime_args(args, spec)
+    validate_slime_args(args, None)
     # The workers get the Ray cluster's environment, usually this process's; each worker checks its own again
     # (ReefMegatronTrainRayActor.init).
     validate_training_worker_environment(args, os.environ)
-    configure_critic_args_hook(args)
     configure_rollout_runtime(args)
     # Resolve the executor before any worker starts.
     slime_executor_class(args.reef_executor_backend)
-    return args, loss_family_config, retention
+    return args, retention
+
+
+def loss_family_arguments(
+    args: SlimeArguments, family: SlimeAlgorithm, arguments: Sequence[str]
+) -> tuple[SlimeArguments, object | None]:
+    """Return the arguments of workers that train the loss family ``family``, and the family's driver config.
+
+    ``args`` are the result of ``prepare_slime_arguments``; this function changes a copy of them. ``family`` is the
+    job's algorithm. ``arguments`` are the native arguments that hold the family's options as
+    ``--<loss_family>-<name>`` flags. The copy gets the family's ``--loss-type`` unless ``arguments`` set one, the
+    family's options, the reference by which the workers import it (``loss_family_reference``), its wire keys and
+    backend arguments, and Reef's critic hook. Raise ``ValueError`` or ``RuntimeError`` when the family cannot run
+    with the arguments, for example a family that needs the critic when ``--use-critic`` is off.
+    """
+    family_config, _ = family.parse_driver_options(arguments)
+    family_args = copy.deepcopy(args)
+    if option_values(arguments, "--loss-type") is None:
+        family_args.loss_type = family.loss_type
+    family.apply_driver_options(family_args, family_config)
+    stamp_loss_family_reference(family_args, loss_family_reference(family))
+    # Imported here: the argument module reaches the Megatron LoRA stack (test_dependency_boundaries).
+    from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args
+
+    configure_reef_loss_args(family_args)
+    family.validate_backend_args(family_args)
+    validate_advantage_computation(family_args, family)
+    configure_critic_args_hook(family_args)
+    return family_args, family_config
 
 
 def parse_slime_args(arguments: Sequence[str]) -> SlimeArguments:
@@ -215,8 +234,9 @@ def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_opt
 
 
 def stamp_loss_family_reference(args: SlimeArguments, reference: str) -> None:
-    """Carry a dotted family reference to the workers, which start without the recipe's declaration."""
-    dotted = reference if ":" in reference else loss_family_reference(reference)
+    """Carry the family's ``package.module:SPEC`` reference to the workers: ``reference`` itself, or the reference
+    of a built-in name (``loss_family_reference``). Nothing for another name."""
+    dotted = reference if ":" in reference else BUILTIN_LOSS_FAMILIES.get(reference)
     if dotted is not None:
         args.loss_family_ref = dotted
 
@@ -256,4 +276,10 @@ def job_runtime_env(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
     return {"env_vars": env_vars}
 
 
-__all__ = ["check_start_checkpoint", "job_runtime_env", "load_start_checkpoint", "prepare_slime_arguments"]
+__all__ = [
+    "check_start_checkpoint",
+    "job_runtime_env",
+    "load_start_checkpoint",
+    "loss_family_arguments",
+    "prepare_slime_arguments",
+]

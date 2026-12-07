@@ -14,27 +14,39 @@ repeating them. [`minimal/README.md`](minimal/README.md) follows the template.
 
 (The name as the paper or method writes it, such as SAO or ReasoningBank; the docs site uses it as the page title.)
 
-One or two sentences: what the recipe is, and the paper or method it follows, with a link.
+Two or three plain sentences: what the recipe trains on, what improves, and the paper or method it follows, with a
+link.
 
-## What it trains
-
-The weights or the harness, the feedback that it reads, and the objective or the method.
-
-## When to use it
-
-The tasks and the feedback that fit the recipe. Name the recipe to use instead when another fits better.
-
-## Requirements
-
-The install command, the backend (Slime, Tinker or a model endpoint), GPUs, accounts and keys.
+- **You will:** the outcome of the example, in one line.
+- **You need:** the backend (Slime, Tinker or a model endpoint), GPUs, accounts, keys and installs, as sub-items.
+  Only a long list gets its own `## Requirements` section, which this line links.
+- **Time:** a measured time of the example, if there is one.
 
 ## Run the example
 
 The commands that start the example, and what the reader sees when it works.
 
+## What it trains
+
+The weights or the harness, the feedback that it reads, and the algorithm.
+
+## When to use it
+
+The tasks and the feedback that fit the recipe. Name the recipe to use instead when another fits better.
+
 ## Configuration
 
-The settings that a deployment of the recipe sets or changes, each with one line. Link to the settings reference.
+The settings that a reader sets or changes, each with one line, in two lists:
+
+Recipe file (`recipe.yaml`): the keys that a scenario mounts, such as `recipe.samples`, `recipe.jobs`,
+`recipe.algorithm`, `recipe.config`, `pipeline` and `activation`.
+
+Deployment file (`serve.yaml`): the keys that `reef serve` reads, such as `training.options`, `teacher`,
+`inference` and `harness`.
+
+Leave out a list that has no keys. Link each list to its owner page: the recipe file to
+configuration-recipe.rst#mount-a-recipe-on-a-scenario, the deployment file to configuration.rst. Link to the
+settings reference.
 
 ## Results
 
@@ -68,8 +80,9 @@ my_example/
     __init__.py           lazily exports HarborAgent
     agent.py              HarborAgent(BaseAgent) — the agent logic
     report.py             optional: post a trainable verifier reward to Reef
-  my_example.yaml         Reef config (recipe, inference, training, HTTP settings)
-  run.sh                  starts reef serve, then runs reef-eval with the harness
+  serve.yaml              the deployment file: Reef config (inference, training, HTTP settings)
+  recipe.yaml             the recipe file that the scenario mounts (none for a record-only example)
+  run.sh                  starts reef serve, mounts the recipe, then runs reef-eval with the harness
   pyproject.toml          makes harness/ importable by reef-eval
   README.md               what the example demonstrates and how to run it
 ```
@@ -151,9 +164,11 @@ Only use this path when the recipe consumes the verifier reward. A terminal
 evaluation that is explicitly ineligible for training belongs in Harbor's
 trial result, not in the training scenario's report contract.
 
-## `my_example.yaml`
+## `serve.yaml`
 
-Reef server config. The minimal record-only config (no training stack) is:
+The deployment file: the Reef server config that `reef serve -c serve.yaml`
+reads. It holds no recipe; a scenario that mounts none only records. The
+minimal record-only config (no training stack) is:
 
 ```yaml
 reef:
@@ -164,8 +179,6 @@ inference:
   upstream-url: ${REEF_UPSTREAM_URL:?}
   upstream-model: ${REEF_UPSTREAM_MODEL:?}
   upstream-api-key: ${REEF_UPSTREAM_API_KEY}
-recipe:
-  implementation: recipe
 storage:
   agent-record-dir: ${REEF_WORK}/agent-record
   artifact-repository: ${REEF_WORK}/artifacts.git
@@ -173,23 +186,42 @@ storage:
   artifact-cache-dir: ${REEF_WORK}/artifact-cache
 ```
 
-Training examples put native training flags in `training.options`, engine flags in
-`inference.options`, and inference GPU capacity/parallelism in `inference.num-gpus`
-and `inference.tensor-parallel-size`; Reef assembles their worker topology. Do not add `service` or `services` to Reef YAML. HTTP
-settings belong in `reef`. Deploy method-owned servers independently and pass
-their endpoints through recipe fields; Reef coordinates only native inference
-and training. See `recipes/openclawrl/examples/openclawrl/docker-compose.yaml`
-for starting external servers and GPU isolation. Recipe fields and owned sections go
-under `recipe.config`. Docker Compose and third-party task files retain their
-own schemas.
+Training examples set `training.backend`, and put native training flags in `training.options`, engine flags in
+`inference.options`, and inference GPU capacity/parallelism in `inference.num-gpus` and
+`inference.tensor-parallel-size`; Reef assembles their worker topology. Do not add `service` or `services` to Reef
+YAML. HTTP settings belong in `reef`.
+
+Deploy method-owned servers independently and pass their endpoints through recipe fields; Reef coordinates only native
+inference and training. See `recipes/openclawrl/examples/openclawrl/docker-compose.yaml` for starting external servers
+and GPU isolation. Docker Compose and third-party task files retain their own schemas.
+
+## `recipe.yaml`
+
+The recipe file beside the deployment file. Name the files of an example by
+this rule:
+
+- The main pair is `serve.yaml` (the deployment file) and `recipe.yaml` (the
+  recipe file).
+- A variant pairs `serve-<name>.yaml` with `recipe-<name>.yaml`, such as SAO's
+  `serve-30b.yaml` and `recipe-30b.yaml`. A variant that mounts the same recipe
+  as the main pair has no recipe file of its own and uses `recipe.yaml`.
+
+The recipe file holds the `recipe` section and, optionally, `activation` and `pipeline`, nothing else. The settings of
+the recipe's classes go in `recipe.samples`, `recipe.jobs` and `recipe.algorithm`; recipe fields and owned sections go
+under `recipe.config`.
+
+Only `${ENV_VAR}` references expand in a recipe file: write the values that the deployment file sets, such as its
+global batch size, as literals. `reef scenario mount
+<scenario> recipe.yaml` mounts it on a scenario of a running Reef.
 
 ## `run.sh`
 
-1. Set environment variables (port, token, scenario, work dir); select the
-   deployment recipe in YAML.
-2. Start `reef serve -c <yaml>` in the background; wait for `/healthz`.
+1. Set environment variables (port, token, scenario, work dir).
+2. Start `reef serve -c serve.yaml` in the background; wait for `/healthz`.
    `reef serve` finds the `recipes/` package beside the YAML and puts it on
    the `PYTHONPATH` of every process it starts; the script does not set it.
+   Then mount the recipe file on the scenario that the harness uses:
+   `reef scenario mount <scenario> recipe.yaml`.
 3. Run reef-eval with `--with-editable "$PWD"` (installs `harness/`) and
    `--with reef-client` (installs the SDK from PyPI).
 4. reef-eval resolves `--agent harness:HarborAgent` and runs the Harbor task.
@@ -231,12 +263,12 @@ from Harbor's `instruction` argument and passes it to the model.
 
 ## harbor/`solutions/` (optional)
 
-Seed or initial solution files the harness loads to bootstrap its search.
-The harness reads them at startup (e.g. to seed a PUCT archive or provide a
-baseline the model must improve on). Not every task needs this — `basic/`
-has none; `tttd/` seeds its archive with empty strings at runtime. The
-directory is a convention for when the task ships concrete starting points
-that are too large or too structured to inline in code.
+Seed or initial solution files the harness loads to bootstrap its search. The harness reads them at startup (e.g. to
+seed a PUCT archive or provide a baseline the model must improve on).
+
+Not every task needs this — `basic/` has none; `tttd/` seeds its archive with empty strings at runtime. The directory
+is a convention for when the task ships concrete starting points that are too large or too structured to inline in
+code.
 
 ## harbor/environment/`Dockerfile`
 

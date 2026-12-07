@@ -13,7 +13,7 @@ from pathlib import Path
 from aiohttp import web
 
 from reef.api.app import create_app, create_data_app
-from reef.api.inference_service import build_inference_app
+from reef.api.inference.service import build_inference_app
 from reef.api.request_handling import RequestHandling
 from reef.api.routes.harness import register_harness_routes
 from reef.artifact import InMemoryRepositoryBackend
@@ -21,9 +21,8 @@ from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.operations.harness_imports import QueuedImports
 from reef.inference.interfaces import FixedEngineClients
 from reef.inference.null import NullInferenceHandler
-from reef.recipe import Recipe
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 REPOSITORY = Path(__file__).parents[2]
 HTTP_API_PAGES = sorted((REPOSITORY / "docs" / "reference").glob("http-api*.rst"))
@@ -69,8 +68,8 @@ def test_every_route_has_one_section_and_every_section_names_a_route() -> None:
     ) as dispatcher:
         # One process with every service: control's routes and the data service's routes.
         routes = documented_routes(create_app(dispatcher).router.routes())
-    # External routing adds /readyz to the inference app (reef.api.routed_replica.add_replica_routing).
-    assert 'app.router.add_get("/readyz", readiness)' in (REPOSITORY / "reef/api/routed_replica.py").read_text()
+    # External routing adds /readyz to the inference app (reef.api.inference.routed.add_replica_routing).
+    assert 'app.router.add_get("/readyz", readiness)' in (REPOSITORY / "reef/api/inference/routed.py").read_text()
     routes.add(("GET", "/readyz"))
     endpoints = page_endpoints()
     assert sorted(routes - endpoints.keys()) == [], "routes without a section on a docs/reference/http-api page"
@@ -87,7 +86,6 @@ def test_each_section_names_the_split_services_that_answer_its_route() -> None:
     def dispatcher(service: str) -> Dispatcher:
         # Each dispatcher closes its own stores.
         return Dispatcher(
-            Recipe(),
             InMemoryRepositoryBackend.factory(),
             scenario_storage=SQLiteScenarioStorage(),
             coordination=memory_coordination(),

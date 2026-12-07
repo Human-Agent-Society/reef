@@ -6,8 +6,9 @@ from typing import cast
 
 from aiohttp import web
 
-from reef.api.routes.payload import read_object
+from reef.api.payload import read_object
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.core.evaluation import CALLERS, Caller
 
 
@@ -20,20 +21,25 @@ def caller_query(request: web.Request) -> Caller:
     return cast(Caller, caller)
 
 
-def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEvaluations) -> None:
+def register_evaluation_reads(app: web.Application, *, evaluation_reads: EvaluationReads) -> None:
     """The reads of stored evaluations and their rollouts."""
 
     async def evaluation(request: web.Request) -> web.Response:
         evaluation_id = request.match_info["evaluation_id"]
         scenario = request.match_info["scenario"]
-        stored = await asyncio.to_thread(evaluations.get, scenario, evaluation_id)
+        stored = await asyncio.to_thread(evaluation_reads.get, scenario, evaluation_id)
         if stored is None:
             raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
         score_levels = request.query.get("score_levels", "false")
         if score_levels not in ("true", "false"):
             raise ValueError("score_levels is true or false")
+        # The detail read of one evaluation gives its pinned task digests; the list and the summaries stay compact.
         [view] = await asyncio.to_thread(
-            evaluations.status_json, scenario, [stored], score_levels=score_levels == "true"
+            evaluation_reads.status_json,
+            scenario,
+            [stored],
+            score_levels=score_levels == "true",
+            include_task_digests=True,
         )
         return web.json_response(view, headers={"Cache-Control": "no-store"})
 
@@ -53,7 +59,7 @@ def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEval
             if state not in ("all", "running", "failed") or sort not in ("task", "score"):
                 raise ValueError("state is all, running or failed, and sort is task or score")
             page = await asyncio.to_thread(
-                evaluations.rollout_page_json,
+                evaluation_reads.rollout_page_json,
                 scenario,
                 evaluation_id,
                 offset=offset,
@@ -64,7 +70,9 @@ def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEval
                 lowest_first=sort == "score",
             )
         else:
-            views = await asyncio.to_thread(evaluations.rollouts_json, scenario, evaluation_id, calls=calls == "true")
+            views = await asyncio.to_thread(
+                evaluation_reads.rollouts_json, scenario, evaluation_id, calls=calls == "true"
+            )
             page = None if views is None else {"rollouts": views}
         if page is None:
             raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
@@ -78,7 +86,7 @@ def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEval
         # A path number that is not an integer is a ValueError, which answers HTTP 400.
         task_index, repeat = int(request.match_info["task_index"]), int(request.match_info["repeat"])
         views = await asyncio.to_thread(
-            evaluations.calls_json, scenario, evaluation_id, task_index, repeat, caller_query(request)
+            evaluation_reads.calls_json, scenario, evaluation_id, task_index, repeat, caller_query(request)
         )
         if views is None:
             raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
@@ -101,7 +109,7 @@ def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEval
         key = (task_index, repeat, attempt, index)
         caller = caller_query(request)
         view = await asyncio.to_thread(
-            evaluations.call_json, scenario, evaluation_id, task_index, repeat, attempt, index, caller
+            evaluation_reads.call_json, scenario, evaluation_id, task_index, repeat, attempt, index, caller
         )
         if view is None:
             raise web.HTTPNotFound(text=f"evaluation {evaluation_id!r} keeps no call {'/'.join(map(str, key))}")
@@ -111,7 +119,7 @@ def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEval
         scenario, evaluation_id = request.match_info["scenario"], request.match_info["evaluation_id"]
         task_index, repeat = int(request.match_info["task_index"]), int(request.match_info["repeat"])
         views = await asyncio.to_thread(
-            evaluations.trajectories_json, scenario, evaluation_id, task_index, repeat, caller_query(request)
+            evaluation_reads.trajectories_json, scenario, evaluation_id, task_index, repeat, caller_query(request)
         )
         if views is None:
             raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
@@ -131,7 +139,7 @@ def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEval
         attempts = request.query.get("attempts")
         if attempts not in (None, "all"):
             raise ValueError("attempts is 'all', or absent for the scored attempt of each rollout")
-        items = await asyncio.to_thread(evaluations.exported_rollouts, scenario, evaluation_id)
+        items = await asyncio.to_thread(evaluation_reads.exported_rollouts, scenario, evaluation_id)
         if items is None:
             raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
         response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson", "Cache-Control": "no-store"})
@@ -139,7 +147,7 @@ def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEval
         # One rollout's calls at a time, so the memory of an export does not grow with the evaluation.
         for item in items:
             lines = await asyncio.to_thread(
-                evaluations.rollout_trajectories, scenario, evaluation_id, item, every_attempt=attempts == "all"
+                evaluation_reads.rollout_trajectories, scenario, evaluation_id, item, every_attempt=attempts == "all"
             )
             for trajectory in lines:
                 await response.write(json.dumps(trajectory, ensure_ascii=False).encode() + b"\n")
@@ -151,10 +159,10 @@ def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEval
         # A limit that is not a positive integer is a ValueError, which answers HTTP 400.
         limit = int(request.query.get("limit", "50"))
         if request.query.get("summary") == "true":
-            views = await asyncio.to_thread(evaluations.summaries_json, scenario, limit=limit)
+            views = await asyncio.to_thread(evaluation_reads.summaries_json, scenario, limit=limit)
         else:
-            listed = await asyncio.to_thread(evaluations.newest_for_list, scenario, limit=limit)
-            views = await asyncio.to_thread(evaluations.status_json, scenario, listed)
+            listed = await asyncio.to_thread(evaluation_reads.newest_for_list, scenario, limit=limit)
+            views = await asyncio.to_thread(evaluation_reads.status_json, scenario, listed)
         return web.json_response(
             {"scenario": scenario, "evaluations": views},
             headers={"Cache-Control": "no-store"},

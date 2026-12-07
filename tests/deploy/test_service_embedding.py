@@ -11,14 +11,14 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_backend_plugin import MemoryArtifactBackend
 from tests.support.inference import wait_for_inference
 
-from reef.api import assembly
 from reef.api.app import get_dispatcher
-from reef.api.settings import ServiceSettings
+from reef.api.assembly import server as assembly
 from reef.artifact import GitLFSRepositoryBackendFactory, RepositoryBackendContext, git_lfs
-from reef.deploy.deployment_config import translate_layout
-from reef.deploy.service_config import service_config_from_mapping
+from reef.config.layout import translate_layout
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.inference.interfaces import InferenceHandler
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"
 UNREACHABLE_BACKEND = "tests.support.artifact_backend_plugin:UnreachableArtifactBackend"
@@ -35,7 +35,6 @@ class EchoHandler(InferenceHandler):
 
 def _settings(tmp_path: Path, **overrides) -> ServiceSettings:
     values = {
-        "recipe": "recipe",
         "agent_record_dir": str(tmp_path / "records"),
         "artifact_work_dir": str(tmp_path / "work"),
         "artifact_cache_dir": str(tmp_path / "cache"),
@@ -53,7 +52,7 @@ def no_git_lfs(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("a plugin artifact backend must not build Git LFS")
 
     monkeypatch.setattr(GitLFSRepositoryBackendFactory, "from_config", refuse)
-    monkeypatch.setattr(git_lfs, "_check_tools", refuse)
+    monkeypatch.setattr(git_lfs, "check_tools", refuse)
 
 
 @pytest.mark.unit
@@ -112,10 +111,10 @@ def test_a_plugin_artifact_backend_gets_its_config_and_the_deployment_context(tm
 @pytest.mark.unit
 def test_service_config_reads_the_artifact_backend_from_the_storage_section() -> None:
     backend = {"module": MEMORY_BACKEND, "config": {"label": "memory"}}
-    layout = translate_layout({"recipe": {"implementation": "recipe"}, "storage": {"artifact_backend": backend}})
+    layout = translate_layout({"storage": {"artifact_backend": backend}})
 
     assert service_config_from_mapping(layout).artifact_backend == backend
-    assert service_config_from_mapping({"reef": {"recipe": "recipe"}}).artifact_backend == "git_lfs"
+    assert service_config_from_mapping({"reef": {}}).artifact_backend == "git_lfs"
 
 
 @pytest.mark.unit
@@ -124,7 +123,7 @@ def test_service_config_reads_the_artifact_backend_from_the_storage_section() ->
     [
         ({"artifact_backend": "s3"}, "git_lfs or 'package.module:ClassName'"),
         (
-            {"artifact_backend": "reef.storage.sql.sqlite:SQLiteScenarioStorage"},
+            {"artifact_backend": "reef.storage.sql.scenario.sqlite:SQLiteScenarioStorage"},
             "ConfigurableRepositoryBackendFactory",
         ),
         ({"artifact_backend": MEMORY_BACKEND, "artifact_repository": "/srv/artifacts.git"}, "requires"),
@@ -132,7 +131,7 @@ def test_service_config_reads_the_artifact_backend_from_the_storage_section() ->
 )
 def test_service_config_refuses_an_unusable_artifact_backend(overrides, message) -> None:
     with pytest.raises(ValueError, match=message):
-        ServiceSettings(recipe="recipe", **overrides)
+        ServiceSettings(**overrides)
 
 
 @pytest.mark.unit
