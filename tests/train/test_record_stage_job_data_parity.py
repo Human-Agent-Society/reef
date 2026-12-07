@@ -23,6 +23,7 @@ from typing import Any, Self
 
 import pytest
 from tests.support.record_stage import counting_jobs, inference, report
+from tests.support.record_stages import JudgedTurns
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT, job_sized_stages
 from tests.support.samples_service import make_samples
@@ -43,15 +44,7 @@ from reef.core.reports import Report, TeacherContextReport
 from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import SupportsReceipt
 from reef.recipe.stages import PipelineSpec
-from reef.samples import (
-    GroupDecision,
-    JudgedSamples,
-    RecordJudging,
-    ReportContext,
-    ReportGrouping,
-    ReportSamples,
-    Samples,
-)
+from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples, Samples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.distill import DistillSamples
 from reef.samples.staleness import ServedArtifacts
@@ -354,33 +347,27 @@ class ImmediateWorker:
         return None
 
 
-class ToyJudging(RecordJudging):
-    """A record tracks itself; a record whose payload names ``completes`` finishes that receipt."""
-
-    def observe(self, item: AgentRecord, now: float, stage: JudgedSamples) -> None:
-        completes = item.payload.get("completes")
-        if completes:
-            stage.dispatch(ToyJob(completes))
-        if item.payload.get("track"):
-            stage.track(item)
-        else:
-            stage.retire(item.agent_record_id)
-
-    async def judge(self, job: SupportsReceipt) -> SupportsReceipt:
-        raise AssertionError("the immediate worker judges without the coroutine")
-
-
-class ToySamples(JudgedSamples):
-    """Judges the records of ``ToyJudging`` at the next poll, as one-token stub samples; a judgment that is not good
-    cannot train. The pipeline's bound (``max_artifact_lag`` of the stream's samples config) judges its samples."""
+class ToySamples(JudgedTurns):
+    """Judges the records at the next poll, as one-token stub samples: a record that ``track`` marks waits, and a record
+    whose payload names ``completes`` finishes that receipt; a judgment that is not good cannot train. The pipeline's
+    bound (``max_artifact_lag`` of the stream's samples config) judges its samples."""
 
     def __init__(self) -> None:
-        super().__init__(ToyJudging(), ImmediateWorker())
+        super().__init__(ImmediateWorker())
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
         NoSettings.parse(config, plugin_class=cls)
         return cls()
+
+    def tracks(self, record: AgentRecord) -> bool:
+        return bool(record.payload.get("track"))
+
+    def completes(self, record: AgentRecord) -> str | None:
+        return record.payload.get("completes")
+
+    def job(self, receipt: str) -> SupportsReceipt:
+        return ToyJob(receipt)
 
     def make_sample(self, record: AgentRecord, judgment: SupportsReceipt) -> TrajectorySample | None:
         if not isinstance(judgment, ToyJudgment) or not judgment.good:

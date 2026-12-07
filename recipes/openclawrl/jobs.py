@@ -109,7 +109,7 @@ class OpenClawRLJobData(Jobs):
             "judged": dict(sorted(self.openclawrl_judging.judged.items())),
             # Cumulative, unlike the per-job counters above: these answer
             # "is correlation working" for the run as a whole.
-            "correlation": asdict(self.openclawrl_judging.index.stats),
+            "correlation": asdict(self.openclawrl_judging.stats),
         }
         self.openclawrl_judging.judged.clear()
         if self.record_path is None:
