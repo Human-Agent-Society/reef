@@ -1,6 +1,6 @@
 """The built-in generated-task recipe: train the served model on the tasks that a task generator makes.
 
-A deployment selects the recipe as ``reef.recipe.generated_tasks:GeneratedTaskRecipe``, configures its two stages
+A deployment selects the recipe as ``reef.control.recipe.generated_tasks:GeneratedTaskRecipe``, configures its two stages
 in the ``pipeline`` section, and names the generator (:class:`reef.samples.generated_tasks.TaskGenerator`) in
 ``recipe.samples.generator``. The recipe does not depend on the generator's method. Follow one round of task
 generation to one job in this order:
@@ -16,9 +16,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.core.reports import ScoredRolloutReport
 from reef.evaluation.activation import AlwaysActivate
-from reef.recipe.base import WeightTrainingRecipe
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples
 from reef.train.jobs.generated_tasks import GeneratedTaskJobData
 
@@ -28,7 +28,7 @@ class GeneratedTaskRecipe(WeightTrainingRecipe):
     """Train on generated tasks, with the objective that the deployment provides.
 
     Values: the fields of ``WeightTrainingRecipe``; ``name`` is ``generated-tasks``.
-    Purpose: a deployment selects it as ``reef.recipe.generated_tasks:GeneratedTaskRecipe``.
+    Purpose: a deployment selects it as ``reef.control.recipe.generated_tasks:GeneratedTaskRecipe``.
 
     The recipe names the report type and no algorithm. Its stages are
     ``GeneratedTaskSamples`` and ``GeneratedTaskJobData``; the deployment's

@@ -2,7 +2,7 @@
 # mount it on the scenario that trains:
 #   reef scenario mount spade recipes/beta/spade/examples/tinker/recipe.yaml
 recipe:
-  implementation: reef.recipe.generated_tasks:GeneratedTaskRecipe
+  implementation: reef.control.recipe.generated_tasks:GeneratedTaskRecipe
   config:
     job_parameters:
       # The algorithm that trains the rollouts. Replace this reference with a TinkerAlgorithm that you provide,

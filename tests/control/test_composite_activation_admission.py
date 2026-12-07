@@ -27,10 +27,10 @@ from reef.artifact.components import ArtifactLayout, ComponentSpec, TextFileTree
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.sources import REFERENCE_FILE, DirectorySource, HuggingFaceRevision
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe import CompositeRecipe
 from reef.control.scenario import Scenario
 from reef.control.training_errors import local_error_source
 from reef.core.errors import CommitPendingError, ReefError, TrainingStartRefusedError
-from reef.recipe import CompositeRecipe
 
 
 class RefusingImports(WeightsJobComponent):

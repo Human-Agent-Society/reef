@@ -122,7 +122,7 @@ curl http://127.0.0.1:8900/reef/scenarios/hello/records -H "$H"
 |---|---|---|
 | **1&nbsp;·&nbsp;Inference** | 响应 Agent 请求，记录每次调用及其反馈。 | [`api/`](reef/api) — Agent 请求与交互记录<br>[`inference/`](reef/inference) — 推理与 artifact 更新 |
 | **2&nbsp;·&nbsp;Sample** | 将 report 及其引用的调用变成训练样本。 | [`storage/scenario/records.py`](reef/storage/scenario/records.py) — 已存储的交互与反馈<br>[`samples/`](reef/samples) — 反馈匹配、条件判定与样本生成 |
-| **3&nbsp;·&nbsp;Train** | 用样本训练新的权重或新的 harness。 | [`recipe/`](reef/recipe) — recipe 接入<br>[`train/`](reef/train) — 训练管线、训练任务数据（job data）与训练任务 |
+| **3&nbsp;·&nbsp;Train** | 用样本训练新的权重或新的 harness。 | [`control/recipe/`](reef/control/recipe) — recipe 接入<br>[`train/`](reef/train) — 训练管线、训练任务数据（job data）与训练任务 |
 | **4&nbsp;·&nbsp;Evaluate** | 决定新版本是否上线，并保留每个版本。 | [`evaluation/`](reef/evaluation) — 候选评估<br>[`artifact/`](reef/artifact) — 版本历史与 snapshot 组件 |
 
 ## 📦 安装

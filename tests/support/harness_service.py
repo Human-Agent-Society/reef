@@ -27,6 +27,8 @@ from tests.support.samples_service import make_samples
 
 from reef.artifact import Artifact, CachedRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe import Recipe
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import SNAPSHOT_ROW_KEYS, Scenario
@@ -36,8 +38,6 @@ from reef.core.evaluation import CandidateEvaluationPlugin
 from reef.core.snapshot import RootSource
 from reef.evaluation.harness import ComparePolicy
 from reef.inference.interfaces import InferenceHandler
-from reef.recipe import Recipe
-from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.backend import HarnessBackend

@@ -103,12 +103,12 @@ and `The recipe file <../reference/configuration-recipe.rst#mount-a-recipe-on-a-
 - A weight recipe names its class, such as ``recipes.sao.recipe:SAORecipe``.
 - A harness recipe names its class, such as ``recipes.gepa.recipe:GEPARecipe``, with the method's own settings in
   ``recipe.config.evolution.method.config``. A method without a recipe class runs with
-  ``reef.recipe.harness:HarnessEvolutionRecipe`` and the method in ``recipe.config.evolution.method``.
+  ``reef.control.recipe.harness:HarnessEvolutionRecipe`` and the method in ``recipe.config.evolution.method``.
 - A task generator (AutoEnvScaling, continual environments, SPADE) names
-  ``reef.recipe.generated_tasks:GeneratedTaskRecipe``, with the generator in ``recipe.samples.generator``. The
+  ``reef.control.recipe.generated_tasks:GeneratedTaskRecipe``, with the generator in ``recipe.samples.generator``. The
   ``generator`` section of the deployment file starts the generator process that the recipe calls.
 
-``reef.recipe.sft:SFTRecipe`` ships in the wheel. The other recipes are in ``recipes/`` of a checkout.
+``reef.control.recipe.sft:SFTRecipe`` ships in the wheel. The other recipes are in ``recipes/`` of a checkout.
 
 .. warning::
 

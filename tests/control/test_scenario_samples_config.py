@@ -12,12 +12,12 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_service import harness_dispatcher
 
 from reef.api.app import create_app
+from reef.control.recipe import Recipe
+from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.samples import LocalSampleProducers
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError, PluginSettings
-from reef.recipe import Recipe
-from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.samples import NoStage, SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.service import Selection

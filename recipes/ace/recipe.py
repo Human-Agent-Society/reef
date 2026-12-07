@@ -17,12 +17,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from recipes.ace.algorithm import ACE, RULES_FILE, ACESettings
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
 from reef.evaluation.harness import NoEvaluationPolicy
 from reef.harness.adapters import get_adapter
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.samples import ReportSamples
 from reef.train.harness_backend import HarnessAlgorithm
 

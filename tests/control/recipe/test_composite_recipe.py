@@ -37,6 +37,11 @@ from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.composite import compose_snapshot
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
+from reef.control.recipe import CompositeRecipe, Recipe, RecipeConfigError, WeightTrainingRecipe, build_recipe
+from reef.control.recipe.config import recipe_config_from_file_layout
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.loading import weight_training_selection
+from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.factory import FixedRecipe, read_trainer_specs, scenario_report_type, with_samples_configs
 from reef.control.scenario.live_objects import (
     LiveObjects,
@@ -60,11 +65,6 @@ from reef.harness.sync import HarnessFiles
 from reef.harness.tree import HarnessTree
 from reef.inference.http import resolve_proxy_runtime
 from reef.inference.interfaces import InferenceHandler
-from reef.recipe import CompositeRecipe, Recipe, RecipeConfigError, WeightTrainingRecipe, build_recipe
-from reef.recipe.config import recipe_config_from_file_layout
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.loading import weight_training_selection
-from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.sql.coordination.store import memory_coordination
@@ -108,10 +108,10 @@ CONFIG_START = DefaultStart(files={CONFIG_FILE: json.dumps({"request_defaults": 
 #: The harness component of the deployment: the pi adapter's file tree.
 TREE_SPEC = ComponentSpec(files=HarnessFiles(get_adapter("pi")), kind="harness_plugin")
 
-COMPOSITE = "reef.recipe.composite:CompositeRecipe"
-TREE = "tests.recipe.test_composite_recipe:_TreeRecipe"
-HARNESS = "reef.recipe.harness:HarnessEvolutionRecipe"
-CONFIG = "tests.recipe.test_composite_recipe:_ConfigRecipe"
+COMPOSITE = "reef.control.recipe.composite:CompositeRecipe"
+TREE = "tests.control.recipe.test_composite_recipe:_TreeRecipe"
+HARNESS = "reef.control.recipe.harness:HarnessEvolutionRecipe"
+CONFIG = "tests.control.recipe.test_composite_recipe:_ConfigRecipe"
 
 
 def tree_facts(seed: Mapping[str, str] | None = None, validator: ArtifactValidator | None = None) -> DeclaredFacts:

@@ -1,6 +1,6 @@
 """The built-in dataset recipe: train the served model with Slime on a prompt dataset, Slime-native.
 
-A deployment selects the recipe as ``reef.recipe.dataset:DatasetRecipe`` on the Slime backend, with
+A deployment selects the recipe as ``reef.control.recipe.dataset:DatasetRecipe`` on the Slime backend, with
 ``data.training_mode: manual``. The loop starts at a training request, not at a report: each request
 (``POST /reef/train``) whose ``parameters`` hold ``dataset`` becomes one dataset job
 (``reef.train.jobs.dataset``). Slime rolls the dataset's prompts out, rewards them and trains them with the
@@ -15,8 +15,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.evaluation.activation import AlwaysActivate
-from reef.recipe.base import WeightTrainingRecipe
 from reef.samples import NoSamples
 from reef.train.jobs.dataset import DatasetJobData
 
@@ -26,7 +26,7 @@ class DatasetRecipe(WeightTrainingRecipe):
     """Slime-native training on a prompt dataset: one dataset job per training request.
 
     Values: the fields of ``WeightTrainingRecipe``; ``name`` is ``dataset``.
-    Purpose: a deployment selects it as ``reef.recipe.dataset:DatasetRecipe`` on the Slime backend, in the
+    Purpose: a deployment selects it as ``reef.control.recipe.dataset:DatasetRecipe`` on the Slime backend, in the
     ``manual`` training mode.
 
     The request's ``parameters`` (or ``recipe.config.job_parameters``)

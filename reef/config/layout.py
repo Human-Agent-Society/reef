@@ -16,6 +16,13 @@ from typing import Any
 from reef.config.loading import config_value, interpolate_config, interpolate_config_values
 from reef.config.settings import recipe_config_arguments, recipe_owned_config, service_config_arguments
 from reef.config.training import training_recipe_config
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
+from reef.control.recipe.composite import CompositeRecipe
+from reef.control.recipe.config import RECIPE_STAGE_KEYS, stage_config_in_pipeline
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.loading import weight_training_selection
+from reef.control.recipe.registry import recipe_class_for
+from reef.control.recipe.stages import pipeline_section
 from reef.core.activation import ActivationRule
 from reef.core.config import ConfigArgument, config_arguments, config_metadata, parse_config_values
 from reef.core.errors import DeployConfigError
@@ -23,13 +30,6 @@ from reef.core.plugins import PluginConfigError, PluginReference
 from reef.evaluation.activation import EvaluationActivation, activation_setting
 from reef.execution.executor.config import ExecutorSettings, WorkerResources, executor_settings
 from reef.inference.registry import runtime_factory_for
-from reef.recipe.base import Recipe, WeightTrainingRecipe
-from reef.recipe.composite import CompositeRecipe
-from reef.recipe.config import RECIPE_STAGE_KEYS, stage_config_in_pipeline
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.loading import weight_training_selection
-from reef.recipe.registry import recipe_class_for
-from reef.recipe.stages import pipeline_section
 
 _MISSING = object()
 #: Appended to unknown-section and unknown-field errors.

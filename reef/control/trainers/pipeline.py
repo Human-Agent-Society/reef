@@ -5,8 +5,8 @@
     record ─► recipe ─► decisions ─► samples in the store ─► job data ─► trainer
 
 ``TrainingPipeline`` is the only object that the trainer gives records to and takes job data from. It runs the
-trainer's recipe, a ``ClassicRecipe`` of the recipe's two stage classes (``reef.recipe.classic``), through the
-decision interface (``reef.recipe.interface``):
+trainer's recipe, a ``ClassicRecipe`` of the recipe's two stage classes (``reef.control.recipe.classic``), through the
+decision interface (``reef.control.recipe.interface``):
 
 * it gives the recipe each record, the time, each job's end and the served artifacts, and answers its reads
   (``PipelineQueries``);
@@ -40,14 +40,8 @@ from dataclasses import dataclass, replace
 from itertools import batched
 from typing import Any
 
-from reef.core.job_data import JobOutcome, SampleKind, WrittenSamples
-from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import Report
-from reef.core.training_request import TrainingRequest
-from reef.core.values import JsonValue
-from reef.observability import ExperimentLogger
-from reef.recipe.classic import REQUEST_BATCH_SAMPLES, ClassicRecipe
-from reef.recipe.interface import (
+from reef.control.recipe.classic import REQUEST_BATCH_SAMPLES, ClassicRecipe
+from reef.control.recipe.interface import (
     ControlQueries,
     JobEnded,
     JobPlan,
@@ -67,7 +61,13 @@ from reef.recipe.interface import (
     TimePassed,
     TrainingRequested,
 )
-from reef.recipe.stages import PipelineSettings, staleness_rule
+from reef.control.recipe.stages import PipelineSettings, staleness_rule
+from reef.core.job_data import JobOutcome, SampleKind, WrittenSamples
+from reef.core.records_types import AgentRecord, RequestType
+from reef.core.reports import Report
+from reef.core.training_request import TrainingRequest
+from reef.core.values import JsonValue
+from reef.observability import ExperimentLogger
 from reef.samples import NoSamples, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.service import Selection

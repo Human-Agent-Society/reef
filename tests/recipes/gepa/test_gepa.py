@@ -44,6 +44,7 @@ from recipes.gepa import (
 )
 from recipes.gepa.algorithm import ARCHIVE_FILE, archive_for_job
 from recipes.gepa.archive import Archive, Candidate
+from reef.control.recipe import RecipeConfigError, load_recipe
 from reef.core.evaluation import Evaluation, RolloutScore, VersionScores
 from reef.core.job_data import TrajectorySample
 from reef.core.plugins import PluginConfigError
@@ -53,7 +54,6 @@ from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
-from reef.recipe import RecipeConfigError, load_recipe
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.testing.pipeline import OfflinePipeline

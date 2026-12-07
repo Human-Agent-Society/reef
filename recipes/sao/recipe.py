@@ -25,9 +25,9 @@ from typing import ClassVar
 from recipes.sao.jobs import SAOJobData
 from recipes.sao.samples import SAOSamples
 from recipes.sao.slime.algorithm import SaoAlgorithm
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.core.reports import ScoredRolloutReport
 from reef.evaluation.activation import AlwaysActivate
-from reef.recipe.base import WeightTrainingRecipe
 
 
 @dataclass(frozen=True, kw_only=True)

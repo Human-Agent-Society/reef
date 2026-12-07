@@ -11,6 +11,7 @@ from reef.api.assembly.server import deployment_objects
 from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe import Recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import DeployConfigError, RuntimeConfigError
@@ -19,7 +20,6 @@ from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler, InferenceRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
-from reef.recipe import Recipe
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

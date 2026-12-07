@@ -159,7 +159,7 @@ def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_c
             "-c",
             (
                 "import sys\n"
-                "from reef.recipe.registry import recipe_class_for\n"
+                "from reef.control.recipe.registry import recipe_class_for\n"
                 "recipe = recipe_class_for('recipes.tttd.recipe:TTTDRecipe')\n"
                 "from reef.train.tinker_backend.objectives import resolve_objective\n"
                 "from reef.train.step_scheduling import StepScheduling\n"

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.stages import PipelineSettings
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.samples.traces import InferenceSamples

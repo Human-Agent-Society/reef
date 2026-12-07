@@ -1,7 +1,7 @@
 Generated tasks
 ===============
 
-This page covers the generated-task recipe, ``reef.recipe.generated_tasks:GeneratedTaskRecipe``, which generates
+This page covers the generated-task recipe, ``reef.control.recipe.generated_tasks:GeneratedTaskRecipe``, which generates
 Harbor tasks and trains on their rollouts. Its settings are in two files:
 
 .. list-table::
@@ -33,7 +33,7 @@ The recipe file (``recipe.yaml``) runs 20 rounds of generation and rolls out eac
 .. code:: yaml
 
    recipe:
-     implementation: reef.recipe.generated_tasks:GeneratedTaskRecipe
+     implementation: reef.control.recipe.generated_tasks:GeneratedTaskRecipe
      config:
        job-parameters:
          objective: my_methods.tinker:MyAlgorithm

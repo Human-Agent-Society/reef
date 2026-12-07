@@ -56,6 +56,8 @@ from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFile
 from reef.artifact.repository import Repository
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
+from reef.control.recipe import CompositeRecipe, Recipe
+from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario import Scenario
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.scenario.scenario import validate_component_trainers
@@ -71,8 +73,6 @@ from reef.core.snapshot import RootSource
 from reef.execution.jobs import SupportsReceipt
 from reef.execution.listener import bind_listener
 from reef.execution.workers import SERVICE_NAMES
-from reef.recipe import CompositeRecipe, Recipe
-from reef.recipe.stages import PipelineSpec
 from reef.samples import GroupDecision, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
@@ -1275,7 +1275,7 @@ def test_a_new_pipeline_judges_the_stored_samples_once_under_the_same_config(
     row_two = stage_item_id("agent", f"{WEIGHTS}:r2:0")
     assert [stored.stale for stored in scenario.trainer_for(WEIGHTS).pipeline.store.read([row_two])] == [False]
 
-    monkeypatch.setattr("reef.recipe.classic.lags_behind", lambda samples, served, max_artifact_lag: True)
+    monkeypatch.setattr("reef.control.recipe.classic.lags_behind", lambda samples, served, max_artifact_lag: True)
     upgraded = dispatcher.registry.reload("agent")
     pipeline = upgraded.trainer_for(WEIGHTS).pipeline
     make_samples(upgraded)

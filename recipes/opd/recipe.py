@@ -20,9 +20,9 @@ from dataclasses import dataclass
 
 from recipes.opd.samples import OPDSamples
 from recipes.opd.slime.algorithm import OpdAlgorithm
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.core.reports import TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate
-from reef.recipe.base import WeightTrainingRecipe
 
 
 @dataclass(frozen=True, kw_only=True)

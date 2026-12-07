@@ -6,7 +6,7 @@ wins over a declared environment fallback and the dataclass default.
 the field's ``Settings`` dataclass. ``reader_field`` declares a field whose
 value a ``ConfigReader`` reads from the config, for a value that is neither:
 one that several sections give, a file that a section names, or a value that
-needs the environment. The loader (``reef.recipe.loading``) reads the three
+needs the environment. The loader (``reef.control.recipe.loading``) reads the three
 declarations. Range and cross-field validation stay in the recipe's
 ``__post_init__``.
 """
@@ -20,9 +20,9 @@ from collections.abc import Mapping
 from dataclasses import MISSING, field, fields
 from typing import Any, get_type_hints
 
+from reef.control.recipe.errors import RecipeConfigError
 from reef.core.config import Settings, config_arguments, config_option, parse_config_values
 from reef.core.errors import InternalError, ReefError
-from reef.recipe.errors import RecipeConfigError
 
 
 def config_field(

@@ -953,7 +953,7 @@ def test_the_example_selects_the_generated_task_recipe_and_builds_the_generator(
         monkeypatch.setenv(name, value)
     # The deployment with its recipe file mounted, as reef scenario mount mounts it.
     recipe = recipe_settings_from_mapping(mounted_deployment(EXAMPLES / "recorded_sessions/serve-tinker.yaml"))
-    assert recipe.recipe == "reef.recipe.generated_tasks:GeneratedTaskRecipe"
+    assert recipe.recipe == "reef.control.recipe.generated_tasks:GeneratedTaskRecipe"
     section = recipe.pipeline_settings["samples"]["config"]["generator"]
     assert section["module"] == "recipes.beta.autoenvscaling:AutoEnvScalingGenerator"
     # The generator process of the deployment's generator section, at its default host and port.

@@ -10,14 +10,15 @@ from pathlib import Path
 
 import pytest
 
-reef_recipe = pytest.importorskip("reef.recipe.base", reason="requires a reef checkout")
+reef_recipe = pytest.importorskip("reef.control.recipe.base", reason="requires a reef checkout")
 
 from tests.support.config_helpers import example_sections
+
+from reef.control.recipe.config import stage_config_in_pipeline
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.loading import load_recipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
-from reef.recipe.config import stage_config_in_pipeline
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.loading import load_recipe
 from reef.samples.context import PipelineContext
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.objectives import loss_families as slime_loss_families

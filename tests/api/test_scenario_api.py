@@ -23,6 +23,7 @@ from reef.artifact import (
 )
 from reef.artifact.components import ScenarioComponents
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
+from reef.control.recipe import Recipe
 from reef.control.scenario.admission import ScenarioLimits
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
@@ -32,7 +33,6 @@ from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core import ScenarioNotFoundError
 from reef.core.errors import ScenarioDeletedError
 from reef.core.reports import Report, ScoredRolloutReport
-from reef.recipe import Recipe
 from reef.samples.service import SAMPLES_QUEUE
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.sql.coordination.store import memory_coordination, open_coordination

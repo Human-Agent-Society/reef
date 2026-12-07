@@ -323,7 +323,6 @@ def test_backend_agnostic_core_never_imports_slime_backend_at_module_scope() -> 
         "reef/api",
         "reef/storage",
         "reef/artifact",
-        "reef/recipe",
         "reef/execution",
     )
     files = [path for package in core_packages for path in sorted((REPO_ROOT / package).rglob("*.py"))]
@@ -704,9 +703,9 @@ def test_task_generation_contracts_do_not_depend_on_their_consumers() -> None:
         (
             "reef.samples.generator.inputs",
             "reef.samples.generator",
-            ("reef.train", "reef.recipe", "recipes"),
+            ("reef.train", "reef.control.recipe", "recipes"),
         ),
-        ("reef.samples.generated_tasks.generator", "reef.recipe.generated_tasks", ("reef.train", "recipes")),
+        ("reef.samples.generated_tasks.generator", "reef.control.recipe.generated_tasks", ("reef.train", "recipes")),
     ):
         module = importlib.import_module(module_name)
         imported = _imported_modules(ast.parse(inspect.getsource(module)), package=package)
@@ -802,7 +801,7 @@ KEPT_TRAINER_CONSTRUCTION_METHODS: frozenset[tuple[str, str, str]] = frozenset()
 def test_a_recipe_builds_no_trainer_and_no_pipeline() -> None:
     # A recipe is configuration (RFC #1390): the scenario factory reads its values and builds the trainers.
     found: set[tuple[str, str, str]] = set()
-    paths = [*(REPO_ROOT / "reef" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
+    paths = [*(REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
     for path in sorted(paths):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.ClassDef):
@@ -816,7 +815,7 @@ def test_a_recipe_builds_no_trainer_and_no_pipeline() -> None:
 
 
 #: The methods that loaded a recipe, or decided for the launcher and the training service, on a recipe class
-#: before RFC #1390 moved that work to ``reef.recipe.loading`` and ``reef.deploy.training``.
+#: before RFC #1390 moved that work to ``reef.control.recipe.loading`` and ``reef.deploy.training``.
 RECIPE_LOADING_METHODS = frozenset(
     {
         "from_environment",
@@ -837,7 +836,7 @@ def test_a_recipe_class_does_not_load_itself_and_has_no_underscore_method() -> N
     # recipe packages has a loading method. A recipe class, which is a class with a base whose name ends in
     # "Recipe", has no method whose name begins with an underscore either, other than a special method.
     found: set[tuple[str, str, str]] = set()
-    paths = [*(REPO_ROOT / "reef" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
+    paths = [*(REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
     for path in sorted(paths):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if not isinstance(node, ast.ClassDef):
@@ -876,7 +875,7 @@ HARNESS_JOB_CLASSES = frozenset(
     }
 )
 
-#: The names of ``HARNESS_JOB_CLASSES`` that ``reef/recipe/harness.py`` still calls; none is left.
+#: The names of ``HARNESS_JOB_CLASSES`` that ``reef/control/recipe/harness.py`` still calls; none is left.
 KEPT_HARNESS_JOB_CALLS: frozenset[str] = frozenset()
 
 
@@ -885,7 +884,7 @@ def test_a_recipe_builds_no_harness_backend_evaluator_or_policy() -> None:
     # of its jobs from the recipe's settings, so no recipe class defines a method that builds them, and no class
     # of the recipe packages defines a hook that builds fields or rewrites the config for the loader.
     found: set[tuple[str, str, str]] = set()
-    paths = [*(REPO_ROOT / "reef" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
+    paths = [*(REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
     for path in sorted(paths):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.ClassDef):
@@ -898,7 +897,7 @@ def test_a_recipe_builds_no_harness_backend_evaluator_or_policy() -> None:
     assert found == KEPT_HARNESS_CONSTRUCTION_METHODS
     # The harness recipe's module calls none of the classes, by a name or as an attribute.
     called: set[str] = set()
-    module = ast.parse((REPO_ROOT / "reef" / "recipe" / "harness.py").read_text(encoding="utf-8"))
+    module = ast.parse((REPO_ROOT / "reef" / "control" / "recipe" / "harness.py").read_text(encoding="utf-8"))
     for node in ast.walk(module):
         if isinstance(node, ast.Call):
             function = node.func
@@ -958,10 +957,10 @@ LIVE_OBJECT_METHODS = frozenset(
 #: ``(file, class, method)`` of each such method that is kept on purpose, with the reason. Each one reads the
 #: recipe's configuration fields alone; ``reef.control.scenario.live_objects`` adds what a live object knows.
 KEPT_LIVE_OBJECT_METHODS: dict[tuple[str, str, str], str] = {
-    ("reef/recipe/base.py", "Recipe", "default_start"): (
+    ("reef/control/recipe/base.py", "Recipe", "default_start"): (
         "pure configuration: the empty start; a tree recipe overrides it with the seed of its configuration"
     ),
-    ("reef/recipe/harness.py", "HarnessEvolutionRecipe", "default_start"): (
+    ("reef/control/recipe/harness.py", "HarnessEvolutionRecipe", "default_start"): (
         "pure configuration: the seed tree that evolution.seed names"
     ),
 }
@@ -986,7 +985,7 @@ def test_a_recipe_class_holds_and_returns_no_live_object() -> None:
 
     annotated: set[tuple[str, str, str]] = set()
     methods: set[tuple[str, str, str]] = set()
-    paths = [*(REPO_ROOT / "reef" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
+    paths = [*(REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
     for path in sorted(paths):
         relative = str(path.relative_to(REPO_ROOT))
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
@@ -1009,7 +1008,7 @@ def test_a_recipe_class_holds_and_returns_no_live_object() -> None:
 COMPOSITE_RECIPE_METHODS = frozenset({"__post_init__"})
 
 #: The members that answered for the recipes of a composite before RFC #1390 made the composite a mapping. No
-#: recipe class of ``reef/recipe`` defines one: ``reef.recipe.composite.component_recipes`` gives the recipes of a
+#: recipe class of ``reef/control/recipe`` defines one: ``reef.control.recipe.composite.component_recipes`` gives the recipes of a
 #: deployment, and the owner of each result asks them.
 COMPOSITE_FAN_OUT_MEMBERS = frozenset(
     {
@@ -1026,7 +1025,7 @@ def test_a_composite_recipe_is_a_mapping_of_child_recipes() -> None:
     # no recipe class keeps a member that existed to give a caller the composite's answer.
     fan_out: set[tuple[str, str]] = set()
     composite_methods: set[str] | None = None
-    for path in sorted((REPO_ROOT / "reef" / "recipe").rglob("*.py")):
+    for path in sorted((REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py")):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if not isinstance(node, ast.ClassDef):
                 continue
@@ -1042,7 +1041,7 @@ def test_only_configuration_writes_a_default_start() -> None:
     # A new scenario's root comes from configuration (RFC #1390): a recipe's own ``default_start`` or the
     # ``default_start`` of a training backend's facts. No training component, and no other class of ``reef``,
     # defines the method, so no running component makes a root.
-    recipes = {("reef/recipe/base.py", "Recipe"), ("reef/recipe/harness.py", "HarnessEvolutionRecipe")}
+    recipes = {("reef/control/recipe/base.py", "Recipe"), ("reef/control/recipe/harness.py", "HarnessEvolutionRecipe")}
     others: list[tuple[str, str]] = []
     for path in sorted((REPO_ROOT / "reef").rglob("*.py")):
         relative = str(path.relative_to(REPO_ROOT))

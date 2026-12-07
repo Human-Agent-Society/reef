@@ -34,15 +34,15 @@ from typing import Any, ClassVar
 
 from recipes.beta.reefine.algorithm import ReefineMethod
 from recipes.beta.reefine.scorer import HEALTH_TASK_DIRECTORY, AnswerScorer
+from reef.control.recipe.config_fields import config_field
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
 from reef.evaluation.activation import activation_reference
 from reef.evaluation.harness import FloorPolicy
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
-from reef.recipe.config_fields import config_field
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.samples import ReportSamples
 from reef.train.objectives import class_reference
 

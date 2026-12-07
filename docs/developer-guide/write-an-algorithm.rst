@@ -29,9 +29,9 @@ importance-sampling loss that Reef has, and writes only ``prepare_job``
 
    import pytest
 
+   from reef.control.recipe import WeightTrainingRecipe
    from reef.core.job_data import JobData, trajectories
    from reef.core.trajectory.atif import trajectory_reward
-   from reef.recipe import WeightTrainingRecipe
    from reef.samples import ReportSamples
    from reef.testing import OfflinePipeline
    from reef.train.objectives import TrainingSignal

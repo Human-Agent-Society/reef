@@ -30,6 +30,7 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.artifact import InMemoryRepositoryBackend, SnapshotRef
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario import Scenario
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.job_loop import JobLoopState
@@ -37,7 +38,6 @@ from reef.control.workers import training as training_workers
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import ReefError
 from reef.core.trajectory.atif import source_record_id
-from reef.recipe.stages import PipelineSpec
 from reef.storage.scenario.commit_history import CommitHistoryError, CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord, active_snapshot
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id

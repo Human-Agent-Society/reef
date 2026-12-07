@@ -42,14 +42,13 @@ Manages the scenarios and runs their training in the background.
     job, and each job's progress into commits.
   - `workers/`: background workers for training, serving, sync and cleanup.
   - `operations/`: the actions that a client can ask for. The HTTP routes call them.
+  - `recipe/`: the recipe that control runs on a scenario: the recipe contract, its loading, the decision interface
+    between control and a recipe, and the built-in recipes `sft`, `dataset` and `generated_tasks`.
 
 ### Domain
 
-The features: training methods, training, evaluation, serving and agents.
+The features: samples, training, evaluation, serving and agents.
 
-- **`recipe/`**: defines a training method (a recipe) and loads it. The built-in recipes are the modules `sft`,
-  `dataset` and `generated_tasks`.
-  - `interface/`: the decision interface between control and a recipe: events, decisions, job plans.
 - **`samples/`**: picks the records to train on and turns them into samples: the samples class that a recipe
   writes, and the stage that Reef runs around it.
   - `service/`: the samples service.

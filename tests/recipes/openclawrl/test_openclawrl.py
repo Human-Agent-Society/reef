@@ -20,6 +20,8 @@ from recipes.openclawrl.samples import OpenClawRLJudgingSettings, OpenClawRLSamp
 from recipes.openclawrl.sessions import SessionTags
 from recipes.openclawrl.turns import TurnJudgment
 from reef.config.training import training_recipe_config
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.live_objects import scenario_components
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
@@ -27,8 +29,6 @@ from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, SupportsReceipt
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.loading import load_recipe
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job

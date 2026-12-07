@@ -3,7 +3,7 @@
 # REEF_AUTOENVSCALING_DESIGNER_URL come from the shell):
 #   reef scenario mount autoenvscaling recipes/beta/autoenvscaling/examples/recorded_sessions/recipe-tinker.yaml
 recipe:
-  implementation: reef.recipe.generated_tasks:GeneratedTaskRecipe
+  implementation: reef.control.recipe.generated_tasks:GeneratedTaskRecipe
   config:
     job_parameters:
       # AutoEnvScaling's Tinker algorithm (tinker.py): each rollout's reward minus its task's mean reward.

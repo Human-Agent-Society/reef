@@ -223,7 +223,7 @@ A recipe trains a component that the deployment declares:
 Composite recipes
 -----------------
 
-Use ``reef.recipe.composite:CompositeRecipe`` to train both components in one scenario. Each entry in
+Use ``reef.control.recipe.composite:CompositeRecipe`` to train both components in one scenario. Each entry in
 ``recipe.config.components`` is named after its component and needs an ``implementation`` and a ``config``:
 
 - a weight recipe under ``weights``;
@@ -236,7 +236,7 @@ All components share a model and a training mode.
 Harness evolution
 -----------------
 
-A harness recipe, such as ``reef.recipe.harness:HarnessEvolutionRecipe`` or a class of the cookbook, sets how it
+A harness recipe, such as ``reef.control.recipe.harness:HarnessEvolutionRecipe`` or a class of the cookbook, sets how it
 evolves the harness in ``recipe.config.evolution``: the method, the seed tree, the limits of the jobs and the
 evaluation. Control gives these settings to each job of the recipe.
 

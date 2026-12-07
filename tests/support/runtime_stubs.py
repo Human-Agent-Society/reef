@@ -9,6 +9,7 @@ from typing import Any
 
 from reef.artifact import Artifact, DefaultStart
 from reef.artifact.components import ComponentSpec
+from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import ReefError
 from reef.core.evaluation import PolicyModel
@@ -21,7 +22,6 @@ from reef.harness.adapters import get_adapter
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceBackend, InferenceHandler, InferenceRuntime
 from reef.inference.serving import OpenedEngines, ServingEngines
-from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.storage.data.job_data import JobDataKind
 from reef.storage.data.store import DataStore
 from reef.train.component import (

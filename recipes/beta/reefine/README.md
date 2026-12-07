@@ -78,7 +78,7 @@ Recipe file ([`configs/recipe.yaml`](examples/configs/recipe.yaml),
 [mounted on a scenario](../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.implementation`: `recipes.beta.reefine.recipe:ReefineRecipe`, whose classes and defaults are in
-  [`recipe.py`](recipe.py). `reef.recipe.harness:HarnessEvolutionRecipe` with
+  [`recipe.py`](recipe.py). `reef.control.recipe.harness:HarnessEvolutionRecipe` with
   `evolution.method: recipes.beta.reefine:ReefineMethod` runs the method without them.
 - `recipe.config.training-mode`: `manual` (the default) runs one job per request. `auto` also runs one job per
   report, which learns one skill from it. The method reads every report as a failure, so report failures only.

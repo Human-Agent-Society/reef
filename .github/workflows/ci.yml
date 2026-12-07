@@ -471,9 +471,9 @@ jobs:
           import importlib.util, pathlib
           import reef, reef.deploy
           import reef_client
-          import reef.recipe as rp
-          from reef.recipe import Recipe
-          from reef.recipe.registry import recipe_class_for
+          import reef.control.recipe as rp
+          from reef.control.recipe import Recipe
+          from reef.control.recipe.registry import recipe_class_for
           assert importlib.util.find_spec('reef.train.slime_backend') is not None
           assert importlib.util.find_spec('recipes') is None
           assert not hasattr(rp, 'register_kind')

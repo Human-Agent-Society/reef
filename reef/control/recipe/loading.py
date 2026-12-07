@@ -4,7 +4,7 @@ A recipe class declares its configuration and does not load itself.
 :func:`load_recipe` reads the declarations of a class and makes its value:
 
 - ``config_field`` fields from the ``data`` section, with their environment
-  fallbacks (``reef.recipe.config_fields.resolve_config_field_values``);
+  fallbacks (``reef.control.recipe.config_fields.resolve_config_field_values``);
 - ``section_field`` fields from their sections
   (``resolve_section_field_values``), over the class's ``section_defaults``;
 - ``reader_field`` fields from their readers (``resolve_reader_field_values``);
@@ -28,27 +28,27 @@ import os
 from collections.abc import Mapping
 from typing import Any
 
-from reef.core.errors import ConfigError
-from reef.core.plugins import PluginConfigError
-from reef.core.reports import report_class_for
-from reef.core.values import deep_merge
-from reef.evaluation.activation import activation_reference
-from reef.recipe.base import Recipe, WeightTrainingRecipe
-from reef.recipe.composite import (
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
+from reef.control.recipe.composite import (
     RESERVED_COMPONENT_NAMES,
     CompositeRecipe,
     component_recipe_config,
     configured_training_mode,
 )
-from reef.recipe.config import recipe_config_from_mapping
-from reef.recipe.config_fields import (
+from reef.control.recipe.config import recipe_config_from_mapping
+from reef.control.recipe.config_fields import (
     resolve_config_field_values,
     resolve_reader_field_values,
     resolve_section_field_values,
 )
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.registry import recipe_class_for
-from reef.recipe.stages import PipelineSettings
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.registry import recipe_class_for
+from reef.control.recipe.stages import PipelineSettings
+from reef.core.errors import ConfigError
+from reef.core.plugins import PluginConfigError
+from reef.core.reports import report_class_for
+from reef.core.values import deep_merge
+from reef.evaluation.activation import activation_reference
 
 
 def load_recipe(
@@ -60,7 +60,7 @@ def load_recipe(
 ) -> Recipe:
     """The value of ``recipe_class`` for the flat recipe ``config`` and the environment ``environ``.
 
-    ``config`` is the internal layout that ``reef.recipe.config`` produces: the class's fields under ``data``, and
+    ``config`` is the internal layout that ``reef.control.recipe.config`` produces: the class's fields under ``data``, and
     its sections at the top. ``field_values`` are the ``config_field`` values when the caller resolved them before,
     for example to connect the training component first; else the loader resolves them from ``data`` and
     ``environ``.

@@ -8,8 +8,8 @@ from __future__ import annotations
 import pytest
 
 from recipes.beta.reefine.multimodal import MultimodalSettings
+from reef.control.recipe.loading import load_recipe
 from reef.core.plugins import PluginConfigError
-from reef.recipe.loading import load_recipe
 
 
 @pytest.mark.unit

@@ -27,8 +27,8 @@ from recipes.beta.coral.jobs import CoralJobData
 from recipes.beta.coral.samples import CoralSamples
 from recipes.tttd.slime.algorithm import TttdAlgorithm
 from recipes.tttd.tinker import TttdTinkerAlgorithm
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.evaluation.activation import AlwaysActivate
-from reef.recipe.base import WeightTrainingRecipe
 
 
 @dataclass(frozen=True, kw_only=True)

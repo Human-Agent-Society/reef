@@ -12,6 +12,10 @@ from typing import Any
 
 import pytest
 
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.loading import build_recipe, load_recipe
+from reef.control.recipe.registry import recipe_class_for
+from reef.control.recipe.sft import SFTRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import JobData, TrajectorySample
@@ -19,10 +23,6 @@ from reef.core.plugins import PluginConfigError
 from reef.core.reports import TeacherContextReport
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import TokenizerChatTemplate, render_trajectory, rendered_job_data
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.loading import build_recipe, load_recipe
-from reef.recipe.registry import recipe_class_for
-from reef.recipe.sft import SFTRecipe
 from reef.samples.sft import SFTSamples, SFTSettings
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.store import NewItem
@@ -326,7 +326,7 @@ def test_settings_refuse_the_removed_rendering_keys(config: dict[str, Any]) -> N
 
 @pytest.mark.unit
 def test_sft_recipe_resolves_by_dotted_reference_and_builds_its_stages() -> None:
-    reference = "reef.recipe.sft:SFTRecipe"
+    reference = "reef.control.recipe.sft:SFTRecipe"
     assert recipe_class_for(reference) is SFTRecipe
 
     recipe = build_recipe(

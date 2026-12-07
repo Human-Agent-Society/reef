@@ -5,10 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from reef.core.job_data import JobData, Sample, TrajectorySample
-from reef.core.records_types import AgentRecord
-from reef.core.values import JsonValue
-from reef.recipe.interface import (
+from reef.control.recipe.interface import (
     Activate,
     ControlQueries,
     JobSlotFree,
@@ -24,6 +21,9 @@ from reef.recipe.interface import (
     SkipRecords,
     StartJob,
 )
+from reef.core.job_data import JobData, Sample, TrajectorySample
+from reef.core.records_types import AgentRecord
+from reef.core.values import JsonValue
 from reef.samples.staleness import ServedArtifacts
 
 

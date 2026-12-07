@@ -29,6 +29,8 @@ from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import Artifact, SnapshotRef
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.composite import CompositeRecipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers import serving
@@ -48,8 +50,6 @@ from reef.inference.interfaces import (
 from reef.inference.null import NullInferenceRuntime
 from reef.inference.serving import FullWeightServingRuntime, OpenedEngines
 from reef.inference.startup import StartupFailedError, StartupStoppedError, redeploying, report_startup, stopping
-from reef.recipe.base import Recipe
-from reef.recipe.composite import CompositeRecipe
 from reef.storage.coordination.served_models import (
     INFERENCE_OWNER_QUEUE,
     REDEPLOY,

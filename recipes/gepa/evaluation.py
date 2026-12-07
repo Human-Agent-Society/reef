@@ -50,7 +50,7 @@ class ValidationMeanPolicy(ComparePolicy):
             raise ValueError(
                 f"GEPA keeps a candidate by its mean validation score: evolution.evaluation.statistic must be "
                 f"{MEAN}, not {statistic}. Remove the key; for another rule, use "
-                "reef.recipe.harness:HarnessEvolutionRecipe with evolution.method: recipes.gepa:GEPA"
+                "reef.control.recipe.harness:HarnessEvolutionRecipe with evolution.method: recipes.gepa:GEPA"
             )
 
 

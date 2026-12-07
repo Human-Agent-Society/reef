@@ -30,6 +30,7 @@ from reef.artifact.git_lfs import GitLFSSettings
 from reef.artifact.sources import S3ReaderSettings
 from reef.config.layout import deployment_config_arguments, public_name, translate_layout
 from reef.config.settings import recipe_config_arguments, service_config_arguments
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.deploy.generator import GeneratorSettings
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.executor.config import ExecutorSettings, WorkerResources
@@ -38,7 +39,6 @@ from reef.inference.remote.config import RemoteInferenceSettings
 from reef.inference.tinker import TinkerInferenceSettings
 from reef.observability.tracing import TracingSettings
 from reef.observability.wandb import WandbSettings
-from reef.recipe.base import WeightTrainingRecipe
 from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.samples.distill import DistillSamplesSettings
 from reef.samples.generated_tasks.samples import GeneratedTaskSettings
@@ -260,7 +260,7 @@ RECIPE_FILE_SECTIONS = (
     Section(
         "Harness evolution",
         (),
-        "The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvolutionRecipe``: what each job "
+        "The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:HarnessEvolutionRecipe``: what each job "
         "of the recipe runs with. The deployment file's ``harness`` section gives the harness that the recipe evolves.",
         (
             Table("recipe.config.evolution", EvolutionSettings),
@@ -300,7 +300,7 @@ EXCLUDED = {
     "reef.config.settings.ServiceSettings": "its fields are the top-level keys, listed by their public paths",
     "reef.config.settings.RecipeSettings": "its fields are the top-level keys of the recipe file, by public paths",
     "reef.config.layout.DeploymentSettings": "its fields are top-level keys of the reef section",
-    "reef.recipe.base.Recipe": "listed with WeightTrainingRecipe, which inherits its fields",
+    "reef.control.recipe.base.Recipe": "listed with WeightTrainingRecipe, which inherits its fields",
     "reef.samples.assembly.SampleAssemblySettings": "the base of DistillSamplesSettings",
     "reef.inference.remote.runtime.RemoteServingRuntimeSettings": "Reef builds this config from the inference section",
     "reef.integration.tinker.weights.TinkerSamplerWeightsSettings": "the Tinker backend builds this config",

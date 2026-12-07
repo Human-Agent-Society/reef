@@ -12,9 +12,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
+from reef.control.recipe.interface.plan import JobPlan
 from reef.core.job_data import Sample, sample_from_dict, sample_to_dict
 from reef.core.values import JsonValue
-from reef.recipe.interface.plan import JobPlan
 
 
 def check_ids(ids: tuple[str, ...], name: str) -> None:

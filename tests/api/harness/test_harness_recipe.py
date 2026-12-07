@@ -60,6 +60,10 @@ from tests.support.trajectories import recorded_trajectory
 from reef.api.app import create_app
 from reef.artifact import Artifact
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe import RecipeConfigError
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.loading import load_recipe
+from reef.control.recipe.registry import recipe_class_for
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, harness_models, harness_served_model
 from reef.control.trainers.trainer import Trainer
@@ -91,10 +95,6 @@ from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree, TreePatch
 from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
 from reef.inference.interfaces import InferenceRuntime
-from reef.recipe import RecipeConfigError
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.loading import load_recipe
-from reef.recipe.registry import recipe_class_for
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.storage.data.store import NewItem
@@ -172,7 +172,7 @@ def write_task(root: Path, name: str) -> Path:
 
 
 def test_recipe_resolves_by_dotted_reference() -> None:
-    assert recipe_class_for("reef.recipe.harness:HarnessEvolutionRecipe") is HarnessEvolutionRecipe
+    assert recipe_class_for("reef.control.recipe.harness:HarnessEvolutionRecipe") is HarnessEvolutionRecipe
     assert recipe_class_for("harness_evolve") is None
 
 
