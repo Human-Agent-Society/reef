@@ -675,5 +675,5 @@ Where to go next
 - `Write an algorithm <write-an-algorithm.rst>`__: every member of an algorithm on Slime and Tinker.
 - `The recipes that ship <../user-guide/recipes.rst>`__: what each recipe trains.
 - Less common parts: a recipe for each component (``CompositeRecipe``), a task generator
-  (`Generated tasks <../reference/configuration-generated-tasks.rst>`__), and the task scorer and collector of a
+  (`Generated tasks <../user-guide/recipes/generated-tasks.rst>`__), and the task scorer and collector of a
   harness recipe (`configuration-recipe.rst <../reference/configuration-recipe.rst>`__).

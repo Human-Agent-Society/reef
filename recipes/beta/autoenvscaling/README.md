@@ -95,7 +95,7 @@ live traffic, use [continual environments](../continual_envs/README.md).
 
 ## Configuration
 
-See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst) and the
+See [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and the
 [settings reference](../../../docs/reference/configuration-settings.rst#recipe).
 
 ### Recipe file

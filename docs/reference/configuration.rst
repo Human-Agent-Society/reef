@@ -74,7 +74,7 @@ A deployment file can have these sections:
    * - ``task-import``
      - The Harbor tasks that Reef imports.
    * - ``generator``
-     - The generator process, which writes, checks and runs Harbor tasks.
+     - The generator process, which writes, checks and runs Harbor tasks (`The generator section`_).
    * - ``execution`` and ``executors``
      - Where each kind of worker runs, and named executor profiles.
    * - ``sandbox``
@@ -102,6 +102,29 @@ The sections decide which components a recipe can train, and how the deployment 
 - A deployment with ``training.backend`` selects its serving with ``inference.serving``.
 
 A scenario that mounts no recipe keeps its records and trains nothing, whatever the deployment declares.
+
+The ``generator`` section
+-------------------------
+
+The ``generator`` section configures the generator process of `generated tasks
+<../user-guide/recipes/generated-tasks.rst>`__. Reef starts the generator before the HTTP server. Select its executor
+with ``execution.generator``.
+
+Install Harbor and the sandbox provider on the generator host. With Tinker, install them on the training host too.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Provider
+     - Needs
+   * - Docker
+     - A running daemon
+   * - E2B
+     - ``reef-infra[e2b]`` and ``E2B_API_KEY``
+   * - Modal
+     - ``reef-infra[modal]``, ``MODAL_TOKEN_ID`` and ``MODAL_TOKEN_SECRET``
+
+The `settings reference <configuration-settings.rst#generator>`__ lists the keys of the section.
 
 How Reef reads values
 ---------------------

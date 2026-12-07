@@ -143,7 +143,7 @@ engines in the deployment file (``serve.yaml``):
        rollout-num-gpus-per-engine: 1
 
 Set the job parameters in the recipe file (``recipe.yaml``) that the scenario mounts, here of a
-`generated-task recipe <configuration-generated-tasks.rst>`__:
+`generated-task recipe <../user-guide/recipes/generated-tasks.rst>`__:
 
 .. code:: yaml
 

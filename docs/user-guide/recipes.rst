@@ -108,7 +108,7 @@ and `The recipe file <../reference/configuration-recipe.rst#mount-a-recipe-on-a-
   ``reef.control.recipe.harness:HarnessEvolutionRecipe`` and the method in ``recipe.config.evolution.method``.
 - A task generator (AutoEnvScaling, continual environments, SPADE) names
   ``reef.control.recipe:WeightTrainingRecipe`` with the generated-task classes
-  (`Generated tasks <../reference/configuration-generated-tasks.rst>`__), and the generator in
+  (`Generated tasks <recipes/generated-tasks.rst>`__), and the generator in
   ``recipe.samples.generator``. The ``generator`` section of the deployment file starts the generator process that
   the recipe calls.
 

@@ -47,7 +47,7 @@ The served model's weights, on tasks that the served model writes. Each round of
 one SPADE generation:
 
 1. The Designer writes `count` tasks through the
-   [generator](../../../docs/reference/configuration-generated-tasks.rst), and Harbor's oracle and nop agents check
+   [generator](../../../docs/reference/configuration.rst#the-generator-section), and Harbor's oracle and nop agents check
    each one.
 2. The recipe trains the policy on the rollouts of the train tasks, with their verifier rewards, and the algorithm
    that the recipe file names (`recipe.config.job_parameters.objective`).
@@ -67,7 +67,7 @@ the failures of live traffic, use [continual environments](../continual_envs/REA
 
 ## Configuration
 
-See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst) and the
+See [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and the
 [settings reference](../../../docs/reference/configuration-settings.rst#recipe).
 
 Recipe file (`recipe.yaml`,

@@ -93,6 +93,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     files: [
       "user-guide/recipes.rst",
       "user-guide/recipes/sft.rst",
+      "user-guide/recipes/generated-tasks.rst",
       // Weight training
       "../recipes/sao/README.md",
       "../recipes/sdft/README.md",
@@ -133,7 +134,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
   {
     // The recipe file: what a scenario mounts.
     title: "Recipe Reference",
-    files: ["reference/recipe-classes.rst", "reference/configuration-recipe.rst", "reference/configuration-generated-tasks.rst"],
+    files: ["reference/recipe-classes.rst", "reference/configuration-recipe.rst"],
   },
   {
     title: "API Reference",

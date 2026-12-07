@@ -71,7 +71,7 @@ sessions, use [AutoEnvScaling](../autoenvscaling/README.md).
 
 ## Configuration
 
-See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst) and the
+See [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and the
 [settings reference](../../../docs/reference/configuration-settings.rst#recipe).
 
 The recipe file (`recipe.yaml`,
