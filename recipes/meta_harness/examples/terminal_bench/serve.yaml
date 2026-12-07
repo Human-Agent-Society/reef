@@ -20,7 +20,6 @@ harness:
 
 inference:
   upstream-url: ${REEF_UPSTREAM_URL}
-  upstream-model: ${REEF_MODEL}
 execution:
   evolution:
     backend: auto

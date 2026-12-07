@@ -14,6 +14,7 @@ from urllib.request import Request
 import pytest
 
 from reef.control.scenario.live_objects import LiveObjects, harness_models
+from reef.core.errors import ConfigError
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
 from reef.harness.runs.model_binding import (
@@ -540,6 +541,18 @@ def test_the_deployment_binds_the_model_metadata_of_the_served_model() -> None:
     assert deployment_models(runtime, adapter="codex", model_metadata=metadata).served().metadata.context_window == (
         640_000
     )
+
+
+def test_a_scenarios_runs_call_the_model_that_the_scenario_names() -> None:
+    # A provider deployment without a model: each scenario names its own.
+    models = deployment_models(InferenceProxyRuntime(base_url="http://up"), adapter="pi")
+    assert models.served("code", "org/coder").model == "org/coder"
+    assert models.bindings("code", "org/coder").served.model == "org/coder"
+    with pytest.raises(ConfigError, match="name the scenario's model in its recipe file"):
+        models.served("plain")
+    # The scenario's model also comes before the deployment's.
+    named = deployment_models(InferenceProxyRuntime(model_path="small", base_url="http://up"), adapter="pi")
+    assert (named.served("code", "org/coder").model, named.served("plain").model) == ("org/coder", "small")
 
 
 def test_only_an_adapter_whose_binding_writes_the_metadata_binds_it() -> None:

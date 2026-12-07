@@ -405,6 +405,8 @@ Run one training job on the named training component, and record each checkpoint
        the non-empty ID of the last job whose end the trainer committed. Missing reads as null.
    ``train_from_artifact_id`` : string or null
        the non-empty ID of the artifact that the start came from. Missing reads as null.
+   ``model`` : string or null
+       the non-empty model that the scenario names, or null for the deployment's. Missing reads as null.
 
 **Result**
 

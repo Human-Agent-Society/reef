@@ -452,9 +452,11 @@ def harness_models(
     )
 
 
-def harness_served_model(live: LiveObjects, scenario: str, component: str) -> ModelBinding | None:
-    """The model that ``component``'s harness in ``scenario`` calls: a client's layer asks Reef for this model by
-    name and dialect (``HarnessModels.served``).
+def harness_served_model(
+    live: LiveObjects, scenario: str, component: str, model: str | None = None
+) -> ModelBinding | None:
+    """The model that ``component``'s harness in ``scenario`` calls, of ``model``, the model that the scenario names:
+    a client's layer asks Reef for this model by name and dialect (``HarnessModels.served``).
 
     ``None`` when ``component`` is not the deployment's harness component. Raise ``RecipeConfigError`` when
     ``live`` has no harness models or no runtime.
@@ -464,7 +466,7 @@ def harness_served_model(live: LiveObjects, scenario: str, component: str) -> Mo
     if live.harness_models is None:
         raise RecipeConfigError("the deployment's harness models are not built: the deployment has no harness section")
     try:
-        return live.harness_models.served(scenario)
+        return live.harness_models.served(scenario, model)
     except ConfigError as exc:
         raise RecipeConfigError(str(exc)) from exc
 

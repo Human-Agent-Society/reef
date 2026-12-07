@@ -146,7 +146,10 @@ class ModelBinding:
 
         name = model or runtime.model_path
         if not name:
-            raise ValueError("model binding requires a model name: set reef.upstream_model or the recipe's model.path")
+            raise ValueError(
+                "model binding requires a model name: name the scenario's model in its recipe file, or set "
+                "inference.upstream-model"
+            )
         return cls(
             base_url=runtime.base_url,
             model=name,

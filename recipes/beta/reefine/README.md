@@ -26,7 +26,6 @@ From the repository root, start Reef:
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 reef serve -c recipes/beta/reefine/examples/configs/serve.yaml \
   --inference.upstream-url http://127.0.0.1:11434 \
-  --inference.upstream-model gemma4:26b \
   --inference.upstream-api-key dummy
 ```
 

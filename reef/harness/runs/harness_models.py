@@ -47,8 +47,9 @@ class HarnessModels:
         if "served" in self.named:
             raise ValueError("HarnessModels.named may not name a model 'served'; that is the model under test")
 
-    def served(self, scenario: str | None = None) -> ModelBinding:
-        """The served model's endpoint.
+    def served(self, scenario: str | None = None, model: str | None = None) -> ModelBinding:
+        """The served model's endpoint. Its model is ``model``, the model that the scenario names, else
+        ``model_name``, else the runtime's.
 
         With ``service_url`` set and a scenario named, this Reef's own evaluation route for that scenario: a run
         then samples the snapshot the scenario serves, weights, request defaults and all, and its calls are kept
@@ -58,11 +59,11 @@ class HarnessModels:
         """
         if self.runtime is None:
             raise ConfigError(
-                "harness evolution requires an inference runtime: set reef.upstream_url (and reef.upstream_model) "
+                "harness evolution requires an inference runtime: set inference.upstream-url "
                 "in the deployment config"
             )
         try:
-            binding = ModelBinding.from_runtime(self.runtime, model=self.model_name)
+            binding = ModelBinding.from_runtime(self.runtime, model=model or self.model_name)
         except ValueError as exc:
             raise ConfigError(str(exc)) from exc
         if writes_model_metadata(get_adapter(self.adapter)):
@@ -76,9 +77,10 @@ class HarnessModels:
             route += f"/components/{quote(self.service_component, safe='')}"
         return replace(binding, base_url=f"{route}/evaluation", api_key=self.service_token)
 
-    def bindings(self, scenario: str | None = None) -> ModelBindings:
-        """The model bindings of ``scenario``'s runs: ``served(scenario)`` and the named models."""
-        return ModelBindings(served=self.served(scenario), named=dict(self.named))
+    def bindings(self, scenario: str | None = None, model: str | None = None) -> ModelBindings:
+        """The model bindings of ``scenario``'s runs, of ``model``, the model that it names: ``served(scenario,
+        model)`` and the named models."""
+        return ModelBindings(served=self.served(scenario, model), named=dict(self.named))
 
 
 __all__ = ["HarnessModels"]
