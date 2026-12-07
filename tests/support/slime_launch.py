@@ -21,7 +21,7 @@ def deployment_config(tmp_path: Path, *, inference: dict | None = None, training
         "training": {
             "backend": "slime",
             "ray-address": "ray://head:10001",
-            "options": {"global-batch-size": 4, "lr": 1e-6},
+            "options": {"micro-batch-size": 1, "seq-length": 4096},
             **(training or {}),
         },
     }

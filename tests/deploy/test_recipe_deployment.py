@@ -23,7 +23,7 @@ OPENCLAW = "recipes.openclawrl.recipe:OpenClawRLRecipe"
 def method_config():
     return {
         "inference": {"model-path": "/models/policy"},
-        "training": {"backend": "slime", "options": {"global-batch-size": 1}},
+        "training": {"backend": "slime", "options": {"micro-batch-size": 1}},
     }
 
 

@@ -31,10 +31,8 @@ training:
   timeout-s: 7200
   config:
     num_gpus: 2
-    # The step count and model limits. harness/config.py reads these same keys,
-    # so the harness and the stack cannot disagree about the run.
-    steps: 1
-    max_tokens: 8192
+    # The model limits. harness/config.py reads these same keys, so the harness and the stack cannot disagree
+    # about the run. It reads the step count and the completion limit from recipe.yaml.
     seq_length: 12288
     lora_rank: 32
     tensor_parallel_size: 2
@@ -48,11 +46,6 @@ training:
     save-interval: "1"
     save-hf: "${training.config.checkpoint_dir}/hf/{rollout_id}"
     megatron-to-hf-mode: "bridge"
-    num-rollout: "${training.config.steps}"
-    # The grid of recipe.yaml: groups-per-step and rollouts-per-group.
-    rollout-batch-size: "2"
-    n-samples-per-prompt: "4"
-    global-batch-size: "8"
     actor-num-nodes: "1"
     actor-num-gpus-per-node: "${training.config.num_gpus}"
     num-gpus-per-node: "4"
@@ -83,25 +76,8 @@ training:
       - linear_proj
       - linear_fc1
       - linear_fc2
-    optimizer: "adam"
-    lr: "4e-5"
-    lr-decay-style: "constant"
-    override-opt-param-scheduler: true
-    weight-decay: "0"
-    adam-beta1: "0.9"
-    adam-beta2: "0.95"
-    adam-eps: "1e-8"
-    clip-grad: "0"
-    advantage-estimator: "grpo"
-    kl-coef: "0.1"
-    entropy-coef: "0"
-    rollout-temperature: "1"
-    rollout-max-response-len: "${training.config.max_tokens}"
-    rollout-max-context-len: "${training.config.seq_length}"
     train-env-vars: "{\"PYTORCH_CUDA_ALLOC_CONF\":\"max_split_size_mb:512\"}"
     log-probs-chunk-size: "1024"
-    attention-dropout: "0"
-    hidden-dropout: "0"
     accumulate-allreduce-grads-in-fp32: true
     attention-softmax-in-fp32: true
     attention-backend: "flash"

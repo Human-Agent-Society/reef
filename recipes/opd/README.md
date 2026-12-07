@@ -58,6 +58,8 @@ Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configu
   new artifact serves.
 - `recipe.samples.max-teacher-tokens`: the longest teacher sequence that trains (0, no limit, by
   default).
+- `recipe.config.job-parameters.options`: Slime's training hyperparameters of each job. `global-batch-size` is the
+  samples of one optimizer step (256 in the example).
 - `recipe.algorithm`: the options of the
   [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py). Each is the Slime flag
   `opd-<name>`. The defaults are the method's ([`OpdSettings`](slime/algorithm.py)). Another divergence changes the
@@ -68,8 +70,6 @@ Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configu
 Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
 
 - `teacher.model-path` and `teacher.num-gpus`: the teacher engine.
-- `training.options.global-batch-size`: the samples of one optimizer step. The example sets it from
-  `training.config.global_batch_size`.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the `teacher` section and the
 other keys.

@@ -219,7 +219,7 @@ def test_teacher_public_config_resolves_to_owned_dependency(tmp_path):
             "teacher": {"model-path": "/teacher", "num-gpus": 2, "port": 30123},
             "training": {
                 "backend": "slime",
-                "options": {"opd-teacher": "separate", "opd-top-k": 1, "global-batch-size": 1},
+                "options": {"opd-teacher": "separate", "opd-top-k": 1},
             },
         },
         None,

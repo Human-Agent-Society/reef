@@ -203,7 +203,8 @@ older key ``recipe.samples.max-artifact-lag``.
 
 On Slime, the driver of each job, the process that runs the job on the GPU workers, gives each option ``name`` to the
 workers as the flag ``--<algorithm>-<name>`` of
-the job's algorithm, here ``--sdft-divergence``. Reef also sets ``training.options.loss-type`` to that algorithm's.
+the job's algorithm, here ``--sdft-divergence``. Reef also sets Slime's ``loss-type`` to that algorithm's, unless the
+job's ``options`` set it.
 
 Set a flag in one place only. A job whose flag is both in ``recipe.algorithm`` and in the deployment file's
 ``training.options`` fails its check. The Tinker and `Spindle <../user-guide/production.rst#train-all-parameters-on-spindle>`__

@@ -30,10 +30,11 @@ component's latest checkpoint. A new training start from another snapshot
 into its workers.
 
 A job's parameters are ``SlimeJobParameters``. Every job trains the loss family
-of its objective, with the options of its algorithm that the job's parameters
-give, and the learning-rate schedule it selects. The driver of a job starts the
-workers with the arguments of that family and those options
-(``job_family_arguments``), so the workers of one driver train one family.
+of its objective, with its own training hyperparameters (``options``), the
+options of its algorithm that the job's parameters give, and the learning-rate
+schedule it selects. The driver of a job starts the workers with the
+deployment's arguments, those options and that family (``job_slime_arguments``),
+so the workers of one driver train one family.
 Before the component starts a driver, it refuses a job whose family and options
 cannot run with the deployment's arguments. The actor workers switch to the
 job's schedule when they receive the job's data.
@@ -51,7 +52,7 @@ import sys
 import time
 import uuid
 from abc import abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from statistics import fmean
@@ -109,6 +110,7 @@ from reef.train.slime_backend.reef_adapters.train_groups import (
 )
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     CheckpointStorage,
+    RetentionSettings,
     critic_checkpoint_due,
     latest_megatron_iteration,
 )
@@ -150,6 +152,10 @@ SERVING_LOG = "reef-serving.log"
 SLIME_NATIVE_FAMILY = "slime"
 #: The Slime option that starts no rollout engine, for a job that rolls nothing out.
 NO_ROLLOUT_ENGINES = "--rollout-num-gpus=0"
+#: The values that the Reef server's one parse of the deployment's Slime arguments gives the flags that Slime
+#: requires and each job's options set (``SLIME_JOB_OPTIONS``). No job trains with them: each job's own arguments,
+#: which its check and its driver parse, hold the job's values.
+STARTUP_JOB_ARGUMENTS = ("--rollout-batch-size=1", "--num-rollout=1")
 #: The teacher options that the deployment's teacher engine sets, by name without the family prefix.
 TEACHER_OPTIONS = frozenset({"teacher-url", "teacher-model-path", "teacher-timeout"})
 
@@ -197,9 +203,9 @@ class SlimeJobs(LocalJobComponent):
         ``parameters``."""
 
     @abstractmethod
-    def loss_family_args(self, family: SlimeAlgorithm, algorithm_options: Mapping[str, object]) -> SlimeArguments:
-        """The arguments of the workers that train a job of the loss family ``family`` with the job's
-        ``algorithm_options``.
+    def loss_family_args(self, family: SlimeAlgorithm, parameters: SlimeJobParameters) -> SlimeArguments:
+        """The arguments of the workers that train a job of the loss family ``family`` whose parameters are
+        ``parameters``: the job's ``options`` and ``algorithm_options`` with the deployment's arguments.
 
         ``ValueError``: the family or the options cannot run with the deployment's arguments.
         """
@@ -263,9 +269,10 @@ class SlimeJobs(LocalJobComponent):
         """Raise ``ValueError`` for a job that the workers cannot train.
 
         The job's start must be in this save root, its parameters must parse, and its objective must resolve to a
-        loss family. That family, with the job's ``algorithm_options``, must run with the deployment's arguments
-        (``loss_family_args``): for example, a family that needs the critic is refused when the deployment starts
-        no critic, and an option that ``training.options`` also sets is refused. A dataset job needs the ``slime``
+        loss family. That family, with the job's ``options`` and ``algorithm_options``, must run with the deployment's
+        arguments (``loss_family_args``): for example, a family that needs the critic is refused when the deployment
+        starts no critic, a job whose options miss a flag that Slime requires is refused, and an option that
+        ``training.options`` also sets is refused. A dataset job needs the ``slime``
         family, and a task job needs the conditions of ``check_task_jobs``.
         """
         if Path(job.start).parent != self.starts_root:
@@ -291,7 +298,7 @@ class SlimeJobs(LocalJobComponent):
                 raise ValueError("the tasks of one job need distinct names: each name groups its task's samples")
         elif parameters.harbor is not None:
             raise ValueError("the harbor parameter applies only to a job of tasks")
-        self.loss_family_args(family, parameters.algorithm_options)
+        self.loss_family_args(family, parameters)
         self.check_start(job, parameters)
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
@@ -315,7 +322,7 @@ class SlimeJobs(LocalJobComponent):
                 "a task job trains on Slime's own loop: Slime's options set its learning rate and optimizer steps, "
                 "so remove learning_rate_schedule and scheduling"
             )
-        check_task_job_options(self.loss_family_args(family, job_parameters.algorithm_options))
+        check_task_job_options(self.loss_family_args(family, job_parameters))
 
 
 class SlimeJobRunner(SlimeJobs):
@@ -416,10 +423,10 @@ class SlimeJobRunner(SlimeJobs):
         """The workers hold one checkpoint: a job continues the rollout that they loaded."""
         self.check_held_weights(SlimeStart.read(Path(job.start)).rollout_id, job.start)
 
-    def loss_family_args(self, family: SlimeAlgorithm, algorithm_options: Mapping[str, object]) -> SlimeArguments:
+    def loss_family_args(self, family: SlimeAlgorithm, parameters: SlimeJobParameters) -> SlimeArguments:
         """The workers' own arguments, for a job of their loss family; ``ValueError`` for another family.
 
-        The driver started the workers for its one job, with that job's ``algorithm_options``.
+        The driver started the workers for its one job, with that job's ``options`` and ``algorithm_options``.
         """
         if family.loss_family != self.algorithm.loss_family:
             raise ValueError(
@@ -874,7 +881,7 @@ class SlimeSettings:
     prefix: ``TEACHER_OPTIONS``, or empty without a teacher engine. A job's
     driver gives each option to the workers as the flag
     ``--<loss_family>-<name>`` of the job's family, with the job's own
-    ``algorithm_options`` (``job_family_arguments``).
+    ``algorithm_options`` (``job_slime_arguments``).
     ``execution`` holds the deployment's ``execution`` and ``executors``
     sections, which select the training workers' executor. ``ray_address``
     and ``namespace`` name the Ray cluster the workers run on.
@@ -908,12 +915,13 @@ class SlimeSettings:
 class SlimeTrainingComponent(SlimeJobs):
     """The Slime component that Reef calls: it runs each job in a driver process of its own.
 
-    ``settings`` are the deployment's Slime settings. Building the component
-    parses the Slime arguments once, without a loss family and without starting anything, so a
-    malformed option fails at deployment, and checks the checkpoint storage. ``check_job`` then refuses a job whose
-    loss family and algorithm options cannot run with those arguments (``loss_family_args``). It refuses to start
-    when the options as written state other facts than the parsed arguments (``SlimeFacts``): then a service that
-    reads the facts without the component would describe other snapshots than the workers save.
+    ``settings`` are the deployment's Slime arguments. Building the component parses them once, without a loss
+    family and without starting anything, so a malformed option fails at deployment, and checks the checkpoint
+    storage. In this parse, the flags that Slime requires and each job sets have stand-in values
+    (``STARTUP_JOB_ARGUMENTS``). ``check_job`` then refuses a job whose loss family and options cannot run with
+    the deployment's arguments (``loss_family_args``). It refuses to start when the options as written state other
+    facts than the parsed arguments (``SlimeFacts``): then a service that reads the facts without the component
+    would describe other snapshots than the workers save.
     ``run`` writes the settings to the job's ``driver.json`` and starts
     ``python -m reef.train.slime_backend.driver`` on the job's directory,
     with its output in ``driver.log``; the driver records the job's
@@ -926,11 +934,11 @@ class SlimeTrainingComponent(SlimeJobs):
     def __init__(self, settings: SlimeSettings) -> None:
         self.settings = settings
         args, retention = prepare_slime_arguments(
-            (*settings.arguments, NO_ROLLOUT_ENGINES), execution=settings.execution
+            (*STARTUP_JOB_ARGUMENTS, *settings.arguments, NO_ROLLOUT_ENGINES), execution=settings.execution
         )
         prepare_checkpoint_storage(args, retention)
-        #: The arguments of each loss family and algorithm options that a checked job named, by the family's name or
-        #: reference (``loss_family_reference``) and the options as canonical JSON.
+        #: The arguments of each loss family, options and algorithm options that a checked job named, by the family's
+        #: name or reference (``loss_family_reference``) and the two options as canonical JSON.
         self.family_args: dict[tuple[str, str], SlimeArguments] = {}
         # Imported here: the LoRA module loads Megatron's LoRA stack.
         from reef.train.slime_backend.reef_adapters.megatron.lora import megatron_lora_enabled
@@ -950,18 +958,22 @@ class SlimeTrainingComponent(SlimeJobs):
         rollout_id = continued_rollout_id(job, self.job_directory(job.job_id), Path(self.args.save))
         check_start_checkpoint(self.args, rollout_id, parameters.load_optimizer_state)
 
-    def loss_family_args(self, family: SlimeAlgorithm, algorithm_options: Mapping[str, object]) -> SlimeArguments:
-        """The arguments that a job's driver gives the workers of ``family`` with the job's ``algorithm_options``
-        (``job_family_arguments``).
+    def loss_family_args(self, family: SlimeAlgorithm, parameters: SlimeJobParameters) -> SlimeArguments:
+        """The arguments that a job's driver gives the workers of ``family``, for a job whose parameters are
+        ``parameters`` (``job_slime_arguments``), without rollout engines.
 
         ``ValueError``: the family or the options cannot run with the deployment's arguments. The result is kept for
         each family and options.
         """
-        key = (loss_family_reference(family), json.dumps(algorithm_options, sort_keys=True))
+        options = json.dumps([parameters.options, parameters.algorithm_options], sort_keys=True)
+        key = (loss_family_reference(family), options)
         family_args = self.family_args.get(key)
         if family_args is None:
+            settings = self.settings
             try:
-                family_args, _ = job_family_arguments(self.settings, self.args, family, algorithm_options)
+                family_args, _, _ = job_slime_arguments(
+                    replace(settings, arguments=(*settings.arguments, NO_ROLLOUT_ENGINES)), family, parameters
+                )
             except RuntimeError as exc:
                 raise ValueError(
                     f"the loss family {family.loss_family!r} of the job's objective cannot run with this "
@@ -1081,25 +1093,45 @@ def objective_loss_family(objective: str) -> SlimeAlgorithm:
         raise ValueError(f"Slime has no loss family {family!r} for the job's objective: {exc}") from exc
 
 
-def job_family_arguments(
-    settings: SlimeSettings, args: SlimeArguments, family: SlimeAlgorithm, algorithm_options: Mapping[str, object]
-) -> tuple[SlimeArguments, object | None]:
-    """The arguments of the workers that train a job of the loss family ``family`` with the job's
-    ``algorithm_options``, and the family's driver config.
+def job_arguments(settings: SlimeSettings, options: Mapping[str, object]) -> tuple[str, ...]:
+    """The deployment's Slime arguments, ``settings.arguments``, then the flags of a job's ``options``.
 
-    ``args`` are the result of ``prepare_slime_arguments`` for ``settings.arguments``, with or without the
-    family's own flags, which Slime does not read. Each option of ``algorithm_options`` and
-    ``settings.teacher_options`` becomes the flag ``--<loss_family>-<name>``, an underscore in its name a dash,
-    and ``loss_family_arguments`` applies the family to a copy of ``args`` with those flags. ``ValueError``: an
-    option name is no flag name, the deployment's arguments also set one of these flags, or, with a teacher
-    engine, the options or the deployment's arguments set a teacher option or the family's
-    ``teacher-checkpoint``. ``ValueError`` or ``RuntimeError``: the family cannot run with the arguments.
+    ``ValueError``: the deployment's arguments also set one of the options.
+    """
+    job_options = normalize_native_options(options)
+    both = sorted(job_options.keys() & written_flags(settings.arguments))
+    if both:
+        raise ValueError(
+            f"the job's options and training.options both set {', '.join(both)}; keep it in the job's options"
+        )
+    return (*settings.arguments, *native_arguments(job_options))
+
+
+def written_flags(arguments: Sequence[str]) -> set[str]:
+    """The flag names, without ``--``, that ``arguments`` set."""
+    return {argument[2:].partition("=")[0] for argument in arguments if argument.startswith("--")}
+
+
+def job_slime_arguments(
+    settings: SlimeSettings, family: SlimeAlgorithm, parameters: SlimeJobParameters
+) -> tuple[SlimeArguments, object | None, RetentionSettings]:
+    """The parsed arguments of the workers that train a job of the loss family ``family`` whose parameters are
+    ``parameters``, the family's driver config, and the checkpoint retention of the deployment's arguments.
+
+    The arguments are ``job_arguments`` of the job's ``options``, parsed by ``prepare_slime_arguments`` without the
+    family's own flags, which Slime does not read. Each option of the job's ``algorithm_options`` and of
+    ``settings.teacher_options`` becomes the flag ``--<loss_family>-<name>``, an underscore in its name a dash, and
+    ``loss_family_arguments`` applies the family to a copy of the parsed arguments with those flags. ``ValueError``:
+    an option name is no flag name, the deployment's arguments also set one of these flags or one of the job's
+    options, or, with a teacher engine, the options or the deployment's arguments set a teacher option or the
+    family's ``teacher-checkpoint``. ``ValueError`` or ``RuntimeError``: the family cannot run with the arguments.
     """
     name = family.loss_family
-    options = normalize_native_options(algorithm_options)
+    arguments = job_arguments(settings, parameters.options)
+    options = normalize_native_options(parameters.algorithm_options)
     flags = {f"{name}-{option}": value for option, value in options.items()}
     teacher_flags = {f"{name}-{option}": value for option, value in settings.teacher_options.items()}
-    written = {argument[2:].partition("=")[0] for argument in settings.arguments if argument.startswith("--")}
+    written = written_flags(arguments)
     if teacher_flags and written & {*teacher_flags, f"{name}-teacher-checkpoint"}:
         raise ValueError(
             "the teacher section sets the teacher URL, model path and timeout and replaces the teacher "
@@ -1116,8 +1148,13 @@ def job_family_arguments(
             f"the job's algorithm_options (recipe.algorithm) and training.options both set {', '.join(both)}; "
             "keep it in recipe.algorithm"
         )
-    arguments = [*settings.arguments, *native_arguments({**flags, **teacher_flags})]
-    return loss_family_arguments(args, family, arguments)
+    family_arguments = [*arguments, *native_arguments({**flags, **teacher_flags})]
+    # The family's own flags never reach Slime's parser, which does not know them. The family reads its options
+    # from all of them, the teacher engine's included.
+    _, slime_arguments = family.parse_driver_options(family_arguments)
+    args, retention = prepare_slime_arguments(slime_arguments, execution=settings.execution)
+    family_args, family_config = loss_family_arguments(args, family, family_arguments)
+    return family_args, family_config, retention
 
 
 def start_slime_runner(
@@ -1126,9 +1163,9 @@ def start_slime_runner(
     """Prepare the arguments, place the job, start its workers (and engines) and return the runner.
 
     The workers train the loss family of the job's objective (``objective_loss_family``), with the arguments of
-    that family and the job's ``algorithm_options`` (``job_family_arguments``). They load the checkpoint that
-    ``job``, whose directory is ``directory``, continues (``continued_rollout_id``), with its optimizer state as
-    the job's ``load_optimizer_state`` decides.
+    that family and the job's ``options`` and ``algorithm_options`` (``job_slime_arguments``). They load the
+    checkpoint that ``job``, whose directory is ``directory``, continues (``continued_rollout_id``), with its
+    optimizer state as the job's ``load_optimizer_state`` decides.
 
     With ``serving``, and arguments that give the rollout engines GPUs, the driver creates or attaches to the
     component's Slime serving session (``SlimeRolloutGroup``), which holds the GPUs and the engines across jobs,
@@ -1138,10 +1175,7 @@ def start_slime_runner(
     """
     parameters = SlimeJobParameters.from_parameters(job.parameters)
     family = objective_loss_family(parameters.objective)
-    # The family's own flags in training.options never reach Slime's parser, which does not know them.
-    _, slime_arguments = family.parse_driver_options(settings.arguments)
-    deployment_args, retention = prepare_slime_arguments(slime_arguments, execution=settings.execution)
-    args, loss_family_config = job_family_arguments(settings, deployment_args, family, parameters.algorithm_options)
+    args, loss_family_config, retention = job_slime_arguments(settings, family, parameters)
     storage = prepare_checkpoint_storage(args, retention)
     load_start_checkpoint(
         args, continued_rollout_id(job, directory, storage.megatron_root), parameters.load_optimizer_state

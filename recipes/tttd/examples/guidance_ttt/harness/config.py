@@ -78,12 +78,15 @@ class RunConfig:
         config_path = Path(os.environ.get("GUIDANCE_CONFIG", EXAMPLE_DIR / "serve.yaml")).resolve()
         stack = yaml.safe_load(config_path.read_text())
         recipe_path = Path(os.environ.get("GUIDANCE_RECIPE", EXAMPLE_DIR / "recipe.yaml")).resolve()
-        grid = yaml.safe_load(recipe_path.read_text())["recipe"]["samples"]
+        recipe = yaml.safe_load(recipe_path.read_text())["recipe"]
+        grid = recipe["samples"]
+        # Slime's training hyperparameters of each job: the step count and the completion limit.
+        options = recipe["config"]["job-parameters"]["options"]
         training = stack["training"]["config"]
         groups, rollouts = int(grid["groups-per-step"]), int(grid["rollouts-per-group"])
         if groups < 1 or rollouts < 2:
             raise ValueError("Guidance-TTT needs at least one group and two rollouts per group")
-        if int(stack["training"]["options"]["global-batch-size"]) != groups * rollouts:
+        if int(options["global-batch-size"]) != groups * rollouts:
             raise ValueError("global-batch-size must equal groups_per_step * rollouts_per_group")
         workers = int(os.environ.get("GUIDANCE_MAX_WORKERS", "8"))
         executor = os.environ.get("GUIDANCE_EXECUTOR", "local")
@@ -112,8 +115,8 @@ class RunConfig:
             verifier_timeout_s=float(os.environ.get("GUIDANCE_VERIFIER_TIMEOUT", default_timeout)),
             groups=groups,
             rollouts=rollouts,
-            steps=int(training["steps"]),
-            max_tokens=int(training["max_tokens"]),
+            steps=int(options["num-rollout"]),
+            max_tokens=int(options["rollout-max-response-len"]),
             sequence_length=int(training["seq_length"]),
             lora_rank=int(training["lora_rank"]),
             tensor_parallel_size=int(training["tensor_parallel_size"]),

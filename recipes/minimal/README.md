@@ -56,13 +56,15 @@ Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configu
 
 - `recipe.samples.min-score`: the lowest score of a run that trains (1.0).
 - `recipe.jobs.job-samples`: the runs of one job (4 in the example).
+- `recipe.config.job-parameters.options`: on Slime, the training hyperparameters of each job, such as
+  `global-batch-size` and `lr`. Keep `global-batch-size` equal to `job-samples`.
 
 Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
 
 - `training.backend`: `slime` or `tinker`, one in each example directory.
-- `training.options`: the backend's options. On Slime, the batch size equals `job-samples`: edit
-  `training.config.global_batch_size`, which `training.options.global-batch-size` reads. On Tinker, they
-  include `batch-size` and `learning-rate` (see [Train with Tinker](../../docs/user-guide/production.rst#train-with-tinker)).
+- `training.options`: the backend's options. On Slime, they set the GPUs, the parallelism and the model flags;
+  `reef serve` refuses the training hyperparameters here. On Tinker, they include `batch-size` and
+  `learning-rate` (see [Train with Tinker](../../docs/user-guide/production.rst#train-with-tinker)).
 
 ## Results
 

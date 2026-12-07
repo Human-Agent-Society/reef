@@ -94,13 +94,18 @@ The deployment file names the model, the training backend and the storage. These
    storage:
      artifact-repository: ${REEF_MINIMAL_STATE_DIR:?}/artifacts.git
 
-The recipe file names the recipe class and two of its settings. This is the whole file:
+The recipe file names the recipe class and its settings. This is the file, with one of Slime's training
+hyperparameters:
 
 .. code:: yaml
 
    # recipe.yaml: how the scenario learns
    recipe:
      implementation: recipes.minimal.recipe:MinimalRecipe
+     config:
+       job-parameters:
+         options:
+           global-batch-size: 4  # one optimizer step of four samples
      samples:
        min-score: 1.0  # a run trains when your check scores it 1 or more
      jobs:

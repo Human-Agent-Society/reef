@@ -74,7 +74,6 @@ training:
       max_storage_fraction: 0.80
       min_free_space_fraction: 0.10
       policy: latest
-    global_batch_size: 16
   # Model sizes are derived from HF metadata; tokenizer padding and model-family
   # flags are explicit here. The loss family supplies its hook paths.
   options:
@@ -87,9 +86,6 @@ training:
     save: "${training.config.checkpoint_dir}/megatron"
     save-interval: "1"
     save-hf: "${training.config.checkpoint_dir}/hf/{rollout_id}"
-    num-rollout: "100000000"
-    rollout-batch-size: "${training.config.global_batch_size}"
-    global-batch-size: "${training.config.global_batch_size}"
     micro-batch-size: "1"
     actor-num-nodes: "1"
     actor-num-gpus-per-node: "4"
@@ -97,8 +93,6 @@ training:
     tensor-model-parallel-size: "4"
     pipeline-model-parallel-size: "1"
     seq-length: "65536"
-    rollout-max-response-len: "8192"
-    rollout-max-context-len: "65536"
     rotary-base: "5000000"
     recompute-granularity: "full"
     recompute-method: "uniform"
@@ -108,23 +102,9 @@ training:
     sequence-parallel: true
     use-dynamic-batch-size: true
     max-tokens-per-gpu: "65536"
-    attention-dropout: "0.0"
-    hidden-dropout: "0.0"
     attention-softmax-in-fp32: true
     accumulate-allreduce-grads-in-fp32: true
     attention-backend: "flash"
-    optimizer: "adam"
-    lr: "1e-5"
-    lr-decay-style: "constant"
-    weight-decay: "0.1"
-    adam-beta1: "0.9"
-    adam-beta2: "0.98"
-    eps-clip: "0.2"
-    eps-clip-high: "0.28"
-    entropy-coef: "0.0"
-    n-samples-per-prompt: "1"
-    num-steps-per-rollout: "1"
-    rollout-temperature: "0.6"
     padded-vocab-size: "151936"
     position-embedding-type: "rope"
     swiglu: true

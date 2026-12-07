@@ -31,8 +31,8 @@ training:
   timeout-s: 7200
   config:
     num_gpus: 2
-    # The step count and completion limit. harness/harbor_agent.py reads these
-    # same keys, so the harness and the stack cannot disagree about the run.
+    # The step count and completion limit that harness/harbor_agent.py reads. Keep steps equal to num-rollout
+    # in recipe.yaml.
     steps: 1
     max_new_tokens: 26000
     checkpoint_dir: ${TTTD_STATE_DIR}/checkpoints
@@ -52,11 +52,6 @@ training:
     reef-checkpoint-min-free-space-fraction: "${training.config.checkpoint_retention.min_free_space_fraction}"
     reef-checkpoint-policy: "${training.config.checkpoint_retention.policy}"
     megatron-to-hf-mode: "bridge"
-    num-rollout: "${training.config.steps}"
-    # The grid of recipe.yaml: groups-per-step and rollouts-per-group.
-    rollout-batch-size: "8"
-    n-samples-per-prompt: "64"
-    global-batch-size: "512"
     actor-num-nodes: "1"
     actor-num-gpus-per-node: "${training.config.num_gpus}"
     num-gpus-per-node: "4"
@@ -87,24 +82,8 @@ training:
       - linear_proj
       - linear_fc1
       - linear_fc2
-    optimizer: "adam"
-    lr: "4e-5"
-    lr-decay-style: "constant"
-    override-opt-param-scheduler: true
-    weight-decay: "0"
-    adam-beta1: "0.9"
-    adam-beta2: "0.95"
-    adam-eps: "1e-8"
-    clip-grad: "0"
-    kl-coef: "0.1"
-    entropy-coef: "0"
-    rollout-temperature: "1"
-    rollout-max-response-len: "30000"
-    rollout-max-context-len: "30000"
     train-env-vars: "{\"PYTORCH_CUDA_ALLOC_CONF\":\"max_split_size_mb:512\"}"
     log-probs-chunk-size: "${TTTD_LOG_PROBS_CHUNK_SIZE}"
-    attention-dropout: "0"
-    hidden-dropout: "0"
     accumulate-allreduce-grads-in-fp32: true
     attention-softmax-in-fp32: true
     attention-backend: "flash"

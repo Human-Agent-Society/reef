@@ -279,7 +279,7 @@ are in three layers. Most algorithms write only the first:
    * - Data shaping
      - ``allows_slime_advantage_computation``
      - Whether the job keeps Slime's own advantage pass. The default is ``False``: Reef gives the advantages, and
-       refuses a deployment without ``training.options.disable-compute-advantages-and-returns``. Set it to ``True``
+       refuses a job without ``disable-compute-advantages-and-returns`` in its ``options``. Set it to ``True``
        for an algorithm with ``token_advantages``.
    * - Data shaping
      - ``advantages``, ``shape_sample_row``, ``build_rollout_data``, ``rollout_data_keys``,
@@ -384,7 +384,7 @@ Rules
 - On Slime, name the algorithm's own flags ``--<name>-<option>``. Set each flag in one file only: the recipe file
   (``recipe.algorithm``) or the deployment file (``training.options``). The training service refuses a job whose
   ``algorithm_options`` set a flag that ``training.options`` also sets.
-- A ``loss-type`` in ``training.options`` must agree with the algorithm's ``loss_type``, or the training service
+- A ``loss-type`` in the job's ``options`` must agree with the algorithm's ``loss_type``, or the training service
   refuses the algorithm's jobs.
 - The jobs of one deployment can name different algorithms, one for each scenario's recipe. On Slime, each job's
   driver starts the workers with the job's algorithm and ``algorithm_options``. The training service refuses a job

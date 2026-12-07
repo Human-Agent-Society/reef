@@ -29,6 +29,7 @@ from reef.train.slime_backend.component import (
     DRIVER_RESULT_FILE,
     NO_ROLLOUT_ENGINES,
     SERVING_LOG,
+    STARTUP_JOB_ARGUMENTS,
     SlimeSettings,
     SlimeStart,
     SlimeTrainingComponent,
@@ -38,7 +39,7 @@ from reef.train.slime_backend.launch import slime_arguments
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 
 SETTINGS = SlimeSettings(
-    arguments=("--lr=1e-06", "--hf-checkpoint=/models/test"),
+    arguments=("--seq-length=4096", "--hf-checkpoint=/models/test"),
     execution={"execution": {"training": "ray"}},
     ray_address="ray://head:10001",
     namespace="test",
@@ -114,8 +115,9 @@ def test_the_component_parses_the_arguments_at_deployment_and_starts_nothing(tmp
     component = Component(SETTINGS)
     component.start_jobs()
     try:
-        # One parse, as a job that starts no rollout engines; a malformed option fails here.
-        assert parsed == [(*SETTINGS.arguments, NO_ROLLOUT_ENGINES)]
+        # One parse, as a job that starts no rollout engines, with stand-ins for the flags that each job sets; a
+        # malformed option fails here.
+        assert parsed == [(*STARTUP_JOB_ARGUMENTS, *SETTINGS.arguments, NO_ROLLOUT_ENGINES)]
     finally:
         component.close()
 

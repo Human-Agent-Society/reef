@@ -50,7 +50,8 @@ packing tasks need a longer context (`32768`) on the same GPUs, so they get a sm
 
 The step grid has one source: `groups-per-step` and `rollouts-per-group` under `recipe.samples` in `recipe.yaml`.
 `harness/harbor_agent.py` reads them as `GROUPS_PER_STEP` and `ROLLOUTS_PER_GROUP`, so the harness sends exactly
-the coordinates that Reef waits for. Slime's `--global-batch-size` in `serve.yaml` must equal their product.
+the coordinates that Reef waits for. Slime's `global-batch-size` must equal their product. It is under
+`recipe.config.job-parameters.options` in `recipe.yaml`.
 
 A one-step plumbing smoke sets the grid to 2 x 3, and `enable_thinking: false` in the stack's `training.config`, so
 that a short completion is not spent in the reasoning channel before it writes a program. Give the training

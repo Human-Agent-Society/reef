@@ -313,18 +313,18 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     runtime = SlimeDeployment().component_config(asdict(settings))
     # The example's jobs name the recipe's default objective, with the deployment's job_parameters over it.
     default_parameters = weight_type.configured_parameters(config["reef"].get("job_parameters"), "slime")
-    objective = next(
-        default_parameters[kind]["objective"]
-        for kind in ("trajectory", "task")
-        if default_parameters.get(kind, {}).get("objective")
+    parameters = next(
+        default_parameters[kind] for kind in ("trajectory", "task") if default_parameters.get(kind, {}).get("objective")
     )
+    objective = parameters["objective"]
     algorithm = resolve_objective(objective)
     loss_family = algorithm.loss_family
-    # As a job's driver does (job_family_arguments): the family's loss type, and as its flags the algorithm's
-    # options, which the recipe puts in each job's parameters, and the teacher's. The teacher's address reaches the
+    # As a job's driver does (job_slime_arguments): the deployment's arguments, then the job's training
+    # hyperparameters (its options), the family's loss type, and as its flags the algorithm's options, which the
+    # recipe puts in each job's parameters, and the teacher's. The teacher's address reaches the
     # Reef server as an environment variable once its service is up.
     environ = {TEACHER_URL_ENV: "http://127.0.0.1:30010"}
-    arguments = slime_arguments(runtime["settings"])
+    arguments = [*slime_arguments(runtime["settings"]), *native_arguments(parameters.get("options", {}))]
     algorithm_options = job_algorithm_options(recipe_settings_from_mapping(config).algorithm_options)
     options = {**algorithm_options, **teacher_options(runtime["settings"], environ)}
     flags = native_arguments({f"{loss_family}-{name}": value for name, value in options.items()})

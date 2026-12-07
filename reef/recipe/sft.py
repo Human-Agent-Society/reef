@@ -57,12 +57,13 @@ class SFTRecipe(WeightTrainingRecipe):
     request's ``parameters`` name its objective and its rollouts in the
     backend's own shape, such as an RL step after SFT.
 
-    Configure the optimizer in ``training.options``.
+    Configure the optimizer and ``global-batch-size`` in the Slime job's ``options``
+    (``recipe.config.job_parameters.options``).
     """
 
     name: str = "sft"
     refused_sections: ClassVar[Mapping[str, str]] = {
-        "optimization": "SFT has no objective options; configure the optimizer with training.options"
+        "optimization": "SFT has no objective options; configure the optimizer in recipe.config.job-parameters.options"
     }
 
     # control: what a report holds. The demonstration is the report's teacher_context; its references name the

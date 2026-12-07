@@ -163,9 +163,8 @@ def test_example_pipeline_section_builds_the_sao_stages(example: str) -> None:
     deployment = example_sections(EXAMPLES / example)
     recipe = load_recipe(SAORecipe, {"pipeline": stage_config_in_pipeline(deployment)["pipeline"]}, {})
     # One job is one optimizer step: the recipe file's job-samples is Slime's global batch size.
-    global_batch_size = deployment["training"]["config"]["global_batch_size"]
-    assert deployment["training"]["options"]["global-batch-size"] == "${training.config.global_batch_size}"
-    assert deployment["recipe"]["jobs"]["job-samples"] == global_batch_size
+    global_batch_size = deployment["recipe"]["jobs"]["job-samples"]
+    assert int(deployment["recipe"]["config"]["job-parameters"]["options"]["global-batch-size"]) == global_batch_size
 
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
     assert pipeline.jobs.job_samples == global_batch_size

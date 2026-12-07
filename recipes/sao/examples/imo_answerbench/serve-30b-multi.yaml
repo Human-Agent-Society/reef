@@ -40,7 +40,6 @@ training:
   timeout-s: 14400
   config:
     checkpoint_dir: ${SAO_CKPT_DIR}
-    global_batch_size: ${SAO_BATCH}
   options:
     megatron-to-hf-mode: "bridge"
     load: "${training.config.checkpoint_dir}/megatron"
@@ -50,9 +49,6 @@ training:
     # the SGLang scheduler watchdog (300 s) kill the engines.
     save-interval: "100000"
     save-hf: "${training.config.checkpoint_dir}/hf/{rollout_id}"
-    num-rollout: "100000000"
-    rollout-batch-size: "${training.config.global_batch_size}"
-    global-batch-size: "${training.config.global_batch_size}"
     micro-batch-size: "1"
     # Qwen3-30B-A3B architecture flags Reef does not derive from the HF config.
     padded-vocab-size: "151936"
@@ -81,14 +77,6 @@ training:
     recompute-num-layers: "1"
     # Paper generation window (61,440 of a 65,536 sequence).
     seq-length: "28672"
-    rollout-max-response-len: "24576"
-    # Checkpoints hold the weights only: with the optimizer state, each job
-    # would write about 4 times as much to the shared storage below. The cost:
-    # each job's new driver rebuilds the actor's fp32 master weights from the
-    # saved bf16 weights and starts Adam again. One 1e-6 step does not change
-    # a bf16 weight larger than about 5e-4, so while each job is one step,
-    # those actor weights do not move.
-    optimizer: "adam"
     no-save-optim: true
     use-dynamic-batch-size: true
     max-tokens-per-gpu: "32768"
@@ -97,22 +85,11 @@ training:
     # the README runs kept SAO_CKPT_DIR on shared storage; keep its footprint
     # bounded by pruning old exports.
     reef-checkpoint-max-storage: "1500GB"
-    lr: "1e-6"
-    lr-decay-style: "constant"
     use-critic: true
-    eps-clip: "0.3"
-    eps-clip-high: "5.0"
-    critic-steps-per-actor: "2"
-    critic-lr: "5e-6"
     # The critic is never saved, so each job's new driver starts the critic
     # again from --load (the actor's latest checkpoint) instead of the critic
     # that the last job trained.
     critic-save-interval: "100000"
-    num-critic-only-steps: "10"
-    gamma: "1.0"
-    lambd: "1.0"
-    entropy-coef: "0.0"
-    n-samples-per-prompt: "1"
 storage:
   # Every update publishes a full copy of the model (tens of GB); keep the
   # artifact repository and caches beside the checkpoints on local disk.
