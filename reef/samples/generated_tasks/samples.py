@@ -71,8 +71,8 @@ from reef.samples.generated_tasks.training import (
     SingleUseTraining,
     TaskTraining,
     published_train_tasks,
+    readable_task_item,
     sample_name,
-    task_item,
     task_items,
 )
 from reef.samples.generator.client import Generator, HttpGenerator
@@ -711,7 +711,9 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
                     self.unfinished.add(published.name)
                 # A stop can fall between the generation's end and the pipeline storing its tasks.
                 if published.name not in stored:
-                    self.made.append(task_item(store, generation, published))
+                    sample = readable_task_item(store, self.scenario, generation, published)
+                    if sample is not None:
+                        self.made.append(sample)
             self.made.extend(self.task_training.start_samples(stored, frozenset(saved)))
         # A trained task without a result waits for the end of its task job (job_ended).
         # Results that a stop kept from the generator go out now, even when no other job is due.

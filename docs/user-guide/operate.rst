@@ -283,8 +283,10 @@ A report does not train
 - **No recipe:** the scenario trains nothing. `Mount a recipe <#mount-or-replace-a-recipe>`__.
 - **The scenario does not load after a change of the deployment file:** its recipe no longer fits.
   `Mount a recipe <#mount-or-replace-a-recipe>`__ that fits; the mount loads the scenario again.
-- **No job:** check ``job_data_ready`` and ``pipeline`` in the status: a job starts when ``ready_samples``
-  reaches ``job_samples``. Consumed or stale samples do not train again.
+- **No job:** check ``training_mode`` in the status first. In ``manual`` no automatic job starts and
+  ``ready_samples`` is 0, however many samples wait: only a training request starts a job. In ``auto``, check
+  ``job_data_ready`` and ``pipeline``: a job starts when ``ready_samples`` reaches ``job_samples``. Consumed or stale
+  samples do not train again.
 - **400:** the body names the failed check. **409:** send the same content again, or use another
   ``agent_record_id``.
 - **Failed job:** read its traceback, and check the recipe's loss flags.

@@ -606,7 +606,10 @@ class TrainingPipeline:
     def auto_entries(self) -> tuple[tuple[StoredSample, Sample], ...]:
         """The samples that the next automatic job takes, as the recipe chooses them (``ClassicRecipe.automatic_entries``),
         in store order, each with the sample that it trains: an upload rendered by the samples class, else the stored
-        sample. It reads no sample from the store and asks the recipe for no job."""
+        sample. It reads no sample from the store and asks the recipe for no job. ``manual`` starts no automatic job,
+        so it has none: the pipeline holds no sample (``read_store``)."""
+        if self.training_mode != "auto":
+            return ()
         self.queries.forget()
         return tuple(self.held[summary.sample_id] for summary in self.recipe.automatic_entries(self.queries))
 
