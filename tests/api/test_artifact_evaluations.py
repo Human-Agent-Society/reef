@@ -3751,6 +3751,7 @@ def test_a_scenario_activation_overrides_the_deployment_rule_and_applies_again_a
                 "served": {"weights": {active: 100}},
                 "samples_config": {},
                 "recipe": None,
+                "model": None,
                 "job_parameters": {"trajectory": {}, "task": {}},
             }
             rule = {"module": "always", "config": {"review_kinds": ["skill"]}}
