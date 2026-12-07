@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from reef.core.errors import DeployConfigError
-from reef.deploy.scenario_cli import main, recipe_object
+from reef.deploy.scenario_cli import main, read_recipe_file, recipe_object
 
 
 def write(path: Path, text: str) -> Path:
@@ -89,6 +89,25 @@ def test_mount_sends_the_recipe_object_with_the_service_token(
         ({"name": "math", "recipe": {"implementation": "reef.control.recipe.sft:SFTRecipe"}}, "Bearer secret")
     ]
     assert json.loads(capsys.readouterr().out)["scenario"] == "math"
+
+
+def test_mount_sends_the_model_of_the_recipe_file_or_of_the_option(tmp_path: Path, reef: str) -> None:
+    Reef.status = 201
+    path = write(
+        tmp_path / "recipe.yaml",
+        "model: ' code-student '\nrecipe: {implementation: reef.control.recipe.sft:SFTRecipe}\n",
+    )
+    assert read_recipe_file(path).model == "code-student"
+    # The model is the scenario's, not the recipe's: the recipe object holds no model.
+    assert recipe_object(path) == {"implementation": "reef.control.recipe.sft:SFTRecipe"}
+    main(["mount", "math", str(path), "--url", reef, "--token", "secret"])
+    main(["mount", "code", str(path), "--url", reef, "--token", "secret", "--model", "code-teacher"])
+    assert [(body["name"], body["model"]) for body, _ in Reef.received] == [
+        ("math", "code-student"),
+        ("code", "code-teacher"),
+    ]
+    with pytest.raises(DeployConfigError, match="model is a non-empty string"):
+        read_recipe_file(write(tmp_path / "bad.yaml", "model: {name: m}\nrecipe: {implementation: r}\n"))
 
 
 def test_mount_raises_reef_s_refusal(tmp_path: Path, reef: str) -> None:

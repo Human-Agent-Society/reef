@@ -110,9 +110,10 @@ creates the scenario when it does not exist (`Mount a recipe on a scenario
        file <configuration-recipe.rst>`__). The command expands its ``${VAR}`` references from the environment.
      - Required
    * - ``--model MODEL``
-     - The model that a new scenario serves, such as a provider's model name. An existing scenario must serve it
-       already. A deployment that trains weights takes no model.
-     - The deployment's model
+     - The model that a new scenario serves, such as a provider's model name, in place of the recipe file's
+       ``model`` (`The model <configuration-recipe.rst#the-model>`__). An existing scenario must serve it already. A
+       deployment that trains weights takes no model.
+     - The recipe file's ``model``, else the deployment's
    * - ``--url URL``
      - The Reef server. The command does not read ``REEF_URL``: pass ``--url "$REEF_URL"`` for another server.
      - ``http://127.0.0.1:8900``

@@ -33,6 +33,8 @@ A recipe file has these sections:
   <#the-activation-section>`__).
 - ``pipeline`` (optional): the classes that replace the recipe's samples class or jobs class (`The pipeline section
   <#the-pipeline-section>`__).
+- ``model`` (optional): the model that the scenario serves, such as a provider's model name (`The model
+  <#the-model>`__).
 
 The deployment file, which ``reef serve`` reads, holds no recipe (`The deployment file <configuration.rst>`__).
 
@@ -56,8 +58,26 @@ on it with ``reef scenario mount`` (`Reef CLI <cli.rst#reef-scenario-mount>`__):
    reef scenario mount my-scenario recipe.yaml
 
 The command reads ``recipe.yaml`` and expands its ``${VAR}`` references from the environment. It sends the sections
-as one recipe object to `POST /reef/scenarios <http-api-scenarios.rst#post-reef-scenarios>`__ with the service
-token. Reef creates the scenario when it does not exist.
+as one recipe object, and the ``model``, to `POST /reef/scenarios <http-api-scenarios.rst#post-reef-scenarios>`__
+with the service token. Reef creates the scenario when it does not exist.
+
+The model
+---------
+
+``model`` names the model that the scenario serves:
+
+.. code:: yaml
+
+   model: code-student
+   recipe:
+     implementation: recipes.minimal.recipe:MinimalRecipe
+
+- A new scenario serves this model. Reef sends each of the scenario's requests to the provider under this name.
+- The deployment file keeps the provider's address and key, ``inference.upstream-url`` and its key. A scenario without
+  a ``model`` serves the deployment's model.
+- A scenario's model is set when it is created: a recipe file with another model fails on an existing scenario
+  (409). Mounting another recipe keeps the scenario's model, so its artifacts stay of one model.
+- ``reef scenario mount --model`` names the model in place of the file's.
 
 Send the recipe object over HTTP
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
