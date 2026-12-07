@@ -1,4 +1,5 @@
 # The minimal recipe on Tinker: LoRA training on the Tinker service, no local GPU. See recipes/minimal/README.md.
+# The deployment names no model: recipe.yaml names the model of the scenario.
 # Start it, then mount the recipe file beside it on the client's scenario:
 #   reef serve -c recipes/minimal/examples/tinker/serve.yaml
 #   reef scenario mount demo recipes/minimal/examples/tinker/recipe.yaml
@@ -6,10 +7,8 @@ reef:
   host: 127.0.0.1
   port: 8900
   token: ${REEF_TOKEN:?}
-  # Tinker saves the first checkpoint and fetches the tokenizer before /healthz answers.
+  # Tinker answers /healthz once its training component starts.
   ready-timeout: 600
-inference:
-  model-path: Qwen/Qwen3-8B
 training:
   backend: tinker
   options:

@@ -36,7 +36,6 @@ from reef.core.trajectory.rendering import needs_rendering, rendered_job_data
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
 from reef.integration.tinker.checkpoint import MANIFEST
-from reef.integration.tinker.sampling import TinkerSampler
 from reef.storage.data.job_data import JobDataKind
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import SavedCheckpoint, TrainingJob
@@ -44,7 +43,7 @@ from reef.train.learning_rate import learning_rate_metrics, resolve_learning_rat
 from reef.train.local_jobs import LocalJobComponent
 from reef.train.task_rollouts import RolloutSettings, RolloutTokens, TaskJobRollouts, run_train_tasks, task_name
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
-from reef.train.tinker_backend.client import TinkerClient
+from reef.train.tinker_backend.client import TinkerModelClients
 from reef.train.tinker_backend.facts import TinkerFacts, TinkerServiceFacts
 from reef.train.tinker_backend.objectives import resolve_objective
 from reef.train.tinker_backend.parameters import TinkerJobParameters, rollout_settings
@@ -71,7 +70,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
 
     A job's data is trajectories, which it trains as they are, or Harbor
     tasks (``TaskSample``), a task job. A task job needs the ``rollout``
-    parameter (``RolloutSettings``) and a ``sampler``: before it trains, the
+    parameter (``RolloutSettings``) and samplers (``TinkerModelClients.samples``): before it trains, the
     component runs the tasks' rollouts on the sampler of the job's start
     (``reef.train.task_rollouts``) and trains the samples of their
     groups. The tasks of a job have distinct names (``task_name``), each of
@@ -96,11 +95,13 @@ class TinkerJobComponent(LocalJobComponent, ABC):
     Only the training service builds the component, so only it reads and writes ``config.state_dir``, and the
     process that runs the jobs holds its lock (``start_jobs``). No other service reads the directory: the
     training worker stores each checkpoint in the artifact store.
-    ``config.state_dir`` holds ``base/`` (the base start), ``imported/<digest>/`` (starts taken from
+    ``config.state_dir`` holds ``base/`` (the base start of the deployment's model), ``models/<digest>/`` (the base
+    start of each other model that a scenario names), ``imported/<digest>/`` (starts taken from
     snapshots) and ``jobs/`` (see ``LocalJobComponent``). ``base/`` holds the files of the backend's default start
     (``facts.default_start()``), which ``base_start`` writes without a call to the service: a job from it starts a
-    new model of the base model (``FreshStart``). The constructor writes nothing. A saved checkpoint is
-    ``jobs/<job_id>/<step>/``, which holds its manifest alone. A checkpoint
+    new model of the base model (``FreshStart``). ``models/<digest>/`` holds the files of another model's start
+    (``facts.model_start``), which ``model_base_start`` writes in the same way. The constructor writes nothing. A
+    saved checkpoint is ``jobs/<job_id>/<step>/``, which holds its manifest alone. A checkpoint
     directory is both the start of a later job and the snapshot Reef publishes.
     The weights stay on the service. A subclass decides the parameterization:
     which checkpoints it trains (``facts.validated``), which directories start a new model (``start_at``), what a
@@ -109,26 +110,25 @@ class TinkerJobComponent(LocalJobComponent, ABC):
 
     ``facts`` are the backend's facts of the same model and settings (``TinkerServiceFacts``):
     the name, the artifact format, the sharing of scenarios and jobs, the parameters schema and ``validated`` are
-    its answers.
+    its answers. ``clients`` train and sample each job's model: the base model of the job's start.
     """
 
     def __init__(
         self,
-        base_model: str,
+        base_model: str | None,
         config: TinkerServiceSettings,
-        client: TinkerClient,
+        clients: TinkerModelClients,
         *,
         facts: TinkerServiceFacts,
-        sampler: TinkerSampler | None = None,
         score_centering: ScoreCentering | None = None,
     ) -> None:
         self.facts = facts
+        #: The deployment's model, or None when the deployment names none.
         self._model = base_model
         #: The score centering of this component's policy-gradient jobs, or None for none.
         self.score_centering = score_centering
         self._config = config
-        self._client = client
-        self._sampler = sampler
+        self.clients = clients
         self._root = Path(config.state_dir).expanduser().resolve()
         self._root.mkdir(parents=True, exist_ok=True)
         #: The lock of ``state_dir``, which the process that runs the jobs holds (``start_jobs``); None until then.
@@ -153,7 +153,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         super().start_jobs()
 
     def validated(self, checkpoint: TinkerCheckpoint) -> TinkerCheckpoint:
-        """``checkpoint`` when this component trains it: of its model, service and parameterization; else ``ValueError``."""
+        """``checkpoint`` when this component trains it (``facts.validated``); else ``ValueError``."""
         return self.facts.validated(checkpoint)
 
     def start_at(self, directory: Path) -> TinkerCheckpoint | FreshStart:
@@ -192,7 +192,8 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         manifest = names.get("manifest")
         if not isinstance(manifest, Mapping):
             raise ValueError("the check of a Tinker artifact names its manifest")
-        self._client.check_remote(self.validated(TinkerCheckpoint.from_dict(manifest)))
+        checkpoint = self.validated(TinkerCheckpoint.from_dict(manifest))
+        self.clients.client(checkpoint.base_model).check_remote(checkpoint)
 
     def import_manifest(self, artifact_dir: Path) -> str:
         """Take the manifest in ``artifact_dir`` as a start: copy it into ``imported/<digest>/``; return that directory."""
@@ -229,11 +230,31 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         """``base/``, after it holds the files of the default start of this configuration (``facts.default_start()``).
 
         The property writes each file that is absent or that another configuration wrote, and calls no service.
-        ``start_at`` of the directory is ``FreshStart``. It keeps the other files of ``base/``.
+        ``start_at`` of the directory is ``FreshStart``. It keeps the other files of ``base/``. ``ValueError`` when
+        the deployment names no model.
         """
+        return self.write_base(self._base, self.facts.default_start().files)
+
+    def base_dir(self, model: str) -> Path:
+        """The directory of the base start of ``model``: ``base/`` for the deployment's model, else
+        ``models/<the SHA-256 of model>/``."""
+        if model == self._model:
+            return self._base
+        return self._root / "models" / hashlib.sha256(model.encode()).hexdigest()
+
+    def model_base_start(self, model: str) -> str:
+        """``base_dir(model)``, after it holds the files of the start of ``model`` (``facts.model_start``), written as
+        ``base_start`` writes them."""
+        if model == self._model:
+            return self.base_start
+        return self.write_base(self.base_dir(model), self.facts.model_start(model).files)
+
+    def write_base(self, directory: Path, files: Mapping[str, str]) -> str:
+        """Write each of ``files`` into ``directory`` that is absent there or has other content; return the
+        directory."""
         with self._base_lock:
-            for relative, text in self.facts.default_start().files.items():
-                path = self._base / relative
+            for relative, text in files.items():
+                path = directory / relative
                 if path.is_file() and path.read_text(encoding="utf-8") == text:
                     continue
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -241,7 +262,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
                 temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
                 temporary.write_text(text, encoding="utf-8")
                 os.replace(temporary, path)
-        return str(self._base)
+        return str(directory)
 
     def job_parameters(self, parameters: Mapping[str, Any]) -> TinkerJobParameters:
         """``parameters`` over the component's defaults; ``ValueError`` for an unknown or a malformed parameter, an
@@ -269,17 +290,15 @@ class TinkerJobComponent(LocalJobComponent, ABC):
             raise ValueError("the rollout parameter applies only to a job of tasks")
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
-        """A task job rolls its tasks out on this component's sampler, as the ``rollout`` parameter says."""
-        if self._sampler is None:
+        """A task job rolls its tasks out on the sampler of its model, as the ``rollout`` parameter says."""
+        if not self.clients.samples:
             raise ValueError("this Tinker component has no sampler, so it cannot roll tasks out")
         self.job_parameters(parameters)
         rollout_settings(parameters)
 
     def close_resources(self) -> None:
         try:
-            self._client.close()
-            if self._sampler is not None:
-                self._sampler.close()
+            self.clients.close()
         finally:
             if self._state_lock is not None:
                 self._state_lock.close()
@@ -298,27 +317,29 @@ class TinkerJobComponent(LocalJobComponent, ABC):
                 tuple(RolloutTokens(**item) for item in kept["tokens"]),
                 kept["left_out"],
             )
-        if self._sampler is None:
+        model = start.base_model
+        sampler = self.clients.sampler(model)
+        if sampler is None:
             raise RuntimeError("this Tinker component has no sampler, so it cannot roll tasks out")
         tasks = tuple(item for item in job.read_data().samples if isinstance(item, TaskSample))
-        self.warm_sampler(start.sampler_path)
+        self.warm_sampler(model, start.sampler_path)
         chat = SamplerChat(
-            self._sampler,
+            sampler,
             start.sampler_path,
-            model=self._model,
+            model=model,
             # A fresh start names no sampler: its rollouts sample the base model.
-            runtime_load_id=f"tinker:{start.sampler_path or f'base:{self._model}'}",
+            runtime_load_id=f"tinker:{start.sampler_path or f'base:{model}'}",
             topk_logprobs=0 if self.score_centering is None else self.score_centering.top_k,
         )
         rollouts = run_train_tasks(
             tasks,
             settings,
             chat,
-            model=self._model,
+            model=model,
             work_dir=directory / "rollouts",
             start=job.start,
             model_adapter=start.sampler_path,
-            max_tokens=self._client.context_window(),
+            max_tokens=self.clients.client(model).context_window(),
         )
         write_json(
             record,
@@ -331,20 +352,21 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         )
         return rollouts
 
-    def warm_sampler(self, sampler_path: str | None) -> None:
-        """Sample one token from ``sampler_path`` (None: the base model) until the sampler answers.
+    def warm_sampler(self, model: str, sampler_path: str | None) -> None:
+        """Sample one token from ``sampler_path`` (None: the base model ``model``) until the sampler answers.
 
         A service such as Spindle starts a sampler at its first request, which can take minutes. The agents of
         a task job's rollouts would spend that time against their own timeouts and fail for it, so the job
         waits here first, retrying each sample that times out, for at most ``SAMPLER_WARM_TIMEOUT_S`` seconds.
         """
-        if self._sampler is None:
+        sampler = self.clients.sampler(model)
+        if sampler is None:
             raise RuntimeError("this Tinker component has no sampler, so it cannot roll tasks out")
-        prompt = self._sampler.render([{"role": "user", "content": "Hi"}], template_kwargs={})
+        prompt = sampler.render([{"role": "user", "content": "Hi"}], template_kwargs={})
         deadline = time.monotonic() + SAMPLER_WARM_TIMEOUT_S
         while True:
             try:
-                self._sampler.sample(sampler_path, prompt, {"max_tokens": 1}, topk_logprobs=0)
+                sampler.sample(sampler_path, prompt, {"max_tokens": 1}, topk_logprobs=0)
                 return
             except TimeoutError:
                 if time.monotonic() >= deadline:
@@ -353,6 +375,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
     def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
         parameters = self.job_parameters(job.parameters)
         start = self.training_start(self.job_start(job))
+        client = self.clients.client(start.base_model)
         data = job.read_data()
         rollout_metrics: dict[str, Any] = {}
         if parameters.rollout is not None:
@@ -366,13 +389,11 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         # template, and the client computes its log probabilities with the weights of the job's start.
         left_out = 0
         if needs_rendering(data):
-            data, unrenderable = rendered_job_data(
-                data, self._client.chat_template(self._config.chat_template_kwargs or {})
-            )
+            data, unrenderable = rendered_job_data(data, client.chat_template(self._config.chat_template_kwargs or {}))
             left_out += len(unrenderable)
         # Tinker refuses a whole optimizer step for one row whose targets, every token but the first, are longer than
         # the model's context window, so such a sample is left out as one that cannot render.
-        window = self._client.context_window()
+        window = client.context_window()
         if window is not None:
             fitting = tuple(sample for sample in trajectories(data) if len(sample.training["tokens"]) - 1 <= window)
             left_out += len(data.samples) - len(fitting)
@@ -409,7 +430,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
             if self.stopping(directory):
                 break
             last = min(first + interval, len(steps))
-            checkpoint, metrics = self._client.train(
+            checkpoint, metrics = client.train(
                 current,
                 steps[first:last],
                 prepared.loss,
@@ -448,58 +469,64 @@ class TinkerJobComponent(LocalJobComponent, ABC):
 
 
 class TinkerTrainingComponent(TinkerJobComponent):
-    """Train a LoRA of rank ``config.lora_rank`` on the base model, on Tinker or a Tinker-compatible service.
+    """Train a LoRA of rank ``config.lora_rank`` on each scenario's base model, on Tinker or a Tinker-compatible
+    service.
 
     The default start is a base root of the model, the rank and the service (``TinkerFacts.default_start``), which
-    ``base/`` holds. A job from it trains a new LoRA of the base model:
+    ``base/`` holds; a scenario that names another model starts from the base root of that model
+    (``TinkerFacts.model_start``), which ``models/<digest>/`` holds. A job from a base root trains a new LoRA of
+    its model, with the clients of that model (``TinkerModelClients``):
 
     - With ``config.seed``, the service makes the LoRA from the seed for each such job (``FreshStart``). Every job
       from the default start thus begins with equal weights.
     - With ``config.seed`` null, the service chooses the initial adapter. The component then saves one untrained
-      adapter on the service (``TinkerClient.initialize``) as ``base/``'s checkpoint manifest, when the first job
-      from the default start runs, and each such job restores it. Every job from the default start of one
-      ``state_dir`` thus begins with equal weights here too.
+      adapter on the service (``TinkerClient.initialize``) as the checkpoint manifest of the model's base directory
+      (``base_dir``), when the first job from that base root runs, and each such job restores it. Every job from
+      the base root of one model in one ``state_dir`` thus begins with equal weights here too.
 
     Serving reads each saved checkpoint from its artifact: Tinker's sampler
     (``reef.inference.tinker``) reads the manifest, and a serving runtime that
     loads the weights into its own engines downloads the adapter from the
-    manifest's ``sampler_path`` (``TinkerSamplerWeights``). An import is a base root of this configuration, or a
-    manifest of a LoRA of the model, rank and service.
+    manifest's ``sampler_path`` (``TinkerSamplerWeights``). An import is a base root of this configuration with any
+    model, or a manifest of a LoRA of the rank and service, of any model.
     """
 
     facts: TinkerFacts
 
     def __init__(
         self,
-        base_model: str,
+        base_model: str | None,
         config: TinkerSettings,
-        client: TinkerClient,
-        *,
-        sampler: TinkerSampler | None = None,
+        clients: TinkerModelClients,
     ) -> None:
-        super().__init__(base_model, config, client, facts=TinkerFacts.of(base_model, config), sampler=sampler)
+        super().__init__(base_model or None, config, clients, facts=TinkerFacts.of(base_model, config))
         #: The seed of a new LoRA, or None when the service chooses the initial adapter.
         self.seed = config.seed
 
     def start_at(self, directory: Path) -> TinkerCheckpoint | FreshStart:
-        """A base root of this configuration, which starts a new LoRA; else a manifest that ``validated`` takes;
-        else ``ValueError``."""
-        if self.facts.base_root_in(directory) is not None:
-            return FreshStart(self._model)
+        """A base root of this configuration, which starts a new LoRA of its model; else a manifest that
+        ``validated`` takes; else ``ValueError``."""
+        base = self.facts.base_root_in(directory)
+        if base is not None:
+            return FreshStart(base.model)
         return super().start_at(directory)
 
     def training_start(self, start: TinkerCheckpoint | FreshStart) -> TinkerCheckpoint | FreshStart:
         """``start`` for a checkpoint, and for a new LoRA with a seed. Without a seed, a new LoRA is the untrained
-        adapter that ``base/``'s manifest names, which the first call saves on the service."""
+        adapter that the manifest of the model's base directory (``base_dir``) names, which the first call saves on
+        the service."""
         if isinstance(start, TinkerCheckpoint) or self.seed is not None:
             return start
+        directory = self.base_dir(start.base_model)
         with self._base_lock:
-            if not (self._base / MANIFEST).is_file():
-                self._client.initialize().write(self._base)
-            return self.validated(TinkerCheckpoint.read(self._base))
+            if not (directory / MANIFEST).is_file():
+                self.clients.client(start.base_model).initialize().write(directory)
+            return self.validated(TinkerCheckpoint.read(directory))
 
     def import_start(self, artifact_dir: Path) -> str:
-        """``base_start`` for a base root of this configuration, else the manifest's start (``import_manifest``)."""
-        if self.facts.base_root_in(artifact_dir) is not None:
-            return self.base_start
+        """The base start of the model of a base root of this configuration (``model_base_start``), else the
+        manifest's start (``import_manifest``)."""
+        base = self.facts.base_root_in(artifact_dir)
+        if base is not None:
+            return self.model_base_start(base.model)
         return self.import_manifest(artifact_dir)

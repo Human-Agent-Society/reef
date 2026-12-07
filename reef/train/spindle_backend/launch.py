@@ -29,7 +29,7 @@ class SpindleFullDeployment(InProcessTrainingDeployment):
     """Train all the parameters on a Spindle deployment in the Reef server; serve through Spindle's sampler.
 
     The deployment's model is the base's repo (``training.options.base``), which the Spindle deployment's
-    full-parameter engine names as its ``model``.
+    full-parameter engine names as its ``model``; ``inference.model-path`` may be left unset (``configured_model``).
     """
 
     component_type = "reef.train.spindle_backend.launch:spindle_full_component_factory"
@@ -41,6 +41,10 @@ class SpindleFullDeployment(InProcessTrainingDeployment):
         if not os.environ.get(spindle.api_key_env, "").strip():
             raise DeployConfigError(f"Spindle requires the environment variable {spindle.api_key_env}")
         return super().prepare(config, settings)
+
+    def configured_model(self, settings: Mapping[str, Any]) -> str | None:
+        """The repository of ``training.options.base``."""
+        return spindle_full_settings(settings["training_backend_options"]).base_revision.repo
 
     def trainer_serving_config(self, settings: Mapping[str, Any]) -> dict[str, Any]:
         """Spindle's sampler, which serves each full-parameter snapshot with the training settings' key."""

@@ -49,7 +49,8 @@ class TrainingDeployment(ABC):
     no local engine serves it. A hosted integration sets False, and deployment
     resolution then keeps the model identifier as written.
     ``trains_scenario_models`` is whether the integration trains each scenario's own model, so a deployment may
-    name no model (``inference.model-path``) and each scenario names its own.
+    name no model (``inference.model-path``) and each scenario names its own. ``configured_model`` is the model
+    that the training options name, which is the deployment's model when ``inference.model-path`` names none.
     """
 
     requires_local_model: bool = True
@@ -80,6 +81,12 @@ class TrainingDeployment(ABC):
         The config's ``type`` is the dotted reference of the component's ``TrainingComponentFactory``. The config
         names no algorithm of a recipe: each job's parameters name the algorithm that trains it.
         """
+
+    def configured_model(self, settings: Mapping[str, Any]) -> str | None:
+        """The model that the training options in ``settings`` name, or None, the default, for options that name
+        none. Deployment resolution sets ``inference.model-path`` to it when the deployment names no model, and
+        refuses another ``inference.model-path``."""
+        return None
 
     def http_environment(self, settings: Mapping[str, Any]) -> Mapping[str, str]:
         """Variables the Reef server process gets, where the training component runs.

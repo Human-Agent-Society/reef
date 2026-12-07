@@ -66,9 +66,11 @@ class SpindleFullFacts(TinkerServiceFacts):
             raise ValueError("SpindleFullFacts.service must be a non-empty string or None")
 
     @classmethod
-    def of(cls, model: str, settings: SpindleFullSettings) -> Self:
-        """The facts of the component that trains ``model`` with ``settings``."""
-        return cls(model, settings.base_url, settings.base_revision, TinkerJobDefaults.of(settings))
+    def of(cls, model: str | None, settings: SpindleFullSettings) -> Self:
+        """The facts of the component that trains ``model`` with ``settings``; for None or an empty model, the
+        repository of ``settings.base``, which names the model of the deployment's engine."""
+        base = settings.base_revision
+        return cls(model or base.repo, settings.base_url, base, TinkerJobDefaults.of(settings))
 
     @property
     def name(self) -> str:
