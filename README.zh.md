@@ -18,8 +18,8 @@
 
 <div align="left">
 
-Reef 位于你的 Agent 和它的模型之间。它记录每一次模型调用，以及对这次调用的反馈，例如测试结果、评分器打分或用户评价。
-Reef 根据这些反馈训练模型权重或 Agent harness（提示词、规则和技能）的新版本，并在 Agent 持续运行的同时上线你选择的版本。
+AI Agent 由 harness 和模型组成，Reef 涵盖这两者。它记录每一次模型调用，以及对这次调用的反馈，例如测试结果、评分器打分或用户评价。
+Reef 根据这些反馈训练模型权重或 harness（提示词、规则和技能）的新版本，并在 Agent 持续运行的同时上线你选择的版本。
 
 **适用人群：** 构建或研究 Agent、希望 Agent 从自身使用中不断改进的人。你可以在自己的 GPU 上用 Slime 和 SGLang
 或在 Tinker 上训练权重，也可以只用模型 API 进化 harness。
@@ -207,7 +207,7 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 说明了运行过程和输出。
 
 `GET /reef/harness` 提供按部署的 adapter 渲染的已发布 tree。这些文件不含端点、密钥或模型：客户端把它们写到 agent
-读取的位置，并把 agent 的模型指向 Reef（见[接入 agent](docs/user-guide/connect-an-agent.rst)）。请把 tree 写到 agent
+读取的位置，并把 harness 的模型调用指向 Reef（见[接入 agent](docs/user-guide/connect-an-agent.rst)）。请把 tree 写到 agent
 的项目之外：会话能写自己项目里的文件，放在项目里的 tree 可能改变下一次会话运行的内容。
 
 ## 📚 Recipes 与示例
@@ -235,7 +235,7 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-  <img src="docs/assets/architecture-light.svg" alt="Reef 架构：你的 agent 通过 Reef 的推理服务调用模型，推理服务记录每次调用；agent 为每次运行发送 report。recipe 的四个类从中学习：report 类型检查每条 report，samples 类把 report 和调用变成样本和一个 job，algorithm 训练这个 job，evaluation 决定候选成为新版本，或者让当前版本继续服务。" width="1200">
+  <img src="docs/assets/architecture-light.svg" alt="Reef 架构：你的 harness 通过 Reef 的推理服务调用模型，推理服务记录每次调用；harness 为每次运行发送 report。recipe 的四个类从中学习：report 类型检查每条 report，samples 类把 report 和调用变成样本和一个 job，algorithm 训练这个 job，evaluation 决定候选成为新版本，或者让当前版本继续服务。" width="1200">
 </picture>
 </div>
 

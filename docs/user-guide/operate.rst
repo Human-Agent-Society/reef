@@ -304,7 +304,7 @@ A harness does not change
 - **No receipts:** a receipt is the record ID of a model call, which a report names
   (`A coding agent <connect-an-agent.rst#a-coding-agent>`__ finds the last one). When the agent's calls give none,
   upgrade ``reef-client``.
-- **No endpoint binding:** the agent does not send its model calls to Reef. Install with
+- **No endpoint binding:** the agent's harness does not send its model calls to Reef. Install with
   ``reef-client harness connect``.
 - **Sync refuses:** fix the changed files and sync again, or drop them with ``sync --discard``.
 

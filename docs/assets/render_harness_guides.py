@@ -3,8 +3,8 @@
 
 Writes, each in a light and a dark file:
 
-- reef-overview-*.svg: Reef between the harness and the model, for the
-  introduction;
+- reef-overview-*.svg: Reef around the agent, its harness and its model,
+  for the introduction;
 - harness-method-step-*.svg: one training job from the method's view, for
   "Write a recipe";
 - harness-adapter-modes-*.svg: the three ways one adapter.yaml runs an agent,
@@ -257,10 +257,10 @@ def adapter_modes(theme: str, fonts) -> str:
     return "\n".join(o)
 
 
-# Reef between the harness and the model: three boxes in a column, narrow enough to read at page width.
-OVERVIEW_W, OVERVIEW_H = 640, 536
-OVERVIEW_BOX = 560
-OVERVIEW_ROWS = (104, 264, 424)
+# Reef around the agent: the agent (a harness and its model) inside Reef, over Reef's learning loop.
+OVERVIEW_W, OVERVIEW_H = 640, 484
+OVERVIEW_CARD = 228
+OVERVIEW_AGENT_ROW, OVERVIEW_LOOP_ROW = 172, 360
 
 
 def reef_overview(theme: str, fonts) -> str:
@@ -270,28 +270,44 @@ def reef_overview(theme: str, fonts) -> str:
         fonts,
         OVERVIEW_W,
         OVERVIEW_H,
-        "Reef between the harness and the model. The harness sends requests and feedback to Reef, and gets answers "
-        "and a new harness tree back. Reef sends inference to the model, and loads new weights into it.",
-        "Where Reef runs",
-        "Between the harness and the model; it changes both.",
-        [("the harness", "machine"), ("Reef", "reef"), ("the model", "store")],
+        "Reef encompasses the agent: its harness and its model. The harness sends model calls and feedback to "
+        "Reef's learning loop, and gets answers and a new harness back. The loop runs inference on the model, "
+        "and loads new weights into it.",
+        "Reef and the agent",
+        "An agent is a harness and a model. Reef encompasses both, and changes both.",
+        [("the harness", "machine"), ("the model", "store"), ("Reef", "reef")],
     )
-    x = 40
-    boxes = [
-        ("machine", "The harness", "control loop, prompts, skills, tools"),
-        ("reef", "Reef", "serves, records, trains, evolves"),
-        ("store", "The model", "local engine or hosted API"),
-    ]
-    for row, (kind, title, line) in zip(OVERVIEW_ROWS, boxes, strict=True):
-        o.append(card(p, x, row, OVERVIEW_BOX, kind, title, line))
-    harness, reef, model = OVERVIEW_ROWS
-    arrow_x, label_x = x + 60, x + 96
-    o.append(pair(p, arrow_x, harness + BOX_H, reef))
-    middle = (harness + BOX_H + reef) // 2
-    o.append(write(label_x, middle - 4, "requests and feedback", BODY, p["ink"]))
-    o.append(write(label_x, middle + 16, "answers and a new harness tree", BODY, p["muted"]))
-    o.append(path(p, [(arrow_x, reef + BOX_H), (arrow_x, model)]))
-    o.append(write(label_x, (reef + BOX_H + model) // 2 + 5, "inference and new weights", BODY, p["ink"]))
+    o.append(zone(p, 40, 92, 600, OVERVIEW_H - 24, "reef", p["tint"]))
+    o.append(write(60, 122, "Reef", 16, p["reef"], 600))
+    o.append(zone(p, 60, 136, 580, OVERVIEW_AGENT_ROW + BOX_H + 16, "machine", p["tint"], dashed=True))
+    o.append(write(80, 160, "The agent: a harness and its model", 15, p["ink"], 600))
+    harness_x, model_x = 80, 80 + OVERVIEW_CARD + 24
+    o.append(
+        card(p, harness_x, OVERVIEW_AGENT_ROW, OVERVIEW_CARD, "machine", "The harness", "prompts, skills, tools, code")
+    )
+    o.append(card(p, model_x, OVERVIEW_AGENT_ROW, OVERVIEW_CARD, "store", "The model", "local engine or hosted API"))
+    o.append(
+        card(
+            p,
+            harness_x,
+            OVERVIEW_LOOP_ROW,
+            model_x + OVERVIEW_CARD - harness_x,
+            "reef",
+            "Reef's learning loop",
+            "records each call and report, trains, evaluates, publishes",
+        )
+    )
+    top, bottom = OVERVIEW_AGENT_ROW + BOX_H, OVERVIEW_LOOP_ROW
+    middle = (top + bottom) // 2
+    harness_arrow = harness_x + 50
+    o.append(pair(p, harness_arrow, top, bottom))
+    o.append(write(harness_arrow + 36, middle - 4, "calls and feedback", BODY, p["ink"]))
+    o.append(write(harness_arrow + 36, middle + 16, "answers and a new harness", BODY, p["muted"]))
+    model_arrow = model_x + 28
+    o.append(pair(p, model_arrow, bottom, top))
+    o.append(write(model_arrow + 36, middle - 14, "inference", BODY, p["ink"]))
+    o.append(write(model_arrow + 36, middle + 6, "new weights", BODY, p["ink"]))
+    o.append(write(model_arrow + 36, middle + 26, "answers", BODY, p["muted"]))
     o.append("</svg>")
     return "\n".join(o)
 

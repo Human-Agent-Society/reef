@@ -10,6 +10,12 @@ Activation rule
 The rule that decides when a new version serves: at once, after an evaluation, or when you choose it. See `The
 activation section <configuration-recipe.rst#the-activation-section>`__.
 
+Agent
+-----
+
+A harness and the model that it calls. Reef encompasses both, and can train a new version of either.
+See `Introduction <../getting-started/intro.rst>`__.
+
 Algorithm
 ---------
 
@@ -58,8 +64,8 @@ recipe decides its meaning. See `POST /reef/report <http-api-records.rst#post-re
 Harness
 -------
 
-The code, instructions and tools that an agent uses to call a model and complete tasks. See `The harness section
-<configuration-harness.rst>`__.
+The part of an agent other than its model: the code, instructions and tools that run a task and call the model.
+See `The harness section <configuration-harness.rst>`__.
 
 Job
 ---
