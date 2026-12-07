@@ -314,7 +314,9 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     # The example's jobs name the recipe's default objective, with the deployment's job_parameters over it.
     default_parameters = weight_type.configured_parameters(config["reef"].get("job_parameters"), "slime")
     parameters = next(
-        default_parameters[kind] for kind in ("trajectory", "task") if default_parameters.get(kind, {}).get("objective")
+        default_parameters[kind]
+        for kind in ("trajectory", "task")
+        if default_parameters.get(kind, {}).get("objective")
     )
     objective = parameters["objective"]
     algorithm = resolve_objective(objective)
