@@ -22,7 +22,7 @@ from reef.control.operational_metrics import OperationalMetrics
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.committer import ComponentArtifact
-from reef.control.scenario.factory import ItemStart, RecipeLoader
+from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects, close_runtimes, deployment_checks, refuses_images
 from reef.control.scenario.registry import CommitFollower, InstanceState, ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
@@ -405,15 +405,16 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
     def create_scenario(
         self,
         scenario: str,
-        start: ItemStart | None = None,
+        start: ItemStart | ModelStart | None = None,
         *,
         serves: bool = True,
         recipe: Mapping[str, Any] | None = None,
     ) -> tuple[Scenario, bool]:
         """The scenario ``scenario``, and True exactly when this call created it.
 
-        A new scenario's root snapshot holds the artifact item ``start``, or the recipe's default start when
-        ``start`` is ``None`` (``ScenarioFactory.load_or_create``); an existing scenario ignores ``start``. A new
+        A new scenario's root snapshot holds the artifact item ``start``, or the recipe's default start, of the model
+        of a ``ModelStart``, when ``start`` is no item (``ScenarioFactory.load_or_create``); an existing scenario
+        ignores ``start``. A new
         scenario serves its start when ``serves`` is true, and nothing when it is false, until ``ScenarioServing.set_served``
         changes that; an existing scenario ignores ``serves``. A new scenario mounts ``recipe`` before its root is
         written (``ScenarioRegistry.get_or_create``), which the caller checks first (``check_recipe``). The check
@@ -1050,7 +1051,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         after this process loaded the scenario, or the deployment's when the runtime refuses the stored config, as
         a load does. ``served`` is what the scenario serves, by component (``ScenarioServing.served_mapping``).
         ``samples_config`` is the stored ``ScenarioSettings.samples_config``. ``recipe`` is the stored ``ScenarioSettings.recipe``: the recipe that the
-        scenario mounts, or None for the deployment's. ``job_parameters`` are the parameters of a training job by the
+        scenario mounts, or None for the deployment's. ``model`` is the model that the scenario's root names
+        (``Scenario.model``), or None when it names none and the deployment's model answers. ``job_parameters`` are the parameters of a training job by the
         kind of its samples: the recipe's (``PipelineContext.job_parameters``) over the training component's own
         defaults (``TrainingComponent.job_defaults``), which is what a job of the kind trains with and what a
         request's ``parameters`` merge into. A kind that the recipe gives none is left out. Raise
@@ -1080,6 +1082,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                 "served": self.serving.served_mapping(current),
                 "samples_config": settings.samples_config,
                 "recipe": settings.recipe,
+                "model": current.model,
                 "job_parameters": {
                     kind: (
                         dict(parameters) if component is None else deep_merge(component.job_defaults(kind), parameters)

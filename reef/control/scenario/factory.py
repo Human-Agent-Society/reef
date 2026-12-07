@@ -196,6 +196,24 @@ class ItemStart:
 
 
 @dataclass(frozen=True)
+class ModelStart:
+    """The model that a new scenario names: its root snapshot holds the recipe's default start of that model.
+
+    Values: ``model`` is a non-empty string without surrounding white space: a model that the deployment's runtime
+    answers for, such as a provider's model name. The root's ``RootSource`` keeps it as the input ``MODEL_INPUT``
+    (``reef.control.scenario.live_objects.default_start``).
+
+    Purpose: ``POST /reef/scenarios`` with ``model`` makes it; ``ScenarioFactory.root_snapshot`` writes its root.
+    """
+
+    model: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.model, str) or not self.model or self.model != self.model.strip():
+            raise ValueError("a scenario's model is a non-empty string without surrounding white space")
+
+
+@dataclass(frozen=True)
 class RecoveredTrainerState:
     """What one component's trainer recovers from its own commits: state and consumed rows.
 
@@ -477,11 +495,11 @@ class ScenarioFactory:
             self._backend_factory, RegistrationAwareRepositoryBackendFactory
         ) and self._backend_factory.has_registration(scenario)
 
-    def load_or_create(self, scenario: str, start: ItemStart | None = None) -> Scenario:
+    def load_or_create(self, scenario: str, start: ItemStart | ModelStart | None = None) -> Scenario:
         """Recover the scenario ``scenario``, or create it when the backend has no registration of it.
 
         A new scenario gets its own root snapshot (``register``): the artifact item ``start``, or the recipe's
-        default start when ``start`` is ``None``. An existing scenario ignores ``start``. A scenario ID whose
+        default start, of the model of a ``ModelStart``, when ``start`` is no item. An existing scenario ignores ``start``. A scenario ID whose
         scenario was deleted is never registered again: ``ScenarioDeletedError``
         (``CachedRepositoryBackendFactory.has_archived_registration``).
         """
@@ -517,7 +535,11 @@ class ScenarioFactory:
         )
 
     def register(
-        self, scenario: str, backend: RepositoryBackend, components: ScenarioComponents, start: ItemStart | None
+        self,
+        scenario: str,
+        backend: RepositoryBackend,
+        components: ScenarioComponents,
+        start: ItemStart | ModelStart | None,
     ) -> None:
         """Write the root snapshot of the new scenario ``scenario`` and register it with ``backend``.
 
@@ -533,7 +555,7 @@ class ScenarioFactory:
             self._local_artifact_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="reef-root-", dir=self._local_artifact_dir) as work:
             root, source = self.root_snapshot(scenario, components, start, Path(work))
-            if start is not None:
+            if isinstance(start, ItemStart):
                 check_root_start(self.live, ScenarioRoot(root, source))
             registration_metadata: dict[str, object] = {
                 SCENARIO_METADATA_KEY: scenario_metadata_for(name=scenario, source=source)
@@ -548,14 +570,16 @@ class ScenarioFactory:
             backend.register(root, metadata=registration_metadata)
 
     def root_snapshot(
-        self, scenario: str, components: ScenarioComponents, start: ItemStart | None, work: Path
+        self, scenario: str, components: ScenarioComponents, start: ItemStart | ModelStart | None, work: Path
     ) -> tuple[Artifact, RootSource]:
         """The unpublished root snapshot of the new scenario ``scenario`` that ``components`` serves, under ``work``,
         and its source. The components that no item starts hold the default start of the recipe that the scenario
-        runs (``scenario_recipe``)."""
+        runs (``scenario_recipe``), of the model of a ``ModelStart``."""
         item: tuple[str, Artifact] | None = None
-        if start is None:
-            default = default_start(self.scenario_recipe(scenario, self._storage.read_settings(scenario)), self.live)
+        if not isinstance(start, ItemStart):
+            model = None if start is None else start.model
+            recipe = self.scenario_recipe(scenario, self._storage.read_settings(scenario))
+            default = default_start(recipe, self.live, model)
             source = RootSource("default", inputs=default.inputs)
         else:
             component, layout = components.import_target(start.component)

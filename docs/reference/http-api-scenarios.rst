@@ -42,10 +42,17 @@ Creates a scenario, or returns an existing one.
        The recipe that the scenario mounts, as for an `update <#post-reef-scenarios-scenario-update>`__. Only the
        service token sets it.
 
+   ``model`` : string
+       The model that the scenario serves, such as a provider's model name; default the deployment's model. Reef
+       sends each of the scenario's requests to the provider under this name. A scenario's model is set when it is
+       created. A deployment that trains weights takes no ``model``: its training backend's model starts every
+       scenario.
+
 **Response:** 201 for a new scenario, 200 for an existing one, with ``{scenario, owner, components}``, and
 ``artifact_id`` for one component. With ``recipe``, the answer also holds the stored ``recipe``. ``components`` maps each component to its active artifact. A new scenario's
 artifacts are also its training starts, with ``operation: creation`` and a ``source`` in history. An existing
-scenario ignores ``artifact_id``, ``component`` and ``serves``, and applies ``owner`` and ``recipe``.
+scenario ignores ``artifact_id``, ``component`` and ``serves``, and applies ``owner`` and ``recipe``. A ``model``
+must be the existing scenario's own model.
 
 **Errors:** Reef registers no scenario, except for a ``recipe`` that fails when the new scenario loads. The scenario
 then mounts no recipe.
@@ -53,15 +60,16 @@ then mounts no recipe.
 .. container:: errors
 
    400
-       An unknown key or wrong type, an item that is not an artifact or has no ``source_uri``, an invalid layout, an
-       owner that cannot change, a refused ``recipe``, or a second scenario of a weight-training deployment that cannot
-       share training.
+       An unknown key or wrong type, ``model`` with ``artifact_id``, an item that is not an artifact or has no
+       ``source_uri``, an invalid layout, an owner that cannot change, a refused ``recipe``, ``model`` on a
+       deployment that trains weights, or a second scenario of a weight-training deployment that cannot share
+       training.
    403
        ``recipe`` without the service token.
    404
        An unknown item.
    409
-       ``reef.max-scenarios`` reached, or a deleted scenario's name.
+       ``reef.max-scenarios`` reached, a deleted scenario's name, or a ``model`` other than the existing scenario's.
    503
        ``reef.max-loaded-scenarios`` reached with no idle scenario to unload, with ``Retry-After``.
 
@@ -110,7 +118,8 @@ Reads the settings of a scenario.
 
 **Response:** 200 with ``Cache-Control: no-store``: the stored ``training_mode``, ``artifact_evaluation``,
 ``activation``, ``serving_config``, ``samples_config`` and
-``recipe`` (null when the scenario mounts none);
+``recipe`` (null when the scenario mounts none); ``model``, the model that the scenario named when it was created
+(null for the deployment's);
 ``effective_activation``, the rule that applies: the stored ``activation``, else the rule of the scenario's
 recipe (``{"module": "always", "config": {}}`` for a scenario that mounts no recipe);
 ``effective_serving_config``, the serving fields with the deployment's values filled in; ``served``, each component's served artifacts and weights; and

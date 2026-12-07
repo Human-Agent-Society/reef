@@ -31,7 +31,7 @@ from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.composite import CompositeRecipe
-from reef.control.scenario.factory import FixedRecipe
+from reef.control.scenario.factory import FixedRecipe, ModelStart
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers import serving
 from reef.control.workers.serving import ServingWorker
@@ -722,10 +722,11 @@ def test_an_offline_training_runtime_has_no_startup_request(tmp_path):
 
 
 @contextmanager
-def served_scenarios(tmp_path, recipe, live, *scenarios):
-    """Create ``scenarios`` on a control dispatcher over ``recipe`` and ``live`` and run an inference worker until no
-    serving work is left; yield the routes, the record storage and an inference app that answers each route with
-    ``Answer``."""
+def served_scenarios(tmp_path, recipe, live, *scenarios, models=None):
+    """Create ``scenarios`` on a control dispatcher over ``recipe`` and ``live``, each with its model of ``models``
+    when that names one, and run an inference worker until no serving work is left; yield the routes, the record
+    storage and an inference app that answers each route with ``Answer``."""
+    models = models or {}
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = memory_coordination()
     storage = SQLiteScenarioStorage(tmp_path / "records")
@@ -743,7 +744,7 @@ def served_scenarios(tmp_path, recipe, live, *scenarios):
     )
     try:
         for scenario in scenarios:
-            control.create_scenario(scenario)
+            control.create_scenario(scenario, None if scenario not in models else ModelStart(models[scenario]))
         while worker.run_once():
             pass
         inference = build_inference_app(coordination.served_models, storage, FixedEngineClients(Answer()), tokens=None)
@@ -787,6 +788,20 @@ def test_a_proxy_routes_each_snapshot_without_weights_to_its_configured_model(tm
         finally:
             store.close()
         assert (record.agent_record_id, record.artifact_id) == (headers[RECORD_HEADER], selected["math"])
+
+
+@pytest.mark.unit
+def test_a_proxy_answers_a_scenario_with_the_model_that_the_scenario_names(tmp_path):
+    runtime = InferenceProxyRuntime(base_url="http://provider.invalid", model_path="configured-model")
+    live = LiveObjects(runtime=runtime)
+    models = {"math": "provider/small"}
+    with served_scenarios(tmp_path, Recipe(), live, "math", "code", models=models) as (routes, _, inference):
+        for scenario, model in (("math", "provider/small"), ("code", "configured-model")):
+            request = routes.current_request(scenario)
+            assert request.payload.get("model") == models.get(scenario)
+            route = routes.read_scenario(scenario)["active"]
+            assert route == ServedArtifact(request.payload["artifact_id"], "http://provider.invalid", model)
+        assert chat(inference, "math")[0] == 200
 
 
 @pytest.mark.unit

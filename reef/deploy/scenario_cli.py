@@ -3,7 +3,8 @@
 A deployment file holds no recipe (RFC #1861); a scenario mounts its recipe. The command reads a recipe file, which
 holds the ``recipe`` section and, optionally, the ``activation`` and ``pipeline`` sections, as one recipe object
 (``recipe_object``). It sends the object to ``POST /reef/scenarios``, which creates the scenario when it does not
-exist and mounts the recipe on it (``reef.api.routes.scenarios``). Only the service token mounts a recipe.
+exist and mounts the recipe on it (``reef.api.routes.scenarios``). Only the service token mounts a recipe. With
+``--model``, a new scenario serves that model, and an existing scenario must serve it already.
 """
 
 from __future__ import annotations
@@ -47,10 +48,22 @@ def recipe_object(path: Path) -> dict[str, Any]:
     return mounted
 
 
-def mount(url: str, token: str | None, scenario: str, recipe: Mapping[str, Any], timeout_s: float = 120.0) -> dict:
+def mount(
+    url: str,
+    token: str | None,
+    scenario: str,
+    recipe: Mapping[str, Any],
+    timeout_s: float = 120.0,
+    *,
+    model: str | None = None,
+) -> dict:
     """Mount ``recipe`` on ``scenario`` of the Reef at ``url``, creating the scenario when it does not exist, and
-    return Reef's answer. Raise ``DeployConfigError`` with Reef's refusal."""
-    body = json.dumps({"name": scenario, "recipe": dict(recipe)}).encode()
+    return Reef's answer. ``model`` is None, or the model that a new scenario serves. Raise ``DeployConfigError``
+    with Reef's refusal."""
+    request_body: dict[str, Any] = {"name": scenario, "recipe": dict(recipe)}
+    if model is not None:
+        request_body["model"] = model
+    body = json.dumps(request_body).encode()
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -78,8 +91,19 @@ def main(argv: Sequence[str]) -> None:
     mounting.add_argument(
         "--token", default=os.environ.get("REEF_TOKEN"), help="The service token (default: $REEF_TOKEN)."
     )
+    mounting.add_argument(
+        "--model",
+        default=None,
+        help="The model that a new scenario serves, such as a provider's model (default: the deployment's model).",
+    )
     arguments = parser.parse_args(list(argv))
-    answer = mount(arguments.url, arguments.token, arguments.scenario, recipe_object(arguments.recipe_file))
+    answer = mount(
+        arguments.url,
+        arguments.token,
+        arguments.scenario,
+        recipe_object(arguments.recipe_file),
+        model=arguments.model,
+    )
     print(json.dumps({"scenario": answer.get("scenario"), "recipe": answer.get("recipe")}, indent=2))
 
 

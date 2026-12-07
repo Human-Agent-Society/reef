@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from reef.artifact.artifact import Artifact, SnapshotRef
+from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository
 from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotRestorableError
@@ -116,6 +117,12 @@ class Scenario:
     @property
     def name(self) -> str:
         return self._name
+
+    @property
+    def model(self) -> str | None:
+        """The model that the scenario's root names: the input ``MODEL_INPUT`` of a default start, or None for a
+        root whose source names none, such as an item start."""
+        return self._committer.root_source.inputs.get(MODEL_INPUT)
 
     @property
     def training_component(self) -> TrainingComponent | None:

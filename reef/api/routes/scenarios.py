@@ -11,6 +11,7 @@ from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
+from reef.control.scenario.factory import ModelStart
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.records_types import RequestType
 from reef.storage.data.store import check_owner
@@ -120,11 +121,12 @@ def register_scenario_writes(
 
     async def create_scenario(request: web.Request) -> web.Response:
         payload = await read_object(request)
-        unknown = sorted(set(payload) - {"name", "owner", "artifact_id", "component", "serves", "recipe"})
+        unknown = sorted(set(payload) - {"name", "owner", "artifact_id", "component", "serves", "recipe", "model"})
         if unknown:
             raise web.HTTPBadRequest(
                 text=f"unknown keys {unknown}: a scenario is created from name, owner, artifact_id, component, "
-                "serves and recipe; artifact_id names the artifact item of the owner that a new scenario starts from"
+                "serves, recipe and model; artifact_id names the artifact item of the owner that a new scenario starts "
+                "from, and model the model that it serves"
             )
         name = payload.get("name")
         if not isinstance(name, str) or not name.strip():
@@ -142,6 +144,11 @@ def register_scenario_writes(
             raise web.HTTPBadRequest(text="serves must be a boolean: false creates a scenario that serves nothing")
         if component is not None and artifact_id is None:
             raise web.HTTPBadRequest(text="component names where artifact_id lands: give artifact_id too")
+        model = payload.get("model")
+        if model is not None and (not isinstance(model, str) or not model.strip()):
+            raise web.HTTPBadRequest(text="model must be a non-empty string")
+        if model is not None and artifact_id is not None:
+            raise web.HTTPBadRequest(text="a scenario starts from artifact_id or from model, not both")
         dispatcher = request_handling.dispatcher
         if "recipe" in payload:
             require_service_token(request)
@@ -156,9 +163,16 @@ def register_scenario_writes(
                 imports.create_from_item, dispatcher, name, owner or name, target, item_id, serves=serves
             )
         else:
+            start = None if model is None else ModelStart(model.strip())
             scenario, created = await asyncio.to_thread(
-                functools.partial(dispatcher.create_scenario, name, serves=serves, recipe=payload.get("recipe"))
+                functools.partial(dispatcher.create_scenario, name, start, serves=serves, recipe=payload.get("recipe"))
             )
+            if start is not None and scenario.model != start.model:
+                # An existing scenario keeps the model of its root.
+                raise web.HTTPConflict(
+                    text=f"scenario {name!r} serves the model {scenario.model!r}; a scenario's model is set when it is "
+                    "created"
+                )
         if owner is not None:
             # The default owner is the scenario's own name. A new owner loads the scenario again.
             await asyncio.to_thread(dispatcher.set_scenario_owner, name, owner)

@@ -138,7 +138,7 @@ def test_http_app_routes_scenarios_to_runtime_specific_inference_services(tmp_pa
                 # It loads no weights, so it binds no artifact's weights.
                 return None
 
-            def endpoint_model_name(self, scenario: str) -> str | None:
+            def endpoint_model_name(self, scenario: str, model: str | None = None) -> str | None:
                 # A record-only snapshot loads no weights: this runtime's model answers it.
                 return self.model_path
 

@@ -798,8 +798,11 @@ class InferenceRuntime(ABC):
         engines without such a receiver (``ServingEngines.request_pinning``).
         """
 
-    def endpoint_model_name(self, scenario: str) -> str | None:
+    def endpoint_model_name(self, scenario: str, model: str | None = None) -> str | None:
         """The non-empty model name at ``base_url`` for ``scenario``'s snapshot without weights, or None.
+
+        ``model`` is the model that the scenario names (``ServeRequest.model``), or None: then the runtime's configured
+        model answers. A runtime that cannot answer for ``model`` returns None.
 
         A snapshot without a weight component (``ScenarioComponents.loaded_component`` is None), such as a record-only
         or harness snapshot, gets no activation. The inference worker routes it to this model under the snapshot's own

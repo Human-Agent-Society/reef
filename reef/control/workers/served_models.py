@@ -166,6 +166,8 @@ class ServedModelsPublisher(ServiceWorker):
                 aliases,
                 dict(current.served_beside()),
                 current.served_serving_config(),
+                # Only a snapshot without weights is answered by a model by name; weights name their own model.
+                model=current.model if current.components.loaded_component is None else None,
             )
         )
 

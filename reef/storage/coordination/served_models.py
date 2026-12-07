@@ -112,6 +112,9 @@ class ServeRequest(Message):
     - ``redeploy`` (integer): a number from 0, ``time.time_ns()``, that makes the request new when a person asked to
       deploy the engines again (RFC #1299); the engines then start again for the same selection too. Left out when
       null. Readers check only whether it is present; a comparison of payloads leaves it out.
+    - ``model`` (string): the non-empty model that the scenario names (``Scenario.model``), which answers its snapshot
+      without weights; left out for a snapshot with weights, and when the scenario names none and the runtime's own
+      model answers.
 
     Purpose: control makes it in ``ServedModelsPublisher.desired``; inference's ``ServingWorker`` starts it and
     publishes its routes, and the startup status (``startup_status``) reads the models that it serves.
@@ -123,6 +126,7 @@ class ServeRequest(Message):
     beside: Mapping[str, ServedBesideArtifact]
     serving_config: Mapping[str, JsonValue]
     redeploy: int | None = None
+    model: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.artifact_id, str) or not self.artifact_id:
@@ -142,6 +146,8 @@ class ServeRequest(Message):
             isinstance(self.redeploy, bool) or not isinstance(self.redeploy, int) or self.redeploy < 0
         ):
             raise ValueError("redeploy is None or an integer from 0")
+        if self.model is not None and (not isinstance(self.model, str) or not self.model):
+            raise ValueError("model is None or a non-empty string")
 
     def to_json(self) -> dict[str, JsonValue]:
         value: dict[str, JsonValue] = {
@@ -156,6 +162,8 @@ class ServeRequest(Message):
         }
         if self.redeploy is not None:
             value[REDEPLOY] = self.redeploy
+        if self.model is not None:
+            value["model"] = self.model
         return value
 
     @classmethod
@@ -175,6 +183,7 @@ class ServeRequest(Message):
             beside,
             read_object(value, "serving_config", {}),
             None if REDEPLOY not in value else read_int(value, REDEPLOY),
+            None if "model" not in value else read_text(value, "model"),
         )
 
 
