@@ -15,6 +15,7 @@ import sqlalchemy
 import sqlalchemy.event
 from sqlalchemy import func, select
 from tests.support.conversations import conversation
+from tests.support.records import item_records
 from tests.support.trajectories import policy_trajectory
 
 from reef.api.assembly.server import build_dispatcher
@@ -23,7 +24,7 @@ from reef.core.errors import ReefError
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationCallTotals, EvaluationTrajectory
 from reef.core.job_data import JobData
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType
-from reef.core.trajectory.index import call_key, trajectory_calls
+from reef.core.trajectory.index import TrajectoryIndex, call_key, trajectory_calls
 from reef.core.trajectory.payloads import canonical_json
 from reef.storage.data import store as data_module
 from reef.storage.data.item_kinds import TaskFilesReference, json_digest, task_partition
@@ -824,6 +825,42 @@ def test_record_links_place_each_call_in_its_trajectory_and_skip_deleted_ancesto
         "coding/call-2": RecordLink("coding/call-1", entries[2]),
         "coding/call-3": RecordLink("coding/call-2", entries[3]),
     }
+
+
+def linked_conversations() -> list[AgentRecord]:
+    """Calls of the scenario ``coding`` in every shape that linking decides: one conversation of four calls, a retry of
+    its second call, a branch from its second call, a second conversation that opens with the same messages, and a
+    conversation with other tools."""
+    retry = conversation("retry-2", 2, scenario="coding")
+    branch = conversation("branch-3", 3, scenario="coding")
+    branch.payload["messages"][-1] = {"role": "assistant", "content": "another answer"}
+    again = conversation("again-1", 1, scenario="coding")
+    tools = conversation("tools-2", 2, scenario="coding", tools=("search",))
+    first = [conversation(f"call-{count}", count, scenario="coding") for count in (1, 2)]
+    later = [conversation(f"call-{count}", count, scenario="coding") for count in (3, 4)]
+    return [*first, retry, *later, branch, again, tools]
+
+
+@pytest.mark.parametrize("deleted", [(), ("call-2",), ("call-1", "retry-2")])
+def test_a_stores_links_give_the_trajectories_that_the_calls_content_gives(store, deleted):
+    """The links that a store makes when it writes the records (``record_links``) link each call as the content of the
+    calls does (``TrajectoryIndex`` by content), so a reader of the links reads the same trajectories. After retention
+    deletes calls, the links skip them, as the content of the calls that a reader still reads does."""
+    records = linked_conversations()
+    store.create("acme", [record_item(record) for record in records])
+    for record_id in deleted:
+        assert store.delete("acme", f"coding/{record_id}")
+    kept = [record for record in records if record.agent_record_id not in deleted]
+    links = item_records(store, "coding", "acme").links("coding", [record.agent_record_id for record in kept])
+    by_content, by_link = TrajectoryIndex(), TrajectoryIndex()
+    for record in kept:
+        by_content.add(record)
+        by_link.add(record, link=links[record.agent_record_id])
+    for record in kept:
+        record_id = record.agent_record_id
+        assert by_link.trajectory(record_id) == by_content.trajectory(record_id), record_id
+        assert by_link.is_end(record_id) == by_content.is_end(record_id), record_id
+        assert by_link.next_call(record_id) == by_content.next_call(record_id), record_id
 
 
 def test_writes_of_one_scenario_wait_and_writes_of_another_do_not(postgres_config, tmp_path):

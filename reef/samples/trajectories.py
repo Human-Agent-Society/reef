@@ -141,6 +141,8 @@ class TrajectoryStage(SampleStage):
     def __init__(self, samples: TrajectorySamples, context: PipelineContext) -> None:
         super().__init__(samples)
         self.scenario = context.scenario
+        #: The reader of the records that the trainer gives from its stores, with their links; None without stores.
+        self.records = context.records
         #: The inference records, by ID, until their release.
         self.inferences: dict[str, AgentRecord] = {}
         #: The monotonic time of the call of each inference record that no run holds yet.
@@ -160,7 +162,8 @@ class TrajectoryStage(SampleStage):
         self.inferences[record.agent_record_id] = record
         age_seconds = max(0.0, time.time() - record.created_at)
         self.called_at[record.agent_record_id] = time.monotonic() - age_seconds
-        self.trajectories.add(record)
+        # The store linked the record when it wrote it; a record that the trainer does not give is linked by content.
+        self.trajectories.add(record, link=None if self.records is None else self.records.link_of(record))
         # A run whose end condition waits no time ends as the record arrives: at the call that the record continues
         # or retries, whose next call it is, or at the record itself. A run that waits for time ends at ``advance``,
         # so a replay of old records reads a whole conversation before it ends a run.

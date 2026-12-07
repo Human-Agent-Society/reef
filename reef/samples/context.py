@@ -17,6 +17,7 @@ from typing import Any
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.records_types import AgentRecord
 from reef.core.reports import Report
+from reef.core.trajectory.index import RecordLink
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.samples import TrainerSamples
@@ -35,15 +36,28 @@ class RecordReader(ABC):
 
     def __init__(self) -> None:
         self.given: AgentRecord | None = None
+        #: The link that the store made for ``given`` when it wrote it, or None.
+        self.given_link: RecordLink | None = None
 
     @contextmanager
-    def giving(self, record: AgentRecord) -> Iterator[None]:
-        """Mark ``record``, which the trainer read from its stores, as ``given`` until the block ends."""
-        self.given = record
+    def giving(self, record: AgentRecord, link: RecordLink | None = None) -> Iterator[None]:
+        """Mark ``record``, which the trainer read from its stores, as ``given`` until the block ends, with the link
+        that its store made for it (``DataStore.record_links``), when it has one."""
+        self.given, self.given_link = record, link
         try:
             yield
         finally:
-            self.given = None
+            self.given, self.given_link = None, None
+
+    def link_of(self, record: AgentRecord) -> RecordLink | None:
+        """The store's link of ``record`` when the trainer gives it now with one, else None: a stage then links the
+        record by its content (``TrajectoryIndex.add``)."""
+        return self.given_link if self.gives(record) else None
+
+    def links(self, records: Sequence[AgentRecord]) -> dict[str, RecordLink]:
+        """The store's link of each record of ``records`` that its store linked, by record ID, read together. The
+        default reads none."""
+        return {}
 
     def gives(self, record: AgentRecord) -> bool:
         """Whether ``record`` is the record that the trainer gives from its stores now, so ``read_many`` reads it
