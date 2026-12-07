@@ -41,7 +41,8 @@ class SlimeArguments(Namespace):
     num_critic_only_steps: int
     critic_lr: float | None
     lr: float
-    hf_checkpoint: str
+    # None for a deployment that names no model: each job's driver adds the model of its scenario.
+    hf_checkpoint: str | None
     # The chat template arguments with which the component renders a recorded trajectory, as serving renders it.
     apply_chat_template_kwargs: dict[str, object] | None = None
     load: str | None

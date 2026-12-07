@@ -21,7 +21,7 @@ import sys
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from reef.execution.sandbox.task_environment import TASK_IMAGES_VARIABLE
 from reef.train.slime_backend.facts import option_values
@@ -105,6 +105,21 @@ def loss_family_arguments(
     return family_args, family_config
 
 
+class ParserOutput(io.StringIO):
+    """The text that Slime's parse writes to stderr, which holds argparse's reason when it refuses the arguments.
+
+    ``stderr`` is the process's stderr. ``fileno`` is its file descriptor: a module that the parse imports may
+    enable faulthandler, which writes to a file descriptor, not to this buffer.
+    """
+
+    def __init__(self, stderr: TextIO) -> None:
+        super().__init__()
+        self.stderr = stderr
+
+    def fileno(self) -> int:
+        return self.stderr.fileno()
+
+
 def parse_slime_args(arguments: Sequence[str]) -> SlimeArguments:
     """Parse prepared arguments through Slime, with Reef's options and hooks.
 
@@ -123,16 +138,18 @@ def parse_slime_args(arguments: Sequence[str]) -> SlimeArguments:
     with PARSE_LOCK:
         original_argv = sys.argv
         sys.argv = [original_argv[0], *prepared_arguments]
-        # argparse writes why it refuses the arguments to stderr, then exits.
-        parser_output = io.StringIO()
+        parser_output = ParserOutput(sys.stderr)
         try:
-            from slime.utils.arguments import parse_args
+            from slime.utils.arguments import configure_logger, parse_args
 
             from reef.train.slime_backend.reef_adapters.slime_arguments import (
                 add_reef_slime_arguments,
                 finalize_reef_slime_args,
             )
 
+            # Slime's parse configures the root logger once, on the stderr of that moment: configure it on the
+            # process's stderr, not on the parser's output.
+            configure_logger()
             with contextlib.redirect_stderr(parser_output):
                 namespace = parse_args(add_custom_arguments=add_reef_slime_arguments)
         except SystemExit as exc:
@@ -188,7 +205,9 @@ def use_megatron_bridge_first_start_load(args: SlimeArguments) -> None:
 
     ``--load`` always names the persistent save directory. On a first start it
     has no checkpoint tracker, and Slime's parse normalizes such a ``--load`` to
-    ``ref_load``, ``None`` here; the HF checkpoint is then the source.
+    ``ref_load``, ``None`` here; the HF checkpoint is then the source. Without
+    ``--ref-load`` and ``--hf-checkpoint`` the arguments are a deployment's that
+    names no model, and ``--load`` stays.
     """
     if args.megatron_to_hf_mode != "bridge":
         return
@@ -197,9 +216,8 @@ def use_megatron_bridge_first_start_load(args: SlimeArguments) -> None:
         return
     first_start_load = args.ref_load or args.hf_checkpoint
     if not isinstance(first_start_load, str) or not first_start_load.strip():
-        raise RuntimeError(
-            "Megatron Bridge first start requires --ref-load or --hf-checkpoint when --load has no checkpoint"
-        )
+        # A deployment that names no model: the driver of each job adds the --hf-checkpoint of its scenario's model.
+        return
     args.load = first_start_load
     args.start_rollout_id = 0
 

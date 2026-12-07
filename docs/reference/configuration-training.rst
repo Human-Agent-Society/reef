@@ -9,12 +9,12 @@ each job. To choose a training backend, see `Train <../user-guide/production.rst
 A minimal example
 -----------------
 
-This deployment file (``serve.yaml``) serves on four GPUs and trains on four other GPUs of an eight-GPU host:
+This deployment file (``serve.yaml``) serves on four GPUs and trains on four other GPUs of an eight-GPU host. It
+names no model: the recipe file of each scenario names the model that the scenario trains.
 
 .. code:: yaml
 
    inference:
-     model-path: Qwen/Qwen3-8B
      num-gpus: 4
    training:
      backend: slime
@@ -28,6 +28,7 @@ here of `SFT <../user-guide/recipes/sft.rst>`__, whose page has the whole file:
 
 .. code:: yaml
 
+   model: Qwen/Qwen3-8B
    recipe:
      config:
        job-parameters:
@@ -73,8 +74,9 @@ driver starts. A worker-specific error fails the job.
      - The optimizer, the learning rate and the loss.
    * - ``hf-checkpoint``
      - Deployment
-     - The starting weights of a scenario that names no model. It must match ``inference.model-path``. Explicit
-       architecture flags override the model's Hugging Face config.
+     - The starting weights of a scenario that names no model, on a deployment that names one: it must match
+       ``inference.model-path``. Leave both out, and each scenario names its model. Explicit architecture flags
+       override the model's Hugging Face config.
    * - ``actor-num-nodes``, ``actor-num-gpus-per-node``
      - Deployment
      - The training GPUs.
@@ -122,7 +124,8 @@ deployment file.
 
 - Upload trajectories with the `trajectory upload <http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__,
   or import records with ``POST /reef/records``.
-- Set the starting weights with ``inference.model-path``. The trainer uses the GPUs of
+- Name the starting weights with the recipe file's ``model``, or with ``inference.model-path``. The trainer uses the
+  GPUs of
   ``training.options.actor-*``.
 - Leave out the inference engine settings, the ``teacher`` section and the ``generator`` section.
 - Mount no composite recipe on the scenarios.

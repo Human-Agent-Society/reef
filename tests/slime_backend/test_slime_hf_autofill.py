@@ -203,3 +203,13 @@ def test_autofill_derives_no_layout_of_an_unknown_model_type_and_keeps_written_l
     # The written flags stay as they are, and the older spelling of rope adds no second one.
     assert flags["--normalization"] is True and "--position-embedding-type" not in flags
     assert flags["--swiglu"] is True and flags["--qk-layernorm"] is True
+
+
+@pytest.mark.unit
+def test_autofill_pads_the_vocabulary_to_the_configs_size_unless_a_vocabulary_flag_is_written() -> None:
+    assert (
+        _flags(hf_architecture_arguments([], _dense_hf_config(vocab_size=151936)))["--padded-vocab-size"] == "151936"
+    )
+    for written in (["--padded-vocab-size=152064"], ["--vocab-size=151643"]):
+        flags = _flags(hf_architecture_arguments(written, _dense_hf_config(vocab_size=151936)))
+        assert "--padded-vocab-size" not in flags or flags["--padded-vocab-size"] == "152064"

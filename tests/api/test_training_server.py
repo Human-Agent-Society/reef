@@ -20,12 +20,14 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import written_pid
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
+from recipes.sao.recipe import SAORecipe
 from reef import deploy
 from reef.api.app import create_app
 from reef.api.assembly.server import recipe_of
 from reef.artifact import Artifact, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend, RepositoryBackendContext
 from reef.config.parsing import mounted_recipe_settings, recipe_settings_from_mapping
 from reef.config.settings import RecipeSettings, ServiceSettings
+from reef.config.training import training_recipe_config
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
@@ -466,11 +468,10 @@ def test_a_stage_key_reaches_the_record_to_sample_stage_only(stub_repository, tm
 
 
 @pytest.mark.unit
-def test_build_dispatcher_and_a_weight_recipe_require_the_model_path(stub_repository, tmp_path) -> None:
-    with pytest.raises(ValueError, match=r"inference\.model_path is required"):
-        build(tmp_path, model_path="")
-    with pytest.raises(ValueError, match=r"reef\.model_path is required"):
-        load(recipe=SAO_RECIPE, model_path="")
+def test_a_weight_recipe_of_a_deployment_that_names_no_model_loads_without_one(stub_repository, tmp_path) -> None:
+    # Each scenario names its model (RFC #1972): the deployment's recipes load with no model of their own.
+    assert load(recipe=SAO_RECIPE, model_path="") is not None
+    assert training_recipe_config(SAORecipe, {}, model_path=None) == {"data": {}}
 
 
 class HeldJobComponent(StubTrainingComponent):

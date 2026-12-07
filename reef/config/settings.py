@@ -120,7 +120,12 @@ class ServiceSettings:
         help="Reserved. Startup refuses a value, because Reef starts or names its engines itself.",
     )
     model_path: str | None = config_option(
-        None, public_path=("inference", "model_path"), help="Local model directory or Hugging Face repository ID."
+        None,
+        public_path=("inference", "model_path"),
+        help=(
+            "Local model directory or Hugging Face repository ID: the model of a scenario that names none. Unset with"
+            " Slime, each scenario names its model (the recipe file's model)."
+        ),
     )
     inference_backend: str | None = config_option(
         None,

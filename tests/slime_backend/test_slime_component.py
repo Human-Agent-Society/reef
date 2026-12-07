@@ -1298,7 +1298,7 @@ def build_calls(tmp_path, monkeypatch):
         calls["groups"] = (FakeTrainGroup(args.save_hf), FakeTrainGroup(None))
         return calls["groups"]
 
-    def storage(received, retention):
+    def storage(received, retention, check_capacity=True):
         calls["retention"] = retention
         return checkpoint_storage(tmp_path, critic_root=tmp_path / "megatron-critic")
 
@@ -1947,6 +1947,15 @@ def test_bridge_mode_first_start_falls_back_to_initial_checkpoint(
     )
     startup.use_megatron_bridge_first_start_load(args)
     assert (args.load, args.start_rollout_id) == (str(resume) if resumable else expected_load, expected_rollout_id)
+
+
+def test_bridge_mode_startup_of_a_deployment_that_names_no_model_keeps_its_load(tmp_path: Path) -> None:
+    """Each job's driver adds the --hf-checkpoint of its scenario's model; the startup parse has none."""
+    args = SimpleNamespace(
+        megatron_to_hf_mode="bridge", load=str(tmp_path), ref_load=None, hf_checkpoint=None, start_rollout_id=None
+    )
+    startup.use_megatron_bridge_first_start_load(args)
+    assert (args.load, args.start_rollout_id) == (str(tmp_path), None)
 
 
 def start_args(tmp_path: Path, **overrides: object) -> SimpleNamespace:

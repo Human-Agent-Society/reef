@@ -48,9 +48,12 @@ class TrainingDeployment(ABC):
     ``requires_local_model`` is whether the host needs the model on disk when
     no local engine serves it. A hosted integration sets False, and deployment
     resolution then keeps the model identifier as written.
+    ``trains_scenario_models`` is whether the integration trains each scenario's own model, so a deployment may
+    name no model (``inference.model-path``) and each scenario names its own.
     """
 
     requires_local_model: bool = True
+    trains_scenario_models: bool = False
     supports_teacher_engine: bool = False
     default_serving: DefaultServing = "engines"
 

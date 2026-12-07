@@ -689,11 +689,14 @@ def task_session(args: SlimeArguments, token: str) -> HarborRolloutSession | Non
     for previous in SESSIONS.values():
         previous.close()
     SESSIONS.clear()
+    model = args.hf_checkpoint
+    if model is None:
+        raise RuntimeError("a task job's rollouts need the --hf-checkpoint of the scenario's model")
     source = TaskJobSource.from_record(record)
     top_k = head_count(args)
     chat = EngineChat(
         f"http://{args.sglang_router_ip}:{args.sglang_router_port}",
-        model_path=args.hf_checkpoint,
+        model_path=model,
         timeout_s=source.timeout_seconds,
         runtime_load_id=f"slime:{source.job_id}",
         distribution={
@@ -705,7 +708,7 @@ def task_session(args: SlimeArguments, token: str) -> HarborRolloutSession | Non
         topk_logprobs=top_k,
         template_kwargs=args.apply_chat_template_kwargs,
     )
-    SESSIONS[token] = HarborRolloutSession(source, chat=chat, model=args.hf_checkpoint, top_k=top_k)
+    SESSIONS[token] = HarborRolloutSession(source, chat=chat, model=model, top_k=top_k)
     return SESSIONS[token]
 
 

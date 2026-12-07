@@ -361,6 +361,11 @@ def default_start(recipe: Recipe, live: LiveObjects, model: str | None = None) -
             )
         start = component_default_start(recipe, live)
         return start if model is None else DefaultStart(files=start.files, inputs={**start.inputs, MODEL_INPUT: model})
+    if model is None and names_no_model(facts):
+        raise ReefError(
+            "this deployment names no model (inference.model-path), so each scenario names the model that it "
+            "trains: set model in the recipe file, or pass --model to reef scenario mount"
+        )
     if model is not None and model != facts.default_start_inputs.get(MODEL_INPUT):
         runtime = live.runtime
         if not facts.trains_scenario_models or (runtime is not None and not runtime.serves_scenario_models):
@@ -370,6 +375,21 @@ def default_start(recipe: Recipe, live: LiveObjects, model: str | None = None) -
             )
         return component_default_start(recipe, live, model)
     return component_default_start(recipe, live)
+
+
+def names_no_model(facts: TrainingBackendFacts) -> bool:
+    """Whether the training backend of ``facts`` trains each scenario's model and its configuration names none, so
+    that each scenario names its own."""
+    return facts.trains_scenario_models and MODEL_INPUT not in facts.default_start_inputs
+
+
+def deployment_model(recipe: Recipe, live: LiveObjects) -> str | None:
+    """The model of a scenario of ``recipe`` that names none: that of the default start of ``live``'s components, or
+    None when the training backend's configuration names no model (``names_no_model``)."""
+    facts = live.training_facts
+    if facts is not None and names_no_model(facts):
+        return None
+    return root_model(component_default_start(recipe, live).inputs)
 
 
 def root_model(inputs: Mapping[str, str]) -> str | None:

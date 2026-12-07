@@ -14,13 +14,12 @@ from tests.support.slime_stack import worker_args
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
-from reef.core.errors import RuntimeConfigError
 from reef.core.job_data import JobData
 from reef.core.snapshot import RootSource
 from reef.core.weight_layout import ArtifactFormat
 from reef.train.component import ScenarioRoot, TrainingJob, training_backend_facts
 from reef.train.slime_backend import component as slime_component
-from reef.train.slime_backend.component import MODEL_FILE
+from reef.train.slime_backend.component import MODEL_FILE, startup_architecture_arguments
 from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.launch import SlimeDeployment, component_factory
 
@@ -49,7 +48,9 @@ def parsed(tmp_path, monkeypatch):
         "prepare_slime_arguments",
         lambda arguments, **options: (worker_args(tmp_path, **values), None),
     )
-    monkeypatch.setattr(slime_component, "prepare_checkpoint_storage", lambda args, retention: None)
+    monkeypatch.setattr(
+        slime_component, "prepare_checkpoint_storage", lambda args, retention, check_capacity=True: None
+    )
 
     def use(**parsed_values: object) -> None:
         values.update({"megatron_lora_rank": 0, "hf_checkpoint": MODEL, **parsed_values})
@@ -153,8 +154,10 @@ def test_the_facts_read_each_option_as_the_deployment_writes_it() -> None:
     ]
     assert SlimeFacts.from_arguments([*arguments, "--megatron-lora-rank=16"]) == SlimeFacts("/m", 16, 16, ("a", "b"))
     assert SlimeFacts.from_arguments([*arguments, "--megatron-lora-alpha=32"]) == SlimeFacts("/m", 4, 32, ("a", "b"))
-    with pytest.raises(ValueError, match="name no --hf-checkpoint"):
-        SlimeFacts.from_arguments(["--lr=1e-06"])
+    # Options without --hf-checkpoint name no model: each scenario names its own.
+    assert SlimeFacts.from_arguments(["--lr=1e-06"]) == SlimeFacts(None)
+    with pytest.raises(ValueError, match="names no model"):
+        SlimeFacts.from_arguments(["--hf-checkpoint"])
     with pytest.raises(ValueError, match="are integers"):
         SlimeFacts.from_arguments(["--hf-checkpoint=/m", "--megatron-lora-rank=eight"])
     with pytest.raises(ValueError, match="need a positive lora_rank"):
@@ -164,10 +167,40 @@ def test_the_facts_read_each_option_as_the_deployment_writes_it() -> None:
 
 
 @pytest.mark.unit
-def test_options_without_a_model_state_no_facts() -> None:
+def test_options_without_a_model_start_each_scenario_from_the_model_that_it_names(tmp_path) -> None:
     config = {"type": SlimeDeployment.component_type, "settings": {"training_backend_options": {"lr": 1e-6}}}
-    with pytest.raises(RuntimeConfigError, match="name no --hf-checkpoint"):
-        training_backend_facts(config, model_path=MODEL, environ={})
+    facts = training_backend_facts(config, model_path="", environ={})
+    assert isinstance(facts, SlimeFacts) and facts.hf_checkpoint is None and facts.trains_scenario_models
+    # No default start: a scenario that names no model has nothing to start from.
+    assert dict(facts.default_start_inputs) == {}
+    with pytest.raises(ValueError, match="names no model"):
+        facts.default_start()
+    start = facts.model_start("org/coder")
+    assert dict(start.inputs) == {"model": "org/coder"}
+    facts.check_root_start(ScenarioRoot(Artifact.local(tmp_path), RootSource("default", inputs=start.inputs)))
+    lora = SlimeFacts(None, 8, 8)
+    assert dict(lora.model_start("org/coder").inputs)["lora_rank"] == "8"
+
+
+@pytest.mark.unit
+def test_the_startup_parse_of_options_without_a_model_gets_a_layout_that_every_parallel_size_divides() -> None:
+    assert startup_architecture_arguments(["--hf-checkpoint=/m", "--tensor-model-parallel-size=8"]) == ()
+    flags = dict(
+        flag[2:].split("=", 1)
+        for flag in startup_architecture_arguments(
+            [
+                "--tensor-model-parallel-size=4",
+                "--pipeline-model-parallel-size=4",
+                "--decoder-last-pipeline-num-layers=3",
+                "--num-layers-per-virtual-pipeline-stage=2",
+                "--expert-model-parallel-size=8",
+            ]
+        )
+    )
+    heads, layers = int(flags["num-attention-heads"]), int(flags["num-layers"])
+    assert heads % 4 == 0 and int(flags["hidden-size"]) % heads == 0
+    # Three full stages of two virtual stages each, and the last stage's three layers.
+    assert (layers - 3) % (3 * 2) == 0 and int(flags["num-experts"]) % 8 == 0
 
 
 def test_the_facts_need_no_training_framework() -> None:

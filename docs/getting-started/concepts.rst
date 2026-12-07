@@ -85,27 +85,26 @@ The smallest complete example
 The ``minimal`` recipe fine-tunes a model on the runs that pass your own check. Its two files are in
 `recipes/minimal/examples/slime/ <../../recipes/minimal/examples/slime/>`__.
 
-The deployment file names the training backend and the storage. Its ``inference.model-path`` is the model of each
-scenario whose recipe file names none; Slime checks its options against that model when Reef starts. These are its
-main lines. ``REEF_MINIMAL_STATE_DIR`` is an environment variable that you set to a directory for Reef's state:
+The deployment file names the GPUs, the training backend and the storage. It names no model. These are its main
+lines. ``REEF_MINIMAL_STATE_DIR`` is an environment variable that you set to a directory for Reef's state:
 
 .. code:: yaml
 
    # serve.yaml: what Reef runs
    inference:
-     model-path: ~/models/Qwen2.5-1.5B-Instruct
+     num-gpus: 1
    training:
      backend: slime
    storage:
      artifact-repository: ${REEF_MINIMAL_STATE_DIR:?}/artifacts.git
 
-The recipe file names the recipe class and its settings. This is the file, with one of Slime's training
-hyperparameters:
+The recipe file names the scenario's model, the recipe class and its settings. This is the file, with one of
+Slime's training hyperparameters:
 
 .. code:: yaml
 
    # recipe.yaml: how the scenario learns
-   # model: Qwen/Qwen2.5-7B-Instruct  # another model for this scenario; without it, the deployment's
+   model: Qwen/Qwen2.5-1.5B-Instruct  # the model that the scenario serves and trains
    recipe:
      implementation: recipes.minimal.recipe:MinimalRecipe
      config:

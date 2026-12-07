@@ -78,7 +78,8 @@ The model
   hosts and the training host see. Slime trains it in the scenario's own save root
   (`Slime options <configuration-training.rst>`__). Tinker and Spindle train only the deployment's model.
 - A scenario without a ``model`` serves the deployment's model, ``inference.upstream-model`` or
-  ``inference.model-path``. A provider deployment without ``inference.upstream-model`` refuses such a scenario.
+  ``inference.model-path``. A provider deployment without ``inference.upstream-model``, and a Slime deployment
+  without ``inference.model-path``, refuse such a scenario.
 - A scenario's model is set when it is created: a recipe file with another model fails on an existing scenario
   (409). Mounting another recipe keeps the scenario's model, so its artifacts stay of one model.
 - ``reef scenario mount --model`` names the model in place of the file's.
