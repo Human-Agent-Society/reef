@@ -388,7 +388,9 @@ def test_local_inference_component_listens_on_loopback_and_records_its_address(t
     service = local_inference_component(config, settings)
     port = int(service["command"][service["command"].index("--port") + 1])
     assert service["name"] == INFERENCE_COMPONENT_PROCESS
-    assert service["endpoint"] == config["reef"]["inference_remote"]["components"][0]["url"] == f"http://127.0.0.1:{port}"
+    assert (
+        service["endpoint"] == config["reef"]["inference_remote"]["components"][0]["url"] == f"http://127.0.0.1:{port}"
+    )
     assert port != settings.port
     assert service["command"][1:] == [
         "-m",

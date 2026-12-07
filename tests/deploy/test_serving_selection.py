@@ -164,7 +164,10 @@ def test_a_profile_shapes_each_engine_group_and_num_gpus_counts_the_host_s_servi
         ({"inference_profiles": {"a": {}}, "tensor_parallel_size": 2}, "set tensor-parallel-size and options in"),
         ({"inference_profiles": {"a": {}}, "inference_options": {"x": 1}}, "set tensor-parallel-size and options in"),
         ({"inference_profiles": {"a": {"gpus": 2}}}, r"inference\.profiles\.a has unknown fields: gpus"),
-        ({"inference_profiles": {"a": {"num-gpus": 3, "tensor-parallel-size": 2}}}, r"profiles\.a\.num-gpus must be div"),
+        (
+            {"inference_profiles": {"a": {"num-gpus": 3, "tensor-parallel-size": 2}}},
+            r"profiles\.a\.num-gpus must be div",
+        ),
         ({"inference_profiles": {"a": {"num-gpus": 0}}}, r"inference\.profiles\.a\.num-gpus must be positive"),
         ({"inference_profiles": {"a": {"options": {"port": 1}}}}, r"inference\.profiles\.a\.options"),
         ({"inference_profiles": {"a": {"num-gpus": 4}}, "inference_num_gpus": 2}, "hold at least one engine group"),

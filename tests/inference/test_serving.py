@@ -717,11 +717,15 @@ def test_engine_groups_serve_each_scenario_in_groups_of_its_own(tmp_path):
     route_a, route_b = group_route("full-1", "a", loaded_a), group_route("full-2", "b", loaded_b)
     assert serving.served_artifact("a", "math") == route_a and serving.served_artifact("b", "code") == route_b
     assert serving.served_artifact("a", "code") is None
-    assert serving.served_model_name("math") == route_a.model_name and serving.served_model_name("other") == "test-model"
+    assert (
+        serving.served_model_name("math") == route_a.model_name and serving.served_model_name("other") == "test-model"
+    )
     assert launcher.engines["full-1"].backend.generate() == (a.local_path, a.local_path)
     assert launcher.engines["full-2"].backend.generate() == (b.local_path, b.local_path)
     # The GPUs hold two groups, so a third checkpoint gets none, and no group changes.
-    with pytest.raises(ReefError, match=r"each of the 2 engine groups .* artifact 'c' of scenario 'math' has no group"):
+    with pytest.raises(
+        ReefError, match=r"each of the 2 engine groups .* artifact 'c' of scenario 'math' has no group"
+    ):
         serving.serve_artifact(c, scenario="math", serving_config={})
     assert list(launcher.engines) == ["full-1", "full-2"] and launcher.stopped == []
 

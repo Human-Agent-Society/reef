@@ -36,8 +36,8 @@ from reef.control.workers.serving import ServingWorker
 from reef.core.errors import ScenarioDeletedError
 from reef.core.messages import MessageError
 from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
-from reef.inference.engine_groups import EngineGroupLauncher, EngineGroupsRuntime, GroupBinding
 from reef.inference.engine_clients import DeploymentEngineClients
+from reef.inference.engine_groups import EngineGroupLauncher, EngineGroupsRuntime, GroupBinding
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.interfaces import (
     FixedEngineClients,

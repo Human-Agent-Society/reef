@@ -23,8 +23,8 @@ from reef.artifact import BASE_FILE, Artifact, BaseRoot
 from reef.core.errors import ReefError, RuntimeConfigError
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat, WeightFiles
 from reef.inference import deployment as deployment_module
-
 from reef.inference.deployment import InferenceConnection, InferenceService
+from reef.inference.engine_groups import EngineGroupsRuntime
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.engines.vllm.chat import VLLMInferenceHandler
 from reef.inference.http import ProviderRequestHeaders
@@ -47,7 +47,6 @@ from reef.inference.remote.runtime import ComponentEngines, RemoteServingRuntime
 from reef.inference.remote.server import EngineGroup, RemoteInferenceServer
 from reef.inference.remote.service import RemoteControl, RemoteInferenceBackend, RemoteInferenceService
 from reef.inference.residency import AdapterCapacityExhaustedError, adapter_name
-from reef.inference.engine_groups import EngineGroupsRuntime
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime
 
 CONTROL_TOKEN = "control-secret"
@@ -559,7 +558,8 @@ def test_a_full_weight_pin_refuses_conflicting_native_selections(component, serv
     assert refused.value.code == 421
     assert not component[3][-1].engines.generation_started.is_set()
     assert (
-        pinned_request(group_url(component[0]), server.engine, full_weight_name("toy", "owner:6"), model="toy")["text"] == "AAA"
+        pinned_request(group_url(component[0]), server.engine, full_weight_name("toy", "owner:6"), model="toy")["text"]
+        == "AAA"
     )
 
 
@@ -647,7 +647,10 @@ def test_a_full_adapter_capacity_keeps_the_incumbent_scenario_available(componen
         served = runtime.served_artifact(artifact.artifact_id, "math")
         assert served is not None
         assert (
-            pinned_request(group_url(component[0]), server.engine, served.model_name, adapter=served.model_name)["text"] == "AAA"
+            pinned_request(group_url(component[0]), server.engine, served.model_name, adapter=served.model_name)[
+                "text"
+            ]
+            == "AAA"
         )
     finally:
         runtime.shutdown()
@@ -714,7 +717,9 @@ def test_adapter_restore_retries_every_scenario_after_a_partial_failure(
             served = runtime.served_artifact(artifacts[scenario].artifact_id, scenario)
             assert served is not None
             assert (
-                pinned_request(group_url(component[0]), server.engine, served.model_name, adapter=served.model_name)["text"]
+                pinned_request(group_url(component[0]), server.engine, served.model_name, adapter=served.model_name)[
+                    "text"
+                ]
                 == marker * 3
             )
     finally:
@@ -1397,12 +1402,23 @@ def test_settings_refuse_invalid_sections(section, match):
 
 def test_settings_read_dashed_keys_and_the_older_url_form():
     settings = RemoteInferenceSettings.from_mapping(
-        {"components": [{"url": "https://host.example/", "num-gpus": 8}], "control-token-env": "A", "inference-token-env": "B"}
+        {
+            "components": [{"url": "https://host.example/", "num-gpus": 8}],
+            "control-token-env": "A",
+            "inference-token-env": "B",
+        }
     )
-    assert (settings.url, settings.control_token_env, settings.inference_token_env) == ("https://host.example", "A", "B")
+    assert (settings.url, settings.control_token_env, settings.inference_token_env) == (
+        "https://host.example",
+        "A",
+        "B",
+    )
     assert settings.components == (RemoteComponent("https://host.example", num_gpus=8),)
     # A component without num-gpus holds one engine group; one with num-gpus as many as fit.
-    assert [component.engine_groups(2) for component in (RemoteComponent("https://a"), settings.components[0])] == [1, 4]
+    assert [component.engine_groups(2) for component in (RemoteComponent("https://a"), settings.components[0])] == [
+        1,
+        4,
+    ]
     # The older form names the same components, each without num-gpus.
     older = RemoteInferenceSettings.from_mapping(
         {"url": "https://host.example", "slot-urls": ["https://b.example/", "http://c.example:8000"]}
@@ -1423,7 +1439,10 @@ def test_settings_read_dashed_keys_and_the_older_url_form():
         }
     )
     assert full.to_dict() == {
-        "components": [{"url": "https://host.example", "num_gpus": None}, {"url": "https://b.example", "num_gpus": None}],
+        "components": [
+            {"url": "https://host.example", "num_gpus": None},
+            {"url": "https://b.example", "num_gpus": None},
+        ],
         "control_token_env": "A",
         "inference_token_env": "B",
         "startup_timeout_s": 90.5,
@@ -1671,9 +1690,7 @@ def test_a_base_root_reaches_the_component_as_the_base_models_files_or_as_no_loa
     adapters.shutdown()
 
 
-def test_engine_groups_serve_each_scenario_on_the_components_that_have_room(
-    component, server, tmp_path, monkeypatch
-):
+def test_engine_groups_serve_each_scenario_on_the_components_that_have_room(component, server, tmp_path, monkeypatch):
     monkeypatch.setattr(FakeEngines, "recover", lambda engines: 0)
     url, events, services = component[0], component[1], component[3]
     other = RemoteInferenceServer(

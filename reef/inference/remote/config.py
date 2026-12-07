@@ -255,7 +255,9 @@ class RemoteInferenceSettings:
             if not isinstance(slot_urls, (list, tuple)):
                 raise ValueError("inference.remote.slot-urls must be a list of URLs")
             urls = [component_url(older["url"], "inference.remote.url")]
-            urls.extend(component_url(url, f"inference.remote.slot-urls[{index}]") for index, url in enumerate(slot_urls))
+            urls.extend(
+                component_url(url, f"inference.remote.slot-urls[{index}]") for index, url in enumerate(slot_urls)
+            )
             values["components"] = [{"url": url} for url in urls]
         if "components" not in values:
             raise ValueError("inference.remote requires components")
