@@ -1,10 +1,11 @@
 """``reef scenario mount``: mount a recipe file on a scenario of a running Reef.
 
-A deployment file holds no recipe (RFC #1861); a scenario mounts its recipe. The command reads a recipe file, which
-holds the ``recipe`` section and, optionally, the ``activation`` and ``pipeline`` sections, as one recipe object
-(``recipe_object``). It sends the object to ``POST /reef/scenarios``, which creates the scenario when it does not
-exist and mounts the recipe on it (``reef.api.routes.scenarios``). Only the service token mounts a recipe. With
-``--model``, a new scenario serves that model, and an existing scenario must serve it already.
+A deployment file holds no recipe (RFC #1861) and no scenario's model (RFC #1972); a scenario mounts its recipe and
+names its model. The command reads a recipe file (``read_recipe_file``), which holds the ``recipe`` section and,
+optionally, the ``activation`` and ``pipeline`` sections, as one recipe object, and the ``model`` that the scenario
+serves. It sends both to ``POST /reef/scenarios``, which creates the scenario when it does not exist and mounts the
+recipe on it (``reef.api.routes.scenarios``). Only the service token mounts a recipe. A new scenario serves the
+model, and an existing scenario must serve it already; ``--model`` names it in place of the file.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import os
 import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -25,18 +27,38 @@ from reef.core.errors import DeployConfigError
 RECIPE_FILE_SECTIONS = ("activation", "pipeline")
 
 
-def recipe_object(path: Path) -> dict[str, Any]:
-    """The recipe object of the recipe file ``path``: the keys of its ``recipe`` section, and its ``activation`` and
-    ``pipeline`` sections under their names. ``${VAR}`` references expand from the environment.
+@dataclass(frozen=True)
+class RecipeFile:
+    """What a recipe file gives a scenario.
 
-    Raise ``DeployConfigError`` for a file without a ``recipe`` section, and for one with another section.
+    Values: ``recipe`` is the recipe object: the keys of the file's ``recipe`` section, and its ``activation`` and
+    ``pipeline`` sections under their names. ``model`` is None, or the non-empty model of the file's ``model`` key:
+    the model that the scenario serves, such as a provider's model name or a Hugging Face repository.
+
+    Purpose: ``read_recipe_file`` makes it; ``reef scenario mount`` sends both to ``POST /reef/scenarios``.
+    """
+
+    recipe: dict[str, Any]
+    model: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.model is not None and (not isinstance(self.model, str) or not self.model.strip()):
+            raise DeployConfigError("a recipe file's model is a non-empty string")
+
+
+def read_recipe_file(path: Path) -> RecipeFile:
+    """The recipe object and the model of the recipe file ``path``. ``${VAR}`` references expand from the
+    environment.
+
+    Raise ``DeployConfigError`` for a file without a ``recipe`` section, for one with another section than
+    ``recipe``, ``RECIPE_FILE_SECTIONS`` and ``model``, and for a ``model`` that is no non-empty string.
     """
     loaded = load_config(path)
-    sections = set(loaded) - {"recipe", *RECIPE_FILE_SECTIONS}
+    sections = set(loaded) - {"recipe", "model", *RECIPE_FILE_SECTIONS}
     if sections:
         raise DeployConfigError(
-            f"recipe file {path} holds {', '.join(sorted(sections))}: a recipe file holds recipe, activation and "
-            "pipeline; the deployment file holds the rest"
+            f"recipe file {path} holds {', '.join(sorted(sections))}: a recipe file holds recipe, activation, "
+            "pipeline and model; the deployment file holds the rest"
         )
     recipe = loaded.get("recipe")
     if not isinstance(recipe, Mapping):
@@ -45,7 +67,15 @@ def recipe_object(path: Path) -> dict[str, Any]:
     for section in RECIPE_FILE_SECTIONS:
         if loaded.get(section) is not None:
             mounted[section] = loaded[section]
-    return mounted
+    model = loaded.get("model")
+    if model is not None and not isinstance(model, str):
+        raise DeployConfigError(f"recipe file {path}: model is a non-empty string")
+    return RecipeFile(mounted, None if model is None else model.strip())
+
+
+def recipe_object(path: Path) -> dict[str, Any]:
+    """The recipe object of the recipe file ``path`` (``RecipeFile.recipe``), without its model."""
+    return read_recipe_file(path).recipe
 
 
 def mount(
@@ -94,17 +124,21 @@ def main(argv: Sequence[str]) -> None:
     mounting.add_argument(
         "--model",
         default=None,
-        help="The model that a new scenario serves, such as a provider's model (default: the deployment's model).",
+        help=(
+            "The model that a new scenario serves, such as a provider's model, in place of the recipe file's model "
+            "(default: the recipe file's, else the deployment's)."
+        ),
     )
     arguments = parser.parse_args(list(argv))
+    recipe_file = read_recipe_file(arguments.recipe_file)
     answer = mount(
         arguments.url,
         arguments.token,
         arguments.scenario,
-        recipe_object(arguments.recipe_file),
-        model=arguments.model,
+        recipe_file.recipe,
+        model=recipe_file.model if arguments.model is None else arguments.model,
     )
     print(json.dumps({"scenario": answer.get("scenario"), "recipe": answer.get("recipe")}, indent=2))
 
 
-__all__ = ["RECIPE_FILE_SECTIONS", "main", "mount", "recipe_object"]
+__all__ = ["RECIPE_FILE_SECTIONS", "RecipeFile", "main", "mount", "read_recipe_file", "recipe_object"]
