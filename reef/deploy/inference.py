@@ -197,7 +197,8 @@ def local_inference_component(config: dict[str, Any], settings: ServiceSettings)
     the deployment (``RAY_ADDRESS``, which ``reef serve`` sets when the
     training backend runs on Ray, or ``training.ray-address``), so its
     engines and the training workers reserve separate GPUs; otherwise it
-    starts its own.
+    starts its own. Its engine groups hold ``inference.num-gpus`` GPUs together:
+    ``settings`` carries the value that ``prepare_engine_serving`` resolved.
     """
     python = os.environ.get("REEF_PYTHON", sys.executable)
     port = free_loopback_port(settings.port)
@@ -218,6 +219,8 @@ def local_inference_component(config: dict[str, Any], settings: ServiceSettings)
         str(port),
         "--work-dir",
         str(Path(config.get("run_dir", ".reef/run")) / INFERENCE_COMPONENT_PROCESS),
+        "--num-gpus",
+        str(settings.inference_num_gpus),
         "--shared-filesystem",
     ]
     if settings.ray_address:

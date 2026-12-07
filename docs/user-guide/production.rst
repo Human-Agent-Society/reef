@@ -414,7 +414,10 @@ To serve on a GPU host apart from Reef, install Reef and SGLang on that host and
 
 .. code:: bash
 
-   python -m reef.inference.remote --port 8000
+   python -m reef.inference.remote --port 8000 --num-gpus 8
+
+``--num-gpus`` is the number of the host's GPUs that Reef's engines may use. A start that needs more GPUs than are free
+fails at once. Without it, a start waits until Ray can place its GPUs.
 
 Set ``REEF_REMOTE_CONTROL_TOKEN`` and ``REEF_REMOTE_INFERENCE_TOKEN`` to two different values on both hosts: the
 control token can start model code and replace weights. Prefer HTTPS for ``inference.remote.url``. One runtime

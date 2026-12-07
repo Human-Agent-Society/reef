@@ -1,7 +1,7 @@
 """The Reef server's inference runtimes for engines that run on an inference component.
 
-Requests go to the component, which forwards them to its engines. The
-control plane controls the component itself and serves published snapshots
+Requests go to the component's default engine group (``DEFAULT_ENGINE_GROUP``), which forwards them to the
+group's engines. The control plane controls that group and serves published snapshots
 (kind ``remote_serving``): each scenario's adapter
 (``reef.inference.serving.AdapterServingRuntime``) or one scenario's full
 weights (``reef.inference.serving.FullWeightServingRuntime``), as the training
@@ -205,7 +205,8 @@ class ComponentEngines(ServingEngines):
 
     @property
     def base_url(self) -> str:
-        return self.service.settings.url
+        """The URL of the service's engine group on the component, which takes the engines' requests."""
+        return self.service.control.url
 
     @property
     def request_pinning(self) -> bool:
@@ -328,7 +329,7 @@ class RemoteServingRuntimeFactory(RuntimeFactory):
                 drain_timeout_s=config["inference_timeout_s"],
             )
             handler = handler_factory.from_config(
-                url,
+                service.control.url,
                 model_path=model_path,
                 timeout_s=config["inference_timeout_s"],
                 **dict(config["inference_handler_config"]),

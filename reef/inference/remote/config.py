@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import Any
@@ -11,8 +12,15 @@ from urllib.parse import urlsplit
 from reef.core.config import config_option
 from reef.core.values import JsonValue
 
-#: Every control route is under this path. Any other path is an inference request for the engines.
+#: A component's own control routes, and each engine group's, are under this path. Any other path under an engine
+#: group's URL (``engine_group_url``) is an inference request for that group's engines.
 CONTROL_PATH = "/reef/control/v1"
+#: Each engine group of a component has its routes under ``<component URL>/groups/<group>``.
+ENGINE_GROUPS_PATH = "/groups"
+#: The engine group that serves a deployment's one model.
+DEFAULT_ENGINE_GROUP = "default"
+#: An engine group's name: 1 to 64 ASCII letters, digits, ``-`` and ``_``, starting with a letter or a digit.
+ENGINE_GROUP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 #: The control request header with the sender's serving-owner sequence, a positive decimal integer.
 OWNER_SEQUENCE_HEADER = "x-reef-owner-sequence"
 DEFAULT_CONTROL_TOKEN_ENV = "REEF_REMOTE_CONTROL_TOKEN"
@@ -70,6 +78,17 @@ def component_url(value: object, setting: str) -> str:
     ):
         raise ValueError(f"{setting} must be an HTTP(S) URL without credentials, query or fragment")
     return value.rstrip("/")
+
+
+def engine_group_url(component: str, group: str) -> str:
+    """The base URL of the engine group ``group`` on the component at the base URL ``component``.
+
+    The group's control routes are under ``CONTROL_PATH`` of this URL, and every other path of it reaches the group's
+    engines. Raise ``ValueError`` unless ``group`` matches ``ENGINE_GROUP_NAME``.
+    """
+    if not ENGINE_GROUP_NAME.fullmatch(group):
+        raise ValueError(f"engine group name {group!r} must match {ENGINE_GROUP_NAME.pattern}")
+    return f"{component.rstrip('/')}{ENGINE_GROUPS_PATH}/{group}"
 
 
 @dataclass(frozen=True)
