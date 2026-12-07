@@ -14,12 +14,11 @@ reef:
   port: 8900
   # Use tokens: [...] to accept several credentials during rotation.
   token: ${REEF_TOKEN}
-# The OpenAI-compatible provider (no /v1 suffix), its credential, and the model of
-# a scenario that names none. A recipe file's `model` names a scenario's own.
+# The OpenAI-compatible provider (no /v1 suffix) and its credential. Each scenario
+# names its model: here run.py's MODEL, which the harness sends when it creates the scenario.
 inference:
   upstream-url: https://api.openai.com
   upstream-api-key: ${REEF_UPSTREAM_API_KEY}
-  upstream-model: gpt-4o
   timeout-s: 300
 storage:
   artifact-work-dir: .reef/artifact-work

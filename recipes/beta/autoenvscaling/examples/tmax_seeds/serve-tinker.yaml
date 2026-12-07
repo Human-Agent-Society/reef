@@ -13,7 +13,6 @@ reef:
   # The Tinker runtime downloads tokenizer files and saves the initial checkpoint before /healthz answers.
   ready-timeout: 600
 inference:
-  model-path: Qwen/Qwen3.5-9B
   # How long Reef's inference route waits for one reply; a reply may be 16384 tokens.
   timeout-s: 1800
 # The generator: checks the seeds and the variants and runs the calibration rollouts, with the harbor command line.

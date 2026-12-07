@@ -1,6 +1,8 @@
 # The generated-task recipe of serve.yaml beside this file, with SPADE as its task generator. Once Reef serves,
 # mount it on the scenario that trains:
 #   reef scenario mount spade recipes/beta/spade/examples/tinker/recipe.yaml
+# The model that the scenario serves and Tinker trains a LoRA of.
+model: Qwen/Qwen3-8B
 recipe:
   implementation: reef.control.recipe:WeightTrainingRecipe
   report: reef.core.reports:ScoredRolloutReport
