@@ -26,7 +26,7 @@ from reef.samples.generated_tasks.pool import PoolReview, RetiredTask, pool_revi
 from reef.samples.generated_tasks.results import rollout_results
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings, GeneratedTaskStage
 from reef.samples.generated_tasks.training import TaskUse, task_items
-from reef.storage.data.tasks import TaskStore
+from reef.storage.data.tasks import TaskStore, TaskStoreError
 from reef.storage.scenario.samples import TrainerSamples, stage_item_id
 
 TASK_A, TASK_B, TASK_C = "harbor-00000-000", "harbor-00000-001", "harbor-00000-002"
@@ -532,6 +532,37 @@ def test_a_restart_makes_the_next_samples_that_a_stop_left_out(
     first.close()
     again = pool_pipeline(tmp_path, ScriptedGenerator(), **config)
     assert waiting(again) == [TASK_A, TASK_B]
+
+
+@pytest.mark.unit
+def test_a_task_whose_files_cannot_be_read_is_left_out_and_the_others_train(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A job end and a load make the next sample of each task. A task whose files the store cannot give now is
+    left out with an error, and the other tasks still train. The task comes back when the store gives its files."""
+    config = {"pool_capacity": 2, "review_interval": 0}
+    first = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0, 1)]), **config)
+    look_until_ready(first)
+    store = task_store(first)
+    unreadable = {stored.files_digest for stored in store.tasks(split="train") if stored.name == TASK_A}
+    path = type(store).path
+
+    def failing_path(self: TaskStore, files_digest: str) -> Path:
+        if files_digest in unreadable:
+            raise TaskStoreError(f"no files for {files_digest}")
+        return path(self, files_digest)
+
+    monkeypatch.setattr(type(store), "path", failing_path)
+    assert train(first, "job-1") == [TASK_A, TASK_B]
+    assert waiting(first) == [TASK_B], "the job end makes the next sample of the readable task alone"
+    assert f"generated task {TASK_A!r} of scenario 'tasks' is left out" in caplog.text
+    first.close()
+    again = pool_pipeline(tmp_path, ScriptedGenerator(), **config)
+    assert waiting(again) == [TASK_B], "the load leaves the task out again"
+    again.close()
+    monkeypatch.undo()
+    restored = pool_pipeline(tmp_path, ScriptedGenerator(), **config)
+    assert waiting(restored) == [TASK_B, TASK_A]
 
 
 @pytest.mark.unit

@@ -502,6 +502,28 @@ def test_status_shows_how_far_a_partly_filled_batch_still_has_to_go():
     pipeline.close()
 
 
+def test_manual_status_and_listing_name_no_automatic_job_while_samples_wait():
+    """Manual starts no automatic job, so its status counts no ready sample and the next job lists none, however
+    many untrained samples the store holds."""
+
+    class CountedJobData(Jobs):
+        def make_job_data(self, samples, data_id):
+            return JobData(data_id, samples)
+
+    context = PipelineContext("s", training_mode="manual")
+    pipeline = TrainingPipeline(context, samples=InferenceSamples(), jobs=CountedJobData(context, 2, None))
+    pipeline.push(inference("a"))
+    pipeline.push(inference("b"))
+    pipeline.advance()
+    assert pipeline.status() == {"ready_samples": 0, "buffer_size": 2}
+    assert pipeline.next_job_listing() == ()
+    # A switch to auto reads the store again, and the same samples wait for the next automatic job.
+    pipeline.set_training_mode("auto")
+    assert pipeline.status() == {"ready_samples": 2, "buffer_size": 2}
+    assert len(pipeline.next_job_listing()) == 2
+    pipeline.close()
+
+
 @pytest.mark.parametrize("mode", ["auto", "manual"])
 def test_processor_uses_shared_data_and_one_batch_assembly_hook(records, build, mode, training_requests):
     class TrajectoryJobData(Jobs):
