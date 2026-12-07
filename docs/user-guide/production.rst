@@ -299,7 +299,8 @@ Train with Tinker
 ~~~~~~~~~~~~~~~~~
 
 Tinker trains LoRA adapters on its service, so the Reef host needs no GPU. Set the backend and a state directory
-that this deployment alone uses:
+that this deployment alone uses. Each scenario names its model in its recipe file
+(`The model <../reference/configuration-recipe.rst#the-model>`__), and Tinker trains a LoRA of that model:
 
 .. code:: yaml
 
@@ -319,14 +320,14 @@ Run the paid smoke test once for each new state directory. It trains one step on
    reef serve -c tutorials/tinker/serve.yaml
    python tutorials/tinker/smoke.py      # in another terminal, when /healthz answers
 
-A new scenario serves the base model. Each job restores the weights and the optimizer state, and saves at its end.
+A new scenario serves its base model. Each job restores the weights and the optimizer state, and saves at its end.
 ``recipe.config.job_parameters.save_interval`` of the recipe file also saves at that interval of optimizer steps. The
 next job, and a restart, continue from the last save, served or not
 (`train-from <operate.rst#train-from-an-artifact>`__ changes this). An artifact references a remote checkpoint, so
 keep the account, the project, the service and the checkpoints. Reef never deletes them, and refuses the checkpoints
 of another service. An API call with an unknown result can cost credits, or leave a checkpoint that no artifact names.
 
-Tinker's sampler serves the model by default, with limits. It serves one training scenario. It takes text messages on
+Tinker's sampler serves each scenario's model by default, with limits. It takes text messages on
 ``/v1/chat/completions`` only; tools, multimodal content, other routes, several outputs and unknown options get 400.
 A stream arrives as one SSE reply when the answer is complete. Without a token limit, the answer can fill the context
 window (1024 tokens when the service states none), and a prompt that fills the window gets 400
@@ -336,7 +337,7 @@ not train.
 Serve Tinker adapters on SGLang
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-To serve more than one scenario, or without the sampler's limits, serve the adapters on your own SGLang engine:
+To serve without the sampler's limits, serve the adapters on your own SGLang engine:
 
 .. code:: yaml
 
@@ -359,12 +360,11 @@ Train all parameters on Spindle
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 To train all parameters without your own GPUs, deploy a `Spindle <https://github.com/modal-projects/spindle>`__
-full-parameter engine on Modal for the exact base revision:
+full-parameter engine on Modal for the exact base revision. The deployment's model is the repository of ``base``, so
+leave ``inference.model-path`` out:
 
 .. code:: yaml
 
-   inference:
-     model-path: org/model
    training:
      backend: spindle_full
      options:
@@ -377,8 +377,8 @@ full-parameter engine on Modal for the exact base revision:
 
 Each checkpoint exports the weights, the tokenizer and the templates to a new release commit. Spindle serves it by
 default, and Reef's engines can load it. An import must match the base, or hold a full-parameter manifest of the same
-service; other weights get 400. Use one engine and one scenario for each base. Each job pays for the GPU start and the
-export.
+service; other weights get 400. A scenario that names another model gets 400 too. Use one Spindle engine for each
+base. Each job pays for the GPU start and the export.
 
 Serve
 -----

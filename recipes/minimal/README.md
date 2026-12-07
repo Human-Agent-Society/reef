@@ -54,6 +54,8 @@ To train on target responses that you write, use [SFT](../../docs/user-guide/rec
 
 Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
 
+- `model`: the model that the scenario serves and trains ([The model](../../docs/reference/configuration-recipe.rst#the-model)).
+  Neither example's `serve.yaml` names a model.
 - `recipe.samples.min-score`: the lowest score of a run that trains (1.0).
 - `recipe.jobs.job-samples`: the runs of one job (4 in the example).
 - `recipe.config.job-parameters.options`: on Slime, the training hyperparameters of each job, such as

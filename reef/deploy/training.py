@@ -83,6 +83,16 @@ def assemble_training_processes(config: dict[str, Any]) -> None:
     if settings.teacher_model_path and not backend.supports_teacher_engine:
         raise DeployConfigError("selected training backend does not support a teacher engine")
     model = config_value(config, "reef", "model_path")
+    configured = backend.configured_model(asdict(settings))
+    if configured is not None:
+        if isinstance(model, str) and model and model != configured:
+            raise DeployConfigError(
+                f"inference.model-path {model!r} is not the model {configured!r} that training.options name: "
+                "leave inference.model-path unset"
+            )
+        # The training options name the deployment's model.
+        config["reef"]["model_path"] = model = configured
+        settings = service_config_from_mapping(config)
     if (not isinstance(model, str) or not model) and not backend.trains_scenario_models:
         raise DeployConfigError(
             "this training backend trains the model of the deployment only: set --inference.model-path"

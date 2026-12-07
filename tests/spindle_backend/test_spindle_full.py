@@ -12,6 +12,7 @@ from tests.support.hugging_face_hub import COMMIT, MemoryHub
 from tests.support.job_data import job_data_ref
 from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient, settings
 
+from tests.support.tinker_client import SameSampler
 from reef.artifact import (
     BASE_FILE,
     REFERENCE_FILE,
@@ -21,10 +22,12 @@ from reef.artifact import (
     HuggingFaceRevision,
     read_reference,
 )
+from reef.config.loading import DeployConfigError
 from reef.config.training import training_deployment_for
 from reef.core.evaluation import PolicyModel
 from reef.core.job_data import JobData, TrajectorySample
 from reef.core.weight_layout import ArtifactFormat
+from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.tinker import TinkerInferenceRuntime
 from reef.integration.tinker.checkpoint import MANIFEST
 from reef.train.component import TrainingArtifactLayout, TrainingJob, job_id_for
@@ -214,8 +217,8 @@ def test_the_component_trains_the_repo_of_its_base_on_a_spindle_deployment(tmp_p
 
 @pytest.mark.unit
 def test_spindles_sampler_serves_the_base_as_the_base_model_and_a_snapshot_by_its_sampler(client, tmp_path):
-    runtime = TinkerInferenceRuntime(client, base_model=MODEL, service=SPINDLE, weight_kind="model")
-    lora_runtime = TinkerInferenceRuntime(client, base_model=MODEL, service=SPINDLE)
+    runtime = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL, service=SPINDLE, weight_kind="model")
+    lora_runtime = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL, service=SPINDLE)
     try:
         assert runtime.served_weight_kind == "model"
         reference = tmp_path / "reference"
@@ -363,3 +366,22 @@ def test_the_export_commits_exactly_the_checkpoints_weights_and_the_bases_tokeni
     ]
     with pytest.raises(FileNotFoundError, match="holds no Hugging Face weights"):
         upload(str(tmp_path / "volume"), "step-3/model-7", RELEASES, MODEL, COMMIT, "tinker://model-7/weights/step-3")
+
+
+@pytest.mark.unit
+def test_a_spindle_deployment_takes_its_model_from_its_base(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("TINKER_API_KEY", "spindle-key")
+    options = {"state-dir": str(tmp_path / "state"), "base-url": SPINDLE, "base": BASE, "release-repo": RELEASES}
+    raw = {"training": {"backend": "spindle_full", "options": options}}
+    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
+    assert config["reef"]["model_path"] == MODEL
+    with pytest.raises(DeployConfigError, match=f"is not the model '{MODEL}' that training.options name"):
+        resolve_deployment_config({**raw, "inference": {"model-path": "other/model"}}, None, tmp_path / "other.yaml")
+
+
+@pytest.mark.unit
+def test_a_tinker_deployment_names_no_model(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("TINKER_API_KEY", "tinker-key")
+    raw = {"training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state")}}}
+    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
+    assert not config["reef"].get("model_path")

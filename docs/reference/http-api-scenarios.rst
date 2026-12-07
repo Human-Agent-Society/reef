@@ -49,7 +49,8 @@ Creates a scenario, or returns an existing one.
        - On a provider, Reef sends each of the scenario's requests under this name.
        - On engines, the model is a Hugging Face repository or a directory that the engine hosts and the training
          host see. The scenario's engines load it, and Slime trains it in the scenario's own save root.
-       - A deployment whose training backend trains only its own model, Tinker or Spindle, takes no other model.
+       - Tinker trains a LoRA of the scenario's model, and Tinker's sampler serves it.
+       - A Spindle deployment trains only the model of its ``training.options.base``, and takes no other model.
 
 **Response:** 201 for a new scenario, 200 for an existing one, with ``{scenario, owner, components}``, and
 ``artifact_id`` for one component. With ``recipe``, the answer also holds the stored ``recipe``. ``components`` maps each component to its active artifact. A new scenario's

@@ -209,7 +209,7 @@ def serving_config(config):
 def build(config, monkeypatch, engines):
     """The component and serving runtime the Reef server builds, over the SDK double and the engine double."""
     monkeypatch.setattr("reef.train.tinker_backend.client.TinkerSDKClient", RemoteClient)
-    monkeypatch.setattr("reef.integration.tinker.sampling.TinkerSDKSampler", UnusedSampler)
+    monkeypatch.setattr("reef.train.tinker_backend.client.TinkerSDKSampler", UnusedSampler)
     seen = {}
 
     def serve(factory, config, model_path, recipe_config, environ):
@@ -319,7 +319,7 @@ def test_the_factory_builds_the_component_and_serves_each_scenarios_adapter(
         assert inference.serving_adapter_runtime_load_id("math") == served
         train(component, inference, objective, "math", 2, start=math.path)
         # Each scenario's first job trains a new LoRA of the model; the third continues math's checkpoint.
-        starts = component._client.calls
+        starts = component.clients.client("Qwen/Qwen3-8B").calls
         assert starts[:2] == [FreshStart("Qwen/Qwen3-8B")] * 2 and starts[2].state_path == "tinker://update-1/state"
     finally:
         inference.shutdown()
@@ -342,7 +342,7 @@ def test_a_restart_serves_a_saved_snapshot_and_trains_from_it(tmp_path, monkeypa
         # The adapter downloaded before the restart serves again without a second download.
         assert downloads == ["tinker://update-1/sampler"]
         _, activated = train(component, inference, objective, "math", 1, start=math.path)
-        assert component._client.calls[0].state_path == "tinker://update-1/state"
+        assert component.clients.client("Qwen/Qwen3-8B").calls[0].state_path == "tinker://update-1/state"
         # One adapter slot: generation is paused, so the scenario's new adapter replaces its served one.
         assert engines.loads[1:] == [
             ("unload", adapter_name("math", served)),
@@ -384,7 +384,7 @@ def test_engines_serve_tinker_adapters_only_on_an_engine_that_loads_them(tmp_pat
     for name in TOKENS:
         monkeypatch.setenv(name, f"{name.lower()}-value")
     monkeypatch.setattr("reef.train.tinker_backend.client.TinkerSDKClient", RemoteClient)
-    monkeypatch.setattr("reef.integration.tinker.sampling.TinkerSDKSampler", UnusedSampler)
+    monkeypatch.setattr("reef.train.tinker_backend.client.TinkerSDKSampler", UnusedSampler)
     raw = remote_engine_config(tmp_path)
     monkeypatch.setenv("GPU_HOST_TOKEN", "gpu-host-token")
     raw["inference"]["backend"] = "vllm"
