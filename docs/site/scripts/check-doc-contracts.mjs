@@ -103,15 +103,17 @@ if (!homeSource.includes(`localhost:${port}${health}`)) {
 if (!rootReadme.includes(`127.0.0.1:${port}${health}`)) {
   failures.push(`README.md must use 127.0.0.1:${port}${health}`);
 }
-// Each route heads one section of an HTTP API page: ``METHOD /path`` over an underline.
+// Each route opens one section of an HTTP API page: an endpoint block holding ``METHOD /path`` under its title.
 const endpointHeadings = new Set(
   httpApiPages.flatMap((page) =>
-    [...read(page).matchAll(/^``((?:GET|POST|PUT|DELETE) \/[^`\s]*)``\n([-~^])\2+$/gm)].map(([, endpoint]) => endpoint),
+    [...read(page).matchAll(/^\.\. container:: endpoint\n\n   ``((?:GET|POST|PUT|DELETE) \/[^`\s]*)``$/gm)].map(
+      ([, endpoint]) => endpoint,
+    ),
   ),
 );
 for (const { method, path } of routes) {
   if (!endpointHeadings.has(`${method} ${path}`)) {
-    failures.push(`no docs/reference/http-api*.rst section is headed \`\`${method} ${path}\`\``);
+    failures.push(`no docs/reference/http-api*.rst endpoint block names \`\`${method} ${path}\`\``);
   }
 }
 

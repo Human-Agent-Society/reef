@@ -20,12 +20,16 @@ How a request selects its artifact
 - **Streams.** A stream does not run again after its first frame. When it fails later, Reef closes the connection:
   the client reads a transport error and gets no receipt, and the record does not train.
 
-``POST /v1/chat/completions``
------------------------------
+Create a chat completion
+------------------------
+
+.. container:: endpoint
+
+   ``POST /v1/chat/completions``
+
+   **Served by:** `inference <services.rst#inference>`__
 
 Answers an OpenAI Chat Completions request and stores its record.
-
-**Served by:** `inference <services.rst#inference>`__
 
 **Request:** headers ``x-reef-scenario``, and optionally ``x-reef-session-key``, ``x-reef-tag-*``,
 ``x-reef-parent`` and ``x-reef-rollout`` (`Headers <http-api.rst#headers>`__). Reef reads these keys of the provider body:
@@ -59,71 +63,94 @@ with the served adapter.
 
 **Errors:**
 
-- 400: a body that is not a JSON object or that the handler refuses, or a streaming rollout call.
-- 404: a scenario that does not exist or serves nothing.
-- 503: while the artifact starts, the JSON ``{"error": {"type": "inference_starting", ...}}`` with
-  ``Retry-After: 30``; after a failed start, type ``inference_start_failed``. Also when Reef cannot write the
-  record: it never answers without one.
+.. container:: errors
+
+   400
+       A body that is not a JSON object or that the handler refuses, or a streaming rollout call.
+   404
+       A scenario that does not exist or serves nothing.
+   503
+       While the artifact starts, the JSON ``{"error": {"type": "inference_starting", ...}}`` with ``Retry-After: 30``;
+       after a failed start, type ``inference_start_failed``. Also when Reef cannot write the record: it never answers
+       without one.
 
 **Example:**
 
-.. code:: bash
+.. container:: example
 
-   curl -sS -i http://127.0.0.1:8900/v1/chat/completions \
-     -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: hello-reef" \
-     -H "Content-Type: application/json" \
-     -d '{"model": "active", "messages": [{"role": "user", "content": "Say hello."}]}'
+   .. code:: bash
 
-.. code:: text
+      curl -sS -i http://127.0.0.1:8900/v1/chat/completions \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: hello-reef" \
+        -H "Content-Type: application/json" \
+        -d '{"model": "active", "messages": [{"role": "user", "content": "Say hello."}]}'
 
-   HTTP/1.1 200 OK
-   x-reef-artifact-id: 3f9c...
-   x-reef-agent-record-id: 7d21...
+   .. code:: text
 
-   {"id": "chatcmpl-...", "choices": [{"message": {"role": "assistant", "content": "Hello."}}]}
+      HTTP/1.1 200 OK
+      x-reef-artifact-id: 3f9c...
+      x-reef-agent-record-id: 7d21...
 
-``POST /v1/responses``
-----------------------
+      {"id": "chatcmpl-...", "choices": [{"message": {"role": "assistant", "content": "Hello."}}]}
+
+Create a response
+-----------------
+
+.. container:: endpoint
+
+   ``POST /v1/responses``
+
+   **Served by:** `inference <services.rst#inference>`__
 
 As ``POST /v1/chat/completions``, with an OpenAI Responses body.
-
-**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for chat completions.
 
 **Response:** as for chat completions. A stream sends ``reef.agent_record_id`` on ``response.completed`` or
 ``response.incomplete``.
 
-``POST /v1/messages``
----------------------
+Create a message
+----------------
+
+.. container:: endpoint
+
+   ``POST /v1/messages``
+
+   **Served by:** `inference <services.rst#inference>`__
 
 As ``POST /v1/chat/completions``, with an Anthropic Messages body.
-
-**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for chat completions. ``logprobs`` and ``return_token_ids`` add ``logprobs.content``,
 ``prompt_token_ids`` and ``token_ids`` as Reef extensions, in ``message_delta`` on a stream.
 
 **Response:** as for chat completions. A stream sends ``reef.agent_record_id`` on ``message_stop``.
 
-``POST /v1/messages/count_tokens``
-----------------------------------
+Count message tokens
+--------------------
+
+.. container:: endpoint
+
+   ``POST /v1/messages/count_tokens``
+
+   **Served by:** `inference <services.rst#inference>`__
 
 As ``POST /v1/chat/completions``, with an Anthropic token count body. Reef stores a record.
-
-**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for chat completions.
 
 **Response:** as for chat completions.
 
-``POST /reef/scenarios/{scenario}/v1/{route}``
-----------------------------------------------
+Call a model with the scenario in the path
+------------------------------------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/v1/{route}``
+
+   **Served by:** `inference <services.rst#inference>`__
 
 ``/v1/{route}`` with the scenario in the path, for a client without ``x-reef-scenario``, such as an installed
 harness. ``route`` is ``chat/completions``, ``responses``, ``messages`` or ``messages/count_tokens``.
-
-**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for ``/v1/{route}``.
 
@@ -131,14 +158,21 @@ harness. ``route`` is ``chat/completions``, ``responses``, ``messages`` or ``mes
 
 **Errors:**
 
-- 404: another ``route``.
+.. container:: errors
 
-``POST /reef/scenarios/{scenario}/evaluation/v1/{route}``
----------------------------------------------------------
+   404
+       Another ``route``.
+
+Make an evaluation call
+-----------------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/evaluation/v1/{route}``
+
+   **Served by:** `inference <services.rst#inference>`__
 
 A model call of an evaluation rollout, without a record.
-
-**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for ``/v1/{route}``, without a stream. The `evaluation token <http-api.rst#authentication>`__
 opens it.
@@ -147,26 +181,37 @@ opens it.
 
 **Errors:**
 
-- 400: ``"stream": true``.
+.. container:: errors
 
-``POST /reef/scenarios/{scenario}/components/{component}/evaluation/v1/{route}``
---------------------------------------------------------------------------------
+   400
+       ``"stream": true``.
+
+Make a component's evaluation call
+----------------------------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/components/{component}/evaluation/v1/{route}``
+
+   **Served by:** `inference <services.rst#inference>`__
 
 The evaluation call of a scenario with several components. Reef does not read ``component``.
-
-**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for the evaluation call.
 
 **Response:** as for the evaluation call.
 
-``POST /reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route}``
-----------------------------------------------------------------------
+Call one artifact
+-----------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route}``
+
+   **Served by:** `inference <services.rst#inference>`__
 
 Calls one served artifact, also one with weight 0, and stores the record. The split and ``x-reef-rollout`` do not
 apply.
-
-**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for ``/v1/{route}``.
 
@@ -174,26 +219,38 @@ apply.
 
 **Errors:**
 
-- 404: an artifact that the scenario does not serve.
-- 503: an artifact that starts, or whose start failed.
+.. container:: errors
 
-``POST /reef/scenarios/{scenario}/artifacts/{artifact_id}/evaluation/v1/{route}``
----------------------------------------------------------------------------------
+   404
+       An artifact that the scenario does not serve.
+   503
+       An artifact that starts, or whose start failed.
+
+Make an evaluation call to one artifact
+---------------------------------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/artifacts/{artifact_id}/evaluation/v1/{route}``
+
+   **Served by:** `inference <services.rst#inference>`__
 
 The same call without a record.
-
-**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for the recorded call, without a stream.
 
 **Response:** 200 with the engine's body and ``x-reef-artifact-id``.
 
-``GET /reef/scenarios/{scenario}/inference/target``
----------------------------------------------------
+Read a serving binding
+----------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/inference/target``
+
+   **Served by:** `inference <services.rst#inference>`__
 
 Reads the binding of one serving row, for one exact chat call. It reserves nothing.
-
-**Served by:** `inference <services.rst#inference>`__
 
 **Request:** query ``model``: a row name of 1 to 256 characters; default ``active``.
 
@@ -212,15 +269,23 @@ Reads the binding of one serving row, for one exact chat call. It reserves nothi
 
 **Errors:**
 
-- 404: no row of that name.
-- 503: Reef cannot read the serving state, or it changed during the read.
+.. container:: errors
 
-``POST /reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/chat/completions/attempt``
----------------------------------------------------------------------------------------
+   404
+       No row of that name.
+   503
+       Reef cannot read the serving state, or it changed during the read.
+
+Run a bound chat call
+---------------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/chat/completions/attempt``
+
+   **Served by:** `inference <services.rst#inference>`__
 
 Runs one non-streaming chat call on the row of a binding, at most once, and stores its record.
-
-**Served by:** `inference <services.rst#inference>`__
 
 **Request:** a Chat Completions body without a stream, and:
 
@@ -236,30 +301,44 @@ Runs one non-streaming chat call on the row of a binding, at most once, and stor
 
 **Errors:**
 
-- 400: a missing or malformed header, or a stream. Binding headers on other model routes also return 400.
-- 404: no row of that name.
-- 409: the binding changed (read the target again), or the engine aborted the call.
-- 503: unreadable serving state, or the engine refused the binding (``Retry-After: 1``).
+.. container:: errors
+
+   400
+       A missing or malformed header, or a stream. Binding headers on other model routes also return 400.
+   404
+       No row of that name.
+   409
+       The binding changed (read the target again), or the engine aborted the call.
+   503
+       Unreadable serving state, or the engine refused the binding (``Retry-After: 1``).
 
 After a timeout or a lost answer, the call may have run: do not send it again.
 
-``POST /reef/scenarios/{scenario}/artifacts/{artifact_id}/evaluation/v1/chat/completions/attempt``
---------------------------------------------------------------------------------------------------
+Run a bound evaluation call
+---------------------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/artifacts/{artifact_id}/evaluation/v1/chat/completions/attempt``
+
+   **Served by:** `inference <services.rst#inference>`__
 
 The same bound call without a record.
-
-**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for the recorded attempt.
 
 **Response:** 200 with the engine's body, both binding headers and ``x-reef-artifact-id``.
 
-``GET /reef/scenarios/{scenario}/inference/status``
----------------------------------------------------
+Read inference startup status
+-----------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/inference/status``
+
+   **Served by:** `inference <services.rst#inference>`__
 
 Reads the startup state of a served artifact. The read starts nothing.
-
-**Served by:** `inference <services.rst#inference>`__
 
 **Request:** query ``model``: ``active`` (default), or a served artifact ID or alias.
 
@@ -294,8 +373,12 @@ Reads the startup state of a served artifact. The read starts nothing.
 
 **Errors:**
 
-- 404: an unknown scenario, or a model that it does not serve.
-- 503: unreadable startup state.
+.. container:: errors
+
+   404
+       An unknown scenario, or a model that it does not serve.
+   503
+       Unreadable startup state.
 
 Routed deployments
 ------------------

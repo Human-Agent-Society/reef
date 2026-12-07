@@ -5,35 +5,47 @@ A probe checks that a process answers; the status route shows the state of the s
 loaded. Job and startup details have their own routes: `jobs <http-api-training.rst#get-reef-scenarios-scenario-jobs>`__
 and `inference status <http-api-inference.rst#get-reef-scenarios-scenario-inference-status>`__.
 
-``GET /healthz``
-----------------
+Check liveness
+--------------
+
+.. container:: endpoint
+
+   ``GET /healthz``
+
+   **Served by:** every service
 
 Says that the process answers. It is not a check of the scenarios or the engines.
-
-**Served by:** every service
 
 **Request:** no body and no token.
 
 **Response:** 200 with ``{"ok": true}``.
 
-``GET /readyz``
+Check readiness
 ---------------
+
+.. container:: endpoint
+
+   ``GET /readyz``
+
+   **Served by:** `inference <services.rst#inference>`__
 
 Says whether a routed inference service can send requests to its router. Only the `external router lifecycle
 <configuration-routing.rst#external-router-lifecycle>`__ adds it.
-
-**Served by:** `inference <services.rst#inference>`__
 
 **Request:** no body and no token.
 
 **Response:** ``{"ready": <boolean>}``: 200 when ready, else 503.
 
-``GET /reef/status``
---------------------
+Read deployment status
+----------------------
+
+.. container:: endpoint
+
+   ``GET /reef/status``
+
+   **Served by:** `control <services.rst#control>`__
 
 Reads the state of the deployment and of each loaded scenario that trains.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** no body.
 
@@ -60,12 +72,15 @@ Reads the state of the deployment and of each loaded scenario that trains.
 
 **Example:**
 
-.. code:: bash
+.. container:: example
 
-   curl -sS http://127.0.0.1:8900/reef/status -H "Authorization: Bearer $REEF_TOKEN"
+   .. code:: bash
 
-.. code:: json
+      curl -sS http://127.0.0.1:8900/reef/status -H "Authorization: Bearer $REEF_TOKEN"
 
-   {"loaded_scenarios": 1,
-    "scenarios": {"hello-reef": {"commit_number": 3, "served_artifact_id": "A",
-                                 "artifacts": {"weights": {"active": "A", "training_start": "B"}}}}}
+   .. code:: json
+
+      {"loaded_scenarios": 1,
+       "scenarios": {"hello-reef": {"commit_number": 3, "served_artifact_id": "A",
+                                    "artifacts": {"weights": {"active": "A", "training_start": "B"}}}}}
+
