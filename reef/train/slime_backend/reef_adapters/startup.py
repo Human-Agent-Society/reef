@@ -140,8 +140,7 @@ def parse_slime_args(arguments: Sequence[str]) -> SlimeArguments:
         sys.argv = [original_argv[0], *prepared_arguments]
         parser_output = ParserOutput(sys.stderr)
         try:
-            from slime.observability.logging_utils import configure_logger
-            from slime.utils.arguments import parse_args
+            from slime.utils.arguments import configure_logger, parse_args
 
             from reef.train.slime_backend.reef_adapters.slime_arguments import (
                 add_reef_slime_arguments,
