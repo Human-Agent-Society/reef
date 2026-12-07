@@ -280,6 +280,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             served_models=coordination.served_models,
             training_requests=TrainingRequestQueue(self.queue),
             recipes=recipes,
+            runs_control=self.services.runs_control,
         )
         #: The loads of newer scenario instances, in a process that does not run control (``locked_scenario``).
         self.commit_follower = CommitFollower(self.registry)

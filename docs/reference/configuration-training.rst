@@ -185,6 +185,10 @@ A dataset job trains on a Slime prompt dataset, on request. Mount a recipe file 
      config:
        training-mode: manual
 
+``DatasetRecipe`` implements only ``manual``. A scenario that already trains in ``auto`` keeps that mode, so Reef
+refuses the recipe: first send ``{"training_mode": "manual"}`` in `POST .../update
+<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.
+
 Send ``POST /reef/train`` with the dataset:
 
 .. code:: json

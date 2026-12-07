@@ -130,8 +130,9 @@ Changes one or more settings.
        records that no job consumed; the training start stays. Only the service token sets it.
 
    ``training_mode`` : string
-       ``auto`` (default) starts jobs on waiting samples and on training requests; ``manual`` on requests only.
-       Running and reserved jobs go on.
+       ``auto`` starts jobs on waiting samples and on training requests; ``manual`` on requests only. Running and
+       reserved jobs go on. The scenario keeps the mode across restarts and new recipes. A scenario that has never
+       set one takes its recipe's ``recipe.config.training-mode`` the first time it loads with a recipe that trains.
 
    ``artifact_evaluation`` : object or null
        Evaluate each published checkpoint with the fields of `POST .../evaluations
@@ -174,7 +175,8 @@ Changes one or more settings.
 
 **Errors:**
 
-- 400: an empty body, an unknown key, an invalid value, a refused ``recipe``, a component without a trainer, a field
+- 400: an empty body, an unknown key, an invalid value, a refused ``recipe`` (also a recipe that does not implement
+  the scenario's ``training_mode``), a component without a trainer, a field
   that the runtime refuses, ``served`` that the runtime cannot hold or whose bytes are missing, or a service without
   control.
 - 403: ``recipe`` without the service token.
