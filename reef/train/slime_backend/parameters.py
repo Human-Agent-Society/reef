@@ -10,7 +10,7 @@ from reef.storage.data.job_data import JobDataKind
 from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
 from reef.train.slime_backend.dataset import DatasetSettings
 from reef.train.step_scheduling import StepScheduling
-from reef.train.task_rollouts import HarborSettings
+from reef.train.task_rollouts import HarborSettings, harbor_values
 
 
 def harbor_settings(parameters: Mapping[str, Any]) -> HarborSettings:
@@ -18,6 +18,7 @@ def harbor_settings(parameters: Mapping[str, Any]) -> HarborSettings:
     value = parameters.get("harbor")
     if not isinstance(value, Mapping):
         raise ValueError("a task job needs the harbor parameter as an object")
+    value = harbor_values(value)
     unknown = set(value) - set(HarborSettings.__dataclass_fields__)
     if unknown:
         raise ValueError(f"the harbor parameter takes no {sorted(unknown)}")
@@ -130,7 +131,7 @@ HARBOR_SCHEMA: dict[str, Any] = {
     "description": "How to run the Harbor rollouts of a task job's tasks.",
     "additionalProperties": False,
     "properties": {
-        "environment": {"type": "string", "minLength": 1},
+        "sandbox": {"type": "string", "minLength": 1, "description": "The Harbor environment: docker, e2b or modal."},
         "concurrency": {"type": "integer", "minimum": 1},
         "agent": {"type": ["object", "null"]},
         "agent_host": {"type": ["string", "null"], "minLength": 1},

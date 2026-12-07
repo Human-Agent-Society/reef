@@ -50,7 +50,14 @@ from reef.train.slime_backend.objectives.native import (
     SLIME_SYNC_ROLLOUT_PATH,
 )
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
-from reef.train.task_rollouts import ROLLOUT_SCENARIO, ChatEndpoint, HarborSettings, rollout_assembly, rollout_sample
+from reef.train.task_rollouts import (
+    ROLLOUT_SCENARIO,
+    ChatEndpoint,
+    HarborSettings,
+    harbor_values,
+    rollout_assembly,
+    rollout_sample,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -163,7 +170,7 @@ class TaskJobSource:
             record["job_id"],
             record["token"],
             tuple((name, path) for name, path in record["tasks"]),
-            HarborSettings(**record["harbor"]),
+            HarborSettings(**harbor_values(record["harbor"])),
             record["job_directory"],
             record["timeout_seconds"],
             record["skip_rollouts"],
@@ -543,13 +550,13 @@ class HarborRolloutSession:
             work_dir=Path(source.job_directory) / "rollouts",
             agent=settings.agent,
             agent_host=settings.agent_host,
-            environment=settings.environment,
+            environment=settings.sandbox,
             is_reporting=False,
             is_unrecorded=True,
             verifier_timeout_reward=settings.verifier_timeout_reward,
             lab=lab,
             concurrency=settings.concurrency,
-            task_images=task_images_from_environ(settings.environment, os.environ),
+            task_images=task_images_from_environ(settings.sandbox, os.environ),
         )
 
     def close(self) -> None:

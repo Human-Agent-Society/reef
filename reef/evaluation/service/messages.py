@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Self, cast
 
-from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutScore
+from reef.core.evaluation import LEGACY_SANDBOX_KEY, PolicyHarness, PolicyModel, RolloutScore
 from reef.core.job_data import FILES_DIGEST_PATTERN
 from reef.core.messages import (
     Message,
@@ -64,7 +64,8 @@ class EvaluationRollout(Message):
     - ``model`` (object): the model that inference serves for the candidate (``PolicyModel``): ``name`` (non-empty
       string) and ``adapter`` (a non-empty string, the location of a LoRA adapter, or null).
     - ``agent`` (object or null): the Harbor agent configuration; null when ``tree`` is the harness.
-    - ``environment`` (string): the non-empty Harbor environment type, such as ``docker`` or ``e2b``.
+    - ``sandbox`` (string): the non-empty Harbor environment type of the task's sandbox, such as ``docker`` or
+      ``e2b``. A rollout that an older Reef queued holds it as ``environment``.
     - ``selection`` (object): the artifact selection that serves the candidate: each component name mapped to an
       artifact ID (a string).
     - ``tree`` (object or null): the harness tree (``TreeHarness``); null when ``agent`` is the harness. Its keys are
@@ -72,7 +73,7 @@ class EvaluationRollout(Message):
       variable name to text, left out when empty; missing reads as ``{}``).
     - ``log_probs`` (boolean): whether the model calls ask for log probabilities. Missing reads as false.
     - ``owner`` (string or null): on ``e2b``, the non-empty owner that the scenario's record stored when control
-      accepted the evaluation; null when the record stored none, and on every other environment. Missing reads as
+      accepted the evaluation; null when the record stored none, and on every other sandbox. Missing reads as
       null.
     - ``requires_prepared_templates`` (boolean): whether the rollout runs a trial only from its task's prepared
       templates; true only on ``e2b``. Missing reads as false.
@@ -92,7 +93,7 @@ class EvaluationRollout(Message):
     repeat: int
     model: PolicyModel
     agent: Mapping[str, object] | None
-    environment: str
+    sandbox: str
     selection: Mapping[str, JsonValue]
     tree: TreeHarness | None = None
     log_probs: bool = False
@@ -107,7 +108,7 @@ class EvaluationRollout(Message):
             (self.artifact_id, "artifact_id"),
             (self.component, "component"),
             (self.task_name, "task_name"),
-            (self.environment, "environment"),
+            (self.sandbox, "sandbox"),
         ):
             require_text(value, name)
         for number, name in ((self.task_index, "task_index"), (self.repeat, "repeat")):
@@ -125,7 +126,7 @@ class EvaluationRollout(Message):
             raise ValueError("owner is a non-empty string or None")
         if not isinstance(self.requires_prepared_templates, bool):
             raise TypeError("requires_prepared_templates is a bool")
-        if self.requires_prepared_templates and self.environment != "e2b":
+        if self.requires_prepared_templates and self.sandbox != "e2b":
             raise ValueError("only a rollout on e2b requires prepared templates")
         if self.task_digest is not None and (
             not isinstance(self.task_digest, str) or FILES_DIGEST_PATTERN.fullmatch(self.task_digest) is None
@@ -152,7 +153,7 @@ class EvaluationRollout(Message):
                 "repeat": self.repeat,
                 "model": self.model.to_json(),
                 "agent": None if self.agent is None else dict(self.agent),
-                "environment": self.environment,
+                "sandbox": self.sandbox,
                 "selection": dict(self.selection),
                 "tree": None if self.tree is None else self.tree.to_json(),
                 "log_probs": self.log_probs,
@@ -180,7 +181,8 @@ class EvaluationRollout(Message):
                 read_int(value, "repeat"),
                 PolicyModel.from_json(read_object(value, "model")),
                 read_optional_object(value, "agent"),
-                read_text(value, "environment"),
+                # A rollout that an older Reef queued names its sandbox ``environment``.
+                read_text(value, "sandbox" if "sandbox" in value else LEGACY_SANDBOX_KEY),
                 read_object(value, "selection"),
                 None if tree is None else TreeHarness.from_json(tree),
                 # A rollout that an older Reef queued asks for no log probabilities, names no owner, does not require

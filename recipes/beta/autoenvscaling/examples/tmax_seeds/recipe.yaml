@@ -11,7 +11,7 @@ recipe:
       harbor:
         # Rollouts in flight, each in its own E2B sandbox.
         concurrency: 24
-        environment: e2b
+        sandbox: e2b
         # Qwen3.5 with thinking off ends each generation prompt with an empty think block the history drops.
         scaffold_tolerance: 8
         # The Reasoning Agent: the same agent as generator.agent.

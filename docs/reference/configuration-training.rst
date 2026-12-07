@@ -111,7 +111,7 @@ Set the job parameters in the recipe file (``recipe.yaml``) that the scenario mo
          objective: slime_dataset
          save_interval: 10
          harbor:
-           environment: modal
+           sandbox: modal
            concurrency: 8
 
 Name the built-in algorithm ``slime_dataset`` as the ``objective``. It accepts task and dataset jobs. Set the

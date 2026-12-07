@@ -528,7 +528,7 @@ Where tasks and agents run, one subsection for each purpose. Each subsection nam
 .. container:: config
 
    ``sandbox.tasks.provider`` : string : docker
-       Where Harbor task trials run, for the evaluations and the generator: docker, e2b or modal. An evaluation request that names no environment uses it.
+       Where Harbor task trials run, for the evaluations and the generator: docker, e2b or modal. An evaluation request that names no sandbox uses it.
 
    ``sandbox.harness-runs`` : object : {}
        Where the runs of a harness recipe run: provider (none, host, e2b, modal or a package.module:ClassName; default none) and its options. none runs on the Reef host without isolation; host is the host's sandbox, bubblewrap on Linux and Seatbelt on macOS. Options: egress_hosts, limits and env_from for host; the provider's options, forward_ports and env_from for a cloud sandbox.

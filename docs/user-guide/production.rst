@@ -35,7 +35,7 @@ under ``.reef/``. In production, the same deployment file runs. You only choose 
      - ``reef``, ``observability``
 
 Each name in the last column is a top-level section of the deployment file, except ``--service``: an option of
-``reef serve``. An evaluation also names its sandbox provider, in the ``environment`` field of its request.
+``reef serve``. An evaluation can also name its sandbox provider, in the ``sandbox`` field of its request.
 
 Each section below is one of these choices. Each section says when you need it, what to set, what you get, and what
 to watch for. Agents connect as they do on one host (`Connect an agent <connect-an-agent.rst>`__), and
@@ -459,13 +459,13 @@ each. Choose a provider:
      tasks:
        provider: e2b
 
-An evaluation can name another provider in ``environment``:
+An evaluation can name another provider in ``sandbox``:
 
 .. code:: bash
 
    curl -fsS -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/json' \
      "$REEF_URL/reef/scenarios/demo/evaluations" \
-     -d '{"artifact_id": "<artifact_id>", "harness": {"name": "terminus-2"}, "environment": "e2b"}'
+     -d '{"artifact_id": "<artifact_id>", "harness": {"name": "terminus-2"}, "sandbox": "e2b"}'
 
 A harness recipe uses ``sandbox.harness-runs.provider`` of the deployment file: ``none``, ``host``, ``e2b`` or
 ``modal``.

@@ -297,7 +297,7 @@ def test_rollouts_on_e2b_start_the_prepared_images_of_the_deployments_file(tmp_p
     # The deployment names the task by the path that the job reads; a redundant part of the path does not count.
     images_file.write_text(json.dumps({f"{task.task_path.parent}/./add": [image]}))
     monkeypatch.setenv("REEF_AGENTENV_TASK_IMAGES", str(images_file))
-    settings = replace(rollout_settings({"rollout": ROLLOUT}), environment="e2b")
+    settings = replace(rollout_settings({"rollout": ROLLOUT}), sandbox="e2b")
     lab = EnvironmentAgentLab({"add": 1.0, "sort": 0.0})
 
     def run(tasks: tuple[TaskSample, ...]) -> TaskJobRollouts:
@@ -356,7 +356,7 @@ def test_the_sampler_chat_answers_a_bad_request_and_a_sampler_failure_with_their
         (None, "needs the rollout parameter"),
         ({"rollouts_per_task": 1}, "rollouts_per_task must be an int of at least 2"),
         ({"rollouts_per_task": 2, "concurrency": 0}, "concurrency must be an int of at least 1"),
-        ({"rollouts_per_task": 2, "sandbox": "docker"}, r"takes no \['sandbox'\]"),
+        ({"rollouts_per_task": 2, "provider": "docker"}, r"takes no \['provider'\]"),
         ({}, "incomplete"),
     ],
 )

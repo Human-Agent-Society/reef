@@ -458,7 +458,7 @@ class EvaluationRolloutWorker(QueueWorker):
         failed attempt."""
         template = (
             self.queue.read(EVALUATIONS_QUEUE, template_item_id(rollout.evaluation_id, rollout.task_index))
-            if rollout.environment == "e2b"
+            if rollout.sandbox == "e2b"
             else None
         )
         if rollout.requires_prepared_templates:
@@ -483,7 +483,7 @@ class EvaluationRolloutWorker(QueueWorker):
                     )
             served = self.served_candidate(rollout, lease_lost)
             # A tree in a remote environment reaches the capture proxy through the bridge, on loopback (RFC #986).
-            bridged = rollout.tree is not None and rollout.environment != "docker"
+            bridged = rollout.tree is not None and rollout.sandbox != "docker"
             calls = RolloutCalls(self.endpoints, rollout, attempt, self.pending_calls)
             with (
                 tempfile.TemporaryDirectory(prefix="reef-evaluation-") as work,
@@ -503,7 +503,7 @@ class EvaluationRolloutWorker(QueueWorker):
                     ),
                     # A tree's agent on Docker runs in the task's container, which reaches the capture proxy at this address.
                     agent_host=None if rollout.tree is None or bridged else self.agent_host,
-                    environment=rollout.environment,
+                    environment=rollout.sandbox,
                     is_reporting=False,
                     is_unrecorded=True,
                     concurrency=1,

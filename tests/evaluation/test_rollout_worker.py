@@ -1647,7 +1647,7 @@ def test_work_that_ended_before_the_stop_keeps_its_result_unless_the_lease_is_lo
 
 
 def e2b_rollout() -> EvaluationRollout:
-    return replace(rollout(), environment="e2b")
+    return replace(rollout(), sandbox="e2b")
 
 
 class TemplateBuilds:
@@ -2178,7 +2178,7 @@ def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_b
         "repeat": 0,
         "model": {"name": "m", "adapter": "a"},
         "agent": None,
-        "environment": "e2b",
+        "sandbox": "e2b",
         "selection": {"weights": "artifact-1"},
         "tree": {
             "adapter": "codex",
@@ -2194,9 +2194,12 @@ def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_b
     assert rollout(1).to_json()["agent"] == {"name": "x"} and rollout(1).to_json()["tree"] is None
     for value in (rollout(1), tree, pinned):
         assert EvaluationRollout.from_json(value.to_json()) == value
-    # A rollout that an older Reef queued has none of the last four keys, and its tree has no env.
+    # A rollout that an older Reef queued has none of the last four keys, its tree has no env, and it names its
+    # sandbox environment.
     older = {
-        key: item for key, item in old.items() if key not in ("log_probs", "owner", "requires_prepared_templates")
+        ("environment" if key == "sandbox" else key): item
+        for key, item in old.items()
+        if key not in ("log_probs", "owner", "requires_prepared_templates")
     }
     older["tree"] = {"adapter": "codex", "api": "responses", "files": {"AGENTS.md": "Be brief."}}
     assert EvaluationRollout.from_json(older) == replace(
@@ -2760,7 +2763,7 @@ def test_rollout_worker_applies_agent_timeout_cap_with_task_directory(tmp_path: 
     capped_rollout = replace(
         rollout(),
         agent=None,
-        environment="e2b",
+        sandbox="e2b",
         tree=TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_ENV: "1200"}),
     )
     with pytest.raises(ReefError, match="recorded"):
