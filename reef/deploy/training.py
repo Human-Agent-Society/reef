@@ -35,6 +35,7 @@ def local_model_required(config: dict[str, Any]) -> bool:
 NO_INFERENCE_REFUSED_SETTINGS = (
     ("tensor_parallel_size", "inference.tensor-parallel-size"),
     ("inference_options", "inference.options"),
+    ("inference_profiles", "inference.profiles"),
     ("inference_url", "inference.url"),
     ("inference_remote", "inference.remote"),
     ("inference_handler_factory", "inference.handler-factory"),

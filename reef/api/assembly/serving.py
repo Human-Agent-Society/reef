@@ -13,7 +13,7 @@ runtime.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import Any
 
 from reef.config.settings import ServiceSettings
@@ -48,6 +48,7 @@ ENGINE_SETTINGS = (
     ("inference_num_gpus", "inference.num-gpus"),
     ("tensor_parallel_size", "inference.tensor-parallel-size"),
     ("inference_options", "inference.options"),
+    ("inference_profiles", "inference.profiles"),
     ("inference_remote", "inference.remote"),
     ("inference_handler_factory", "inference.handler-factory"),
     ("inference_handler_config", "inference.handler-config"),
@@ -105,26 +106,120 @@ def serving_mode(settings: ServiceSettings, backend: TrainingDeployment) -> str:
     return selected
 
 
+@dataclass(frozen=True)
+class EngineProfile:
+    """The shape of one engine group: its GPUs, its tensor-parallel size and its native options.
+
+    Values: ``name`` is non-empty. ``num_gpus`` and ``tensor_parallel_size`` are positive, and ``num_gpus`` is a
+    multiple of ``tensor_parallel_size``: the group runs ``num_gpus // tensor_parallel_size`` engines.
+    ``options`` holds the engine's native options by name without leading dashes, without the names that Reef
+    sets itself (``INFERENCE_RESERVED_OPTIONS``). Construction raises ``ValueError`` for any other value, with a
+    message that names the field as the profile writes it.
+
+    Purpose: ``engine_profile`` reads it from the deployment's ``inference`` settings; ``prepare_engine_serving``
+    stores it in ``inference.profiles``, and ``serving_runtime_config`` gives it to the serving runtime.
+    """
+
+    name: str
+    num_gpus: int
+    tensor_parallel_size: int
+    options: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("a profile needs a name")
+        for setting, value in (("num-gpus", self.num_gpus), ("tensor-parallel-size", self.tensor_parallel_size)):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{setting} must be positive")
+        if self.num_gpus % self.tensor_parallel_size:
+            raise ValueError("num-gpus must be divisible by tensor-parallel-size")
+        if not isinstance(self.options, Mapping):
+            raise ValueError("options must be an object")
+        try:
+            native_arguments(self.options, reserved=set(INFERENCE_RESERVED_OPTIONS))
+        except DeployConfigError as exc:
+            raise ValueError(f"options: {exc}") from exc
+        if any(name.startswith("sglang-") for name in self.options):
+            raise ValueError("options use native SGLang names without the sglang- prefix")
+
+    def to_dict(self) -> dict[str, Any]:
+        """The profile as ``inference.profiles`` holds it, without its name, which is the key."""
+        return {
+            "num_gpus": self.num_gpus,
+            "tensor_parallel_size": self.tensor_parallel_size,
+            "options": dict(self.options),
+        }
+
+
+def engine_profile(settings: ServiceSettings) -> EngineProfile:
+    """The one engine profile of ``settings``: the entry of ``inference.profiles``, or else ``default``, which the
+    top-level ``inference.num-gpus``, ``tensor-parallel-size`` and ``options`` describe.
+
+    A profile's ``tensor-parallel-size`` defaults to 1 and its ``num-gpus`` to that size. Raise
+    ``DeployConfigError`` for more than one profile, for a profile beside the top-level ``tensor-parallel-size`` or
+    ``options``, and for a profile that ``EngineProfile`` refuses; the message names the setting as the deployment
+    file writes it.
+    """
+    profiles = settings.inference_profiles
+    if not profiles:
+        parallel_size = 1 if settings.tensor_parallel_size is None else settings.tensor_parallel_size
+        try:
+            return EngineProfile(
+                "default",
+                parallel_size if settings.inference_num_gpus is None else settings.inference_num_gpus,
+                parallel_size,
+                normalize_native_options(settings.inference_options),
+            )
+        except ValueError as exc:
+            raise DeployConfigError(f"inference.{exc}") from exc
+    if len(profiles) > 1:
+        raise DeployConfigError(
+            "inference.profiles names one profile: choosing a profile for each artifact is not supported yet"
+        )
+    if settings.tensor_parallel_size is not None or settings.inference_options:
+        raise DeployConfigError(
+            "with inference.profiles, set tensor-parallel-size and options in the profile, not in inference"
+        )
+    ((name, value),) = profiles.items()
+    setting = f"inference.profiles.{name}"
+    if not isinstance(value, Mapping):
+        raise DeployConfigError(f"{setting} must be an object")
+    values = {str(key).replace("-", "_"): item for key, item in value.items()}
+    if unknown := sorted(set(values) - {"num_gpus", "tensor_parallel_size", "options"}):
+        raise DeployConfigError(f"{setting} has unknown fields: {', '.join(unknown)}")
+    parallel_size = values.get("tensor_parallel_size", 1)
+    options = values.get("options", {})
+    if not isinstance(options, Mapping):
+        raise DeployConfigError(f"{setting}.options must be an object")
+    try:
+        return EngineProfile(
+            str(name), values.get("num_gpus", parallel_size), parallel_size, normalize_native_options(options)
+        )
+    except ValueError as exc:
+        raise DeployConfigError(f"{setting}.{exc}") from exc
+
+
 def prepare_engine_serving(config: dict[str, Any], settings: ServiceSettings) -> None:
     """Check the engine settings and record their resolved values in ``config["reef"]``.
 
-    The engines are tensor-parallel engines of ``inference.tensor-parallel-size``
-    GPUs (default 1) on ``inference.num-gpus`` GPUs (default one engine).
-    ``inference.options`` are native engine options without Reef's managed
-    names. The engines keep each request on the weights that it selected, so ``inference.backend`` is ``sglang``
-    (the default) or ``vllm``. Raise ``DeployConfigError`` for anything else.
+    Each engine group runs the deployment's profile (``engine_profile``). ``inference.num-gpus`` resolves to the GPUs
+    of the inference component that ``reef serve`` starts on this host: with a profile it defaults to the profile's
+    ``num-gpus`` and must hold at least one group; without one it is the group's own count. The engines keep each
+    request on the weights that it selected, so ``inference.backend`` is ``sglang`` (the default) or ``vllm``, and a
+    vLLM group runs one engine. The resolved settings hold the profile under its name in ``inference.profiles``, and
+    no top-level ``tensor-parallel-size`` or ``options``, so a second call resolves the same values. Raise
+    ``DeployConfigError`` for anything else.
     """
-    parallel_size = 1 if settings.tensor_parallel_size is None else settings.tensor_parallel_size
-    num_gpus = parallel_size if settings.inference_num_gpus is None else settings.inference_num_gpus
-    if parallel_size <= 0 or num_gpus <= 0 or num_gpus % parallel_size:
+    profile = engine_profile(settings)
+    component_gpus = (
+        profile.num_gpus
+        if settings.inference_num_gpus is None or not settings.inference_profiles
+        else settings.inference_num_gpus
+    )
+    if isinstance(component_gpus, bool) or not isinstance(component_gpus, int) or component_gpus < profile.num_gpus:
         raise DeployConfigError(
-            "inference.num-gpus and inference.tensor-parallel-size must be positive; "
-            "num-gpus must be divisible by tensor-parallel-size"
+            f"inference.num-gpus must hold at least one engine group of the profile's {profile.num_gpus} GPUs"
         )
-    options = normalize_native_options(settings.inference_options)
-    native_arguments(options, reserved=set(INFERENCE_RESERVED_OPTIONS))
-    if any(name.startswith("sglang-") for name in options):
-        raise DeployConfigError("inference.options uses native SGLang names without the sglang- prefix")
     engine = settings.inference_backend or "sglang"
     if engine not in BUILTIN_ENGINES:
         raise DeployConfigError(
@@ -132,16 +227,18 @@ def prepare_engine_serving(config: dict[str, Any], settings: ServiceSettings) ->
             "request on the weights that it selected only for sglang and vllm; another engine needs its own "
             "serving runtime (inference.serving: module:Factory)"
         )
-    if engine == "vllm" and num_gpus != parallel_size:
+    if engine == "vllm" and profile.num_gpus != profile.tensor_parallel_size:
         # vLLM ships no router, so one engine serves.
         raise DeployConfigError(
-            "inference.backend: vllm serves one engine; set inference.num-gpus equal to inference.tensor-parallel-size"
+            "inference.backend: vllm serves one engine in each group; set the group's num-gpus equal to its "
+            "tensor-parallel-size"
         )
     config["reef"].update(
         inference_backend=engine,
-        inference_num_gpus=num_gpus,
-        tensor_parallel_size=parallel_size,
-        inference_options=options,
+        inference_num_gpus=component_gpus,
+        inference_profiles={profile.name: profile.to_dict()},
+        tensor_parallel_size=None,
+        inference_options={},
     )
 
 
@@ -184,23 +281,18 @@ def serving_runtime_config(
                 "fetch them; set inference.serving: trainer"
             )
         artifact_format, weights = engine_weights.artifact_format, engine_weights.weights
-    if (
-        settings.inference_backend is None
-        or settings.inference_num_gpus is None
-        or settings.tensor_parallel_size is None
-    ):
-        raise DeployConfigError(
-            "engine serving needs the resolved inference.backend, inference.num-gpus and tensor-parallel-size"
-        )
+    if settings.inference_backend is None:
+        raise DeployConfigError("engine serving needs the resolved inference.backend")
+    profile = engine_profile(settings)
     rollout = role_executor_settings(settings.execution_config, "rollout")
     config: dict[str, Any] = {
         "type": "remote_serving",
         "remote": dict(settings.inference_remote),
         "artifact_format": artifact_format.to_dict(),
         "engine": settings.inference_backend,
-        "num_gpus": settings.inference_num_gpus,
-        "tensor_parallel_size": settings.tensor_parallel_size,
-        "options": dict(settings.inference_options),
+        "num_gpus": profile.num_gpus,
+        "tensor_parallel_size": profile.tensor_parallel_size,
+        "options": dict(profile.options),
         "adapter_capacity": settings.inference_max_loaded_adapters,
         "prefix_sharing": settings.inference_prefix_sharing,
         "executor": rollout.backend,

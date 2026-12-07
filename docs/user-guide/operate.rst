@@ -170,12 +170,12 @@ Result: Reef answers before the engines start. Poll
 Runtime limits:
 
 - How many versions a scenario serves at once: any number on Tinker, and one on an engine of this host's GPUs.
-- On a remote GPU host, each version of full weights needs its own engine: ``inference.remote.url`` serves one, and
-  each URL of ``inference.remote.slot-urls`` serves one more
-  (`Inference serving <../reference/configuration-inference.rst>`__).
+- Each version of full weights needs its own engine group, on GPUs of its own. The deployment's GPUs hold as many
+  groups as `Share the GPUs among scenarios
+  <../reference/configuration-inference.rst#share-the-gpus-among-scenarios>`__ describes, for all scenarios together.
 - A removed artifact's route stops ``inference.timeout-s`` plus 5 seconds (305 by default) after the new routes
   publish, or later if serving work or a release fails.
-- No API reports free slots. If a replacement fails, wait and send it again.
+- A replacement that finds no free group fails. Wait until the removed route stops, and send it again.
 
 To roll back serving, use `restore <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-restore>`__.
 

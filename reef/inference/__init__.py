@@ -3,7 +3,8 @@
 The modules at the package root hold the contracts and their coordination:
 ``interfaces`` the request, runtime and backend contracts; ``deployment`` the
 inference component; ``registry`` the serving runtime kinds; ``serving`` and
-``residency`` the serving of saved weights on engines. They import no concrete
+``residency`` the serving of saved weights on engines; ``engine_groups`` the
+serving of each scenario's full weights in engine groups of their own. They import no concrete
 integration. ``engine_clients`` picks the handler of each ``served_models`` row
 for a separate inference service.
 

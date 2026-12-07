@@ -344,14 +344,14 @@ of the serving itself.
      - The GPUs of this host
      - ``reef-infra[vllm]``, and vLLM in the GPU environment
      - None
-     - Serves full weights only. One engine: ``inference.num-gpus`` equals ``inference.tensor-parallel-size``.
+     - Serves full weights only. One engine in each group: its GPU count equals its tensor parallel size.
      - Fake: `tests/inference/engines/vllm/ <../../tests/inference/engines/vllm>`__ answers vLLM's HTTP routes with a stand-in.
        Real, opt-in: ``python -m tests.smoke.native_inference`` on a GPU host.
-   * - A remote GPU host: ``inference.remote.url``
+   * - Remote GPU hosts: ``inference.remote.components``
      - A host that runs ``python -m reef.inference.remote``, with SGLang or vLLM
      - On that host: Reef and the engine
      - ``REEF_REMOTE_CONTROL_TOKEN``, ``REEF_REMOTE_INFERENCE_TOKEN``, with two different values
-     - Each URL of ``inference.remote.slot-urls`` serves one more version, of full weights only
+     - Full-weight versions serve in engine groups on any component with room; adapters on the first component
      - Fake: `test_remote_inference.py <../../tests/inference/test_remote_inference.py>`__ runs the component
        over HTTP, with stand-ins for the engines
    * - The training backend's own serving: ``inference.serving: trainer``

@@ -249,7 +249,7 @@ def test_local_engines_run_on_an_inference_component_that_reef_serve_starts(tmp_
     config, _ = resolve_deployment_config(local_engine_config(tmp_path), None, tmp_path / "serve.yaml")
     component, http = config["processes"]
     assert (component["name"], http["name"], http["depends_on"]) == ("inference", "reef", ["inference"])
-    url = config["reef"]["inference_remote"]["url"]
+    url = config["reef"]["inference_remote"]["components"][0]["url"]
     port = url.rsplit(":", 1)[1]
     assert url.startswith("http://127.0.0.1:")
     assert component["command"][1:9] == [
@@ -275,7 +275,7 @@ def test_local_engines_run_on_an_inference_component_that_reef_serve_starts(tmp_
     serving = serving_config(config)
     assert serving["type"] == "remote_serving" and serving["artifact_format"] == ENGINE_ADAPTERS.to_dict()
     assert serving["weights"]["module"] == "reef.integration.tinker.weights:TinkerSamplerWeights"
-    assert serving["remote"]["url"] == url and serving["engine"] == "sglang"
+    assert serving["remote"]["components"][0]["url"] == url and serving["engine"] == "sglang"
     assert (serving["num_gpus"], serving["tensor_parallel_size"]) == (2, 1)
 
 
@@ -283,12 +283,11 @@ def test_remote_engines_keep_the_section_and_start_no_local_component(tmp_path):
     config, _ = resolve_deployment_config(remote_engine_config(tmp_path), None, tmp_path / "serve.yaml")
     assert [service["name"] for service in config["processes"]] == ["reef"]
     assert config["reef"]["inference_remote"] == {
-        "url": "https://gpu-host.example",
+        "components": [{"url": "https://gpu-host.example", "num_gpus": None}],
         "control_token_env": "REEF_REMOTE_CONTROL_TOKEN",
         "inference_token_env": "GPU_HOST_TOKEN",
         "startup_timeout_s": 3600.0,
         "model_path": "Qwen/Qwen3-8B",
-        "slot_urls": [],
         "shared_filesystem": False,
     }
     assert serving_config(config)["remote"] == config["reef"]["inference_remote"]
@@ -369,7 +368,7 @@ def test_engine_topologies_refuse_conflicting_inputs_before_starting(tmp_path, m
         with pytest.raises(DeployConfigError, match=match):
             resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     for change, match in (
-        ({"remote": {"control-token-env": "GPU_HOST_CONTROL"}}, "inference.remote requires a url"),
+        ({"remote": {"control-token-env": "GPU_HOST_CONTROL"}}, "inference.remote requires components"),
         ({"remote": {"url": "https://gpu-host.example?key=1"}}, "without credentials, query"),
     ):
         raw = remote_engine_config(tmp_path)

@@ -98,7 +98,7 @@ def test_cli_and_yaml_share_native_option_parsing(tmp_path):
         assert http["depends_on"] == [component["name"]]
         assert component["executor"] == http["executor"] == "uni"
         assert "inference_url" not in reef
-        assert reef["inference_remote"]["url"] == component["endpoint"]
+        assert reef["inference_remote"]["components"][0]["url"] == component["endpoint"]
         assert reef["inference_backend"] == "sglang"
 
 
@@ -292,7 +292,7 @@ from urllib.parse import urlsplit
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import yaml
 config = yaml.safe_load(Path(os.environ['REEF_CONFIG']).read_text())
-remote = urlsplit(config['reef']['inference_remote']['url'])
+remote = urlsplit(config['reef']['inference_remote']['components'][0]['url'])
 socket.create_connection((remote.hostname, remote.port), timeout=5).close()
 keys = ['RAY_ADDRESS', 'REEF_REMOTE_CONTROL_TOKEN', 'REEF_REMOTE_INFERENCE_TOKEN']
 Path('http.json').write_text(json.dumps({'reef': config['reef'], 'env': {key: os.environ.get(key) for key in keys}}))
@@ -388,7 +388,9 @@ def test_local_inference_component_listens_on_loopback_and_records_its_address(t
     service = local_inference_component(config, settings)
     port = int(service["command"][service["command"].index("--port") + 1])
     assert service["name"] == INFERENCE_COMPONENT_PROCESS
-    assert service["endpoint"] == config["reef"]["inference_remote"]["url"] == f"http://127.0.0.1:{port}"
+    assert (
+        service["endpoint"] == config["reef"]["inference_remote"]["components"][0]["url"] == f"http://127.0.0.1:{port}"
+    )
     assert port != settings.port
     assert service["command"][1:] == [
         "-m",
@@ -569,7 +571,7 @@ def test_vllm_serving_engines_get_their_options_and_slime_gets_no_engine_flags(t
     config, _ = resolve_deployment_config(training_config(), overrides, tmp_path / "serve.yaml")
     reef = config["reef"]
     assert reef["inference_backend"] == "vllm"
-    assert reef["inference_options"] == {"max-model-len": "4096"}
+    assert reef["inference_profiles"]["default"]["options"] == {"max-model-len": "4096"}
     component = config["processes"][0]
     assert component["command"][component["command"].index("--engine") + 1] == "vllm"
     argv = slime_argv(config)
@@ -610,7 +612,7 @@ def test_slime_serves_on_a_remote_inference_component(tmp_path):
     assert local_model_required(config)
     assert config["reef"]["inference_remote"]["model_path"] == "/models/demo"
     serving = serving_config(config)
-    assert serving["remote"]["url"] == "https://gpu-host.example"
+    assert serving["remote"]["components"][0]["url"] == "https://gpu-host.example"
     assert serving["remote"]["inference_token_env"] == INFERENCE_TOKEN_ENV
     assert (serving["engine"], serving["num_gpus"]) == ("sglang", 1)
     lora = training_config()

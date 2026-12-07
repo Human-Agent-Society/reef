@@ -51,5 +51,5 @@ def activate_snapshot(
         return
     runtime.activate_checkpoint(
         components.component_artifact(artifact, name),
-        scenario=scenario if runtime.per_scenario_adapters else None,
+        scenario=scenario if runtime.binds_per_scenario else None,
     )

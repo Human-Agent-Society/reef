@@ -136,9 +136,10 @@ class ServiceSettings:
         None,
         public_path=("inference", "num_gpus"),
         help=(
-            "Total inference GPUs, or those of each component with inference.remote.slot-urls; "
-            "defaults to inference.tensor-parallel-size. A positive multiple of that size; "
-            "standalone and vLLM serving need them equal."
+            "GPUs of the inference component that reef serve starts on this host; its engine groups hold them "
+            "together. Without inference.profiles it is also the GPU count of each engine group, and defaults to "
+            "inference.tensor-parallel-size: a positive multiple of that size, equal to it for standalone and "
+            "vLLM serving. With a profile it defaults to the profile's num-gpus."
         ),
     )
     inference_options: Mapping[str, Any] = field(
@@ -149,6 +150,18 @@ class ServiceSettings:
                 "refuses the options that it sets itself."
             ),
             public_path=("inference", "options"),
+        ),
+    )
+    inference_profiles: Mapping[str, Any] = field(
+        default_factory=dict,
+        metadata=config_metadata(
+            (
+                "Engine shapes by name: each has num-gpus (the GPUs of one engine group), tensor-parallel-size "
+                "and options, as the top-level keys of the same names describe them. A deployment names at most "
+                "one profile, which every engine group runs, and then sets no top-level tensor-parallel-size or "
+                "options. Without a profile, the top-level keys describe the one engine group."
+            ),
+            public_path=("inference", "profiles"),
         ),
     )
     inference_remote: Mapping[str, Any] = field(

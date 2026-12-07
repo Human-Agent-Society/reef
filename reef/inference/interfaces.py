@@ -748,8 +748,8 @@ class InferenceRuntime(ABC):
         activates the snapshot, at an activation and at a start, before traffic
         routes to the snapshot; a snapshot without one gets no activation
         (``endpoint_model_name``). ``scenario`` names
-        the snapshot's scenario exactly when the runtime serves a separate
-        adapter per scenario (``per_scenario_adapters``). A raise reports a
+        the snapshot's scenario exactly when the runtime binds each scenario's
+        weights separately (``binds_per_scenario``). A raise reports a
         failed activation without promising rollback: callers cannot assume that
         the previous artifact is still loaded. Implementations document their
         recovery behavior; a cached activation alone cannot establish a binding
@@ -779,7 +779,7 @@ class InferenceRuntime(ABC):
         immutable sampler or provider revision that the activation selected; or the runtime knows an immutable
         provider revision of the artifact. This call establishes nothing and loads no weights. A runtime with one
         binding for every scenario, such as a full-weight runtime, answers from that binding whatever ``scenario`` is;
-        a runtime that binds each scenario separately (``per_scenario_adapters``) answers from ``scenario``'s binding.
+        a runtime that binds each scenario separately (``binds_per_scenario``) answers from ``scenario``'s binding.
 
         None when the runtime holds no such binding: the artifact is unknown, the binding is
         unavailable or uncertain (for example after a failed load or a restart), or the endpoint has no HTTP(S) address
@@ -979,6 +979,13 @@ class InferenceRuntime(ABC):
     def per_scenario_adapters(self) -> bool:
         """Whether the runtime serves each scenario its own adapter, which requests name per scenario."""
         return False
+
+    @property
+    def binds_per_scenario(self) -> bool:
+        """Whether the runtime binds each scenario's weights separately, so that ``activate_checkpoint`` needs the
+        scenario. True for a runtime that serves each scenario its own adapter (``per_scenario_adapters``), the
+        default, and for one that serves each scenario's full weights in engines of their own."""
+        return self.per_scenario_adapters
 
     @property
     def shared_by_training_scenarios(self) -> bool:

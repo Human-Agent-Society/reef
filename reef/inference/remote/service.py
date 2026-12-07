@@ -267,14 +267,13 @@ class RemoteInferenceService(InferenceService):
         (the ``inference.backend`` name), ``engine_config`` (that backend's own
         input) and ``num_gpus``. The control token is read from this process's
         environment. The service does not request ``request_pinning``: these are a trainer's rollout engines, which
-        serve no published weights. They run on the one component at ``url``, so a section with ``slot_urls`` raises
+        serve no published weights. They run on one component, so a section with more than one component raises
         ``ValueError`` before anything reads a token or starts an engine.
         """
         settings = RemoteInferenceSettings.from_mapping(config["remote"])
-        if settings.slot_urls:
+        if len(settings.components) > 1:
             raise ValueError(
-                "inference.remote.slot-urls names components that serve published full-weight checkpoints; a "
-                "trainer's rollout engines run on the one component at inference.remote.url, so remove slot-urls"
+                "a trainer's rollout engines run on one inference component, so inference.remote.components names one"
             )
         return cls(
             settings,

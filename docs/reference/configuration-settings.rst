@@ -245,10 +245,13 @@ Request providers and engines that serve trained weights.
        Tensor parallel GPU count per inference engine (default: 1).
 
    ``inference.num-gpus`` : integer : unset
-       Total inference GPUs, or those of each component with inference.remote.slot-urls; defaults to inference.tensor-parallel-size. A positive multiple of that size; standalone and vLLM serving need them equal.
+       GPUs of the inference component that reef serve starts on this host; its engine groups hold them together. Without inference.profiles it is also the GPU count of each engine group, and defaults to inference.tensor-parallel-size: a positive multiple of that size, equal to it for standalone and vLLM serving. With a profile it defaults to the profile's num-gpus.
 
    ``inference.options`` : object : {}
        Native options of the inference engine, by flag name without the leading dashes. Reef refuses the options that it sets itself.
+
+   ``inference.profiles`` : object : {}
+       Engine shapes by name: each has num-gpus (the GPUs of one engine group), tensor-parallel-size and options, as the top-level keys of the same names describe them. A deployment names at most one profile, which every engine group runs, and then sets no top-level tensor-parallel-size or options. Without a profile, the top-level keys describe the one engine group.
 
    ``inference.remote`` : object : {}
        Run the engines that inference.backend names on a remote inference component, in place of a local one.
@@ -302,8 +305,8 @@ Request providers and engines that serve trained weights.
 
 .. container:: config
 
-   ``inference.remote.url`` : string : required
-       Base URL of the inference component: HTTP or HTTPS, without credentials, query or fragment.
+   ``inference.remote.components`` : list : required
+       The inference components, each with its url and, optionally, num-gpus: the GPUs that the engine groups may hold on it together. Without num-gpus a component holds one engine group. Full-weight serving places an engine group for each served checkpoint on a component with room for it.
 
    ``inference.remote.control-token-env`` : string : REEF_REMOTE_CONTROL_TOKEN
        Environment variable that holds the component's control token. It must differ from inference.remote.inference-token-env.
@@ -316,9 +319,6 @@ Request providers and engines that serve trained weights.
 
    ``inference.remote.model-path`` : string : unset
        Model that the component loads: a Hugging Face repository ID or a path on the component's host. Unset takes inference.model-path as written.
-
-   ``inference.remote.slot-urls`` : list : []
-       Base URLs of further components, each different from inference.remote.url and from each other. Each one serves one more full-weight checkpoint; adapter artifacts refuse it.
 
    ``inference.remote.shared-filesystem`` : boolean : false
        Whether the components see the control plane's files at the same paths. A full-weight load then sends the path instead of uploading the files; each component must run with --shared-filesystem. reef serve sets it for the component that it starts on its own host.
