@@ -749,6 +749,7 @@ class ScenarioFactory:
                     ),
                     samples=self._storage.sample_store(name, store),
                     root=ScenarioRoot(repository.snapshot(start_artifact), root_source),
+                    model=root_model(root_source.inputs),
                 )
             except PluginConfigError as exc:
                 raise RecipeConfigError(str(exc)) from exc

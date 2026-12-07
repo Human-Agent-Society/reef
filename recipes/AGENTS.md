@@ -177,7 +177,6 @@ reef:
   token: ${REEF_TOKEN}
 inference:
   upstream-url: ${REEF_UPSTREAM_URL:?}
-  upstream-model: ${REEF_UPSTREAM_MODEL:?}
   upstream-api-key: ${REEF_UPSTREAM_API_KEY}
 storage:
   agent-record-dir: ${REEF_WORK}/agent-record
@@ -185,6 +184,10 @@ storage:
   artifact-work-dir: ${REEF_WORK}/artifact-work
   artifact-cache-dir: ${REEF_WORK}/artifact-cache
 ```
+
+The deployment file names no model: each example's recipe file names its scenario's model under `model`, and the
+scenario serves and trains that model. A weight-training deployment still names `inference.model-path`, the model
+of a scenario that names none.
 
 Training examples set `training.backend`, and put native training flags in `training.options`, engine flags in
 `inference.options`, and inference GPU capacity/parallelism in `inference.num-gpus` and

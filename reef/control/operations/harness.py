@@ -94,6 +94,7 @@ def harness_manifest(
             dispatcher.live,
             scenario.name,
             str(scenario.components.files_component),
+            scenario.model,
         )
         if served is None:
             raise ArtifactNotFoundError(f"scenario {scenario.name!r} evolves no harness that calls a model")

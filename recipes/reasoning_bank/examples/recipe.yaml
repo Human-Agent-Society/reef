@@ -12,6 +12,8 @@
 #
 # Each trace is then a scored run, and its score decides the outcome instead of the judge.
 
+# The model that the scenario serves and its runs call.
+model: qwen3-8b
 recipe:
   implementation: recipes.reasoning_bank.recipe:ReasoningBankRecipe
   config:

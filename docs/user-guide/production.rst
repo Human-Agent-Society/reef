@@ -401,7 +401,7 @@ Inference serves the current version of each scenario. Choose where the model ru
      - ``training.backend: tinker``
      - The default with Tinker (`Train with Tinker`_)
    * - An upstream provider
-     - ``inference.upstream-url``, ``inference.upstream-model``
+     - ``inference.upstream-url``; each scenario's recipe file names its model
      - For a deployment without ``training.backend``: Reef records the calls, or evolves a harness
    * - Your own runtime
      - ``inference.serving: package.module:Factory``

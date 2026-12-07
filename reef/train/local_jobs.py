@@ -62,6 +62,7 @@ def submitted_job(job_id: str, backend: str, submitted: Mapping[str, Any]) -> Tr
         component=submitted.get("component"),
         previous_job_id=submitted.get("previous_job_id"),
         train_from_artifact_id=submitted.get("train_from_artifact_id"),
+        model=submitted.get("model"),
     )
 
 
@@ -210,6 +211,7 @@ class LocalJobComponent(TrainingComponent):
                     "component": job.component,
                     "previous_job_id": job.previous_job_id,
                     "train_from_artifact_id": job.train_from_artifact_id,
+                    "model": job.model,
                 },
             )
             self.queue.append(job.job_id)

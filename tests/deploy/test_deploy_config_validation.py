@@ -173,7 +173,8 @@ def test_example_missing_environment_fails_before_launch_without_traceback(examp
     output = capsys.readouterr()
     assert not output.out
     assert "REEF_UPSTREAM_URL (reef.upstream_url)" in output.err
-    assert "REEF_UPSTREAM_MODEL (reef.upstream_model)" in output.err
+    # The recipe file names the model, so the deployment file reads no REEF_UPSTREAM_MODEL.
+    assert "REEF_UPSTREAM_MODEL" not in output.err
     assert "REEF_UPSTREAM_API_KEY" not in output.err
     assert "Traceback" not in output.err
 

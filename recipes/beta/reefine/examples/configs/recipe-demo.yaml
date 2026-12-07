@@ -2,6 +2,8 @@
 # ./run.sh mounts it on the demo's scenario once Reef serves:
 #   reef scenario mount reefine-demo recipes/beta/reefine/examples/configs/recipe-demo.yaml \
 #     --url http://127.0.0.1:8901 --token reef-local
+# The model that the scenario serves and its runs call.
+model: ${REEF_UPSTREAM_MODEL:?}
 recipe:
   implementation: recipes.beta.reefine.recipe:ReefineRecipe
   # The recipe uses the upstream runtime's model for evaluation as well as serving.

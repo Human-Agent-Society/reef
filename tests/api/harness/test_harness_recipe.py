@@ -713,7 +713,7 @@ def test_evolution_explicit_ray_does_not_require_local_gpus(monkeypatch) -> None
 
 def test_recipe_without_a_runtime_refuses_to_build(tmp_path: Path) -> None:
     built, live = rebuilt_recipe(*harness_recipe(tmp_path, lambda workspace, services: None), runtime=None)
-    with pytest.raises(ConfigError, match=r"reef\.upstream_url"):
+    with pytest.raises(ConfigError, match=r"inference\.upstream-url"):
         backend_of(built, live)
 
 

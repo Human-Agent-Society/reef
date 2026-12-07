@@ -405,9 +405,12 @@ def test_shipped_reef_yamls_use_the_public_layout():
             if not re.search(r"(?m)^(reef|recipe|implementation):", text):
                 continue
             configs.append(path)
-            # A recipe file holds recipe sections alone; a scenario mounts it.
+            # A recipe file holds recipe sections and its scenario's model alone; a scenario mounts it.
             layout = yaml.safe_load(text)
-            translate_layout(layout, recipe=set(layout) <= set(RECIPE_SECTIONS))
+            recipe = set(layout) <= {*RECIPE_SECTIONS, "model"}
+            translate_layout(
+                {key: value for key, value in layout.items() if not recipe or key != "model"}, recipe=recipe
+            )
     assert len(configs) >= 15
 
 

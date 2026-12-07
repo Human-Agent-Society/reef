@@ -23,9 +23,6 @@ harness:
       model: gpt-5-2025-08-07
       api_key_env: OPENAI_API_KEY
 
-inference:
-  upstream-model: ${REEF_MODEL}
-
 execution:
   evolution:
     # auto selects uni for one worker, mp for multiple workers; ray is explicit.

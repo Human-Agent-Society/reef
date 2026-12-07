@@ -173,7 +173,8 @@ class JobLoop:
 
     ``component`` runs the jobs; ``scenario`` is the non-empty name of the
     trainer's scenario, which is part of each job's identity, so two scenarios
-    never share a job. ``scenario_component`` is the scenario component that the jobs train, or None.
+    never share a job. ``scenario_component`` is the scenario component that the jobs train, or None, and
+    ``scenario_model`` the model that the scenario names, or None; each job carries both.
     ``data_store`` keeps the job data directory of each job that ``submit`` submits; None keeps
     them in a new temporary directory, for a process that keeps no state across restarts. ``submit`` and
     ``poll`` return the ``JobCommit`` that the trainer commits next. ``waiting_job`` is the job whose data
@@ -186,6 +187,7 @@ class JobLoop:
         *,
         scenario: str,
         scenario_component: str | None = None,
+        scenario_model: str | None = None,
         data_store: DataStore | None = None,
     ) -> None:
         if not isinstance(component, TrainingComponent):
@@ -195,6 +197,7 @@ class JobLoop:
         self.component = component
         self.scenario = scenario
         self.scenario_component = scenario_component
+        self.scenario_model = scenario_model
         self.data_store = MemoryDataStore(LocalTaskFileStore()) if data_store is None else data_store
         self.waiting_job: TrainingJob | None = None
 
@@ -291,6 +294,7 @@ class JobLoop:
                 component=self.scenario_component,
                 previous_job_id=None if state.last_job is None else state.last_job.job_id,
                 train_from_artifact_id=train_from if train_from is not None else train_from_artifact_id,
+                model=self.scenario_model,
             )
         self.waiting_job = job
         self.component.submit(job)
