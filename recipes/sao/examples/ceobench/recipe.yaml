@@ -2,6 +2,9 @@
 # (REEF_SCENARIO, ceobench-sao by default) once the stack is healthy:
 #   docker exec reef-ceobench reef scenario mount ceobench-sao \
 #     /workspace/Reef/recipes/sao/examples/ceobench/recipe.yaml --url http://127.0.0.1:28900
+# The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
+# training host.
+model: /root/models/Qwen3.6-27B
 recipe:
   implementation: recipes.sao.recipe:SAORecipe
   config:

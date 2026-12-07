@@ -192,7 +192,10 @@ _MEGATRON_ONLY_FLAGS = frozenset(
 # example's ``run.sh`` normally supplies these before invoking ``reef serve``;
 # setting them here makes the generated command testable without a GPU stack.
 _CONFIG_ENV = {
+    "GUIDANCE_MODEL_PATH": "/root/models/Qwen3-8B",
     "OPD_MODEL_PATH": "/root/models/Qwen3-8B-Base-SFT",
+    "REEF_AUTOENVSCALING_MODEL_PATH": "/root/models/Qwen3.5-9B",
+    "REEF_CONTINUAL_ENVS_MODEL_PATH": "/root/models/Qwen3.5-9B",
     "OPD_RUN_DIR": "/tmp/reef-opd-config-test",
     "OPD_TEACHER_PATH": "/root/models/Qwen3-32B",
     "REEF_TOKEN": "config-test-token",

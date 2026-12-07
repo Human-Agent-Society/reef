@@ -1773,6 +1773,43 @@ def test_the_component_checks_each_job_with_the_jobs_own_options(tmp_path, build
 
 
 @pytest.mark.unit
+def test_the_check_of_a_deployment_without_a_model_names_a_stand_in_reference_model(tmp_path, build_calls) -> None:
+    """Slime refuses a KL term whose reference model is no directory; each job's driver names the scenario's model."""
+    build_calls["args"].hf_checkpoint = None
+    component = slime_component.SlimeTrainingComponent(settings())
+    stand_in = f"--ref-load={component.root}"
+    try:
+        job = TrainingJob(
+            "job-0",
+            "slime",
+            component.base_start,
+            job_data_ref(batch_for(0)),
+            {**parameters("sft"), "options": {"kl-coef": "0.1"}},
+            scenario="s",
+        )
+        component.check_job(job)
+        assert stand_in in build_calls["arguments"]
+    finally:
+        component.close()
+    # A deployment that names its reference model keeps it.
+    component = slime_component.SlimeTrainingComponent(settings("--ref-load=/models/reference"))
+    try:
+        component.check_job(job)
+        assert stand_in not in build_calls["arguments"]
+        assert "--ref-load=/models/reference" in build_calls["arguments"]
+    finally:
+        component.close()
+    # With a deployment model, the check has no stand-in: the model is the reference model.
+    build_calls["args"].hf_checkpoint = str(tmp_path / "model")
+    component = checked_component(tmp_path, settings())
+    try:
+        component.check_job(job)
+        assert not any(argument.startswith("--ref-load=") for argument in build_calls["arguments"][:-3])
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
 def test_a_job_whose_family_flag_both_sections_set_is_refused(tmp_path, build_calls) -> None:
     for name, value in vars(sao_backend_args(loss_type="policy_loss")).items():
         setattr(build_calls["args"], name, value)

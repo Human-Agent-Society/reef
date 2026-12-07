@@ -103,6 +103,7 @@ from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, TrainingBatchProcessor
 from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import (
     DERIVED_FLAGS,
+    LAYOUT_FLAGS,
     LAYOUT_MODEL_TYPES,
     explicit_flag_names,
 )
@@ -1008,9 +1009,12 @@ class SlimeTrainingComponent(SlimeJobs):
     A scenario that names its own model (``SlimeFacts.model_start``) starts from the startup weights of that model
     (``model_base_start``), and its save root records the model. Its jobs' drivers get ``--hf-checkpoint`` of the
     model's local directory (``model_directory``), so the workers load, tokenize and derive the architecture of that
-    model (``hf_architecture_arguments``). Such a job is refused while ``training.options`` writes a flag that Reef
-    derives (``DERIVED_FLAGS``): the deployment's flags describe the deployment's model. Its run fails for a model
-    whose config has a type of which Reef does not derive the layout (``LAYOUT_MODEL_TYPES``).
+    model (``hf_architecture_arguments``). When the deployment names a model, such a job is refused while
+    ``training.options`` writes a flag that Reef derives (``DERIVED_FLAGS``): the deployment's flags describe the
+    deployment's model. When the deployment names none, the flags that ``training.options`` writes describe the model
+    of each scenario, and Reef derives only the others. Its run fails for a model whose config has a type of which Reef
+    does not derive the layout (``LAYOUT_MODEL_TYPES``), unless ``training.options`` writes the layout
+    (``LAYOUT_FLAGS``).
     """
 
     def __init__(self, settings: SlimeSettings) -> None:
@@ -1156,11 +1160,12 @@ class SlimeTrainingComponent(SlimeJobs):
 
     def check_job(self, job: TrainingJob) -> None:
         """``SlimeJobs.check_job``; a job of a scenario's own model (``model_of``) is also refused while the
-        deployment's arguments write a flag that Reef derives from each model's config (``DERIVED_FLAGS``)."""
+        deployment names a model and its arguments write a flag that Reef derives from each model's config
+        (``DERIVED_FLAGS``): those flags describe the deployment's model."""
         super().check_job(job)
         model = self.model_of(job)
         written = sorted(explicit_flag_names(self.settings.arguments) & DERIVED_FLAGS)
-        if model is not None and written:
+        if model is not None and written and self.args.hf_checkpoint is not None:
             raise ValueError(
                 f"the scenario trains the model {model!r}, but training.options sets {', '.join(written)} for the "
                 "deployment's model; remove them, and Reef derives them from each model's config"
@@ -1179,7 +1184,8 @@ class SlimeTrainingComponent(SlimeJobs):
     def loss_family_args(self, family: SlimeAlgorithm, parameters: SlimeJobParameters) -> SlimeArguments:
         """The arguments that a job's driver gives the workers of ``family``, for a job whose parameters are
         ``parameters`` (``job_slime_arguments``), without rollout engines. A deployment that names no model is checked
-        with the stand-in architecture of its startup parse (``startup_architecture_arguments``).
+        with the stand-in architecture of its startup parse (``startup_architecture_arguments``) and, unless the
+        deployment names a reference model (``--ref-load``), the save root as a stand-in reference model.
 
         ``ValueError``: the family or the options cannot run with the deployment's arguments. The result is kept for
         each family and options.
@@ -1189,12 +1195,17 @@ class SlimeTrainingComponent(SlimeJobs):
         family_args = self.family_args.get(key)
         if family_args is None:
             settings = self.settings
+            stand_ins = startup_architecture_arguments(settings.arguments)
+            if stand_ins and "ref-load" not in written_flags(settings.arguments):
+                # Slime refuses a KL term whose reference model is not a directory. Each job's driver names its
+                # scenario's model there (``with_reference_model``); the check has no model, so it names the root.
+                stand_ins = (*stand_ins, f"--ref-load={self.root}")
             try:
                 family_args, _, _ = job_slime_arguments(
                     replace(
                         settings,
                         arguments=(
-                            *startup_architecture_arguments(settings.arguments),
+                            *stand_ins,
                             *settings.arguments,
                             NO_ROLLOUT_ENGINES,
                         ),
@@ -1249,10 +1260,12 @@ class SlimeTrainingComponent(SlimeJobs):
         if model_dir is not None:
             config = read_json(model_dir / "config.json") or {}
             model_type = config.get("text_config", config).get("model_type")
-            if model_type not in LAYOUT_MODEL_TYPES:
+            written = explicit_flag_names(self.settings.arguments)
+            if model_type not in LAYOUT_MODEL_TYPES and not written >= LAYOUT_FLAGS:
                 raise ValueError(
                     f"the scenario's model {model!r} is of the type {model_type!r}, whose layout Reef does not derive; "
-                    f"a scenario trains another model than the deployment's of the types {sorted(LAYOUT_MODEL_TYPES)}"
+                    f"a scenario trains another model than the deployment's of the types {sorted(LAYOUT_MODEL_TYPES)}, "
+                    f"or training.options writes its layout: {', '.join(sorted(LAYOUT_FLAGS))}"
                 )
         write_json(directory / DRIVER_FILE, settings_to_json(self.save_root_settings(root, model_dir)))
         (directory / DRIVER_RESULT_FILE).unlink(missing_ok=True)
@@ -1388,7 +1401,7 @@ def job_slime_arguments(
     family's ``teacher-checkpoint``. ``ValueError`` or ``RuntimeError``: the family cannot run with the arguments.
     """
     name = family.loss_family
-    arguments = job_arguments(settings, parameters.options)
+    arguments = with_reference_model(job_arguments(settings, parameters.options))
     options = normalize_native_options(parameters.algorithm_options)
     flags = {f"{name}-{option}": value for option, value in options.items()}
     teacher_flags = {f"{name}-{option}": value for option, value in settings.teacher_options.items()}
@@ -1416,6 +1429,24 @@ def job_slime_arguments(
     args, retention = prepare_slime_arguments(slime_arguments, execution=settings.execution)
     family_args, family_config = loss_family_arguments(args, family, family_arguments)
     return family_args, family_config, retention
+
+
+def with_reference_model(arguments: Sequence[str]) -> list[str]:
+    """``arguments``, followed by ``--ref-load`` of the job's model (``--hf-checkpoint``) when they train with a KL
+    term (``--kl-coef`` other than 0, or ``--use-kl-loss``) and name no ``--ref-load``: the reference policy of the KL
+    term is the model that the job starts from. Arguments without a KL term, with a ``--ref-load``, or without a
+    model stay as they are."""
+    result = list(arguments)
+    if option_values(result, "--ref-load") is not None:
+        return result
+    models = option_values(result, "--hf-checkpoint")
+    coefficients = option_values(result, "--kl-coef")
+    uses_kl = "--use-kl-loss" in explicit_flag_names(result) or (
+        coefficients is not None and float(coefficients[-1]) != 0
+    )
+    if models and uses_kl:
+        result.append(f"--ref-load={models[-1]}")
+    return result
 
 
 def start_slime_runner(

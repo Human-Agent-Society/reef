@@ -2,6 +2,9 @@
 # scenario, <stream>-sdft-<task>, once the stack serves:
 #   reef scenario mount skill-stream-sdft-tooluse /workspace/Reef/recipes/sdft/examples/skill_stream/recipe.yaml \
 #     --url http://127.0.0.1:28902
+# The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
+# training host.
+model: ${SDFT_MODEL_PATH:?}
 recipe:
   implementation: recipes.sdft.recipe:SDFTRecipe
   config:

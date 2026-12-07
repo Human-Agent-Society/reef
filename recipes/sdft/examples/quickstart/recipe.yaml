@@ -1,5 +1,8 @@
 # The SDFT recipe of serve.yaml beside this file, and its settings. Once Reef serves, mount it on the client's scenario:
 #   reef scenario mount sdft-quickstart recipes/sdft/examples/quickstart/recipe.yaml
+# The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
+# training host.
+model: ~/models/Qwen2.5-1.5B-Instruct
 recipe:
   implementation: recipes.sdft.recipe:SDFTRecipe
   config:

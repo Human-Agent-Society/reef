@@ -104,9 +104,16 @@ driver starts. A worker-specific error fails the job.
   dataset job of another scenario stops the rollout engines of the scenario before it.
 - A scenario that names another model (`The model <configuration-recipe.rst#the-model>`__) trains that model. Its
   jobs load the model's Hugging Face config, tokenizer and weights in place of ``hf-checkpoint``, and Reef derives
-  the architecture flags from that config. Reef knows the layout of Llama, Mistral, Qwen2 and Qwen3 models, dense
-  and MoE; a job of another model type fails. Leave the architecture flags, such as ``num-layers`` or ``swiglu``,
-  out of ``training.options``: a job of another model fails its check while the deployment sets one.
+  the architecture flags that ``training.options`` leaves out from that config. Reef knows the layout of Llama,
+  Mistral, Qwen2 and Qwen3 models, dense and MoE.
+- The architecture flags of ``training.options``, such as ``num-layers`` or ``swiglu``, describe a model:
+
+  - On a deployment that names a model, they describe that model, and a job of another model fails its check.
+  - On a deployment that names none, they describe the model of each scenario. A model of another type than those
+    above trains when ``training.options`` writes its layout, ``swiglu`` and ``normalization``; else its job fails.
+
+- A job with a KL term (``kl-coef`` other than 0, or ``use-kl-loss``) takes its model as the reference model, unless
+  ``training.options`` names ``ref-load``.
 
 .. warning::
 

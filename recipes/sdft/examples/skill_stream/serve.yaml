@@ -25,7 +25,6 @@ reef:
   run-dir: /var/lib/reef/run             # the stage's own logs and runtime config, beside its state
   token: ${REEF_TOKEN}                 # run.sh mints one per run directory
 inference:
-  model-path: ${SDFT_MODEL_PATH}
   timeout-s: 1800
   # Four single-GPU engines on their own four GPUs.
   num-gpus: "4"
@@ -65,7 +64,6 @@ training:
     reef-checkpoint-min-free-space-fraction: "${training.config.checkpoint_retention.min_free_space_fraction}"
     reef-checkpoint-policy: "${training.config.checkpoint_retention.policy}"
     megatron-to-hf-mode: "bridge"
-    hf-checkpoint: "${inference.model-path}"
     load: "${training.config.checkpoint_dir}/megatron"
     save: "${training.config.checkpoint_dir}/megatron"
     save-interval: "1"

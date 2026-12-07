@@ -2,6 +2,9 @@
 # scenario that it mints for a stream, as reef scenario mount does:
 #   reef scenario mount openclawrl-stream-<id> recipes/openclawrl/examples/openclawrl/recipe.yaml \
 #     --url http://<host>:28900
+# The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
+# training host.
+model: /root/models/Qwen3-4B-Thinking-2507
 recipe:
   implementation: recipes.openclawrl.recipe:OpenClawRLRecipe
   config:

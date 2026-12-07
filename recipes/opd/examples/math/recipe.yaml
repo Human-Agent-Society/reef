@@ -1,6 +1,9 @@
 # The opd recipe of serve.yaml beside this file. run.sh mounts it on the campaign's scenario (REEF_SCENARIO,
 # opd-math by default) once Reef serves:
 #   reef scenario mount opd-math recipes/opd/examples/math/recipe.yaml
+# The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
+# training host.
+model: ${OPD_MODEL_PATH:?}
 recipe:
   implementation: recipes.opd.recipe:OPDRecipe
   config:

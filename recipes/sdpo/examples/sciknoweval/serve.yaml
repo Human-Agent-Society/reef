@@ -25,7 +25,6 @@ reef:
   ready-timeout: 3600
   run-dir: ${SDPO_RUN_DIR}/run
 inference:
-  model-path: ${SDPO_MODEL_PATH}
   timeout-s: 3600
   # Four single-GPU engines on their own four GPUs.
   num-gpus: "4"
@@ -61,7 +60,6 @@ training:
     reef-checkpoint-min-free-space-fraction: "${training.config.checkpoint_retention.min_free_space_fraction}"
     reef-checkpoint-policy: "${training.config.checkpoint_retention.policy}"
     megatron-to-hf-mode: bridge
-    hf-checkpoint: "${inference.model-path}"
     # The chat template's arguments, as the serving engine renders: the component renders each sample with them.
     apply-chat-template-kwargs: '{"enable_thinking": false}'
     load: "${training.config.checkpoint_dir}/megatron"

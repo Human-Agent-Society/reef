@@ -136,6 +136,11 @@ def mounted_recipe() -> dict[str, Any]:
     return {**sections["recipe"], **{name: sections[name] for name in ("activation", "pipeline") if name in sections}}
 
 
+def recipe_model() -> str:
+    """The model of ``RECIPE_FILE``, which each minted scenario serves and trains: serve.yaml names none."""
+    return str(yaml.safe_load(RECIPE_FILE.read_text())["model"])
+
+
 class HermesStreamAgent(BaseAgent):
     """Drive one hermes homework session against the judge service."""
 
@@ -206,7 +211,7 @@ class HermesStreamAgent(BaseAgent):
             ReefClient(self._reef_url, token=TOKEN).post,
             "/reef/scenarios",
             minted,
-            {"name": minted, "recipe": mounted_recipe()},
+            {"name": minted, "recipe": mounted_recipe(), "model": recipe_model()},
         )
         await self._exec(
             environment, f"mkdir -p {STATE_DIR} && printf %s {shlex.quote(minted)} > {STATE_DIR}/scenario"
