@@ -62,6 +62,7 @@ from reef.core.evaluation import (
     harness_item,
     harness_item_config,
     harness_item_env,
+    refuse_legacy_sandbox_key,
 )
 from reef.core.values import deep_merge
 from reef.evaluation.service.harnesses import TreeHarness, harbor_agent
@@ -139,14 +140,16 @@ class NewArtifacts(RecordObserver):
 def request_settings(body: object) -> tuple[str, ArtifactEvaluationSettings]:
     """The artifact ID and the settings of a client's evaluation request ``body``.
 
-    Raise ``ValueError`` for a body that is not an object, has no non-empty ``artifact_id``, or has settings
-    that ``ArtifactEvaluationSettings.from_json`` refuses.
+    Raise ``ValueError`` for a body that is not an object, has no non-empty ``artifact_id``, names the old key
+    ``environment`` (``refuse_legacy_sandbox_key``), or has settings that ``ArtifactEvaluationSettings.from_json``
+    refuses.
     """
     if not isinstance(body, Mapping):
         raise ValueError("an evaluation request is a JSON object")
     artifact_id = body.get("artifact_id")
     if not isinstance(artifact_id, str) or not artifact_id:
         raise ValueError("an evaluation request names a non-empty artifact_id")
+    refuse_legacy_sandbox_key(body)
     return artifact_id, ArtifactEvaluationSettings.from_json(
         {key: value for key, value in body.items() if key != "artifact_id"}
     )
@@ -177,7 +180,7 @@ class ArtifactEvaluations:
     Values: ``dispatcher`` holds the scenarios. ``queue`` is the dispatcher's work queue, which carries the rollouts
     to the evaluation service's workers. ``sources`` reads the harness tree of an artifact item. ``new_artifacts``
     reports the new artifacts that Reef evaluates with each scenario's settings, or is None for no automatic evaluation.
-    ``task_sandbox_provider`` is the deployment's ``sandbox.tasks.provider``: the environment of each evaluation whose
+    ``task_sandbox_provider`` is the deployment's ``sandbox.tasks.provider``: the sandbox of each evaluation whose
     settings name none.
     ``requires_prepared_templates`` is the deployment's ``evaluation.require_prepared_templates``: each new evaluation
     on e2b runs a trial only from its task's prepared templates (``EvaluationRollout.requires_prepared_templates``).
@@ -439,7 +442,7 @@ class ArtifactEvaluations:
             items = self.results.rollouts(evaluation_id, scenario, payload=False)
             # An evaluation on e2b can end before it added a rollout: its template items are then all it has.
             templates = (
-                self.results.templates(evaluation_id, scenario, payload=False) if request.environment == "e2b" else {}
+                self.results.templates(evaluation_id, scenario, payload=False) if request.sandbox == "e2b" else {}
             )
             ended = stored.state in ("finished", "failed")
             evaluations = current.store.evaluations
@@ -503,7 +506,7 @@ class ArtifactEvaluations:
                     # Settle adds the rollouts of a run (a task on e2b, else the evaluation) in order. A selected
                     # rollout that the queue does not hold below the highest held one of its run was added and lost;
                     # one above it was never added. A lost rollout is checked after these input errors.
-                    e2b = request.environment == "e2b"
+                    e2b = request.sandbox == "e2b"
                     run_positions: dict[str, tuple[int, int]] = {}
                     for item_id in by_id.keys() | (expected_attempts.keys() & rollout_ids):
                         index, repeat = item_position(item_id)[1:]
@@ -645,6 +648,7 @@ class ArtifactEvaluations:
             artifact_evaluation = stored.artifact_evaluation
             value = changes.get("artifact_evaluation")
             if value is not None:
+                refuse_legacy_sandbox_key(value)
                 settings = ArtifactEvaluationSettings.from_json(value)
                 if harness_item(settings.harness) is not None:
                     raise ValueError("an automatic evaluation's harness is a Harbor agent, not an artifact item")
@@ -795,7 +799,7 @@ class ArtifactEvaluations:
         """
         with self.dispatcher.locked_scenario(scenario) as current:
             request, _artifact, model, api = self.checked(current, artifact_id, settings)
-            owner = self.dispatcher.candidates.task_owner(scenario) if request.environment == "e2b" else None
+            owner = self.dispatcher.candidates.task_owner(scenario) if request.sandbox == "e2b" else None
             selection = {**current.artifact_selection().to_dict(), request.component: request.artifact_id}
             samples = self.dispatcher.storage.sample_store(scenario, current.store)
             # The listing reads no task files: the eval split can hold many more tasks than the evaluation runs.
@@ -859,12 +863,12 @@ class ArtifactEvaluations:
                 repeat,
                 model,
                 agent,
-                request.environment,
+                request.sandbox,
                 cast(dict[str, JsonValue], selection),
                 tree,
                 request.log_probs,
                 owner=owner,
-                requires_prepared_templates=self.requires_prepared_templates and request.environment == "e2b",
+                requires_prepared_templates=self.requires_prepared_templates and request.sandbox == "e2b",
                 task_digest=request.task_digest(index),
             )
             for index, name in enumerate(names)
@@ -873,7 +877,7 @@ class ArtifactEvaluations:
         if start is not None:
             # Store the first work item before workers can take it. A replay or restart can publish it again.
             first = next(planned_rollouts)
-            first_work = template_work(first) if request.environment == "e2b" else rollout_work(first)
+            first_work = template_work(first) if request.sandbox == "e2b" else rollout_work(first)
             with self.dispatcher.locked_scenario(scenario) as current:
                 evaluations = current.store.evaluations
                 if not isinstance(evaluations, KeyedEvaluationStore):
@@ -900,7 +904,7 @@ class ArtifactEvaluations:
                 template_work(rollout)
                 for rollout in rollouts[:: request.rollouts_per_task][: evaluation_results.TEMPLATE_TASKS_AHEAD]
             ]
-            if request.environment == "e2b"
+            if request.sandbox == "e2b"
             else [rollout_work(rollout) for rollout in rollouts[: request.max_concurrent_rollouts]]
         )
         added: list[str] = []

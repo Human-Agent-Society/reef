@@ -1000,8 +1000,8 @@ def test_the_slime_example_trains_the_tinker_examples_agent_and_tasks_one_optimi
     # The calibration measures a task with the agent that trains on it, and both backends train the same agent.
     harbor, rollout = parameters["harbor"], tinker["recipe"]["config"]["job_parameters"]["rollout"]
     assert slime["generator"]["agent"] == harbor["agent"] == rollout["agent"]
-    assert (harbor["environment"], harbor["scaffold_tolerance"]) == (
-        rollout["environment"],
+    assert (harbor["sandbox"], harbor["scaffold_tolerance"]) == (
+        rollout["sandbox"],
         rollout["scaffold_tolerance"],
     )
     # The same seeds, Designer, band and calibration as on Tinker.

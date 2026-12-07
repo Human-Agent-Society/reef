@@ -9,6 +9,7 @@ from sqlalchemy.schema import DropTable
 from reef.core.errors import ScenarioDeletedError
 from reef.core.evaluation import (
     ArtifactEvaluationRequest,
+    ArtifactEvaluationSettings,
     EvaluationCollection,
     PolicyEvaluation,
     PolicyHarness,
@@ -165,6 +166,18 @@ def test_the_evaluation_list_can_omit_digests_without_changing_the_stored_reques
         assert legacy.newest_for_list(limit=1) == (created,)
 
 
+def test_a_request_and_settings_stored_before_the_sandbox_rename_still_read():
+    """Reef wrote ``environment`` before it named the field ``sandbox``; a stored value keeps reading."""
+    request = replace(REQUEST, sandbox="e2b")
+    stored = {("environment" if key == "sandbox" else key): value for key, value in request.to_json().items()}
+    assert "sandbox" in request.to_json() and ArtifactEvaluationRequest.from_json(stored) == request
+    with pytest.raises(ValueError, match="an artifact evaluation request is an object of"):
+        ArtifactEvaluationRequest.from_json({**request.to_json(), "environment": "e2b"})
+    settings = ArtifactEvaluationSettings.from_json({"harness": {"name": "terminus-2"}, "environment": "modal"})
+    assert settings.sandbox == "modal" and settings.to_json()["sandbox"] == "modal"
+    assert "environment" not in settings.to_json()
+
+
 def test_an_evaluation_start_fingerprint_must_be_a_string():
     with pytest.raises(ValueError, match="fingerprint"):
         EvaluationStart("start-1", ("a",) * 64, "{}")  # type: ignore[arg-type]
@@ -284,7 +297,7 @@ def test_a_request_configures_exactly_one_side_of_the_policy():
         ({"harness": {"kwargs": {}}}, "name or an import_path"),
         ({"model": "served", "task_names": ("add", "add")}, "distinct"),
         ({"model": "served", "rollouts_per_task": 0}, "positive integer"),
-        ({"model": "served", "environment": ""}, "environment"),
+        ({"model": "served", "sandbox": ""}, "sandbox"),
         ({"model": "served", "max_concurrent_rollouts": 0}, "max_concurrent_rollouts"),
         ({"model": "served", "max_failed_fraction": 1}, "max_failed_fraction"),
         ({"model": "served", "max_failed_fraction": True}, "max_failed_fraction"),

@@ -422,9 +422,9 @@ class EvaluationResults:
         if request.max_failed_fraction is not None and finished >= min(FAILURE_CHECK_ROLLOUTS, total):
             return None
         started = bool(counts.keys() & {"assigned", "running"})
-        if held == total and active and (request.environment != "e2b" or started or stored.state == "running"):
+        if held == total and active and (request.sandbox != "e2b" or started or stored.state == "running"):
             return started
-        if held == total or request.environment == "e2b":
+        if held == total or request.sandbox == "e2b":
             return None
         # A retained prefix has exactly one item per position through the largest ID.
         if held > total or max(largest for _, largest, _ in counts.values()) != rollout_item_id(
@@ -486,7 +486,7 @@ class EvaluationResults:
             # Older requests can lack task names. Read those names and their scores from the same queue rows.
             if request.task_names:
                 rollout_seed = self.queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 0, 0))
-                if rollout_seed is None and request.environment == "e2b":
+                if rollout_seed is None and request.sandbox == "e2b":
                     seed = self.queue.read(EVALUATIONS_QUEUE, template_item_id(evaluation_id, 0))
                 else:
                     seed = rollout_seed
@@ -494,7 +494,7 @@ class EvaluationResults:
                 seed = None
             items = self.rollouts(evaluation_id, scenario, payload=seed is None)
             templates = (
-                self.templates(evaluation_id, scenario, payload=seed is None) if request.environment == "e2b" else {}
+                self.templates(evaluation_id, scenario, payload=seed is None) if request.sandbox == "e2b" else {}
             )
             per_task = request.rollouts_per_task
             # Settle adds the rollouts of a task in repeat order and, off e2b, the tasks in order. A rollout that the
@@ -504,7 +504,7 @@ class EvaluationResults:
             offsets: dict[int, list[int]] = {}
             for item in items:
                 index, repeat = item_position(item.id)[1:]
-                if request.environment == "e2b":
+                if request.sandbox == "e2b":
                     offsets.setdefault(index, []).append(repeat)
                 else:
                     offsets.setdefault(0, []).append(index * per_task + repeat)
@@ -597,7 +597,7 @@ class EvaluationResults:
                 # A ready rollout that the limit holds back leaves no place, so the next settle queues it first. A
                 # rollout whose template builds again keeps no place, so the ready tasks' rollouts can start.
                 free -= len(retried)
-                if request.environment == "e2b" and not waits_for_resume:
+                if request.sandbox == "e2b" and not waits_for_resume:
                     # A template that builds slowly holds one of these places only: the window moves on as the
                     # rollouts of the other tasks go to the queue.
                     tasks = list(dict.fromkeys(position // per_task for position in missing))
@@ -614,7 +614,7 @@ class EvaluationResults:
                     if added >= free:
                         break
                     index, repeat = divmod(position, per_task)
-                    if request.environment == "e2b" and not (index in templates and templates[index].final):
+                    if request.sandbox == "e2b" and not (index in templates and templates[index].final):
                         continue
                     added += 1
                     self.queue.append(rollout_work(planned_rollout(first, request, index, repeat)))

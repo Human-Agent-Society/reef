@@ -510,6 +510,22 @@ class RolloutRequest:
             raise TypeError("a rollout request's record_dir is None or a Path")
 
 
+#: The name that an evaluation's ``sandbox`` had before the deployment's ``sandbox`` section. A stored request or
+#: stored settings, and a queued rollout, can still hold it; a client's request that names it is refused
+#: (``refuse_legacy_sandbox_key``).
+LEGACY_SANDBOX_KEY = "environment"
+
+
+def refuse_legacy_sandbox_key(value: object) -> None:
+    """Raise ``ValueError`` when ``value``, a client's evaluation request or settings, names ``LEGACY_SANDBOX_KEY``.
+    Return None for any other value, which ``ArtifactEvaluationSettings.from_json`` then checks."""
+    if isinstance(value, Mapping) and LEGACY_SANDBOX_KEY in value:
+        raise ValueError(
+            "an evaluation names its sandbox provider in sandbox, not environment; leave it out to use the "
+            "deployment's sandbox.tasks.provider"
+        )
+
+
 #: The name of an environment variable that a harness item's ``env`` sets.
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -547,7 +563,8 @@ class ArtifactEvaluationRequest:
     non-empty name of the deployment's model binding that a harness artifact runs on. ``task_names`` names distinct eval tasks, or is empty for every eval task.
     ``collection`` is None, or the ``EvaluationCollection`` that the evaluation runs on; its tasks are then exactly
     ``task_names``.
-    ``rollouts_per_task`` is a positive int, and ``environment`` a non-empty Harbor environment type.
+    ``rollouts_per_task`` is a positive int, and ``sandbox`` a non-empty Harbor environment type: the provider of the
+    task sandboxes, such as ``docker`` or ``e2b``.
     ``max_concurrent_rollouts`` is the most rollouts of the evaluation that run at once, a positive int, or None for
     no limit. ``max_failed_fraction`` is the largest fraction of failed rollouts, a number greater than 0 and less
     than 1, above which Reef stops the evaluation; None for no limit. ``log_probs`` is a bool: True asks the
@@ -564,7 +581,7 @@ class ArtifactEvaluationRequest:
     model: str | None = None
     task_names: tuple[str, ...] = ()
     rollouts_per_task: int = 1
-    environment: str = "docker"
+    sandbox: str = "docker"
     max_concurrent_rollouts: int | None = None
     max_failed_fraction: float | None = None
     collection: EvaluationCollection | None = None
@@ -575,7 +592,7 @@ class ArtifactEvaluationRequest:
         for name, value in (
             ("artifact_id", self.artifact_id),
             ("component", self.component),
-            ("environment", self.environment),
+            ("sandbox", self.sandbox),
         ):
             if not isinstance(value, str) or not value:
                 raise ValueError(f"an artifact evaluation's {name} must be a non-empty string")
@@ -662,7 +679,7 @@ class ArtifactEvaluationRequest:
             "model": self.model,
             "task_names": list(self.task_names),
             "rollouts_per_task": self.rollouts_per_task,
-            "environment": self.environment,
+            "sandbox": self.sandbox,
             "max_concurrent_rollouts": self.max_concurrent_rollouts,
             "max_failed_fraction": self.max_failed_fraction,
             "collection": None if self.collection is None else self.collection.to_json(),
@@ -678,8 +695,11 @@ class ArtifactEvaluationRequest:
     def from_json(cls, value: object) -> ArtifactEvaluationRequest:
         """The request that ``to_json`` gave; raise ``ValueError`` for any other value. A request stored before
         ``max_concurrent_rollouts`` or ``max_failed_fraction`` existed has no such limit, one stored before
-        ``collection`` existed has no collection, and older requests can omit ``log_probs`` and ``task_digests``."""
-        keys = {"artifact_id", "component", "harness", "model", "task_names", "rollouts_per_task", "environment"}
+        ``collection`` existed has no collection, and older requests can omit ``log_probs`` and ``task_digests``. A
+        request stored before the rename to ``sandbox`` holds it as ``environment`` (``LEGACY_SANDBOX_KEY``)."""
+        keys = {"artifact_id", "component", "harness", "model", "task_names", "rollouts_per_task", "sandbox"}
+        if isinstance(value, Mapping) and LEGACY_SANDBOX_KEY in value and "sandbox" not in value:
+            value = {("sandbox" if key == LEGACY_SANDBOX_KEY else key): item for key, item in value.items()}
         if (
             not isinstance(value, Mapping)
             or set(value)
@@ -696,7 +716,7 @@ class ArtifactEvaluationRequest:
             value["model"],
             tuple(value["task_names"]),
             value["rollouts_per_task"],
-            value["environment"],
+            value["sandbox"],
             value.get("max_concurrent_rollouts"),
             value.get("max_failed_fraction"),
             None if value.get("collection") is None else EvaluationCollection.from_json(value["collection"]),
@@ -711,7 +731,7 @@ class ArtifactEvaluationSettings:
     ``artifact_id``.
 
     Values: ``component`` is None, for the one component of the snapshots that has a kind, or a non-empty
-    component name. ``environment`` is None, for the deployment's ``sandbox.tasks.provider``, or meets the
+    component name. ``sandbox`` is None, for the deployment's ``sandbox.tasks.provider``, or meets the
     conditions of ``ArtifactEvaluationRequest``, as do ``harness``, ``model``, ``task_names``, ``rollouts_per_task``,
     ``max_concurrent_rollouts``, ``max_failed_fraction`` and ``log_probs``.
     ``collection`` is None, or the non-empty name of a collection of the scenario's owner, and then ``task_names`` is
@@ -728,7 +748,7 @@ class ArtifactEvaluationSettings:
     model: str | None = None
     task_names: tuple[str, ...] = ()
     rollouts_per_task: int = 1
-    environment: str | None = None
+    sandbox: str | None = None
     max_concurrent_rollouts: int | None = None
     max_failed_fraction: float | None = None
     collection: str | None = None
@@ -754,8 +774,8 @@ class ArtifactEvaluationSettings:
         object.__setattr__(self, "harness", checked.harness)
 
     def request(self, artifact_id: str, component: str, *, task_sandbox_provider: str) -> ArtifactEvaluationRequest:
-        """The request to evaluate ``component`` of the artifact ``artifact_id`` with these settings, in
-        ``environment`` or, when it is None, in ``task_sandbox_provider``, the deployment's ``sandbox.tasks.provider``.
+        """The request to evaluate ``component`` of the artifact ``artifact_id`` with these settings, in ``sandbox``
+        or, when it is None, in ``task_sandbox_provider``, the deployment's ``sandbox.tasks.provider``.
         It has no collection: the evaluation service adds the tasks of ``collection`` when it accepts the request,
         and then keeps the tasks that ``sampled_task_names`` gives."""
         return ArtifactEvaluationRequest(
@@ -765,7 +785,7 @@ class ArtifactEvaluationSettings:
             self.model,
             self.task_names,
             self.rollouts_per_task,
-            task_sandbox_provider if self.environment is None else self.environment,
+            task_sandbox_provider if self.sandbox is None else self.sandbox,
             self.max_concurrent_rollouts,
             self.max_failed_fraction,
             log_probs=self.log_probs,
@@ -800,7 +820,7 @@ class ArtifactEvaluationSettings:
             "model": self.model,
             "task_names": list(self.task_names),
             "rollouts_per_task": self.rollouts_per_task,
-            "environment": self.environment,
+            "sandbox": self.sandbox,
             "max_concurrent_rollouts": self.max_concurrent_rollouts,
             "max_failed_fraction": self.max_failed_fraction,
             "collection": self.collection,
@@ -811,20 +831,24 @@ class ArtifactEvaluationSettings:
 
     @classmethod
     def from_json(cls, value: object) -> ArtifactEvaluationSettings:
-        """The settings of a JSON object of these fields, each left-out field at its default.
+        """The settings of a JSON object of these fields, each left-out field at its default. Settings stored before
+        the rename to ``sandbox`` hold it as ``environment`` (``LEGACY_SANDBOX_KEY``); a client's settings are checked
+        with ``refuse_legacy_sandbox_key`` first.
 
         Raise ``ValueError`` for a value that is not an object, has a field of another name, or has
         ``task_names`` that is not a list.
         """
         if not isinstance(value, Mapping):
             raise ValueError("artifact evaluation settings are a JSON object")
+        if LEGACY_SANDBOX_KEY in value and "sandbox" not in value:
+            value = {("sandbox" if key == LEGACY_SANDBOX_KEY else key): item for key, item in value.items()}
         known = {
             "component",
             "harness",
             "model",
             "task_names",
             "rollouts_per_task",
-            "environment",
+            "sandbox",
             "max_concurrent_rollouts",
             "max_failed_fraction",
             "collection",
@@ -844,7 +868,7 @@ class ArtifactEvaluationSettings:
             value.get("model"),
             tuple(task_names),
             value.get("rollouts_per_task", 1),
-            value.get("environment"),
+            value.get("sandbox"),
             value.get("max_concurrent_rollouts"),
             value.get("max_failed_fraction"),
             value.get("collection"),
@@ -1246,6 +1270,7 @@ __all__ = [
     "CALLERS",
     "COLLECTION_AVERAGES",
     "FAILED",
+    "LEGACY_SANDBOX_KEY",
     "MAX_CALL_LABEL_CHARACTERS",
     "ArtifactEvaluationRequest",
     "ArtifactEvaluationSettings",
@@ -1274,4 +1299,5 @@ __all__ = [
     "mean_benchmark_score",
     "mean_score",
     "pair_rollouts",
+    "refuse_legacy_sandbox_key",
 ]

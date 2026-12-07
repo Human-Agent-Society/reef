@@ -39,7 +39,7 @@ The recipe file (``recipe.yaml``) runs 20 rounds of generation and rolls out eac
          objective: my_methods.tinker:MyAlgorithm
          rollout:
            rollouts_per_task: 4
-           environment: docker
+           sandbox: docker
      samples:
        rounds: 20
        generator-url: http://127.0.0.1:8910
@@ -81,7 +81,7 @@ configuration. Both configurations use underscore keys.
 
 - Both backends exclude verifier timeouts by default. To score them, set the timeout reward to a number.
 - The agent defaults to ``terminus-2``. Its model calls must use text chat without tools.
-- Set ``environment`` to the sandbox provider. Set ``agent_host`` when a sandboxed agent must reach the rollout host.
+- Set ``sandbox`` to the sandbox provider. Set ``agent_host`` when a sandboxed agent must reach the rollout host.
 
 The ``generator`` section
 -------------------------

@@ -416,7 +416,7 @@ def test_slime_cancels_this_generate_function_on_abort() -> None:
 
 @pytest.mark.unit
 def test_a_remote_environment_builds_once_for_the_tasks_rollouts(tmp_path, sessions) -> None:
-    source = source_of(tmp_path, environment="modal", concurrency=2)
+    source = source_of(tmp_path, sandbox="modal", concurrency=2)
     lab = AgentLab()
     session = sessions(source, lab)
     ((name, path),) = source.tasks
@@ -430,7 +430,7 @@ def test_a_remote_environment_builds_once_for_the_tasks_rollouts(tmp_path, sessi
 
 @pytest.mark.unit
 def test_a_failed_build_removes_the_tasks_samples_after_a_second_try(tmp_path, sessions) -> None:
-    source = source_of(tmp_path, environment="e2b")
+    source = source_of(tmp_path, sandbox="e2b")
     lab = AgentLab(build_error="no template")
     session = sessions(source, lab)
     ((name, path),) = source.tasks
@@ -453,7 +453,7 @@ def test_a_failed_build_removes_the_tasks_samples_after_a_second_try(tmp_path, s
 
 @pytest.mark.unit
 def test_a_later_group_rebuilds_after_a_cancelled_build(tmp_path, sessions) -> None:
-    source = source_of(tmp_path, environment="e2b")
+    source = source_of(tmp_path, sandbox="e2b")
     lab = AgentLab()
     session = sessions(source, lab)
     ((name, path),) = source.tasks
@@ -486,7 +486,7 @@ class EnvironmentLab(AgentLab):
 def test_rollouts_of_a_task_with_prepared_images_start_with_no_build_first(
     tmp_path, sessions, monkeypatch, listed
 ) -> None:
-    source = source_of(tmp_path, environment="e2b", concurrency=2)
+    source = source_of(tmp_path, sandbox="e2b", concurrency=2)
     ((name, path),) = source.tasks
     image = {
         "directory": "environment",
@@ -651,9 +651,7 @@ def test_sample_fields_that_slime_could_not_train_are_refused(overrides: dict[st
 
 @pytest.mark.unit
 def test_the_job_record_reads_back(tmp_path) -> None:
-    source = source_of(
-        tmp_path, environment="modal", concurrency=3, agent={"name": "pi"}, verifier_timeout_reward=None
-    )
+    source = source_of(tmp_path, sandbox="modal", concurrency=3, agent={"name": "pi"}, verifier_timeout_reward=None)
     assert TaskJobSource.from_record(json.loads(json.dumps(source.to_record()))) == source
     with pytest.raises(ValueError, match="distinct names"):
         TaskJobSource("j", "t", (("a", "/a"), ("a", "/b")), HarborSettings(), "/job", 1.0, 0)

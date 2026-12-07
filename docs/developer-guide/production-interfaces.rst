@@ -831,7 +831,7 @@ The session's abstract methods, as the base class declares them:
 Each subsection names a ``provider``:
 
 - ``sandbox.tasks.provider`` is the Harbor environment of the evaluations and the generator (default ``docker``).
-  An evaluation can name another in its request: ``"environment": "e2b"`` in the body of
+  An evaluation can name another in its request: ``"sandbox": "e2b"`` in the body of
   ``POST /reef/scenarios/{scenario}/evaluations``.
 - ``sandbox.harness-runs`` is the sandbox of the runs of a harness recipe (default ``none``), with the provider's
   options beside ``provider``

@@ -44,8 +44,9 @@ Starts an evaluation.
    ``rollouts_per_task`` : integer : 1
        Rollouts of each task.
 
-   ``environment`` : string or null
-       The Harbor environment; null or left out uses the deployment's ``sandbox.tasks.provider``.
+   ``sandbox`` : string or null
+       The sandbox provider of the tasks, a Harbor environment such as ``e2b``; null or left out uses the
+       deployment's ``sandbox.tasks.provider``. A request that names ``environment``, the old name, gets 400.
 
    ``max_concurrent_rollouts`` : integer or null
        Rollouts at once; ``evaluation.max-sandboxes`` limits each process.

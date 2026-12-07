@@ -381,7 +381,7 @@ class ServiceSettings:
         public_path=("sandbox", "tasks", "provider"),
         help=(
             "Where Harbor task trials run, for the evaluations and the generator: docker, e2b or modal. An "
-            "evaluation request that names no environment uses it."
+            "evaluation request that names no sandbox uses it."
         ),
     )
     #: The sandbox of each run of a harness recipe: ``provider`` and that provider's options

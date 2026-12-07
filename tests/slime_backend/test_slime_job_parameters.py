@@ -16,7 +16,7 @@ from reef.train.task_rollouts import HarborSettings
 
 SCHEDULE = {"name": "warmup", "peak_learning_rate": 1e-5, "warmup_steps": 2}
 HARBOR = {
-    "environment": "docker",
+    "sandbox": "docker",
     "concurrency": 3,
     "agent": {"name": "pi"},
     "agent_host": "host.docker.internal",
@@ -43,6 +43,16 @@ def test_the_parameters_of_a_task_job_parse_into_their_typed_value() -> None:
         None,
         HarborSettings(**HARBOR),
     )
+
+
+def test_a_job_queued_before_the_sandbox_rename_names_its_sandbox_environment() -> None:
+    old = {("environment" if key == "sandbox" else key): value for key, value in HARBOR.items()}
+    parameters = SlimeJobParameters.from_parameters({"objective": "sft", "harbor": old})
+    assert parameters.harbor == HarborSettings(**HARBOR)
+    with pytest.raises(ValueError, match="takes no"):
+        SlimeJobParameters.from_parameters({"objective": "sft", "harbor": {**HARBOR, "environment": "e2b"}})
+    harbor_schema = slime_parameters_schema("task")["properties"]["harbor"]["properties"]
+    assert "sandbox" in harbor_schema and "environment" not in harbor_schema
 
 
 def test_the_parameters_of_a_dataset_job_parse_into_their_typed_value() -> None:
