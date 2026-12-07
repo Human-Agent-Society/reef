@@ -41,7 +41,7 @@ The example has two configuration files:
 [`reef scenario mount`](../../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)
 does.
 
-Reef's current [native vLLM integration](../../../../reef/inference/vllm/__init__.py)
+Reef's current [native vLLM integration](../../../../reef/inference/engines/vllm/__init__.py)
 buffers a turn before returning stream frames. This benchmark instead uses the
 existing [external-provider HTTP path](../../../../reef/inference/http.py) to
 preserve native streaming tools and usage. The Volt script supplies the pinned

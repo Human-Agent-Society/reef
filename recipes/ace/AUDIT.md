@@ -9,7 +9,7 @@ overlaps method organization; this example leaves that implementation intact.
 
 ## Current implementation
 
-Read [method.py](method.py), [prompts](prompts/) and the
+Read [algorithm.py](algorithm.py), [prompts](prompts/) and the
 [existing differences](README.md#what-it-trains) together. Reef
 already implements the Generator/Reflector/Curator division and incremental
 playbook updates. It owns persistence and publication through the standard
