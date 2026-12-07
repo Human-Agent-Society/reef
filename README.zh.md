@@ -161,8 +161,8 @@ python3 -c "import reef; print(reef.__version__)"
 
 ## 🔧 使用 Reef
 
-训练时，Reef 还要读取两个文件。部署文件（`serve.yaml`）设置 Reef 运行什么：模型、训练后端和存储。recipe 文件（`recipe.yaml`）
-设置一个 scenario 如何学习；你在 Reef 运行时把它挂载到 scenario 上。[Reef 如何工作](docs/getting-started/concepts.rst)用五分钟讲清这些概念。
+训练时，Reef 还要读取两个文件。部署文件（`serve.yaml`）设置 Reef 运行什么：GPU、训练后端、存储，以及未指定模型的 scenario
+所用的模型。recipe 文件（`recipe.yaml`）设置一个 scenario 如何学习，并可指定该 scenario 自己的模型；你在 Reef 运行时把它挂载到 scenario 上。[Reef 如何工作](docs/getting-started/concepts.rst)用五分钟讲清这些概念。
 
 最小的示例是 `minimal` recipe，见
 [`recipes/minimal/examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml) 和

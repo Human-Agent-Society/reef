@@ -25,6 +25,9 @@ This deployment file (``serve.yaml``) routes requests by a version 2 `routing ma
      upstream_model: code-student
 
 - Set ``reef.tokens``. Leave ``training.backend`` unset.
+- The manifest names the model of each target. ``inference.upstream_url`` and ``upstream_model`` are the provider
+  and the model of a scenario that the manifest does not route; a routed scenario also gets that model when its first
+  request creates it.
 - The routed scenarios mount no recipe: they keep their records and train nothing.
 - Start each model endpoint before you start Reef.
 

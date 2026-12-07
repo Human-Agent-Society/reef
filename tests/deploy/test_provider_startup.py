@@ -98,6 +98,15 @@ def test_provider_settings_use_shared_types_and_reach_the_child(tmp_path, monkey
 
 
 @pytest.mark.usefixtures("provider_environment")
+def test_a_provider_deployment_needs_no_model_because_each_scenario_names_its_own(captured_stack):
+    with pytest.raises(SystemExit) as result:
+        main(["serve", "--inference.upstream-url", "http://localhost:8000"])
+    assert result.value.code == 0
+    settings = service_config_from_mapping(captured_stack["config"])
+    assert (settings.upstream_url, settings.upstream_model) == ("http://localhost:8000", None)
+
+
+@pytest.mark.usefixtures("provider_environment")
 @pytest.mark.parametrize("source", ["environment", "directory"])
 def test_without_c_ignores_files_and_config_environment(tmp_path, monkeypatch, captured_stack, source):
     (tmp_path / "reef.yaml").write_text("invalid: [yaml")
@@ -192,7 +201,6 @@ def test_invalid_readiness_commands_are_rejected(ready):
     "options,match",
     [
         ([], "requires --inference.upstream-url"),
-        (["--inference.upstream-url", "http://localhost:8000"], "requires --inference.upstream-url"),
         (["--model", "bare-model"], "requires --inference.upstream-url"),
         (["--model", "ollama/demo", "--inference.upstream-url", "file:///private/provider-secret"], "HTTP\\(S\\)"),
         (["--model", "ollama/demo", "--reef.port", "65536"], "between 1 and 65535"),

@@ -43,6 +43,10 @@ Reef reads the file once, at startup. To change it, stop Reef, edit the file and
 The deployment file holds no recipe. Each scenario mounts its recipe from a separate recipe file, while Reef runs
 (`The recipe file <configuration-recipe.rst>`__).
 
+The deployment's model is the model of each scenario that names none. A scenario names its own model in its recipe
+file (`The model <configuration-recipe.rst#the-model>`__). A provider deployment can leave out
+``inference.upstream-model``: each scenario must then name its model, and Reef refuses a scenario that names none.
+
 The sections
 ------------
 
@@ -56,7 +60,7 @@ A deployment file can have these sections:
    * - ``reef``
      - The server: its address, its tokens and the scenario limits.
    * - ``inference``
-     - The model, the serving engine or the upstream provider, and the serving runtime.
+     - The serving engine or the upstream provider, the serving runtime, and the model of a scenario that names none.
    * - ``teacher``
      - The teacher engine of a distillation recipe.
    * - ``training``

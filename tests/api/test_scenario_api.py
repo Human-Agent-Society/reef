@@ -35,6 +35,7 @@ from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core import ScenarioNotFoundError
 from reef.core.errors import ReefError, ScenarioDeletedError
 from reef.core.reports import Report, ScoredRolloutReport
+from reef.inference.http import InferenceProxyRuntime
 from reef.samples.service import SAMPLES_QUEUE
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.sql.coordination.store import memory_coordination, open_coordination
@@ -469,6 +470,32 @@ def test_a_deployment_that_trains_weights_starts_each_scenario_from_its_backends
         with pytest.raises(ReefError, match=r"trains and serves weights of the model .* only"):
             dispatcher.create_scenario("math", ModelStart("other-model"))
         assert not dispatcher.has_scenario("math")
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_a_provider_deployment_without_a_model_creates_only_scenarios_that_name_one(tmp_path) -> None:
+    proxy = InferenceProxyRuntime(base_url="http://provider.example")
+    dispatcher = Dispatcher(
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=LiveObjects(runtime=proxy),
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+    )
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            # The provider would get the scenario's requests under no model name.
+            plain = await client.post("/reef/scenarios", json={"name": "plain"})
+            assert plain.status == 400 and "each scenario names its model" in await plain.text()
+            assert not dispatcher.has_scenario("plain")
+            created = await client.post("/reef/scenarios", json={"name": "support", "model": "provider/small"})
+            assert created.status == 201
+        assert proxy.endpoint_model_name("support", "provider/small") == "provider/small"
+
+    try:
+        asyncio.run(run())
     finally:
         dispatcher.close()
 
