@@ -262,12 +262,12 @@ def test_a_compose_project_referencing_cpus_and_memory_receives_environment_valu
 def test_a_compose_project_receives_only_the_host_variables_that_the_deployment_lists(
     fake_aenv: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    compose = "services:\n  main: {}\n  sidecar:\n    image: x\n    environment:\n      KEY: '${SIDECAR_KEY}'\n"
+    compose = "services:\n  main: {}\n  helper:\n    image: x\n    environment:\n      KEY: '${HELPER_KEY}'\n"
     sandbox = ComposeSandbox(
         compose_project(compose, "aenv/task:latest", {}), None, None, lifetime_seconds=60, startup_seconds=60
     )
     monkeypatch.setenv("FAKE_AENV_MODE", "ok")
-    monkeypatch.setenv("SIDECAR_KEY", "sk-1")
+    monkeypatch.setenv("HELPER_KEY", "sk-1")
     monkeypatch.setenv("CELL_SECRET", "s")
     monkeypatch.setenv("EMPTY", "")
 
@@ -275,9 +275,9 @@ def test_a_compose_project_receives_only_the_host_variables_that_the_deployment_
     assert asyncio.run(sandbox.start(TEMPLATES)) == "sandbox-1"
     assert interpolated(fake_aenv) == []
 
-    monkeypatch.setenv(COMPOSE_VARIABLES_VARIABLE, " SIDECAR_KEY, EMPTY,,UNSET ")
+    monkeypatch.setenv(COMPOSE_VARIABLES_VARIABLE, " HELPER_KEY, EMPTY,,UNSET ")
     assert asyncio.run(sandbox.start(TEMPLATES)) == "sandbox-1"
-    assert interpolated(fake_aenv) == ["SIDECAR_KEY=sk-1"]
+    assert interpolated(fake_aenv) == ["HELPER_KEY=sk-1"]
 
 
 @pytest.mark.unit

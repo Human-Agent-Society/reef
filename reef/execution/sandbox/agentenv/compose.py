@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 COMPOSE_VARIABLE = "REEF_E2B_COMPOSE"
 COMPOSE_MODES = ("off", "aenv")
 #: The variable that lists, separated by commas, the names of the host variables that a task's Compose file may
-#: interpolate, such as the key of a service that a task's sidecar calls. ``aenv compose up`` reads no host variable:
+#: interpolate, such as the key of a service that another service of a task calls. ``aenv compose up`` reads no host variable:
 #: Reef passes each listed variable that is set and not empty with ``--env``. Every task of the deployment can read
 #: them, so list only values that the deployment gives to its tasks.
 COMPOSE_VARIABLES_VARIABLE = "REEF_E2B_COMPOSE_VARIABLES"
