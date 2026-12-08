@@ -690,7 +690,7 @@ def test_opencode_render_admits_the_model_binding(api: str) -> None:
     config_json = json.loads(files["opencode/opencode.json"])
     assert config_json["model"] == "reef/served"
     assert set(config_json["provider"]["reef"]["models"]) == {"served", "other/big"}
-    assert config_json["provider"]["reef"]["models"]["other/big"]["limit"]["output"] == binding.max_output_tokens
+    assert config_json["provider"]["reef"]["models"]["other/big"]["limit"]["output"] == binding.reply_tokens
 
 
 def test_opencode_validation_refuses_a_tree_that_copies_the_binding() -> None:
