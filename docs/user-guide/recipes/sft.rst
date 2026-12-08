@@ -22,7 +22,7 @@ The deployment file, ``serve.yaml``, trains with Slime:
 The recipe file, ``recipe.yaml``, makes SFT and sets Slime's training hyperparameters of each job
 (`Set Slime's options <../../reference/configuration-training.rst#set-slime-s-options>`__). Mount it with
 ``reef scenario mount my-agent recipe.yaml``
-(`Mount a recipe on a scenario <../../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__):
+(`Mount a recipe on a scenario <recipe-file.rst#mount-a-recipe-on-a-scenario>`__):
 
 .. code:: yaml
 

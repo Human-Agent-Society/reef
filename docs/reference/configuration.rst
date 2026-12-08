@@ -41,10 +41,10 @@ model fails to start. Local inference needs the engine and GPU-enabled PyTorch.
 Reef reads the file once, at startup. To change it, stop Reef, edit the file and start Reef again.
 
 The deployment file holds no recipe. Each scenario mounts its recipe from a separate recipe file, while Reef runs
-(`The recipe file <configuration-recipe.rst>`__).
+(`The recipe file <../user-guide/recipes/recipe-file.rst>`__).
 
 The deployment file names no model. Each scenario names its model: its recipe file's ``model``, ``reef scenario mount
---model``, or the ``model`` of ``POST /reef/scenarios`` (`The model <configuration-recipe.rst#the-model>`__). Reef
+--model``, or the ``model`` of ``POST /reef/scenarios`` (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__). Reef
 refuses a scenario that names none. A Spindle deployment is the one exception: it trains the repository of its
 ``training.options.base``, which is the model of a scenario that names none. ``inference.model-path``,
 ``inference.upstream-model`` and ``inference.remote.model-path`` were removed, and a file that sets one fails to load
@@ -90,7 +90,7 @@ A deployment file can have these sections:
 
 Reef refuses a deployment file with a ``recipe``, ``pipeline`` or ``activation`` section. Move these sections to a
 recipe file, and mount it on a scenario (`Mount a recipe on a scenario
-<configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__).
+<../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__).
 
 What the deployment declares
 ----------------------------

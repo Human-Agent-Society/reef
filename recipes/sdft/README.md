@@ -47,7 +47,7 @@ Use another recipe for other feedback:
 
 ## Configuration
 
-Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.jobs.job-samples`: the samples of one job. Set it to Slime's `global-batch-size`.
   Sample again after the new artifact serves: an older response does not train.

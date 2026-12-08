@@ -89,9 +89,28 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     ],
   },
   {
+    // The deployment file: what reef serve reads once.
+    title: "Deployment Reference",
+    files: [
+      "reference/cli.rst",
+      "reference/configuration.rst",
+      "reference/configuration-inference.rst",
+      "reference/configuration-training.rst",
+      "reference/configuration-harness.rst",
+      "reference/configuration-routing.rst",
+      "reference/configuration-observability.rst",
+      "reference/configuration-settings.rst",
+    ],
+  },
+  {
+    // Recipes: what a scenario mounts, and the methods that a recipe file can run.
     title: "Recipes",
     files: [
       "user-guide/recipes.rst",
+      // The recipe file that a scenario mounts, and the classes that a recipe file names
+      "user-guide/recipes/recipe-file.rst",
+      "user-guide/recipes/recipe-classes.rst",
+      // Methods of Reef's own classes
       "user-guide/recipes/sft.rst",
       "user-guide/recipes/generated-tasks.rst",
       // Weight training
@@ -116,25 +135,6 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "../recipes/beta/continual_envs/README.md",
       "../recipes/beta/spade/README.md",
     ],
-  },
-  {
-    // The deployment file: what reef serve reads once.
-    title: "Deployment Reference",
-    files: [
-      "reference/cli.rst",
-      "reference/configuration.rst",
-      "reference/configuration-inference.rst",
-      "reference/configuration-training.rst",
-      "reference/configuration-harness.rst",
-      "reference/configuration-routing.rst",
-      "reference/configuration-observability.rst",
-      "reference/configuration-settings.rst",
-    ],
-  },
-  {
-    // The recipe file: what a scenario mounts.
-    title: "Recipe Reference",
-    files: ["reference/recipe-classes.rst", "reference/configuration-recipe.rst"],
   },
   {
     title: "API Reference",

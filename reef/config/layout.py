@@ -73,7 +73,7 @@ REMOVED_MODEL_SETTINGS = (
 #: What a deployment file does in place of a removed model setting.
 MODEL_SETTING_REPLACEMENT = (
     "each scenario names its model: the recipe file's model, reef scenario mount --model, or the model of "
-    "POST /reef/scenarios (docs/reference/configuration-recipe.rst#the-model)"
+    "POST /reef/scenarios (docs/user-guide/recipes/recipe-file.rst#the-model)"
 )
 #: Public paths whose values move to another resolved path: the recipe's own fields, and the deployment's runtime.
 SECTION_PATHS: Mapping[tuple[str, ...], tuple[str, ...]] = {
@@ -198,7 +198,7 @@ def translate_layout(config: Mapping[str, Any], *, recipe: bool = False) -> dict
             raise DeployConfigError(
                 f"the deployment file holds no recipe: move its {', '.join(moved)} section{'s' if len(moved) > 1 else ''} "
                 "to a recipe file, and mount it on a scenario with reef scenario mount "
-                "(docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)"
+                "(docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)"
             )
         known_sections = set(DEPLOYMENT_SECTIONS)
     extra = given - known_sections

@@ -45,7 +45,8 @@ Deployment file (`serve.yaml`): the keys that `reef serve` reads, such as `train
 `inference` and `harness`.
 
 Leave out a list that has no keys. Link each list to its owner page: the recipe file to
-configuration-recipe.rst#mount-a-recipe-on-a-scenario, the deployment file to configuration.rst. Link to the
+docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario, the deployment file to
+docs/reference/configuration.rst. Link to the
 settings reference.
 
 ## Results

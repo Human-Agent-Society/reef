@@ -196,7 +196,7 @@ Every ending of ``run`` writes the archive to ``state/`` (``GEPA.finish``). The 
 texts that GEPA may rewrite (default ``[rules, skill]``). The feedback text is the whole signal that reflection gets,
 and the default ``Feedback`` class only restates the score. When you can say why an answer is wrong, name your own
 class in ``recipe.config.evolution.method.config.feedback``. The rules of ``run`` are in
-`Recipe classes <../reference/recipe-classes.rst#harness-algorithm>`__.
+`Recipe classes <recipes/recipe-classes.rst#harness-algorithm>`__.
 
 The evaluation
 --------------

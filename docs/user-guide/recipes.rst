@@ -96,7 +96,7 @@ Copy the recipe file, ``recipe.yaml``, of the recipe's example, and mount it on 
 Reef refuses with 400 a recipe that trains a part that the deployment file does not declare: weights need
 ``training.backend``, and a harness needs a ``harness`` section. Each scenario mounts its own recipe, so the
 scenarios of one deployment can use different recipes. `Use Reef <use-reef.rst>`__ runs one from start to finish,
-and `The recipe file <../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__ gives every key.
+and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ gives every key.
 
 ``recipe.implementation`` in the recipe file names the recipe class:
 

@@ -55,7 +55,7 @@ For several independent questions with a checker, use [SAO](../sao/README.md) or
 
 ## Configuration
 
-Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.samples.groups-per-step` and `rollouts-per-group`: the grid (8 by 64 by default,
   [`TTTDSettings`](samples.py)). A report must announce the same grid. Use at least three rollouts per

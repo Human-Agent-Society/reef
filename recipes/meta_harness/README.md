@@ -67,7 +67,7 @@ The [settings reference](../../docs/reference/configuration-settings.rst#harness
 `recipe.config.evolution` keys.
 
 Recipe file ([`recipe.yaml`](examples/terminal_bench/recipe.yaml),
-[mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+[mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.config.evolution.method.config`: the fields of `MetaHarnessSettings` in [`algorithm.py`](algorithm.py):
   `mode`, `model`, `components`, `max_files`, `max_runs` and `run_chars`.

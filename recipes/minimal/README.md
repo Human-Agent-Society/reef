@@ -52,9 +52,9 @@ To train on target responses that you write, use [SFT](../../docs/user-guide/rec
 
 ## Configuration
 
-Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
-- `model`: the model that the scenario serves and trains ([The model](../../docs/reference/configuration-recipe.rst#the-model)).
+- `model`: the model that the scenario serves and trains ([The model](../../docs/user-guide/recipes/recipe-file.rst#the-model)).
   Neither example's `serve.yaml` names a model.
 - `recipe.samples.min-score`: the lowest score of a run that trains (1.0).
 - `recipe.jobs.job-samples`: the runs of one job (4 in the example).

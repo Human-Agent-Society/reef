@@ -4,7 +4,7 @@ Recipe classes
 A recipe names four classes, ``report``, ``samples``, ``algorithm`` and ``evaluation``, and the ``jobs`` class that
 belongs to the samples and has a default. This page gives the full contract of each base class: its methods, the rules that a subclass follows, the types that it reads and returns,
 and the classes that Reef has. To learn how the classes fit together, read
-`Write a recipe <../developer-guide/write-a-recipe.rst>`__ first.
+`Write a recipe <../../developer-guide/write-a-recipe.rst>`__ first.
 
 .. list-table::
    :header-rows: 1
@@ -75,9 +75,9 @@ Samples
 - It raises ``ValueError`` for a report that breaks the recipe's contract. The item of the report fails.
 - It makes no network call and no model call.
 - The default returns the report's calls as one ``TrajectorySample``, with the report's ``score`` and its
-  ``feedback`` (`make_trajectory <../../reef/core/trajectory/atif.py>`__).
+  ``feedback`` (`make_trajectory <../../../reef/core/trajectory/atif.py>`__).
 
-``ReportContext`` (`reports.py <../../reef/samples/reports.py>`__):
+``ReportContext`` (`reports.py <../../../reef/samples/reports.py>`__):
 
 .. list-table::
    :header-rows: 1
@@ -106,7 +106,7 @@ Samples
      - The report's ``score``. Raises ``ValueError`` when the report has no finite score, which fails the item of
        the report
 
-``Sample`` is ``TrajectorySample | TaskSample`` (`job_data.py <../../reef/core/job_data.py>`__):
+``Sample`` is ``TrajectorySample | TaskSample`` (`job_data.py <../../../reef/core/job_data.py>`__):
 
 .. list-table::
    :header-rows: 1
@@ -129,7 +129,7 @@ Samples without a report
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
 A method that learns from the recorded traffic alone subclasses ``TrajectorySamples``
-(`trajectories.py <../../reef/samples/trajectories.py>`__):
+(`trajectories.py <../../../reef/samples/trajectories.py>`__):
 
 .. code:: text
 
@@ -154,9 +154,9 @@ A method that learns from the recorded traffic alone subclasses ``TrajectorySamp
      - Its runs
    * - ``TrajectorySamples``
      - A conversation, after it is idle
-   * - ``InferenceSamples`` (`traces.py <../../reef/samples/traces.py>`__)
+   * - ``InferenceSamples`` (`traces.py <../../../reef/samples/traces.py>`__)
      - Each call by itself, at once: one unscored trace of each call
-   * - ``RunSamples`` of ReasoningBank (`samples.py <../../recipes/reasoning_bank/samples.py>`__)
+   * - ``RunSamples`` of ReasoningBank (`samples.py <../../../recipes/reasoning_bank/samples.py>`__)
      - Each call by itself; only a call that ends with a final reply trains
 
 A class can also:
@@ -167,7 +167,7 @@ A class can also:
 - have a model judge each run on a background worker before its sample (``judge_job`` and ``worker``): the stage
   forms the run with the judge's answer in ``TrajectorySet.judgment``.
 
-OpenClaw-RL uses all three (`samples.py <../../recipes/openclawrl/samples.py>`__): a turn ends when its next turn
+OpenClaw-RL uses all three (`samples.py <../../../recipes/openclawrl/samples.py>`__): a turn ends when its next turn
 arrives, and a judge scores it by that next turn.
 
 Jobs
@@ -184,13 +184,13 @@ Jobs
   samples wait, and ``<scenario>:request:<request id>`` for a job of a training request.
 - The result has the ID ``data_id``. Its ``samples`` are the samples that the job trains, in training order.
 - The default of a weight recipe, ``DistillJobData``, holds the samples as they come
-  (`distill.py <../../reef/train/jobs/distill.py>`__).
+  (`distill.py <../../../reef/train/jobs/distill.py>`__).
 - A jobs class's name ends in ``JobData`` by convention, such as ``SAOJobData``.
 - Its ``settings_type`` subclasses ``JobsSettings``, which holds ``job-samples`` and ``buffer-size``. Settings that
   subclass only ``PluginSettings`` refuse ``recipe.jobs.job-samples`` as an unknown field.
 - ``recipe.jobs.job-samples`` sets how many samples start a job.
 
-``JobData`` (`job_data.py <../../reef/core/job_data.py>`__): ``data_id``, the job's ID, and ``samples``, the samples
+``JobData`` (`job_data.py <../../../reef/core/job_data.py>`__): ``data_id``, the job's ID, and ``samples``, the samples
 that the job trains.
 
 Algorithm
@@ -224,7 +224,7 @@ its data may be:
 - A sample whose training turns no model sampled, such as an SFT demonstration, and a ``TaskSample`` never go stale.
   A recipe that trains no weights, such as a harness recipe, judges no sample stale.
 
-``TrainingSignal`` (`objectives.py <../../reef/train/objectives.py>`__):
+``TrainingSignal`` (`objectives.py <../../../reef/train/objectives.py>`__):
 
 .. list-table::
    :header-rows: 1
@@ -266,12 +266,12 @@ backend runs. ``recipe.algorithm`` of the recipe file sets its options, which ea
 
 - ``sft`` on both backends: cross-entropy on each reply of the model.
 - ``slime_dataset`` on Slime: Slime's own rollouts and loss on a prompt dataset.
-- Base classes to subclass on Tinker (`losses.py <../../reef/train/tinker_backend/objectives/losses.py>`__):
+- Base classes to subclass on Tinker (`losses.py <../../../reef/train/tinker_backend/objectives/losses.py>`__):
   ``ImportanceSamplingLoss`` (the trajectory's advantage on each trained token) and ``ScoreCenteredLoss``
   (Spindle's ``cispo`` loss with score centering). ``TinkerCustomLoss``
-  (`base.py <../../reef/train/tinker_backend/objectives/base.py>`__) computes a loss on the Reef host, with torch.
+  (`base.py <../../../reef/train/tinker_backend/objectives/base.py>`__) computes a loss on the Reef host, with torch.
 
-`Write an algorithm <../developer-guide/write-an-algorithm.rst>`__ lists every member of ``WeightAlgorithm``,
+`Write an algorithm <../../developer-guide/write-an-algorithm.rst>`__ lists every member of ``WeightAlgorithm``,
 ``SlimeAlgorithm`` and ``TinkerAlgorithm``.
 
 Harness algorithm
@@ -320,15 +320,15 @@ Evaluation
 - For a weight recipe, control asks when a training step publishes the version, or when an evaluation of the
   version finishes (`When control asks`_). The evaluation runs the tasks of the scenario's ``eval`` split, as the
   scenario's ``artifact_evaluation`` setting sets. Without ``artifact_evaluation``, a class that reads scores lets no
-  version serve (`Write a recipe <../developer-guide/write-a-recipe.rst#the-evaluation>`__).
+  version serve (`Write a recipe <../../developer-guide/write-a-recipe.rst#the-evaluation>`__).
 - For a weight recipe, the recipe file's ``activation`` section replaces the class, and a scenario's ``activation``
-  setting replaces both (`Who decides <../developer-guide/write-a-recipe.rst#who-decides>`__).
+  setting replaces both (`Who decides <../../developer-guide/write-a-recipe.rst#who-decides>`__).
 
 When control asks
 ~~~~~~~~~~~~~~~~~
 
 For a weight recipe, control asks the class that decides (`Who decides
-<../developer-guide/write-a-recipe.rst#who-decides>`__) at two moments. The method that it calls depends on the
+<../../developer-guide/write-a-recipe.rst#who-decides>`__) at two moments. The method that it calls depends on the
 kind of class:
 
 .. list-table::
@@ -341,7 +341,7 @@ kind of class:
      - ``accepts(VersionScores())``, with empty scores. True: the version serves at once
      - Nothing
    * - ``Evaluation`` with ``sides = ("candidate",)``, such as ``PassingVersions`` of `Write a recipe
-       <../developer-guide/write-a-recipe.rst#the-evaluation>`__
+       <../../developer-guide/write-a-recipe.rst#the-evaluation>`__
      - Nothing: the version does not serve yet
      - ``accepts(scores)``, with the new version's scores in ``scores.candidate``. True: the version serves
    * - ``ActivationRule``, such as ``always``, ``never`` and ``evaluated``
@@ -354,13 +354,13 @@ Control calls the method of the second column after each evaluation of the versi
 of an ``ActivationRule``. The inherited ``accepts`` answers as ``activates`` for empty scores, and False for any
 scores. So a rule that reads scores decides in ``activates_evaluated``, and overrides ``accepts`` only where
 something else calls it, such as a test with ``VersionScores``. The contract of a rule is in `Activation rule
-<../developer-guide/production-interfaces.rst#activation-rule>`__.
+<../../developer-guide/production-interfaces.rst#activation-rule>`__.
 
 A harness recipe's training job calls ``accepts(scores)`` of the recipe's ``evaluation`` once, right after the
 method, and keeps the tree when it returns True. The activation rule then decides, as in the last row, whether the
 kept version serves.
 
-``VersionScores`` (`evaluation.py <../../reef/core/evaluation.py>`__):
+``VersionScores`` (`evaluation.py <../../../reef/core/evaluation.py>`__):
 
 .. list-table::
    :header-rows: 1
@@ -441,5 +441,5 @@ whose config has defaults. The "Config" column says where each class gets its va
 
 ``AlwaysActivate``, ``NeverActivate`` and ``EvaluatedActivation`` are activation rules (``ActivationRule``):
 ``Evaluation`` classes that the ``activation`` section of a recipe file names with a config
-(`the activation section <configuration-recipe.rst#the-activation-section>`__). For a weight recipe, that section
+(`the activation section <recipe-file.rst#the-activation-section>`__). For a weight recipe, that section
 replaces the recipe's ``evaluation`` class, and a scenario's ``activation`` setting replaces both.

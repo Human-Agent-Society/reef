@@ -300,7 +300,7 @@ Train with Tinker
 
 Tinker trains LoRA adapters on its service, so the Reef host needs no GPU. Set the backend and a state directory
 that this deployment alone uses. Each scenario names its model in its recipe file
-(`The model <../reference/configuration-recipe.rst#the-model>`__), and Tinker trains a LoRA of that model:
+(`The model <recipes/recipe-file.rst#the-model>`__), and Tinker trains a LoRA of that model:
 
 .. code:: yaml
 

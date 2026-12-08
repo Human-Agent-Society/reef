@@ -292,7 +292,7 @@ PARTS = (
     Part(
         "Recipe file",
         "The settings of the recipe file, such as ``recipe.yaml``, which a scenario mounts with ``reef scenario "
-        "mount``. A ``reef serve`` flag does not set them. See `The recipe file <configuration-recipe.rst>`__ for "
+        "mount``. A ``reef serve`` flag does not set them. See `The recipe file <../user-guide/recipes/recipe-file.rst>`__ for "
         "the sections and for mounting.",
         RECIPE_FILE_SECTIONS,
     ),

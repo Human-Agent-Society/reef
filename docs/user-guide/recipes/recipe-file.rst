@@ -4,7 +4,7 @@ The recipe file
 A recipe file, such as ``recipe.yaml``, sets how one scenario learns: the recipe class, its samples and jobs, its
 algorithm options and the rule that activates new artifacts. A scenario mounts it while Reef runs. This page shows a
 minimal file, how to mount it, and each of its sections. The `settings reference
-<configuration-settings.rst#recipe-file>`__ lists the keys and defaults.
+<../../reference/configuration-settings.rst#recipe-file>`__ lists the keys and defaults.
 
 A minimal file
 --------------
@@ -36,7 +36,7 @@ A recipe file has these sections:
 - ``model`` (optional): the model that the scenario serves, such as a provider's model name (`The model
   <#the-model>`__).
 
-The deployment file, which ``reef serve`` reads, holds no recipe (`The deployment file <configuration.rst>`__).
+The deployment file, which ``reef serve`` reads, holds no recipe (`The deployment file <../../reference/configuration.rst>`__).
 
 Spell the keys in one of two ways:
 
@@ -51,14 +51,14 @@ Mount a recipe on a scenario
 ----------------------------
 
 A scenario that mounts no recipe keeps its records and trains nothing. To make a scenario learn, mount a recipe file
-on it with ``reef scenario mount`` (`Reef CLI <cli.rst#reef-scenario-mount>`__):
+on it with ``reef scenario mount`` (`Reef CLI <../../reference/cli.rst#reef-scenario-mount>`__):
 
 .. code:: bash
 
    reef scenario mount my-scenario recipe.yaml
 
 The command reads ``recipe.yaml`` and expands its ``${VAR}`` references from the environment. It sends the sections
-as one recipe object, and the ``model``, to `POST /reef/scenarios <http-api-scenarios.rst#post-reef-scenarios>`__
+as one recipe object, and the ``model``, to `POST /reef/scenarios <../../reference/http-api-scenarios.rst#post-reef-scenarios>`__
 with the service token. Reef creates the scenario when it does not exist.
 
 The model
@@ -76,7 +76,7 @@ The model
   provider's address and key, ``inference.upstream-url`` and its key.
 - On engines, the scenario's engines load this model: a Hugging Face repository, or a directory that the engine
   hosts and the training host see. Slime trains it in the scenario's own save root
-  (`Slime options <configuration-training.rst>`__), and Tinker trains a LoRA of it. Spindle trains only the model of
+  (`Slime options <../../reference/configuration-training.rst>`__), and Tinker trains a LoRA of it. Spindle trains only the model of
   its ``training.options.base``.
 - Reef refuses a scenario without a ``model``, except on Spindle: there it trains the repository of
   ``training.options.base``.
@@ -90,7 +90,7 @@ Send the recipe object over HTTP
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 A client can also send the recipe object itself, as ``recipe`` in ``POST /reef/scenarios`` or in `POST
-.../update <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__. A recipe object is a JSON object with
+.../update <../../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__. A recipe object is a JSON object with
 these keys:
 
 - ``implementation`` (required): ``recipe``, the record-only recipe, or a ``package.module:ClassName``, as in the
@@ -138,10 +138,10 @@ with ``null``. A new recipe applies from the next decision:
   records of one trained component and makes its samples. The trainers make the samples of the records that no job
   consumed.
 - The training start, the version that the next job trains from, stays. So the next job continues from the current
-  weights or the current harness tree (`Train from an artifact <../user-guide/operate.rst#train-from-an-artifact>`__).
+  weights or the current harness tree (`Train from an artifact <../operate.rst#train-from-an-artifact>`__).
 
 A scenario's ``samples_config`` setting (its changes to ``recipe.samples``) and its ``activation`` setting apply over
-the mounted recipe (`Scenario updates <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__).
+the mounted recipe (`Scenario updates <../../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__).
 
 The scenario also keeps its training mode. ``recipe.config.training-mode`` sets the mode only of a scenario that has
 none yet: the first time the scenario loads with a recipe that trains. To change the mode later, send
@@ -188,10 +188,10 @@ This recipe file (``recipe.yaml``) trains with SDFT:
      algorithm:
        divergence: forward
 
-Each key names the recipe's attribute that it configures (`Write a recipe <../developer-guide/write-a-recipe.rst>`__).
+Each key names the recipe's attribute that it configures (`Write a recipe <../../developer-guide/write-a-recipe.rst>`__).
 To send backend parameters with every job, such as ``save_interval``, set ``recipe.config.job-parameters``
-(`settings reference <configuration-settings.rst#recipe>`__; an example is in `Task jobs on Slime
-<configuration-training.rst#task-jobs-on-slime>`__). Jobs of every sample kind get them. To give them only to the
+(`settings reference <../../reference/configuration-settings.rst#recipe>`__; an example is in `Task jobs on Slime
+<../../reference/configuration-training.rst#task-jobs-on-slime>`__). Jobs of every sample kind get them. To give them only to the
 jobs of some kinds, set ``recipe.config.job-parameter-kinds``, such as ``[trajectory]``. A job of another kind then
 trains only for a training request that gives its parameters.
 
@@ -209,14 +209,14 @@ Choose the implementation
 
 Python imports only the first package named ``recipes`` that it finds. So a recipe inside a Reef checkout goes in
 ``recipes/<name>/``, and a recipe outside it has its own top-level package, such as ``my_recipes.<name>``, installed
-or on ``PYTHONPATH`` (`Where the package can be <../developer-guide/write-a-recipe.rst#where-the-package-can-be>`__).
+or on ``PYTHONPATH`` (`Where the package can be <../../developer-guide/write-a-recipe.rst#where-the-package-can-be>`__).
 
 Only a class accepts ``samples``, ``jobs``, ``report`` and the ``pipeline`` and ``activation`` sections.
 
 Algorithm options
 ~~~~~~~~~~~~~~~~~
 
-The ``algorithm`` options belong to the recipe's `algorithm <../developer-guide/write-an-algorithm.rst>`__:
+The ``algorithm`` options belong to the recipe's `algorithm <../../developer-guide/write-an-algorithm.rst>`__:
 
 - The recipe puts them in the parameters of each job that trains its algorithm, as ``algorithm_options``.
 - A training request that names another objective does not get them. The request can give its own
@@ -236,7 +236,7 @@ the job's algorithm, here ``--sdft-divergence``. Reef also sets Slime's ``loss-t
 job's ``options`` set it.
 
 Set a flag in one place only. A job whose flag is both in ``recipe.algorithm`` and in the deployment file's
-``training.options`` fails its check. The Tinker and `Spindle <../user-guide/production.rst#train-all-parameters-on-spindle>`__
+``training.options`` fails its check. The Tinker and `Spindle <../production.rst#train-all-parameters-on-spindle>`__
 backends refuse a job with ``algorithm_options``.
 
 The trained component
@@ -246,7 +246,7 @@ A recipe trains a component that the deployment declares:
 
 - A weight recipe trains ``weights``. The deployment declares it when it sets ``training.backend``.
 - A harness recipe trains ``harness``. The deployment declares it when it has a ``harness`` section
-  (`The harness section <configuration-harness.rst>`__).
+  (`The harness section <../../reference/configuration-harness.rst>`__).
 - The record-only ``recipe`` trains nothing, and fits every deployment.
 
 Composite recipes
@@ -270,10 +270,10 @@ evolves the harness in ``recipe.config.evolution``: the method, the seed tree, t
 evaluation. Control gives these settings to each job of the recipe.
 
 The harness itself, with its adapter, models and executor, is in the deployment file's ``harness`` section (`The
-harness section <configuration-harness.rst>`__).
+harness section <../../reference/configuration-harness.rst>`__).
 
 This recipe file (``recipe.yaml``) evolves a harness with GEPA. The `recipe file of GEPA's example
-<../../recipes/gepa/examples/aime/recipe.yaml>`__ is a complete model.
+<../../../recipes/gepa/examples/aime/recipe.yaml>`__ is a complete model.
 
 .. code:: yaml
 
@@ -295,7 +295,7 @@ or ``imported-tasks``.
   ``evolution.evaluation.policy``.
 
 ``recipe.config.evolution`` refuses the keys of the ``harness`` section. For example, ``evolution.adapter`` fails
-with a message that names ``harness.adapter``. The `settings reference <configuration-settings.rst#harness-evolution>`__
+with a message that names ``harness.adapter``. The `settings reference <../../reference/configuration-settings.rst#harness-evolution>`__
 lists the keys and defaults of ``recipe.config.evolution``.
 
 The ``activation`` section
@@ -346,8 +346,8 @@ The config keys use underscores.
 A rule that reads scores waits for an evaluation of each new artifact: ``evaluated``, or an ``Evaluation`` whose
 ``sides`` is ``("candidate",)``. The scenario setting ``artifact_evaluation`` runs that evaluation, on the Harbor
 tasks of the scenario's ``eval`` split, which you upload (`Serve only evaluated versions
-<../user-guide/operate.rst#serve-only-evaluated-versions>`__). It takes the keys of an `evaluation request
-<http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__ without ``artifact_id``; ``harness`` is the
+<../operate.rst#serve-only-evaluated-versions>`__). It takes the keys of an `evaluation request
+<../../reference/http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__ without ``artifact_id``; ``harness`` is the
 agent that runs each task:
 
 .. code:: bash
@@ -357,8 +357,8 @@ agent that runs each task:
      "$REEF_URL/reef/scenarios/demo/update"
 
 A scenario can override the rule through `scenario updates
-<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__. The scenario's settings show the rule that applies
-as ``effective_activation`` (`GET .../settings <http-api-scenarios.rst#get-reef-scenarios-scenario-settings>`__).
+<../../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__. The scenario's settings show the rule that applies
+as ``effective_activation`` (`GET .../settings <../../reference/http-api-scenarios.rst#get-reef-scenarios-scenario-settings>`__).
 
 The ``pipeline`` section
 ------------------------
@@ -372,4 +372,4 @@ The recipe's algorithm decides which untrained samples are stale, and stale samp
 ``recipe.samples``.
 
 See also `job size <recipe-classes.rst#jobs>`__ and
-`per-scenario overrides <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.
+`per-scenario overrides <../../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.

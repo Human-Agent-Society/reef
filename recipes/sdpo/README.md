@@ -50,7 +50,7 @@ Use another recipe for other feedback:
 
 ## Configuration
 
-Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.samples.groups-per-step` and `rollouts-per-group`: the grid (32 by 8 by default).
   The harness must send the same grid.

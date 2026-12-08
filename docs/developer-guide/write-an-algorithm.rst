@@ -2,7 +2,7 @@ Write an algorithm
 ==================
 
 An algorithm is the part of a recipe that trains each job
-(`Recipe classes <../reference/recipe-classes.rst#algorithm>`__): it decides what the job trains, and gives the loss
+(`Recipe classes <../user-guide/recipes/recipe-classes.rst#algorithm>`__): it decides what the job trains, and gives the loss
 of each optimizer step. This page shows the smallest algorithm and its test, then each member of the base classes.
 
 - **You will:** write an algorithm class, name it in a recipe, and test it without a GPU.
@@ -102,7 +102,7 @@ blocks in one module, such as ``tests/recipes/<name>/test_algorithm.py``:
 
 In a recipe package, the classes go in ``recipes/<name>/``, the test imports them, and the recipe file of your
 example names them (``recipes/<name>/examples/``). The recipe file's keys are in `The recipe file
-<../reference/configuration-recipe.rst#the-recipe-section>`__.
+<../user-guide/recipes/recipe-file.rst#the-recipe-section>`__.
 
 Compute a group statistic, such as an advantage relative to the group's mean, in ``prepare_job``. It gets the
 whole job, so the result does not depend on how the backend cuts the job into steps.

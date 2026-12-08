@@ -67,7 +67,7 @@ each service, so the recipe file sets no method class and no evaluation policy. 
 `recipe.config.evolution` keys.
 
 Recipe file ([`recipe.yaml`](examples/recipe.yaml),
-[mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+[mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.config.evolution.method.config`: the fields of `ACESettings` in [`algorithm.py`](algorithm.py):
   - `model`: the Reflector's and the Curator's model, `served` (the default, as in the paper) or a name in the
