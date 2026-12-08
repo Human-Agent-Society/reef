@@ -369,8 +369,9 @@ Retry failed rollouts
 Runs the failed, unscored rollouts again; earlier calls and attempt counts stay. At the end, the activation rule
 applies. After ``max_failed_fraction`` stopped an evaluation, retry, then resume.
 
-**Request:** optional JSON body ``{"max_concurrent_rollouts": <n or null>}``; without it the limit stays, null
-removes it.
+**Request:** optional JSON body ``{"max_concurrent_rollouts": <n or null>, "timed_out": <bool>}``. Without
+``max_concurrent_rollouts`` the limit stays, and null removes it. With ``"timed_out": true``, the retry also runs the
+rollouts that scored after their agent ran out of time (``AgentTimeoutError``). The new attempt replaces the score.
 
 **Response:** 202 with the ``running`` evaluation.
 
@@ -381,7 +382,7 @@ removes it.
    400
        Another key or value.
    409
-       No failed rollout, or the rollouts expired.
+       No rollout to run again, or the rollouts expired.
 
 Resume an evaluation
 --------------------

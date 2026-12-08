@@ -69,6 +69,8 @@ ROLLOUTS_LOST_ERROR = "Reef no longer keeps its rollouts"
 FAILURE_STOP_PREFIX = "too many rollouts failed:"
 #: The rollouts that must end before Reef checks ``max_failed_fraction``; a smaller evaluation checks at its end.
 FAILURE_CHECK_ROLLOUTS = 10
+#: The ``trial_exception`` of a rollout whose agent ran out of the task's time (``RolloutResult``).
+AGENT_TIMEOUT_EXCEPTION = "AgentTimeoutError"
 #: The last seconds whose ended rollouts give the rate of an evaluation's time left.
 ETA_WINDOW_SECONDS = 1200.0
 #: How many of a scenario's newest evaluations ``fail_stopped`` reads.
@@ -99,6 +101,11 @@ def rollout_failed(item: WorkItem) -> bool:
     if item.state != "finished":
         return True
     return rollout_result(item).score.is_failed
+
+
+def rollout_timed_out(item: WorkItem) -> bool:
+    """Whether ``item``, a final rollout, finished with a score after its agent ran out of the task's time."""
+    return item.state == "finished" and rollout_result(item).trial_exception == AGENT_TIMEOUT_EXCEPTION
 
 
 def rollout_cancelled(item: WorkItem) -> bool:
@@ -179,7 +186,7 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
             "cancelled": cancelled,
             "running": sum(item.state in ("assigned", "running") for item in rollouts),
             "trial_end_known": len(known),
-            "timed_out": sum(result.trial_exception == "AgentTimeoutError" for result in known),
+            "timed_out": sum(result.trial_exception == AGENT_TIMEOUT_EXCEPTION for result in known),
             "truncated": sum(result.truncated_calls is not None and result.truncated_calls > 0 for result in known),
             "mean_score": mean_score(scores),
         }
@@ -771,6 +778,7 @@ __all__ = [
     "rollout_failed",
     "rollout_parked",
     "rollout_result",
+    "rollout_timed_out",
     "rollout_waits",
     "rollout_work",
     "settled_state",
