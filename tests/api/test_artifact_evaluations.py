@@ -1880,6 +1880,47 @@ def test_a_retry_runs_the_rollouts_without_a_score_again_and_ends_the_evaluation
     asyncio.run(run())
 
 
+def test_a_retry_with_timed_out_runs_the_timed_out_rollouts_again_and_replaces_their_scores(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+    queue = dispatcher.queue
+
+    async def run() -> None:
+        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
+            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
+            route = f"/reef/scenarios/s/evaluations/{accepted['evaluation_id']}"
+
+            # The first rollout scores 0 after its agent ran out of time, and the second scores 1.
+            for exception, value in (("AgentTimeoutError", 0.0), (None, 1.0)):
+                item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+                result = {"score": RolloutScore(value).to_json(), "trial_exception": exception, "truncated_calls": 0}
+                queue.finish(EVALUATIONS_QUEUE, item.id, "w", result)
+            first = await finished(client, accepted["evaluation_id"])
+            assert (first["mean_score"], first["progress"]["timed_out"]) == (0.5, 1)
+
+            assert (await client.post(f"{route}/retry", headers=AUTH)).status == 409, "a timed-out rollout scored"
+            bad = await client.post(f"{route}/retry", headers=AUTH, json={"timed_out": "yes"})
+            assert bad.status == 400
+
+            retried = await client.post(f"{route}/retry", headers=AUTH, json={"timed_out": True})
+            assert retried.status == 202, await retried.text()
+            listed = (await (await client.get(f"{route}/rollouts", headers=AUTH)).json())["rollouts"]
+            assert [(row["state"], row["attempt_count"]) for row in listed] == [("queued", 1), ("finished", 1)]
+
+            item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+            assert item.attempt_count == 2
+            result = {"score": RolloutScore(1.0).to_json(), "trial_exception": None, "truncated_calls": 0}
+            queue.finish(EVALUATIONS_QUEUE, item.id, "w", result)
+            second = await finished(client, accepted["evaluation_id"])
+            assert (second["mean_score"], second["progress"]["timed_out"]) == (1.0, 0)
+            no_more = await client.post(f"{route}/retry", headers=AUTH, json={"timed_out": True})
+            assert no_more.status == 409
+
+    asyncio.run(run())
+
+
 def test_retry_expected_attempts_keeps_peers_and_does_not_repeat_later_failures(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     evaluations = ArtifactEvaluations(dispatcher)
