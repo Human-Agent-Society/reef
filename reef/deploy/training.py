@@ -67,6 +67,18 @@ def validate_no_inference(settings: ServiceSettings) -> None:
         )
 
 
+def apply_configured_model(config: dict[str, Any]) -> None:
+    """Set ``reef.model_path`` of the resolved, normalized ``config`` of a deployment that names a training backend to
+    the model that its training options name (``TrainingDeployment.configured_model``), when they name one.
+
+    ``resolve_config`` calls it, so ``reef serve`` and a process that reads the file with ``load_service_settings``
+    (each split service of a Cell) see the same model."""
+    settings = service_config_from_mapping(config)
+    configured = training_deployment_for(settings.training_backend).configured_model(asdict(settings))
+    if configured is not None:
+        config["reef"]["model_path"] = configured
+
+
 def assemble_training_processes(config: dict[str, Any]) -> None:
     """Validate common inputs, place the serving engines, and let the integration add its own processes.
 
@@ -82,12 +94,8 @@ def assemble_training_processes(config: dict[str, Any]) -> None:
         validate_no_inference(settings)
     if settings.teacher_model_path and not backend.supports_teacher_engine:
         raise DeployConfigError("selected training backend does not support a teacher engine")
-    configured = backend.configured_model(asdict(settings))
-    if configured is not None:
-        # The training options name the deployment's one model.
-        config["reef"]["model_path"] = configured
-        settings = service_config_from_mapping(config)
-    elif not backend.trains_scenario_models:
+    # ``resolve_config`` set the model that the training options name (``apply_configured_model``).
+    if not settings.model_path and not backend.trains_scenario_models:
         raise DeployConfigError(
             "this training backend trains one model, but its training.options name none: each scenario names its "
             "model only on a backend that trains each scenario's model"
