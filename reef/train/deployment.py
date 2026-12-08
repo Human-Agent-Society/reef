@@ -48,9 +48,9 @@ class TrainingDeployment(ABC):
     ``requires_local_model`` is whether the host needs the model on disk when
     no local engine serves it. A hosted integration sets False, and deployment
     resolution then keeps the model identifier as written.
-    ``trains_scenario_models`` is whether the integration trains each scenario's own model, so a deployment may
-    name no model (``inference.model-path``) and each scenario names its own. ``configured_model`` is the model
-    that the training options name, which is the deployment's model when ``inference.model-path`` names none.
+    ``trains_scenario_models`` is whether the integration trains each scenario's own model, which the scenario
+    names. ``configured_model`` is the one model that the training options name, such as Spindle's ``base``: the
+    deployment's model (``ServiceSettings.model_path``). An integration that trains no scenario's model needs one.
     """
 
     requires_local_model: bool = True

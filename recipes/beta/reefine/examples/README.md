@@ -118,7 +118,7 @@ request, saves results, and stops the service. Stop the manually started service
 cd recipes/beta/reefine/examples
 uv pip install -e .
 export REEF_UPSTREAM_URL=http://127.0.0.1:11434  # No /v1 suffix.
-export REEF_UPSTREAM_MODEL=gemma4:26b
+export REEFINE_MODEL=gemma4:26b
 export REEF_UPSTREAM_API_KEY=dummy
 export REEF_TOKEN=reef-local                  # Matches configs/serve-demo.yaml.
 

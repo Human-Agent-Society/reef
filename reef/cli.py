@@ -1,7 +1,7 @@
 """reef CLI: entry point for reef.
 
 Usage:
-  reef serve --inference.upstream-url URL --inference.upstream-model MODEL  # connect a provider
+  reef serve --inference.upstream-url URL      # connect a provider
   reef serve -c path/to/stack.yaml             # start a configured stack
 
 `reef serve` starts local inference or a provider deployment without YAML, or reads
@@ -30,7 +30,8 @@ usage: reef <command> [options]
   --version   Print the installed reef version
 
 Examples:
-  reef serve --inference.upstream-url http://localhost:8000 --inference.upstream-model my-model
+  reef serve --provider openai
+  reef serve --inference.upstream-url http://localhost:8000
   reef serve -c path/to/local-sglang.yaml
   reef serve -c path/to/external-provider.yaml
   reef scenario mount demo path/to/recipe.yaml

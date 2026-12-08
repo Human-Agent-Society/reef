@@ -12,7 +12,7 @@ from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
-from reef.control.scenario.factory import FixedRecipe
+from reef.control.scenario.factory import FixedRecipe, ModelStart
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.served_models import ServedArtifact
@@ -75,7 +75,7 @@ def test_runtime_repository_preserves_optional_recipe_context() -> None:
 
 def deployment_settings(tmp_path, runtime):
     """The settings of a deployment whose ``inference.runtime`` section is ``runtime``."""
-    raw = {"inference": {"upstream-model": "Qwen/Qwen3.5-27B", "runtime": runtime}}
+    raw = {"inference": {"runtime": runtime}}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     return service_config_from_mapping(config)
 
@@ -108,10 +108,11 @@ def test_runtime_resolution_does_not_probe_runtime(tmp_path, monkeypatch) -> Non
         coordination=memory_coordination(),
     )
 
-    scenario = dispatcher.get_or_create_scenario("math")
+    scenario = dispatcher.get_or_create_scenario("math", ModelStart("Qwen/Qwen3.5-27B"))
 
     assert scenario.runtime is not None
-    assert live.runtime.model_path == "Qwen/Qwen3.5-27B"
+    # The deployment names no model: each scenario names its own.
+    assert live.runtime.model_path == ""
 
 
 @pytest.mark.unit

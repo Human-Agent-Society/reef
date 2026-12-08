@@ -1,6 +1,6 @@
 # An online ACE deployment on pi. Run it from the repository root:
 #
-#   export REEF_UPSTREAM_URL=http://127.0.0.1:8000 REEF_UPSTREAM_MODEL=qwen3-8b
+#   export REEF_UPSTREAM_URL=http://127.0.0.1:8000 ACE_MODEL=qwen3-8b
 #   reef serve -c recipes/ace/examples/serve.yaml
 #   reef scenario mount ace recipes/ace/examples/recipe.yaml
 #

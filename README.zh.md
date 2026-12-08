@@ -39,21 +39,22 @@ Reef 根据这些反馈训练模型权重或 harness（提示词、规则和技�
 
 你需要 [uv](https://docs.astral.sh/uv/)（需要时它会下载 Python 3.12）、`git-lfs`（`brew install git-lfs` 或
 `apt install git-lfs`），以及一个 OpenAI API key 或
-[Ollama](https://ollama.com)（`--model ollama/<model>`，不需要 key）。不需要 GPU。把 Reef 启动在模型前面：
+[Ollama](https://ollama.com)（`--provider ollama`，不需要 key）。不需要 GPU。把 Reef 启动在模型前面：
 
 ```bash
 git lfs install
 git clone https://github.com/Human-Agent-Society/reef.git && cd reef
 uv venv --python 3.12 && source .venv/bin/activate && uv pip install -e .
 export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
-reef serve --model openai/gpt-4o-mini
+reef serve --provider openai
 ```
 
-在第二个终端中，使用同一个 `REEF_TOKEN`，创建一个 scenario，并等待它开始 serve：
+在第二个终端中，使用同一个 `REEF_TOKEN`，创建一个带有模型的 scenario，并等待它开始 serve。使用 Ollama 时，请写一个已拉取的模型：
 
 ```bash
 H="Authorization: Bearer $REEF_TOKEN"
-curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" -d '{"name": "hello"}'
+curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" \
+  -d '{"name": "hello", "model": "gpt-4o-mini"}'
 until curl -fsS http://127.0.0.1:8900/reef/scenarios/hello/inference/status -H "$H" | grep -q '"state": "ready"'
 do sleep 1; done
 ```
@@ -161,8 +162,8 @@ python3 -c "import reef; print(reef.__version__)"
 
 ## 🔧 使用 Reef
 
-训练时，Reef 还要读取两个文件。部署文件（`serve.yaml`）设置 Reef 运行什么：GPU、训练后端、存储，以及未指定模型的 scenario
-所用的模型。recipe 文件（`recipe.yaml`）设置一个 scenario 如何学习，并可指定该 scenario 自己的模型；你在 Reef 运行时把它挂载到 scenario 上。[Reef 如何工作](docs/getting-started/concepts.rst)用五分钟讲清这些概念。
+训练时，Reef 还要读取两个文件。部署文件（`serve.yaml`）设置 Reef 运行什么：GPU、训练后端和存储。recipe 文件（`recipe.yaml`）
+设置一个 scenario 如何学习，并指定该 scenario 的模型；你在 Reef 运行时把它挂载到 scenario 上。[Reef 如何工作](docs/getting-started/concepts.rst)用五分钟讲清这些概念。
 
 最小的示例是 `minimal` recipe，见
 [`recipes/minimal/examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml) 和

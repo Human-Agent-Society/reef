@@ -492,7 +492,7 @@ def test_deployment_trains_by_its_backend_and_a_composite_names_its_weight_compo
     from reef.deploy.execution import validate_processes
     from reef.deploy.orchestrator import resolve_deployment_config
 
-    raw = {"inference": {"model-path": "demo-model"}, "training": {"backend": _LOCAL_TRAINING}}
+    raw = {"training": {"backend": _LOCAL_TRAINING}}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert config["reef"]["training_backend"] == _LOCAL_TRAINING
     assert [process["name"] for process in validate_processes(config, "test")] == ["reef"]
@@ -531,7 +531,6 @@ def test_composite_recipe_reads_components_from_the_file_layout() -> None:
                     }
                 },
             },
-            "inference": {"upstream-model": "served-model"},
         }
 
     settings = recipe_config_from_file_layout(file_layout(harness))

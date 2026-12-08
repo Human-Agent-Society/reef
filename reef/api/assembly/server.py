@@ -139,7 +139,6 @@ def _upstream_runtime(settings: ServiceSettings) -> InferenceRuntime | None:
     if not settings.upstream_url:
         return None
     return InferenceProxyRuntime(
-        model_path=settings.upstream_model or "",
         base_url=settings.upstream_url,
         api_key=settings.upstream_api_key or None,
         api=settings.upstream_api,
@@ -263,9 +262,7 @@ def deployment_objects(settings: ServiceSettings, env: Mapping[str, str], *, run
             runs_training=runs_training,
         )
     runtime = (
-        RuntimeRegistry().build(
-            settings.inference_runtime, model_path=settings.model_path or settings.upstream_model or "", environ=env
-        )
+        RuntimeRegistry().build(settings.inference_runtime, model_path=settings.model_path or "", environ=env)
         if settings.inference_runtime
         else _upstream_runtime(settings)
     )

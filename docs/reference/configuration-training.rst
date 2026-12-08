@@ -72,11 +72,6 @@ driver starts. A worker-specific error fails the job.
    * - ``lr``, ``optimizer``, ``advantage-estimator``, ``loss-type``
      - Job
      - The optimizer, the learning rate and the loss.
-   * - ``hf-checkpoint``
-     - Deployment
-     - The starting weights of a scenario that names no model, on a deployment that names one: it must match
-       ``inference.model-path``. Leave both out, and each scenario names its model. Explicit architecture flags
-       override the model's Hugging Face config.
    * - ``actor-num-nodes``, ``actor-num-gpus-per-node``
      - Deployment
      - The training GPUs.
@@ -102,15 +97,13 @@ driver starts. A worker-specific error fails the job.
   to ``reef-scenarios-archive/``.
 - The deployment runs one Slime job at a time: the jobs of its scenarios take turns on the training GPUs. A task or
   dataset job of another scenario stops the rollout engines of the scenario before it.
-- A scenario that names another model (`The model <configuration-recipe.rst#the-model>`__) trains that model. Its
-  jobs load the model's Hugging Face config, tokenizer and weights in place of ``hf-checkpoint``, and Reef derives
-  the architecture flags that ``training.options`` leaves out from that config. Reef knows the layout of Llama,
-  Mistral, Qwen2 and Qwen3 models, dense and MoE.
-- The architecture flags of ``training.options``, such as ``num-layers`` or ``swiglu``, describe a model:
-
-  - On a deployment that names a model, they describe that model, and a job of another model fails its check.
-  - On a deployment that names none, they describe the model of each scenario. A model of another type than those
-    above trains when ``training.options`` writes its layout, ``swiglu`` and ``normalization``; else its job fails.
+- Each scenario trains the model that it names (`The model <configuration-recipe.rst#the-model>`__). Its jobs load
+  the model's Hugging Face config, tokenizer and weights as ``hf-checkpoint``, and Reef derives the architecture
+  flags that ``training.options`` leaves out from that config. Reef knows the layout of Llama, Mistral, Qwen2 and
+  Qwen3 models, dense and MoE. ``training.options`` cannot set ``hf-checkpoint``.
+- The architecture flags of ``training.options``, such as ``num-layers`` or ``swiglu``, describe the model of each
+  scenario. A model of another type than those above trains when ``training.options`` writes its layout,
+  ``swiglu`` and ``normalization``; else its job fails.
 
 - A job with a KL term (``kl-coef`` other than 0, or ``use-kl-loss``) takes its model as the reference model, unless
   ``training.options`` names ``ref-load``.
@@ -131,8 +124,7 @@ deployment file.
 
 - Upload trajectories with the `trajectory upload <http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__,
   or import records with ``POST /reef/records``.
-- Name the starting weights with the recipe file's ``model``, or with ``inference.model-path``. The trainer uses the
-  GPUs of
+- Name the starting weights with the recipe file's ``model``. The trainer uses the GPUs of
   ``training.options.actor-*``.
 - Leave out the inference engine settings, the ``teacher`` section and the ``generator`` section.
 - Mount no composite recipe on the scenarios.

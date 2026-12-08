@@ -63,6 +63,18 @@ MOVED_SETTINGS: Mapping[tuple[str, ...], str] = {
     ("harness", "agent", "sandbox"): "sandbox.harness-agent.provider (bwrap and seatbelt are now host)",
     ("generator", "environment"): "sandbox.tasks.provider",
 }
+#: The deployment's model settings that RFC #1972 removed: each scenario names its model. A path matches with a hyphen
+#: or an underscore in each name.
+REMOVED_MODEL_SETTINGS = (
+    ("inference", "model_path"),
+    ("inference", "upstream_model"),
+    ("inference", "remote", "model_path"),
+)
+#: What a deployment file does in place of a removed model setting.
+MODEL_SETTING_REPLACEMENT = (
+    "each scenario names its model: the recipe file's model, reef scenario mount --model, or the model of "
+    "POST /reef/scenarios (docs/reference/configuration-recipe.rst#the-model)"
+)
 #: Public paths whose values move to another resolved path: the recipe's own fields, and the deployment's runtime.
 SECTION_PATHS: Mapping[tuple[str, ...], tuple[str, ...]] = {
     ("recipe", "config"): ("reef", "data"),
@@ -151,8 +163,9 @@ def translate_layout(config: Mapping[str, Any], *, recipe: bool = False) -> dict
     """Translate a deployment file's public sections to the resolved deployment layout; with ``recipe``, the sections
     of a recipe object (``RECIPE_SECTIONS``) alone.
 
-    Raise ``DeployConfigError`` for an unknown section or field, for a setting that moved (``MOVED_SETTINGS``), and
-    for a deployment file with a recipe section: a scenario mounts its recipe.
+    Raise ``DeployConfigError`` for an unknown section or field, for a setting that moved (``MOVED_SETTINGS``), for a
+    removed model setting (``REMOVED_MODEL_SETTINGS``), and for a deployment file with a recipe section: a scenario
+    mounts its recipe.
     """
     try:
         pending = copy.deepcopy(stage_config_in_pipeline(config))
@@ -164,6 +177,17 @@ def translate_layout(config: Mapping[str, Any], *, recipe: bool = False) -> dict
             node = node.get(part) if isinstance(node, Mapping) else None
         if node is not None:
             raise DeployConfigError(f"{'.'.join(path)} moved: set {replacement}")
+    for path in REMOVED_MODEL_SETTINGS:
+        node = pending
+        for part in path:
+            node = (
+                next((value for key, value in node.items() if str(key).replace("-", "_") == part), None)
+                if isinstance(node, Mapping)
+                else None
+            )
+        if node is not None:
+            name = ".".join(part.replace("_", "-") for part in path)
+            raise DeployConfigError(f"{name} was removed: {MODEL_SETTING_REPLACEMENT}")
     # A section name, like a field name, can use a hyphen for an underscore.
     given = {section.replace("-", "_") for section in pending}
     if recipe:
@@ -479,7 +503,7 @@ def component_config_arguments(config: Mapping[str, Any]) -> tuple[ConfigArgumen
     public_flags = {
         flag for argument in service_config_arguments() for flag in (*argument.flags, *argument.negative_flags)
     }
-    seen = public_flags | {"--model", "--config", "-c", "--help", "-h"}
+    seen = public_flags | {"--provider", "--model", "--config", "-c", "--help", "-h"}
     for argument in arguments:
         for flag in (*argument.flags, *argument.negative_flags):
             if flag in seen:

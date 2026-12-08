@@ -838,15 +838,11 @@ def test_activation_serves_the_new_sampler_and_freezes_older_snapshots(component
 # -- Deployment
 
 
-def test_deployment_preserves_remote_model_and_discovers_without_sdk(tmp_path, monkeypatch):
+def test_deployment_needs_no_local_model_and_discovers_without_sdk(tmp_path, monkeypatch):
     monkeypatch.setenv("TINKER_API_KEY", "test-key")
-    raw = {
-        "inference": {"model-path": MODEL},
-        "training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state")}},
-    }
+    raw = {"training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state")}}}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert not local_model_required(config)
-    assert config["reef"]["model_path"] == MODEL
     assert [service["name"] for service in config["processes"]] == ["reef"]
     assert not TinkerDeployment.requires_local_model
     result = subprocess.run(
@@ -870,7 +866,6 @@ def test_serve_skips_the_model_download_for_a_hosted_backend(tmp_path, monkeypat
         yaml.safe_dump(
             {
                 "reef": {"run-dir": str(tmp_path / "stack")},
-                "inference": {"model-path": MODEL},
                 "training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state")}},
             }
         )
@@ -898,7 +893,7 @@ def test_serve_skips_the_model_download_for_a_hosted_backend(tmp_path, monkeypat
     with pytest.raises(SystemExit) as result:
         main(["serve", "-c", str(path)])
     assert result.value.code == 0
-    assert started[0]["reef"]["model_path"] == MODEL
+    assert not started[0]["reef"].get("model_path")
     assert local_model_required({"reef": {"training_backend": "slime"}})
     assert local_model_required({"reef": {}})
 

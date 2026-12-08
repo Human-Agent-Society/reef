@@ -1382,7 +1382,6 @@ def test_component_refuses_an_archive_that_leaves_its_directory(component, tmp_p
         ({"components": [{"url": "https://host/"}, {"url": "https://host"}]}, "it repeats https://host$"),
         ({"url": "https://host", "control-token-env": "SAME", "inference-token-env": "SAME"}, "different"),
         ({"url": "https://host", "startup-timeout-s": 0}, "positive"),
-        ({"url": "https://host", "model-path": " "}, "model-path must be a non-empty string"),
         ({"url": "https://host", "control-token-env": ""}, "control-token-env must be"),
         ({"url": "https://host", "region": "us"}, "unknown inference.remote fields: region"),
         ({"url": "https://host", "shared-filesystem": "yes"}, "shared-filesystem must be true or false"),
@@ -1434,7 +1433,6 @@ def test_settings_read_dashed_keys_and_the_older_url_form():
             "control-token-env": "A",
             "inference-token-env": "B",
             "startup-timeout-s": 90.5,
-            "model-path": "org/model",
             "shared-filesystem": True,
         }
     )
@@ -1446,7 +1444,6 @@ def test_settings_read_dashed_keys_and_the_older_url_form():
         "control_token_env": "A",
         "inference_token_env": "B",
         "startup_timeout_s": 90.5,
-        "model_path": "org/model",
         "shared_filesystem": True,
     }
     assert settings.shared_filesystem is False

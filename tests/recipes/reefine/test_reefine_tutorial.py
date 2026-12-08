@@ -53,7 +53,7 @@ DROPPED_WORDS = (
 @pytest.fixture
 def run_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     """recipes/beta/reefine/examples/run.py as a module, loaded from its path: it is a script, not a package."""
-    monkeypatch.setenv("REEF_UPSTREAM_MODEL", "provider/model-a")
+    monkeypatch.setenv("REEFINE_MODEL", "provider/model-a")
     spec = importlib.util.spec_from_file_location("harness_requests_run", TUTORIAL / "run.py")
     if spec is None or spec.loader is None:
         raise RuntimeError("run.py could not be loaded")
@@ -70,7 +70,7 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     from reef.deploy.scenario_cli import read_recipe_file, recipe_object
 
     monkeypatch.setenv("REEF_UPSTREAM_URL", "http://127.0.0.1:8000")
-    monkeypatch.setenv("REEF_UPSTREAM_MODEL", "provider/model-a")
+    monkeypatch.setenv("REEFINE_MODEL", "provider/model-a")
     monkeypatch.setenv("REEF_UPSTREAM_API_KEY", "dummy")
     monkeypatch.setenv("REEF_PYTHON", sys.executable)
     monkeypatch.setenv("PWD", str(REPO_ROOT))

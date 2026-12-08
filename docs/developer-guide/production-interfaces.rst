@@ -313,8 +313,7 @@ of the serving itself.
    * - ``inference.remote``
      - ``url`` and the names of two token variables: the engines run on another host
      - Unset: the engines run on this host
-   * - ``inference.upstream-url``, ``inference.upstream-model``, ``inference.upstream-api``,
-       ``inference.upstream-api-key``
+   * - ``inference.upstream-url``, ``inference.upstream-api``, ``inference.upstream-api-key``
      - An HTTP provider, for a recipe that trains no weights. ``upstream-api`` is ``openai``, ``responses`` or
        ``anthropic``.
      - Unset
@@ -393,7 +392,6 @@ The deployment file names the factory by its reference
 .. code:: yaml
 
    inference:
-     model-path: Qwen/Qwen3-8B
      # The serving runtime: a RuntimeFactory class. The factory gets serving-config as its config.
      serving: tests.support.training_deployment:LocalServingFactory
      serving-config:
@@ -441,6 +439,11 @@ process: the subclass names only its factory.
      - A Reef process builds the component or reads its facts
      - The config of the component. Its ``type`` is the reference of the factory. It names no algorithm of the
        recipe: each job's ``objective`` parameter names the algorithm that trains it.
+   * - ``trains_scenario_models``, ``configured_model(settings)``
+     - One of the two
+     - ``reef serve`` reads the deployment file
+     - Whether the backend trains the model that each scenario names; else the one model that its training options
+       name, such as Spindle's ``base``. ``reef serve`` refuses a backend that does neither.
    * - ``default_serving``, ``trainer_serving_config(settings)``, ``engine_weights(settings)``
      - No
      - Reef selects the serving of a deployment that names none
@@ -572,6 +575,8 @@ Its deployment class:
 
        component_type = "tests.support.training_deployment:component_factory"
        default_serving = "trainer"
+       # Each scenario names the model that it trains.
+       trains_scenario_models = True
 
        def trainer_serving_config(self, settings):
            return {"type": LocalServingFactory.kind}

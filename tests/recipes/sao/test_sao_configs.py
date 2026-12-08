@@ -207,7 +207,8 @@ _CONFIG_ENV = {
     # Tinker deployments check their API key's variable when they resolve.
     "TINKER_API_KEY": "config-test-key",
     "REEF_UPSTREAM_URL": "http://127.0.0.1:8000/v1",
-    "REEF_UPSTREAM_MODEL": "config-test-model",
+    "ACE_MODEL": "config-test-model",
+    "REEFINE_MODEL": "config-test-model",
     "SAO_BATCH": "128",
     "SAO_CKPT_DIR": "/tmp/reef-config-test/sao-checkpoints",
     "SAO_ROLLOUT_GPUS": "8",

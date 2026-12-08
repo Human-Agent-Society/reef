@@ -59,7 +59,7 @@ def generator_server(settings: ServiceSettings, generator: GeneratorSettings) ->
         designer=designer,
         checks=HarborChecks(harbor=generator.harbor, environment=settings.task_sandbox_provider),
         rollouts=rollouts,
-        default_model=settings.upstream_model or settings.model_path,
+        default_model=settings.model_path,
         designer_model=generator.designer_model,
         probes=readiness_probes(harbor=generator.harbor, environment=settings.task_sandbox_provider),
         jobs=JobRunner(),

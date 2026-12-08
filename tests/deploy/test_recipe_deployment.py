@@ -21,10 +21,7 @@ OPENCLAW = "recipes.openclawrl.recipe:OpenClawRLRecipe"
 
 
 def method_config():
-    return {
-        "inference": {"model-path": "/models/policy"},
-        "training": {"backend": "slime", "options": {"micro-batch-size": 1}},
-    }
+    return {"training": {"backend": "slime", "options": {"micro-batch-size": 1}}}
 
 
 #: The recipe that a scenario mounts: OpenClaw-RL, whose process reward model is an external endpoint.

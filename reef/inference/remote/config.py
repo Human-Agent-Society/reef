@@ -136,11 +136,6 @@ class RemoteInferenceSettings:
       and for inference requests, which every component accepts.
     - ``startup_timeout_s`` is positive and bounds one engine start, including
       the model download on the component.
-    - ``model_path`` is the model that each component loads: a Hugging Face
-      repository ID or a path on the component's host, or None before
-      deployment resolution. Resolution fills it with ``inference.model-path``
-      as the file names it, before this host downloads anything, because a
-      local snapshot path means nothing on the component's host.
     - ``shared_filesystem`` is True when every component sees the control plane's files at the same paths, as a
       component on the control plane's host does. A full-weight load then sends the snapshot's path, and the
       component, started with ``--shared-filesystem``, reads the files in place. False uploads the files.
@@ -174,13 +169,6 @@ class RemoteInferenceSettings:
     startup_timeout_s: float = config_option(
         3600.0,
         help="Deadline of one engine start on the component, in seconds, including the model download.",
-    )
-    model_path: str | None = config_option(
-        None,
-        help=(
-            "Model that the component loads: a Hugging Face repository ID or a path on the component's host. "
-            "Unset takes inference.model-path as written."
-        ),
     )
     shared_filesystem: bool = config_option(
         False,
@@ -222,8 +210,6 @@ class RemoteInferenceSettings:
             or self.startup_timeout_s <= 0
         ):
             raise ValueError("inference.remote.startup-timeout-s must be a positive number")
-        if self.model_path is not None and (not isinstance(self.model_path, str) or not self.model_path.strip()):
-            raise ValueError("inference.remote.model-path must be a non-empty string")
         if not isinstance(self.shared_filesystem, bool):
             raise ValueError("inference.remote.shared-filesystem must be true or false")
 
@@ -276,7 +262,6 @@ class RemoteInferenceSettings:
             "control_token_env": self.control_token_env,
             "inference_token_env": self.inference_token_env,
             "startup_timeout_s": self.startup_timeout_s,
-            "model_path": self.model_path,
             "shared_filesystem": self.shared_filesystem,
         }
 

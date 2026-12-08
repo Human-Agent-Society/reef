@@ -43,8 +43,8 @@ Creates a scenario, or returns an existing one.
        service token sets it.
 
    ``model`` : string
-       The model that the scenario serves; default the deployment's model. A scenario's model is set when it is
-       created.
+       The model that the scenario serves. Required, except on a Spindle deployment, whose model is the repository
+       of its ``training.options.base``. A scenario's model is set when it is created.
 
        - On a provider, Reef sends each of the scenario's requests under this name.
        - On engines, the model is a Hugging Face repository or a directory that the engine hosts and the training

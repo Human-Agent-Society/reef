@@ -49,24 +49,24 @@ the environment active:
 .. code:: bash
 
    export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
-   reef serve --model openai/gpt-4o-mini
+   reef serve --provider openai
 
-With `Ollama <https://ollama.com>`__, run ``reef serve --model ollama/<model>``; it needs no key. ``reef serve`` stays
+With `Ollama <https://ollama.com>`__, run ``reef serve --provider ollama``; it needs no key. ``reef serve`` stays
 in the foreground: run the commands of this page in another terminal, with ``REEF_URL`` and ``REEF_TOKEN`` set.
 
-``--model openai/<model>`` sets ``inference.upstream-url`` and ``inference.upstream-model``, and takes the key from
-``REEF_UPSTREAM_API_KEY``. ``inference.upstream-model`` is the model of each scenario that names none; a scenario
-names its own model when it is created (`The model <../reference/configuration-recipe.rst#the-model>`__). A deployment file sets the same keys
-(`recipes/basic/external-provider.yaml <../../recipes/basic/external-provider.yaml>`__).
+``--provider openai`` sets ``inference.upstream-url``, and takes the key from ``REEF_UPSTREAM_API_KEY``. A deployment
+file sets the same keys (`recipes/basic/external-provider.yaml <../../recipes/basic/external-provider.yaml>`__). Each
+scenario names its model when it is created (`The model <../reference/configuration-recipe.rst#the-model>`__).
 ``inference.upstream-api`` says which API Reef speaks when it calls the model itself: ``openai`` (the default),
 ``responses`` or ``anthropic``.
 
-Then make the scenario. A scenario holds one workload: its records, its samples and its versions.
+Then make the scenario, with the model that serves it. A scenario holds one workload: its records, its samples and
+its versions.
 
 .. code:: bash
 
-   curl -fsS "$REEF_URL/reef/scenarios" \
-     -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/json' -d '{"name": "demo"}'
+   curl -fsS "$REEF_URL/reef/scenarios" -H "Authorization: Bearer $REEF_TOKEN" \
+     -H 'Content-Type: application/json' -d '{"name": "demo", "model": "gpt-4o-mini"}'
    curl -fsS "$REEF_URL/reef/scenarios/demo/inference/status" -H "Authorization: Bearer $REEF_TOKEN"
 
 Repeat the second request until ``state`` is ``ready``. When it is ``failed``, ``error`` says why. A scenario that

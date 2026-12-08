@@ -107,7 +107,8 @@ def deployment_layout(config):
         os.environ,
         {
             "REEF_UPSTREAM_URL": os.environ.get("REEF_UPSTREAM_URL") or "http://127.0.0.1:8000",
-            "REEF_UPSTREAM_MODEL": os.environ.get("REEF_UPSTREAM_MODEL") or "test-model",
+            "ACE_MODEL": os.environ.get("ACE_MODEL") or "test-model",
+            "REEFINE_MODEL": os.environ.get("REEFINE_MODEL") or "test-model",
             # Examples that bind every address need a token to start.
             "REEF_TOKEN": os.environ.get("REEF_TOKEN") or "test-token",
             **example_paths(),

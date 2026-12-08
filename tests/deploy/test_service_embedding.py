@@ -17,6 +17,7 @@ from reef.artifact import GitLFSRepositoryBackendFactory, RepositoryBackendConte
 from reef.config.layout import translate_layout
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
+from reef.control.scenario.factory import ModelStart
 from reef.inference.interfaces import InferenceHandler
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -58,13 +59,13 @@ def no_git_lfs(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.unit
 def test_build_app_serves_through_an_injected_handler_and_exposes_its_dispatcher(tmp_path, no_git_lfs) -> None:
     handler = EchoHandler()
-    # The upstream gives the recipe a runtime with an HTTP engine, so a scenario has a served model; the injected
-    # handler answers for that engine.
-    settings = _settings(tmp_path, tokens=("secret",), upstream_url="http://upstream.test", upstream_model="reef")
+    # The upstream gives the recipe a runtime with an HTTP engine, and the scenario names the model that it serves; the
+    # injected handler answers for that engine.
+    settings = _settings(tmp_path, tokens=("secret",), upstream_url="http://upstream.test")
     app = assembly.build_app(settings, inference_handler=handler)
     dispatcher = get_dispatcher(app)
     # An inference call never creates a scenario.
-    dispatcher.get_or_create_scenario("math")
+    dispatcher.create_scenario("math", ModelStart("reef"))
 
     async def scenario_names(request: web.Request) -> web.Response:
         return web.json_response(get_dispatcher(request.app).list_scenarios())

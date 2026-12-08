@@ -59,7 +59,7 @@ from reef.harness.tree import HarnessTree, render_tree
 SERVICE_URL = "http://127.0.0.1:8901"  # serve-demo.yaml's port
 SCENARIO = "reefine-demo"  # this workload's isolated lane
 TOKEN = os.environ.get("REEF_TOKEN", "reef-local")  # matches serve-demo.yaml
-MODEL = os.environ.get("REEF_UPSTREAM_MODEL", "gemma4:26b")  # run.sh exports the same default
+MODEL = os.environ.get("REEFINE_MODEL", "gemma4:26b")  # run.sh exports the same default
 # A local model reads the API skill and writes the change, then six pi runs score it.
 STEP_TIMEOUT_S = 1800.0
 POLL_S = 5.0

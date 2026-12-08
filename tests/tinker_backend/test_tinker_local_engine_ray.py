@@ -278,7 +278,6 @@ def control_plane(tmp_path, monkeypatch, url, repository):
         # The serving executor of the component's SGLang stack. The engine, receiver and handler stay built in.
         "execution": {"rollout": SERVING_EXECUTOR},
         "inference": {
-            "model-path": MODEL,
             "backend": ENGINE,
             "num-gpus": 2,
             "handler-factory": "reef.inference.engines.sglang.chat:SGLangInferenceHandler",

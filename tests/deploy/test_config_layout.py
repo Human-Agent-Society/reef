@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import importlib
+import re
 from pathlib import Path
 
 import pytest
@@ -43,7 +44,6 @@ def test_public_layout_and_cli_preserve_values_and_opaque_options():
         {
             "reef": {"port": 8000, "token": "001"},
             "inference": {
-                "model-path": "org/model",
                 "options": {"mem_fraction_static": 0.8, "trust-remote-code": True},
             },
             "training": {"options": {"lr": 1e-6, "optimizer": "adam"}},
@@ -65,7 +65,7 @@ def test_public_layout_and_cli_preserve_values_and_opaque_options():
     config = normalize_service_config(_apply_overrides(config, overrides))
     settings = service_config_from_mapping(config)
     assert settings.port == 9000 and settings.tokens == ("001",)
-    assert settings.model_path == "org/model" and settings.agent_record_dir == ".reef/data"
+    assert settings.agent_record_dir == ".reef/data"
     assert native_arguments(settings.inference_options) == ["--mem-fraction-static=0.6"]
     assert native_arguments(settings.training_backend_options) == ["--lr=2e-6", "--optimizer=adam"]
 
@@ -110,7 +110,7 @@ def test_request_handler_configuration_is_independent_of_native_backend_selectio
         ({"inference": {"backend-factory": "example.Factory"}}, "unknown config fields"),
         ({"inference": {"backend-config": {}}}, "unknown config fields"),
         ({"reef": "oops"}, "must be an object"),
-        ({"inference": {"model-path": "a", "model_path": "b"}}, "duplicate"),
+        ({"inference": {"upstream-url": "a", "upstream_url": "b"}}, "duplicate"),
     ],
 )
 def test_invalid_layout_fails(value, message):
@@ -167,7 +167,7 @@ def test_native_option_aliases_and_object_replacement():
 
 
 def test_files_always_pass_resolved_config_to_children(tmp_path, monkeypatch):
-    raw = {"inference": {"upstream-url": "http://localhost:8000", "upstream-model": "001"}}
+    raw = {"inference": {"upstream-url": "http://localhost:8000", "upstream-api-key": "001"}}
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(raw))
     captured = {}
@@ -192,7 +192,7 @@ def test_files_always_pass_resolved_config_to_children(tmp_path, monkeypatch):
     monkeypatch.setattr(orchestrator, "_Stack", Stack)
     assert orchestrator._run_orchestrator(str(path)) == 0
     assert captured["path"] != path and not captured["path"].exists()
-    assert captured["config"]["reef"]["upstream_model"] == "001"
+    assert captured["config"]["reef"]["upstream_api_key"] == "001"
     assert yaml.safe_load(path.read_text()) == raw
 
 
@@ -216,7 +216,7 @@ def test_null_is_rejected_where_the_field_is_not_optional(tmp_path, section, fie
 
 
 def test_null_is_kept_for_optional_fields(tmp_path):
-    raw = {"inference": {"model-path": "/models/demo", "upstream-api-key": None}}
+    raw = {"inference": {"upstream-url": "http://localhost:8000", "upstream-api-key": None}}
     config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
     assert config["reef"]["upstream_api_key"] is None
 
@@ -233,7 +233,32 @@ def test_a_local_engine_without_a_model_starts_with_the_first_scenarios_model(tm
     assert command[command.index("--served-model-name") + 1] == "{served_model_name}"
     assert command[command.index("--tensor-parallel-size") + 1] == "2" and "--max-model-len=4096" in command
     assert runtime["base_url"] == f"http://127.0.0.1:{command[command.index('--port') + 1]}"
-    assert not {"inference_backend", "upstream_url", "upstream_model"} & config["reef"].keys()
+    assert not {"upstream_url", "model_path"} & config["reef"].keys()
+
+
+@pytest.mark.parametrize(
+    "inference, name",
+    [
+        ({"model-path": "org/model"}, "inference.model-path"),
+        ({"model_path": "org/model"}, "inference.model-path"),
+        ({"upstream-model": "demo"}, "inference.upstream-model"),
+        ({"upstream_model": "demo"}, "inference.upstream-model"),
+        ({"remote": {"url": "https://host", "model-path": "org/model"}}, "inference.remote.model-path"),
+        ({"remote": {"url": "https://host", "model_path": "org/model"}}, "inference.remote.model-path"),
+    ],
+)
+def test_a_deployment_file_that_names_a_model_is_refused_because_each_scenario_names_its_own(inference, name):
+    with pytest.raises(DeployConfigError, match=rf"^{re.escape(name)} was removed: each scenario names its model"):
+        translate_layout({"inference": inference})
+
+
+@pytest.mark.parametrize(
+    "flag", ["inference.model-path", "inference.model_path", "inference.upstream-model", "inference.remote.model-path"]
+)
+def test_a_flag_that_names_the_deployments_model_is_refused(tmp_path, flag):
+    raw = {"inference": {"upstream-url": "http://localhost:8000"}}
+    with pytest.raises(DeployConfigError, match=rf"^--{re.escape(flag)} was removed: each scenario names its model"):
+        orchestrator.resolve_deployment_config(raw, {flag: "org/model"}, tmp_path / "config.yaml")
 
 
 def mounted(recipe):
@@ -249,7 +274,7 @@ def test_a_mounted_recipe_refuses_null_for_a_field_that_takes_no_null():
 
 def test_a_deployment_file_holds_no_recipe_section(tmp_path):
     for section in RECIPE_SECTIONS:
-        raw = {"inference": {"model-path": "/models/demo"}, section: {}}
+        raw = {"inference": {"upstream-url": "http://localhost:8000"}, section: {}}
         with pytest.raises(
             DeployConfigError, match=rf"the deployment file holds no recipe: move its {section} section"
         ):
@@ -266,14 +291,14 @@ def test_a_deployment_file_holds_no_recipe_section(tmp_path):
     ],
 )
 def test_a_setting_that_moved_to_the_sandbox_section_is_refused(tmp_path, section, replacement):
-    raw = {"inference": {"model-path": "/models/demo"}, **section}
+    raw = {"inference": {"upstream-url": "http://localhost:8000"}, **section}
     with pytest.raises(DeployConfigError, match=replacement):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
 def test_the_sandbox_section_reaches_the_service_settings(tmp_path):
     raw = {
-        "inference": {"model-path": "/models/demo"},
+        "inference": {"upstream-url": "http://localhost:8000"},
         "sandbox": {
             "tasks": {"provider": "e2b"},
             "harness-runs": {"provider": "host", "egress_hosts": ["api.e2b.dev"]},
@@ -285,8 +310,9 @@ def test_the_sandbox_section_reaches_the_service_settings(tmp_path):
     assert settings.task_sandbox_provider == "e2b"
     assert settings.harness_run_sandbox == {"provider": "host", "egress_hosts": ["api.e2b.dev"]}
     assert settings.harness_agent_sandbox == {"provider": "none"}
+    provider = {"inference": {"upstream-url": "http://localhost:8000"}}
     defaults = service_config_from_mapping(
-        orchestrator.resolve_deployment_config({"inference": {"model-path": "/m"}}, None, tmp_path / "c.yaml")[0]
+        orchestrator.resolve_deployment_config(provider, None, tmp_path / "c.yaml")[0]
     )
     assert (defaults.task_sandbox_provider, defaults.harness_run_sandbox, defaults.harness_agent_sandbox) == (
         "docker",
@@ -300,14 +326,13 @@ def test_the_sandbox_section_reaches_the_service_settings(tmp_path):
     ["recipe.implementation", "recipe.jobs.job-samples", "activation.module", "pipeline.jobs.config.job_samples"],
 )
 def test_reef_serve_refuses_an_override_of_a_recipe_section(tmp_path, key):
-    raw = {"inference": {"model-path": "/models/demo"}}
+    raw = {"inference": {"upstream-url": "http://localhost:8000"}}
     with pytest.raises(DeployConfigError, match="the deployment file holds none"):
         orchestrator.resolve_deployment_config(raw, {key: "x"}, tmp_path / "config.yaml")
 
 
 def test_a_deployment_file_refuses_a_reference_to_a_recipe_value(tmp_path):
     raw = {
-        "inference": {"model-path": "/models/demo"},
         "training": {"backend": "slime", "options": {"n-samples-per-prompt": "${recipe.samples.rollouts-per-group}"}},
     }
     with pytest.raises(DeployConfigError, match="refers to a recipe"):
@@ -407,9 +432,6 @@ def test_public_references_keep_opaque_key_spelling():
 
 
 def test_shipped_reef_yamls_use_the_public_layout():
-    import re
-    from pathlib import Path
-
     root = Path(__file__).resolve().parents[2]
     configs = []
     for directory in ("recipes", "tutorials", "tests/packaging"):
@@ -452,7 +474,7 @@ def test_declared_recipe_sections_support_leaf_overrides():
 def test_standalone_inference_capacity_is_one_engine(tmp_path, num_gpus, tp, valid):
     raw = {
         "inference": {
-            "model-path": "/models/demo",
+            "backend": "sglang",
             "num-gpus": num_gpus,
             "tensor-parallel-size": tp,
         },
@@ -462,16 +484,14 @@ def test_standalone_inference_capacity_is_one_engine(tmp_path, num_gpus, tp, val
             orchestrator.resolve_deployment_config(raw, None, tmp_path / "c")
         return
     config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "c")
-    command = config["processes"][0]["command"]
+    command = config["reef"]["runtime"]["command"]
     assert command[command.index("--tp") + 1] == str(tp)
-    assert config["reef"]["inference_num_gpus"] == num_gpus
 
 
 def test_provider_without_local_model_rejects_gpu_request(tmp_path):
     raw = {
         "inference": {
             "upstream-url": "http://localhost:8000",
-            "upstream-model": "demo",
             "num-gpus": 1,
         },
     }
@@ -689,7 +709,7 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_deployment_
         "jobs": {"module": "reef.train.jobs.base:NoJobData"},
     }
     # A deployment holds no recipe, so it names no stage.
-    inference = {"upstream-url": "http://127.0.0.1:9", "upstream-model": "demo"}
+    inference = {"upstream-url": "http://127.0.0.1:9"}
     assert (
         "pipeline" not in orchestrator.resolve_config({"inference": inference}, None, tmp_path / "config.yaml").config
     )
