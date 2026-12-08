@@ -14,16 +14,17 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Self
 
+from reef.core.job_data import TrajectorySample
 from reef.core.plugins import NoSettings
+from reef.core.records_types import AgentRecord
 from reef.core.trajectory.atif import make_trajectory
-from reef.samples.base import InferenceRecordSamples, SampleResult
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
-from reef.samples.sets import RecordSet, SingleRecordSet
+from reef.samples.trajectories import TrajectorySamples, TrajectorySet
 
 
-class InferenceSamples(InferenceRecordSamples):
-    """One recorded inference as one unscored trace sample.
+class InferenceSamples(TrajectorySamples):
+    """Each recorded inference by itself as one unscored trace sample: every call ends its own run at once.
 
     The proposer contract requires handling unscored samples. It takes no config.
     """
@@ -37,14 +38,14 @@ class InferenceSamples(InferenceRecordSamples):
         environ: Mapping[str, str],
     ) -> Self:
         NoSettings.parse(config, plugin_class=cls)
-        return cls()
+        return cls(context)
 
-    def make_samples(self, record_set: RecordSet) -> SampleResult:
-        if not isinstance(record_set, SingleRecordSet):
-            raise TypeError(
-                f"{type(self).__name__} makes tasks from single-record sets, not {type(record_set).__name__}"
-            )
-        return SampleResult.ready((make_trajectory((record_set.record,)),))
+    def run_ends_after(self, last_call: AgentRecord, next_call: AgentRecord | None) -> float:
+        return 0.0
+
+    def trajectory_sample(self, record_set: TrajectorySet) -> TrajectorySample | None:
+        # A run is one call; the request of the call holds the turns before it.
+        return make_trajectory(record_set.calls[-1:])
 
 
 #: The older name of ``ReportSamples``: a recipe file that names ``reef.samples.traces:TraceSamples`` gets it.

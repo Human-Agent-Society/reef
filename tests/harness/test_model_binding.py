@@ -14,6 +14,7 @@ from urllib.request import Request
 import pytest
 
 from reef.control.scenario.live_objects import LiveObjects, harness_models
+from reef.core.errors import ConfigError
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
 from reef.harness.runs.model_binding import (
@@ -493,9 +494,9 @@ def test_opencode_binding_gives_the_model_its_limits_from_metadata_env_or_the_de
         return data["provider"]["reef"]["models"]["served"]["limit"]
 
     binding = ModelBinding("http://up", "served", api_key="k")
-    assert limit(binding) == {"context": DEFAULT_CONTEXT_WINDOW, "output": binding.max_output_tokens}
+    assert limit(binding) == {"context": DEFAULT_CONTEXT_WINDOW, "output": DEFAULT_CONTEXT_WINDOW // 4}
     known = replace(binding, metadata=ModelMetadata(context_window=262144, reasoning=True))
-    assert limit(known) == {"context": 262144, "output": binding.max_output_tokens}
+    assert limit(known) == {"context": 262144, "output": 65536}
     configured = known.with_env_limits({"REEF_CONTEXT_WINDOW": "65536", "REEF_MAX_OUTPUT_TOKENS": "8192"})
     assert limit(configured) == {"context": 65536, "output": 8192}
     files = render_tree(HarnessTree({}), get_adapter("opencode"), configured.config_overlays(get_adapter("opencode")))
@@ -540,6 +541,18 @@ def test_the_deployment_binds_the_model_metadata_of_the_served_model() -> None:
     assert deployment_models(runtime, adapter="codex", model_metadata=metadata).served().metadata.context_window == (
         640_000
     )
+
+
+def test_a_scenarios_runs_call_the_model_that_the_scenario_names() -> None:
+    # A provider deployment without a model: each scenario names its own.
+    models = deployment_models(InferenceProxyRuntime(base_url="http://up"), adapter="pi")
+    assert models.served("code", "org/coder").model == "org/coder"
+    assert models.bindings("code", "org/coder").served.model == "org/coder"
+    with pytest.raises(ConfigError, match="name the scenario's model in its recipe file"):
+        models.served("plain")
+    # The scenario's model also comes before the deployment's.
+    named = deployment_models(InferenceProxyRuntime(model_path="small", base_url="http://up"), adapter="pi")
+    assert (named.served("code", "org/coder").model, named.served("plain").model) == ("org/coder", "small")
 
 
 def test_only_an_adapter_whose_binding_writes_the_metadata_binds_it() -> None:
@@ -657,12 +670,12 @@ def test_a_pi_tree_carries_the_bindings_reply_budget_as_a_number() -> None:
         "contextWindow": DEFAULT_CONTEXT_WINDOW,
         "maxTokens": 32000,
     }
-    assert binding.max_output_tokens == 32000
+    assert binding.max_output_tokens is None and binding.reply_tokens == 32000
 
     smaller = models_overlay(replace(binding, max_output_tokens=8000))
     assert smaller["providers"]["reef"]["models"][0]["maxTokens"] == 8000
 
-    for bad in (0, -1, True):
+    for bad in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="max_output_tokens"):
             replace(binding, max_output_tokens=bad)
 
@@ -821,3 +834,27 @@ def test_complete_sends_once_so_artifact_endpoint_owns_retries(
         binding.complete({"messages": [{"role": "user", "content": "u"}]})
     assert attempts == 1
     assert raised.value.status == expected_status
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "window, budget",
+    [(None, 32000), (65536, 16384), (262144, 65536), (512000, 128000), (1048576, 128000)],
+)
+def test_the_default_reply_budget_is_128k_up_to_a_quarter_of_the_window(window: int | None, budget: int) -> None:
+    """A reasoning model needs a long reply budget, but an engine refuses a prompt and budget that pass its window
+    and opencode compacts at the window less the budget: the default is 128k tokens, at most a quarter of the
+    window. A budget that the run sets stands as it is."""
+    binding = ModelBinding("http://up", "served", context_window=window)
+    assert binding.reply_tokens == budget
+    assert replace(binding, max_output_tokens=200000).reply_tokens == 200000
+    assert binding.with_env_limits({"REEF_MAX_OUTPUT_TOKENS": "90000"}).reply_tokens == 90000
+    assert ModelBinding("http://up", "served", metadata=ModelMetadata(512000, True)).reply_tokens == 128000
+
+
+@pytest.mark.unit
+def test_opencode_runs_lift_its_own_32k_reply_cap() -> None:
+    """opencode asks for at most OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX tokens, 32000 when unset, whatever the
+    model's output limit: a run sets it above any budget, so the binding's budget is the one cap."""
+    env = get_adapter("opencode").env
+    assert int(env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"]) >= 1048576

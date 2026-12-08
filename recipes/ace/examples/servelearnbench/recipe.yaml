@@ -1,5 +1,7 @@
 # The ACE recipe of the ServeLearnBench bridge. run.py mounts it on the serving
 # scenario and on the test scenario when it creates them.
+model: ${REEF_MODEL:?}
+
 recipe:
   implementation: recipes.ace.recipe:ACERecipe
   config:

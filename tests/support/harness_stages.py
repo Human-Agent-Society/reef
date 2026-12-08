@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.stages import PipelineSettings
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.samples.traces import InferenceSamples
@@ -45,6 +45,6 @@ def records_pipeline(
     """Harness traces from recorded inference traffic, unscored: the inference stages, built directly."""
     return TrainingPipeline(
         context,
-        samples=InferenceSamples(),
+        samples=InferenceSamples(context),
         jobs=TraceJobData(context, buffer_size, job_samples),
     )

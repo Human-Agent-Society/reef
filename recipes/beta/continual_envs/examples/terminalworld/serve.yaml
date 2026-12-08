@@ -22,7 +22,6 @@ reef:
   # The serving engine loads the model, and Slime starts its actor and rollout engines, before /healthz answers.
   ready-timeout: 3600
 inference:
-  model-path: ${REEF_CONTINUAL_ENVS_MODEL_PATH}
   # How long Reef's inference route waits for one reply; a reply may be 16384 tokens.
   timeout-s: 1800
   num-gpus: 1
@@ -37,7 +36,6 @@ inference:
 # the generator checks them itself on this host.
 generator:
   tasks-root: ${REEF_CONTINUAL_ENVS_STATE_DIR}/tasks
-  environment: docker
 training:
   backend: slime
   ready-timeout: 3600
@@ -53,16 +51,10 @@ training:
     reef-checkpoint-min-free-space-fraction: "${training.config.checkpoint_retention.min_free_space_fraction}"
     reef-checkpoint-policy: "${training.config.checkpoint_retention.policy}"
     megatron-to-hf-mode: bridge
-    hf-checkpoint: ${inference.model-path}
     load: ${training.config.checkpoint_dir}/megatron
     save-interval: "1"
     save: ${training.config.checkpoint_dir}/megatron
     save-hf: ${training.config.checkpoint_dir}/hf/{rollout_id}
-    num-rollout: "100000000"
-    # One Slime rollout per job: 8 tasks x 32 rollouts, trained as one optimizer step.
-    rollout-batch-size: "8"
-    n-samples-per-prompt: "32"
-    global-batch-size: "256"
     actor-num-nodes: "1"
     actor-num-gpus-per-node: "4"
     num-gpus-per-node: "8"
@@ -81,11 +73,8 @@ training:
     attention-softmax-in-fp32: true
     attention-backend: flash
     seq-length: "66560"
-    rollout-max-response-len: "16384"
-    rollout-max-context-len: "65536"
     # The rollout engines serve the same 64K window; a longer sample runs the trainer out of memory.
     sglang-context-length: "65536"
-    rollout-temperature: "1.0"
     # The Qwen3.5-9B model. Reef fills its shape from the model's config; these are the flags that it does not fill.
     spec:
       - slime_plugins.models.qwen3_5
@@ -107,32 +96,9 @@ training:
     max-tokens-per-gpu: "4096"
     log-probs-chunk-size: "1024"
     use-distributed-optimizer: true
-    # Constant lr 1e-6, weight decay 0.1, gradient clip 1.0, no KL, as the AutoEnvScaling example.
-    optimizer: adam
     optimizer-cpu-offload: true
     overlap-cpu-optimizer-d2h-h2d: true
     use-precision-aware-optimizer: true
-    lr: 1e-6
-    min-lr: 1e-6
-    lr-decay-style: constant
-    weight-decay: "0.1"
-    clip-grad: "1.0"
-    adam-beta1: "0.9"
-    adam-beta2: "0.98"
-    # Each rollout's advantage is its reward minus its task's mean reward, with no std division.
-    advantage-estimator: grpo
-    disable-grpo-std-normalization: true
-    # REINFORCE on the log-prob of each sampled token, with no PPO ratio; score centering requires it.
-    pg-loss-type: reinforce
-    # Truncated importance sampling: each token's weight is p_train / p_rollout, clipped to [0, 2].
-    use-tis: true
-    tis-clip: "2"
-    tis-clip-low: "0"
-    # Score centering with the engines' 128 most likely tokens at each sampled token.
-    use-score-centering: true
-    score-centering-top-k: "128"
-    # Each token weighs the same in the loss, not the mean over each sample's tokens.
-    calculate-per-token-loss: true
 storage:
   artifact-repository: ${REEF_CONTINUAL_ENVS_STATE_DIR}/artifacts.git
   artifact-work-dir: ${REEF_CONTINUAL_ENVS_STATE_DIR}/artifact-work

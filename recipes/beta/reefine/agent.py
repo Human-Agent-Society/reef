@@ -20,8 +20,8 @@ left, that tree in ``output/``.
 The agent holds no credential. Online model and provider calls go through a
 loopback gateway (:mod:`recipes.beta.reefine.agent_gateway`) that spends from
 the job's model-call budget and records into the job's ``calls.json``. Its
-isolation is the executor that the deployment's agent settings name
-(``harness.agent.sandbox``). Scripted trials use a fixed local
+isolation is the sandbox that the deployment's ``sandbox.harness-agent``
+names. Scripted trials use a fixed local
 model in that same executor.
 """
 

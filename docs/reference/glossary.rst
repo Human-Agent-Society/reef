@@ -8,7 +8,13 @@ Activation rule
 ---------------
 
 The rule that decides when a new version serves: at once, after an evaluation, or when you choose it. See `The
-activation section <configuration-recipe.rst#the-activation-section>`__.
+activation section <../user-guide/recipes/recipe-file.rst#the-activation-section>`__.
+
+Agent
+-----
+
+A harness and the model that it calls. Reef encompasses both, and can train a new version of either.
+See `Introduction <../getting-started/intro.rst>`__.
 
 Algorithm
 ---------
@@ -35,7 +41,7 @@ Component
 ---------
 
 A part of a scenario that Reef trains and versions, ``weights`` or ``harness``, with its own artifact selection. See
-`The trained component <configuration-recipe.rst#the-trained-component>`__.
+`The trained component <../user-guide/recipes/recipe-file.rst#the-trained-component>`__.
 
 Deployment
 ----------
@@ -58,8 +64,8 @@ recipe decides its meaning. See `POST /reef/report <http-api-records.rst#post-re
 Harness
 -------
 
-The code, instructions and tools that an agent uses to call a model and complete tasks. See `The harness section
-<configuration-harness.rst>`__.
+The part of an agent other than its model: the code, instructions and tools that run a task and call the model.
+See `The harness section <configuration-harness.rst>`__.
 
 Job
 ---
@@ -71,7 +77,7 @@ Mount
 -----
 
 To attach a recipe file to a scenario while Reef runs, with ``reef scenario mount`` or the ``recipe`` key of a
-scenario request. See `Mount a recipe on a scenario <configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__.
+scenario request. See `Mount a recipe on a scenario <../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__.
 
 OpenClaw-RL
 -----------
@@ -95,19 +101,19 @@ Recipe
 
 How a scenario learns: which feedback to use, how to turn it into training data, which algorithm trains, and when a
 new version serves. A scenario that mounts no recipe keeps its records and trains nothing. See `The recipe file
-<configuration-recipe.rst>`__.
+<../user-guide/recipes/recipe-file.rst>`__.
 
 Recipe file
 -----------
 
 The YAML file, such as ``recipe.yaml``, with a ``recipe`` section and optional ``activation`` and ``pipeline``
-sections. A scenario mounts it. See `The recipe file <configuration-recipe.rst>`__.
+sections. A scenario mounts it. See `The recipe file <../user-guide/recipes/recipe-file.rst>`__.
 
 Recipe reference
 ----------------
 
-The value of ``recipe.implementation``, such as ``reef.recipe.sft:SFTRecipe``. See `Choose the implementation
-<configuration-recipe.rst#choose-the-implementation>`__.
+The value of ``recipe.implementation``, such as ``reef.control.recipe:WeightTrainingRecipe``. See `Choose the implementation
+<../user-guide/recipes/recipe-file.rst#choose-the-implementation>`__.
 
 Report
 ------

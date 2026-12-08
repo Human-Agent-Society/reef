@@ -18,13 +18,14 @@ import yaml
 from tests.support.job_data import job_data_ref
 from tests.support.objectives import TINKER_ALGORITHMS
 from tests.support.serving import wait_for_serving
-from tests.support.tinker_client import MODEL, UNTRAINED, RemoteClient
+from tests.support.tinker_client import MODEL, UNTRAINED, ModelClients, ModelSamplers, RemoteClient, SameSampler
 
 from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
 from reef.cli import main
+from reef.control.recipe import Recipe
 from reef.control.scenario.factory import FixedRecipe, RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoopState
@@ -38,7 +39,6 @@ from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.training import local_model_required
 from reef.inference.tinker import TINKER_URL, TinkerInferenceRuntime
 from reef.integration.tinker.checkpoint import MANIFEST
-from reef.recipe import Recipe
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingArtifactLayout, TrainingJob, job_id_for
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
@@ -46,6 +46,7 @@ from reef.train.local_jobs import CHECKPOINTS_FILE, RESULT_FILE
 from reef.train.objectives import class_reference
 from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
+from reef.train.tinker_backend.client import SingleModelClients
 from reef.train.tinker_backend.component import TinkerJobParameters, TinkerTrainingComponent
 from reef.train.tinker_backend.launch import TinkerDeployment, component_factory
 from reef.train.tinker_backend.objectives import resolve_objective
@@ -124,7 +125,7 @@ def config(tmp_path):
 
 @pytest.fixture
 def component(config, client):
-    value = TinkerTrainingComponent(MODEL, config, client)
+    value = TinkerTrainingComponent(MODEL, config, SingleModelClients(MODEL, client))
     value.start_jobs()
     value.start_jobs()
     yield value
@@ -133,7 +134,7 @@ def component(config, client):
 
 @pytest.fixture
 def inference(client):
-    value = TinkerInferenceRuntime(client, base_model=MODEL)
+    value = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL)
     yield value
     value.shutdown()
 
@@ -333,7 +334,7 @@ def test_a_job_with_parameters_tinker_does_not_take_is_refused_and_records_nothi
 
 
 def test_a_restarted_component_resumes_a_job_after_its_last_checkpoint(config, client, objective):
-    component = TinkerTrainingComponent(MODEL, config, client)
+    component = TinkerTrainingComponent(MODEL, config, SingleModelClients(MODEL, client))
     component.start_jobs()
     job_id = submit(component, batch(3), reference(objective), save_interval=1)
     first = wait(component, job_id).checkpoints[0]
@@ -345,7 +346,7 @@ def test_a_restarted_component_resumes_a_job_after_its_last_checkpoint(config, c
     (directory / CHECKPOINTS_FILE).write_text(json.dumps({"checkpoints": saved["checkpoints"][:1]}))
     trained = len(client.calls)
 
-    restarted = TinkerTrainingComponent(MODEL, config, client)
+    restarted = TinkerTrainingComponent(MODEL, config, SingleModelClients(MODEL, client))
     restarted.start_jobs()
     try:
         status = wait(restarted, job_id)
@@ -362,7 +363,9 @@ def test_a_restarted_component_resumes_a_job_after_its_last_checkpoint(config, c
 
 def test_a_component_refuses_checkpoints_that_another_tinker_service_holds(config, client, tmp_path):
     UNTRAINED.write(tmp_path / "hosted")
-    spindle = TinkerTrainingComponent(MODEL, replace(config, base_url="https://spindle.example"), client)
+    spindle = TinkerTrainingComponent(
+        MODEL, replace(config, base_url="https://spindle.example"), SingleModelClients(MODEL, client)
+    )
     with pytest.raises(ValueError, match="held by hosted Tinker, not by the configured service https://spindle"):
         spindle.start_at(tmp_path / "hosted")
     with pytest.raises(ValueError, match="held by hosted Tinker, not by the configured service https://spindle"):
@@ -371,7 +374,7 @@ def test_a_component_refuses_checkpoints_that_another_tinker_service_holds(confi
     assert spindle.start_at(Path(spindle.base_start)) == FRESH
     hosted_root = tmp_path / "hosted-root"
     hosted_root.mkdir()
-    TinkerTrainingComponent(MODEL, config, client).facts.default_start().write(hosted_root)
+    TinkerTrainingComponent(MODEL, config, SingleModelClients(MODEL, client)).facts.default_start().write(hosted_root)
     with pytest.raises(ValueError, match=r"service: None, not 'https://spindle\.example'"):
         spindle.import_start(hosted_root)
     spindle.close()
@@ -387,7 +390,7 @@ def test_a_component_refuses_checkpoints_that_another_tinker_service_holds(confi
 def test_the_default_start_is_a_base_root_that_the_facts_write_without_the_service(
     config, client, objective, tmp_path
 ):
-    component = TinkerTrainingComponent(MODEL, config, client)
+    component = TinkerTrainingComponent(MODEL, config, SingleModelClients(MODEL, client))
     assert not (component.state_dir / "base").exists()
     default = component.facts.default_start()
     inputs = {"model": MODEL, "lora_rank": "32"}
@@ -439,7 +442,7 @@ def test_a_component_without_a_seed_pins_one_untrained_adapter_for_its_jobs_from
     one saved adapter, as they did when the root held its manifest."""
     unseeded = replace(config, seed=None)
     control_client = RemoteClient()
-    control = TinkerTrainingComponent(MODEL, unseeded, control_client)
+    control = TinkerTrainingComponent(MODEL, unseeded, SingleModelClients(MODEL, control_client))
     start = control.base_start
     data = batch()
     parameters = {"objective": reference(objective), "learning_rate_schedule": None}
@@ -450,7 +453,7 @@ def test_a_component_without_a_seed_pins_one_untrained_adapter_for_its_jobs_from
     control.close()
 
     client = RemoteClient()
-    component = TinkerTrainingComponent(MODEL, unseeded, client)
+    component = TinkerTrainingComponent(MODEL, unseeded, SingleModelClients(MODEL, client))
     component.start_jobs()
     try:
         assert client.initializations == 0
@@ -464,7 +467,7 @@ def test_a_component_without_a_seed_pins_one_untrained_adapter_for_its_jobs_from
         component.close()
     # Another process that shares state_dir restores the same adapter and saves none.
     other_client = RemoteClient()
-    other = TinkerTrainingComponent(MODEL, unseeded, other_client)
+    other = TinkerTrainingComponent(MODEL, unseeded, SingleModelClients(MODEL, other_client))
     other.start_jobs()
     try:
         assert train(other, batch(3, "third"), reference(objective)).state == "finished"
@@ -505,7 +508,6 @@ def test_a_base_root_of_the_model_rank_and_service_is_admitted_and_samples_the_b
     TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(base.local_path))
     for name, inputs, message in (
         ("rank", {"model": MODEL, "lora_rank": "8"}, "lora_rank: '8', not '32'"),
-        ("model", {"model": "org/other", "lora_rank": "32"}, "model: 'org/other', not"),
         ("service", {"model": MODEL, "lora_rank": "32", "service": "http://spindle"}, "service: 'http://spindle'"),
     ):
         other = base_root(tmp_path / name, inputs)
@@ -526,7 +528,7 @@ def test_a_base_root_of_the_model_rank_and_service_is_admitted_and_samples_the_b
     assert trained != first and inference.served_model_name("s") == "tinker://update-1/sampler"
     again = inference.activate_checkpoint(base)
     assert again not in (first, trained) and inference.served_model_name("s") == MODEL
-    assert inference.sampler_load(MODEL) == (None, again)
+    assert inference.sampler_load(MODEL) == (MODEL, None, again)
     with pytest.raises(ValueError, match="stands for org/other on hosted Tinker, not for"):
         inference.activate_checkpoint(base_root(tmp_path / "foreign", {"model": "org/other", "lora_rank": "32"}))
     with pytest.raises(ValueError, match="on http://spindle, not for"):
@@ -537,14 +539,18 @@ def test_a_base_root_of_the_model_rank_and_service_is_admitted_and_samples_the_b
     # Training starts from it too: the base start, which is a new LoRA of the model.
     assert component.import_start(base.local_path) == component.base_start
     assert component.start_at(Path(component.base_start)) == FRESH
-    with pytest.raises(ValueError, match="model: 'org/other', not"):
-        component.import_start(base_root(tmp_path / "another", {"model": "org/other", "lora_rank": "32"}).local_path)
+    # A base root of another model is that model's base start: a new LoRA of that model.
+    another = base_root(tmp_path / "another", {"model": "org/other", "lora_rank": "32"})
+    TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(another.local_path))
+    start = component.import_start(another.local_path)
+    assert start == component.model_base_start("org/other") != component.base_start
+    assert component.start_at(Path(start)) == FreshStart("org/other")
 
 
 def test_exclusive_state_dir_and_model_validation(component, config, inference, tmp_path):
     assert inference.served_weight_kind == "model_adapter", "a Tinker sampler serves a LoRA adapter"
     # Another process may use the state directory, as control does, but only one runs its jobs.
-    other_process = TinkerTrainingComponent(MODEL, config, RemoteClient())
+    other_process = TinkerTrainingComponent(MODEL, config, SingleModelClients(MODEL, RemoteClient()))
     with pytest.raises(ValueError, match="already owned"):
         other_process.start_jobs()
     other_process.close()
@@ -552,12 +558,12 @@ def test_exclusive_state_dir_and_model_validation(component, config, inference, 
     other.write(tmp_path / "other")
     with pytest.raises(ValueError, match="base model"):
         inference.activate_checkpoint(Artifact.local(tmp_path / "other"))
-    with pytest.raises(ValueError, match="is of base model other/model"):
-        component.import_start(tmp_path / "other")
+    # The component trains a LoRA of any model: a job from it uses the clients of its model.
+    assert component.start_at(Path(component.import_start(tmp_path / "other"))) == other
     (tmp_path / "other" / MANIFEST).unlink()
     (tmp_path / "other" / "weights.bin").write_bytes(b"not a manifest")
     with pytest.raises(ValueError, match="missing"):
-        inference.sampler_path(Artifact.local(tmp_path / "other"))
+        inference.artifact_sampler(Artifact.local(tmp_path / "other"))
     with pytest.raises(ValueError, match="missing"):
         component.import_start(tmp_path / "other")
 
@@ -590,7 +596,7 @@ def test_a_method_whose_loss_has_no_kl_penalty_is_refused_before_training(
 
 
 def test_a_schedule_counts_optimizer_steps_across_jobs_and_restarts(config, client, objective):
-    component = TinkerTrainingComponent(MODEL, config, client)
+    component = TinkerTrainingComponent(MODEL, config, SingleModelClients(MODEL, client))
     component.start_jobs()
     first = train(component, batch(3), reference(objective), schedule=WARMUP).checkpoints[-1]
     assert client.learning_rates[-1] == pytest.approx((0.0, 2.5e-5, 5e-5))
@@ -600,7 +606,7 @@ def test_a_schedule_counts_optimizer_steps_across_jobs_and_restarts(config, clie
     component.close()
 
     # A restart continues from the last checkpoint: the warmup continues instead of starting over.
-    restarted = TinkerTrainingComponent(MODEL, config, client)
+    restarted = TinkerTrainingComponent(MODEL, config, SingleModelClients(MODEL, client))
     restarted.start_jobs()
     try:
         continued = train(restarted, batch(3, "b1"), reference(objective), start=first.path, schedule=WARMUP)
@@ -759,7 +765,7 @@ def test_exact_chat_tokens_and_buffered_sse(inference, client, tmp_path):
     response = asyncio.run(handler.inference(artifact, "/v1/chat/completions", request))
     assert response["training"]["tokens"] == [101, 102, 201, 202]
     assert response["training"]["rollout_log_probs"] == [-0.2, -0.3]
-    assert response["training"]["runtime_load_id"] == inference.sampler_load(inference.served_model_name("s"))[1]
+    assert response["training"]["runtime_load_id"] == inference.sampler_load(inference.served_model_name("s"))[2]
     assert response["usage"]["total_tokens"] == 4
     assert client.rendered[1] == {"enable_thinking": False}
 
@@ -816,31 +822,27 @@ def test_activation_serves_the_new_sampler_and_freezes_older_snapshots(component
     )
     # The served row names the active sampler; a request under an older sampler's name keeps that sampler's load.
     assert inference.served_model_name("s") == "tinker://update-1/sampler"
-    assert inference.sampler_load("tinker://base/sampler") == ("tinker://base/sampler", first)
-    assert inference.sampler_load("tinker://update-1/sampler") == ("tinker://update-1/sampler", selected)
+    assert inference.sampler_load("tinker://base/sampler") == (MODEL, "tinker://base/sampler", first)
+    assert inference.sampler_load("tinker://update-1/sampler") == (MODEL, "tinker://update-1/sampler", selected)
     # Each snapshot's model is the base with that snapshot's sampler, whichever snapshot is served.
     assert inference.artifact_model(published) == PolicyModel(MODEL, "tinker://update-1/sampler")
     assert inference.artifact_model(base) == PolicyModel(MODEL, "tinker://base/sampler")
     rollback = Artifact.local(base.local_path)
     latest = inference.activate_checkpoint(rollback)
     assert int(first.split(":")[-1]) < int(selected.split(":")[-1]) < int(latest.split(":")[-1])
-    assert inference.sampler_load("tinker://base/sampler")[1] == latest
-    assert inference.sampler_load("tinker://update-1/sampler")[1] == selected
+    assert inference.sampler_load("tinker://base/sampler")[2] == latest
+    assert inference.sampler_load("tinker://update-1/sampler")[2] == selected
     assert inference.activate_checkpoint(rollback) == latest
 
 
 # -- Deployment
 
 
-def test_deployment_preserves_remote_model_and_discovers_without_sdk(tmp_path, monkeypatch):
+def test_deployment_needs_no_local_model_and_discovers_without_sdk(tmp_path, monkeypatch):
     monkeypatch.setenv("TINKER_API_KEY", "test-key")
-    raw = {
-        "inference": {"model-path": MODEL},
-        "training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state")}},
-    }
+    raw = {"training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state")}}}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert not local_model_required(config)
-    assert config["reef"]["model_path"] == MODEL
     assert [service["name"] for service in config["processes"]] == ["reef"]
     assert not TinkerDeployment.requires_local_model
     result = subprocess.run(
@@ -864,7 +866,6 @@ def test_serve_skips_the_model_download_for_a_hosted_backend(tmp_path, monkeypat
         yaml.safe_dump(
             {
                 "reef": {"run-dir": str(tmp_path / "stack")},
-                "inference": {"model-path": MODEL},
                 "training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state")}},
             }
         )
@@ -892,7 +893,7 @@ def test_serve_skips_the_model_download_for_a_hosted_backend(tmp_path, monkeypat
     with pytest.raises(SystemExit) as result:
         main(["serve", "-c", str(path)])
     assert result.value.code == 0
-    assert started[0]["reef"]["model_path"] == MODEL
+    assert not started[0]["reef"].get("model_path")
     assert local_model_required({"reef": {"training_backend": "slime"}})
     assert local_model_required({"reef": {}})
 
@@ -941,9 +942,9 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
 
     from reef.artifact import InMemoryRepositoryBackend
     from reef.control.dispatcher import Dispatcher
+    from reef.control.recipe.base import WeightTrainingRecipe
+    from reef.control.recipe.stages import PipelineSpec
     from reef.core import AgentRecord, RequestType
-    from reef.recipe.base import WeightTrainingRecipe
-    from reef.recipe.stages import PipelineSpec
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
     @dataclass(frozen=True)
@@ -960,9 +961,9 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
     settings = TinkerSettings(state_dir=str(tmp_path / "runtime"))
 
     def build(client):
-        component = TinkerTrainingComponent(MODEL, settings, client)
+        component = TinkerTrainingComponent(MODEL, settings, SingleModelClients(MODEL, client))
         component.start_jobs()
-        inference = TinkerInferenceRuntime(client, base_model=MODEL)
+        inference = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL)
         dispatcher = Dispatcher(
             factory,
             live=LiveObjects(runtime=inference, training_component=component, training_facts=component.facts),
@@ -1050,7 +1051,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
         root_files = scenario.repository.resolve(scenario.repository.start_artifact)
         assert component.snapshot_start(root_files) == component.base_start
         assert component.start_at(Path(component.base_start)) == FRESH
-        assert component._client.initializations == 0
+        assert component.clients.client(MODEL).initializations == 0
     finally:
         second.close()
         component.close()
@@ -1066,7 +1067,7 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
     from reef.api.app import create_app
     from reef.artifact import InMemoryRepositoryBackend
     from reef.control.dispatcher import Dispatcher
-    from reef.recipe.stages import PipelineSettings
+    from reef.control.recipe.stages import PipelineSettings
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
     initial = tmp_path / "initial"
@@ -1075,10 +1076,10 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
     remote = RemoteClient()
     # A job and a batch size of the whole grid train it as one optimizer step.
     component = TinkerTrainingComponent(
-        MODEL, TinkerSettings(state_dir=str(tmp_path / "runtime"), batch_size=4), remote
+        MODEL, TinkerSettings(state_dir=str(tmp_path / "runtime"), batch_size=4), SingleModelClients(MODEL, remote)
     )
     component.start_jobs()
-    inference = TinkerInferenceRuntime(remote, base_model=MODEL)
+    inference = TinkerInferenceRuntime(SameSampler(remote), base_model=MODEL)
     step_grid = PipelineSettings.from_setting(
         {
             "samples": {"config": {"groups_per_step": 1, "rollouts_per_group": 4}},
@@ -1192,3 +1193,61 @@ def test_a_recorded_trajectory_renders_with_the_models_chat_template(component, 
     ((row,),) = client.calls[0][1]
     # user q | assistant ab in CharTemplate; the client computes the log probabilities from the start's weights.
     assert (row.tokens, row.mask, row.logprobs) == ((2, 213, 9, 197, 198), (1, 1), ())
+
+
+def test_a_deployment_without_a_model_trains_a_lora_of_each_scenarios_model(tmp_path, objective):
+    clients = ModelClients()
+    component = TinkerTrainingComponent(None, TinkerSettings(state_dir=str(tmp_path / "state")), clients)
+    component.start_jobs()
+    try:
+        assert component.facts.trains_scenario_models and "model" not in component.facts.default_start_inputs
+        with pytest.raises(ValueError, match="names no model"):
+            component.facts.default_start()
+        starts = {}
+        for model in ("org/a", "org/b"):
+            root = tmp_path / model.replace("/", "-")
+            component.facts.model_start(model).write(root)
+            # A scenario's root is the base root of its model: the base start of that model in this state_dir.
+            starts[model] = component.import_start(root)
+            assert component.start_at(Path(starts[model])) == FreshStart(model)
+            assert train(component, batch(), reference(objective), start=starts[model]).state == "finished"
+        assert starts["org/a"] != starts["org/b"]
+        # Each model trains with its own clients, from a new LoRA of that model.
+        assert {model: started_from(client) for model, client in clients.made.items()} == {
+            "org/a": [FreshStart("org/a")],
+            "org/b": [FreshStart("org/b")],
+        }
+    finally:
+        component.close()
+
+
+def test_a_runtime_without_a_model_serves_each_scenario_the_model_that_it_names(tmp_path):
+    samplers = ModelSamplers()
+    runtime = TinkerInferenceRuntime(samplers, base_model=None)
+    try:
+        assert runtime.serves_scenario_models and runtime.binds_per_scenario and runtime.shared_by_training_scenarios
+        assert runtime.model_path == ""
+        with pytest.raises(ValueError, match="names no model"):
+            runtime.served_model_name("a")
+        runtime.set_scenario_model("a", "org/a")
+        runtime.set_scenario_model("b", "org/b")
+        assert (runtime.served_model_name("a"), runtime.served_model_name("b")) == ("org/a", "org/b")
+        base_a = base_root(tmp_path / "a", {"model": "org/a", "lora_rank": "32"})
+        runtime.activate_checkpoint(base_a, scenario="a")
+        with pytest.raises(ValueError, match="stands for org/a on hosted Tinker, not for org/b"):
+            runtime.activate_checkpoint(base_a, scenario="b")
+        TinkerCheckpoint("org/b", 32, "tinker://b/state", "tinker://b/sampler").write(tmp_path / "b")
+        runtime.activate_checkpoint(Artifact.local(tmp_path / "b"), scenario="b")
+        assert (runtime.served_model_name("a"), runtime.served_model_name("b")) == ("org/a", "tinker://b/sampler")
+        assert runtime.artifact_model(Artifact.local(tmp_path / "b")) == PolicyModel("org/b", "tinker://b/sampler")
+        # Each request samples with the sampler of the model that its name stands for.
+        handler = runtime.inference_handler
+        request = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}
+        handler.sample({**request, "model": runtime.served_model_name("a")})
+        handler.sample({**request, "model": runtime.served_model_name("b")})
+        assert [sampled[0] for sampled in samplers.made["org/a"].sampled] == [None]
+        assert [sampled[0] for sampled in samplers.made["org/b"].sampled] == ["tinker://b/sampler"]
+        with pytest.raises(UpstreamStatusError, match="no Tinker model serves"):
+            handler.sample({**request, "model": "tinker://unknown/sampler"})
+    finally:
+        runtime.shutdown()

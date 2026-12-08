@@ -112,7 +112,7 @@ reply, and the teacher's request then the same reply tokens. So the teacher scor
 ``recipe.samples`` of the recipe file sets two settings. ``max-teacher-tokens`` is the longest teacher sequence that
 trains. ``context-template`` is the demonstration block; it must contain ``{context}``, and its default asks for "a
 response of your own, including the thinking process". The full contract of a samples class is in
-`Recipe classes <../reference/recipe-classes.rst#samples>`__.
+`Recipe classes <recipes/recipe-classes.rst#samples>`__.
 
 The job
 -------
@@ -234,12 +234,28 @@ of the classes:
 
    recipe:
      implementation: recipes.sdft.recipe:SDFTRecipe
+     config:
+       job-parameters:
+         # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+         options:
+           num-rollout: 100000000
+           rollout-batch-size: 4
+           global-batch-size: 4
+           n-samples-per-prompt: 1
+           rollout-max-response-len: 256
+           optimizer: adam
+           lr: 1e-5
+           lr-decay-style: constant
+           weight-decay: 0.0
+           clip-grad: 1.0
+           # The sdft loss computes its own signal: Slime's advantage pass stays off.
+           disable-compute-advantages-and-returns: true
      samples:
        # A teacher sequence (the request, the demonstration and the response) longer than the trainer's window
        # does not train.
        max-teacher-tokens: 2048
      jobs:
-       # A job starts when four reports wait: one optimizer step, training.config.global_batch_size.
+       # A job starts when four reports wait: one optimizer step of global-batch-size above.
        job-samples: 4
      algorithm:
        # SDFT's own loss: KL(teacher || student) over the whole vocabulary.
@@ -307,12 +323,17 @@ Use your own model
 `Choose a recipe <recipes.rst>`__ and start from the two files of its example. Keep their GPU layout, loss flags and
 batch sizes.
 
-- In ``serve.yaml``, set ``inference.model-path`` and persistent checkpoint paths.
+- In ``recipe.yaml``, set ``model``. In ``serve.yaml``, set persistent checkpoint paths. An example's ``serve.yaml``
+  names no model; its architecture flags describe the model of its ``recipe.yaml``. For a model of another
+  architecture, change or remove those flags
+  (`Slime options <../reference/configuration-training.rst>`__).
 - In ``recipe.yaml``, set ``recipe.jobs.job-samples`` and the
   `checkpoint cadence <operate.rst#set-the-checkpoint-cadence>`__. Mount the file again after each change.
 - Use one chat template for training and serving. A sample that does not render does not train.
-- Slime trains one scenario per stack. Each job continues from the latest saved checkpoint, served or not. To train
-  from another artifact, use `train-from <operate.rst#train-from-an-artifact>`__. See
+- Slime trains each scenario in a save root of its own, under ``reef-scenarios/`` of the deployment's save root, and
+  runs one job at a time, so the scenarios of a deployment take turns. Each job continues from its scenario's latest
+  saved checkpoint, served or not. To train from another artifact of the scenario, use
+  `train-from <operate.rst#train-from-an-artifact>`__; a checkpoint of another scenario does not start a job. See
   `Slime training options <../reference/configuration-training.rst>`__.
 
 To train a LoRA adapter instead of full weights, start from the

@@ -61,19 +61,16 @@ def captured_stack(monkeypatch):
 
 
 @pytest.mark.usefixtures("provider_environment")
-@pytest.mark.parametrize("spelling", ["--inference.upstream-model", "--inference.upstream_model"])
+@pytest.mark.parametrize("spelling", ["--inference.upstream-url", "--inference.upstream_url"])
 def test_provider_settings_use_shared_types_and_reach_the_child(tmp_path, monkeypatch, captured_stack, spelling):
-    monkeypatch.setenv("REEF_UPSTREAM_MODEL", "env-model")
     monkeypatch.setenv("REEF_UPSTREAM_API_KEY", "test-provider-secret")
     monkeypatch.setenv("REEF_TOKEN", "test-reef-secret")
     with pytest.raises(SystemExit) as result:
         main(
             [
                 "serve",
-                "--inference.upstream-url",
-                "http://localhost:8000",
                 spelling,
-                "00123",
+                "http://localhost:8000",
                 "--reef.port",
                 "9001",
                 "--no-reef.allow-implicit-scenario-creation",
@@ -84,7 +81,7 @@ def test_provider_settings_use_shared_types_and_reach_the_child(tmp_path, monkey
     assert result.value.code == 0
     config = captured_stack["config"]
     settings = service_config_from_mapping(config)
-    assert settings.upstream_model == "00123"
+    assert settings.upstream_url == "http://localhost:8000"
     assert settings.upstream_api_key == "test-provider-secret"
     assert settings.tokens == ("test-reef-secret",)
     assert settings.port == 9001 and settings.host == "127.0.0.1"
@@ -98,23 +95,32 @@ def test_provider_settings_use_shared_types_and_reach_the_child(tmp_path, monkey
 
 
 @pytest.mark.usefixtures("provider_environment")
+def test_a_provider_deployment_needs_no_model_because_each_scenario_names_its_own(captured_stack):
+    with pytest.raises(SystemExit) as result:
+        main(["serve", "--inference.upstream-url", "http://localhost:8000"])
+    assert result.value.code == 0
+    settings = service_config_from_mapping(captured_stack["config"])
+    assert (settings.upstream_url, settings.model_path) == ("http://localhost:8000", None)
+
+
+@pytest.mark.usefixtures("provider_environment")
 @pytest.mark.parametrize("source", ["environment", "directory"])
 def test_without_c_ignores_files_and_config_environment(tmp_path, monkeypatch, captured_stack, source):
     (tmp_path / "reef.yaml").write_text("invalid: [yaml")
     if source == "environment":
         monkeypatch.setenv("REEF_CONFIG", str(tmp_path / "missing.yaml"))
     with pytest.raises(SystemExit) as result:
-        main(["serve", "--model", "ollama/my-model"])
+        main(["serve", "--provider", "ollama"])
     assert result.value.code == 0
     settings = service_config_from_mapping(captured_stack["config"])
-    assert settings.upstream_url == "http://127.0.0.1:11434"
-    assert settings.upstream_model == "my-model"
+    # ollama needs no key, so the provider fills one.
+    assert (settings.upstream_url, settings.upstream_api_key) == ("http://127.0.0.1:11434", "ollama")
 
 
 @pytest.mark.usefixtures("provider_environment")
 @pytest.mark.parametrize("filename", ["", "missing.yaml", "reef.yaml"])
 def test_selected_unreadable_file_does_not_fall_back_to_provider(tmp_path, filename):
-    arguments = ["serve", "-c", filename, "--model", "ollama/my-model"]
+    arguments = ["serve", "-c", filename, "--provider", "ollama"]
     if filename == "reef.yaml":
         (tmp_path / "reef.yaml").write_text("invalid: [yaml")
     with pytest.raises(SystemExit) as result:
@@ -126,17 +132,26 @@ def test_selected_unreadable_file_does_not_fall_back_to_provider(tmp_path, filen
 @pytest.mark.usefixtures("provider_environment")
 def test_provider_startup_can_take_all_inputs_from_declared_environment(monkeypatch, captured_stack):
     monkeypatch.setenv("REEF_UPSTREAM_URL", "http://localhost:8000")
-    monkeypatch.setenv("REEF_UPSTREAM_MODEL", "env-model")
+    monkeypatch.setenv("REEF_UPSTREAM_API_KEY", "env-key")
     with pytest.raises(SystemExit) as result:
         main(["serve"])
     assert result.value.code == 0
-    assert service_config_from_mapping(captured_stack["config"]).upstream_model == "env-model"
+    settings = service_config_from_mapping(captured_stack["config"])
+    assert (settings.upstream_url, settings.upstream_api_key) == ("http://localhost:8000", "env-key")
 
 
 @pytest.mark.usefixtures("provider_environment")
-def test_model_shorthand_accepts_explicit_provider_key(captured_stack):
+@pytest.mark.parametrize("source", ["environment", "flag"])
+def test_the_openai_provider_fills_its_url_and_takes_the_key_from_the_environment_or_a_flag(
+    monkeypatch, captured_stack, source
+):
+    arguments = ["serve", "--provider", "openai"]
+    if source == "environment":
+        monkeypatch.setenv("REEF_UPSTREAM_API_KEY", "explicit-key")
+    else:
+        arguments += ["--inference.upstream-api-key", "explicit-key"]
     with pytest.raises(SystemExit) as result:
-        main(["serve", "--model", "openai/demo", "--inference.upstream-api-key", "explicit-key"])
+        main(arguments)
     assert result.value.code == 0
     settings = service_config_from_mapping(captured_stack["config"])
     assert settings.upstream_url == "https://api.openai.com"
@@ -144,22 +159,23 @@ def test_model_shorthand_accepts_explicit_provider_key(captured_stack):
 
 
 @pytest.mark.usefixtures("provider_environment")
-@pytest.mark.parametrize("field", ["upstream_model", "upstream_api_key"])
-def test_model_defaults_preserve_the_last_explicit_spelling(captured_stack, field):
+@pytest.mark.parametrize("field", ["upstream_url", "upstream_api_key"])
+def test_provider_defaults_preserve_the_last_explicit_spelling(captured_stack, field):
+    last = "http://last" if field == "upstream_url" else "last"
     with pytest.raises(SystemExit) as result:
         main(
             [
                 "serve",
-                "--model",
-                "ollama/demo",
+                "--provider",
+                "ollama",
                 f"--inference.{field.replace('_', '-')}",
                 "first",
                 f"--inference.{field}",
-                "last",
+                last,
             ]
         )
     assert result.value.code == 0
-    assert captured_stack["config"]["reef"][field] == "last"
+    assert captured_stack["config"]["reef"][field] == last
 
 
 @pytest.mark.usefixtures("provider_environment")
@@ -175,9 +191,7 @@ def test_provider_temp_config_is_removed_if_stack_preparation_fails(tmp_path, mo
     monkeypatch.setattr(orchestrator, "_write_resolved_config", write)
     (tmp_path / ".reef").write_text("not a directory")
     with pytest.raises(OSError):
-        orchestrator._run_orchestrator(
-            None, {"inference.upstream-url": "http://localhost:8000", "inference.upstream-model": "demo"}
-        )
+        orchestrator._run_orchestrator(None, {"inference.upstream-url": "http://localhost:8000"})
     assert len(written) == 1 and not written[0].exists()
 
 
@@ -192,21 +206,23 @@ def test_invalid_readiness_commands_are_rejected(ready):
     "options,match",
     [
         ([], "requires --inference.upstream-url"),
-        (["--inference.upstream-url", "http://localhost:8000"], "requires --inference.upstream-url"),
-        (["--model", "bare-model"], "requires --inference.upstream-url"),
-        (["--model", "ollama/demo", "--inference.upstream-url", "file:///private/provider-secret"], "HTTP\\(S\\)"),
-        (["--model", "ollama/demo", "--reef.port", "65536"], "between 1 and 65535"),
-        (["--model", "ollama/demo", "--reef.port", "nope"], "reef.port"),
-        (["--model", "ollama/demo", "--reef.host", ""], "must be non-empty"),
-        (["--model", "ollama/demo", "--no-config"], "unknown configuration flag"),
-        (["--model", "ollama/demo", "--inference.model-path", "org/model"], "cannot be combined"),
+        (["--model", "ollama/demo"], "reef serve --model was removed: each scenario names its model"),
+        (["--provider", "openai"], "--provider openai: set REEF_UPSTREAM_API_KEY"),
+        (["--provider", "unknown"], "invalid choice"),
+        (["--provider", "ollama", "--inference.upstream-url", "file:///private/provider-secret"], "HTTP\\(S\\)"),
+        (["--provider", "ollama", "--reef.port", "65536"], "between 1 and 65535"),
+        (["--provider", "ollama", "--reef.port", "nope"], "reef.port"),
+        (["--provider", "ollama", "--reef.host", ""], "must be non-empty"),
+        (["--provider", "ollama", "--no-config"], "unknown configuration flag"),
+        (["--provider", "ollama", "--inference.model-path", "org/model"], "inference.model-path was removed"),
+        (["--provider", "ollama", "--inference.upstream_model", "demo"], r"--inference\.upstream_model was removed"),
         (
-            ["--model", "ollama/demo", "--recipe.implementation", "missing.module:Recipe"],
+            ["--provider", "ollama", "--recipe.implementation", "missing.module:Recipe"],
             "sets a recipe, and the deployment file holds none",
         ),
-        (["--model", "ollama/demo", "--upstream-modle", "typo"], "unknown configuration flag"),
-        (["--model", "ollama/demo", "--services", "[]"], "unknown configuration flag"),
-        (["--model", "ollama/demo", "--inference.timeout-s", "0"], "must be positive"),
+        (["--provider", "ollama", "--upstream-modle", "typo"], "unknown configuration flag"),
+        (["--provider", "ollama", "--services", "[]"], "unknown configuration flag"),
+        (["--provider", "ollama", "--inference.timeout-s", "0"], "must be positive"),
     ],
 )
 def test_invalid_provider_inputs_fail_before_downloads_or_processes(tmp_path, monkeypatch, capsys, options, match):
@@ -231,7 +247,6 @@ def test_provider_probe_uses_a_reachable_bind_address(host, probe_host):
             "host": host,
             "token": "test-token",
             "upstream_url": "http://localhost:8000",
-            "upstream_model": "demo",
         }
     }
     assemble_provider_processes(config)
@@ -240,7 +255,7 @@ def test_provider_probe_uses_a_reachable_bind_address(host, probe_host):
 
 
 def provider_config(**reef):
-    return {"reef": {"upstream_url": "http://localhost:8000", "upstream_model": "demo", **reef}}
+    return {"reef": {"upstream_url": "http://localhost:8000", **reef}}
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.10", "reef.internal"])
@@ -301,8 +316,6 @@ def provider_service(tmp_path):
                     "serve",
                     "--inference.upstream-url",
                     f"http://127.0.0.1:{provider.server_port}",
-                    "--inference.upstream-model",
-                    "demo",
                     # reef serve binds a free port before it starts the server, so no other process can take it.
                     "--reef.port",
                     "0",
@@ -347,9 +360,10 @@ def test_provider_cli_serves_and_records_feedback_without_yaml_or_gpu_imports(pr
         "Authorization": "Bearer test-token",
         "x-reef-scenario": "demo",
     }
-    # An inference call never creates a scenario: create it first.
+    # An inference call never creates a scenario: create it first, with the model that it requests from the provider.
     with urlopen(
-        Request(f"{base_url}/reef/scenarios", json.dumps({"name": "demo"}).encode(), headers), timeout=15
+        Request(f"{base_url}/reef/scenarios", json.dumps({"name": "demo", "model": "demo"}).encode(), headers),
+        timeout=15,
     ) as response:
         assert response.status == 201
     deadline = time.monotonic() + 15
@@ -402,7 +416,8 @@ def test_readme_quickstart_runs_twice_on_one_reef_server(provider_service):
         assert ["/inference/status" in block for block in terminal] == [True, False, False], name
         assert '"request_type": "report"' in run("\n".join(terminal)), name
     forwarded = [(path, key, payload["model"]) for path, key, payload in requests]
-    assert forwarded == [("/v1/chat/completions", "Bearer test-upstream-key", "demo")] * 2
+    # The README's scenario names the model that Reef requests from the provider.
+    assert forwarded == [("/v1/chat/completions", "Bearer test-upstream-key", "gpt-4o-mini")] * 2
     headers = {"Authorization": "Bearer test-token"}
     with urlopen(Request(f"{base_url}/reef/scenarios/hello/records", headers=headers), timeout=15) as response:
         records = json.load(response)["records"]
@@ -412,7 +427,7 @@ def test_readme_quickstart_runs_twice_on_one_reef_server(provider_service):
 
 
 def test_port_zero_resolves_to_a_bound_port_for_serving_and_to_a_free_example_for_checking(tmp_path):
-    raw = {"inference": {"upstream-url": "http://127.0.0.1:9", "upstream-model": "demo"}, "reef": {"port": 0}}
+    raw = {"inference": {"upstream-url": "http://127.0.0.1:9"}, "reef": {"port": 0}}
     config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "reef.yaml")
     assert config["reef"]["port"] != 0
     assert config["processes"][0]["endpoint"].endswith(f":{config['reef']['port']}")

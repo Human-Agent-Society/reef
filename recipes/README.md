@@ -95,5 +95,5 @@ integration and smoke tests check the wiring, not the learning performance.
 | [Continual environments](beta/continual_envs/README.md) | A task generator that turns the failed sessions of each window of live traffic into Harbor tasks. The next window is the traffic of the trained policy. |
 | [Reefine](beta/reefine/README.md) | Turns a plain-language request into a harness update: skills, rules, agent commands or pi extensions. Code extensions wait for a promote before they serve. [Example](beta/reefine/examples/README.md). |
 
-For SPADE, AutoEnvScaling and Continual environments, the built-in generated-task recipe runs the generated tasks
+For SPADE, AutoEnvScaling and Continual environments, the generated-task recipe runs the generated tasks
 and trains on them. See each recipe's README to run it.

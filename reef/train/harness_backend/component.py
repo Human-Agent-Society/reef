@@ -194,12 +194,12 @@ class HarnessTrainingComponent(LocalJobComponent):
     ) -> Self:
         """The component of the deployment whose ``harness`` section is ``settings``, on ``models``.
 
-        Build the run executor of ``harness.executor`` and ``harness.sandbox``, and the agent settings of
-        ``harness.agent``: an agent on the harness's own adapter that names no binary runs on ``harness.binary``. ``environ`` holds the variables that a sandbox and the agent's isolation read. Raise
+        Build the run executor of ``sandbox.harness-runs`` (``settings.run_sandbox``), and the agent settings of
+        ``harness.agent`` and ``sandbox.harness-agent`` (``settings.agent_sandbox``): an agent on the harness's own adapter that names no binary runs on ``harness.binary``. ``environ`` holds the variables that a sandbox and the agent's isolation read. Raise
         ``ConfigError`` for a setting that names no usable executor or agent.
         """
         try:
-            executor = build_executor({"executor": settings.executor, "sandbox": settings.sandbox}, environ=environ)
+            executor = build_executor(settings.run_sandbox, environ=environ)
             section = settings.agent
             if (
                 section is not None
@@ -209,7 +209,9 @@ class HarnessTrainingComponent(LocalJobComponent):
             ):
                 # An agent on the harness's own adapter runs on the harness's binary unless it names its own.
                 section = {**section, "binary": settings.binary}
-            agent = agent_settings(section, environ, state_dir=Path(settings.state_dir).expanduser())
+            agent = agent_settings(
+                section, settings.agent_sandbox, environ, state_dir=Path(settings.state_dir).expanduser()
+            )
             return cls(settings, models, executor=executor, agent=agent, worker_executor=worker_executor)
         except (InternalError, ConfigError):
             raise
@@ -272,11 +274,11 @@ class HarnessTrainingComponent(LocalJobComponent):
         if (
             settings.task_directories(self.descriptor)
             and not self.descriptor.takes_task_directory
-            and self.settings.executor != "local"
+            and self.settings.run_sandbox.get("provider", "none") != "none"
         ):
             raise ValueError(
                 "Harbor task directories run in their own containers, which are the runs' boundary: "
-                "set harness.executor to local in the deployment"
+                "set sandbox.harness-runs.provider to none in the deployment"
             )
         built = JobObjects(settings, method, scorer, collector, policy_class)
         self.built_objects[key] = built
@@ -362,17 +364,20 @@ class HarnessTrainingComponent(LocalJobComponent):
             return status
         return JobStatus(job_id, "failed", status.checkpoints, metrics=outcome["metrics"], error=outcome["error"])
 
-    def backend_for(self, scenario: str, component: str, objects: JobObjects) -> HarnessBackend:
+    def backend_for(
+        self, scenario: str, component: str, objects: JobObjects, model: str | None = None
+    ) -> HarnessBackend:
         """The backend of ``component``'s jobs in ``scenario`` with ``objects``: made at the first job, then kept
         while the jobs name the same settings. A job with other settings closes the kept backend and makes a new one
-        on the same history and job records."""
+        on the same history and job records. ``model`` is the model that the scenario names, or None; it is set
+        when the scenario is created, so a kept backend keeps it."""
         key = (scenario, component)
         kept = self.backends.get(key)
         if kept is not None and kept[0] == objects.settings.key():
             return kept[1]
         if kept is not None:
             kept[1].close()
-        backend = self.build_backend(scenario, component, objects)
+        backend = self.build_backend(scenario, component, objects, model)
         self.backends[key] = (objects.settings.key(), backend)
         return backend
 
@@ -399,7 +404,9 @@ class HarnessTrainingComponent(LocalJobComponent):
             f"{policy_class.__name__} inherits none of ComparePolicy, FloorPolicy and NoEvaluationPolicy"
         )
 
-    def build_backend(self, scenario: str, component: str, objects: JobObjects) -> HarnessBackend:
+    def build_backend(
+        self, scenario: str, component: str, objects: JobObjects, model: str | None = None
+    ) -> HarnessBackend:
         """A new backend of ``component`` in ``scenario``: the binary installed, the history, the evaluator, the
         tasks, the records and the coding agent bound. It reads no snapshots: each job names its head.
 
@@ -413,7 +420,8 @@ class HarnessTrainingComponent(LocalJobComponent):
             history = History.open(root / HISTORY_DIR)
         except OSError as exc:
             raise ConfigError(f"harness.state_dir cannot hold {root}: {exc}") from exc
-        models = self.models.bindings(scenario)
+        # The runs call the scenario's model when it names one.
+        models = self.models.bindings(scenario, model)
         evaluator = None if objects.scorer is None else self.build_evaluator(models, history, objects)
         return HarnessBackend(
             descriptor=self.descriptor,
@@ -460,14 +468,7 @@ class HarnessTrainingComponent(LocalJobComponent):
             models=models,
             binary=binary,
             binary_setting=deployment.binary,
-            executor_setting=json.dumps(
-                {
-                    "executor": deployment.executor,
-                    "sandbox": None if deployment.sandbox is None else dict(deployment.sandbox),
-                },
-                sort_keys=True,
-                default=str,
-            ),
+            executor_setting=json.dumps(dict(deployment.run_sandbox), sort_keys=True, default=str),
             task_timeout_s=evaluation.task_timeout_s,
             task_repeats=evaluation.repeats,
             executor=executor,
@@ -532,7 +533,7 @@ class HarnessTrainingComponent(LocalJobComponent):
         named = {} if request is None else {"training_request": {"id": request.id, **request.to_json()}}
         component = job_component(job)
         objects = self.objects_of(job)
-        backend = self.backend_for(job.scenario, component, objects)
+        backend = self.backend_for(job.scenario, component, objects, job.model)
         ended_jobs, state = self.state_after(job.previous_job_id or parameters.get("previous_job"))
         tree = HarnessTree.read(Path(job.start))
         # The tree's checksum names the head: a job needs no artifact ID of its start.

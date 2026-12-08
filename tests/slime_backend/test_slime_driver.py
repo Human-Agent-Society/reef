@@ -25,36 +25,45 @@ from reef.train.local_jobs import JOB_FILE
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend import driver
 from reef.train.slime_backend.component import (
+    ARCHIVED_SCENARIO_ROOTS,
     DRIVER_FILE,
     DRIVER_RESULT_FILE,
     NO_ROLLOUT_ENGINES,
+    SCENARIO_FILE,
+    SCENARIO_ROOTS,
     SERVING_LOG,
+    STARTUP_JOB_ARGUMENTS,
     SlimeSettings,
     SlimeStart,
     SlimeTrainingComponent,
+    scenario_save_root,
     settings_to_json,
+    with_reference_model,
 )
 from reef.train.slime_backend.launch import slime_arguments
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 
 SETTINGS = SlimeSettings(
-    arguments=("--lr=1e-06", "--hf-checkpoint=/models/test"),
+    arguments=("--seq-length=4096", "--hf-checkpoint=/models/test"),
     execution={"execution": {"training": "ray"}},
     ray_address="ray://head:10001",
     namespace="test",
 )
-#: A driver that records one checkpoint of rollout 0 and the job's metrics, as ``SlimeJobRunner`` does.
+#: A driver that records one checkpoint of rollout 0 and the job's metrics, as ``SlimeJobRunner`` does, in the save
+#: root of the last ``--save-hf`` and ``--save`` of its arguments, as Slime's parser takes them.
 SAVING_DRIVER = """
 import json, sys
 from pathlib import Path
 from reef.storage.durable_files import write_json
+from reef.train.slime_backend.dataset import save_root
 directory = Path(sys.argv[1])
 settings = json.loads((directory / "driver.json").read_text())
-start = directory.parent.parent / "reef-starts" / "rollout_0"
+paths = dict(a[2:].split("=", 1) for a in settings["arguments"] if a.startswith("--save"))
+start = save_root(paths["save-hf"]) / "reef-starts" / "rollout_0"
 start.mkdir(parents=True)
 (start / "start.json").write_text(json.dumps(
     {"rollout_id": 0, "objective": None, "algorithm_state": {}, "schedule_state": None}))
-megatron = directory.parent.parent / "megatron"
+megatron = Path(paths["save"])
 (megatron / "iter_0000000").mkdir(parents=True)
 (megatron / "latest_checkpointed_iteration.txt").write_text("0")
 # The component reads the file while the driver runs, so the driver replaces it whole, as LocalJobComponent.save_checkpoint does.
@@ -85,12 +94,17 @@ def parsed(tmp_path, monkeypatch):
             argument[2:].split("=", 1) for argument in arguments if argument.startswith(("--save=", "--save-hf="))
         )
         roots = {"save": paths["save"], "save_hf": paths["save-hf"]} if paths else {}
-        return worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint="/models/test", **roots), None
+        # The model as written: the last --hf-checkpoint, or none for a deployment that names none.
+        models = [argument.split("=", 1)[1] for argument in arguments if argument.startswith("--hf-checkpoint=")]
+        model = models[-1] if models else None
+        return worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint=model, **roots), None
 
     monkeypatch.setattr(slime_component, "prepare_slime_arguments", prepare)
     # The job's loss family keeps the parsed arguments as they are.
     monkeypatch.setattr(slime_component, "loss_family_arguments", lambda args, family, arguments: (args, None))
-    monkeypatch.setattr(slime_component, "prepare_checkpoint_storage", lambda args, retention: None)
+    monkeypatch.setattr(
+        slime_component, "prepare_checkpoint_storage", lambda args, retention, check_capacity=True: None
+    )
     # The LoRA module loads Megatron's LoRA stack; the component reads only whether the actor trains one.
     lora = types.ModuleType("reef.train.slime_backend.reef_adapters.megatron.lora")
     lora.megatron_lora_enabled = lambda args: False  # type: ignore[attr-defined]
@@ -114,8 +128,9 @@ def test_the_component_parses_the_arguments_at_deployment_and_starts_nothing(tmp
     component = Component(SETTINGS)
     component.start_jobs()
     try:
-        # One parse, as a job that starts no rollout engines; a malformed option fails here.
-        assert parsed == [(*SETTINGS.arguments, NO_ROLLOUT_ENGINES)]
+        # One parse, as a job that starts no rollout engines, with stand-ins for the flags that each job sets; a
+        # malformed option fails here.
+        assert parsed == [(*STARTUP_JOB_ARGUMENTS, *SETTINGS.arguments, NO_ROLLOUT_ENGINES)]
     finally:
         component.close()
 
@@ -131,10 +146,12 @@ def test_a_jobs_driver_reports_its_checkpoints_and_the_next_job_continues_them(t
         assert [(checkpoint.step, checkpoint.metrics) for checkpoint in status.checkpoints] == [
             (2, {"train/loss": 0.5})
         ]
-        # The driver started from the deployment's settings.
-        assert status.metrics == {"arguments": list(SETTINGS.arguments)}
+        # The driver started from the deployment's settings, with the checkpoint paths of the scenario's save root.
+        driver_settings = component.save_root_settings(scenario_save_root(component.root, "s"))
+        assert driver_settings.arguments[: len(SETTINGS.arguments)] == SETTINGS.arguments
+        assert status.metrics == {"arguments": list(driver_settings.arguments)}
         directory = component.job_directory("job-0")
-        assert read_json(directory / DRIVER_FILE) == settings_to_json(SETTINGS)
+        assert read_json(directory / DRIVER_FILE) == settings_to_json(driver_settings)
         # The next job continues the rollout that the driver saved; the startup weights load only on a first start.
         with pytest.raises(ValueError, match="only before the first saved rollout"):
             component.submit(sft_job(component, "job-1"))
@@ -156,7 +173,8 @@ from pathlib import Path
 from reef.storage.durable_files import write_json
 from reef.train.slime_backend.dataset import save_root
 directory = Path(sys.argv[1])
-paths = dict(a[2:].split("=", 1) for a in json.loads((directory / "driver.json").read_text())["arguments"])
+arguments = json.loads((directory / "driver.json").read_text())["arguments"]
+paths = dict(a[2:].split("=", 1) for a in arguments if "=" in a)
 start = save_root(paths["save-hf"]) / "reef-starts" / "rollout_0"
 start.mkdir(parents=True)
 (start / "start.json").write_text(json.dumps(
@@ -194,11 +212,172 @@ def test_relative_checkpoint_paths_name_the_same_save_root_in_the_service_and_in
         component.submit(sft_job(component))
         status = finished(component, "job-0")
         assert status.state == "finished", status.error
-        # The next job continues the rollout that the driver saved in the component's own save root.
-        assert Path(status.checkpoints[0].path) == component.starts_root / "rollout_0"
+        # The next job continues the rollout that the driver saved in the scenario's save root, under the component's.
+        scenario_root = scenario_save_root(component.root, "s")
+        assert Path(status.checkpoints[0].path) == scenario_root / "reef-starts" / "rollout_0"
+        assert (scenario_root / "megatron" / "iter_0000000").is_dir()
         component.submit(sft_job(component, "job-1", status.checkpoints[0].path))
     finally:
         component.close()
+
+
+@pytest.mark.unit
+def test_each_scenario_trains_in_a_save_root_of_its_own(tmp_path, parsed):
+    options = {
+        "hf-checkpoint": "/models/test",
+        "save": str(tmp_path / "megatron"),
+        "save-hf": str(tmp_path / "hf/{rollout_id}"),
+    }
+    component = Component(replace(SETTINGS, arguments=tuple(slime_arguments({"training_backend_options": options}))))
+    component.script = PARSING_DRIVER
+    component.start_jobs()
+
+    def trained(scenario: str, job_id: str) -> str:
+        component.submit(replace(sft_job(component, job_id), scenario=scenario))
+        status = finished(component, job_id)
+        assert status.state == "finished", status.error
+        return status.checkpoints[0].path
+
+    try:
+        assert component.shares_scenarios and not component.concurrent_jobs
+        roots = {scenario: scenario_save_root(component.root, scenario) for scenario in ("math", "code/v2")}
+        assert roots["code/v2"].parent == component.root / SCENARIO_ROOTS and roots["code/v2"].name.startswith(
+            "code-v2-"
+        )
+        # Both scenarios start from the startup weights, each in its own save root, with its own rollout 0.
+        math, code = trained("math", "job-0"), trained("code/v2", "job-1")
+        for scenario, checkpoint in (("math", math), ("code/v2", code)):
+            assert Path(checkpoint) == roots[scenario] / "reef-starts" / "rollout_0"
+            assert read_json(roots[scenario] / SCENARIO_FILE) == {"scenario": scenario}
+        arguments = read_json(component.job_directory("job-1") / DRIVER_FILE)["arguments"]
+        assert arguments[-2:] == [
+            f"--save={roots['code/v2'] / 'megatron'}",
+            f"--save-hf={roots['code/v2'] / 'hf/{rollout_id}'}",
+        ]
+        # Each scenario continues its own checkpoints only, and the startup weights only before its first rollout.
+        with pytest.raises(ValueError, match="is a checkpoint of scenario 'math'"):
+            component.check_job(replace(sft_job(component, "job-2", math), scenario="code/v2"))
+        with pytest.raises(ValueError, match="only before the first saved rollout"):
+            component.check_job(replace(sft_job(component, "job-2"), scenario="math"))
+        component.check_job(replace(sft_job(component, "job-2", math), scenario="math"))
+        outside = tmp_path / "elsewhere" / "reef-starts" / "rollout_0"
+        SlimeStart(0, None, {}, None).write(outside)
+        with pytest.raises(ValueError, match="in no save root"):
+            component.check_job(replace(sft_job(component, "job-2", str(outside)), scenario="math"))
+        # A deleted scenario's save root moves aside, so a new scenario of that name starts from the startup weights.
+        component.archive_scenario("math")
+        assert not roots["math"].exists() and len(list((component.root / ARCHIVED_SCENARIO_ROOTS).iterdir())) == 1
+        component.check_job(replace(sft_job(component, "job-2"), scenario="math"))
+    finally:
+        component.close()
+
+
+def save_root_options(root: Path) -> dict[str, str]:
+    """The deployment's Slime options, with the checkpoint roots under ``root``."""
+    return {"hf-checkpoint": "/models/test", "save": str(root / "megatron"), "save-hf": str(root / "hf/{rollout_id}")}
+
+
+@pytest.mark.unit
+def test_a_scenario_of_another_model_trains_that_model_in_its_save_root(tmp_path, parsed):
+    model = tmp_path / "coder"
+    model.mkdir()
+    (model / "config.json").write_text('{"model_type": "qwen3"}')
+    arguments = tuple(slime_arguments({"training_backend_options": save_root_options(tmp_path)}))
+    component = Component(replace(SETTINGS, arguments=arguments))
+    component.script = PARSING_DRIVER
+    component.start_jobs()
+    try:
+        # The scenario starts from the startup weights of its model, which name the model.
+        start = component.model_base_start(str(model))
+        assert component.model_base_start(str(model)) == start and component.is_base_start(start)
+        component.submit(replace(sft_job(component, "job-0", str(start)), scenario="code"))
+        status = finished(component, "job-0")
+        assert status.state == "finished", status.error
+        # Its save root records the model, and its driver loads the model's local directory.
+        root = scenario_save_root(component.root, "code")
+        assert read_json(root / SCENARIO_FILE) == {"scenario": "code", "model": str(model)}
+        driver_arguments = read_json(component.job_directory("job-0") / DRIVER_FILE)["arguments"]
+        assert driver_arguments[-1] == f"--hf-checkpoint={model.resolve()}"
+        # The next job continues the scenario's rollout, of the same model.
+        following = replace(sft_job(component, "job-1", status.checkpoints[0].path), scenario="code")
+        assert component.model_of(following) == str(model) and component.model_of(sft_job(component)) is None
+        component.check_job(following)
+        # Reef derives no layout of another model type, so a job of such a model fails before its driver starts.
+        unknown = tmp_path / "unknown"
+        unknown.mkdir()
+        (unknown / "config.json").write_text('{"text_config": {"model_type": "gpt_oss"}}')
+        component.submit(
+            replace(sft_job(component, "job-2", str(component.model_base_start(str(unknown)))), scenario="chat")
+        )
+        status = finished(component, "job-2")
+        assert status.state == "failed" and "of the type 'gpt_oss'" in status.error
+        assert not (component.job_directory("job-2") / DRIVER_FILE).exists()
+    finally:
+        component.close()
+
+    # Flags that describe the deployment's model do not describe another model, so its jobs are refused.
+    written = Component(
+        replace(
+            SETTINGS,
+            arguments=(
+                *slime_arguments({"training_backend_options": save_root_options(tmp_path / "written")}),
+                "--num-layers=28",
+            ),
+        )
+    )
+    written.start_jobs()
+    try:
+        other = replace(sft_job(written, "job-2", str(written.model_base_start("org/other"))), scenario="chat")
+        with pytest.raises(ValueError, match="sets --num-layers for the deployment's model"):
+            written.check_job(other)
+        written.check_job(sft_job(written, "job-3"))
+    finally:
+        written.close()
+
+
+@pytest.mark.unit
+def test_a_deployment_without_a_model_keeps_its_architecture_flags_for_each_scenarios_model(tmp_path, parsed):
+    options = save_root_options(tmp_path)
+    options.pop("hf-checkpoint")
+    unknown = tmp_path / "unknown"
+    unknown.mkdir()
+    (unknown / "config.json").write_text('{"text_config": {"model_type": "gpt_oss"}}')
+    # The flags that the options write describe each scenario's model: here also the layout of a type that Reef does
+    # not derive.
+    arguments = (
+        *slime_arguments({"training_backend_options": options}),
+        "--num-layers=28",
+        "--swiglu",
+        "--normalization=RMSNorm",
+    )
+    component = Component(replace(SETTINGS, arguments=arguments))
+    component.script = PARSING_DRIVER
+    component.start_jobs()
+    try:
+        job = replace(sft_job(component, "job-0", str(component.model_base_start(str(unknown)))), scenario="chat")
+        component.check_job(job)
+        component.submit(job)
+        status = finished(component, "job-0")
+        assert status.state == "finished", status.error
+        driver_arguments = read_json(component.job_directory("job-0") / DRIVER_FILE)["arguments"]
+        assert "--num-layers=28" in driver_arguments and driver_arguments[-1] == f"--hf-checkpoint={unknown.resolve()}"
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_a_kl_term_takes_the_jobs_model_as_its_reference_unless_the_options_name_one() -> None:
+    model = "--hf-checkpoint=/models/a"
+    assert with_reference_model([model, "--kl-coef=0.01"]) == [model, "--kl-coef=0.01", "--ref-load=/models/a"]
+    assert with_reference_model([model, "--use-kl-loss"])[-1] == "--ref-load=/models/a"
+    # No KL term, a reference that the options name, or no model: the arguments stay.
+    for arguments in (
+        [model, "--kl-coef=0"],
+        [model],
+        [model, "--kl-coef=0.01", "--ref-load=/models/ref"],
+        ["--kl-coef=0.01"],
+    ):
+        assert with_reference_model(arguments) == arguments
 
 
 @pytest.mark.unit

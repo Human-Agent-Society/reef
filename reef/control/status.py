@@ -31,22 +31,23 @@ class TrainingStatus:
         a log line, so callers must expect a status read to have effects.
         """
         preload_errors = self.registry.preload_errors
-        # One scenario's status failing stops the sweep: the recorded error goes
-        # out with whatever was collected before it.
+        # A scenario whose status fails is left out and named in the error; the other scenarios report. Each failure
+        # is logged once, while it lasts.
+        _, last_build_error = self.errors.snapshot()
+        logged = set((last_build_error or "").splitlines())
         scenarios: dict[str, dict[str, Any]] = {}
-        failed = False
+        failures: list[str] = []
         for scenario_name in self.registry.training_status_scenario_names:
             try:
                 block = self.scenario_status(scenario_name)
             except Exception as exc:
-                failed = True
-                if self.errors.set_status_build_error(f"{scenario_name}: {error_text(exc)}"):
+                failures.append(f"{scenario_name}: {error_text(exc)}")
+                if failures[-1] not in logged:
                     logger.exception("failed to build training status for scenario %r", scenario_name)
-                break
+                continue
             if block is not None:
                 scenarios[scenario_name] = block
-        if not failed:
-            self.errors.set_status_build_error(None)
+        self.errors.set_status_build_error("\n".join(failures) or None)
         errors = self.training_errors()
         return {
             "error": "\n".join(errors) or None,

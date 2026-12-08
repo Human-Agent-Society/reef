@@ -69,7 +69,7 @@ Over HTTP, send the recipe in ``recipe`` of
      "$REEF_URL/reef/scenarios/demo/update"
 
 ``{"recipe": null}`` unmounts the recipe: the scenario keeps its records and trains nothing.
-`The recipe file <../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__ gives every key and check.
+`The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ gives every key and check.
 
 Hold new versions back
 ----------------------
@@ -95,12 +95,12 @@ Result: after the next job, the new artifact has ``active: false`` in the artifa
 - ``always``: each new version serves at once. Its config ``review_kinds`` lists kinds of harness file, such as
   ``[skill]``: a new harness version that changes one of them waits until you serve it. Without an ``activation``
   section, the recipe decides the rule, and ``always`` is its default
-  (`The activation section <../reference/configuration-recipe.rst#the-activation-section>`__).
+  (`The activation section <recipes/recipe-file.rst#the-activation-section>`__).
 - ``never``: you `set what the scenario serves <#set-what-a-scenario-serves>`__.
 - ``evaluated``: a version serves when its evaluation mean score reaches ``min_mean_score``. It needs the
   evaluation of the next section.
 
-See `The activation section <../reference/configuration-recipe.rst#the-activation-section>`__ for each rule's
+See `The activation section <recipes/recipe-file.rst#the-activation-section>`__ for each rule's
 config.
 
 Serve only evaluated versions
@@ -170,12 +170,12 @@ Result: Reef answers before the engines start. Poll
 Runtime limits:
 
 - How many versions a scenario serves at once: any number on Tinker, and one on an engine of this host's GPUs.
-- On a remote GPU host, each version of full weights needs its own engine: ``inference.remote.url`` serves one, and
-  each URL of ``inference.remote.slot-urls`` serves one more
-  (`Inference serving <../reference/configuration-inference.rst>`__).
+- Each version of full weights needs its own engine group, on GPUs of its own. The deployment's GPUs hold as many
+  groups as `Share the GPUs among scenarios
+  <../reference/configuration-inference.rst#share-the-gpus-among-scenarios>`__ describes, for all scenarios together.
 - A removed artifact's route stops ``inference.timeout-s`` plus 5 seconds (305 by default) after the new routes
   publish, or later if serving work or a release fails.
-- No API reports free slots. If a replacement fails, wait and send it again.
+- A replacement that finds no free group fails. Wait until the removed route stops, and send it again.
 
 To roll back serving, use `restore <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-restore>`__.
 
@@ -283,8 +283,10 @@ A report does not train
 - **No recipe:** the scenario trains nothing. `Mount a recipe <#mount-or-replace-a-recipe>`__.
 - **The scenario does not load after a change of the deployment file:** its recipe no longer fits.
   `Mount a recipe <#mount-or-replace-a-recipe>`__ that fits; the mount loads the scenario again.
-- **No job:** check ``job_data_ready`` and ``pipeline`` in the status: a job starts when ``ready_samples``
-  reaches ``job_samples``. Consumed or stale samples do not train again.
+- **No job:** check ``training_mode`` in the status first. In ``manual`` no automatic job starts and
+  ``ready_samples`` is 0, however many samples wait: only a training request starts a job. In ``auto``, check
+  ``job_data_ready`` and ``pipeline``: a job starts when ``ready_samples`` reaches ``job_samples``. Consumed or stale
+  samples do not train again.
 - **400:** the body names the failed check. **409:** send the same content again, or use another
   ``agent_record_id``.
 - **Failed job:** read its traceback, and check the recipe's loss flags.
@@ -304,7 +306,7 @@ A harness does not change
 - **No receipts:** a receipt is the record ID of a model call, which a report names
   (`A coding agent <connect-an-agent.rst#a-coding-agent>`__ finds the last one). When the agent's calls give none,
   upgrade ``reef-client``.
-- **No endpoint binding:** the agent does not send its model calls to Reef. Install with
+- **No endpoint binding:** the agent's harness does not send its model calls to Reef. Install with
   ``reef-client harness connect``.
 - **Sync refuses:** fix the changed files and sync again, or drop them with ``sync --discard``.
 

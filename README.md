@@ -18,11 +18,11 @@ English | [中文](README.zh.md)
 
 <div align="left">
 
-Reef sits between your agent and its model. It records each model call and the feedback on it, such as a test result, a
-grader score or a user rating.
+An AI agent is a harness and a model. Reef encompasses both. It records each model call and the feedback on it, such as
+a test result, a grader score or a user rating.
 
-From that feedback it trains a new version of the model weights or of the agent's harness (its prompts, rules and
-skills), and serves the version you choose while the agent keeps running.
+From that feedback it trains a new version of the model weights or of the harness (its prompts, rules and skills), and
+serves the version you choose while the agent keeps running.
 
 **Who it is for:** people who build or study agents and want them to improve from their own use. Train weights on
 your GPUs with Slime and SGLang or on Tinker, or evolve a harness with only a model API.
@@ -41,7 +41,7 @@ your GPUs with Slime and SGLang or on Tinker, or evolve a harness with only a mo
 ## ⚡ See it work in five minutes
 
 You need [uv](https://docs.astral.sh/uv/) (it downloads Python 3.12 if needed), `git-lfs` (`brew install git-lfs`
-or `apt install git-lfs`), and an OpenAI API key or [Ollama](https://ollama.com) (`--model ollama/<model>`, no key).
+or `apt install git-lfs`), and an OpenAI API key or [Ollama](https://ollama.com) (`--provider ollama`, no key).
 No GPU. Start Reef in front of the model:
 
 ```bash
@@ -49,14 +49,16 @@ git lfs install
 git clone https://github.com/Human-Agent-Society/reef.git && cd reef
 uv venv --python 3.12 && source .venv/bin/activate && uv pip install -e .
 export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
-reef serve --model openai/gpt-4o-mini
+reef serve --provider openai
 ```
 
-In a second terminal, with the same `REEF_TOKEN`, create a scenario and wait until it serves:
+In a second terminal, with the same `REEF_TOKEN`, create a scenario with its model and wait until it serves. With
+Ollama, name a pulled model:
 
 ```bash
 H="Authorization: Bearer $REEF_TOKEN"
-curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" -d '{"name": "hello"}'
+curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" \
+  -d '{"name": "hello", "model": "gpt-4o-mini"}'
 until curl -fsS http://127.0.0.1:8900/reef/scenarios/hello/inference/status -H "$H" | grep -q '"state": "ready"'
 do sleep 1; done
 ```
@@ -127,7 +129,7 @@ Each learning cycle has four steps:
 |---|---|---|
 | **1&nbsp;·&nbsp;Inference** | Serve agent requests and record each call and its feedback. | [`api/`](reef/api) — agent requests and interaction records<br>[`inference/`](reef/inference) — inference and artifact updates |
 | **2&nbsp;·&nbsp;Sample** | Turn reports and the calls they reference into training samples. | [`storage/scenario/records.py`](reef/storage/scenario/records.py) — stored interactions and feedback<br>[`samples/`](reef/samples) — feedback matching, eligibility, and samples |
-| **3&nbsp;·&nbsp;Train** | Train new weights or a new harness from the samples. | [`recipe/`](reef/recipe) — recipe integration<br>[`train/`](reef/train) — the training pipeline, job data, and training jobs |
+| **3&nbsp;·&nbsp;Train** | Train new weights or a new harness from the samples. | [`control/recipe/`](reef/control/recipe) — recipe integration<br>[`train/`](reef/train) — the training pipeline, job data, and training jobs |
 | **4&nbsp;·&nbsp;Evaluate** | Decide whether the new version serves, and keep every version. | [`evaluation/`](reef/evaluation) — candidate evaluation<br>[`artifact/`](reef/artifact) — version history and snapshot components |
 
 ## 📦 Installation
@@ -169,9 +171,9 @@ python3 -c "import reef; print(reef.__version__)"
 
 ## 🔧 Using Reef
 
-To train, Reef reads two more files. The deployment file (`serve.yaml`) says what Reef runs: the model, the training
-backend and the storage. The recipe file (`recipe.yaml`) says how one scenario learns, and you mount it on a scenario
-while Reef runs. [How Reef works](docs/getting-started/concepts.rst) explains these ideas in five minutes.
+To train, Reef reads two more files. The deployment file (`serve.yaml`) says what Reef runs: the GPUs, the training
+backend and the storage. The recipe file (`recipe.yaml`) says how one scenario learns and names the scenario's model;
+you mount it on a scenario while Reef runs. [How Reef works](docs/getting-started/concepts.rst) explains these ideas in five minutes.
 
 The smallest example is the `minimal` recipe, in
 [`recipes/minimal/examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml) and
@@ -219,7 +221,7 @@ The dry run checks the pi version and the pinned AIME splits, and makes no model
 [example's README](recipes/gepa/examples/aime/README.md) describes the run and its output.
 
 `GET /reef/harness` serves the published tree for the deployment's adapter. The files hold no endpoint, key or model: a
-client writes them where the agent reads them, and points the agent's model at Reef ([Connect an
+client writes them where the agent reads them, and points the harness's model calls at Reef ([Connect an
 agent](docs/user-guide/connect-an-agent.rst)).
 
 Write the tree outside the agent's project: a session can write files in its project, so a tree there could change what
@@ -251,7 +253,7 @@ its task, evaluation setup, measurements and limits.
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-  <img src="docs/assets/architecture-light.svg" alt="Reef architecture: your agent calls the model through Reef inference, which records each call, and reports each run. The four classes of a recipe learn from them: the report type checks each report, the samples class turns reports and calls into samples and a job, the algorithm trains the job, and the evaluation accepts the candidate as the new version or keeps the current one serving." width="1200">
+  <img src="docs/assets/architecture-light.svg" alt="Reef architecture: your harness calls the model through Reef inference, which records each call, and reports each run. The four classes of a recipe learn from them: the report type checks each report, the samples class turns reports and calls into samples and a job, the algorithm trains the job, and the evaluation accepts the candidate as the new version or keeps the current one serving." width="1200">
 </picture>
 </div>
 

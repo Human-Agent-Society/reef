@@ -140,11 +140,13 @@ def validate_advantage_computation(args: SlimeArguments, spec: SlimeAlgorithm | 
         if any(resolve_loss_family(name).allows_slime_advantage_computation for name in BUILTIN_LOSS_FAMILIES):
             return
     raise ValueError(
-        "Reef supplies training signals externally; pass --disable-compute-advantages-and-returns in training.options"
+        "Reef supplies training signals externally; set disable-compute-advantages-and-returns in the job's options"
     )
 
 
-def prepare_checkpoint_storage(args: SlimeArguments, retention: RetentionSettings) -> CheckpointStorage:
+def prepare_checkpoint_storage(
+    args: SlimeArguments, retention: RetentionSettings, *, check_capacity: bool = True
+) -> CheckpointStorage:
     """Build the checkpoint store, refuse a storage that cannot hold the next checkpoint, and pin paths.
 
     Rewrites ``args.save_hf`` / ``args.save`` (and ``args.critic_save`` when a
@@ -152,6 +154,10 @@ def prepare_checkpoint_storage(args: SlimeArguments, retention: RetentionSetting
     the component agree on locations. A critic run without an explicit
     ``--critic-save`` gets ``<save>-critic`` so the critic's weights and
     optimizer survive restarts instead of cold-starting the value head.
+
+    Without ``check_capacity`` the storage is not checked: a deployment that
+    names no model has no checkpoint to estimate, and the driver of each job,
+    whose arguments name the scenario's model, checks the storage.
     """
     critic_root = (args.critic_save or f"{args.save}-critic") if args.use_critic else None
     storage = CheckpointStorage(
@@ -165,10 +171,11 @@ def prepare_checkpoint_storage(args: SlimeArguments, retention: RetentionSetting
         critic_save_interval=args.critic_save_interval,
         saves_optimizer=not args.no_save_optim,
     )
-    storage_plan = storage.validate_capacity(active_rollouts=set())
-    if storage_plan["blocked"]:
-        reasons = "; ".join(storage_plan["reasons"])
-        raise RuntimeError(f"checkpoint storage preflight blocked Slime's start: {reasons}")
+    if check_capacity:
+        storage_plan = storage.validate_capacity(active_rollouts=set())
+        if storage_plan["blocked"]:
+            reasons = "; ".join(storage_plan["reasons"])
+            raise RuntimeError(f"checkpoint storage preflight blocked Slime's start: {reasons}")
     args.save_hf, args.save = storage.hf_template, str(storage.megatron_root)
     if storage.critic_root is not None:
         args.critic_save = str(storage.critic_root)

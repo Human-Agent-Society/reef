@@ -21,7 +21,7 @@ A harness step runs the recipe's candidate evaluation (``reef.evaluation``)
 inside its job, between prepare and settle.
 
 The package does not import recipes, service assembly or ``reef.inference``.
-The harness evolution recipe lives in ``reef.recipe.harness``.
+The harness evolution recipe lives in ``reef.control.recipe.harness``.
 ``reef.train.component`` defines ``TrainingComponent`` and ``TrainingJob``, and
 builds a component from its config. ``slime_backend.component``,
 ``tinker_backend.component`` and ``spindle_backend.component`` are training

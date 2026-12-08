@@ -55,10 +55,13 @@ def old_job_payload(job: TrainingJob, request: dict | None = None) -> dict:
         "component": job.component,
         "previous_job_id": job.previous_job_id,
         "train_from_artifact_id": job.train_from_artifact_id,
+        "model": job.model,
     }
 
 
-JOB = training_job(component="policy", previous_job_id="j0", train_from_artifact_id="a1", request_id="r1")
+JOB = training_job(
+    component="policy", previous_job_id="j0", train_from_artifact_id="a1", request_id="r1", model="org/coder"
+)
 PLAIN = training_job()
 SUMMARY = {"id": "r1", "text": "prefer tests", "parameters": {"lr": 1e-5}}
 CHECKPOINT = SavedCheckpoint(2, "/jobs/j1/step-2", None, {"loss": 0.5}, frozenset({"b", "a"}), "j1:2:1:checkpoint")
@@ -106,6 +109,8 @@ def test_items_stored_before_read_with_the_defaults_of_their_readers() -> None:
     short = {key: value for key, value in old_job_payload(PLAIN).items() if key in ("backend", "start")}
     payload = JobPayload.from_json(short | {"data": JOB.data.to_dict(), "parameters": {}, "request": None})
     assert (payload.component, payload.previous_job_id, payload.train_from_artifact_id) == (None, None, None)
+    # A job stored before jobs named their scenario's model trains the deployment's.
+    assert payload.model is None
     assert JobResult.from_json({"state": "finished"}) == JobResult({})
     assert CheckResult.from_json({}) == CheckResult(None)
 

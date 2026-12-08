@@ -59,7 +59,7 @@ The [settings reference](../../docs/reference/configuration-settings.rst#harness
 `recipe.config.evolution` keys.
 
 Recipe file ([`recipe.yaml`](examples/aime/recipe.yaml),
-[mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+[mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.implementation`: `recipes.gepa.recipe:GEPARecipe`. The class names the method, the size of a job and the
   publication policy, so a recipe file sets none of them.
@@ -73,7 +73,7 @@ Deployment file ([`serve.yaml`](examples/aime/serve.yaml), [the deployment file]
 
 - `harness.models.reflection`: the reflection model. Without it, the served model reflects.
 
-A recipe file of `reef.recipe.harness:HarnessEvolutionRecipe` with `evolution.method: recipes.gepa:GEPA` also runs
+A recipe file of `reef.control.recipe.harness:HarnessEvolutionRecipe` with `evolution.method: recipes.gepa:GEPA` also runs
 the method. It must set `statistic: mean` and `recipe.jobs.job-samples` itself.
 
 ## Results
@@ -86,7 +86,7 @@ held-out gain of 16.00 points against 12.67 for upstream; the order changes betw
 
 - GEPA's merge of two candidates is not implemented: each child comes from one parent.
 - The reflection prompt is upstream's, word for word, so it holds trace text without a fence. Use traffic that you
-  trust, or an [`activation`](../../docs/reference/configuration-recipe.rst#the-activation-section) rule that lets a person activate
+  trust, or an [`activation`](../../docs/user-guide/recipes/recipe-file.rst#the-activation-section) rule that lets a person activate
   each tree.
 
 ## Files

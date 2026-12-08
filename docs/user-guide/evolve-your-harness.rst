@@ -196,7 +196,7 @@ Every ending of ``run`` writes the archive to ``state/`` (``GEPA.finish``). The 
 texts that GEPA may rewrite (default ``[rules, skill]``). The feedback text is the whole signal that reflection gets,
 and the default ``Feedback`` class only restates the score. When you can say why an answer is wrong, name your own
 class in ``recipe.config.evolution.method.config.feedback``. The rules of ``run`` are in
-`Recipe classes <../reference/recipe-classes.rst#harness-algorithm>`__.
+`Recipe classes <recipes/recipe-classes.rst#harness-algorithm>`__.
 
 The evaluation
 --------------
@@ -305,7 +305,7 @@ Every harness recipe can also learn from other sources of runs:
   ``recipe.config.evolution.evaluation.scorer: reef.evaluation.harness:VerifierRewardScorer`` and
   ``pipeline.jobs.module: reef.train.jobs.traces:TrainTaskJobData``. Then
   `upload the task directories <../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-tasks>`__ with
-  a ``train`` or ``eval`` assignment, evaluation tasks first. They need Docker and ``harness.executor: local``.
+  a ``train`` or ``eval`` assignment, evaluation tasks first. They need Docker and ``sandbox.harness-runs.provider: none``.
 
 ``GET /reef/harness/artifacts`` has a row for each job, and the page of a job shows its request, patch, metrics and
 result.
@@ -319,7 +319,7 @@ the runs and traces of clients: protect it.
 GEPA has four limits. It rewrites only the text files of the tree. GEPA's merge of two candidates is not implemented,
 so each child comes from one parent. The archive is one job behind: the last child gets its validation scores only
 when one more job runs. And ``GEPARecipe`` takes only the policy ``compare`` with ``mean``, and only
-``minibatch_size`` as the job size; for another, use ``reef.recipe.harness:HarnessEvolutionRecipe`` with
+``minibatch_size`` as the job size; for another, use ``reef.control.recipe.harness:HarnessEvolutionRecipe`` with
 ``recipe.config.evolution.method: recipes.gepa:GEPA``.
 
 Next, `Evolve a model <evolve-your-model.rst>`__ trains weights with SDFT, and

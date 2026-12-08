@@ -24,8 +24,8 @@ from dataclasses import dataclass
 from recipes.openclawrl.jobs import OpenClawRLJobData
 from recipes.openclawrl.samples import OpenClawRLSamples
 from recipes.openclawrl.slime.algorithm import OpenclawrlAlgorithm
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.evaluation.activation import AlwaysActivate
-from reef.recipe.base import WeightTrainingRecipe
 
 
 @dataclass(frozen=True, kw_only=True)

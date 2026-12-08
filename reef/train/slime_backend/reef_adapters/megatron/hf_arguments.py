@@ -4,7 +4,12 @@ The runtime validates the two configurations but intentionally leaves model
 architecture flags to the launcher. Reef deployments already name the exact
 HF checkpoint, so this adapter adds only missing flags before Slime parses the
 command line. Explicit launcher values always win and remain subject to
-Slime's normal mismatch validation.
+Slime's normal mismatch validation. The sizes come from any config; the layout
+flags (the MLP, the norm, the position embeddings and the biases) only from the
+config of a model type whose layout Reef knows (``LAYOUT_MODEL_TYPES``), so a
+scenario of such a model needs no flag of its own (RFC #1972). The padded
+vocabulary size is the config's vocabulary size, unless the arguments write
+either vocabulary flag.
 """
 
 from __future__ import annotations
@@ -14,17 +19,63 @@ from collections.abc import Sequence
 from typing import Any
 
 
+#: The model types whose layout Reef derives: a gated SiLU MLP, RMSNorm, rotary position embeddings, and linear
+#: layers without bias, with the attention biases and norms of each family.
+LAYOUT_MODEL_TYPES = frozenset({"llama", "mistral", "qwen2", "qwen2_moe", "qwen3", "qwen3_moe"})
+#: The flags that write the layout that Reef derives for ``LAYOUT_MODEL_TYPES``: deployment options that write them
+#: describe the layout of a model of another type.
+LAYOUT_FLAGS = frozenset({"--swiglu", "--normalization"})
+#: The model types whose attention adds a bias to the query, key and value projections.
+QKV_BIAS_MODEL_TYPES = frozenset({"qwen2", "qwen2_moe"})
+#: The model types that normalize the query and key of each attention head.
+QK_LAYERNORM_MODEL_TYPES = frozenset({"qwen3", "qwen3_moe"})
+#: The flags that describe a model's architecture: those that ``hf_architecture_arguments`` derives from a config
+#: when the arguments do not write them, the vocabulary size, from which Slime pads its own, and the older spelling of
+#: the rotary position embeddings.
+DERIVED_FLAGS = frozenset(
+    {
+        "--num-layers",
+        "--hidden-size",
+        "--ffn-hidden-size",
+        "--num-attention-heads",
+        "--num-query-groups",
+        "--kv-channels",
+        "--norm-epsilon",
+        "--layernorm-epsilon",
+        "--moe-ffn-hidden-size",
+        "--moe-shared-expert-intermediate-size",
+        "--group-query-attention",
+        "--rotary-base",
+        "--untie-embeddings-and-output-weights",
+        "--attention-dropout",
+        "--hidden-dropout",
+        "--num-experts",
+        "--padded-vocab-size",
+        "--vocab-size",
+        "--swiglu",
+        "--normalization",
+        "--position-embedding-type",
+        "--use-rotary-position-embeddings",
+        "--disable-bias-linear",
+        "--add-qkv-bias",
+        "--qk-layernorm",
+    }
+)
+
+
 def explicit_flag_names(arguments: Sequence[str]) -> set[str]:
     return {token.split("=", 1)[0] for token in arguments if token.startswith("--")}
 
 
 def _option_value(arguments: Sequence[str], name: str) -> str | None:
+    """The value of the last ``name`` in ``arguments``, which Slime's parser takes, or None."""
+    value = None
     for index, token in enumerate(arguments):
         if token.startswith(f"{name}="):
-            return token.split("=", 1)[1]
-        if token == name and index + 1 < len(arguments):
-            return arguments[index + 1]
-    return None
+            value = token.split("=", 1)[1]
+        elif token == name and index + 1 < len(arguments):
+            value = arguments[index + 1]
+    return value
 
 
 def _language_config(config: Any) -> Any:
@@ -112,6 +163,32 @@ def hf_architecture_arguments(arguments: Sequence[str], config: Any) -> list[str
             if value is not None:
                 result.append(f"--num-experts={value}")
                 break
+
+    vocab_size = getattr(language, "vocab_size", None)
+    if vocab_size is not None and not explicit & {"--padded-vocab-size", "--vocab-size"}:
+        result.append(f"--padded-vocab-size={vocab_size}")
+
+    model_type = getattr(language, "model_type", None)
+    if model_type in LAYOUT_MODEL_TYPES:
+        rope = "--use-rotary-position-embeddings" in explicit
+        layout = [
+            ("--swiglu", "--swiglu"),
+            ("--normalization", "--normalization=RMSNorm"),
+            ("--position-embedding-type", None if rope else "--position-embedding-type=rope"),
+            ("--disable-bias-linear", None if getattr(language, "mlp_bias", False) else "--disable-bias-linear"),
+            (
+                "--add-qkv-bias",
+                (
+                    "--add-qkv-bias"
+                    if model_type in QKV_BIAS_MODEL_TYPES or getattr(language, "attention_bias", False)
+                    else None
+                ),
+            ),
+            ("--qk-layernorm", "--qk-layernorm" if model_type in QK_LAYERNORM_MODEL_TYPES else None),
+        ]
+        for flag, argument in layout:
+            if flag not in explicit and argument is not None:
+                result.append(argument)
     return result
 
 
@@ -125,4 +202,11 @@ def add_hf_architecture_arguments(arguments: Sequence[str]) -> list[str]:
     return hf_architecture_arguments(arguments, config)
 
 
-__all__ = ["add_hf_architecture_arguments", "explicit_flag_names", "hf_architecture_arguments"]
+__all__ = [
+    "DERIVED_FLAGS",
+    "LAYOUT_FLAGS",
+    "LAYOUT_MODEL_TYPES",
+    "add_hf_architecture_arguments",
+    "explicit_flag_names",
+    "hf_architecture_arguments",
+]

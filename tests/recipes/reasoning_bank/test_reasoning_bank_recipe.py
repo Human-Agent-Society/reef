@@ -15,6 +15,11 @@ from tests.support.harness_service import drive_job, harness_dispatcher
 from tests.support.samples_service import make_samples
 
 from recipes.reasoning_bank import ReasoningBank, ReasoningBankRecipe, RunSamples
+from reef.control.recipe import RecipeConfigError
+from reef.control.recipe.config import recipe_config_from_file_layout
+from reef.control.recipe.loading import load_recipe
+from reef.control.recipe.registry import recipe_class_for
+from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
@@ -22,11 +27,6 @@ from reef.core.reports import ScoredRolloutReport
 from reef.core.trajectory.atif import make_trajectory, source_record_id
 from reef.evaluation.harness import NoEvaluationPolicy
 from reef.harness.adapters import get_adapter
-from reef.recipe import RecipeConfigError
-from reef.recipe.config import recipe_config_from_file_layout
-from reef.recipe.loading import load_recipe
-from reef.recipe.registry import recipe_class_for
-from reef.recipe.stages import PipelineSettings
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.train.harness_backend import Workspace

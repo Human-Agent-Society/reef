@@ -37,8 +37,8 @@ from reef.samples.generated_tasks.training import (
     TaskTraining,
     TaskUse,
     published_train_tasks,
+    readable_task_item,
     sample_use_index,
-    task_item,
 )
 from reef.storage.data.tasks import TaskStore
 from reef.storage.scenario.samples import StoredSample, TrainerSamples
@@ -406,13 +406,17 @@ class TrainingPool(TaskTraining):
         """The sample of the next use of each active task whose last use ended (``last_ended_use_index``): its last
         sample in ``items`` is of that use or an earlier one. ``results`` names the tasks whose first result counts as
         the end of their first use when they have no saved use. The samples are in the order of those last samples,
-        which is the order in which the tasks trained."""
+        which is the order in which the tasks trained. A task whose files cannot be read now has no sample
+        (``readable_task_item``)."""
         found: list[tuple[int, TaskSample]] = []
         for generation, stored in self.tasks:
             last = items.get(stored.name, ())[-1:]
             ended = last_ended_use_index(self.uses.get(stored.name, []), has_result=stored.name in results)
-            if stored.name not in self.retired and last and sample_use_index(last[0]) <= ended:
-                found.append((last[0].sequence, task_item(self.store, generation, stored, use_index=ended + 1)))
+            if stored.name in self.retired or not last or sample_use_index(last[0]) > ended:
+                continue
+            sample = readable_task_item(self.store, self.scenario, generation, stored, use_index=ended + 1)
+            if sample is not None:
+                found.append((last[0].sequence, sample))
         return tuple(task for _, task in sorted(found, key=lambda entry: entry[0]))
 
     def tasks_published(self) -> None:

@@ -62,6 +62,8 @@ def worker_args(tmp_path: Path, **overrides: object) -> SlimeArguments:
         "hf_checkpoint": str(tmp_path / "model"),
         "save_hf": str(tmp_path / "hf" / "{rollout_id}"),
         "save": str(tmp_path / "megatron"),
+        # Slime's parse always has --load; None loads the startup weights from --hf-checkpoint.
+        "load": None,
         "megatron_to_hf_mode": "raw",
         "ref_load": None,
         "start_rollout_id": 0,

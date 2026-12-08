@@ -48,9 +48,13 @@ class TrainingDeployment(ABC):
     ``requires_local_model`` is whether the host needs the model on disk when
     no local engine serves it. A hosted integration sets False, and deployment
     resolution then keeps the model identifier as written.
+    ``trains_scenario_models`` is whether the integration trains each scenario's own model, which the scenario
+    names. ``configured_model`` is the one model that the training options name, such as Spindle's ``base``: the
+    deployment's model (``ServiceSettings.model_path``). An integration that trains no scenario's model needs one.
     """
 
     requires_local_model: bool = True
+    trains_scenario_models: bool = False
     supports_teacher_engine: bool = False
     default_serving: DefaultServing = "engines"
 
@@ -77,6 +81,12 @@ class TrainingDeployment(ABC):
         The config's ``type`` is the dotted reference of the component's ``TrainingComponentFactory``. The config
         names no algorithm of a recipe: each job's parameters name the algorithm that trains it.
         """
+
+    def configured_model(self, settings: Mapping[str, Any]) -> str | None:
+        """The model that the training options in ``settings`` name, or None, the default, for options that name
+        none. Deployment resolution sets ``inference.model-path`` to it when the deployment names no model, and
+        refuses another ``inference.model-path``."""
+        return None
 
     def http_environment(self, settings: Mapping[str, Any]) -> Mapping[str, str]:
         """Variables the Reef server process gets, where the training component runs.

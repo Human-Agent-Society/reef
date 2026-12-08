@@ -323,7 +323,15 @@ class TestHarness:
         assert context.metadata["openclawrl"]["scenario"].startswith("openclawrl-stream-")
         # The harness creates its scenario on Reef, with the recipe file mounted, before hermes makes its first call.
         scenario = context.metadata["openclawrl"]["scenario"]
-        assert created == [("/reef/scenarios", scenario, {"name": scenario, "recipe": agent_module.mounted_recipe()})]
+        # serve.yaml names no model: the harness creates the scenario with recipe.yaml's model.
+        assert created == [
+            (
+                "/reef/scenarios",
+                scenario,
+                {"name": scenario, "recipe": agent_module.mounted_recipe(), "model": agent_module.recipe_model()},
+            )
+        ]
+        assert agent_module.recipe_model() == "/root/models/Qwen3-4B-Thinking-2507"
         # The same recipe object as reef scenario mount reads from the file.
         assert agent_module.mounted_recipe() == recipe_object(agent_module.RECIPE_FILE)
         # One position, one tagged conversation: the processor correlates on

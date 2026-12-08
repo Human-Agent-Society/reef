@@ -21,18 +21,21 @@ from reef.artifact import (
     GitLFSRepositoryBackendFactory,
     InMemoryRepositoryBackend,
 )
+from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.components import ScenarioComponents
+from reef.artifact.repository import DefaultStart
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
+from reef.control.recipe import Recipe
 from reef.control.scenario.admission import ScenarioLimits
-from reef.control.scenario.factory import FixedRecipe
+from reef.control.scenario.factory import FixedRecipe, ModelStart
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.workers.scenario_deletes import DELETES_QUEUE, request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core import ScenarioNotFoundError
-from reef.core.errors import ScenarioDeletedError
+from reef.core.errors import ReefError, ScenarioDeletedError
 from reef.core.reports import Report, ScoredRolloutReport
-from reef.recipe import Recipe
+from reef.inference.http import InferenceProxyRuntime
 from reef.samples.service import SAMPLES_QUEUE
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.sql.coordination.store import memory_coordination, open_coordination
@@ -424,6 +427,128 @@ def test_delete_scenario_over_http() -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_a_scenario_names_its_model_when_it_is_created(tmp_path) -> None:
+    async def run() -> None:
+        dispatcher = build_default_dispatcher(
+            scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+        )
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            created = await client.post("/reef/scenarios", json={"name": "support", "model": " provider/small "})
+            assert created.status == 201
+            settings = await (await client.get("/reef/scenarios/support/settings")).json()
+            assert settings["model"] == "provider/small"
+            # Creation is idempotent with the same model; a scenario's model is set when it is created.
+            assert (
+                await client.post("/reef/scenarios", json={"name": "support", "model": "provider/small"})
+            ).status == 200
+            other = await client.post("/reef/scenarios", json={"name": "support", "model": "provider/large"})
+            assert other.status == 409 and "serves the model 'provider/small'" in await other.text()
+            both = await client.post("/reef/scenarios", json={"name": "x", "model": "m", "artifact_id": "item"})
+            assert both.status == 400 and "artifact_id or from model" in await both.text()
+            # A scenario that names no model answers with the deployment's.
+            assert (await client.post("/reef/scenarios", json={"name": "plain"})).status == 201
+            assert (await (await client.get("/reef/scenarios/plain/settings")).json())["model"] is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_a_deployment_that_trains_weights_starts_each_scenario_from_its_backends_model(tmp_path) -> None:
+    live = LiveObjects(runtime=StubInferenceRuntime(), training_facts=StubFacts(StubTrainingComponent()))
+    dispatcher = Dispatcher(
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=live,
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
+    )
+    try:
+        # The stub backend trains only its own model.
+        with pytest.raises(ReefError, match=r"trains and serves weights of the model .* only"):
+            dispatcher.create_scenario("math", ModelStart("other-model"))
+        assert not dispatcher.has_scenario("math")
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_a_provider_deployment_without_a_model_creates_only_scenarios_that_name_one(tmp_path) -> None:
+    proxy = InferenceProxyRuntime(base_url="http://provider.example")
+    dispatcher = Dispatcher(
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=LiveObjects(runtime=proxy),
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+    )
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            # The provider would get the scenario's requests under no model name.
+            plain = await client.post("/reef/scenarios", json={"name": "plain"})
+            assert plain.status == 400 and "each scenario names its model" in await plain.text()
+            assert not dispatcher.has_scenario("plain")
+            created = await client.post("/reef/scenarios", json={"name": "support", "model": "provider/small"})
+            assert created.status == 201
+        assert proxy.endpoint_model_name("support", "provider/small") == "provider/small"
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+class ModelFacts(StubFacts):
+    """The facts of a stub backend that trains each scenario from the model that the scenario names."""
+
+    @property
+    def trains_scenario_models(self) -> bool:
+        return True
+
+    def model_start(self, model: str) -> DefaultStart:
+        return DefaultStart(inputs={**self.default_start_inputs, MODEL_INPUT: model})
+
+
+class ModelRuntime(StubInferenceRuntime):
+    """A stub runtime that serves each scenario with the model that the scenario names."""
+
+    @property
+    def serves_scenario_models(self) -> bool:
+        return True
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("runtime_serves_models", [False, True])
+def test_a_deployment_that_trains_each_scenarios_model_starts_a_scenario_from_the_model_that_it_names(
+    tmp_path, runtime_serves_models
+) -> None:
+    # Several scenarios train on one component, as on Slime, and the runtime serves each its own checkpoint.
+    runtime = (ModelRuntime if runtime_serves_models else StubInferenceRuntime)(shared_by_training_scenarios=True)
+    live = LiveObjects(runtime=runtime, training_facts=ModelFacts(StubTrainingComponent(shares_scenarios=True)))
+    dispatcher = Dispatcher(
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=live,
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
+    )
+    try:
+        if not runtime_serves_models:
+            # The backend trains the model, but the runtime cannot serve it.
+            with pytest.raises(ReefError, match=r"trains and serves weights of the model .* only"):
+                dispatcher.create_scenario("code", ModelStart("other-model"))
+            assert not dispatcher.has_scenario("code")
+            return
+        code, _ = dispatcher.create_scenario("code", ModelStart("other-model"))
+        # The deployment's own model, named or not, starts a scenario that names no model of its own.
+        math, _ = dispatcher.create_scenario("math", ModelStart("stub"))
+        physics, _ = dispatcher.create_scenario("physics")
+        assert (code.model, code.named_model) == ("other-model", "other-model")
+        assert [(scenario.model, scenario.named_model) for scenario in (math, physics)] == [("stub", None)] * 2
+    finally:
+        dispatcher.close()
 
 
 @pytest.mark.unit

@@ -195,13 +195,13 @@ Tasks run the Harbor task in local Docker by default. The run keeps the service'
 `DOCKER_CONFIG` (default `~/.docker`), because `HOME` points into the run. On macOS the run root is under
 `~/.reef/runs`. Elsewhere it is in the temp directory; if Docker's VM does not share it, set `TMPDIR` for the service.
 
-To run tasks in a remote Harbor environment, use the sandbox executor and pass the switch and the credentials into it.
-For E2B, in the deployment file (`serve.yaml`):
+To run tasks in a remote Harbor environment, run the harness in the host's sandbox and pass the switch and the
+credentials into it. For E2B, in the deployment file (`serve.yaml`):
 
 ```yaml
-harness:
-  executor: sandbox
-  sandbox:
+sandbox:
+  harness-runs:
+    provider: host
     egress_hosts: [api.e2b.dev]
     env_from: [REEF_TERMINUS_ENVIRONMENT, E2B_API_KEY]
 ```

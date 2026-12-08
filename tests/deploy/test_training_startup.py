@@ -30,7 +30,7 @@ from reef.deploy.inference import (
 )
 from reef.deploy.orchestrator import _Stack, resolve_deployment_config
 from reef.execution.listener import bind_listener
-from reef.train.slime_backend.launch import SlimeDeployment, global_batch_size, slime_arguments
+from reef.train.slime_backend.launch import SlimeDeployment, slime_arguments
 
 RECIPE = "recipes.sao.recipe:SAORecipe"
 CONTROL_TOKEN_ENV = "REEF_REMOTE_CONTROL_TOKEN"
@@ -40,8 +40,8 @@ INFERENCE_TOKEN_ENV = "REEF_REMOTE_INFERENCE_TOKEN"
 
 def training_config():
     return {
-        "inference": {"model-path": "/models/demo"},
-        "training": {"backend": "slime", "options": {"lr": 0.000001, "use-critic": True, "global-batch-size": 4}},
+        "inference": {},
+        "training": {"backend": "slime", "options": {"micro-batch-size": 1, "use-critic": True}},
     }
 
 
@@ -70,11 +70,9 @@ def clean_environment():
 
 def test_cli_and_yaml_share_native_option_parsing(tmp_path):
     overrides = {
-        "inference.model-path": "/models/demo",
         "training.backend": "slime",
-        "training.options.lr": "0.000002",
+        "training.options.micro-batch-size": "2",
         "training.options.use-critic": "true",
-        "training.options.global-batch-size": "4",
         "training.ray-namespace": "custom",
         "training.ready-timeout": "45",
     }
@@ -82,12 +80,7 @@ def test_cli_and_yaml_share_native_option_parsing(tmp_path):
     cli_config, _ = resolve_deployment_config(command_line_config({}), overrides, tmp_path / "cli")
     for config in (file_config, cli_config):
         reef = config["reef"]
-        assert reef["training_backend_options"] == {
-            "lr": "0.000002",
-            "use-critic": True,
-            "global-batch-size": "4",
-            "hf-checkpoint": "${reef.model_path}",
-        }
+        assert reef["training_backend_options"] == {"micro-batch-size": "2", "use-critic": True}
         assert reef["training_backend"] == "slime"
         assert reef["ray_namespace"] == "custom"
         assert config["execution"] == {"training": "ray"}
@@ -100,18 +93,35 @@ def test_cli_and_yaml_share_native_option_parsing(tmp_path):
         assert http["depends_on"] == [component["name"]]
         assert component["executor"] == http["executor"] == "uni"
         assert "inference_url" not in reef
-        assert reef["inference_remote"]["url"] == component["endpoint"]
+        assert reef["inference_remote"]["components"][0]["url"] == component["endpoint"]
         assert reef["inference_backend"] == "sglang"
+
+
+def test_a_slime_deployment_names_no_model_and_each_scenario_names_its_own(tmp_path):
+    modelless = {"training": {"backend": "slime", "options": {"micro-batch-size": 2}}}
+    config, _ = resolve_deployment_config(modelless, {}, tmp_path / "serve.yaml")
+    reef = config["reef"]
+    # No model on the deployment: Slime gets no --hf-checkpoint, and each job's driver gets its scenario's model.
+    assert reef.get("model_path") is None and reef["training_backend_options"] == {"micro-batch-size": 2}
+    argv = slime_argv(config)
+    assert not any(argument.startswith("--hf-checkpoint") or "${" in argument for argument in argv)
+    component, http = validate_processes(config, "test")
+    assert component["name"] == INFERENCE_COMPONENT_PROCESS and http["depends_on"] == [component["name"]]
+    # The Slime options name no model either: each scenario names it in its recipe file.
+    with pytest.raises(DeployConfigError, match=r"training\.options\.hf-checkpoint names a model: name each scenario"):
+        resolve_deployment_config(modelless, {"training.options.hf-checkpoint": "org/coder"}, tmp_path / "other.yaml")
 
 
 @pytest.mark.parametrize(
     "override,match",
     [
-        ({"inference.model-path": ""}, "must be non-empty"),
+        ({"reef.host": " "}, "must be non-empty"),
+        ({"inference.model-path": "/models/demo"}, "inference.model-path was removed: each scenario names its model"),
+        ({"inference.upstream-model": "demo"}, "inference.upstream-model was removed"),
         ({"training.backend": "unknown"}, "unknown training backend"),
         ({"training.ready-timeout": "0"}, "must be positive"),
         ({"training.timeout-s": "0"}, "must be positive"),
-        ({"training.options.hf-checkpoint": "different/model"}, "must match inference.model-path"),
+        ({"training.options.hf-checkpoint": "org/model"}, "training.options.hf-checkpoint names a model"),
         ({"training.colocate": "true"}, "unknown configuration flag --training.colocate"),
         ({"inference.upstream-url": "http://localhost:8000"}, "managed inference"),
         ({"inference.url": "http://localhost:8000"}, "inference.url is reserved"),
@@ -166,45 +176,21 @@ def test_invalid_training_inputs_fail_before_downloads_and_processes(tmp_path, m
     assert match in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("checkpoint", ["/models/demo", "${inference.model-path}"])
-def test_native_checkpoint_tracks_the_resolved_model_path(tmp_path, checkpoint):
-    raw = training_config()
-    raw["training"]["options"]["hf-checkpoint"] = checkpoint
-    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
-    config["reef"]["model_path"] = "/downloaded/snapshot"
-    assert (
-        interpolate_config(config, config["reef"]["training_backend_options"]["hf-checkpoint"])
-        == "/downloaded/snapshot"
-    )
-
-
-def test_matching_home_relative_model_and_checkpoint_are_accepted(tmp_path):
-    raw = training_config()
-    raw["inference"]["model-path"] = "~/models/demo"
-    raw["training"]["options"]["hf-checkpoint"] = "~/models/demo"
-    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
-    assert config["reef"]["training_backend_options"]["hf-checkpoint"] == "${reef.model_path}"
-
-
 def test_cli_only_training_resolves_public_config_references(tmp_path):
     config, _ = resolve_deployment_config(
         command_line_config({}),
         {
-            "inference.model-path": "/models/demo",
             "training.backend": "slime",
             "training.config.checkpoint_dir": "work/checkpoints",
-            "training.options.hf-checkpoint": "${inference.model-path}",
             "training.options.save": "${training.config.checkpoint_dir}/megatron",
-            "training.options.global-batch-size": "4",
         },
         tmp_path / "cli",
     )
     options = config["reef"]["training_backend_options"]
-    assert interpolate_config(config, options["hf-checkpoint"]) == "/models/demo"
     assert interpolate_config(config, options["save"]) == "work/checkpoints/megatron"
 
 
-def test_cli_only_training_downloads_once_and_transports_the_resolved_config(tmp_path, monkeypatch):
+def test_cli_only_training_downloads_no_model_and_transports_the_resolved_config(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     downloads, configs, paths = [], [], []
     from reef.config import loading as config_module
@@ -237,21 +223,18 @@ def test_cli_only_training_downloads_once_and_transports_the_resolved_config(tmp
         main(
             [
                 "serve",
-                "--inference.model-path",
-                "org/model",
                 "--training.backend",
                 "slime",
                 "--training.options.use-critic",
                 "true",
-                "--training.options.global-batch-size",
-                "4",
             ]
         )
     assert result.value.code == 0
-    assert downloads == ["org/model"]
+    # Each scenario names its model, which downloads where it loads.
+    assert downloads == []
     reef = configs[0]["reef"]
-    assert reef["model_path"] == "/downloaded/snapshot"
-    assert interpolate_config(configs[0], reef["training_backend_options"]["hf-checkpoint"]) == reef["model_path"]
+    assert reef.get("model_path") is None
+    assert reef["training_backend_options"] == {"use-critic": True}
     assert not paths[0].exists()
     assert not (tmp_path / "reef.yaml").exists()
 
@@ -297,7 +280,7 @@ from urllib.parse import urlsplit
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import yaml
 config = yaml.safe_load(Path(os.environ['REEF_CONFIG']).read_text())
-remote = urlsplit(config['reef']['inference_remote']['url'])
+remote = urlsplit(config['reef']['inference_remote']['components'][0]['url'])
 socket.create_connection((remote.hostname, remote.port), timeout=5).close()
 keys = ['RAY_ADDRESS', 'REEF_REMOTE_CONTROL_TOKEN', 'REEF_REMOTE_INFERENCE_TOKEN']
 Path('http.json').write_text(json.dumps({'reef': config['reef'], 'env': {key: os.environ.get(key) for key in keys}}))
@@ -384,12 +367,18 @@ def test_generated_processes_share_tokens_and_ray_cluster_and_clean_up(
 def test_local_inference_component_listens_on_loopback_and_records_its_address(tmp_path):
     config = {"reef": {}, "run_dir": str(tmp_path / "run")}
     settings = ServiceSettings(
-        port=8900, inference_backend="vllm", ray_address="10.0.0.1:6379", training_ready_timeout=77
+        port=8900,
+        inference_backend="vllm",
+        inference_num_gpus=2,
+        ray_address="10.0.0.1:6379",
+        training_ready_timeout=77,
     )
     service = local_inference_component(config, settings)
     port = int(service["command"][service["command"].index("--port") + 1])
     assert service["name"] == INFERENCE_COMPONENT_PROCESS
-    assert service["endpoint"] == config["reef"]["inference_remote"]["url"] == f"http://127.0.0.1:{port}"
+    assert (
+        service["endpoint"] == config["reef"]["inference_remote"]["components"][0]["url"] == f"http://127.0.0.1:{port}"
+    )
     assert port != settings.port
     assert service["command"][1:] == [
         "-m",
@@ -402,6 +391,8 @@ def test_local_inference_component_listens_on_loopback_and_records_its_address(t
         str(port),
         "--work-dir",
         str(tmp_path / "run" / INFERENCE_COMPONENT_PROCESS),
+        "--num-gpus",
+        "2",
         "--shared-filesystem",
         "--ray-address",
         "10.0.0.1:6379",
@@ -461,8 +452,8 @@ def test_free_loopback_port_is_outside_the_ephemeral_ports_and_skips_reserved_an
 @pytest.mark.parametrize(
     "change",
     [
-        {"inference": {"model-path": "/models/demo", "remote": {"url": "https://gpu-host.example"}}},
-        {"inference": {"model-path": "/models/demo", "backend": "none"}},
+        {"inference": {"remote": {"url": "https://gpu-host.example"}}},
+        {"inference": {"backend": "none"}},
     ],
     ids=["remote-component", "no-inference"],
 )
@@ -536,27 +527,14 @@ def test_slimes_own_engine_and_placement_options_reach_slime_unread(tmp_path):
     assert {"--colocate", "--offload-rollout", "--sglang-mem-fraction-static=0.5"} <= set(slime_argv(config))
 
 
-@pytest.mark.parametrize("batch_size", [None, 0, "0", "1.5", "two", True])
-def test_slime_deployment_refuses_a_global_batch_size_that_is_not_a_positive_integer(tmp_path, batch_size):
+@pytest.mark.parametrize("option", ["global-batch-size", "lr", "advantage_estimator"])
+def test_slime_deployment_refuses_a_training_hyperparameter(tmp_path, option):
     raw = training_config()
-    if batch_size is None:
-        raw["training"]["options"].pop("global-batch-size")
-    else:
-        raw["training"]["options"]["global-batch-size"] = batch_size
-    with pytest.raises(DeployConfigError, match=r"training\.options\.global-batch-size must be a positive integer"):
+    raw["training"]["options"][option] = "4"
+    with pytest.raises(
+        DeployConfigError, match=r"training\.options sets the training hyperparameters .*job-parameters"
+    ):
         resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
-
-
-def test_slime_runtime_config_carries_the_resolved_global_batch_size(tmp_path):
-    raw = training_config()
-    raw["training"]["config"] = {"global_batch_size": 8}
-    # Slime may derive the global batch size from --num-steps-per-rollout; Reef still reads the explicit value.
-    raw["training"]["options"].update(
-        {"global-batch-size": "${training.config.global_batch_size}", "num-steps-per-rollout": 1}
-    )
-    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
-    assert global_batch_size(slime_runtime_config(config)["settings"]["training_backend_options"]) == 8
-    assert "--global-batch-size=8" in slime_argv(config)
 
 
 def test_inference_capacity_defaults_to_one_tensor_parallel_engine(tmp_path):
@@ -565,23 +543,12 @@ def test_inference_capacity_defaults_to_one_tensor_parallel_engine(tmp_path):
     assert (serving_config(config)["num_gpus"], serving_config(config)["tensor_parallel_size"]) == (4, 4)
 
 
-def test_slime_arguments_expand_the_model_path_reference(tmp_path):
-    # The deploy layer binds hf-checkpoint to ``${reef.model_path}`` so the model
-    # resolves once; Slime must receive the resolved path, not the reference.
-    config, _ = resolve_deployment_config(training_config(), None, tmp_path / "serve.yaml")
-
-    assert config["reef"]["training_backend_options"]["hf-checkpoint"] == "${reef.model_path}"
-    argv = slime_argv(config)
-    assert f"--hf-checkpoint={config['reef']['model_path']}" in argv
-    assert not any("${" in argument for argument in argv)
-
-
 def test_vllm_serving_engines_get_their_options_and_slime_gets_no_engine_flags(tmp_path):
     overrides = {"inference.backend": "vllm", "inference.options.max-model-len": "4096"}
     config, _ = resolve_deployment_config(training_config(), overrides, tmp_path / "serve.yaml")
     reef = config["reef"]
     assert reef["inference_backend"] == "vllm"
-    assert reef["inference_options"] == {"max-model-len": "4096"}
+    assert reef["inference_profiles"]["default"]["options"] == {"max-model-len": "4096"}
     component = config["processes"][0]
     assert component["command"][component["command"].index("--engine") + 1] == "vllm"
     argv = slime_argv(config)
@@ -593,7 +560,6 @@ def test_vllm_serving_engines_get_their_options_and_slime_gets_no_engine_flags(t
 
 def test_a_deployment_without_an_inference_engine_trains_on_every_gpu(tmp_path):
     overrides = {
-        "inference.model-path": "/models/demo",
         "inference.backend": "none",
         "training.options.actor-num-gpus-per-node": "8",
         "training.options.save-interval": "42",
@@ -618,11 +584,11 @@ def test_slime_serves_on_a_remote_inference_component(tmp_path):
     raw = training_config()
     raw["inference"]["remote"] = {"url": "https://gpu-host.example"}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
-    # Megatron loads the model here; the component loads it as the file names it.
+    # Megatron loads each scenario's model here; the component loads it as the scenario names it.
     assert local_model_required(config)
-    assert config["reef"]["inference_remote"]["model_path"] == "/models/demo"
+    assert "model_path" not in config["reef"]["inference_remote"]
     serving = serving_config(config)
-    assert serving["remote"]["url"] == "https://gpu-host.example"
+    assert serving["remote"]["components"][0]["url"] == "https://gpu-host.example"
     assert serving["remote"]["inference_token_env"] == INFERENCE_TOKEN_ENV
     assert (serving["engine"], serving["num_gpus"]) == ("sglang", 1)
     lora = training_config()

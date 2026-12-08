@@ -19,7 +19,7 @@ from reef.core.job_data import JobOutcome, Sample, TrajectorySample
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
-from reef.samples.sets import RecordSet, RecordSetUnit, SingleRecordSet, SingleSetUnit
+from reef.samples.sets import RecordSet, RecordSetUnit, SingleSetUnit
 
 
 class SampleStatus(Enum):
@@ -61,8 +61,9 @@ class SampleResult:
 class Samples(ABC, Plugin):
     """What a recipe writes to turn records into samples: the samples of one record set.
 
-    A recipe subclasses one of Reef's bases and implements its hook: ``ReportSamples.make_sample`` for a report,
-    ``JudgedSamples.make_sample`` for a judged record, or ``make_samples`` for a set of another base. Each base names
+    A recipe subclasses one of Reef's bases and implements its hook: ``ReportSamples.make_sample`` for a report, the
+    hooks of ``TrajectorySamples`` for a run without a report (its end condition, an optional judge, its sample), or
+    ``make_samples`` for a set of another base. Each base names
     the stage that forms its record sets (``make_stage``); a recipe does not write a stage. ``make_samples`` runs on
     the trainer thread and must not block on network or model calls. Raise on a broken training contract.
 
@@ -313,24 +314,3 @@ class NoStage(SampleStage):
 
     def push(self, record: AgentRecord) -> None:
         return
-
-
-class InferenceRecordSamples(Samples, ABC):
-    """Make the samples of each inference record by itself (``InferenceRecordStage``).
-
-    A subclass implements ``make_samples`` for a ``SingleRecordSet`` of one inference record.
-    """
-
-    def make_stage(self, context: PipelineContext) -> SampleStage:
-        return InferenceRecordStage(self)
-
-
-class InferenceRecordStage(SampleStage):
-    """Form each inference record as one set, in arrival order, and end every other record untouched."""
-
-    def push(self, record: AgentRecord) -> None:
-        # A record that is not an inference ends at once.
-        if record.request_type is not RequestType.INFERENCE:
-            self.terminal.add(record.agent_record_id)
-            return
-        self.form(SingleRecordSet(set_id=record.agent_record_id, record=record))

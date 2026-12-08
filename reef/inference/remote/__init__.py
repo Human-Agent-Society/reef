@@ -1,9 +1,10 @@
 """Inference engines on another host, controlled and served over HTTP.
 
-``python -m reef.inference.remote`` runs on the GPU host. It starts the engines
-that the control plane asks for, then serves their control operations and their
-inference requests over HTTP. On the control plane, an ``inference.remote``
-section runs the engines that ``inference.backend`` names on the component,
+``python -m reef.inference.remote`` runs on the GPU host. It starts the engine
+groups that the control plane asks for, each on its own GPUs, then serves their
+control operations and their inference requests over HTTP, each group under its
+own URL. On the control plane, an ``inference.remote`` section runs the engines
+that ``inference.backend`` names in the component's default engine group,
 through :class:`~reef.inference.remote.service.RemoteInferenceService`.
 The control plane uploads each published snapshot's weight files to the
 component. No tensor transport crosses the network boundary.

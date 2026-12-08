@@ -27,6 +27,7 @@ from reef.core.plugins import PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import Report
 from reef.core.training_request import TrainingRequest
+from reef.core.trajectory.index import RecordLink
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
 from reef.samples.context import PipelineContext, RecordReader
@@ -160,6 +161,17 @@ class TrainerRecords(RecordReader):
         if not others:
             return found
         return {**found, **used_records_named(self.samples.data, self.samples.owner, scenario, others)}
+
+    def links(self, records: Sequence[AgentRecord]) -> dict[str, RecordLink]:
+        """The store's link of each record of ``records``, by record ID: a record of the scenario from its record
+        store (``RecordStore.links``), else a record item of another scenario that the scenario uses from the data
+        store, whose item ID is its record ID, as is its parent's (``DataStore.record_links``)."""
+        record_ids = [record.agent_record_id for record in records]
+        links = self.records.links(self.samples.scenario, record_ids)
+        others = [record_id for record_id in record_ids if record_id not in links]
+        if others:
+            links.update(self.samples.data.record_links(self.samples.owner, others))
+        return links
 
 
 class Trainer:
@@ -536,8 +548,9 @@ class Trainer:
                 "evicted_body_bytes": loss.body_bytes,
             }
 
-    def push_retained(self, item: AgentRecord) -> None:
-        """Consumption state is independent of record visibility in storage."""
+    def push_retained(self, item: AgentRecord, link: RecordLink | None = None) -> None:
+        """Push ``item`` into the pipeline, with ``link``, its store's link (``RecordReader.links``), unless the trainer
+        consumed it. Consumption state is independent of record visibility in storage."""
         if item.agent_record_id in self.consumed_record_ids:
             return
         if item.request_type is RequestType.REPORT:
@@ -565,8 +578,9 @@ class Trainer:
         if reader is None:
             self._pipeline.push(item)
         else:
-            # The record comes from the trainer's stores, so a stage can read it again (``RecordReader.gives``).
-            with reader.giving(item):
+            # The record comes from the trainer's stores, so a stage can read it again (``RecordReader.gives``), and
+            # it comes with the link that the store made for it.
+            with reader.giving(item, link):
                 self._pipeline.push(item)
 
     def produce_samples(
@@ -664,14 +678,22 @@ class Trainer:
             )
             if not items:
                 return first
+            links = self.page_links([item for _, item in items])
             for sequence, item in items:
                 self._pipeline.note_read(item.agent_record_id)
-                self.push_retained(item)
+                self.push_retained(item, links.get(item.agent_record_id))
                 self._data_offset += 1
                 self._data_sequence = sequence
                 first = sequence if first is None else first
             if page_read is not None:
                 page_read()
+
+    def page_links(self, records: Sequence[AgentRecord]) -> dict[str, RecordLink]:
+        """The store's links of the inference records of one page that the trainer reads, read together; none without
+        a record reader."""
+        reader = self._pipeline.context.records
+        inferences = [record for record in records if record.request_type is RequestType.INFERENCE]
+        return {} if reader is None or not inferences else reader.links(inferences)
 
     def used_record(self, record_id: str) -> AgentRecord | None:
         """The record item of another scenario that this scenario uses, read as its record, or None."""
@@ -691,9 +713,10 @@ class Trainer:
                 limit=self._DATA_READ_BATCH_SIZE,
             )
             self._used_sequence = cursor
+            links = self.page_links(records)
             for item in records:
                 self._pipeline.note_read(item.agent_record_id)
-                self.push_retained(item)
+                self.push_retained(item, links.get(item.agent_record_id))
                 self._used_read += 1
             if not records:
                 return

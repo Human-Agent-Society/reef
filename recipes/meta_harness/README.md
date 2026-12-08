@@ -67,7 +67,7 @@ The [settings reference](../../docs/reference/configuration-settings.rst#harness
 `recipe.config.evolution` keys.
 
 Recipe file ([`recipe.yaml`](examples/terminal_bench/recipe.yaml),
-[mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+[mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.config.evolution.method.config`: the fields of `MetaHarnessSettings` in [`algorithm.py`](algorithm.py):
   `mode`, `model`, `components`, `max_files`, `max_runs` and `run_chars`.
@@ -79,7 +79,7 @@ Deployment file ([`serve.yaml`](examples/terminal_bench/serve.yaml),
 
 - `harness.models.proposer`: the proposer. The method refuses the served model, and the recipe refuses a deployment
   that does not declare the proposer.
-- `harness.adapter: terminus` and `harness.executor: sandbox`: evolve Terminus 2 code, with `components: [extension]`
+- `harness.adapter: terminus` and `sandbox.harness-runs.provider: host`: evolve Terminus 2 code, with `components: [extension]`
   in the recipe file, as the example does.
 
 ## Results

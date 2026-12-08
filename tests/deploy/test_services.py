@@ -47,6 +47,7 @@ from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.scenario_files import artifact_directory
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import (
     LiveObjects,
@@ -68,8 +69,7 @@ from reef.deploy.cli import build_serve_parser
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
-from reef.inference.serving import AdapterServingRuntime
-from reef.recipe.errors import RecipeConfigError
+from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.samples.service import RECORD_SELECTION_KIND, SAMPLES_QUEUE, SamplesWorker, Selection, request_selection
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.scenario.store import ScenarioSettings
@@ -474,10 +474,7 @@ SAO_RECIPE = {"implementation": "recipes.sao.recipe:SAORecipe", "jobs": {"job-sa
 def weight_settings(tmp_path: Path, training: dict, inference: dict | None = None) -> ServiceSettings:
     """The settings of a deployment that trains weights on the ``training`` section's backend, with its stores
     under ``tmp_path``."""
-    raw = {
-        "inference": {"model-path": "/models/test", **(inference or {})},
-        "training": training,
-    }
+    raw = {"inference": inference or {}, "training": training}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     stores = settings(tmp_path)
     return replace(
@@ -550,8 +547,9 @@ def test_the_inference_service_serves_an_activated_artifact_without_a_training_c
     runtimes: list[StubInferenceRuntime] = []
     build_runtime = LocalServingFactory.__call__
 
-    def keep_runtime(factory, *arguments):
-        runtimes.append(build_runtime(factory, *arguments))
+    def keep_runtime(factory, config, model_path, recipe_config, environ):
+        # The deployment names no model, and the stub runtime serves one: the model of the facts' default start.
+        runtimes.append(build_runtime(factory, config, model_path or "stub", recipe_config, environ))
         return runtimes[-1]
 
     monkeypatch.setattr(LocalServingFactory, "__call__", keep_runtime)
@@ -594,12 +592,7 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
     built: list[object] = []
     monkeypatch.setattr(TinkerComponentFactory, "__call__", lambda *arguments: built.append(arguments))
     training = {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state"), "lora-rank": 16}}
-    inference = {
-        "model-path": "Qwen/Qwen3-8B",
-        "backend": "sglang",
-        "num-gpus": 2,
-        "remote": {"url": "https://gpu.example"},
-    }
+    inference = {"backend": "sglang", "num-gpus": 2, "remote": {"url": "https://gpu.example"}}
     deployment = weight_settings(tmp_path, training, inference)
     live = assembly.deployment_objects(deployment, {}, runs_training=False)
     try:
@@ -611,7 +604,7 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
         assert built == [] and live.training_component is None
         assert isinstance(live.training_facts, TinkerFacts)
         # Tinker's snapshots hold no weight files, so the engines load what the deployment's weights plugin fetches.
-        assert isinstance(live.runtime, AdapterServingRuntime)
+        assert isinstance(live.runtime, AdapterGroupsRuntime)
         weights = scenario_components(live).components["weights"]
         assert weights.loaded and isinstance(weights.layout, TrainingArtifactLayout)
         assert not weights.layout.resolves_references
@@ -740,7 +733,6 @@ def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monke
         monkeypatch.delenv(key)
     overrides = {
         "inference.upstream-url": "http://127.0.0.1:9",
-        "inference.upstream-model": "demo",
         "reef.host": "127.0.0.1",
         "reef.port": "0",
     }

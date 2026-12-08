@@ -6,8 +6,8 @@ from dataclasses import KW_ONLY, dataclass
 
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
-from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.stages import PipelineSpec
+from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.stages import PipelineSpec
 
 
 @dataclass(frozen=True)

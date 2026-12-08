@@ -25,7 +25,6 @@ harness:
 inference:
   upstream-url: http://127.0.0.1:8000
   upstream-api-key: ${REEF_UPSTREAM_API_KEY}
-  upstream-model: qwen3-8b
 
 storage:
   agent-record-dir: .reef/reasoning-bank/agent-record

@@ -2,7 +2,7 @@ Write an algorithm
 ==================
 
 An algorithm is the part of a recipe that trains each job
-(`Recipe classes <../reference/recipe-classes.rst#algorithm>`__): it decides what the job trains, and gives the loss
+(`Recipe classes <../user-guide/recipes/recipe-classes.rst#algorithm>`__): it decides what the job trains, and gives the loss
 of each optimizer step. This page shows the smallest algorithm and its test, then each member of the base classes.
 
 - **You will:** write an algorithm class, name it in a recipe, and test it without a GPU.
@@ -29,9 +29,9 @@ importance-sampling loss that Reef has, and writes only ``prepare_job``
 
    import pytest
 
+   from reef.control.recipe import WeightTrainingRecipe
    from reef.core.job_data import JobData, trajectories
    from reef.core.trajectory.atif import trajectory_reward
-   from reef.recipe import WeightTrainingRecipe
    from reef.samples import ReportSamples
    from reef.testing import OfflinePipeline
    from reef.train.objectives import TrainingSignal
@@ -102,7 +102,7 @@ blocks in one module, such as ``tests/recipes/<name>/test_algorithm.py``:
 
 In a recipe package, the classes go in ``recipes/<name>/``, the test imports them, and the recipe file of your
 example names them (``recipes/<name>/examples/``). The recipe file's keys are in `The recipe file
-<../reference/configuration-recipe.rst#the-recipe-section>`__.
+<../user-guide/recipes/recipe-file.rst#the-recipe-section>`__.
 
 Compute a group statistic, such as an advantage relative to the group's mean, in ``prepare_job``. It gets the
 whole job, so the result does not depend on how the backend cuts the job into steps.
@@ -279,7 +279,7 @@ are in three layers. Most algorithms write only the first:
    * - Data shaping
      - ``allows_slime_advantage_computation``
      - Whether the job keeps Slime's own advantage pass. The default is ``False``: Reef gives the advantages, and
-       refuses a deployment without ``training.options.disable-compute-advantages-and-returns``. Set it to ``True``
+       refuses a job without ``disable-compute-advantages-and-returns`` in its ``options``. Set it to ``True``
        for an algorithm with ``token_advantages``.
    * - Data shaping
      - ``advantages``, ``shape_sample_row``, ``build_rollout_data``, ``rollout_data_keys``,
@@ -384,7 +384,7 @@ Rules
 - On Slime, name the algorithm's own flags ``--<name>-<option>``. Set each flag in one file only: the recipe file
   (``recipe.algorithm``) or the deployment file (``training.options``). The training service refuses a job whose
   ``algorithm_options`` set a flag that ``training.options`` also sets.
-- A ``loss-type`` in ``training.options`` must agree with the algorithm's ``loss_type``, or the training service
+- A ``loss-type`` in the job's ``options`` must agree with the algorithm's ``loss_type``, or the training service
   refuses the algorithm's jobs.
 - The jobs of one deployment can name different algorithms, one for each scenario's recipe. On Slime, each job's
   driver starts the workers with the job's algorithm and ``algorithm_options``. The training service refuses a job

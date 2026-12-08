@@ -55,9 +55,9 @@ limits with `training.ready-timeout` and `reef.ready-timeout` in `serve.yaml`. O
 Hugging Face weights directly and writes the Megatron checkpoint that later starts load.
 
 Nothing has to be exported. The service URL, token, scenario, rollout count, and generation window are constants in
-`harness/agent.py`, and match `serve.yaml`. The task list is `TASKS` in `run.py`.
+`harness/agent.py`, and match `serve.yaml` and `recipe.yaml`. The task list is `TASKS` in `run.py`.
 
-> **Note:** `serve.yaml` trains with a batch of one rollout. This is a smoke test of the loop, not the paper's
+> **Note:** `recipe.yaml` trains with a batch of one rollout. This is a smoke test of the loop, not the paper's
 > setup. Read [Batch size is not group size](#batch-size-is-not-group-size) before you read its numbers.
 
 ### The GPUs
@@ -77,13 +77,19 @@ on exit.
 
 ### Change the settings
 
-`training.options` in `serve.yaml` holds the model and Slime settings. `recipe.algorithm` in `recipe.yaml` holds the
-SAO options. Command-line overrides use the same paths, for example `--training.options.lr 0.000002`.
+`training.options` in `serve.yaml` holds the model, GPU and parallelism settings of Slime. In `recipe.yaml`,
+`recipe.config.job-parameters.options` holds Slime's training hyperparameters, such as `lr` and `global-batch-size`.
+`recipe.algorithm` in `recipe.yaml` holds the SAO options.
 
-For a larger model, change `inference.model-path`, the GPU counts and parallelism flags, and `--seq-length` and
-`--rollout-max-response-len` in `serve.yaml`. The objective flags are the paper's values for reasoning tasks and do
-not change with model size. `training.config.global_batch_size` sets both the batch size and Slime's
-`--global-batch-size`. Each rollout sample is its own data-parallel unit.
+Command-line overrides of `reef serve` use the paths of `serve.yaml`, for example
+`--training.options.seq-length 8192`. They do not change a training hyperparameter: `reef serve` refuses it in
+`training.options`. To change one, such as `lr`, edit `recipe.yaml`.
+
+For a larger model, change `model` and `rollout-max-response-len` in `recipe.yaml`, and the GPU counts, the
+parallelism flags and `--seq-length` in `serve.yaml`. The objective flags are the paper's values for
+reasoning tasks and do not change with model size. `global-batch-size` in `recipe.yaml` is the batch size. Set
+`rollout-batch-size` and `recipe.jobs.job-samples` to the same value. Each rollout sample is its own data-parallel
+unit.
 
 ### Read the versions and the metrics
 
@@ -139,8 +145,8 @@ self._client.report(SCENARIO, {"score": score, "references": [agent_record_id]},
 1. Send inference through a scenario-scoped Reef endpoint (`inference_with_record`). Keep the returned
    `agent_record_id` as the receipt of the generation.
 2. After the local grader computes the reward, report it against that exact receipt. The dispatcher collects the
-   global batch size of reports into one training step. The smoke config sets
-   `training.config.global_batch_size: 1`, so each report is one step.
+   global batch size of reports into one training step. The smoke recipe file sets
+   `global-batch-size: 1`, so each report is one step.
 
 A third part runs after the trial. Harbor writes `result.json` when the verifier finishes. A watcher thread then
 posts the verifier's reward as one more report, which references all six receipts (`harness/report.py`). The report
@@ -181,8 +187,8 @@ the loop.
 The integration reproduces:
 
 - single-rollout sampling: one rollout per prompt, with no comparison group and no barrier on the slowest sample, and
-  the global batch size of such rollouts per optimizer step (the paper uses 128; this smoke config sets
-  `global_batch_size: 1`, see below);
+  the global batch size of such rollouts per optimizer step (the paper uses 128; this smoke recipe file sets
+  `global-batch-size: 1`, see below);
 - a value model that shares the actor's GPUs and two critic steps per actor step
   (`--critic-steps-per-actor=2`), trained at the paper's value learning rate of `5e-6` (`--critic-lr=5e-6`) with the
   paper's 10-step value warmup (`--num-critic-only-steps=10`: the first ten optimizer steps fit the zero-initialized
@@ -202,7 +208,7 @@ The integration reproduces:
 The paper trains with "a batch size of 128, a group size of 1" (§4.1): one rollout per prompt, 128 prompts per
 optimizer step. "Single rollout" is a statement about the group, not about the step.
 
-`run.py` and `serve.yaml` set `global_batch_size: 1`, which is a different estimator: each optimizer step is one
+`recipe.yaml` sets `global-batch-size: 1`, which is a different estimator: each optimizer step is one
 REINFORCE sample with a critic baseline. It is the smallest instance of the paper's loop and a good smoke test. But
 it is not the paper's setup:
 
@@ -225,8 +231,8 @@ batch shape, and list their remaining differences.
 completion with the verifier's rule and reports it against its receipt. Held-out problem indices are never served.
 `evaluate.py` then scores the base and the trained weights on them, with fresh samples.
 
-- `serve-30b.yaml` takes the size of an optimizer step from `SAO_BATCH` (`training.config.global_batch_size`, the
-  driver's `--global-batch-size`). `recipe-30b.yaml` takes the size of a job from it.
+- `recipe-30b.yaml` takes the size of an optimizer step (`global-batch-size`) and the size of a job
+  (`job-samples`) from `SAO_BATCH`.
 - `serve-30b.yaml` needs two 8-GPU nodes in one Ray cluster. Set `RAY_ADDRESS` to that cluster's head.
 - The host-side scripts need `aiohttp`, `datasets` and `matplotlib`. Install them with `pip install -e ".[stream]"`
   from this directory.
@@ -460,10 +466,11 @@ harness/              agent harness (imports reef_client, not reef)
   agent.py              HarborAgent: six scored rollouts per problem, one report each
   grader.py             \boxed{} extraction and the strict equivalence rule, shared with stream.py and evaluate.py
   report.py             posts Harbor's verifier reward against the trial's receipts
-serve.yaml            smoke stack config (batch 1): Reef + Ray + Slime/Megatron + SGLang, critic on the actor GPU
+serve.yaml            smoke stack config: Reef + Ray + Slime/Megatron + SGLang, critic on the actor GPU
 serve-30b.yaml        Qwen3-30B-A3B-Thinking-2507 on two 8-GPU nodes (one trains, one serves), fed by stream.py
 serve-30b-multi.yaml  the same model with data-parallel training nodes and separate serving engines, batch 128
-recipe*.yaml          the SAO recipe of each stack config, which run.sh mounts on the drivers' scenario, sao-smoke
+recipe*.yaml          the SAO recipe and Slime's training hyperparameters of each stack config (recipe.yaml: batch 1),
+                      which run.sh mounts on the drivers' scenario, sao-smoke
 run.py                the loop, written out: solve, verify, report, task by task
 run.sh                starts the Reef training stack, then runs run.py or SAO_DRIVER
 stream.py             the paper-shaped streaming driver: one rollout per prompt, many prompts in flight

@@ -24,10 +24,12 @@ from reef.execution.workers import SERVICE_NAMES
 
 _DESCRIPTION = """reef serve — connect an external provider or start a configured stack.
 
-With no selected config, --inference.upstream-url and --inference.upstream-model start Reef's
+With no selected config, --inference.upstream-url (or --provider) starts Reef's
 record-only recipe on 127.0.0.1:8900. No YAML is required.
-Alternatively, --inference.model-path starts managed SGLang inference and Reef;
+Alternatively, --inference.backend sglang starts Reef with a local SGLang engine,
+which starts with the model of the first scenario that serves;
 --inference.tensor-parallel-size selects the visible GPU count (default: 1).
+Each scenario names its model when it is created.
 Config files are selected explicitly with -c; REEF_CONFIG and ./reef.yaml
 are not discovered by the launcher.
 
@@ -47,9 +49,9 @@ Config overrides:
   to inspect their definitions. Unknown fields and flags are errors.
 
   Examples:
-    reef serve --inference.model-path Qwen/Qwen2.5-1.5B-Instruct
-    reef serve --inference.upstream-url http://localhost:8000 --inference.upstream-model my-model
-    reef serve -c stack.yaml --inference.model-path Qwen/Qwen2.5-1.5B-Instruct
+    reef serve --provider openai
+    reef serve --inference.backend sglang
+    reef serve --inference.upstream-url http://localhost:8000
     reef serve -c path/to/local-sglang.yaml --reef.port 9000
     reef serve -c stack.yaml --training.options.save /tmp/ckpt
 """
@@ -240,6 +242,14 @@ def _apply_overrides(
     return config
 
 
+#: ``reef serve --provider``: the upstream URL and the key that each known provider stands for. A key of None comes
+#: from ``REEF_UPSTREAM_API_KEY`` and is required; ollama ignores its key, so any word will do.
+PROVIDERS: dict[str, tuple[str, str | None]] = {
+    "ollama": ("http://127.0.0.1:11434", "ollama"),
+    "openai": ("https://api.openai.com", None),
+}
+
+
 def build_serve_parser(
     *, service_arguments: bool = True, config: Mapping[str, Any] | None = None
 ) -> argparse.ArgumentParser:
@@ -254,11 +264,16 @@ def build_serve_parser(
         for argument in deployment_config_arguments():
             argument.add_to(parser)
     parser.add_argument(
-        "--model",
+        "--provider",
         default=None,
-        metavar="[PROVIDER/]MODEL",
-        help="The upstream model; a known provider prefix (ollama, openai) fills the URL and the key.",
+        choices=sorted(PROVIDERS),
+        help=(
+            "A known provider: fills inference.upstream-url and its key (openai reads REEF_UPSTREAM_API_KEY). Each "
+            "scenario names its model."
+        ),
     )
+    # Removed (RFC #1972): each scenario names its model. Kept only to explain the removal.
+    parser.add_argument("--model", default=None, help=argparse.SUPPRESS)
     parser.add_argument(
         "--service",
         default=None,

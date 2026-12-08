@@ -7,12 +7,16 @@ All records use the same storage and training. Retention removes the oldest reco
 (`Record retention <../user-guide/production.rst#record-retention>`__). Each operation, such as a training commit or a
 selection change, adds one row to the operation history.
 
-``POST /reef/report``
----------------------
+Report feedback
+---------------
+
+.. container:: endpoint
+
+   ``POST /reef/report``
+
+   **Served by:** `control <services.rst#control>`__
 
 Stores a report about earlier inference records.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** header ``x-reef-scenario``; JSON body, every key optional. Reef drops other keys.
 
@@ -34,7 +38,7 @@ Stores a report about earlier inference records.
    ``metadata`` : object
        Data for the recipe, such as ``task`` or ``harbor.task_name`` of a Harbor task.
 
-The recipe's `report type <recipe-classes.rst#report>`__ checks ``score`` and its
+The recipe's `report type <../user-guide/recipes/recipe-classes.rst#report>`__ checks ``score`` and its
 ``metadata`` fields. ``report_schema`` of `GET .../contract
 <http-api-scenarios.rst#get-reef-scenarios-scenario-contract>`__ is the JSON Schema of the bodies that it takes.
 
@@ -42,31 +46,42 @@ The recipe's `report type <recipe-classes.rst#report>`__ checks ``score`` and it
 
 **Errors:** Reef stores nothing.
 
-- 400: a field that the schema or the report type refuses, ``metadata.training.eligible``, a repeated reference, a
-  reference that is not a stored inference of this scenario, or a reference to a call inside another referenced
-  trajectory.
-- 404: an unknown scenario when ``reef.allow-implicit-scenario-creation`` is false; else the report creates it.
-- 409: a known ``agent_record_id`` with other content.
+.. container:: errors
+
+   400
+       A field that the schema or the report type refuses, ``metadata.training.eligible``, a repeated reference, a
+       reference that is not a stored inference of this scenario, or a reference to a call inside another referenced
+       trajectory.
+   404
+       An unknown scenario when ``reef.allow-implicit-scenario-creation`` is false; else the report creates it.
+   409
+       A known ``agent_record_id`` with other content.
 
 **Example:**
 
-.. code:: bash
+.. container:: example
 
-   curl -sS http://127.0.0.1:8900/reef/report \
-     -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: hello-reef" \
-     -H "Content-Type: application/json" \
-     -d '{"agent_record_id": "myharness:run42:trial7", "score": 1.0, "references": ["abc123"]}'
+   .. code:: bash
 
-.. code:: json
+      curl -sS http://127.0.0.1:8900/reef/report \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: hello-reef" \
+        -H "Content-Type: application/json" \
+        -d '{"agent_record_id": "myharness:run42:trial7", "score": 1.0, "references": ["abc123"]}'
 
-   {"agent_record_id": "myharness:run42:trial7", "scenario": "hello-reef", "request_type": "report"}
+   .. code:: json
 
-``POST /reef/records``
-----------------------
+      {"agent_record_id": "myharness:run42:trial7", "scenario": "hello-reef", "request_type": "report"}
+
+Store a record
+--------------
+
+.. container:: endpoint
+
+   ``POST /reef/records``
+
+   **Served by:** `control <services.rst#control>`__
 
 Stores an inference exchange or a report without a model call.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** header ``x-reef-scenario`` (and ``x-reef-tag-*``); JSON body with exactly these keys:
 
@@ -90,16 +105,25 @@ Training renders an imported exchange with the model's chat template. ATIF traje
 
 **Errors:**
 
-- 400: another key, an invalid report, or an image when the deployment trains weights.
-- 404: as for a report.
-- 409: a known ID with other content.
+.. container:: errors
 
-``POST /reef/records/batch``
-----------------------------
+   400
+       Another key, an invalid report, or an image when the deployment trains weights.
+   404
+       As for a report.
+   409
+       A known ID with other content.
+
+Store records in a batch
+------------------------
+
+.. container:: endpoint
+
+   ``POST /reef/records/batch``
+
+   **Served by:** `control <services.rst#control>`__
 
 Stores 1 to 1000 records, all or none.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** the headers of ``POST /reef/records``; JSON body ``{"records": [...]}`` of ``POST /reef/records``
 bodies. A report can reference an inference earlier in the batch.
@@ -108,18 +132,26 @@ bodies. A report can reference an inference earlier in the batch.
 
 **Errors:**
 
-- 400, 409: as for ``POST /reef/records``, also for one ID twice with other content.
-- 501: a record store that cannot append a batch at once.
+.. container:: errors
+
+   400, 409
+       As for ``POST /reef/records``, also for one ID twice with other content.
+   501
+       A record store that cannot append a batch at once.
 
 ``reef-client import records.jsonl --url <url> --scenario <name>`` uploads a JSON Lines file in batches and resumes
 from its progress file. Keep the file unchanged between runs.
 
-``GET /reef/scenarios/{scenario}/records``
-------------------------------------------
+List records
+------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/records``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 Lists the retained records, oldest first, without payloads.
-
-**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 **Request:** query ``after_sequence`` (default 0), ``limit`` (1 to 100, default 50) and ``request_type``
 (``inference`` or ``report``).
@@ -128,12 +160,16 @@ Lists the retained records, oldest first, without payloads.
 ``{sequence, agent_record_id, request_type, created_at, references, artifact_id, score}``; ``artifact_id`` is the
 artifact that answered, or null.
 
-``GET /reef/scenarios/{scenario}/records/{record_id}``
-------------------------------------------------------
+Read a record
+-------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/records/{record_id}``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 Reads one record with its ``payload``. A read does not change retention.
-
-**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 **Request:** no body.
 
@@ -141,14 +177,21 @@ Reads one record with its ``payload``. A read does not change retention.
 
 **Errors:**
 
-- 404: a body that expired or was not kept, with JSON ``{"error": "..."}``.
+.. container:: errors
 
-``GET /reef/scenarios/{scenario}/operations``
----------------------------------------------
+   404
+       A body that expired or was not kept, with JSON ``{"error": "..."}``.
+
+List operations
+---------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/operations``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 Lists the operation history, oldest first. Rows stay after their records expire.
-
-**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 **Request:** query ``after_commit_number`` (default 0), ``limit`` (1 to 100, default 50) and ``record_id``: rows
 whose ``consumed_ids`` hold it, repeated for up to 100 IDs of 1 to 256 characters.
@@ -175,12 +218,16 @@ whose ``consumed_ids`` hold it, repeated for up to 100 IDs of 1 to 256 character
 A store without a durable commit log returns no rows. A consumed record was used by a job; its artifact may not
 serve.
 
-``GET /reef/scenarios/{scenario}/commits``
-------------------------------------------
+List commits (older name)
+-------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/commits``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 The older name of ``GET .../operations``, with the list under ``commits``.
-
-**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 **Request:** as for operations.
 

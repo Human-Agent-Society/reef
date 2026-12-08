@@ -50,7 +50,7 @@ options of the method:
 
          reef serve -c recipes/reasoning_bank/examples/serve.yaml
 
-   #. `Mount <../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__ the recipe file on the
+   #. `Mount <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ the recipe file on the
       scenario of the clients, here ``reasoning-bank``:
 
       .. code:: bash
@@ -152,19 +152,19 @@ clients that report a score for each run (`Configuration <../../recipes/reasonin
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 **Class:** ``RunSamples`` (`samples.py <../../recipes/reasoning_bank/samples.py>`__), written by ReasoningBank.
-**Implements:** ``make_samples(record_set)``
-(`definition <../developer-guide/write-a-recipe.rst#the-samples>`__).
+**Implements:** ``trajectory_sample(record_set)``
+(`definition <recipes/recipe-classes.rst#samples-without-a-report>`__).
 
 Each model call of a run holds the transcript before it. So the call that ends with a final reply holds the whole
-run. The class reads model calls, not reports (its base class is ``InferenceSamples``), and Reef calls
-``make_samples`` once for each stored call:
+run. The class reads model calls, not reports (its base class is ``InferenceSamples``, a ``TrajectorySamples`` whose
+every call is its own run), and Reef calls ``trajectory_sample`` once for each stored call:
 
 .. code:: python
 
-   sample = make_trajectory((record_set.record,))
+   sample = make_trajectory(record_set.calls[-1:])
    if prompt_of(sample) is None or not reply_of(sample):
-       return SampleResult.skipped()
-   return SampleResult.ready((sample,))
+       return None
+   return sample
 
 A call with a user message (``prompt_of``) and a final reply (``reply_of``) makes one sample: the whole run. A
 call that ends with a tool call makes none. The sample has no score and no label: the algorithm labels the run.

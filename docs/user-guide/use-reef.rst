@@ -1,7 +1,7 @@
 Use Reef
 ========
 
-Reef sits between your agent and its model. It records each model call, takes your feedback on the run, trains the
+Reef encompasses your agent's harness and its model. It records each model call, takes your feedback on the run, trains the
 model on that feedback, and serves the new version on the same endpoint. This page takes one small workload through
 that whole loop. Then it shows what to change for your own workload.
 
@@ -9,14 +9,14 @@ How the loop runs
 -----------------
 
 .. figure:: ../assets/reef-loop-light.svg
-   :alt: One model call and its report through Reef. The agent calls the model, and inference answers, stores the call and returns its receipt. The agent reports on the run. Control checks the report and queues the work, samples makes samples, control makes a job, training trains it, and control commits the new version. With the activation rule evaluated, evaluation scores the version on tasks. Control activates the version by the activation rule, and inference serves it.
+   :alt: One model call and its report through Reef. The harness calls the model, and inference answers, stores the call and returns its receipt. The harness reports on the run. Control checks the report and queues the work, samples makes samples, control makes a job, training trains it, and control commits the new version. With the activation rule evaluated, evaluation scores the version on tasks. Control activates the version by the activation rule, and inference serves it.
 
 Reef runs as a few services, each with one kind of work (`Services <../reference/services.rst>`__). This page names
 four: **inference** answers model calls, **control** checks reports and decides the next work, **samples** makes
 training data, and **training** trains.
 
-Your agent calls the model through Reef's inference service, which answers and stores the call. When a run ends, your
-agent sends a report: how good the run was. Control checks the report and queues the next piece of work. The samples
+Your harness calls the model through Reef's inference service, which answers and stores the call. When a run ends,
+your harness sends a report: how good the run was. Control checks the report and queues the next piece of work. The samples
 service turns the report into training data. When enough data waits, control makes a training job, and the training
 service trains it. Control commits the result as a new version and decides whether it serves. From the next call on,
 inference answers with the new version. You write two things: the model calls and the reports. Reef does the rest.
@@ -62,19 +62,35 @@ the recipe file on the scenario ``demo``:
    reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
 
 ``reef scenario mount`` sends the token of ``$REEF_TOKEN``. The mount creates the scenario and stores the recipe.
-This is the recipe file (`recipe.yaml <../../recipes/minimal/examples/slime/recipe.yaml>`__). Its last comment names
-``training.config.global_batch_size``, a key of ``serve.yaml``: on Slime it is also 4, so one job of four runs is one
-optimizer step.
+This is the recipe file (`recipe.yaml <../../recipes/minimal/examples/slime/recipe.yaml>`__). Its
+``job-parameters.options`` are Slime's training hyperparameters of each job. ``global-batch-size`` and
+``job-samples`` are both 4, so one job of four runs is one optimizer step.
 
 .. code:: yaml
 
    recipe:
      implementation: recipes.minimal.recipe:MinimalRecipe
+     config:
+       job-parameters:
+         # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+         options:
+           num-rollout: 100000000
+           rollout-batch-size: 4
+           global-batch-size: 4
+           n-samples-per-prompt: 1
+           rollout-max-response-len: 256
+           optimizer: adam
+           lr: 1e-5
+           lr-decay-style: constant
+           weight-decay: 0.0
+           clip-grad: 1.0
+           # The sft loss reads no advantages: Slime's advantage pass stays off.
+           disable-compute-advantages-and-returns: true
      samples:
        # A run trains when its check scores it 1 or more.
        min-score: 1.0
      jobs:
-       # A job starts when four runs that passed wait: one optimizer step, training.config.global_batch_size.
+       # A job starts when four runs that passed wait: one optimizer step of global-batch-size above.
        job-samples: 4
 
 ``implementation`` names the recipe class as ``<module>:<class>``. Reef checks the recipe before it stores it, and
@@ -101,12 +117,12 @@ In a second terminal, from the checkout root, when ``/healthz`` answers:
    reef scenario mount demo recipes/minimal/examples/tinker/recipe.yaml
 
 `The deployment file <../reference/configuration.rst>`__ and `The recipe file
-<../reference/configuration-recipe.rst>`__ list every key.
+<recipes/recipe-file.rst>`__ list every key.
 
 2. Call the model
 -----------------
 
-Your agent calls the model through Reef, so Reef can record the call. A model call is an OpenAI chat completion. The
+Your harness calls the model through Reef, so Reef can record the call. A model call is an OpenAI chat completion. The
 example client sends it with ``reef-client``
 (`client.py <../../recipes/minimal/examples/client.py>`__):
 
@@ -252,7 +268,7 @@ the header ``x-reef-scenario`` to your scenario. Send one report for each run, w
 Your model
 ~~~~~~~~~~
 
-The model is in the deployment file. Change these lines together:
+With Slime, the recipe file names the model; with Tinker, the deployment file does. Change these lines:
 
 .. list-table::
    :header-rows: 1
@@ -261,17 +277,14 @@ The model is in the deployment file. Change these lines together:
      - Line
      - Set
    * - Slime
-     - ``inference.model-path``
-     - The directory of a Hugging Face model on this host
-   * - Slime
-     - The lines of ``training.options`` below the comment ``# Qwen2.5 architecture flags beyond the sizes that Reef
-       reads from the model's config.``
-     - The model's architecture flags and ``padded-vocab-size``
+     - ``model`` of ``recipe.yaml``
+     - A Hugging Face repository, or the directory of a model on this host. Reef reads its architecture from its
+       config: Llama, Mistral, Qwen2 and Qwen3 models need no architecture flag.
    * - Slime
      - ``inference.num-gpus``; ``actor-num-gpus-per-node`` and ``num-gpus-per-node`` of ``training.options``
      - The GPUs that serve, the GPUs that train, and their sum
    * - Tinker
-     - ``inference.model-path``
+     - ``model`` of ``recipe.yaml``
      - A model that Tinker offers, such as ``Qwen/Qwen3-8B``
 
 Then check the file. This prints each setting with its source, and starts nothing:
@@ -322,9 +335,10 @@ Common tasks
      - ``GET /reef/status``: the scenario's ``pipeline`` gives ``ready_samples`` and ``job_samples``. A report that the
        recipe skipped made no sample
    * - Change the size of a job
-     - Edit ``recipe.jobs.job-samples`` and mount again. On Slime, match ``global_batch_size``
+     - Edit ``recipe.jobs.job-samples`` and mount again. On Slime, match ``global-batch-size`` in the same file
    * - Train only when you ask
-     - ``recipe.config.training-mode: manual``, mount again, then
+     - ``{"training_mode": "manual"}`` in `POST .../update
+       <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__, then
        `POST /reef/train <../reference/http-api-training.rst#post-reef-train>`__
    * - Hold new versions back, or serve only evaluated ones
      - The `activation rule <operate.rst#hold-new-versions-back>`__ ``never`` or ``evaluated``

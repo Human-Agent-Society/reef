@@ -36,12 +36,60 @@ RECIPE_KEYS = ("implementation", "config", "samples", "jobs", "algorithm", "repo
 RECIPE_OBJECT_KEYS = ("config", "samples", "jobs", "algorithm", "pipeline", "activation")
 
 
+#: The recipe class that a mount of a removed built-in recipe names instead (``OLDER_BUILTIN_RECIPES``).
+WEIGHT_TRAINING_RECIPE = "reef.control.recipe:WeightTrainingRecipe"
+
+
+@dataclass(frozen=True)
+class OlderBuiltinRecipe:
+    """The recipe-file values that a removed built-in recipe class gave a ``WeightTrainingRecipe``.
+
+    Values: ``report`` is the class reference of the report type, or None for none. ``samples`` and ``jobs`` are the
+    class references of the pipeline's stages. ``objective`` is the objective of each job, or None when the mount
+    names it. ``job_parameter_kinds`` is the kinds that get the job parameters, or None for every kind.
+
+    Purpose: ``reef.storage.sql.scenario.database.move_older_recipes`` writes them into a stored mount that names
+    the class, and ``reef.control.recipe.registry.recipe_class_for`` names them in its error for the class.
+    """
+
+    report: str | None
+    samples: str
+    jobs: str
+    objective: str | None = None
+    job_parameter_kinds: tuple[str, ...] | None = None
+
+
+#: The built-in recipe classes that Reef removed, by their class reference, with the values that each gave.
+OLDER_BUILTIN_RECIPES: Mapping[str, OlderBuiltinRecipe] = {
+    "reef.control.recipe.sft:SFTRecipe": OlderBuiltinRecipe(
+        report="reef.core.reports:TeacherContextReport",
+        samples="reef.samples.sft:SFTSamples",
+        jobs="reef.train.jobs.sft:SFTJobData",
+        objective="sft",
+        job_parameter_kinds=("trajectory",),
+    ),
+    "reef.control.recipe.dataset:DatasetRecipe": OlderBuiltinRecipe(
+        report=None,
+        samples="reef.samples:NoSamples",
+        jobs="reef.train.jobs.dataset:DatasetJobData",
+        objective="slime_dataset",
+    ),
+    "reef.control.recipe.generated_tasks:GeneratedTaskRecipe": OlderBuiltinRecipe(
+        report="reef.core.reports:ScoredRolloutReport",
+        samples="reef.samples.generated_tasks:GeneratedTaskSamples",
+        jobs="reef.train.jobs.generated_tasks:GeneratedTaskJobData",
+    ),
+}
+
+
 @dataclass(frozen=True)
 class ScenarioSettings:
     """The settings of one scenario, kept with its records and commits.
 
-    ``training_mode`` is the selected mode (``None`` selects the recipe's
-    default). ``artifact_evaluation`` is the
+    ``training_mode`` is the scenario's mode, ``auto`` or ``manual``. It is
+    ``None`` until the scenario first loads with a recipe that trains: control
+    then stores the recipe's mode, and the scenario keeps it until an update
+    selects another (``ScenarioRegistry.apply_stored_settings``). ``artifact_evaluation`` is the
     ``ArtifactEvaluationSettings`` as JSON that Reef evaluates each new
     artifact with (``None`` evaluates none). ``activation`` is the scenario's
     own activation rule as JSON: ``{"module": <built-in rule>, "config": {...}}``.

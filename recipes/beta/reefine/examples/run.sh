@@ -17,7 +17,7 @@ mkdir -p work
 
 # The model server and the model: ollama on this machine unless the environment says otherwise.
 export REEF_UPSTREAM_URL="${REEF_UPSTREAM_URL:-http://127.0.0.1:11434}"
-export REEF_UPSTREAM_MODEL="${REEF_UPSTREAM_MODEL:-gemma4:26b}"
+export REEFINE_MODEL="${REEFINE_MODEL:-gemma4:26b}"
 export REEF_UPSTREAM_API_KEY="${REEF_UPSTREAM_API_KEY:-dummy}"
 export REEF_TOKEN="${REEF_TOKEN:-reef-local}"
 # A local 26B model answers a request in minutes; the method package's default budget is two.

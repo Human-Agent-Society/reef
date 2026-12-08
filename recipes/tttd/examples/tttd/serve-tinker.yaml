@@ -17,7 +17,6 @@ reef:
   ready-timeout: 600
 
 inference:
-  model-path: Qwen/Qwen3-8B
   timeout-s: 7200
 training:
   backend: tinker

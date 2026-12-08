@@ -146,8 +146,13 @@ def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
     values["console_origins"] = console_origins(values["console_origins"])
     values["routing_deployment"] = routing_deployment_settings(values["routing_deployment"])
     execution = {key: config[key] for key in ("execution", "executors") if key in config}
-    runtime = _reef_section(config).get("runtime")
-    return ServiceSettings(**values, inference_runtime=runtime or None, execution_config=execution)
+    reef_section = _reef_section(config)
+    return ServiceSettings(
+        **values,
+        model_path=reef_section.get("model_path") or None,
+        inference_runtime=reef_section.get("runtime") or None,
+        execution_config=execution,
+    )
 
 
 def recipe_settings_from_mapping(config: Mapping[str, Any]) -> RecipeSettings:

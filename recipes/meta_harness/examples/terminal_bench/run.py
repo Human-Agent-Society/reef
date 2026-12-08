@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
@@ -13,12 +14,14 @@ from pathlib import Path
 from typing import Any
 
 from harness import benchmark
-
 from recipes.meta_harness.population import search_population
 from recipes.meta_harness.recipe import MetaHarnessRecipe
 from reef.artifact import GitLFSRepositoryBackend
 from reef.config.loading import load_config
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.config import recipe_config_from_file_layout
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.loading import build_recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.control.scenario.scenario import Scenario
@@ -28,9 +31,6 @@ from reef.evaluation.harness import History
 from reef.harness.adapters import get_adapter
 from reef.harness.tree import HarnessTree, render_tree
 from reef.inference.http import InferenceProxyRuntime
-from reef.recipe.config import recipe_config_from_file_layout
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.loading import build_recipe
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.component import HISTORY_DIR, HarnessTrainingComponent
@@ -47,10 +47,11 @@ DEFAULT_STEPS = 4
 
 def configuration(tasks: tuple[str, ...], repeats: int | None) -> dict[str, Any]:
     """The recipe file's sections with the seed path, the selected tasks and the repeats filled in, and the
-    deployment's harness section under ``harness``."""
+    deployment's harness and sandbox sections under ``harness`` and ``sandbox``."""
     config = load_config(HERE / "serve.yaml")
     sections = recipe_config_from_file_layout(load_config(HERE / "recipe.yaml"))
     sections["harness"] = dict(config["harness"])
+    sections["sandbox"] = dict(config.get("sandbox") or {})
     evolution = sections["evolution"]
     evaluation = evolution["evaluation"]
     evolution["seed"] = str(SEED)
@@ -74,8 +75,13 @@ def load_recipe(sections: Mapping[str, Any], directory: Path) -> tuple[MetaHarne
     """Load the recipe, and build the runtime and the harness training component that run it, with deployment
     credentials, never candidate credentials; the history lives in ``directory``."""
     config = json.loads(json.dumps(sections))
-    deployment = HarnessDeploymentSettings.from_config(
-        {**config["harness"], "state_dir": str(directory / "harness")}, setting="harness"
+    sandbox = config.pop("sandbox", {})
+    deployment = dataclasses.replace(
+        HarnessDeploymentSettings.from_config(
+            {**config["harness"], "state_dir": str(directory / "harness")}, setting="harness"
+        ),
+        run_sandbox=sandbox.get("harness-runs", {}),
+        agent_sandbox=sandbox.get("harness-agent"),
     )
     runtime = InferenceProxyRuntime(
         model_path=os.environ["REEF_MODEL"],

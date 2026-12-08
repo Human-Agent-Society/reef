@@ -953,7 +953,7 @@ def test_the_example_selects_the_generated_task_recipe_and_builds_the_generator(
         monkeypatch.setenv(name, value)
     # The deployment with its recipe file mounted, as reef scenario mount mounts it.
     recipe = recipe_settings_from_mapping(mounted_deployment(EXAMPLES / "recorded_sessions/serve-tinker.yaml"))
-    assert recipe.recipe == "reef.recipe.generated_tasks:GeneratedTaskRecipe"
+    assert recipe.recipe == "reef.control.recipe:WeightTrainingRecipe"
     section = recipe.pipeline_settings["samples"]["config"]["generator"]
     assert section["module"] == "recipes.beta.autoenvscaling:AutoEnvScalingGenerator"
     # The generator process of the deployment's generator section, at its default host and port.
@@ -1000,8 +1000,8 @@ def test_the_slime_example_trains_the_tinker_examples_agent_and_tasks_one_optimi
     # The calibration measures a task with the agent that trains on it, and both backends train the same agent.
     harbor, rollout = parameters["harbor"], tinker["recipe"]["config"]["job_parameters"]["rollout"]
     assert slime["generator"]["agent"] == harbor["agent"] == rollout["agent"]
-    assert (harbor["environment"], harbor["scaffold_tolerance"]) == (
-        rollout["environment"],
+    assert (harbor["sandbox"], harbor["scaffold_tolerance"]) == (
+        rollout["sandbox"],
         rollout["scaffold_tolerance"],
     )
     # The same seeds, Designer, band and calibration as on Tinker.
@@ -1013,7 +1013,8 @@ def test_the_slime_example_trains_the_tinker_examples_agent_and_tasks_one_optimi
         key: generators[1]["config"][key] for key in designer_keys
     }
     # Slime's own loop trains each rollout's reward minus its task's mean reward, as the Tinker objective does.
-    options = slime["training"]["options"]
+    # The deployment's Slime options, and the training hyperparameters that each job carries.
+    options = {**slime["training"]["options"], **parameters["options"]}
     assert parameters["objective"] == "slime_dataset"
     assert options["advantage-estimator"] == "grpo" and options["disable-grpo-std-normalization"] is True
     assert int(options["n-samples-per-prompt"]) >= 2
@@ -1039,10 +1040,12 @@ def test_the_slime_example_trains_the_tinker_examples_agent_and_tasks_one_optimi
 @pytest.mark.unit
 def test_the_slime_example_trains_with_slimes_own_qwen35_loss() -> None:
     config = example_sections(EXAMPLES / SLIME_EXAMPLE)
-    options = config["training"]["options"]
+    parameters = config["recipe"]["config"]["job_parameters"]
+    options = parameters["options"]
+    assert not options.keys() & config["training"]["options"].keys()
     # REINFORCE with truncated importance sampling and score centering, each token weighing the same. Reef sets
     # loss-type to the loss family's.
-    objective = slime_objectives.resolve_objective(config["recipe"]["config"]["job_parameters"]["objective"])
+    objective = slime_objectives.resolve_objective(parameters["objective"])
     assert resolve_loss_family(objective.loss_family).loss_type == "policy_loss"
     assert "loss-type" not in options and options["pg-loss-type"] == "reinforce"
     assert options["use-tis"] is True and (float(options["tis-clip-low"]), float(options["tis-clip"])) == (0.0, 2.0)

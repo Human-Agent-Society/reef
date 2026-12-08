@@ -36,6 +36,11 @@ from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.data_service import DataWorker, data_jobs
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.harness_imports import HarnessSyncWorker
+from reef.control.recipe import Recipe, WeightTrainingRecipe
+from reef.control.recipe.base import ALGORITHM_SECTION
+from reef.control.recipe.config_fields import resolve_config_field_values
+from reef.control.recipe.loading import build_recipe, load_recipe, weight_training_selection
+from reef.control.recipe.registry import recipe_class_for
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.live_objects import (
@@ -57,11 +62,6 @@ from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.inference.registry import RuntimeRegistry
 from reef.observability import build_experiment_tracker, build_record_observer
-from reef.recipe import Recipe, WeightTrainingRecipe
-from reef.recipe.base import ALGORITHM_SECTION
-from reef.recipe.config_fields import resolve_config_field_values
-from reef.recipe.loading import build_recipe, load_recipe, weight_training_selection
-from reef.recipe.registry import recipe_class_for
 from reef.routing.manifest import RoutingAdapter
 from reef.routing.preview import PreviewSettings
 from reef.storage.coordination.store import Coordination, instance_id
@@ -139,7 +139,6 @@ def _upstream_runtime(settings: ServiceSettings) -> InferenceRuntime | None:
     if not settings.upstream_url:
         return None
     return InferenceProxyRuntime(
-        model_path=settings.upstream_model or "",
         base_url=settings.upstream_url,
         api_key=settings.upstream_api_key or None,
         api=settings.upstream_api,
@@ -156,11 +155,10 @@ def weight_recipe_config(
     The config holds the recipe's own settings (``recipe.config``), the deployment's model path, the recipe's
     ``activation`` and ``pipeline`` sections, and the options of the recipe's algorithm (``recipe.algorithm``) as its
     ``algorithm`` section. ``load_recipe(recipe_type, config, env, field_values=values)`` builds
-    the recipe from the result, as each service does. ``ValueError``: ``reef.model_path`` is empty.
+    the recipe from the result, as each service does. A deployment that names no model gives none.
     ``RecipeConfigError``: a setting is not a field of the recipe.
     """
-    model_path = _require_non_empty(settings.model_path, "reef.model_path")
-    recipe_config = training_recipe_config(recipe_type, recipe.recipe_config, model_path=model_path)
+    recipe_config = training_recipe_config(recipe_type, recipe.recipe_config, model_path=settings.model_path or None)
     if recipe.activation_settings is not None:
         recipe_config["activation"] = dict(recipe.activation_settings)
     if recipe.pipeline_settings is not None:
@@ -184,10 +182,9 @@ def composed_recipe_config(
     settings: ServiceSettings,
 ) -> dict[str, Any]:
     """The config of ``recipe_type``, a composite that trains weights through one of its components of class
-    ``weight_type``: ``config`` with the deployment's model path as every component's model, and the recipe's
+    ``weight_type``: ``config`` with the deployment's model path, when it names one, as every component's model, and the recipe's
     ``pipeline`` section and algorithm options (``recipe.algorithm``) in that component's config. Raise
     ``ValueError`` for a key that the composite does not read."""
-    model_path = _require_non_empty(settings.model_path, "inference.model_path")
     unknown = sorted(
         key for key in config if key not in COMPOSED_RECIPE_KEYS and key not in recipe_type.config_sections
     )
@@ -196,7 +193,8 @@ def composed_recipe_config(
             f"reef.{unknown[0]} is not a setting of {recipe_type.__name__}; a component's settings go under "
             "components.<name>.config"
         )
-    config = {**config, "model": {**dict(config.get("model", {})), "path": model_path}}
+    if settings.model_path:
+        config = {**config, "model": {**dict(config.get("model", {})), "path": settings.model_path}}
     weight_sections: dict[str, Any] = {}
     if recipe.pipeline_settings is not None:
         weight_sections["pipeline"] = dict(recipe.pipeline_settings)
@@ -254,19 +252,17 @@ def deployment_objects(settings: ServiceSettings, env: Mapping[str, str], *, run
     runtime of the ``inference`` section, and, with ``runs_training``, the training component
     (``connect_weight_objects``). Any other deployment holds the runtime of ``inference.runtime``, else the proxy
     to ``inference.upstream-url``, else the proxy that ``REEF_UPSTREAM_URL`` names in ``env``, else none. The
-    harness objects come after (``harness_components``). Raise ``ValueError`` for a deployment that trains weights
-    and names no model path.
+    harness objects come after (``harness_components``).
     """
     if settings.training_backend is not None:
         return connect_weight_objects(
             settings,
-            model_path=_require_non_empty(settings.model_path, "inference.model_path"),
+            # A deployment that names no model trains and serves each scenario's own (RFC #1972).
+            model_path=settings.model_path or "",
             runs_training=runs_training,
         )
     runtime = (
-        RuntimeRegistry().build(
-            settings.inference_runtime, model_path=settings.model_path or settings.upstream_model or "", environ=env
-        )
+        RuntimeRegistry().build(settings.inference_runtime, model_path=settings.model_path or "", environ=env)
         if settings.inference_runtime
         else _upstream_runtime(settings)
     )
@@ -274,14 +270,16 @@ def deployment_objects(settings: ServiceSettings, env: Mapping[str, str], *, run
 
 
 def deployment_harness(settings: ServiceSettings) -> HarnessDeploymentSettings | None:
-    """The deployment's ``harness`` section, parsed; ``None`` for a deployment without one, which evolves no
-    harness. Raise ``ConfigError`` for a section that ``HarnessDeploymentSettings`` refuses."""
+    """The deployment's ``harness`` section, parsed, with its ``sandbox.harness-runs`` and ``sandbox.harness-agent``;
+    ``None`` for a deployment without one, which evolves no harness. Raise ``ConfigError`` for a section that
+    ``HarnessDeploymentSettings`` refuses."""
     if settings.harness_settings is None:
         return None
     try:
-        return HarnessDeploymentSettings.from_config(settings.harness_settings or {}, setting="harness")
+        section = HarnessDeploymentSettings.from_config(settings.harness_settings or {}, setting="harness")
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
+    return replace(section, run_sandbox=settings.harness_run_sandbox, agent_sandbox=settings.harness_agent_sandbox)
 
 
 def deployment_adapter(settings: ServiceSettings) -> str | None:
@@ -793,6 +791,7 @@ def build_app(
     )
     evaluations = ArtifactEvaluations(
         dispatcher,
+        task_sandbox_provider=settings.task_sandbox_provider,
         new_artifacts=new_artifacts,
         sources=ArtifactSources.from_setting(settings.artifact_sources),
         requires_prepared_templates=settings.evaluation_require_prepared_templates,

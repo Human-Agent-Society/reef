@@ -15,7 +15,7 @@ Keys accept hyphens or underscores unless stated otherwise.
 Deployment file
 ---------------
 
-The settings of the deployment file, such as ``serve.yaml``, which ``reef serve`` reads once at startup. A ``reef serve`` flag uses the same path, such as ``--inference.model-path``. See `The deployment file <configuration.rst>`__ for the sections and the value syntax.
+The settings of the deployment file, such as ``serve.yaml``, which ``reef serve`` reads once at startup. A ``reef serve`` flag uses the same path, such as ``--inference.backend``. See `The deployment file <configuration.rst>`__ for the sections and the value syntax.
 
 Server
 ~~~~~~
@@ -235,9 +235,6 @@ Request providers and engines that serve trained weights.
    ``inference.url`` : string : unset
        Reserved. Startup refuses a value, because Reef starts or names its engines itself.
 
-   ``inference.model-path`` : string : unset
-       Local model directory or Hugging Face repository ID.
-
    ``inference.backend`` : string : unset
        Managed inference engine: sglang (default), vllm, or none. none trains without an inference engine.
 
@@ -245,10 +242,13 @@ Request providers and engines that serve trained weights.
        Tensor parallel GPU count per inference engine (default: 1).
 
    ``inference.num-gpus`` : integer : unset
-       Total inference GPUs, or those of each component with inference.remote.slot-urls; defaults to inference.tensor-parallel-size. A positive multiple of that size; standalone and vLLM serving need them equal.
+       GPUs of the inference component that reef serve starts on this host; its engine groups hold them together. Without inference.profiles it is also the GPU count of each engine group, and defaults to inference.tensor-parallel-size: a positive multiple of that size, equal to it for standalone and vLLM serving. With a profile it defaults to the profile's num-gpus.
 
    ``inference.options`` : object : {}
        Native options of the inference engine, by flag name without the leading dashes. Reef refuses the options that it sets itself.
+
+   ``inference.profiles`` : object : {}
+       Engine shapes by name: each has num-gpus (the GPUs of one engine group), tensor-parallel-size and options, as the top-level keys of the same names describe them. A deployment names at most one profile, which every engine group runs, and then sets no top-level tensor-parallel-size or options. Without a profile, the top-level keys describe the one engine group.
 
    ``inference.remote`` : object : {}
        Run the engines that inference.backend names on a remote inference component, in place of a local one.
@@ -270,9 +270,6 @@ Request providers and engines that serve trained weights.
 
    ``inference.upstream-api-key`` : string : unset
        Upstream provider credential.
-
-   ``inference.upstream-model`` : string : unset
-       Model name requested from the upstream provider.
 
    ``inference.upstream-api`` : string : openai
        Provider API dialect: openai (Chat Completions), responses (OpenAI Responses) or anthropic (Anthropic Messages).
@@ -302,8 +299,8 @@ Request providers and engines that serve trained weights.
 
 .. container:: config
 
-   ``inference.remote.url`` : string : required
-       Base URL of the inference component: HTTP or HTTPS, without credentials, query or fragment.
+   ``inference.remote.components`` : list : required
+       The inference components, each with its url and, optionally, num-gpus: the GPUs that the engine groups may hold on it together. Without num-gpus a component holds one engine group. Full-weight serving places an engine group for each served checkpoint on a component with room for it.
 
    ``inference.remote.control-token-env`` : string : REEF_REMOTE_CONTROL_TOKEN
        Environment variable that holds the component's control token. It must differ from inference.remote.inference-token-env.
@@ -313,12 +310,6 @@ Request providers and engines that serve trained weights.
 
    ``inference.remote.startup-timeout-s`` : number : 3600
        Deadline of one engine start on the component, in seconds, including the model download.
-
-   ``inference.remote.model-path`` : string : unset
-       Model that the component loads: a Hugging Face repository ID or a path on the component's host. Unset takes inference.model-path as written.
-
-   ``inference.remote.slot-urls`` : list : []
-       Base URLs of further components, each different from inference.remote.url and from each other. Each one serves one more full-weight checkpoint; adapter artifacts refuse it.
 
    ``inference.remote.shared-filesystem`` : boolean : false
        Whether the components see the control plane's files at the same paths. A full-weight load then sends the path instead of uploading the files; each component must run with --shared-filesystem. reef serve sets it for the component that it starts on its own host.
@@ -364,6 +355,25 @@ Request providers and engines that serve trained weights.
    ``inference.runtime.parameterization`` : string : lora
        lora: each snapshot is a LoRA's manifest; full: Spindle's full-parameter snapshots.
 
+**inference.runtime.** With ``inference.runtime.type: local_engine``, which ``reef serve`` writes for ``inference.backend`` on a deployment that trains no weights.
+
+.. container:: config
+
+   ``inference.runtime.command`` : list : []
+       The engine's command line, with {model_path} and {served_model_name}.
+
+   ``inference.runtime.base-url`` : string : empty
+       The engine's HTTP address.
+
+   ``inference.runtime.health-path`` : string : /health
+       The path that answers 200 when the engine is ready.
+
+   ``inference.runtime.ready-timeout-s`` : number : 3600
+       Seconds that the engine gets to start.
+
+   ``inference.runtime.timeout-s`` : number : 300
+       Inference request timeout in seconds.
+
 Training
 ~~~~~~~~
 
@@ -396,7 +406,7 @@ Training backend and teacher engine.
        A TrainingManager plugin reference: it decides what the scenarios in auto mode train. Unset: a scenario in auto mode starts a job when job_samples untrained samples wait.
 
    ``training.config`` : object : {}
-       Workload variables that the file's other values reference, such as ${training.config.global_batch_size}. Reef passes none of them to the training backend.
+       Workload variables that the file's other values reference, such as ${training.config.checkpoint_dir}. Reef passes none of them to the training backend.
 
    ``teacher.model-path`` : string : unset
        Teacher engine HF model or directory; frozen SGLang.
@@ -488,7 +498,7 @@ Training backend and teacher engine.
 Harness
 ~~~~~~~
 
-The harness that every scenario of the deployment evolves: the adapter, the models, where tasks run and the coding agent. With this section, the deployment has a harness component, and a training service builds the harness training component from it.
+The harness that every scenario of the deployment evolves: the adapter, the models and the coding agent. With this section, the deployment has a harness component, and a training service builds the harness training component from it.
 
 .. container:: config
 
@@ -517,14 +527,24 @@ The harness that every scenario of the deployment evolves: the adapter, the mode
    ``harness.state-dir`` : string : .reef/harness
        The directory of each scenario's history and job records. A relative path resolves against the working directory of the Reef process.
 
-   ``harness.executor`` : string : local
-       Where tasks run: local, sandbox, e2b, modal, or the package.module:ClassName of another cloud sandbox provider (a RemoteExecutor subclass).
-
-   ``harness.sandbox`` : object : unset
-       The sandbox settings of the run executor: egress_hosts, limits and env_from for sandbox; the provider's options, forward_ports and env_from for a cloud sandbox.
-
    ``harness.agent`` : object : unset
-       The coding agent a method runs: adapter, binary, sandbox and timeout_s. sandbox is bwrap or seatbelt (the host's local sandbox), none, e2b, modal or a package.module:ClassName as for executor. An agent on the harness's own adapter without a binary runs on harness.binary. Unset runs no agent, and a job whose method needs one fails its check.
+       The coding agent a method runs: adapter, binary and timeout_s. sandbox.harness-agent sets where it runs. An agent on the harness's own adapter without a binary runs on harness.binary. Unset runs no agent, and a job whose method needs one fails its check.
+
+Sandboxes
+~~~~~~~~~
+
+Where tasks and agents run, one subsection for each purpose. Each subsection names a ``provider``, and a harness subsection holds that provider's options beside it.
+
+.. container:: config
+
+   ``sandbox.tasks.provider`` : string : docker
+       Where Harbor task trials run, for the evaluations and the generator: docker, e2b or modal. An evaluation request that names no sandbox uses it.
+
+   ``sandbox.harness-runs`` : object : {}
+       Where the runs of a harness recipe run: provider (none, host, e2b, modal or a package.module:ClassName; default none) and its options. none runs on the Reef host without isolation; host is the host's sandbox, bubblewrap on Linux and Seatbelt on macOS. Options: egress_hosts, limits and env_from for host; the provider's options, forward_ports and env_from for a cloud sandbox.
+
+   ``sandbox.harness-agent`` : object : unset
+       Where a harness method's own coding agent (harness.agent) runs: provider (host, none, e2b, modal or a package.module:ClassName) and its options. Unset runs the agent in the host's sandbox where the host has one, and runs no agent where it has none.
 
 Evaluation
 ~~~~~~~~~~
@@ -597,9 +617,6 @@ The generator process, which writes, checks and runs Harbor tasks.
 
    ``generator.harbor`` : string : unset
        The harbor command line for the oracle check; found on PATH by default.
-
-   ``generator.environment`` : string : docker
-       The Harbor environment of the checks and rollouts: docker, or e2b or modal on a host without Docker.
 
    ``generator.concurrency`` : integer : 2
        Rollouts in flight across all rollout requests.
@@ -727,7 +744,7 @@ Experiment tracking and record tracing.
 Recipe file
 -----------
 
-The settings of the recipe file, such as ``recipe.yaml``, which a scenario mounts with ``reef scenario mount``. A ``reef serve`` flag does not set them. See `The recipe file <configuration-recipe.rst>`__ for the sections and for mounting.
+The settings of the recipe file, such as ``recipe.yaml``, which a scenario mounts with ``reef scenario mount``. A ``reef serve`` flag does not set them. See `The recipe file <../user-guide/recipes/recipe-file.rst>`__ for the sections and for mounting.
 
 Recipe
 ~~~~~~
@@ -756,10 +773,13 @@ Recipe selection, artifact activation and pipeline stages.
 .. container:: config
 
    ``recipe.config.training-mode`` : string : auto
-       auto starts a job when job_samples untrained samples wait; manual starts a job only for a POST /reef/train request. A request trains in both modes.
+       auto starts a job when job_samples untrained samples wait; manual starts a job only for a POST /reef/train request. A request trains in both modes. A scenario with no mode yet takes this mode when it first loads with a recipe that trains, and keeps it: a scenario update (training_mode) changes it, a new recipe does not.
 
    ``recipe.config.job-parameters`` : object : unset
        Job parameters that the recipe sends with every job, over its default parameters; the training component refuses a parameter it does not take.
+
+   ``recipe.config.job-parameter-kinds`` : list : ["trajectory", "task"]
+       The sample kinds whose jobs get the recipe's job parameters: trajectory, task, or both. A job of another kind trains only for a training request that gives its parameters.
 
 **recipe.jobs.** Every built-in jobs class that trains on records.
 
@@ -887,7 +907,7 @@ Recipe selection, artifact activation and pipeline stages.
 Harness evolution
 ~~~~~~~~~~~~~~~~~
 
-The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvolutionRecipe``: what each job of the recipe runs with. The deployment file's ``harness`` section gives the harness that the recipe evolves.
+The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:HarnessEvolutionRecipe``: what each job of the recipe runs with. The deployment file's ``harness`` section gives the harness that the recipe evolves.
 
 **recipe.config.evolution.**
 

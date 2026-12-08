@@ -31,9 +31,9 @@ from reef.artifact.artifact import ArtifactValidator
 from reef.artifact.components import ArtifactLayout, ComponentSpec, TextFileTree
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.sources import DirectorySource
+from reef.control.recipe import Recipe
 from reef.control.scenario import Scenario
 from reef.control.scenario.live_objects import LiveObjects
-from reef.recipe import Recipe
 from reef.train.types import TrainingCommit
 
 MODEL = "model.safetensors"

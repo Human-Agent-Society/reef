@@ -70,8 +70,8 @@ def test_only_a_harbor_task_environment_has_probes() -> None:
 
     with pytest.raises(ValueError, match="must be docker or e2b or modal"):
         checked_task_environment(EqualsDocker())
-    with pytest.raises(ValueError, match=r"^generator.environment must be docker or e2b or modal, not 'podman'$"):
-        checked_task_environment("podman", "generator.environment")
+    with pytest.raises(ValueError, match=r"^sandbox.tasks.provider must be docker or e2b or modal, not 'podman'$"):
+        checked_task_environment("podman", "sandbox.tasks.provider")
     with pytest.raises(ValueError, match="must be docker or e2b or modal, not 'podman'"):
         task_environment_probes("podman")
 

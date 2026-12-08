@@ -14,25 +14,28 @@ under ``.reef/``. In production, the same deployment file runs. You only choose 
 
    * - You choose
      - Options
-     - Set with
+     - Set in
    * - `The processes <#split-the-services>`__
      - One process, or one process for each service
-     - ``reef serve --service NAME``
+     - ``--service``
    * - `The state <#keep-the-state>`__
      - SQLite on one host, or PostgreSQL. A Git LFS repository, local or on Hugging Face
      - ``storage``
    * - `The training <#train>`__
      - Slime on your GPUs, Tinker, Spindle on Modal, or your own backend
-     - ``training.backend``
+     - ``training``
    * - `The serving <#serve>`__
      - SGLang or vLLM on your GPUs, a remote GPU host, Tinker's sampler, or an upstream provider
      - ``inference``
    * - `The task sandboxes <#run-tasks-in-sandboxes>`__
      - Docker, E2B or Modal
-     - ``environment`` of an evaluation, ``harness.executor``
+     - ``sandbox``
    * - `Access and monitoring <#secure-and-observe>`__
      - Tokens, a proxy for TLS, logs, Weights & Biases, OpenTelemetry
-     - ``reef.tokens``, ``observability``
+     - ``reef``, ``observability``
+
+Each name in the last column is a top-level section of the deployment file, except ``--service``: an option of
+``reef serve``. An evaluation can also name its sandbox provider, in the ``sandbox`` field of its request.
 
 Each section below is one of these choices. Each section says when you need it, what to set, what you get, and what
 to watch for. Agents connect as they do on one host (`Connect an agent <connect-an-agent.rst>`__), and
@@ -281,7 +284,9 @@ Slime trains on your own GPUs. Give it the GPUs that inference does not use:
      options:
        actor-num-gpus-per-node: 4  # the training GPUs, apart from the serving GPUs
        num-gpus-per-node: 8
-       global-batch-size: 32
+
+The deployment file sets only where Slime trains. Each scenario's recipe file sets how its jobs train: the batch
+size, the optimizer and the loss (`Set Slime's options <../reference/configuration-training.rst#set-slime-s-options>`__).
 
 Slime trains on a Ray cluster: the one that Reef starts on this host, or yours at ``training.ray-address``. It trains
 one scenario for each deployment, and every weight recipe that ships trains on it. Tinker trains only ``sft`` and
@@ -294,7 +299,8 @@ Train with Tinker
 ~~~~~~~~~~~~~~~~~
 
 Tinker trains LoRA adapters on its service, so the Reef host needs no GPU. Set the backend and a state directory
-that this deployment alone uses:
+that this deployment alone uses. Each scenario names its model in its recipe file
+(`The model <recipes/recipe-file.rst#the-model>`__), and Tinker trains a LoRA of that model:
 
 .. code:: yaml
 
@@ -314,14 +320,14 @@ Run the paid smoke test once for each new state directory. It trains one step on
    reef serve -c tutorials/tinker/serve.yaml
    python tutorials/tinker/smoke.py      # in another terminal, when /healthz answers
 
-A new scenario serves the base model. Each job restores the weights and the optimizer state, and saves at its end.
+A new scenario serves its base model. Each job restores the weights and the optimizer state, and saves at its end.
 ``recipe.config.job_parameters.save_interval`` of the recipe file also saves at that interval of optimizer steps. The
 next job, and a restart, continue from the last save, served or not
 (`train-from <operate.rst#train-from-an-artifact>`__ changes this). An artifact references a remote checkpoint, so
 keep the account, the project, the service and the checkpoints. Reef never deletes them, and refuses the checkpoints
 of another service. An API call with an unknown result can cost credits, or leave a checkpoint that no artifact names.
 
-Tinker's sampler serves the model by default, with limits. It serves one training scenario. It takes text messages on
+Tinker's sampler serves each scenario's model by default, with limits. It takes text messages on
 ``/v1/chat/completions`` only; tools, multimodal content, other routes, several outputs and unknown options get 400.
 A stream arrives as one SSE reply when the answer is complete. Without a token limit, the answer can fill the context
 window (1024 tokens when the service states none), and a prompt that fills the window gets 400
@@ -331,12 +337,11 @@ not train.
 Serve Tinker adapters on SGLang
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-To serve more than one scenario, or without the sampler's limits, serve the adapters on your own SGLang engine:
+To serve without the sampler's limits, serve the adapters on your own SGLang engine:
 
 .. code:: yaml
 
    inference:
-     model-path: Qwen/Qwen3-8B
      backend: sglang
      num-gpus: 2
      max-loaded-adapters: 2        # one for each scenario, plus one for an update
@@ -346,7 +351,8 @@ To serve more than one scenario, or without the sampler's limits, serve the adap
        state-dir: /var/lib/reef/tinker
        lora-rank: 32
 
-Reef converts each checkpoint to a PEFT adapter. Use the same base model, tokenizer and chat template on both sides,
+Each scenario names its base model, such as ``Qwen/Qwen3-8B``, in its recipe file. Reef converts each checkpoint to
+a PEFT adapter. Use the same base model, tokenizer and chat template on both sides,
 and an SGLang that supports ``lm_head`` adapters. Spindle checkpoints cannot serve this way. Only tests with a stub
 engine cover this setup.
 
@@ -354,12 +360,11 @@ Train all parameters on Spindle
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 To train all parameters without your own GPUs, deploy a `Spindle <https://github.com/modal-projects/spindle>`__
-full-parameter engine on Modal for the exact base revision:
+full-parameter engine on Modal for the exact base revision. The deployment's model is the repository of ``base``:
+a scenario that names no model trains it.
 
 .. code:: yaml
 
-   inference:
-     model-path: org/model
    training:
      backend: spindle_full
      options:
@@ -372,8 +377,8 @@ full-parameter engine on Modal for the exact base revision:
 
 Each checkpoint exports the weights, the tokenizer and the templates to a new release commit. Spindle serves it by
 default, and Reef's engines can load it. An import must match the base, or hold a full-parameter manifest of the same
-service; other weights get 400. Use one engine and one scenario for each base. Each job pays for the GPU start and the
-export.
+service; other weights get 400. A scenario that names another model gets 400 too. Use one Spindle engine for each
+base. Each job pays for the GPU start and the export.
 
 Serve
 -----
@@ -396,7 +401,7 @@ Inference serves the current version of each scenario. Choose where the model ru
      - ``training.backend: tinker``
      - The default with Tinker (`Train with Tinker`_)
    * - An upstream provider
-     - ``inference.upstream-url``, ``inference.upstream-model``
+     - ``inference.upstream-url``; each scenario's recipe file names its model
      - For a deployment without ``training.backend``: Reef records the calls, or evolves a harness
    * - Your own runtime
      - ``inference.serving: package.module:Factory``
@@ -409,7 +414,10 @@ To serve on a GPU host apart from Reef, install Reef and SGLang on that host and
 
 .. code:: bash
 
-   python -m reef.inference.remote --port 8000
+   python -m reef.inference.remote --port 8000 --num-gpus 8
+
+``--num-gpus`` is the number of the host's GPUs that Reef's engines may use. A start that needs more GPUs than are free
+fails at once. Without it, a start waits until Ray can place its GPUs.
 
 Set ``REEF_REMOTE_CONTROL_TOKEN`` and ``REEF_REMOTE_INFERENCE_TOKEN`` to two different values on both hosts: the
 control token can start model code and replace weights. Prefer HTTPS for ``inference.remote.url``. One runtime
@@ -424,8 +432,9 @@ row.
 Run tasks in sandboxes
 ----------------------
 
-Reef runs tasks in sandboxes in two places: the evaluation of a new version, and the evaluation runs of a harness
-recipe. Choose a provider:
+Reef runs tasks in sandboxes in three places: the evaluation of a new version, the generator's checks and rollouts,
+and the evaluation runs of a harness recipe. The ``sandbox`` section of the deployment file chooses the provider of
+each. Choose a provider:
 
 .. list-table::
    :header-rows: 1
@@ -437,7 +446,7 @@ recipe. Choose a provider:
    * - Docker
      - A running Docker daemon
      - None
-     - The default of an evaluation
+     - The default of ``sandbox.tasks.provider``
    * - E2B
      - ``reef-infra[e2b]``
      - ``E2B_API_KEY``
@@ -447,20 +456,29 @@ recipe. Choose a provider:
      - ``MODAL_TOKEN_ID``, ``MODAL_TOKEN_SECRET``
      - A sandbox lives 24 hours at most
 
-An evaluation names its provider in ``environment``:
+``sandbox.tasks.provider`` sets the provider of the evaluations and the generator:
+
+.. code:: yaml
+
+   sandbox:
+     tasks:
+       provider: e2b
+
+An evaluation can name another provider in ``sandbox``:
 
 .. code:: bash
 
    curl -fsS -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/json' \
      "$REEF_URL/reef/scenarios/demo/evaluations" \
-     -d '{"artifact_id": "<artifact_id>", "harness": {"name": "terminus-2"}, "environment": "e2b"}'
+     -d '{"artifact_id": "<artifact_id>", "harness": {"name": "terminus-2"}, "sandbox": "e2b"}'
 
-A harness recipe uses ``harness.executor`` of the deployment file: ``local``, ``sandbox``, ``e2b`` or ``modal``.
+A harness recipe uses ``sandbox.harness-runs.provider`` of the deployment file: ``none``, ``host``, ``e2b`` or
+``modal``.
 
 One evaluation process runs ``evaluation.max-sandboxes`` sandboxes at once, 4 by default. Set it to the provider's
 quota divided by the number of evaluation processes. E2B and Modal refuse ``egress_hosts`` and ``limits`` of the
 harness section. `Evaluation <../reference/http-api-evaluation.rst>`__ gives the request in full,
-`Harness settings <../reference/configuration-harness.rst>`__ the executor keys, and
+`Harness settings <../reference/configuration-harness.rst>`__ the harness sandbox keys, and
 `Sandboxes <../developer-guide/production-interfaces.rst#sandbox>`__ the base class for another provider.
 
 Secure and observe

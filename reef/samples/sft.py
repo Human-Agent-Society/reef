@@ -65,7 +65,7 @@ class SFTSamples(ReportSamples):
 
     Values: the fields of ``ReportSamples``; ``settings`` is an ``SFTSettings``. ``target`` and ``max_tokens`` are
     the values of ``settings``.
-    Purpose: ``SFTRecipe.samples`` names it.
+    Purpose: the ``pipeline.samples`` section of an SFT recipe file names it.
     """
 
     settings_type = SFTSettings

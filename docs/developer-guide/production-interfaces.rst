@@ -7,10 +7,10 @@ write a class of your own, or to know what a built-in option guarantees.
 
 The deployment file, ``serve.yaml`` (`The deployment file <../reference/configuration.rst>`__), holds the setting
 of each plug point except the activation rule. The recipe file holds that one, so each scenario can have its own
-(`The recipe file <../reference/configuration-recipe.rst>`__).
+(`The recipe file <../user-guide/recipes/recipe-file.rst>`__).
 
 .. figure:: ../assets/production-interfaces-light.svg
-   :alt: The plug points of a Reef deployment around its seven services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, each plug point has a setting and a base class. The deployment file holds each setting, except activation: the recipe file that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: harness.executor, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
+   :alt: The plug points of a Reef deployment around its seven services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, each plug point has a setting and a base class. The deployment file holds each setting, except activation: the recipe file that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
 
 .. list-table::
    :header-rows: 1
@@ -42,7 +42,7 @@ of each plug point except the activation rule. The recipe file holds that one, s
      - ``ActivationRule``
    * - `Sandbox <#sandbox>`__
      - evaluation, training
-     - ``environment`` of an evaluation; ``harness.executor``
+     - ``sandbox``
      - Docker, E2B, Modal; the host, bubblewrap, Seatbelt
      - ``RemoteExecutor``
    * - `Harness adapter <#harness-adapter>`__
@@ -102,7 +102,7 @@ run that the call belongs to.
 
 The inference service answers each model call, stores it as a record, and returns the record's ID: the receipt.
 Control answers each report, and checks it with the recipe's
-`report type <../reference/recipe-classes.rst#report>`__. In a
+`report type <../user-guide/recipes/recipe-classes.rst#report>`__. In a
 `split deployment <../user-guide/production.rst#split-the-services>`__ the two services have their own addresses.
 
 **Base class.** None: a client needs no Reef package. This table is the whole contract; the
@@ -230,7 +230,7 @@ deployment file, ``serve.yaml``, sets the address and the tokens
 ``reef-client`` adds no protocol. ``ReefClient.inference_with_record`` sends the headers and returns the body with
 the receipt, and ``ReefClient.report`` sends the report with its ``references``
 (`Use Reef <../user-guide/use-reef.rst>`__). ``reef-client harness connect`` installs the harness that a harness
-recipe serves, and routes the agent's model calls through this contract
+recipe serves, and routes the harness's model calls through this contract
 (`Update a coding agent's rules <../user-guide/evolve-your-harness.rst>`__).
 
 **Guarantees and limits.**
@@ -295,7 +295,6 @@ of the serving itself.
 .. code:: yaml
 
    inference:
-     model-path: Qwen/Qwen2.5-7B-Instruct
      backend: sglang
      tensor-parallel-size: 1
 
@@ -314,8 +313,7 @@ of the serving itself.
    * - ``inference.remote``
      - ``url`` and the names of two token variables: the engines run on another host
      - Unset: the engines run on this host
-   * - ``inference.upstream-url``, ``inference.upstream-model``, ``inference.upstream-api``,
-       ``inference.upstream-api-key``
+   * - ``inference.upstream-url``, ``inference.upstream-api``, ``inference.upstream-api-key``
      - An HTTP provider, for a recipe that trains no weights. ``upstream-api`` is ``openai``, ``responses`` or
        ``anthropic``.
      - Unset
@@ -344,14 +342,14 @@ of the serving itself.
      - The GPUs of this host
      - ``reef-infra[vllm]``, and vLLM in the GPU environment
      - None
-     - Serves full weights only. One engine: ``inference.num-gpus`` equals ``inference.tensor-parallel-size``.
+     - Serves full weights only. One engine in each group: its GPU count equals its tensor parallel size.
      - Fake: `tests/inference/engines/vllm/ <../../tests/inference/engines/vllm>`__ answers vLLM's HTTP routes with a stand-in.
        Real, opt-in: ``python -m tests.smoke.native_inference`` on a GPU host.
-   * - A remote GPU host: ``inference.remote.url``
+   * - Remote GPU hosts: ``inference.remote.components``
      - A host that runs ``python -m reef.inference.remote``, with SGLang or vLLM
      - On that host: Reef and the engine
      - ``REEF_REMOTE_CONTROL_TOKEN``, ``REEF_REMOTE_INFERENCE_TOKEN``, with two different values
-     - Each URL of ``inference.remote.slot-urls`` serves one more version, of full weights only
+     - Full-weight versions serve in engine groups on any component with room; adapters on the first component
      - Fake: `test_remote_inference.py <../../tests/inference/test_remote_inference.py>`__ runs the component
        over HTTP, with stand-ins for the engines
    * - The training backend's own serving: ``inference.serving: trainer``
@@ -394,7 +392,6 @@ The deployment file names the factory by its reference
 .. code:: yaml
 
    inference:
-     model-path: Qwen/Qwen3-8B
      # The serving runtime: a RuntimeFactory class. The factory gets serving-config as its config.
      serving: tests.support.training_deployment:LocalServingFactory
      serving-config:
@@ -442,6 +439,11 @@ process: the subclass names only its factory.
      - A Reef process builds the component or reads its facts
      - The config of the component. Its ``type`` is the reference of the factory. It names no algorithm of the
        recipe: each job's ``objective`` parameter names the algorithm that trains it.
+   * - ``trains_scenario_models``, ``configured_model(settings)``
+     - One of the two
+     - ``reef serve`` reads the deployment file
+     - Whether the backend trains the model that each scenario names; else the one model that its training options
+       name, such as Spindle's ``base``. ``reef serve`` refuses a backend that does neither.
    * - ``default_serving``, ``trainer_serving_config(settings)``, ``engine_weights(settings)``
      - No
      - Reef selects the serving of a deployment that names none
@@ -573,6 +575,8 @@ Its deployment class:
 
        component_type = "tests.support.training_deployment:component_factory"
        default_serving = "trainer"
+       # Each scenario names the model that it trains.
+       trains_scenario_models = True
 
        def trainer_serving_config(self, settings):
            return {"type": LocalServingFactory.kind}
@@ -596,7 +600,7 @@ fields of the dataclass that the factory's ``config_type`` returns, with a hyphe
 - No test of CI trains on a GPU or calls the Tinker service. The TTT-Discover recipe states that its Tinker backend
   has no measured results.
 - An algorithm with its own loss needs one class for each backend
-  (`Recipe classes <../reference/recipe-classes.rst#algorithm>`__). The built-in ``sft`` algorithm has a class for
+  (`Recipe classes <../user-guide/recipes/recipe-classes.rst#algorithm>`__). The built-in ``sft`` algorithm has a class for
   Slime and a class for Tinker only.
 
 Activation rule
@@ -611,7 +615,7 @@ when a person activates it. Control calls it at two moments:
    activates the version when the answer is true.
 
 A plain ``Evaluation`` answers in ``accepts`` instead. `When control asks
-<../reference/recipe-classes.rst#when-control-asks>`__ compares the two kinds of class.
+<../user-guide/recipes/recipe-classes.rst#when-control-asks>`__ compares the two kinds of class.
 
 **Base class.** ``ActivationRule`` (`reef/core/activation.py <../../reef/core/activation.py>`__; the built-in rules
 are in `reef/evaluation/activation.py <../../reef/evaluation/activation.py>`__).
@@ -640,12 +644,12 @@ are in `reef/evaluation/activation.py <../../reef/evaluation/activation.py>`__).
      - The rule
 
 **Setting.** The ``activation`` section of the recipe file, ``recipe.yaml``, for every scenario that mounts it
-(`The activation section <../reference/configuration-recipe.rst#the-activation-section>`__). For a weight recipe,
+(`The activation section <../user-guide/recipes/recipe-file.rst#the-activation-section>`__). For a weight recipe,
 the rule that decides is, in order (`Who decides <write-a-recipe.rst#who-decides>`__):
 
 #. the scenario's own ``activation`` setting, a built-in rule (below);
 #. else the recipe file's ``activation`` section;
-#. else the recipe class's ``evaluation`` (`Recipe classes <../reference/recipe-classes.rst#evaluation>`__). Its
+#. else the recipe class's ``evaluation`` (`Recipe classes <../user-guide/recipes/recipe-classes.rst#evaluation>`__). Its
    default is ``always``.
 
 An activation rule subclasses ``Evaluation`` and can take a config. For a weight recipe, control never calls its
@@ -706,7 +710,7 @@ imports:
 
 **Minimal example.** A rule with one setting, the test double of the repository
 (`activation_rule_plugin.py <../../tests/support/activation_rule_plugin.py>`__). It serves the new versions of one
-component, which matters for a `composite recipe <../reference/configuration-recipe.rst#composite-recipes>`__ with a
+component, which matters for a `composite recipe <../user-guide/recipes/recipe-file.rst#composite-recipes>`__ with a
 weight component and a harness component:
 
 .. code:: python
@@ -749,9 +753,10 @@ Sandbox
 
 **What it does.** It runs a task away from the Reef process. Two services start sandboxes:
 
-- The evaluation service runs each rollout of an evaluation in one Harbor environment: Docker, E2B or Modal.
-- The training service runs the evaluation runs of a harness recipe (``harness.executor``) and the coding agent of a
-  harness method (``harness.agent.sandbox``) on a program executor.
+- The evaluation service runs each rollout of an evaluation in one Harbor environment: Docker, E2B or Modal
+  (``sandbox.tasks``).
+- The training service runs the evaluation runs of a harness recipe (``sandbox.harness-runs``) and the coding agent of
+  a harness method (``sandbox.harness-agent``) on a program executor.
 
 **Base class.** A cloud sandbox provider is a subclass of ``RemoteExecutor`` and one of ``RemoteSession``
 (`reef/execution/sandbox/remote.py <../../reef/execution/sandbox/remote.py>`__). The base classes copy the files,
@@ -826,26 +831,29 @@ The session's abstract methods, as the base class declares them:
    def stop(self) -> None:
        """Stop the sandbox."""
 
-**Setting.** An evaluation names its environment in the request: ``"environment": "e2b"`` in the body of
-``POST /reef/scenarios/{scenario}/evaluations``; the default is ``docker``. The ``harness`` section of the deployment
-file, ``serve.yaml``, names the executor of the harness runs, with the executor's options in ``sandbox``
-(`harness.yaml <../../tests/contributing/data/production_interfaces/harness.yaml>`__):
+**Setting.** The ``sandbox`` section of the deployment file, ``serve.yaml``, has one subsection for each purpose.
+Each subsection names a ``provider``:
+
+- ``sandbox.tasks.provider`` is the Harbor environment of the evaluations and the generator (default ``docker``).
+  An evaluation can name another in its request: ``"sandbox": "e2b"`` in the body of
+  ``POST /reef/scenarios/{scenario}/evaluations``.
+- ``sandbox.harness-runs`` is the sandbox of the runs of a harness recipe (default ``none``), with the provider's
+  options beside ``provider``
+  (`harness.yaml <../../tests/contributing/data/production_interfaces/harness.yaml>`__):
 
 .. code:: yaml
 
-   harness:
-     # The harness adapter: a built-in name, or a name of the reef.harness_adapters entry point group.
-     adapter: pi
-     # Where the evaluation runs execute: local, sandbox, e2b, modal, or a RemoteExecutor class.
-     executor: tests.support.remote_sandbox_plugin:StandInRemoteExecutor
-     # The options of the executor: its from_config gets this section.
-     sandbox:
+   sandbox:
+     harness-runs:
+       # Where the runs of a harness recipe execute: none, host, e2b, modal, or a RemoteExecutor class.
+       provider: tests.support.remote_sandbox_plugin:StandInRemoteExecutor
+       # The provider's options: its from_config gets them.
        region: eu
 
-``harness.agent.sandbox`` selects the sandbox of the coding agent in the same way. It takes ``bwrap``,
-``seatbelt``, ``none``, ``e2b``, ``modal`` or a class reference. Unset, it is the local sandbox of the host, where
-the host has one. One evaluation process holds ``evaluation.max-sandboxes`` sandboxes at once (4 by default), in any
-environment.
+- ``sandbox.harness-agent`` selects the sandbox of the coding agent in the same way. It takes ``host``, ``none``,
+  ``e2b``, ``modal`` or a class reference. Unset, it is the host's sandbox, where the host has one.
+
+One evaluation process holds ``evaluation.max-sandboxes`` sandboxes at once (4 by default), in any environment.
 
 .. list-table::
    :header-rows: 1
@@ -856,32 +864,32 @@ environment.
      - Credentials (environment variables)
      - Limits
      - Tested by
-   * - ``docker``: evaluation environment
+   * - ``docker``: tasks
      - The Docker daemon of the host of the evaluation service
      - None
      - None
      - Builds the image of each task on that host
      - Fake: `test_rollout_worker.py <../../tests/evaluation/test_rollout_worker.py>`__ runs each rollout with
        a stand-in for the task run. The tests start no container.
-   * - ``e2b``: evaluation environment and executor
+   * - ``e2b``: tasks, harness runs, harness agent
      - E2B sandboxes
      - ``reef-infra[e2b]``
      - ``E2B_API_KEY``
-     - A task with several Compose services needs an AgentENV deployment. As an executor: E2B grants a sandbox
+     - A task with several Compose services needs an AgentENV deployment. For a harness: E2B grants a sandbox
        one hour at a time, and Reef renews it; ``egress_hosts`` and ``limits`` are refused.
      - Fake: `test_e2b_executor.py <../../tests/harness/test_e2b_executor.py>`__ and
        `tests/sandbox/ <../../tests/sandbox>`__. Real, opt-in:
        `test_e2b_run.py <../../tests/smoke/test_e2b_run.py>`__ with ``REEF_TEST_E2B=1``.
-   * - ``modal``: evaluation environment and executor
+   * - ``modal``: tasks, harness runs, harness agent
      - Modal sandboxes
      - ``reef-infra[modal]``
      - ``MODAL_TOKEN_ID``, ``MODAL_TOKEN_SECRET``, or the profile of ``~/.modal.toml``
-     - A sandbox lives 24 hours at most. As an executor: the sandboxes are in the Modal app ``reef-sandboxes``,
+     - A sandbox lives 24 hours at most. For a harness: the sandboxes are in the Modal app ``reef-sandboxes``,
        and ``egress_hosts`` and ``limits`` are refused.
      - Fake: `test_modal_executor.py <../../tests/sandbox/test_modal_executor.py>`__ replaces the Modal SDK.
        Real, opt-in: `test_modal_sandbox.py <../../tests/smoke/test_modal_sandbox.py>`__ with
        ``REEF_TEST_MODAL=1``.
-   * - ``sandbox``: executor
+   * - ``host``: harness runs, harness agent (its default)
      - bubblewrap on Linux, Seatbelt on macOS, on the Reef host
      - None; ``bwrap`` on the host
      - None
@@ -889,7 +897,7 @@ environment.
      - Real: the tests marked ``sandbox`` run bubblewrap in CI
        (`test_native_harness.py <../../tests/harness/test_native_harness.py>`__). Seatbelt: tests that run on
        macOS only, which CI does not run.
-   * - ``local``: executor (default)
+   * - ``none``: harness runs (its default), harness agent
      - The Reef host, with no isolation
      - None
      - None

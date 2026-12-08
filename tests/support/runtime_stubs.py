@@ -9,6 +9,7 @@ from typing import Any
 
 from reef.artifact import Artifact, DefaultStart
 from reef.artifact.components import ComponentSpec
+from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import ReefError
 from reef.core.evaluation import PolicyModel
@@ -21,7 +22,6 @@ from reef.harness.adapters import get_adapter
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceBackend, InferenceHandler, InferenceRuntime
 from reef.inference.serving import OpenedEngines, ServingEngines
-from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.storage.data.job_data import JobDataKind
 from reef.storage.data.store import DataStore
 from reef.train.component import (
@@ -281,9 +281,10 @@ class StubInferenceRuntime(InferenceRuntime):
         except ValueError:
             return None
 
-    def endpoint_model_name(self, scenario: str) -> str | None:
-        """The configured model for a snapshot without weights; None when the stub names no model."""
-        return self.served_model_name(scenario) or None
+    def endpoint_model_name(self, scenario: str, model: str | None = None) -> str | None:
+        """The scenario's model, else the configured model, for a snapshot without weights; None when neither
+        names one, as on an inference proxy."""
+        return model or self.served_model_name(scenario) or None
 
     def serve(self, artifact: Artifact) -> str:
         # A runtime makes local the artifact that it loads, as the engines of ``reef.inference.serving`` do.

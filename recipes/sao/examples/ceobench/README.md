@@ -65,7 +65,7 @@ seed on the same stack would start from the first seed's adapter.
 The value model does not have to start cold. To reuse an earlier critic:
 
 1. Copy its `checkpoints/megatron-critic/iter_N` and `latest_checkpointed_iteration.txt` into `$RUN_DIR/critic-init`.
-2. Uncomment `critic-init` in `serve.yaml`.
+2. Uncomment `critic-init: /var/lib/reef/critic-init` under `training.options` in `serve.yaml`.
 
 Both the weights and the optimizer load at the first start. The critic then trains alone for two commits before the
 actor's first update (`num-critic-only-steps`). When `critic-init` is set, an empty directory fails startup. For a

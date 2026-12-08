@@ -119,31 +119,31 @@ def test_local_executor_kills_the_tree_on_timeout(tmp_path: Path) -> None:
 
 def test_build_executor_defaults_to_local() -> None:
     assert isinstance(build_executor(None), LocalExecutor)
-    assert isinstance(build_executor({"executor": "local"}), LocalExecutor)
+    assert isinstance(build_executor({"provider": "none"}), LocalExecutor)
 
 
 def test_build_executor_rejects_an_unknown_kind() -> None:
-    with pytest.raises(ReefError, match=r"unknown run executor 'vm'.*or 'package\.module:ClassName'"):
-        build_executor({"executor": "vm"})
+    with pytest.raises(ReefError, match=r"unknown sandbox.harness-runs.provider 'vm'.*or 'package\.module:ClassName'"):
+        build_executor({"provider": "vm"})
 
 
 def test_build_executor_builds_a_provider_that_a_reference_names() -> None:
-    executor = build_executor({"executor": STAND_IN_PROVIDER, "sandbox": {"region": "eu"}})
+    executor = build_executor({"provider": STAND_IN_PROVIDER, "region": "eu"})
     assert isinstance(executor, StandInRemoteExecutor) and executor.region == "eu"
 
 
 @pytest.mark.parametrize(
     ("reference", "message"),
     [
-        ("tests.support.remote_sandbox_plugin:Missing", "cannot import harness.executor"),
+        ("tests.support.remote_sandbox_plugin:Missing", "cannot import sandbox.harness-runs.provider"),
         ("tests.support.remote_sandbox_plugin:RemoteExecutor", "names an abstract class"),
         ("reef.execution.sandbox.process:LocalExecutor", "must name a class that inherits RemoteExecutor"),
-        ("no_such_package:Provider", "cannot import harness.executor"),
+        ("no_such_package:Provider", "cannot import sandbox.harness-runs.provider"),
     ],
 )
 def test_build_executor_refuses_a_reference_without_a_usable_provider(reference: str, message: str) -> None:
     with pytest.raises(PluginConfigError, match=message):
-        build_executor({"executor": reference})
+        build_executor({"provider": reference})
 
 
 def test_sandbox_preflight_fails_fast_without_bubblewrap(monkeypatch) -> None:
@@ -152,7 +152,7 @@ def test_sandbox_preflight_fails_fast_without_bubblewrap(monkeypatch) -> None:
     with pytest.raises(SandboxUnavailableError, match="bubblewrap"):
         BwrapExecutor().preflight()
     with pytest.raises(ReefError, match="bubblewrap"):
-        build_executor({"executor": "sandbox"})
+        build_executor({"provider": "host"})
 
 
 def _probe_result(monkeypatch, returncode: int, stderr: str = "") -> list[list[str]]:
@@ -268,8 +268,9 @@ def test_build_executor_reads_sandbox_limits(monkeypatch) -> None:
     _probe_result(monkeypatch, 0)
     executor = build_executor(
         {
-            "executor": "sandbox",
-            "sandbox": {"egress_hosts": ["127.0.0.1:8000"], "limits": {"cpu_seconds": 30, "memory_bytes": 1 << 30}},
+            "provider": "host",
+            "egress_hosts": ["127.0.0.1:8000"],
+            "limits": {"cpu_seconds": 30, "memory_bytes": 1 << 30},
         }
     )
     assert isinstance(executor, BwrapExecutor)
@@ -283,7 +284,7 @@ def test_sandbox_explicit_environment_and_isolation_marker(monkeypatch, tmp_path
     monkeypatch.setattr("reef.execution.sandbox.config.host_sandbox", lambda: BwrapExecutor)
     monkeypatch.setattr(BwrapExecutor, "preflight", lambda self: None)
     executor = build_executor(
-        {"executor": "sandbox", "sandbox": {"env_from": ["REMOTE_KEY"]}},
+        {"provider": "host", "env_from": ["REMOTE_KEY"]},
         environ={"REMOTE_KEY": "deliberately-forwarded", "UNRELATED_SECRET": "must-not-leak"},
     )
     assert isinstance(executor, BwrapExecutor)
@@ -296,13 +297,13 @@ def test_sandbox_explicit_environment_and_isolation_marker(monkeypatch, tmp_path
     assert "UNRELATED_SECRET" not in env
     assert "deliberately-forwarded" not in repr(executor)
     with pytest.raises(ReefError, match="requires environment variable 'REMOTE_KEY'"):
-        build_executor({"executor": "sandbox", "sandbox": {"env_from": ["REMOTE_KEY"]}}, environ={})
+        build_executor({"provider": "host", "env_from": ["REMOTE_KEY"]}, environ={})
 
 
 @pytest.mark.parametrize("names", ["REMOTE_KEY", [None], [""]])
 def test_sandbox_refuses_invalid_env_from(names) -> None:
     with pytest.raises(ReefError, match="env_from must list environment variable names"):
-        build_executor({"executor": "sandbox", "sandbox": {"env_from": names}})
+        build_executor({"provider": "host", "env_from": names})
 
 
 @pytest.mark.parametrize(("platform", "sandbox"), [("darwin", SeatbeltExecutor), ("linux", BwrapExecutor)])
@@ -314,9 +315,7 @@ def test_host_sandbox_follows_the_platform(monkeypatch, platform: str, sandbox: 
 def test_build_executor_selects_seatbelt_on_macos(monkeypatch) -> None:
     monkeypatch.setattr("reef.execution.sandbox.config.host_sandbox", lambda: SeatbeltExecutor)
     monkeypatch.setattr(SeatbeltExecutor, "preflight", lambda self: None)
-    executor = build_executor(
-        {"executor": "sandbox", "sandbox": {"egress_hosts": ["127.0.0.1:8000"], "limits": {"cpu_seconds": 30}}}
-    )
+    executor = build_executor({"provider": "host", "egress_hosts": ["127.0.0.1:8000"], "limits": {"cpu_seconds": 30}})
     assert isinstance(executor, SeatbeltExecutor)
     assert executor.egress_hosts == ("127.0.0.1:8000",)
     assert executor.limits == SandboxLimits(cpu_seconds=30)

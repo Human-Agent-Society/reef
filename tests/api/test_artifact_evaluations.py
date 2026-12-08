@@ -49,6 +49,7 @@ from reef.control.operations.evaluation_results import (
     EvaluationResults,
     rollout_work,
 )
+from reef.control.recipe import Recipe
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.control.workers import work_retention
 from reef.core.artifact_selection import ArtifactSelection
@@ -88,7 +89,6 @@ from reef.harness.harbor.agent import TreeAgent
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.tree import HarnessTree
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
-from reef.recipe import Recipe
 from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkQueue
 from reef.storage.data.store import NewItem
 from reef.storage.data.tasks import files_digest
@@ -944,7 +944,7 @@ def test_an_evaluation_on_e2b_adds_the_rollouts_of_each_task_whose_template_item
             body = {
                 "artifact_id": artifact_id,
                 "harness": {"name": "terminus-2"},
-                "environment": "e2b",
+                "sandbox": "e2b",
                 "rollouts_per_task": 2,
                 "max_concurrent_rollouts": 2,
             }
@@ -1006,7 +1006,7 @@ def test_a_failed_template_item_still_adds_its_tasks_rollouts_and_a_cancel_ends_
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
-            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "environment": "e2b"}
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "sandbox": "e2b"}
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
             assert response.status == 202, await response.text()
             evaluation_id = (await response.json())["evaluation_id"]
@@ -1046,7 +1046,7 @@ def test_a_resume_of_an_e2b_evaluation_needs_the_rollouts_of_the_tasks_before_it
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
-            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "environment": "e2b"}
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "sandbox": "e2b"}
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
             assert response.status == 202, await response.text()
             evaluation_id = (await response.json())["evaluation_id"]
@@ -1083,7 +1083,7 @@ def test_an_evaluation_on_e2b_builds_the_templates_of_the_next_tasks_ahead(tmp_p
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
-            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "environment": "e2b"}
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "sandbox": "e2b"}
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
             assert response.status == 202, await response.text()
             evaluation_id = (await response.json())["evaluation_id"]
@@ -1132,7 +1132,7 @@ def test_the_template_worker_builds_for_the_owner_of_the_scenarios_record_not_it
         async with TestClient(server) as client:
             # The scenario's name says nothing of the owner whose data holds its tasks.
             artifact_id = await created(client, tmp_path, "add", owner="workspace-7")
-            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "environment": "e2b"}
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "sandbox": "e2b"}
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
             assert response.status == 202, await response.text()
             evaluation_id = (await response.json())["evaluation_id"]
@@ -1194,7 +1194,7 @@ def test_with_prepared_templates_required_a_failed_template_runs_no_trial_and_a_
             body = {
                 "artifact_id": artifact_id,
                 "harness": {"name": "terminus-2"},
-                "environment": "e2b",
+                "sandbox": "e2b",
                 "rollouts_per_task": 2,
             }
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
@@ -1281,7 +1281,7 @@ def test_with_prepared_templates_required_a_retry_that_waits_for_its_template_ho
             body = {
                 "artifact_id": artifact_id,
                 "harness": {"name": "terminus-2"},
-                "environment": "e2b",
+                "sandbox": "e2b",
                 "max_concurrent_rollouts": 1,
             }
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
@@ -1631,6 +1631,32 @@ def test_an_evaluation_with_a_harbor_agent_starts_without_reading_a_task_file(tm
     asyncio.run(run())
 
 
+def test_an_evaluation_without_a_sandbox_runs_in_the_deployments_task_sandbox(tmp_path: Path) -> None:
+    """A request that names no sandbox takes ``sandbox.tasks.provider``; a request that names one keeps it, and a
+    request that names the old key ``environment`` is refused."""
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+
+    async def run() -> None:
+        evaluations = ArtifactEvaluations(dispatcher, task_sandbox_provider="modal")
+        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "task_names": ["sort"]}
+            response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
+            assert response.status == 202, await response.text()
+            assert (await response.json())["request"]["sandbox"] == "modal"
+            named = {**body, "sandbox": "docker"}
+            response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=named)
+            assert response.status == 202, await response.text()
+            assert (await response.json())["request"]["sandbox"] == "docker"
+            # A client's request that names the old key is refused; stored values keep reading it.
+            old = {**body, "environment": "e2b"}
+            response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=old)
+            assert response.status == 400 and "names its sandbox provider in sandbox" in await response.text()
+
+    asyncio.run(run())
+
+
 def test_a_cancelled_evaluation_fails_with_its_rollouts_and_starts_no_waiting_rollout(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     queue = dispatcher.queue
@@ -1748,7 +1774,7 @@ def test_a_deferred_evaluation_task_uses_the_files_from_its_keyed_start(tmp_path
             body = {
                 "artifact_id": artifact_id,
                 "harness": {"name": "terminus-2"},
-                "environment": "e2b",
+                "sandbox": "e2b",
                 "max_concurrent_rollouts": 1,
                 "start_id": "stable-tasks",
             }
@@ -2962,7 +2988,7 @@ def test_a_tree_in_a_remote_environment_bridges_its_container_to_the_proxy(tmp_p
             artifact_id = await created(client, tmp_path, "add")
             await client.post("/reef/scenarios", headers=AUTH, json={"name": "other", "owner": "s"})
             item_id = tree_item(dispatcher, harness_tree(tmp_path / "tree"))
-            body = {"artifact_id": artifact_id, "harness": {"item": item_id}, "environment": "modal"}
+            body = {"artifact_id": artifact_id, "harness": {"item": item_id}, "sandbox": "modal"}
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
             assert response.status == 202, await response.text()
             answer = await finished(client, (await response.json())["evaluation_id"])
@@ -3013,7 +3039,7 @@ def test_an_artifact_item_that_cannot_run_is_refused_before_any_rollout(
             body = {
                 "artifact_id": artifact_id,
                 "harness": {"item": tree_item(dispatcher, uri, **options), **extra},
-                "environment": environment,
+                "sandbox": environment,
             }
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
             assert response.status == 400 and reason in await response.text()
@@ -3091,7 +3117,7 @@ def test_settlement_reads_scores_only_after_the_failure_check_can_stop_the_run(
             harness={"name": "terminus-2"},
             task_names=("add",),
             rollouts_per_task=12,
-            environment=environment,
+            sandbox=environment,
             max_failed_fraction=0.5,
         )
         with dispatcher.locked_scenario("s") as current:
@@ -3725,6 +3751,7 @@ def test_a_scenario_activation_overrides_the_deployment_rule_and_applies_again_a
                 "served": {"weights": {active: 100}},
                 "samples_config": {},
                 "recipe": None,
+                "model": None,
                 "job_parameters": {"trajectory": {}, "task": {}},
             }
             rule = {"module": "always", "config": {"review_kinds": ["skill"]}}

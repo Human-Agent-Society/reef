@@ -51,10 +51,14 @@ def settings_values(config: Mapping[str, Any]) -> dict[str, Any]:
 
 
 class TinkerDeployment(InProcessTrainingDeployment):
-    """Train with Tinker in the Reef server; serve through Tinker's sampler unless the inference section says otherwise."""
+    """Train with Tinker in the Reef server; serve through Tinker's sampler unless the inference section says otherwise.
+
+    Each scenario trains a LoRA of the model that it names, so the deployment may name no model.
+    """
 
     component_type = "reef.train.tinker_backend.launch:component_factory"
     requires_local_model = False
+    trains_scenario_models = True
     default_serving = "trainer"
 
     def prepare(self, config: dict[str, Any], settings: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
@@ -105,31 +109,15 @@ class TinkerComponentFactory(TrainingComponentFactory):
         return TinkerFacts.of(model_path, TinkerSettings(**settings_values(config)))
 
     def __call__(self, config: Mapping[str, Any], model_path: str, environ: Mapping[str, str]) -> TrainingComponent:
-        from reef.integration.tinker.sampling import TinkerSDKSampler
-        from reef.train.tinker_backend.client import TinkerSDKClient
+        from reef.train.tinker_backend.client import TinkerSDKModelClients
         from reef.train.tinker_backend.component import TinkerTrainingComponent
 
         settings = TinkerSettings(**settings_values(config))
         key = environ.get(settings.api_key_env)
         if not key:
             raise ValueError(f"Tinker requires the environment variable {settings.api_key_env}")
-        client = TinkerSDKClient(model_path, settings, key, lora_rank=settings.lora_rank, seed=settings.seed)
-        sampler = None
-        try:
-            # The sampler of the component's own rollouts, for task jobs.
-            sampler = TinkerSDKSampler(
-                model_path,
-                api_key=key,
-                project_id=settings.project_id,
-                base_url=settings.base_url,
-                timeout_s=settings.inference_timeout_s,
-            )
-            return TinkerTrainingComponent(model_path, settings, client, sampler=sampler)
-        except BaseException:
-            client.close()
-            if sampler is not None:
-                sampler.close()
-            raise
+        # The clients of each job's model, with the sampler of the component's own rollouts for task jobs.
+        return TinkerTrainingComponent(model_path or None, settings, TinkerSDKModelClients(settings, key))
 
 
 component_factory = TinkerComponentFactory()

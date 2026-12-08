@@ -1,5 +1,5 @@
 # Last human-confirmed consistent README pair.
 # After updating and reviewing both files, run:
 #   python .github/scripts/check_readme_i18n.py --write
-README.md: ec0c462331ea2b21c901becf1fe1049df0960710
-README.zh.md: 95ac5c078617ce41b6e738f529246448d4cb025c
+README.md: 7abe4feaaead8f1b5339a6bbb64f0e48e35055d3
+README.zh.md: 112deb6f2eeef9e474cb6ad24e78c754f5cd5921

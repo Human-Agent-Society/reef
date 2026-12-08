@@ -25,7 +25,6 @@ reef:
   run-dir: /var/lib/reef/run             # the stage's own logs and runtime config, beside its state
   token: ${REEF_TOKEN}                 # run.sh mints one per run directory
 inference:
-  model-path: ${SDFT_MODEL_PATH}
   timeout-s: 1800
   # Four single-GPU engines on their own four GPUs.
   num-gpus: "4"
@@ -59,21 +58,16 @@ training:
       max_storage_fraction: 0.80
       min_free_space_fraction: 0.10
       policy: latest
-    global_batch_size: 32              # MUST equal the stage's SDFT_PROMPTS_PER_STEP and recipe.yaml's job-samples
   options:
     reef-checkpoint-max-storage: "${training.config.checkpoint_retention.max_storage}"
     reef-checkpoint-max-storage-fraction: "${training.config.checkpoint_retention.max_storage_fraction}"
     reef-checkpoint-min-free-space-fraction: "${training.config.checkpoint_retention.min_free_space_fraction}"
     reef-checkpoint-policy: "${training.config.checkpoint_retention.policy}"
     megatron-to-hf-mode: "bridge"
-    hf-checkpoint: "${inference.model-path}"
     load: "${training.config.checkpoint_dir}/megatron"
     save: "${training.config.checkpoint_dir}/megatron"
     save-interval: "1"
     save-hf: "${training.config.checkpoint_dir}/hf/{rollout_id}"
-    num-rollout: "100000000"
-    rollout-batch-size: "${training.config.global_batch_size}"
-    global-batch-size: "${training.config.global_batch_size}"
     micro-batch-size: "1"
     actor-num-nodes: "1"
     actor-num-gpus-per-node: "4"
@@ -81,8 +75,6 @@ training:
     tensor-model-parallel-size: "4"
     pipeline-model-parallel-size: "1"
     seq-length: "8192"
-    rollout-max-response-len: "2048"
-    rollout-max-context-len: "8192"
     # Qwen2.5 architecture flags beyond the sizes Reef reads from the HF config.
     padded-vocab-size: "152064"
     position-embedding-type: "rope"
@@ -90,8 +82,6 @@ training:
     disable-bias-linear: true
     add-qkv-bias: true
     normalization: "RMSNorm"
-    attention-dropout: "0.0"
-    hidden-dropout: "0.0"
     attention-softmax-in-fp32: true
     accumulate-allreduce-grads-in-fp32: true
     attention-backend: "flash"
@@ -100,19 +90,6 @@ training:
     max-tokens-per-gpu: "16384"
     log-probs-chunk-size: "1024"
     ckpt-fully-parallel-save: true
-    # The reference's Figure 3 optimizer: TRL's AdamW (no weight decay) at
-    # 1e-5, cosine decay over the stage's steps after 10 warmup steps, clip 1.
-    optimizer: "adam"
-    lr: "1e-5"
-    lr-decay-style: "cosine"
-    lr-warmup-iters: "10"
-    lr-decay-iters: "${SDFT_LR_DECAY_ITERS}"
-    weight-decay: "0.0"
-    clip-grad: "1.0"
-    # Slime's own advantage and old-log-prob pass stays off for the sdft loss.
-    disable-compute-advantages-and-returns: true
-    n-samples-per-prompt: "1"
-    rollout-temperature: "1.0"
 storage:
   artifact-repository: /var/lib/reef/artifacts.git
   artifact-work-dir: /var/lib/reef/artifact-work

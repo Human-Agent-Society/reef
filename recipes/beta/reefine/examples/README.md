@@ -22,11 +22,11 @@ source .venv/bin/activate
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 reef serve -c recipes/beta/reefine/examples/configs/serve.yaml \
   --inference.upstream-url http://127.0.0.1:11434 \
-  --inference.upstream-model gemma4:26b \
   --inference.upstream-api-key dummy
 ```
 
-This uses a local Ollama model; change the endpoint, model and key for your provider. Leave the service running
+This uses a local Ollama endpoint; change the endpoint and key for your provider. The recipe file names the model,
+`gemma4:26b` (its `model` key); change it there. Leave the service running
 throughout the example.
 
 - It listens on `127.0.0.1:8901` and stores state under `~/.reef/reefine/`, outside the checkout.
@@ -118,7 +118,7 @@ request, saves results, and stops the service. Stop the manually started service
 cd recipes/beta/reefine/examples
 uv pip install -e .
 export REEF_UPSTREAM_URL=http://127.0.0.1:11434  # No /v1 suffix.
-export REEF_UPSTREAM_MODEL=gemma4:26b
+export REEFINE_MODEL=gemma4:26b
 export REEF_UPSTREAM_API_KEY=dummy
 export REEF_TOKEN=reef-local                  # Matches configs/serve-demo.yaml.
 

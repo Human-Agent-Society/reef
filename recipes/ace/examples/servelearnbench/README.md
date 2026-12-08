@@ -31,15 +31,17 @@ contract; the actor is ServeLearnBench and no pi task is executed.
 The example has two configuration files:
 
 - [serve.yaml](serve.yaml) is the deployment file that `reef serve` reads. It
-  holds no recipe. Its `harness` section sets the `pi` adapter and the state
+  holds no recipe or model. Its `harness` section sets the `pi` adapter and the state
   directory.
-- [recipe.yaml](recipe.yaml) is the recipe file. It selects `ACERecipe`, sets
+- [recipe.yaml](recipe.yaml) is the recipe file. It names the scenario model
+  through `REEF_MODEL`, selects `ACERecipe`, sets
   `training_mode: manual` and limits a step to two model calls. It sets no seed,
   so each comparison starts from empty rules.
 
 `run.py` mounts the recipe file on each scenario that it creates, as
-[`reef scenario mount`](../../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)
-does.
+[`reef scenario mount`](../../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)
+does. Its `--model` argument supplies the model for both scenarios and the
+benchmark actor, overriding any existing `REEF_MODEL` value.
 
 Reef's current [native vLLM integration](../../../../reef/inference/engines/vllm/__init__.py)
 buffers a turn before returning stream frames. This benchmark instead uses the
@@ -195,9 +197,11 @@ that stops is incomplete and must not be reported as a complete scenario.
   tests/recipes/ace tests/recipes/reasoning_bank -q
 ```
 
-The service test uses local canned model responses and the real receipt,
-sample, manual-request and publication path. It tests learned rules reaching
-the next episode and test records remaining isolated from learning samples.
+The service test uses local canned model responses, creates both scenarios
+through the driver and real HTTP route, and checks their model binding. It
+exercises the real receipt, sample, manual-request and publication path. It
+checks that learned rules reach the next episode and test records stay isolated
+from learning samples.
 It does **not** measure model quality. Source and installed-wheel CI install the
 pinned optional benchmark dependency so these cases run rather than skip. Campaign tests check matched
 test sets, complete outcomes, final counts, archive failure and process cleanup.

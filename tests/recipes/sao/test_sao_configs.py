@@ -54,7 +54,6 @@ from unittest.mock import patch
 
 import pytest
 import yaml
-
 from tests.support.config_helpers import load_deployment, mounted_deployment, recipe_file_of
 
 pytest.importorskip("torch")
@@ -193,7 +192,10 @@ _MEGATRON_ONLY_FLAGS = frozenset(
 # example's ``run.sh`` normally supplies these before invoking ``reef serve``;
 # setting them here makes the generated command testable without a GPU stack.
 _CONFIG_ENV = {
+    "GUIDANCE_MODEL_PATH": "/root/models/Qwen3-8B",
     "OPD_MODEL_PATH": "/root/models/Qwen3-8B-Base-SFT",
+    "REEF_AUTOENVSCALING_MODEL_PATH": "/root/models/Qwen3.5-9B",
+    "REEF_CONTINUAL_ENVS_MODEL_PATH": "/root/models/Qwen3.5-9B",
     "OPD_RUN_DIR": "/tmp/reef-opd-config-test",
     "OPD_TEACHER_PATH": "/root/models/Qwen3-32B",
     "REEF_TOKEN": "config-test-token",
@@ -205,7 +207,8 @@ _CONFIG_ENV = {
     # Tinker deployments check their API key's variable when they resolve.
     "TINKER_API_KEY": "config-test-key",
     "REEF_UPSTREAM_URL": "http://127.0.0.1:8000/v1",
-    "REEF_UPSTREAM_MODEL": "config-test-model",
+    "ACE_MODEL": "config-test-model",
+    "REEFINE_MODEL": "config-test-model",
     "REEF_MODEL": "config-test-model",
     "REEF_WORK": "/tmp/reef-config-test/ace-servelearnbench",
     "SAO_BATCH": "128",
@@ -300,9 +303,9 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     family (``loss_family_reference``)."""
     from reef.config.layout import selected_weight_training
     from reef.config.parsing import recipe_settings_from_mapping, service_config_from_mapping
+    from reef.control.recipe.base import job_algorithm_options
+    from reef.control.recipe.registry import recipe_class_for
     from reef.execution.executor.arguments import native_arguments
-    from reef.recipe.base import job_algorithm_options
-    from reef.recipe.registry import recipe_class_for
     from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, slime_arguments, teacher_options
     from reef.train.slime_backend.objectives import resolve_objective
     from reef.train.slime_backend.objectives.loss_families import loss_family_reference
@@ -315,18 +318,20 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     runtime = SlimeDeployment().component_config(asdict(settings))
     # The example's jobs name the recipe's default objective, with the deployment's job_parameters over it.
     default_parameters = weight_type.configured_parameters(config["reef"].get("job_parameters"), "slime")
-    objective = next(
-        default_parameters[kind]["objective"]
+    parameters = next(
+        default_parameters[kind]
         for kind in ("trajectory", "task")
         if default_parameters.get(kind, {}).get("objective")
     )
+    objective = parameters["objective"]
     algorithm = resolve_objective(objective)
     loss_family = algorithm.loss_family
-    # As a job's driver does (job_family_arguments): the family's loss type, and as its flags the algorithm's
-    # options, which the recipe puts in each job's parameters, and the teacher's. The teacher's address reaches the
+    # As a job's driver does (job_slime_arguments): the deployment's arguments, then the job's training
+    # hyperparameters (its options), the family's loss type, and as its flags the algorithm's options, which the
+    # recipe puts in each job's parameters, and the teacher's. The teacher's address reaches the
     # Reef server as an environment variable once its service is up.
     environ = {TEACHER_URL_ENV: "http://127.0.0.1:30010"}
-    arguments = slime_arguments(runtime["settings"])
+    arguments = [*slime_arguments(runtime["settings"]), *native_arguments(parameters.get("options", {}))]
     algorithm_options = job_algorithm_options(recipe_settings_from_mapping(config).algorithm_options)
     options = {**algorithm_options, **teacher_options(runtime["settings"], environ)}
     flags = native_arguments({f"{loss_family}-{name}": value for name, value in options.items()})
@@ -500,9 +505,9 @@ def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
     from reef.api.assembly.server import DeploymentRecipes
     from reef.api.assembly.serving import inference_handler_factory_for
     from reef.config.parsing import service_config_from_mapping
+    from reef.control.recipe import WeightTrainingRecipe
     from reef.deploy.execution import validate_processes
     from reef.deploy.scenario_cli import recipe_object
-    from reef.recipe import WeightTrainingRecipe
 
     with patch.dict(os.environ, _CONFIG_ENV, clear=False):
         config = load_deployment(config_path)

@@ -55,6 +55,10 @@ function documentHeadings(file) {
   if (extname(file) === ".rst") {
     const html = compileForHeadings(readFileSync(file, "utf8"));
     for (const match of html.matchAll(/<h[1-6] id="([^"]+)">/g)) headings.add(match[1]);
+    // An endpoint block keeps the anchor of its route, as lib/docs.ts endpointId gives it.
+    for (const match of readFileSync(file, "utf8").matchAll(/^\.\. container:: endpoint\n\n   ``([A-Z]+ \/[^`\s]*)``$/gm)) {
+      headings.add(match[1].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, ""));
+    }
   } else {
     // The ids that lib/docs.ts gives a README's headings, which are GitHub's.
     const slugger = new GithubSlugger();

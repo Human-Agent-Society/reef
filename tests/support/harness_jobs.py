@@ -25,6 +25,10 @@ from tests.support.trajectories import recorded_trajectory
 
 from reef.api.assembly.server import with_harness_components
 from reef.artifact.artifact import ArtifactNotFoundError
+from reef.control.recipe import Recipe
+from reef.control.recipe.composite import component_recipes
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.errors import ConfigError
 from reef.core.evaluation import CandidateEvaluationPlugin
@@ -40,10 +44,6 @@ from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
-from reef.recipe import Recipe
-from reef.recipe.composite import component_recipes
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.stages import PipelineSettings
 from reef.train.backend import ArtifactTextFiles, CommittedArtifacts
 from reef.train.harness_backend import AgentExecution, HarnessAlgorithm, HarnessJob, Workspace
 from reef.train.harness_backend.agent.settings import AgentSettings
@@ -283,16 +283,23 @@ def configured_live(
     environ: Mapping[str, str] | None = None,
     harness: Mapping[str, Any] | None = None,
     execution: Mapping[str, Any] | None = None,
+    sandbox: Mapping[str, Any] | None = None,
 ) -> LiveObjects:
     """``live`` with the harness objects that the training service builds for a deployment whose ``harness``
     section is ``harness`` (the defaults when None) (``with_harness_components``), and the job objects of the harness
     recipe of ``recipe``, as the service builds them for a job of that recipe. ``live`` defaults to the runtime
     ``runtime()`` alone; ``environ`` holds the variables that the component's sandbox and agent read, none by
-    default. ``execution`` is a config whose ``execution.evolution`` places the run workers. Raise ``ConfigError``
-    for a setting that builds nothing usable."""
+    default. ``execution`` is a config whose ``execution.evolution`` places the run workers. ``sandbox`` is the
+    deployment's ``sandbox`` section: its ``harness_runs`` and ``harness_agent``. Raise ``ConfigError`` for a setting
+    that builds nothing usable."""
     live = LiveObjects(runtime=runtime()) if live is None else live
+    sandbox = sandbox or {}
     try:
-        settings = HarnessDeploymentSettings.from_config(harness or {}, setting="harness")
+        settings = replace(
+            HarnessDeploymentSettings.from_config(harness or {}, setting="harness"),
+            run_sandbox=sandbox.get("harness_runs", {}),
+            agent_sandbox=sandbox.get("harness_agent"),
+        )
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
     built = with_harness_components(
@@ -319,9 +326,10 @@ def configured_component(
     environ: Mapping[str, str] | None = None,
     harness: Mapping[str, Any] | None = None,
     execution: Mapping[str, Any] | None = None,
+    sandbox: Mapping[str, Any] | None = None,
 ) -> HarnessTrainingComponent:
-    """The harness training component of ``configured_live(recipe, live, environ, harness, execution)``."""
-    return harness_component(configured_live(recipe, live, environ, harness, execution))
+    """The harness training component of ``configured_live(recipe, live, environ, harness, execution, sandbox)``."""
+    return harness_component(configured_live(recipe, live, environ, harness, execution, sandbox))
 
 
 def configured_objects(

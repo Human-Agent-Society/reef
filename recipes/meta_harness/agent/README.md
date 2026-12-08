@@ -23,7 +23,7 @@ selects. The recipe file (`recipe.yaml`) sets both:
 ```yaml
 # The recipe file: the recipe section that a scenario mounts.
 recipe:
-  implementation: reef.recipe.harness:HarnessEvolutionRecipe
+  implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
   config:
     training-mode: manual        # each POST /reef/train runs one job
     evolution:
@@ -37,11 +37,14 @@ recipe:
         statistic: mean
 ```
 
-The coding agent is the deployment's. Set it in the `harness` section of the deployment file (`serve.yaml`):
+The coding agent is the deployment's. Set it in the `harness` section of the deployment file (`serve.yaml`), and
+its sandbox in the `sandbox` section:
 
 ```yaml
 harness:
   agent:
     adapter: claude                # the coding agent that proposes
-    sandbox: bwrap
+sandbox:
+  harness-agent:
+    provider: host                 # bubblewrap on Linux, Seatbelt on macOS
 ```

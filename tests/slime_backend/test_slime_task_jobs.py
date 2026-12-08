@@ -33,7 +33,7 @@ from reef.train.slime_backend.rollouts import TASK_ROLLOUTS_FILE, TaskJobSource
 
 OBJECTIVE = "slime_dataset"
 FAMILY = "reef.train.slime_backend.objectives.native:SlimeNativeAlgorithm"
-HARBOR = {"environment": "modal", "concurrency": 4}
+HARBOR = {"sandbox": "modal", "concurrency": 4}
 
 
 class TaskRolloutGroup(SlimeRolloutGroup):
@@ -176,7 +176,7 @@ def test_a_task_job_runs_slimes_loop_over_its_tasks_and_reports_their_rewards(tm
     # The rollout manager reads how to run Harbor from the record, which holds no training method.
     record = group.records[0]
     assert [name for name, _ in record["tasks"]] == ["task-0", "task-1", "task-2"]
-    assert (record["skip_rollouts"], record["harbor"]["environment"]) == (0, "modal")
+    assert (record["skip_rollouts"], record["harbor"]["sandbox"]) == (0, "modal")
     assert status.metrics["rollout_rewards"] == {"task-0": [1.0] * 4, "task-1": [], "task-2": []}
     assert (status.metrics["rollout_samples"], status.metrics["removed_rollouts"]) == (4, 0)
 

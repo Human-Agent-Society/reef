@@ -12,7 +12,7 @@ memory and mounts it on a scenario. Copy it to start your own.
 ``minimal`` (`recipes/minimal/ <../../recipes/minimal/recipe.py>`__) fine-tunes the model on each agent run that
 passes your check. Each section below adds one class, in the same order: when Reef calls the class, what it gets,
 what it returns, and the code. The full contract of each class is in
-`Recipe classes <../reference/recipe-classes.rst>`__.
+`Recipe classes <../user-guide/recipes/recipe-classes.rst>`__.
 
 How Reef runs a recipe
 ----------------------
@@ -20,8 +20,8 @@ How Reef runs a recipe
 .. figure:: ../assets/recipe-by-service-light.svg
    :alt: The classes of a recipe at their steps of the loop. Control parses each report with the class report. The samples service calls make_sample of the class samples. A jobs class may arrange the samples of a job. The training service calls the class algorithm. Control calls accepts of the class evaluation, which decides whether the new version serves.
 
-Your agent calls the model through Reef, and Reef stores each call. When a run ends, your agent reports how good the
-run was. Control receives the report and puts the next piece of work in a queue. The samples, training and
+Your harness calls the model through Reef, and Reef stores each call. When a run ends, your harness reports how
+good the run was. Control receives the report and puts the next piece of work in a queue. The samples, training and
 evaluation services each take work from their queue, do it, and give the result back to control. Control and these
 services are four of the seven services of a deployment (`Services <../reference/services.rst>`__).
 
@@ -49,7 +49,7 @@ the data of one job, and its default takes the samples as they come.
        serve(version)
 
 The last step is simplified. Which method control calls at each moment depends on the kind of class:
-`When control asks <../reference/recipe-classes.rst#when-control-asks>`__.
+`When control asks <../user-guide/recipes/recipe-classes.rst#when-control-asks>`__.
 
 The recipe class names one class for each step. This is the whole recipe class of ``minimal``
 (`recipe.py <../../recipes/minimal/recipe.py>`__):
@@ -62,8 +62,8 @@ The recipe class names one class for each step. This is the whole recipe class o
 
    from recipes.minimal.report import RunReport
    from recipes.minimal.samples import PassedRuns
+   from reef.control.recipe import WeightTrainingRecipe
    from reef.evaluation.activation import AlwaysActivate
-   from reef.recipe import WeightTrainingRecipe
 
 
    @dataclass(frozen=True, kw_only=True)
@@ -96,7 +96,7 @@ It subclasses ``WeightTrainingRecipe`` because it trains model weights. A recipe
 The report
 ----------
 
-When a run ends, your agent sends a report to ``POST /reef/report``. Control parses the report with your report
+When a run ends, your harness sends a report to ``POST /reef/report``. Control parses the report with your report
 class before it stores the report.
 
 The class is a frozen dataclass that subclasses ``Report``. Each field is one field of the report. The field
@@ -127,7 +127,7 @@ default is required.
 
 A report without a score now gets 400 with the message ``score is required``. A report also names the receipts of
 the model calls that it is about, in ``references``. Reef reads them itself, so the class has no field for them. The
-allowed field types, and rules between fields, are in `Recipe classes <../reference/recipe-classes.rst#report>`__.
+allowed field types, and rules between fields, are in `Recipe classes <../user-guide/recipes/recipe-classes.rst#report>`__.
 
 The samples
 -----------
@@ -144,7 +144,7 @@ that report. ``context`` holds the report and the model calls of the runs that i
   Tinker, Reef records the reply in one form, whatever API the client called. A rule on the replies of a run reads
   every call, such as ``max(len(recorded_response(call.payload)) for call in context.inferences)``.
 
-The other members of ``context`` are in `Recipe classes <../reference/recipe-classes.rst#samples>`__.
+The other members of ``context`` are in `Recipe classes <../user-guide/recipes/recipe-classes.rst#samples>`__.
 
 ``make_sample`` returns one ``Sample``: one piece of training data. For a report that should not train, it returns
 ``SkippedReport(reason)``. The base class ``ReportSamples`` already returns a useful sample: the run's calls as one
@@ -196,7 +196,7 @@ To give a class a setting:
 
 The recipe file sets ``min_score`` as ``recipe.samples.min-score`` (`Run the recipe`_). ``make_sample`` must not
 call the network or a model. A class that needs a model judge, groups of reports, or samples without a report uses
-another base class (`Recipe classes <../reference/recipe-classes.rst#samples>`__).
+another base class (`Recipe classes <../user-guide/recipes/recipe-classes.rst#samples>`__).
 
 The job
 -------
@@ -304,7 +304,7 @@ unless a rule replaces it (`Who decides`_). It subclasses ``Evaluation`` (``from
 
 ``sides`` sets when control calls ``accepts``: with ``()``, when a training step publishes the version, with empty
 scores; with ``("candidate",)``, when an evaluation of the version finishes, with its scores. `When control asks
-<../reference/recipe-classes.rst#when-control-asks>`__ gives both cases, and those of an activation rule.
+<../user-guide/recipes/recipe-classes.rst#when-control-asks>`__ gives both cases, and those of an activation rule.
 
 The evaluation of a new version runs the tasks of the scenario's ``eval`` split
 (`HTTP API: evaluation <../reference/http-api-evaluation.rst>`__). Import them first:
@@ -352,7 +352,7 @@ For a weight recipe, the recipe class's ``evaluation`` decides, unless a rule re
 #. A scenario's ``activation`` setting, a built-in rule (`Scenario updates
    <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__), replaces everything below it.
 #. Else the recipe file's ``activation`` section, a rule with its config
-   (`The activation section <../reference/configuration-recipe.rst#the-activation-section>`__), replaces the class.
+   (`The activation section <../user-guide/recipes/recipe-file.rst#the-activation-section>`__), replaces the class.
 #. Else the recipe class's ``evaluation`` decides.
 
 An `activation rule <../reference/glossary.rst#activation-rule>`__ (``ActivationRule``) subclasses ``Evaluation``
@@ -364,8 +364,8 @@ recipe fails to load. Name ``evaluated`` in the recipe file's ``activation`` sec
 For your recipe's own decision, write an ``Evaluation``: ``sides`` and ``accepts``. Write an ``ActivationRule`` only
 for a rule that recipe files name with a config (`Activation rule <production-interfaces.rst#activation-rule>`__).
 Control asks a rule with ``activates`` and ``activates_evaluated``, not with ``accepts``
-(`When control asks <../reference/recipe-classes.rst#when-control-asks>`__). The other classes that Reef has are in
-`Recipe classes <../reference/recipe-classes.rst#evaluation>`__.
+(`When control asks <../user-guide/recipes/recipe-classes.rst#when-control-asks>`__). The other classes that Reef has are in
+`Recipe classes <../user-guide/recipes/recipe-classes.rst#evaluation>`__.
 
 Start your own recipe
 ---------------------
@@ -455,7 +455,7 @@ that is the cookbook of the checkout, so:
   not name it ``recipes``: when the cookbook of a checkout comes first on the import path, such as when you run
   from the checkout, ``recipes.<name>`` fails with ``No module named``.
 
-`Choose the implementation <../reference/configuration-recipe.rst#choose-the-implementation>`__ gives the rule.
+`Choose the implementation <../user-guide/recipes/recipe-file.rst#choose-the-implementation>`__ gives the rule.
 
 Write the test
 --------------
@@ -571,20 +571,37 @@ class and sets the settings of its classes (`recipe.yaml <../../recipes/minimal/
 
    recipe:
      implementation: recipes.minimal.recipe:MinimalRecipe
+     config:
+       job-parameters:
+         # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+         options:
+           num-rollout: 100000000
+           rollout-batch-size: 4
+           global-batch-size: 4
+           n-samples-per-prompt: 1
+           rollout-max-response-len: 256
+           optimizer: adam
+           lr: 1e-5
+           lr-decay-style: constant
+           weight-decay: 0.0
+           clip-grad: 1.0
+           # The sft loss reads no advantages: Slime's advantage pass stays off.
+           disable-compute-advantages-and-returns: true
      samples:
        # A run trains when its check scores it 1 or more.
        min-score: 1.0
      jobs:
-       # A job starts when four runs that passed wait: one optimizer step, training.config.global_batch_size.
+       # A job starts when four runs that passed wait: one optimizer step of global-batch-size above.
        job-samples: 4
 
 - ``recipe.samples`` fills the settings of the samples class: ``min-score`` becomes ``min_score`` of
   ``PassedRunsSettings``. The recipe file writes keys with hyphens.
-- ``recipe.jobs.job-samples`` is the number of samples of one job. On Slime, one job is one optimizer step, so the
-  deployment's batch size must be the same number. In the example's ``serve.yaml``, edit
-  ``training.config.global_batch_size``: ``training.options.global-batch-size`` reads it.
+- ``recipe.config.job-parameters`` holds the parameters of each job. On Slime, its ``options`` are the job's
+  training hyperparameters (`Set Slime's options <../reference/configuration-training.rst#set-slime-s-options>`__).
+- ``recipe.jobs.job-samples`` is the number of samples of one job. On Slime, one job is one optimizer step here, so
+  ``global-batch-size`` is the same number.
 
-`The recipe file <../reference/configuration-recipe.rst>`__ lists every section. Mount the file on a scenario of a
+`The recipe file <../user-guide/recipes/recipe-file.rst>`__ lists every section. Mount the file on a scenario of a
 running deployment:
 
 .. code:: bash
@@ -647,16 +664,16 @@ The base recipe already names a report class and a samples class: each reported 
 starts one job. So a harness recipe often writes only its algorithm. `Evolve a harness
 <../user-guide/evolve-your-harness.rst>`__ writes GEPA in full, and `its memory example
 <../user-guide/evolve-your-harness-memory.rst>`__ writes ReasoningBank. The rules of ``run`` are in `Recipe classes
-<../reference/recipe-classes.rst#harness-algorithm>`__.
+<../user-guide/recipes/recipe-classes.rst#harness-algorithm>`__.
 
 Where to go next
 ----------------
 
 - `Evolve a model <../user-guide/evolve-your-model.rst>`__: a weight recipe with its own samples and loss, SDFT.
 - `Evolve a harness <../user-guide/evolve-your-harness.rst>`__: a harness recipe, GEPA.
-- `Recipe classes <../reference/recipe-classes.rst>`__: the full contract of each class, and the classes that Reef has.
+- `Recipe classes <../user-guide/recipes/recipe-classes.rst>`__: the full contract of each class, and the classes that Reef has.
 - `Write an algorithm <write-an-algorithm.rst>`__: every member of an algorithm on Slime and Tinker.
 - `The recipes that ship <../user-guide/recipes.rst>`__: what each recipe trains.
 - Less common parts: a recipe for each component (``CompositeRecipe``), a task generator
-  (`Generated tasks <../reference/configuration-generated-tasks.rst>`__), and the task scorer and collector of a
-  harness recipe (`configuration-recipe.rst <../reference/configuration-recipe.rst>`__).
+  (`Generated tasks <../user-guide/recipes/generated-tasks.rst>`__), and the task scorer and collector of a
+  harness recipe (`The recipe file <../user-guide/recipes/recipe-file.rst>`__).

@@ -32,6 +32,7 @@ from tests.support.threshold_pipeline import ThresholdJobData
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
@@ -39,7 +40,6 @@ from reef.control.training_errors import TrainingErrors, local_error_source
 from reef.control.workers import training as training_workers
 from reef.control.workers.training import LocalBackendWorker, LocalTrainingWorkers
 from reef.core.job_data import JobOutcome
-from reef.recipe.stages import PipelineSpec
 from reef.samples import NoSamples, NoStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import stage_item_id
@@ -89,18 +89,22 @@ def scenario_double(
     )
 
 
-def registry_double(scenario: SimpleNamespace, experiment_reports=None) -> SimpleNamespace:
-    """A registry of ``scenario`` alone; ``experiment_reports`` is what ``Dispatcher.close`` closes."""
+def registry_double(
+    scenario: SimpleNamespace, experiment_reports=None, others: Mapping[str, SimpleNamespace] | None = None
+) -> SimpleNamespace:
+    """A registry of ``scenario``, named ``s``, and of ``others`` after it, by name; ``experiment_reports`` is what
+    ``Dispatcher.close`` closes."""
+    scenarios = {"s": scenario, **(others or {})}
     return SimpleNamespace(
-        training_status_scenario_names=("s",),
+        training_status_scenario_names=tuple(scenarios),
         experiment_reports=experiment_reports,
-        get_optional=lambda name: scenario if name == "s" else None,
-        loaded_scenarios=lambda: (scenario,),
+        get_optional=scenarios.get,
+        loaded_scenarios=lambda: tuple(scenarios.values()),
         preload_errors={},
     )
 
 
-def bound_dispatcher(scenario: SimpleNamespace) -> Dispatcher:
+def bound_dispatcher(scenario: SimpleNamespace, others: Mapping[str, SimpleNamespace] | None = None) -> Dispatcher:
     root = Path(tempfile.mkdtemp(prefix="reef-artifacts-"))
     initial = root / "initial"
     initial.mkdir()
@@ -109,7 +113,7 @@ def bound_dispatcher(scenario: SimpleNamespace) -> Dispatcher:
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
     )
-    dispatcher.registry = registry_double(scenario, dispatcher.registry.experiment_reports)
+    dispatcher.registry = registry_double(scenario, dispatcher.registry.experiment_reports, others)
     dispatcher.local_workers.registry = dispatcher.registry
     dispatcher.training_status.registry = dispatcher.registry
     return dispatcher
@@ -260,6 +264,28 @@ def test_status_reports_build_failure_instead_of_raising() -> None:
     recovered = dispatcher.build_training_status()
     assert recovered["error"] is None
     assert "s" in recovered["scenarios"]
+
+
+def test_one_scenario_whose_status_fails_leaves_the_status_of_the_others() -> None:
+    """A scenario whose status read raises is named in the error; the scenarios before and after it report."""
+    first, failing, last = scenario_double(), scenario_double(), scenario_double(job_data_ready=True)
+
+    def fail() -> bool:
+        raise KeyError("held sample")
+
+    failing.trainer.job_data_ready = fail
+    dispatcher = bound_dispatcher(first, {"u": failing, "v": last})
+
+    status = dispatcher.build_training_status()
+
+    assert set(status["scenarios"]) == {"s", "v"}
+    assert status["scenarios"]["v"]["job_data_ready"] is True
+    assert status["error"] == "u: KeyError: 'held sample'"
+    # A second failure is reported beside the first.
+    first.trainer.job_data_ready = fail
+    status = dispatcher.build_training_status()
+    assert set(status["scenarios"]) == {"v"}
+    assert status["error"] == "s: KeyError: 'held sample'\nu: KeyError: 'held sample'"
 
 
 def test_status_reports_training_and_build_failures() -> None:

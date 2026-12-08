@@ -4,6 +4,8 @@ import pytest
 from tests.support.harness_jobs import configured_component, evolution_config
 from tests.support.strategies import resolve_task_scorer
 
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.deploy.execution import process_executor_config
 from reef.evaluation.harness import evaluation_selection
@@ -12,8 +14,6 @@ from reef.execution.executor import WorkerSpec
 from reef.execution.executor.config import executor_settings, select_executor
 from reef.execution.executor.requirements import ExecutionRequirements
 from reef.inference.http import InferenceProxyRuntime
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.loading import load_recipe
 
 
 def scorer(task, result):

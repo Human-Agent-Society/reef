@@ -13,6 +13,7 @@ from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotResto
 from reef.artifact.sources import SourceFiles
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.committer import ComponentArtifact, ScenarioCommitter
+from reef.control.scenario.live_objects import root_model
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.core.activation import ActivationRule
 from reef.core.artifact_selection import ArtifactSelection
@@ -116,6 +117,20 @@ class Scenario:
     @property
     def name(self) -> str:
         return self._name
+
+    @property
+    def model(self) -> str | None:
+        """The model that the scenario's root names (``root_model`` of its default start's inputs), or None for a
+        root whose source names none, such as an item start."""
+        return root_model(self._committer.root_source.inputs)
+
+    @property
+    def named_model(self) -> str | None:
+        """The model that the scenario named when it was created (``ModelStart``), or None for a scenario that uses
+        the deployment's: one whose root names the model of the deployment's default start
+        (``ScenarioBinding.default_model``), or none."""
+        model = self.model
+        return None if model == self._binding.default_model else model
 
     @property
     def training_component(self) -> TrainingComponent | None:

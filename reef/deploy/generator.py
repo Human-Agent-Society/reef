@@ -4,7 +4,7 @@ A deployment with a ``generator`` section gets a ``generator`` process before th
 it, so ``${endpoints.generator}`` is published by the time the Reef server and its recipe read their
 configuration. The generator reads the same resolved deployment through ``REEF_CONFIG``; it needs no arguments.
 Its executor is the ``generator`` role of ``execution:``, so a deployment can place it on a host with the
-``harbor`` command line and the Harbor environment ``generator.environment`` selects (Docker by default, or E2B
+``harbor`` command line and the sandbox provider that ``sandbox.tasks.provider`` selects (Docker by default, or E2B
 with no Docker on the host) while the rest stays local. It runs under the same interpreter as the other processes
 (``REEF_PYTHON``, otherwise the launcher's).
 
@@ -24,7 +24,6 @@ from typing import Any
 from reef.config.loading import DeployConfigError
 from reef.core.config import Settings, config_metadata, config_option
 from reef.execution.processes import http_readiness_command
-from reef.execution.sandbox.task_environment import checked_task_environment
 
 GENERATOR_PROCESS = "generator"
 DEFAULT_PORT = 8910
@@ -40,8 +39,8 @@ class GeneratorSettings(Settings):
     Values: ``tasks_root`` is a directory path that is not blank. ``port`` is an int in 1..65535. ``concurrency``
     is an int of at least 1. ``designer_timeout_s`` and ``ready_timeout`` are positive. ``designer_api`` is None,
     ``openai`` or ``responses``. ``agent`` is None or a Harbor agent config with a ``name`` or an ``import_path``.
-    ``environment`` is a name in ``reef.execution.sandbox.task_environment.PROBED_TASK_ENVIRONMENTS``, the Harbor
-    environment of every check and rollout.
+    The deployment's ``sandbox.tasks.provider`` (``ServiceSettings.task_sandbox_provider``), not this section, is the
+    Harbor environment of every check and rollout.
     ``host`` is a bind address; ``work_dir``, ``agent_host``, ``harbor``, ``designer_url``, ``designer_token`` and
     ``designer_model`` are strings or None, and ``designer_options`` is a mapping or None.
     Purpose: ``generator_process_definition`` reads the deployment's ``generator`` section into it to start the process;
@@ -66,10 +65,6 @@ class GeneratorSettings(Settings):
     )
     harbor: str | None = config_option(
         None, help="The harbor command line for the oracle check; found on PATH by default."
-    )
-    environment: str = config_option(
-        "docker",
-        help="The Harbor environment of the checks and rollouts: docker, or e2b or modal on a host without Docker.",
     )
     concurrency: int = config_option(DEFAULT_CONCURRENCY, help="Rollouts in flight across all rollout requests.")
     designer_url: str | None = config_option(
@@ -111,7 +106,6 @@ class GeneratorSettings(Settings):
             raise ValueError("generator.designer-timeout-s must be positive")
         if self.designer_api not in (None, "openai", "responses"):
             raise ValueError("generator.designer-api must be openai or responses")
-        checked_task_environment(self.environment, "generator.environment")
         if self.ready_timeout <= 0:
             raise ValueError("generator.ready-timeout must be positive")
         if self.agent is not None and not (self.agent.get("name") or self.agent.get("import_path")):

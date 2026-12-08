@@ -551,7 +551,7 @@ PLUG_POINTS = [
     ("inference", "Serving runtime", "inference.serving", "deployment file", "RuntimeFactory", 0),
     ("control", "Activation rule", "activation", "recipe file", "ActivationRule", 1),
     ("training", "Training backend", "training.backend", "deployment file", "TrainingDeployment", 3),
-    ("evaluation", "Sandbox", "harness.executor", "deployment file", "RemoteExecutor", 4),
+    ("evaluation", "Sandbox", "sandbox", "deployment file", "RemoteExecutor", 4),
     ("harness", "Harness adapter", "harness.adapter", "deployment file", "AdapterDescriptor", 6),
 ]
 # The advance of one DM Mono character, in pixels, at the size of a card's setting (12 px): 0.6 em.
@@ -580,7 +580,7 @@ def production_interfaces(theme: str, fonts) -> str:
         "that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. "
         "Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the "
         "training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: "
-        "harness.executor, RemoteExecutor. The harness service gives the tree of the harness adapter: "
+        "sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: "
         "harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: "
         "storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; "
         "storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, "

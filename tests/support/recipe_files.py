@@ -1,0 +1,52 @@
+"""The recipe files of the methods that Reef ships as classes of its own packages, as the tests load them.
+
+A recipe file makes SFT or the generated-task method from ``WeightTrainingRecipe``: it names the report type, the
+samples and jobs classes, and the job parameters. ``SFT_MOUNT`` and ``GENERATED_TASKS_MOUNT`` are the recipe objects
+that a scenario mounts (``ScenarioSettings.recipe``); ``sft_recipe`` and ``generated_task_recipe`` load the same
+recipes from a flat config, with the test's keys merged over the file's.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from reef.control.recipe import WeightTrainingRecipe, load_recipe
+from reef.core.values import deep_merge
+
+WEIGHT_TRAINING_RECIPE = "reef.control.recipe:WeightTrainingRecipe"
+
+SFT_MOUNT: Mapping[str, Any] = {
+    "implementation": WEIGHT_TRAINING_RECIPE,
+    "report": "reef.core.reports:TeacherContextReport",
+    "config": {"job_parameters": {"objective": "sft"}, "job_parameter_kinds": ["trajectory"]},
+    "pipeline": {
+        "samples": {"module": "reef.samples.sft:SFTSamples"},
+        "jobs": {"module": "reef.train.jobs.sft:SFTJobData"},
+    },
+}
+
+GENERATED_TASKS_MOUNT: Mapping[str, Any] = {
+    "implementation": WEIGHT_TRAINING_RECIPE,
+    "report": "reef.core.reports:ScoredRolloutReport",
+    "pipeline": {
+        "samples": {"module": "reef.samples.generated_tasks:GeneratedTaskSamples"},
+        "jobs": {"module": "reef.train.jobs.generated_tasks:GeneratedTaskJobData"},
+    },
+}
+
+
+def flat_config(mount: Mapping[str, Any]) -> dict[str, Any]:
+    """The flat recipe config of ``mount``: its ``config`` fields under ``data``, and its other sections."""
+    flat = {key: value for key, value in mount.items() if key not in ("implementation", "config")}
+    return {**flat, "data": dict(mount.get("config", {}))}
+
+
+def sft_recipe(config: Mapping[str, Any] | None = None) -> WeightTrainingRecipe:
+    """The SFT recipe file, loaded with the flat ``config`` merged over it (``deep_merge``)."""
+    return load_recipe(WeightTrainingRecipe, deep_merge(flat_config(SFT_MOUNT), config or {}), {})
+
+
+def generated_task_recipe(config: Mapping[str, Any] | None = None) -> WeightTrainingRecipe:
+    """The generated-task recipe file, loaded with the flat ``config`` merged over it (``deep_merge``)."""
+    return load_recipe(WeightTrainingRecipe, deep_merge(flat_config(GENERATED_TASKS_MOUNT), config or {}), {})

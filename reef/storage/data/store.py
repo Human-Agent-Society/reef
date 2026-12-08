@@ -34,7 +34,7 @@ from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTo
 from reef.core.job_data import JobData, Sample, TaskFiles
 from reef.core.plugins import Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType, stored_record_artifact_id
-from reef.core.trajectory.index import TrajectoryIndex
+from reef.core.trajectory.index import RecordLink, TrajectoryIndex, declared_parent
 from reef.core.values import canonical_json, require_integer
 from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference, task_partition
 from reef.storage.data.job_data import (
@@ -222,6 +222,13 @@ def sum_evaluation_calls(metadata: Iterable[Mapping[str, Any]]) -> dict[tuple[st
             (0 if found is None else found.completion_tokens) + (call.get("completion_tokens") or 0),
         )
     return summed
+
+
+def declared_item_id(payload: Mapping[str, Any], metadata: Mapping[str, Any]) -> str | None:
+    """The item ID of the record that a record item's call says it follows (``declared_parent``): the record of the
+    same origin scenario with that receipt, or None. A store links the call to it when the content continues it."""
+    parent = declared_parent(payload)
+    return None if parent is None else f"{metadata['origin']['scenario']}/{parent}"
 
 
 def record_link_scope(metadata: Mapping[str, Any]) -> str:
@@ -554,30 +561,6 @@ class ScenarioHold:
             "split": self.split,
             "item_count": self.item_count,
         }
-
-
-@dataclass(frozen=True)
-class RecordLink:
-    """The place of one record item in its owner's trajectory tree (RFC #1054).
-
-    Values: ``parent`` is None or a non-empty item ID: the item of the nearest ancestor of the item's trajectory node
-    whose item the owner still stores, None when there is none. ``entry_count`` is a non-negative int, the number of
-    ATIF entries of the item's request (``CallKey.entry_count``). An ancestor's ``entry_count`` is at most its
-    descendant's; it is equal when the descendant retries the ancestor's request.
-
-    Purpose: ``DataStore.record_links`` returns it. A reader of record items forms each trajectory from the links:
-    an end is a call that no stored call names as ``parent``, and its calls are
-    ``reef.core.trajectory.index.trajectory_calls`` of the path of ``(item ID, entry_count)`` from the root to it.
-    """
-
-    parent: str | None
-    entry_count: int
-
-    def __post_init__(self) -> None:
-        if self.parent is not None and (not isinstance(self.parent, str) or not self.parent):
-            raise ValueError("a record link's parent is None or a non-empty item ID")
-        if isinstance(self.entry_count, bool) or not isinstance(self.entry_count, int) or self.entry_count < 0:
-            raise ValueError("a record link's entry_count is a non-negative int")
 
 
 #: How long a data store keeps a job data directory that no job used: 7 days.
@@ -1502,7 +1485,8 @@ class MemoryDataStore(DataStore):
                         payload=content["payload"],
                         agent_record_id=item.item_id,
                         artifact_id=stored_record_artifact_id(content, content["payload"]),
-                    )
+                    ),
+                    named_parent=declared_item_id(content["payload"], metadata),
                 )
             result.append(replace(created, inserted=True))
         return tuple(item_snapshot(item, content=False) for item in result)

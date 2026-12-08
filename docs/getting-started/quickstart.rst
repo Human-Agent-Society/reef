@@ -21,22 +21,25 @@ Run Reef on a laptop, send it one model call and one report, and read what it re
          source .venv/bin/activate
          uv pip install -e .
          export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
-         reef serve --model openai/gpt-4o-mini
+         reef serve --provider openai
 
-      With Ollama, run ``reef serve --model ollama/<model>`` instead; it needs no key. ``reef serve`` stays in the
+      With Ollama, run ``reef serve --provider ollama`` instead; it needs no key. ``reef serve`` stays in the
       foreground. Run the next steps in a second terminal, with the same ``REEF_TOKEN``.
       `Install Reef <installation.rst#install-reef-on-a-laptop>`__ gives the other install options.
 
-   #. Create a scenario, ``hello``, and wait until it serves. A scenario keeps the records of one workload:
+   #. Create a scenario, ``hello``, with its model, and wait until it serves. A scenario keeps the records of one
+      workload, and names the model that serves it:
 
       .. code:: bash
 
          H="Authorization: Bearer $REEF_TOKEN"
-         curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" -d '{"name": "hello"}'
+         curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" \
+           -d '{"name": "hello", "model": "gpt-4o-mini"}'
          until curl -fsS http://127.0.0.1:8900/reef/scenarios/hello/inference/status -H "$H" | grep -q '"state": "ready"'
          do sleep 1; done
 
-      The loop asks for the scenario's inference status each second, until ``state`` is ``ready``. If it does not
+      With Ollama, use the name of a pulled model, such as ``"model": "llama3.2"``. The loop asks for the scenario's
+      inference status each second, until ``state`` is ``ready``. If it does not
       end, run the status request alone: with ``"state": "failed"``, ``error`` says why.
 
    #. Call the model through Reef. The request is an ordinary OpenAI chat request, plus the header
@@ -76,7 +79,7 @@ Run Reef on a laptop, send it one model call and one report, and read what it re
 What you did
 ------------
 
-You put Reef between a client and its model. Reef stored the call as a record and gave you its receipt. You sent a
+Your client sent its model call through Reef. Reef stored the call as a record and gave you its receipt. You sent a
 report on the call, and Reef linked it to the call by the receipt. These pairs of calls and reports are what Reef
 learns from.
 

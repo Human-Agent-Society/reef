@@ -57,6 +57,8 @@ from reef.api.app import create_app
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.loading import load_config
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.config import recipe_config_from_file_layout
+from reef.control.recipe.loading import build_recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.control.trainers.job_loop import JobLoopState
@@ -70,8 +72,6 @@ from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.sync import HARNESS_COMPONENT
 from reef.harness.tree import HarnessTree, TreePatch, render_tree
 from reef.inference.http import HttpInferenceHandler, InferenceProxyRuntime, provider_request_headers
-from reef.recipe.config import recipe_config_from_file_layout
-from reef.recipe.loading import build_recipe
 from reef.storage.scenario.records import RecordStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

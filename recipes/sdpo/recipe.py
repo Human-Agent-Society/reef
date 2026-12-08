@@ -25,8 +25,8 @@ from recipes.sdpo.jobs import SDPOJobData
 from recipes.sdpo.report import SDPOReport
 from recipes.sdpo.samples import SDPOSamples
 from recipes.sdpo.slime.algorithm import SdpoAlgorithm
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.evaluation.activation import AlwaysActivate
-from reef.recipe.base import WeightTrainingRecipe
 
 
 @dataclass(frozen=True, kw_only=True)

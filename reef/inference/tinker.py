@@ -41,69 +41,105 @@ from reef.inference.interfaces import (
 )
 from reef.inference.registry import RuntimeFactory, config_secret
 from reef.integration.tinker.checkpoint import MANIFEST, TinkerArtifact
-from reef.integration.tinker.sampling import TinkerSampler, TinkerSDKSampler, sample_chat
+from reef.integration.tinker.sampling import TinkerSamplers, TinkerSDKSamplers, sample_chat
 
 #: The hosted Tinker service, which ``service=None`` names.
 TINKER_URL = "https://tinker.thinkingmachines.ai"
 
 
-def checkpoint_sampler_path(
-    artifact: Artifact, base_model: str, service: str | None, *, full: bool = False
-) -> str | None:
-    """The sampler that a snapshot's checkpoint manifest names; ``None`` for the base model's own weights.
+def checkpoint_sampler(
+    artifact: Artifact, model: str | None, service: str | None, *, full: bool = False
+) -> tuple[str, str | None]:
+    """The base model of a snapshot and the sampler that its checkpoint manifest names; None for the base model's
+    own weights.
 
-    A base root (``reef.artifact.base_root``) of ``base_model`` on ``service`` is the base model: a LoRA's default
+    The snapshot names its base model: a base root (``reef.artifact.base_root``) by its model, a manifest by its
+    ``base_model``, and a reference to the base revision by its repository. ``model`` is the model that the snapshot
+    must be of, or None for the model that it names. A base root on ``service`` is the base model: a LoRA's default
     start. A root of an older Reef holds the untrained adapter's manifest, whose sampler serves the base model's
-    outputs.
-    Under full-parameter training (``full``), a snapshot without a manifest has the base model's weights: the
-    component's base, a reference to the base revision, or an import of the base's files (RFC #996).
-    ``ValueError``: the snapshot is not materialized; its base file is not readable, or names another model or
-    another service; it has no manifest and is not full-parameter, or refers to another repo; or its manifest names
-    another model or another service than ``service``.
+    outputs. Under full-parameter training (``full``), a snapshot without a manifest has the base model's weights:
+    the component's base, a reference to the base revision, or an import of the base's files (RFC #996); an import
+    names no model, so it is of ``model``.
+    ``ValueError``: the snapshot is not materialized; its base file is not readable, or names another model than
+    ``model`` or another service; it has no manifest and is not full-parameter, refers to another repository than
+    ``model``, or names no model when ``model`` is None; or its manifest names another model or another service.
     """
     path = artifact.materialize().local_path
     if path is None:
         raise ValueError("Tinker requires a materialized checkpoint manifest")
     base = read_base_root(path)
     if base is not None:
-        if base.model != base_model or base.inputs.get("service") != service:
+        if (model is not None and base.model != model) or base.inputs.get("service") != service:
             raise ValueError(
                 f"the base root stands for {base.model} on {base.inputs.get('service') or 'hosted Tinker'}, "
-                f"not for {base_model} on {service or 'hosted Tinker'}"
+                f"not for {model or 'a model'} on {service or 'hosted Tinker'}"
             )
-        return None
+        return base.model, None
     if not (path / MANIFEST).exists():
         if not full:
             raise ValueError(f"artifact is missing {MANIFEST}")
         revision = read_reference(path)
-        if revision is not None and revision.repo != base_model:
-            raise ValueError(f"the artifact refers to {revision.uri}, not to the base model {base_model}")
-        return None
+        if revision is not None:
+            if model is not None and revision.repo != model:
+                raise ValueError(f"the artifact refers to {revision.uri}, not to the base model {model}")
+            return revision.repo, None
+        if model is None:
+            raise ValueError("the artifact holds a model's files but names no model; its scenario names none either")
+        return model, None
     tinker_artifact = TinkerArtifact.read(path)
-    tinker_artifact.check_compatible(base_model, service=service)
-    return tinker_artifact.sampler_path
+    tinker_artifact.check_compatible(model or tinker_artifact.base_model, service=service)
+    return tinker_artifact.base_model, tinker_artifact.sampler_path
+
+
+@dataclass(frozen=True)
+class ActiveSampler:
+    """The sampler that serves one scenario after its last activation.
+
+    Values: ``artifact_id`` is the activated artifact. ``model`` is its non-empty base model. ``sampler_path`` is the
+    sampler that its manifest names, or None for the base model's own weights. ``runtime_load_id`` is the load under
+    which the sampler serves since that activation.
+
+    Purpose: ``TinkerInferenceRuntime.activate_checkpoint`` makes one for each activation, and the runtime's routes
+    read it.
+    """
+
+    artifact_id: str
+    model: str
+    sampler_path: str | None
+    runtime_load_id: str
+
+    @property
+    def served_name(self) -> str:
+        """The name that a request gives to sample it: the sampler path, or the base model."""
+        return self.sampler_path or self.model
 
 
 class TinkerInferenceRuntime(InferenceRuntime):
     """Serve the sampler each snapshot names, on the Tinker-compatible service ``service`` (None: hosted Tinker).
 
-    ``served_weight_kind`` is ``model_adapter`` for a LoRA's snapshots, and ``model`` for the snapshots of
-    Spindle's full-parameter training, whose base serves the base model (``checkpoint_sampler_path``).
-    Every sampler served in this process gets a runtime load ID of this
-    incarnation; activating a snapshot whose sampler is not the one served
-    mints a new one. A snapshot of another service is refused.
+    Values: ``samplers`` sample each base model. ``base_model`` is the deployment's model, or None when the
+    deployment names none. ``models`` maps each scenario that names a model to that model (``set_scenario_model``);
+    any other scenario's model is ``base_model`` (``model_of``). ``active`` maps each activated scenario, None for an
+    activation without a scenario, to its ``ActiveSampler``. ``names`` maps each served name, a sampler path or a
+    base model, to its base model.
 
-    ``active_artifact_id`` is None before the first activation. Each successful ``activate_checkpoint`` sets it to
-    the ID of the activated artifact, whose manifest names the active sampler; a refused snapshot changes nothing.
-    ``served_artifact`` gives a route for that artifact only. A sampler is immutable, so a route's name keeps its
-    weights after a later activation.
+    ``served_weight_kind`` is ``model_adapter`` for a LoRA's snapshots, and ``model`` for the snapshots of
+    Spindle's full-parameter training, whose base serves the base model (``checkpoint_sampler``). Each snapshot
+    names its base model, so the runtime serves each scenario the model that it names (``serves_scenario_models``),
+    binds each scenario separately (``binds_per_scenario``), and several training scenarios share it
+    (``shared_by_training_scenarios``). Every sampler served in this process gets a runtime
+    load ID of this incarnation; activating a snapshot whose sampler is not the one that the scenario serves mints a
+    new one. A snapshot of another service is refused.
+
+    ``served_artifact`` gives a route only for the artifact that the scenario activated last. A sampler is
+    immutable, so a route's name keeps its weights after a later activation.
     """
 
     def __init__(
         self,
-        sampler: TinkerSampler,
+        samplers: TinkerSamplers,
         *,
-        base_model: str,
+        base_model: str | None,
         service: str | None = None,
         inference_timeout_s: float = 300.0,
         weight_kind: ArtifactKind = "model_adapter",
@@ -111,33 +147,73 @@ class TinkerInferenceRuntime(InferenceRuntime):
         super().__init__(base_url=service or TINKER_URL, inference_timeout_s=inference_timeout_s)
         if weight_kind not in ("model", "model_adapter"):
             raise ValueError(f"a Tinker sampler serves a model or a model_adapter, not {weight_kind!r}")
-        self._sampler = sampler
+        if base_model is not None and (not isinstance(base_model, str) or not base_model):
+            raise ValueError("a Tinker runtime's base model is a non-empty string or None")
+        self.samplers = samplers
         self._model = base_model
         self._service = service
         self._kind = weight_kind
-        self._handler = TinkerInferenceHandler(self, sampler, base_model)
+        self._handler = TinkerInferenceHandler(self)
         self.lock = RLock()
         self._incarnation = new_runtime_load_id_incarnation()
         self._load_count = 0
-        #: The runtime load ID that each sampler served under last, by sampler path (None: the base model).
-        self._versions: dict[str | None, str] = {}
-        self._active, self._version = self._remember(None)
-        self.active_artifact_id: str | None = None
+        self.models: dict[str, str] = {}
+        self.active: dict[str | None, ActiveSampler] = {}
+        self.names: dict[str, str] = {} if base_model is None else {base_model: base_model}
+        #: The runtime load ID that each sampler served under last, by base model and sampler path.
+        self._versions: dict[tuple[str, str | None], str] = {}
         self._closed = False
 
     @property
     def served_weight_kind(self) -> ArtifactKind:
         return self._kind
 
-    def sampler_path(self, artifact: Artifact) -> str | None:
-        """The sampler that serves ``artifact``; ``None`` for the base model (``checkpoint_sampler_path``)."""
-        return checkpoint_sampler_path(artifact, self._model, self._service, full=self._kind == "model")
+    @property
+    def serves_scenario_models(self) -> bool:
+        return True
+
+    @property
+    def binds_per_scenario(self) -> bool:
+        return True
+
+    @property
+    def shared_by_training_scenarios(self) -> bool:
+        """True: each scenario samples its own immutable sampler, so a snapshot of one replaces no other's."""
+        return True
+
+    def set_scenario_model(self, scenario: str, model: str | None) -> None:
+        with self.lock:
+            if model is None:
+                self.models.pop(scenario, None)
+            else:
+                self.models[scenario] = model
+
+    def model_of(self, scenario: str | None) -> str | None:
+        """The base model of ``scenario``: the one that it names, else the deployment's, which may be None."""
+        return self._model if scenario is None else self.models.get(scenario, self._model)
+
+    def artifact_sampler(self, artifact: Artifact, scenario: str | None = None) -> tuple[str, str | None]:
+        """The base model and the sampler that serve ``artifact`` for ``scenario`` (``checkpoint_sampler``): the
+        artifact must be of the scenario's model when the scenario or the deployment names one."""
+        return checkpoint_sampler(artifact, self.model_of(scenario), self._service, full=self._kind == "model")
+
+    def active_of(self, scenario: str) -> ActiveSampler | None:
+        """The sampler that ``scenario`` activated last, else the last activation without a scenario, or None."""
+        return self.active.get(scenario, self.active.get(None))
 
     def served_model_name(self, scenario: str) -> str:
-        """The name of the sampler that serves now: its sampler path, or the base model before any snapshot.
-        A request under this name reaches that sampler on the service at ``base_url``."""
+        """The name of the sampler that serves ``scenario`` now: its sampler path, or its base model before any
+        snapshot. A request under this name reaches that sampler on the service at ``base_url``. ``ValueError`` for
+        a scenario without a snapshot that names no model, on a deployment that names none."""
         with self.lock:
-            return self._active or self._model
+            active = self.active_of(scenario)
+            if active is not None:
+                return active.served_name
+            model = self.model_of(scenario)
+            if model is None:
+                raise ValueError(f"scenario {scenario!r} names no model and has no snapshot to serve")
+            self.names[model] = model
+            return model
 
     def served_artifact(self, artifact_id: str, scenario: str) -> ServedArtifact | None:
         """The activated artifact's sampler, never the active sampler relabelled with an arbitrary artifact ID.
@@ -146,21 +222,28 @@ class TinkerInferenceRuntime(InferenceRuntime):
         that another process can call.
         """
         with self.lock:
-            if self.active_artifact_id != artifact_id:
+            active = self.active_of(scenario)
+            if active is None or active.artifact_id != artifact_id:
                 return None
             try:
-                return ServedArtifact(artifact_id, self.base_url, self.served_model_name(scenario))
+                return ServedArtifact(artifact_id, self.base_url, active.served_name)
             except ValueError:
                 # The service URL is no HTTP(S) URL that another process can call.
                 return None
 
-    def sampler_load(self, model_name: str) -> tuple[str | None, str]:
-        """The sampler that ``model_name`` names (None for the base model) and its runtime load ID."""
-        sampler_path = None if model_name == self._model else model_name
+    def sampler_load(self, model_name: str) -> tuple[str, str | None, str]:
+        """The base model and the sampler that ``model_name`` names (None for the base model) and its runtime load
+        ID. A name that no route gave is a sampler path of the deployment's model. ``UpstreamStatusError`` (400) for
+        such a name on a deployment that names no model."""
         with self.lock:
-            if sampler_path == self._active:
-                return self._active, self._version
-            return self._remember(sampler_path)
+            model = self.names.get(model_name, self._model)
+            if model is None:
+                raise UpstreamStatusError(f"no Tinker model serves {model_name!r}", status=400)
+            sampler_path = None if model_name == model else model_name
+            for active in self.active.values():
+                if (active.model, active.sampler_path) == (model, sampler_path):
+                    return model, sampler_path, active.runtime_load_id
+            return self._remember(model, sampler_path)
 
     @property
     def serves_any_artifact(self) -> bool:
@@ -171,8 +254,11 @@ class TinkerInferenceRuntime(InferenceRuntime):
     ) -> ServedArtifact | None:
         """``artifact``'s own sampler on the service: a call that names it samples that artifact's weights. The
         service has no engine field, so ``serving_config`` changes nothing."""
+        model, sampler_path = self.artifact_sampler(artifact, scenario)
+        with self.lock:
+            self.names[sampler_path or model] = model
         try:
-            return ServedArtifact(artifact.artifact_id, self.base_url, self.sampler_path(artifact) or self._model)
+            return ServedArtifact(artifact.artifact_id, self.base_url, sampler_path or model)
         except ValueError:
             # The base URL is no HTTP(S) URL that another process can call.
             return None
@@ -180,13 +266,13 @@ class TinkerInferenceRuntime(InferenceRuntime):
     def artifact_model(self, artifact: Artifact) -> PolicyModel:
         """The model that serves ``artifact``: each call samples its own artifact.
 
-        A LoRA's artifact is the base model with the adapter that its manifest names. A full-parameter artifact is a
-        model of its own, which Spindle serves under its sampler path; its base is the base model.
+        A LoRA's artifact is its base model with the adapter that its manifest names. A full-parameter artifact is a
+        model of its own, which Spindle serves under its sampler path; its base is its base model.
         """
-        sampler_path = self.sampler_path(artifact)
+        model, sampler_path = self.artifact_sampler(artifact)
         if self._kind == "model":
-            return PolicyModel(sampler_path or self._model)
-        return PolicyModel(self._model, sampler_path)
+            return PolicyModel(sampler_path or model)
+        return PolicyModel(model, sampler_path)
 
     @property
     def inference_handler(self) -> InferenceHandler:
@@ -194,35 +280,40 @@ class TinkerInferenceRuntime(InferenceRuntime):
 
     @property
     def model_path(self) -> str:
-        return self._model
+        return self._model or ""
 
     # -- Snapshots
 
-    def _remember(self, sampler_path: str | None) -> tuple[str | None, str]:
+    def _remember(self, model: str, sampler_path: str | None) -> tuple[str, str | None, str]:
         """The load ID a sampler already serves under in this incarnation, else a new one."""
-        version = self._versions.get(sampler_path)
+        version = self._versions.get((model, sampler_path))
         if version is None:
-            _, version = self._new_load(sampler_path)
-            self._versions[sampler_path] = version
-        return sampler_path, version
+            version = self._new_load()
+            self._versions[(model, sampler_path)] = version
+        return model, sampler_path, version
 
-    def _new_load(self, sampler_path: str | None) -> tuple[str | None, str]:
+    def _new_load(self) -> str:
         version = str(RuntimeLoadId(self._incarnation, self._load_count))
         self._load_count += 1
-        return sampler_path, version
+        return version
 
     # -- Serving artifacts
 
     def activate_checkpoint(self, artifact: Artifact, *, scenario: str | None = None) -> str:
-        """Serve the snapshot's sampler; a sampler other than the served one is a new serving update."""
+        """Serve the snapshot's sampler for ``scenario``; a sampler other than the one that the scenario serves is a
+        new serving update."""
         with self.lock:
-            sampler_path = self.sampler_path(artifact)
-            if sampler_path != self._active:
+            model, sampler_path = self.artifact_sampler(artifact, scenario)
+            previous = self.active.get(scenario)
+            if previous is not None and (previous.model, previous.sampler_path) == (model, sampler_path):
+                version = previous.runtime_load_id
+            else:
                 # Even a sampler served earlier in this incarnation, as after an activation, serves under a new load.
-                self._active, self._version = self._new_load(sampler_path)
-                self._versions[sampler_path] = self._version
-            self.active_artifact_id = artifact.artifact_id
-            return self._version
+                version = self._new_load()
+                self._versions[(model, sampler_path)] = version
+            self.active[scenario] = ActiveSampler(artifact.artifact_id, model, sampler_path, version)
+            self.names[sampler_path or model] = model
+            return version
 
     def shutdown(self) -> None:
         self.close_admission()
@@ -230,18 +321,16 @@ class TinkerInferenceRuntime(InferenceRuntime):
             if self._closed:
                 return
             self._closed = True
-        self._sampler.close()
+        self.samplers.close()
 
 
 class TinkerInferenceHandler(InferenceHandler):
-    """Serve text chat from the sampler the frozen artifact resolves to.
+    """Serve text chat from the sampler the frozen artifact resolves to, with the sampler of its base model.
 
     ``closing_tag_warning`` reads each reply that the handler splits (``sample_chat``)."""
 
-    def __init__(self, runtime: TinkerInferenceRuntime, sampler: TinkerSampler, model: str) -> None:
+    def __init__(self, runtime: TinkerInferenceRuntime) -> None:
         self._runtime = runtime
-        self._sampler = sampler
-        self._model = model
         self.closing_tag_warning = ClosingTagWarning()
 
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -251,12 +340,17 @@ class TinkerInferenceHandler(InferenceHandler):
         return await asyncio.to_thread(self.sample, payload)
 
     def sample(self, payload: dict[str, Any]) -> dict[str, Any]:
-        sampler_path, version = self._runtime.sampler_load(str(payload.get("model") or self._model))
+        name = payload.get("model") or self._runtime.model_path
+        if not name:
+            raise UpstreamStatusError(
+                "a request to a Tinker deployment that names no model names its model", status=400
+            )
+        model, sampler_path, version = self._runtime.sampler_load(str(name))
         return sample_chat(
-            self._sampler,
+            self._runtime.samplers.sampler(model),
             sampler_path,
             payload,
-            model=self._model,
+            model=model,
             runtime_load_id=version,
             closing_tag_warning=self.closing_tag_warning,
         )
@@ -314,7 +408,7 @@ class TinkerInferenceSettings:
 
 
 class TinkerInferenceRuntimeFactory(RuntimeFactory):
-    """Build the Tinker sampling runtime for a base model; the SDK loads only here."""
+    """Build the Tinker sampling runtime of the deployment's model, or of none; the SDK loads only here."""
 
     kind = "tinker"
 
@@ -331,8 +425,7 @@ class TinkerInferenceRuntimeFactory(RuntimeFactory):
         key = config_secret(config, environ, "api_key", "api_key_env")
         if not key:
             raise ValueError(f"Tinker requires the environment variable {config.get('api_key_env')}")
-        sampler = TinkerSDKSampler(
-            model_path,
+        samplers = TinkerSDKSamplers(
             api_key=key,
             project_id=config.get("project_id"),
             base_url=config.get("base_url"),
@@ -340,12 +433,12 @@ class TinkerInferenceRuntimeFactory(RuntimeFactory):
         )
         try:
             return TinkerInferenceRuntime(
-                sampler,
-                base_model=model_path,
+                samplers,
+                base_model=model_path or None,
                 service=config.get("base_url"),
                 inference_timeout_s=config["timeout_s"],
                 weight_kind="model" if config.get("parameterization") == "full" else "model_adapter",
             )
         except BaseException:
-            sampler.close()
+            samplers.close()
             raise

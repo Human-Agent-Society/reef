@@ -71,8 +71,8 @@ class EvaluationContext:
     the harness adapter and its pinned version (``None`` for an adapter
     without one); ``binary`` is the deployment's own harness binary
     (``harness.binary``), ``None`` when the pinned one runs. ``executor`` is
-    the run executor's configuration (``harness.executor`` and
-    ``harness.sandbox``) as one canonical JSON text, which only ``key``
+    the run sandbox's configuration (the deployment's
+    ``sandbox.harness-runs``) as one canonical JSON text, which only ``key``
     reads. ``scorer`` names the scorer class and its configuration.
     ``task_timeout_s``, a finite number above 0, and ``forbid_residue``
     are the run settings.

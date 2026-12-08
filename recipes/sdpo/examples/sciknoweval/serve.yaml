@@ -25,7 +25,6 @@ reef:
   ready-timeout: 3600
   run-dir: ${SDPO_RUN_DIR}/run
 inference:
-  model-path: ${SDPO_MODEL_PATH}
   timeout-s: 3600
   # Four single-GPU engines on their own four GPUs.
   num-gpus: "4"
@@ -55,23 +54,18 @@ training:
       max_storage_fraction: 0.80
       min_free_space_fraction: 0.10
       policy: latest
-    global_batch_size: 256           # the whole grid: 32 questions x 8 rollouts, one optimizer step
   options:
     reef-checkpoint-max-storage: "${training.config.checkpoint_retention.max_storage}"
     reef-checkpoint-max-storage-fraction: "${training.config.checkpoint_retention.max_storage_fraction}"
     reef-checkpoint-min-free-space-fraction: "${training.config.checkpoint_retention.min_free_space_fraction}"
     reef-checkpoint-policy: "${training.config.checkpoint_retention.policy}"
     megatron-to-hf-mode: bridge
-    hf-checkpoint: "${inference.model-path}"
     # The chat template's arguments, as the serving engine renders: the component renders each sample with them.
     apply-chat-template-kwargs: '{"enable_thinking": false}'
     load: "${training.config.checkpoint_dir}/megatron"
     save: "${training.config.checkpoint_dir}/megatron"
     save-interval: "1"
     save-hf: "${training.config.checkpoint_dir}/hf/{rollout_id}"
-    num-rollout: "100000000"
-    rollout-batch-size: "${training.config.global_batch_size}"
-    global-batch-size: "${training.config.global_batch_size}"
     micro-batch-size: "1"
     actor-num-nodes: "1"
     actor-num-gpus-per-node: "4"
@@ -80,8 +74,6 @@ training:
     pipeline-model-parallel-size: "1"
     context-parallel-size: "1"       # the distillation loss and teacher pass support cp 1 only
     seq-length: "18944"
-    rollout-max-response-len: "8192"
-    rollout-max-context-len: "18944"
     # Qwen3 architecture flags beyond the sizes Reef reads from the HF config.
     group-query-attention: true
     padded-vocab-size: "151936"
@@ -91,10 +83,6 @@ training:
     disable-bias-linear: true
     qk-layernorm: true
     normalization: RMSNorm
-    # The student selects the top-K support in a forward before the step, so
-    # the training forward must put the same distribution at those ids.
-    attention-dropout: "0.0"
-    hidden-dropout: "0.0"
     attention-softmax-in-fp32: true
     accumulate-allreduce-grads-in-fp32: true
     attention-backend: flash
@@ -102,18 +90,6 @@ training:
     use-dynamic-batch-size: true
     max-tokens-per-gpu: "20480"
     log-probs-chunk-size: "1024"
-    # The reference's optimizer: AdamW at 1e-5, constant after 10 warmup steps,
-    # weight decay 0.01, clipping at 1.
-    optimizer: adam
-    lr: "1e-5"
-    lr-decay-style: constant
-    lr-warmup-iters: "10"
-    weight-decay: "0.01"
-    clip-grad: "1.0"
-    disable-compute-advantages-and-returns: true
-    num-steps-per-rollout: "1"
-    n-samples-per-prompt: "1"
-    rollout-temperature: "1.0"
 storage:
   artifact-repository: ${SDPO_RUN_DIR}/artifacts.git
   artifact-work-dir: ${SDPO_RUN_DIR}/artifact-work

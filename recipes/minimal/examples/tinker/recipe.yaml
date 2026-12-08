@@ -1,5 +1,7 @@
 # The minimal recipe of serve.yaml beside this file. Once Reef serves, mount it on the client's scenario:
 #   reef scenario mount demo recipes/minimal/examples/tinker/recipe.yaml
+# The model that the scenario serves and Tinker trains a LoRA of: a model of the Tinker service.
+model: Qwen/Qwen3-8B
 recipe:
   implementation: recipes.minimal.recipe:MinimalRecipe
   samples:

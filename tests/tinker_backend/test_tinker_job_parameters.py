@@ -6,7 +6,7 @@ import jsonschema
 
 from reef.train.tinker_backend.parameters import tinker_parameters_schema
 
-ROLLOUT = {"rollouts_per_task": 4, "environment": "docker", "concurrency": 2}
+ROLLOUT = {"rollouts_per_task": 4, "sandbox": "docker", "concurrency": 2}
 
 
 def test_the_schema_of_a_kind_says_what_the_component_takes() -> None:

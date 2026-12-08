@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -16,16 +18,20 @@ from aiohttp.test_utils import TestClient, TestServer
 from reef_client import ReefClient
 from tests.support.harness_jobs import with_harness_component
 from tests.support.harness_methods import QueueChat
-from tests.support.harness_service import harness_dispatcher
+from tests.support.harness_service import harness_repository
+from tests.support.samples import data_storage
 from tests.support.samples_service import make_samples
 
 from recipes.ace import ACE, ACERecipe, ACESettings
 from reef.api.app import create_app
+from reef.api.assembly.server import DeploymentRecipes
+from reef.config.settings import ServiceSettings
+from reef.control.dispatcher import Dispatcher
+from reef.control.recipe import build_recipe, load_recipe_config
 from reef.core.values import JsonValue
 from reef.harness.capture import CaptureProxy
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler, InferenceStream
-from reef.recipe import load_recipe_config
-from reef.recipe.loading import build_recipe
+from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 pytest.importorskip("servelearnbench")
@@ -34,6 +40,7 @@ from servelearnbench import llm
 from servelearnbench.engine.types import Task
 from servelearnbench.methods import EpisodeResult
 
+from recipes.ace.examples.servelearnbench import run as benchmark
 from recipes.ace.examples.servelearnbench.run import ReefACE
 
 
@@ -112,7 +119,9 @@ class EpisodeModel(InferenceHandler):
 
 
 @pytest.mark.parametrize("learn", [True, False], ids=["ace", "blind"])
-def test_serving_learns_once_and_test_stays_in_its_own_scenario(tmp_path: Path, learn: bool) -> None:
+def test_serving_learns_once_and_test_stays_in_its_own_scenario(
+    tmp_path: Path, learn: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     lesson = "Check the account status before choosing a transfer."
     chat = QueueChat(
         json.dumps({"key_insight": "Check the status.", "bullet_tags": []}),
@@ -129,14 +138,44 @@ def test_serving_learns_once_and_test_stays_in_its_own_scenario(tmp_path: Path, 
         deployment=HarnessDeploymentSettings(state_dir=str(tmp_path / "harness")),
         models={"reflection": chat},
     )
-    dispatcher = harness_dispatcher(tmp_path, recipe, live)
-    scenario = dispatcher.get_or_create_scenario("benchmark")
-    evaluation_scenario = dispatcher.get_or_create_scenario("benchmark-test")
+    storage = data_storage(tmp_path / "agent-record")
+    dispatcher = Dispatcher(
+        harness_repository(tmp_path),
+        live=replace(live, data_store=storage.data),
+        local_artifact_dir=tmp_path / "staged",
+        scenario_storage=storage,
+        record_storage=storage.inner,
+        coordination=memory_coordination(),
+        recipes=DeploymentRecipes(ServiceSettings(), {}),
+    )
+    monkeypatch.setenv("REEF_MODEL", "other-model")
+    # Bootstrap through the real CLI and HTTP route; the one-episode check below replaces the benchmark stream.
+    monkeypatch.setattr(benchmark.Runner, "run", lambda self: {})
 
     async def run() -> None:
         server = TestClient(TestServer(create_app(dispatcher, inference_handler=EpisodeModel())))
         await server.start_server()
         url = str(server.make_url("/")).rstrip("/")
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "run.py",
+                "--reef-url",
+                url,
+                "--reef-scenario",
+                "benchmark",
+                "--method",
+                "ace" if learn else "blind",
+                "--model",
+                "local",
+                "--windows",
+                "0",
+                "--out",
+                str(tmp_path / "result.jsonl"),
+            ],
+        )
 
         def campaign() -> None:
             client = ReefClient(url, timeout_s=10)
@@ -201,6 +240,10 @@ def test_serving_learns_once_and_test_stays_in_its_own_scenario(tmp_path: Path, 
                 proxy.stop()
 
         try:
+            await asyncio.to_thread(benchmark.main)
+            scenario = dispatcher.get_or_create_scenario("benchmark")
+            evaluation_scenario = dispatcher.get_or_create_scenario("benchmark-test")
+            assert scenario.model == evaluation_scenario.model == "local"
             work = asyncio.create_task(asyncio.to_thread(campaign))
             while not work.done():
                 # A deployed Reef runs this same producer in its samples service.

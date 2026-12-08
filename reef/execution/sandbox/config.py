@@ -79,34 +79,39 @@ def remote_executor(
 
 
 def build_executor(
-    config: Mapping[str, object] | None, *, environ: Mapping[str, str] | None = None
+    sandbox: Mapping[str, object] | None, *, environ: Mapping[str, str] | None = None
 ) -> ProgramExecutor:
-    """Build the executor a deployment selected.
+    """Build the run sandbox that ``sandbox``, the deployment's ``sandbox.harness-runs``, selects.
 
-    ``executor`` is ``local`` (default), ``sandbox``, or a cloud sandbox: ``e2b``, ``modal``, or the
-    ``package.module:ClassName`` reference of another ``RemoteExecutor`` subclass (``remote_executor_class``).
-    ``sandbox`` is the host's local sandbox (``host_sandbox``): bubblewrap on Linux, Seatbelt on macOS. Each
-    executor reads its options from the ``sandbox`` section with its ``from_config``. Raise ``PluginConfigError``
-    for a reference that names no usable class, and ``ReefError`` for another unknown ``executor``. The executor is
-    preflighted at build so a hosted deployment that requires the sandbox
-    fails to start, not at the first run. The caller binds the result to
-    the program it runs with :meth:`ProgramExecutor.for_program`.
+    ``provider`` is ``none`` (default: on the Reef host, without isolation), ``host`` (the host's sandbox,
+    ``host_sandbox``: bubblewrap on Linux, Seatbelt on macOS), or a cloud sandbox: ``e2b``, ``modal``, or the
+    ``package.module:ClassName`` reference of another ``RemoteExecutor`` subclass (``remote_executor_class``). The
+    provider reads its options, the other keys of ``sandbox``, with its ``from_config``. Raise ``PluginConfigError``
+    for a reference that names no usable class, and ``ReefError`` for another unknown provider. The executor is
+    preflighted at build so a hosted deployment that requires the sandbox fails to start, not at the first run. The
+    caller binds the result to the program it runs with :meth:`ProgramExecutor.for_program`.
     """
-    config = config or {}
-    kind = config.get("executor", "local")
+    sandbox = sandbox or {}
+    if not isinstance(sandbox, Mapping):
+        raise ReefError("sandbox.harness-runs must be a mapping")
+    kind = sandbox.get("provider", "none")
     values = os.environ if environ is None else environ
-    if kind == "local":
+    options = {key: value for key, value in sandbox.items() if key != "provider"}
+    if kind == "none":
+        if options:
+            raise ReefError(f"sandbox.harness-runs.provider none takes no options, not {sorted(options)}")
         return LocalExecutor()
-    section = config.get("sandbox") or {}
-    if not isinstance(section, Mapping):
-        raise ReefError("harness.sandbox must be a mapping")
     executor: ProgramExecutor
     if selects_remote_executor(kind):
-        executor = remote_executor_class(str(kind), setting="harness.executor").from_config(section, values)
-    elif kind == "sandbox":
-        executor = host_sandbox().from_config(section, values)
+        executor = remote_executor_class(str(kind), setting="sandbox.harness-runs.provider").from_config(
+            options, values
+        )
+    elif kind == "host":
+        executor = host_sandbox().from_config(options, values)
     else:
-        kinds = ", ".join(f"'{name}'" for name in ("local", "sandbox", *sorted(REMOTE_EXECUTORS)))
-        raise ReefError(f"unknown run executor {kind!r}; use one of {kinds} or 'package.module:ClassName'")
+        kinds = ", ".join(f"'{name}'" for name in ("none", "host", *sorted(REMOTE_EXECUTORS)))
+        raise ReefError(
+            f"unknown sandbox.harness-runs.provider {kind!r}; use one of {kinds} or 'package.module:ClassName'"
+        )
     executor.preflight()
     return executor

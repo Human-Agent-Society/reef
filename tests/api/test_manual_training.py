@@ -49,6 +49,10 @@ from reef.api.app import create_app
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe import Recipe
+from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
@@ -58,10 +62,6 @@ from reef.core import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.atif import source_record_id
 from reef.harness.tree import TreePatch
-from reef.recipe import Recipe
-from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.stages import PipelineSpec
 from reef.samples.context import PipelineContext
 from reef.samples.traces import InferenceSamples
 from reef.storage.data.tasks import LocalTaskFileStore
@@ -442,7 +442,7 @@ def test_a_weight_stage_in_manual_trains_the_samples_that_a_request_names():
     context = PipelineContext("s", training_mode="manual")
     pipeline = TrainingPipeline(
         context,
-        samples=InferenceSamples(),
+        samples=InferenceSamples(context),
         jobs=WeightJobData(context, None, None),
     )
     pipeline.push(inference("a"))
@@ -486,7 +486,7 @@ def test_status_shows_how_far_a_partly_filled_batch_still_has_to_go():
     context = PipelineContext("s", training_mode="auto")
     pipeline = TrainingPipeline(
         context,
-        samples=InferenceSamples(),
+        samples=InferenceSamples(context),
         jobs=CountedJobData(context, 6, None),
     )
     assert pipeline.status() == {"ready_samples": 0, "buffer_size": 6}
@@ -502,6 +502,28 @@ def test_status_shows_how_far_a_partly_filled_batch_still_has_to_go():
     pipeline.close()
 
 
+def test_manual_status_and_listing_name_no_automatic_job_while_samples_wait():
+    """Manual starts no automatic job, so its status counts no ready sample and the next job lists none, however
+    many untrained samples the store holds."""
+
+    class CountedJobData(Jobs):
+        def make_job_data(self, samples, data_id):
+            return JobData(data_id, samples)
+
+    context = PipelineContext("s", training_mode="manual")
+    pipeline = TrainingPipeline(context, samples=InferenceSamples(context), jobs=CountedJobData(context, 2, None))
+    pipeline.push(inference("a"))
+    pipeline.push(inference("b"))
+    pipeline.advance()
+    assert pipeline.status() == {"ready_samples": 0, "buffer_size": 2}
+    assert pipeline.next_job_listing() == ()
+    # A switch to auto reads the store again, and the same samples wait for the next automatic job.
+    pipeline.set_training_mode("auto")
+    assert pipeline.status() == {"ready_samples": 2, "buffer_size": 2}
+    assert len(pipeline.next_job_listing()) == 2
+    pipeline.close()
+
+
 @pytest.mark.parametrize("mode", ["auto", "manual"])
 def test_processor_uses_shared_data_and_one_batch_assembly_hook(records, build, mode, training_requests):
     class TrajectoryJobData(Jobs):
@@ -513,7 +535,7 @@ def test_processor_uses_shared_data_and_one_batch_assembly_hook(records, build, 
     def trajectory_pipeline(context, job_samples=None):
         return TrainingPipeline(
             context,
-            samples=InferenceSamples(),
+            samples=InferenceSamples(context),
             jobs=TrajectoryJobData(context, None, job_samples),
         )
 
@@ -704,13 +726,14 @@ def test_mode_selection_survives_a_reload_and_a_restart(tmp_path, open_dispatche
     loaded = restarted.get_or_create_scenario("s")
     assert loaded.commit_number == 2 and loaded.trainer.pipeline.training_mode == "manual"
     restarted.close()
-    # A recipe that takes no requests keeps its default, so a person can still select a mode. It is another
-    # deployment, with an artifact store of its own.
+    # The record-only recipe trains nothing: it runs its own mode, and the stored mode stays for the next recipe
+    # that trains. It is another deployment, with an artifact store of its own.
     REPOSITORIES.pop(tmp_path)
     without_requests = open_dispatcher(Recipe())
     with caplog.at_level(logging.WARNING, logger="reef.control.scenario.registry"):
         assert without_requests.get_or_create_scenario("s").trainer.pipeline.training_mode == "auto"
-    assert "keeps its default training mode" in caplog.text
+    assert caplog.text == ""
+    assert without_requests.stored_settings("s").training_mode == "manual"
 
 
 def committed_row(dispatcher, text):

@@ -20,19 +20,21 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import written_pid
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
+from recipes.sao.recipe import SAORecipe
 from reef import deploy
 from reef.api.app import create_app
 from reef.api.assembly.server import recipe_of
 from reef.artifact import Artifact, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend, RepositoryBackendContext
 from reef.config.parsing import mounted_recipe_settings, recipe_settings_from_mapping
 from reef.config.settings import RecipeSettings, ServiceSettings
+from reef.config.training import training_recipe_config
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.activation import NeverActivate
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.samples.context import PipelineContext
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -42,7 +44,7 @@ from reef.train.service.worker import JobQueueComponent
 
 OPENCLAWRL_RECIPE = "recipes.openclawrl.recipe:OpenClawRLRecipe"
 SAO_RECIPE = "recipes.sao.recipe:SAORecipe"
-GENERATED_TASK_RECIPE = "reef.recipe.generated_tasks:GeneratedTaskRecipe"
+WEIGHT_TRAINING_RECIPE = "reef.control.recipe:WeightTrainingRecipe"
 
 
 def test_configured_handler_rejects_a_function() -> None:
@@ -309,7 +311,9 @@ def test_build_dispatcher_builds_the_training_component(monkeypatch, tmp_path) -
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("recipe", ["recipe", "reef.recipe.base:Recipe"], ids=["bare-name", "dotted-reference"])
+@pytest.mark.parametrize(
+    "recipe", ["recipe", "reef.control.recipe.base:Recipe"], ids=["bare-name", "dotted-reference"]
+)
 def test_a_recipe_that_trains_nothing_loads_under_the_recipe_name(recipe) -> None:
     assert load(recipe=recipe).name == "recipe"
 
@@ -323,7 +327,9 @@ def test_build_dispatcher_passes_recipe_settings_to_a_dotted_reference(stub_repo
     }
     dispatcher = build(tmp_path, **settings)
 
-    recipe = load(recipe="reef.recipe.harness:HarnessEvolutionRecipe", recipe_config=evolution_config(), **settings)
+    recipe = load(
+        recipe="reef.control.recipe.harness:HarnessEvolutionRecipe", recipe_config=evolution_config(), **settings
+    )
     assert isinstance(recipe, HarnessEvolutionRecipe) and recipe.adapter == "pi"
     # The dispatcher's live objects hold the jobs queue's view; the training workers hold the component that the
     # service built.
@@ -359,7 +365,7 @@ def test_a_jobs_batch_size_is_an_unknown_stage_key() -> None:
             ComponentRule,
         ),
         # A recipe that trains no weights reads the section too.
-        ("reef.recipe.base:Recipe", {"module": "never"}, NeverActivate),
+        ("reef.control.recipe.base:Recipe", {"module": "never"}, NeverActivate),
     ],
 )
 def test_the_activation_section_reaches_the_recipe(recipe, activation, rule_type) -> None:
@@ -368,20 +374,20 @@ def test_the_activation_section_reaches_the_recipe(recipe, activation, rule_type
 
 @pytest.mark.unit
 def test_the_pipeline_section_reaches_the_recipe() -> None:
-    generator = {"module": "tests.recipe.test_generated_tasks:ScriptedGenerator", "config": {"count": 1}}
+    generator = {"module": "tests.control.recipe.test_generated_tasks:ScriptedGenerator", "config": {"count": 1}}
     pipeline = {
         "samples": {
             "module": "reef.samples.generated_tasks:GeneratedTaskSamples",
             "config": {"generator": generator},
         },
+        "jobs": {"module": "reef.train.jobs.generated_tasks:GeneratedTaskJobData"},
     }
 
     # The recipe trains task jobs, so its jobs carry the training component's rollout settings.
     recipe_config = {"job_parameters": {"rollout": {"rollouts_per_task": 2}}}
-    recipe = load(recipe=GENERATED_TASK_RECIPE, pipeline_settings=pipeline, recipe_config=recipe_config)
+    recipe = load(recipe=WEIGHT_TRAINING_RECIPE, pipeline_settings=pipeline, recipe_config=recipe_config)
 
     stages = recipe.pipeline_stages
-    # A stage the section leaves out is the recipe's own, with no config.
     assert stages is not None and stages.jobs.plugin_class.__name__ == "GeneratedTaskJobData"
     assert stages.jobs.config == {}
     assert stages.samples is not None and stages.samples.plugin_class.__name__ == "GeneratedTaskSamples"
@@ -394,11 +400,11 @@ def test_the_pipeline_section_reaches_the_recipe() -> None:
     [
         (OPENCLAWRL_RECIPE, RecipeConfigError, "must name a class that inherits Samples"),
         # A recipe that trains no weights reads the section too, and refuses the same mistake.
-        ("reef.recipe.base:Recipe", RecipeConfigError, "must name a class that inherits Samples"),
+        ("reef.control.recipe.base:Recipe", RecipeConfigError, "must name a class that inherits Samples"),
     ],
 )
 def test_a_recipe_rejects_a_pipeline_section_it_cannot_use(recipe, error, message) -> None:
-    pipeline = {"samples": {"module": "tests.recipe.test_generated_tasks:ScriptedGenerator"}}
+    pipeline = {"samples": {"module": "tests.control.recipe.test_generated_tasks:ScriptedGenerator"}}
     with pytest.raises(error, match=message):
         load(recipe=recipe, pipeline_settings=pipeline)
 
@@ -462,11 +468,10 @@ def test_a_stage_key_reaches_the_record_to_sample_stage_only(stub_repository, tm
 
 
 @pytest.mark.unit
-def test_build_dispatcher_and_a_weight_recipe_require_the_model_path(stub_repository, tmp_path) -> None:
-    with pytest.raises(ValueError, match=r"inference\.model_path is required"):
-        build(tmp_path, model_path="")
-    with pytest.raises(ValueError, match=r"reef\.model_path is required"):
-        load(recipe=SAO_RECIPE, model_path="")
+def test_a_weight_recipe_of_a_deployment_that_names_no_model_loads_without_one(stub_repository, tmp_path) -> None:
+    # Each scenario names its model (RFC #1972): the deployment's recipes load with no model of their own.
+    assert load(recipe=SAO_RECIPE, model_path="") is not None
+    assert training_recipe_config(SAORecipe, {}, model_path=None) == {"data": {}}
 
 
 class HeldJobComponent(StubTrainingComponent):
@@ -940,10 +945,12 @@ def test_opd_example_trains_an_adapter_against_the_teacher_engine(monkeypatch, c
     assert args.teacher_num_gpus == 2
     flags = native_arguments(config["reef"]["training_backend_options"])
     # The campaign's scenario mounts the recipe file beside the deployment file.
-    mounted = mounted_recipe_settings(recipe_object((deploy.PROJECT_ROOT / config_path).with_name("recipe.yaml")))
+    recipe = recipe_object((deploy.PROJECT_ROOT / config_path).with_name("recipe.yaml"))
+    mounted = mounted_recipe_settings(recipe)
     assert mounted.recipe == "recipes.opd.recipe:OPDRecipe"
     objective = mounted.algorithm_options
     assert (objective["teacher"], objective["top-k"]) == ("separate", "1")
     assert "teacher-checkpoint" not in objective
-    assert "--rollout-temperature=1.0" in flags
+    # Each job carries the training hyperparameters; the deployment sets the adapter.
+    assert native_arguments(recipe["config"]["job-parameters"]["options"]).count("--rollout-temperature=1.0") == 1
     assert "--megatron-lora-rank=128" in flags

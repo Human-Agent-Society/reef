@@ -62,9 +62,7 @@ def test_cli_config_paths_and_child_config_follow_working_directory(tmp_path: Pa
     monkeypatch.setattr(orchestrator, "_Stack", StackStub)
     monkeypatch.setattr(orchestrator, "resolve_model_paths", lambda config: False)
     path = tmp_path / "stack.yaml"
-    path.write_text(
-        "reef:\n  run-dir: work/stack\ninference:\n  upstream-url: http://localhost:8000\n  upstream-model: demo\n"
-    )
+    path.write_text("reef:\n  run-dir: work/stack\ninference:\n  upstream-url: http://localhost:8000\n")
     arguments = ["serve", "-c", path.name]
 
     with pytest.raises(SystemExit) as caught:
@@ -72,7 +70,7 @@ def test_cli_config_paths_and_child_config_follow_working_directory(tmp_path: Pa
 
     assert caught.value.code == 0
     assert captured["path"] != path
-    assert captured["config"]["reef"]["upstream_model"] == "demo"
+    assert captured["config"]["reef"]["upstream_url"] == "http://localhost:8000"
     assert captured["run_dir"] == tmp_path / "work" / "stack"
 
 
@@ -119,7 +117,7 @@ def test_required_environment_variables_report_all_missing_fields(tmp_path: Path
         tmp_path,
         "reef:\n"
         "  upstream_url: ${REEF_TEST_URL:?}\n"
-        "  upstream_model: ${REEF_TEST_MODEL:?}\n"
+        "  teacher_model_path: ${REEF_TEST_MODEL:?}\n"
         "  upstream_api_key: ${REEF_TEST_KEY}\n"
         "processes:\n"
         "  - env:\n"
@@ -130,7 +128,7 @@ def test_required_environment_variables_report_all_missing_fields(tmp_path: Path
     message = str(caught.value)
     assert str(path) in message
     assert "REEF_TEST_URL (reef.upstream_url)" in message
-    assert "REEF_TEST_MODEL (reef.upstream_model, processes[0].env.MODEL)" in message
+    assert "REEF_TEST_MODEL (reef.teacher_model_path, processes[0].env.MODEL)" in message
     assert "secret-value-must-not-appear" not in message
 
 
@@ -142,13 +140,13 @@ def test_required_environment_values_resolve_and_optional_values_can_be_empty(tm
         _write(
             tmp_path,
             "reef:\n"
-            "  upstream_model: ${REEF_TEST_MODEL:?}\n"
+            "  teacher_model_path: ${REEF_TEST_MODEL:?}\n"
             "  upstream_api_key: ${REEF_TEST_KEY}\n"
             "  endpoint: http://127.0.0.1:${reef.port}\n",
         )
     )
     assert config["reef"] == {
-        "upstream_model": "provider/model",
+        "teacher_model_path": "provider/model",
         "upstream_api_key": "",
         "endpoint": "http://127.0.0.1:${reef.port}",
     }
@@ -157,7 +155,7 @@ def test_required_environment_values_resolve_and_optional_values_can_be_empty(tm
 @pytest.mark.unit
 @pytest.mark.parametrize("example", ["recipes/beta/reefine/examples"])
 def test_example_missing_environment_fails_before_launch_without_traceback(example, monkeypatch, capsys) -> None:
-    for name in ("REEF_UPSTREAM_URL", "REEF_UPSTREAM_MODEL", "REEF_UPSTREAM_API_KEY"):
+    for name in ("REEF_UPSTREAM_URL", "REEF_UPSTREAM_API_KEY"):
         monkeypatch.delenv(name, raising=False)
 
     def must_not_run(*args, **kwargs):
@@ -173,7 +171,6 @@ def test_example_missing_environment_fails_before_launch_without_traceback(examp
     output = capsys.readouterr()
     assert not output.out
     assert "REEF_UPSTREAM_URL (reef.upstream_url)" in output.err
-    assert "REEF_UPSTREAM_MODEL (reef.upstream_model)" in output.err
     assert "REEF_UPSTREAM_API_KEY" not in output.err
     assert "Traceback" not in output.err
 
@@ -298,18 +295,18 @@ def test_cli_overrides_satisfy_required_environment_references(tmp_path: Path, m
     monkeypatch.setattr(orchestrator, "_Stack", StackStub)
     monkeypatch.setattr(orchestrator, "resolve_model_paths", lambda config: False)
     monkeypatch.delenv("REEF_TEST_URL", raising=False)
-    monkeypatch.delenv("REEF_TEST_MODEL", raising=False)
+    monkeypatch.delenv("REEF_TEST_KEY", raising=False)
     path = _write(
         tmp_path,
         f"reef:\n  run-dir: {tmp_path / 'run'}\n"
-        "inference:\n  upstream-url: ${REEF_TEST_URL:?}\n  upstream-model: ${REEF_TEST_MODEL:?}\n",
+        "inference:\n  upstream-url: ${REEF_TEST_URL:?}\n  upstream-api-key: ${REEF_TEST_KEY:?}\n",
     )
 
-    overrides = {"inference.upstream-url": "http://127.0.0.1:8000/v1", "inference.upstream-model": "provider/model"}
+    overrides = {"inference.upstream-url": "http://127.0.0.1:8000/v1", "inference.upstream-api-key": "provider-key"}
     assert orchestrator._run_orchestrator(str(path), overrides) == 0
     for key in ("config", "child_config"):
         assert captured[key]["reef"]["upstream_url"] == "http://127.0.0.1:8000/v1"
-        assert captured[key]["reef"]["upstream_model"] == "provider/model"
+        assert captured[key]["reef"]["upstream_api_key"] == "provider-key"
     assert [service["name"] for service in captured["processes"]] == ["reef"]
 
 

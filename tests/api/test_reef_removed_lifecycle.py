@@ -75,10 +75,10 @@ def test_recipe_symbols_are_removed_in_favor_of_processors_and_trainer() -> None
         "reef.api.routes.agent_record",
         # The package holds the code of one run, not tasks: it is reef.harness.runs.
         "reef.harness.tasks",
-        # The built-in recipes keep no stage modules of their own.
-        "reef.recipe.dataset.processor",
-        "reef.recipe.generated_tasks.processor",
-        "reef.recipe.sft.processor",
+        # The built-in recipe classes are recipe files over WeightTrainingRecipe.
+        "reef.control.recipe.dataset",
+        "reef.control.recipe.generated_tasks",
+        "reef.control.recipe.sft",
     ],
 )
 def test_old_naming_modules_are_removed(module: str) -> None:
@@ -154,9 +154,9 @@ def test_dead_accessors_and_symbols_are_removed() -> None:
 @pytest.mark.unit
 def test_naming_unification_renames_are_complete() -> None:
     """One concept, one name: the renamed-away spellings must stay gone."""
+    from reef.control.recipe.base import WeightTrainingRecipe
     from reef.control.scenario.scenario import Scenario
     from reef.control.trainers.trainer import Trainer
-    from reef.recipe.base import WeightTrainingRecipe
 
     # A job names its algorithm in its parameter ``objective``. A recipe names its algorithm class in ``algorithm``,
     # none by default; the older recipe attribute ``objective`` is gone.
@@ -188,10 +188,10 @@ def test_the_surface_package_is_removed() -> None:
 @pytest.mark.unit
 def test_recipe_config_field_declarations_replaced_the_config_spelling_quartet() -> None:
     """One config field, one spelling: the field declaration
-    (reef.recipe.config_fields.config_field)
+    (reef.control.recipe.config_fields.config_field)
     is the YAML key, env name, and parser; the parallel spellings stay gone."""
-    import reef.recipe.config as recipe_config
-    from reef.recipe.base import WeightTrainingRecipe
+    import reef.control.recipe.config as recipe_config
+    from reef.control.recipe.base import WeightTrainingRecipe
 
     # The per-recipe key list and the per-recipe field hook are replaced by
     # config_field() metadata.
@@ -211,7 +211,7 @@ def test_online_grpo_objective_and_recipe_are_removed() -> None:
     ``online_rft`` kind that replaced this arm is gone too — a filtered-SFT
     data recipe, with nothing in it addressing drift on a continually updated
     policy."""
-    from reef.recipe.registry import recipe_class_for
+    from reef.control.recipe.registry import recipe_class_for
     from reef.train.slime_backend.objectives import resolve_objective
 
     with pytest.raises(ValueError, match="unknown Slime objective"):

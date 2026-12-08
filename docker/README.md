@@ -99,8 +99,10 @@ Inside the image (or any host with the deps installed):
 
 ```bash
 export REEF_TOKEN=$(openssl rand -hex 16)
-# edit the stack yaml: set model paths / provider creds
 reef serve -c recipes/basic/local-sglang.yaml
+# The engine starts with the model of the first scenario.
+curl http://127.0.0.1:8900/reef/scenarios -H "Authorization: Bearer $REEF_TOKEN" \
+  -H "content-type: application/json" -d '{"name": "demo", "model": "Qwen/Qwen2.5-7B-Instruct"}'
 ```
 
 Logs and PIDs land in `reef.run-dir` (`.reef/run` by default). To run only the Reef server

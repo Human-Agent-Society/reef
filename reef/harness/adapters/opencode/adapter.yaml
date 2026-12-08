@@ -106,6 +106,9 @@ run:
       # The Reef binding supplies the only enabled provider and its model metadata.
       OPENCODE_MODELS_PATH: "{root}/opencode/models.json"
       OPENCODE_DISABLE_MODELS_FETCH: "1"
+      # opencode asks for at most this many reply tokens, 32000 when unset (OUTPUT_TOKEN_MAX), whatever the model's
+      # output limit says. The binding's reply budget is that limit, so it is the one cap.
+      OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: "1048576"
     # Where the skills of a Harbor task go (environment.skills_dir): the agent's own skills directory.
     skills: opencode/skills
     # How the agent reads the MCP servers of a Harbor task (environment.mcp_servers): the config key, and the

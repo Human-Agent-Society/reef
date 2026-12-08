@@ -124,7 +124,7 @@ class FailedTask:
     ``HarborTask``, ``error`` a non-empty text and ``infrastructure_failure`` a
     bool. ``infrastructure_failure`` is true when the task could not run at all,
     for example because the sandbox failed or its result was lost; it is not a
-    failure of the solver. The built-in recipe sends only infrastructure failures:
+    failure of the solver. The generated-task samples class sends only infrastructure failures:
     a task job that reports no rewards for the task.
     Purpose: the recipe sends it for a train task whose first rollout ran no
     rollout.

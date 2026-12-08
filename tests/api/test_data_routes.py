@@ -15,8 +15,8 @@ from tests.support.trajectory_uploads import TOKEN, UploadRecipe, dispatcher_for
 from reef.api.app import create_app
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe import Recipe
 from reef.core.tasks import write_harbor_task
-from reef.recipe import Recipe
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

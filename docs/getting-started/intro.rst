@@ -1,16 +1,17 @@
-Reef: continual learning for AI agents
-======================================
+Reef: Infrastructure for continually self-improving agents
+==========================================================
 
-Reef sits between an agent and its model. It records each model call and the feedback on it, such as a test
+An AI agent is a harness and a model. The harness is the agent's code, prompts, rules, skills and tools: it runs the
+task and calls the model. Reef encompasses both. It records each model call and the feedback on it, such as a test
 result, a grader score or a user rating. From that feedback it trains a new version of the model weights or of the
-agent's harness (its rules, prompts, skills and code).
+harness.
 
 Reef evaluates each version, serves the one you choose, and records which version gave each response.
 
 .. figure:: ../assets/reef-overview-light.svg
-   :alt: The harness sends requests and feedback through Reef. Reef returns model responses and publishes new versions.
+   :alt: Reef encompasses the agent: its harness and its model. The harness sends model calls and feedback to Reef, and gets answers and a new harness back. Reef runs inference on the model and loads new weights into it.
 
-Your agent keeps its code. It sends its model calls to Reef in place of the model provider, and sends one report
+Your harness keeps its code. It sends its model calls to Reef in place of the model provider, and sends one report
 per run. You choose how Reef learns from those reports with a recipe.
 
 Start here
@@ -50,7 +51,7 @@ Look things up
 --------------
 
 - `Install Reef <installation.rst>`__: the server, the GPU image for training, or the client only.
-- `The deployment file <../reference/configuration.rst>`__ and `The recipe file <../reference/configuration-recipe.rst>`__:
+- `The deployment file <../reference/configuration.rst>`__ and `The recipe file <../user-guide/recipes/recipe-file.rst>`__:
   what each file holds.
 - `Settings <../reference/configuration-settings.rst>`__: every key, with its type and default.
 - `HTTP API <../reference/http-api.rst>`__ and `Reef CLI <../reference/cli.rst>`__.

@@ -38,7 +38,7 @@ from reef.core.snapshot import RootSource
 from reef.core.trajectory.atif import trajectory_reward
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
 from reef.execution.executor import ExecutorFuture, base
-from reef.storage.durable_files import write_json
+from reef.storage.durable_files import read_json, write_json
 from reef.train.component import ScenarioRoot, TrainingJob
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE
@@ -57,6 +57,7 @@ from reef.train.slime_backend.component import (
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
+from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters import startup
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import TrainingBatchProcessor, check_step_counts, rank_step_counts
@@ -73,6 +74,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
     checkpoint_record_path,
     retention_options,
 )
+from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
 from reef.train.types import JobData, trajectories
@@ -649,8 +651,8 @@ def test_the_default_start_is_a_base_root_and_the_base_start_names_the_startup_w
 
 @pytest.mark.unit
 def test_a_trainer_starts_from_the_startup_weights_only_for_a_root_of_the_configured_inputs(tmp_path, stacks) -> None:
-    """Slime's workers load ``hf_checkpoint`` and cannot load a snapshot, so a scenario trains only when its root came
-    from the default start of the configured inputs; the refusal names both."""
+    """Slime's workers load ``hf_checkpoint`` and cannot load a snapshot, so a driver's workers train a scenario only
+    when its root came from the default start of their inputs and model; the refusal names both."""
     model = tmp_path / "model"
     model.mkdir()
     stack = stacks(tmp_path, hf_checkpoint=str(model))
@@ -659,7 +661,7 @@ def test_a_trainer_starts_from_the_startup_weights_only_for_a_root_of_the_config
     assert stack.component.root_start(root) == stack.component.base_start
     changed = ScenarioRoot(Artifact.local(model), RootSource("default", inputs={"model": "/models/other"}))
     with pytest.raises(
-        ValueError, match=r"from the inputs \{'model': .*\}, but .* came from the inputs \{'model': '/models/other'\}"
+        ValueError, match=r"train the model '.*model' only, but .* came from the model '/models/other'"
     ):
         stack.component.root_start(changed)
     item = ScenarioRoot(Artifact.local(model), RootSource("item", item="upload-1", uri="file:///upload/", version=""))
@@ -1296,7 +1298,7 @@ def build_calls(tmp_path, monkeypatch):
         calls["groups"] = (FakeTrainGroup(args.save_hf), FakeTrainGroup(None))
         return calls["groups"]
 
-    def storage(received, retention):
+    def storage(received, retention, check_capacity=True):
         calls["retention"] = retention
         return checkpoint_storage(tmp_path, critic_root=tmp_path / "megatron-critic")
 
@@ -1342,12 +1344,12 @@ def first_job(tmp_path: Path, rollout_id: int | None = None, objective: str = "s
 
 
 def settings(*arguments: str, **changes: Any) -> SlimeSettings:
-    """The deployment's Slime settings, with ``arguments`` after the retention options and ``--lr``."""
+    """The deployment's Slime settings, with ``arguments`` after the retention options and ``--seq-length``."""
     return SlimeSettings(
         arguments=(
             "--reef-checkpoint-policy=best_reward",
             "--reef-checkpoint-max-storage=100GiB",
-            "--lr=1e-06",
+            "--seq-length=4096",
             *arguments,
         ),
         execution={"execution": {"training": "ray"}},
@@ -1437,7 +1439,7 @@ def test_the_component_starts_its_workers_on_the_training_gpus_without_rollout_e
     component = start_slime_runner(settings(), *first_job(tmp_path))
     try:
         # Reef's retention options never reach Slime's parser.
-        assert build_calls["arguments"] == ["--lr=1e-06"]
+        assert build_calls["arguments"] == ["--seq-length=4096"]
         assert build_calls["retention"] == RetentionSettings(policy="best_reward", max_storage_bytes=100 * 1024**3)
         assert build_calls["resources"] == {
             "ray_address": "ray://head:10001",
@@ -1478,8 +1480,13 @@ def test_the_rollout_group_starts_before_the_workers_and_they_train_on_its_gpus(
         def close(self):
             events.append("rollout-close")
 
+    def record(args, root):
+        # The component's save root records the session: the job's directory is in its jobs.
+        assert root == tmp_path
+        return "session-lease"
+
     monkeypatch.setattr(slime_component, "SlimeRolloutGroup", RolloutGroup)
-    monkeypatch.setattr(slime_component, "serving_record", lambda args, root: "session-lease")
+    monkeypatch.setattr(slime_component, "serving_record", record)
     # The arguments give Slime's rollout engines GPUs.
     build_calls["args"].rollout_num_gpus = 2
     component = start_slime_runner(settings(), *first_job(tmp_path), serving=True)
@@ -1501,6 +1508,26 @@ def test_the_rollout_group_starts_before_the_workers_and_they_train_on_its_gpus(
     with pytest.raises(RuntimeError, match="workers failed to start"):
         start_slime_runner(settings(), *first_job(tmp_path), serving=True)
     assert events == ["start", "rollout-start:session-lease", "adopt:session-bundles", "rollout-close", "close"]
+
+
+@pytest.mark.unit
+def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(tmp_path, monkeypatch) -> None:
+    running: set[str] = set()
+    disposed: list[str] = []
+    retired: list[str] = []
+    monkeypatch.setattr(slime_component, "serving_session", lambda args: f"rollout:{args.save}")
+    monkeypatch.setattr(slime_component, "serving_exists", lambda session: session in running)
+    monkeypatch.setattr(slime_component, "dispose_serving", lambda session, timeout_s: disposed.append(session))
+    monkeypatch.setattr(slime_component, "retire_lease", lambda lease, processes: retired.append(lease))
+    math, code = SimpleNamespace(save="/roots/math/megatron"), SimpleNamespace(save="/roots/code/megatron")
+    lease = slime_component.serving_record(math, tmp_path)
+    running.add("rollout:/roots/math/megatron")
+    # The scenario's own session that still runs keeps its lease.
+    assert slime_component.serving_record(math, tmp_path) == lease and disposed == []
+    # Another scenario's job disposes the running session first: one session holds the rollout GPUs at a time.
+    other = slime_component.serving_record(code, tmp_path)
+    assert other != lease and (disposed, retired) == (["rollout:/roots/math/megatron"], [lease])
+    assert read_json(tmp_path / SERVING_FILE) == {"session": "rollout:/roots/code/megatron", "lease": other}
 
 
 @pytest.mark.unit
@@ -1629,11 +1656,22 @@ def test_a_driver_gives_the_algorithms_options_the_prefix_of_the_jobs_family(tmp
         True,
     )
     # Reef's retention options and the family's flags never reach Slime's parser.
-    assert build_calls["arguments"] == ["--lr=1e-06"]
+    assert build_calls["arguments"] == ["--seq-length=4096"]
 
 
 @pytest.mark.unit
-def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_family(monkeypatch) -> None:
+def test_a_driver_parses_the_jobs_options_after_the_deployments_arguments(tmp_path, build_calls) -> None:
+    job, directory = first_job(tmp_path, objective=REWARD_OBJECTIVE)
+    job = replace(job, parameters={**job.parameters, "options": {"global-batch-size": 8, "lr": "1e-05"}})
+    start_slime_runner(settings(), job, directory).close()
+    assert build_calls["arguments"] == ["--seq-length=4096", "--global-batch-size=8", "--lr=1e-05"]
+    # The deployment's arguments and the job's options set each flag once.
+    with pytest.raises(ValueError, match=r"the job's options and training\.options both set lr"):
+        start_slime_runner(settings("--lr=1e-06"), job, directory)
+
+
+@pytest.mark.unit
+def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_family(monkeypatch, build_calls) -> None:
     received: list[tuple[str, list[str]]] = []
 
     def apply(args, family, arguments):
@@ -1643,8 +1681,13 @@ def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_famil
     monkeypatch.setattr(slime_component, "loss_family_arguments", apply)
     teacher = {"teacher-url": "http://teacher:30001", "teacher-model-path": "/models/teacher", "teacher-timeout": 60.0}
     opd = resolve_loss_family(SLIME_ALGORITHMS["opd"])
-    deployment_args = SlimeArguments()
-    slime_component.job_family_arguments(settings(teacher_options=teacher), deployment_args, opd, {})
+
+    def opd_parameters(**algorithm_options: object) -> SlimeJobParameters:
+        return SlimeJobParameters.from_parameters(
+            {"objective": SLIME_ALGORITHMS["opd"], "algorithm_options": algorithm_options}
+        )
+
+    slime_component.job_slime_arguments(settings(teacher_options=teacher), opd, opd_parameters())
     [(family, arguments)] = received
     assert family is opd
     assert arguments[-3:] == [
@@ -1654,13 +1697,13 @@ def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_famil
     ]
     # The teacher section replaces the family's own teacher options.
     with pytest.raises(ValueError, match=r"remove them from training\.options"):
-        slime_component.job_family_arguments(
-            settings("--opd-teacher-checkpoint=/models/other", teacher_options=teacher), deployment_args, opd, {}
+        slime_component.job_slime_arguments(
+            settings("--opd-teacher-checkpoint=/models/other", teacher_options=teacher), opd, opd_parameters()
         )
     # The teacher section also replaces the job's own teacher options.
     with pytest.raises(ValueError, match=r"remove them from the job's algorithm_options"):
-        slime_component.job_family_arguments(
-            settings(teacher_options=teacher), deployment_args, opd, {"teacher-checkpoint": "/models/other"}
+        slime_component.job_slime_arguments(
+            settings(teacher_options=teacher), opd, opd_parameters(**{"teacher-checkpoint": "/models/other"})
         )
 
 
@@ -1695,6 +1738,73 @@ def test_a_job_whose_family_needs_the_critic_is_refused_when_the_deployment_star
     component = checked_component(tmp_path, settings())
     try:
         component.check_job(sao)
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_the_component_checks_each_job_with_the_jobs_own_options(tmp_path, build_calls) -> None:
+    component = checked_component(tmp_path, settings())
+    try:
+        # The startup parse holds stand-ins for the flags that Slime requires and each job sets.
+        assert build_calls["arguments"][:2] == list(slime_component.STARTUP_JOB_ARGUMENTS)
+        job = TrainingJob(
+            "job-0",
+            "slime",
+            component.base_start,
+            job_data_ref(batch_for(0)),
+            {**parameters("sft"), "options": {"global-batch-size": 2, "num-rollout": 10}},
+            scenario="s",
+        )
+        component.check_job(job)
+        assert build_calls["arguments"][-3:] == ["--rollout-num-gpus=0", "--global-batch-size=2", "--num-rollout=10"]
+        assert "--rollout-batch-size=1" not in build_calls["arguments"]
+        # A job whose options Slime refuses fails its check, before a driver starts.
+
+        def refuse(arguments):
+            raise ValueError("Slime's parser refused the arguments: --rollout-batch-size is required")
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(startup, "parse_slime_args", refuse)
+            with pytest.raises(ValueError, match="--rollout-batch-size is required"):
+                component.check_job(replace(job, parameters={**job.parameters, "options": {"lr": "1e-5"}}))
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_the_check_of_a_deployment_without_a_model_names_a_stand_in_reference_model(tmp_path, build_calls) -> None:
+    """Slime refuses a KL term whose reference model is no directory; each job's driver names the scenario's model."""
+    build_calls["args"].hf_checkpoint = None
+    component = slime_component.SlimeTrainingComponent(settings())
+    stand_in = f"--ref-load={component.root}"
+    try:
+        job = TrainingJob(
+            "job-0",
+            "slime",
+            component.base_start,
+            job_data_ref(batch_for(0)),
+            {**parameters("sft"), "options": {"kl-coef": "0.1"}},
+            scenario="s",
+        )
+        component.check_job(job)
+        assert stand_in in build_calls["arguments"]
+    finally:
+        component.close()
+    # A deployment that names its reference model keeps it.
+    component = slime_component.SlimeTrainingComponent(settings("--ref-load=/models/reference"))
+    try:
+        component.check_job(job)
+        assert stand_in not in build_calls["arguments"]
+        assert "--ref-load=/models/reference" in build_calls["arguments"]
+    finally:
+        component.close()
+    # With a deployment model, the check has no stand-in: the model is the reference model.
+    build_calls["args"].hf_checkpoint = str(tmp_path / "model")
+    component = checked_component(tmp_path, settings())
+    try:
+        component.check_job(job)
+        assert not any(argument.startswith("--ref-load=") for argument in build_calls["arguments"][:-3])
     finally:
         component.close()
 
@@ -1874,6 +1984,15 @@ def test_bridge_mode_first_start_falls_back_to_initial_checkpoint(
     )
     startup.use_megatron_bridge_first_start_load(args)
     assert (args.load, args.start_rollout_id) == (str(resume) if resumable else expected_load, expected_rollout_id)
+
+
+def test_bridge_mode_startup_of_a_deployment_that_names_no_model_keeps_its_load(tmp_path: Path) -> None:
+    """Each job's driver adds the --hf-checkpoint of its scenario's model; the startup parse has none."""
+    args = SimpleNamespace(
+        megatron_to_hf_mode="bridge", load=str(tmp_path), ref_load=None, hf_checkpoint=None, start_rollout_id=None
+    )
+    startup.use_megatron_bridge_first_start_load(args)
+    assert (args.load, args.start_rollout_id) == (str(tmp_path), None)
 
 
 def start_args(tmp_path: Path, **overrides: object) -> SimpleNamespace:

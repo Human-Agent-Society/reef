@@ -6,6 +6,8 @@
 # the reflective proposal), and the evaluation is GEPA's validation pass, which
 # keeps a candidate by a strict improvement of its mean score. This file gives
 # only what the example chooses.
+# The model that the scenario serves and its runs call.
+model: ${REEF_MODEL}
 recipe:
   implementation: recipes.gepa.recipe:GEPARecipe
 

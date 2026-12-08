@@ -1,8 +1,26 @@
 # The CORAL recipe of serve.yaml beside this file. run.sh mounts it on the demo's scenario once Reef serves:
 #   reef scenario mount coral-demo recipes/beta/coral/examples/coral_demo/recipe.yaml
+# The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
+# training host (the directory that run.sh downloads; mount this file from this directory).
+model: ${PWD}/work/model
 recipe:
   implementation: recipes.beta.coral.recipe:CoralRecipe
+  config:
+    job-parameters:
+      # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+      options:
+        num-rollout: "4"
+        rollout-batch-size: "2"
+        # The group-size below.
+        n-samples-per-prompt: "2"
+        global-batch-size: "4"
+        optimizer: "adam"
+        lr: "4e-5"
+        lr-decay-style: "constant"
+        kl-coef: "0.1"
+        rollout-temperature: "1"
+        rollout-max-response-len: "4096"
   samples:
     group-size: 2        # two scored siblings release a training group
   jobs:
-    job-samples: 4       # one optimizer step: the same value as serve.yaml's global-batch-size
+    job-samples: 4       # one optimizer step: the same value as global-batch-size above

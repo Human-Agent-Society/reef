@@ -12,9 +12,9 @@ from tests.support.runtime_stubs import StubInferenceRuntime
 
 from reef.api.app import create_app
 from reef.api.routes.records import MAX_RECORD_IMPORT_BYTES
+from reef.control.recipe import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.inference.interfaces import InferenceHandler
-from reef.recipe import Recipe
 from reef.train.service.worker import TrainingJobWorker
 
 HEADERS = {"x-reef-scenario": "s", "Authorization": "Bearer import-test-token"}

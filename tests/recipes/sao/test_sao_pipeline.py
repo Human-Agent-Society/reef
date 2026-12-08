@@ -36,6 +36,11 @@ from recipes.sao.samples import SAOSamples
 from reef.artifact import CachedRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.artifact.artifact import SnapshotRef
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.config import stage_config_in_pipeline
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.loading import build_recipe, load_recipe
+from reef.control.recipe.registry import recipe_class_for
+from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
@@ -46,11 +51,6 @@ from reef.core.plugins import PluginConfigError
 from reef.core.reports import ReportValidationError
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
-from reef.recipe.config import stage_config_in_pipeline
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.loading import build_recipe, load_recipe
-from reef.recipe.registry import recipe_class_for
-from reef.recipe.stages import PipelineSettings
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -163,9 +163,8 @@ def test_example_pipeline_section_builds_the_sao_stages(example: str) -> None:
     deployment = example_sections(EXAMPLES / example)
     recipe = load_recipe(SAORecipe, {"pipeline": stage_config_in_pipeline(deployment)["pipeline"]}, {})
     # One job is one optimizer step: the recipe file's job-samples is Slime's global batch size.
-    global_batch_size = deployment["training"]["config"]["global_batch_size"]
-    assert deployment["training"]["options"]["global-batch-size"] == "${training.config.global_batch_size}"
-    assert deployment["recipe"]["jobs"]["job-samples"] == global_batch_size
+    global_batch_size = deployment["recipe"]["jobs"]["job-samples"]
+    assert int(deployment["recipe"]["config"]["job-parameters"]["options"]["global-batch-size"]) == global_batch_size
 
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
     assert pipeline.jobs.job_samples == global_batch_size
@@ -203,7 +202,7 @@ def test_sao_recipe_refuses_a_bad_stage_config_when_the_pipeline_builds(
 
 @pytest.mark.unit
 def test_sao_recipe_rejects_backend_objective_config() -> None:
-    from reef.recipe.errors import RecipeConfigError
+    from reef.control.recipe.errors import RecipeConfigError
 
     with pytest.raises(RecipeConfigError, match=r"recipe\.algorithm"):
         load_recipe(SAORecipe, {"optimization": {"eps_low": 0.8}}, {})

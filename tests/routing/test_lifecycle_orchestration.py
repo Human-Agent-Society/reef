@@ -118,7 +118,7 @@ def write_managed_config(tmp_path: Path) -> Path:
                     "routing_manifest": str(tmp_path / "manifest.yaml"),
                     "routing_deployment": {"deployment_id": "test-managed"},
                 },
-                "inference": {"upstream_url": "http://127.0.0.1:8101", "upstream_model": "student"},
+                "inference": {"upstream_url": "http://127.0.0.1:8101"},
             }
         )
     )
@@ -188,7 +188,7 @@ def test_an_ordinary_deployment_never_installs_a_sighup_handler(
         yaml.safe_dump(
             {
                 "reef": {"host": "127.0.0.1", "tokens": ["test-service"], "run_dir": str(tmp_path / "stack")},
-                "inference": {"upstream_url": "http://127.0.0.1:8101", "upstream_model": "student"},
+                "inference": {"upstream_url": "http://127.0.0.1:8101"},
             }
         )
     )
@@ -283,7 +283,7 @@ def test_managed_object_config_prepares_controller_and_private_child(
                     # A routing manifest is enough: routing is always managed by reef serve.
                     "routing_deployment": {"deployment_id": "test-managed"},
                 },
-                "inference": {"upstream_url": "http://127.0.0.1:8101", "upstream_model": "student"},
+                "inference": {"upstream_url": "http://127.0.0.1:8101"},
             }
         )
     )

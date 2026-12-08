@@ -47,7 +47,7 @@ document `results/<generation>` of the task store `generated-tasks`.
 ## What it trains
 
 The served model's weights, on Harbor tasks built from its own failures. Each traffic session ends with a report of a
-judge's score, with no verifier. Each round of the built-in generated-task recipe runs these steps:
+judge's score, with no verifier. Each round of the generated-task recipe runs these steps:
 
 1. The round takes one window of sessions. It sends the sessions that scored at most `max_score` to a new run of the
    generation service.
@@ -71,11 +71,11 @@ sessions, use [AutoEnvScaling](../autoenvscaling/README.md).
 
 ## Configuration
 
-See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst) and the
+See [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and the
 [settings reference](../../../docs/reference/configuration-settings.rst#recipe).
 
 The recipe file (`recipe.yaml`,
-[mounted on a scenario](../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)) sets the
+[mounted on a scenario](../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)) sets the
 generator's keys in `recipe.samples.generator.config`:
 
 - `service_url`, `spec`, `generator` (required): the Platform's URL, the spec (`<name>` or `<name>@<version>`), and

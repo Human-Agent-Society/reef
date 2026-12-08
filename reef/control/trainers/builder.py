@@ -13,6 +13,7 @@ from functools import partial
 from typing import Any
 
 from reef.artifact.components import ScenarioComponents
+from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.job_loop import JobLoop
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
@@ -20,7 +21,6 @@ from reef.core.components import RECORDS_COMPONENT
 from reef.core.job_data import SampleKind
 from reef.core.reports import Report
 from reef.observability import ExperimentLogger
-from reef.recipe.stages import PipelineSettings
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskStorage, TaskStore
 from reef.storage.scenario.records import RecordStore
@@ -103,12 +103,13 @@ def build_trainer(
     artifacts: ComponentArtifacts | None = None,
     samples: TrainerSamples | None = None,
     root: ScenarioRoot | None = None,
+    model: str | None = None,
 ) -> Trainer:
     """Build the trainer of ``spec`` for the scenario ``scenario``.
 
     With ``spec.job_component``, the trainer submits jobs through a ``JobLoop`` on it, whose scenario component is
     the component of ``artifacts``, and a trainer with no ``algorithm_state`` starts from ``root``. Without it, the
-    trainer only reads records. ``records``, ``task_storage`` and ``samples`` belong to the scenario's storage
+    trainer only reads records. Each job carries ``model``, the model that the scenario names, or None. ``records``, ``task_storage`` and ``samples`` belong to the scenario's storage
     session (``Trainer.build``).
 
     Raise ``PluginConfigError`` when a stage refuses its config, or when a trainer that trains has no
@@ -121,6 +122,7 @@ def build_trainer(
             spec.job_component,
             scenario=scenario,
             scenario_component=None if artifacts is None else artifacts.component,
+            scenario_model=model,
             data_store=spec.data_store,
         )
     return Trainer.build(
@@ -162,6 +164,7 @@ def build_trainers(
     artifacts: CommittedArtifacts | None = None,
     samples: SampleStore | None = None,
     root: ScenarioRoot | None = None,
+    model: str | None = None,
 ) -> tuple[ComponentTrainer, ...]:
     """Build every trainer of the scenario ``scenario`` with ``build_trainer``, each bound to the component that
     it evolves.
@@ -178,7 +181,8 @@ def build_trainers(
     ``components`` is what the scenario serves. ``algorithm_states`` holds each trainer's recovered state under its
     component name; a trainer with none is new. ``records`` is the scenario's records, ``task_storage`` opens the
     generated task stores of its session, and ``samples`` is the samples that it trains on. ``artifacts`` reads the
-    scenario's committed snapshots, and ``root`` is its root snapshot, where a new trainer starts. The scenario runs
+    scenario's committed snapshots, and ``root`` is its root snapshot, where a new trainer starts. ``model`` is the
+    model that the scenario names, or None; each trainer's jobs carry it (``TrainingJob.model``). The scenario runs
     the trainers as separate workers that take turns, one step at a time.
 
     Raise ``ValueError`` when one ``TrainerSpec`` is given for a scenario that serves several components.
@@ -199,6 +203,7 @@ def build_trainers(
                 artifacts=None if artifacts is None else ComponentArtifacts(artifacts, component),
                 samples=None if samples is None else samples.for_trainer(component),
                 root=None if root is None else component_root(root, component),
+                model=model,
             )
             # Ingress admits what any component accepts; each trainer then releases the reports shaped for another.
             trainer.admit_reports_of(specs.report_type)
@@ -219,5 +224,6 @@ def build_trainers(
             if root is None or components.single or component not in components.names
             else component_root(root, component)
         ),
+        model=model,
     )
     return (ComponentTrainer(component, trainer),)

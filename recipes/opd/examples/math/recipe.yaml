@@ -1,12 +1,36 @@
 # The opd recipe of serve.yaml beside this file. run.sh mounts it on the campaign's scenario (REEF_SCENARIO,
 # opd-math by default) once Reef serves:
 #   reef scenario mount opd-math recipes/opd/examples/math/recipe.yaml
+# The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
+# training host.
+model: ${OPD_MODEL_PATH:?}
 recipe:
   implementation: recipes.opd.recipe:OPDRecipe
+  config:
+    job-parameters:
+      # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+      options:
+        num-rollout: '100000000'
+        rollout-batch-size: 256
+        global-batch-size: 256
+        rollout-max-response-len: 16384
+        rollout-max-context-len: 32768
+        attention-dropout: '0.0'
+        hidden-dropout: '0.0'
+        optimizer: adam
+        lr: 5e-5
+        lr-decay-style: constant
+        weight-decay: '0.0'
+        clip-grad: '1.0'
+        adam-beta1: '0.9'
+        adam-beta2: '0.95'
+        disable-compute-advantages-and-returns: true
+        n-samples-per-prompt: '1'
+        rollout-temperature: '1.0'
   samples:
     max-teacher-tokens: 32768
   jobs:
-    # The fewest samples of one job: one optimizer step of Slime's global batch, training.config.global_batch_size.
+    # The fewest samples of one job: one optimizer step of global-batch-size above.
     job-samples: 256
   algorithm:
     teacher: separate

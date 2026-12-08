@@ -24,8 +24,8 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.data_service import DataWorker, copy_scenario_artifacts, data_jobs
 from reef.control.operations.data_transfer import ArchiveWriters
+from reef.control.recipe import Recipe
 from reef.control.scenario.factory import FixedRecipe
-from reef.recipe import Recipe
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.task_import import DataScenarioStorage
 from reef.storage.sql.coordination.store import memory_coordination

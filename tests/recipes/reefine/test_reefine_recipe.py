@@ -14,6 +14,9 @@ from recipes.beta.reefine import ReefineMethod, ReefineRecipe
 from recipes.beta.reefine.multimodal import MultimodalSettings
 from recipes.beta.reefine.recipe import SEED_DIRECTORY
 from recipes.beta.reefine.scorer import HEALTH_TASK_DIRECTORY, AnswerScorer
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.loading import build_recipe, load_recipe
+from reef.control.recipe.registry import recipe_class_for
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.config import config_arguments
 from reef.core.plugins import PluginConfigError
@@ -24,9 +27,6 @@ from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.loading import build_recipe, load_recipe
-from reef.recipe.registry import recipe_class_for
 from reef.samples.reports import ReportSamples
 from reef.train.jobs.traces import TraceJobData
 
@@ -195,20 +195,18 @@ def test_an_unknown_adapter_is_a_config_error() -> None:
 def test_the_agent_is_the_deployments_and_runs_on_pi_on_the_harness_binary(caplog, tmp_path: Path) -> None:
     """The agent is the deployment's ``harness.agent``: without it the method answers in text, so no agent is
     built or warned about; with it on pi, the agent runs on the harness's own binary."""
-    environ = {"REEF_AGENT_SANDBOX": "none"}
+    unisolated = {"harness_agent": {"provider": "none"}}
     with caplog.at_level("WARNING"):
-        built = load_recipe(ReefineRecipe, config({"adapter": "dsh"}), environ)
-        off_pi = configured_component(built, environ=environ, harness={"adapter": "dsh"})
+        built = load_recipe(ReefineRecipe, config({"adapter": "dsh"}), {})
+        off_pi = configured_component(built, harness={"adapter": "dsh"}, sandbox=unisolated)
     assert off_pi.agent is None
-    assert "sandbox is none" not in caplog.text
+    assert "provider is none" not in caplog.text
     harness = {"adapter": "pi", "binary": str(tmp_path / "pi"), "agent": {}}
     with caplog.at_level("WARNING"):
-        pi = configured_component(
-            load_recipe(ReefineRecipe, config(harness), environ), environ=environ, harness=harness
-        )
+        pi = configured_component(load_recipe(ReefineRecipe, config(harness), {}), harness=harness, sandbox=unisolated)
     assert pi.agent is not None and isinstance(pi.agent.executor, LocalExecutor)
     assert pi.agent.binary == str(tmp_path / "pi")
-    assert "sandbox is none" in caplog.text
+    assert "provider is none" in caplog.text
 
 
 @pytest.mark.parametrize("adapter", ["pi", "claude", "codex", "opencode", "hermes", "dsh", "terminus"])
@@ -226,15 +224,16 @@ def test_each_scenarios_backend_binds_the_agent_and_the_method_holds_its_own_con
     method_config = {"trial_timeout_s": 30, "multimodal": {"preset": "openrouter"}}
     harness = {"binary": str(binary), "state_dir": str(tmp_path / "state"), "agent": {"timeout_s": 120}}
     upstream = InferenceProxyRuntime(base_url="https://openrouter.ai/api", api_key="sk-upstream", model_path="m")
-    environ = {"REEF_AGENT_SANDBOX": "none"}
-    built = load_recipe(ReefineRecipe, config(harness, method={"config": method_config}), environ)
+    built = load_recipe(ReefineRecipe, config(harness, method={"config": method_config}), {})
     assert isinstance(built, ReefineRecipe)
     # The deployment's method config goes over the recipe's default method.
     assert built.evolution.method == {
         "module": "recipes.beta.reefine.algorithm:ReefineMethod",
         "config": method_config,
     }
-    component = configured_component(built, LiveObjects(runtime=upstream), environ, harness)
+    component = configured_component(
+        built, LiveObjects(runtime=upstream), harness=harness, sandbox={"harness_agent": {"provider": "none"}}
+    )
     method = objects_of(component).method
     assert isinstance(method, ReefineMethod) and method.trial_timeout_s == 30.0
     assert isinstance(method.multimodal, MultimodalSettings)

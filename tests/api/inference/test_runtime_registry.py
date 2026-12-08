@@ -11,15 +11,16 @@ from reef.api.assembly.server import deployment_objects
 from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.factory import FixedRecipe
+from reef.control.recipe import Recipe
+from reef.control.scenario.factory import FixedRecipe, ModelStart
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.served_models import ServedArtifact
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler, InferenceRuntime
+from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
-from reef.recipe import Recipe
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -32,8 +33,18 @@ def test_runtime_repository_builds_all_available_runtime_types() -> None:
         model_path="Qwen/Qwen3.5-27B",
     )
 
+    local = repository.build(
+        {
+            "type": "local_engine",
+            "command": ["engine", "{model_path}", "{served_model_name}"],
+            "base_url": "http://127.0.0.1:30000",
+        },
+        model_path="",
+    )
+
     assert isinstance(proxy, InferenceProxyRuntime)
-    assert repository.names == ("inference_proxy", "none", "remote_serving", "tinker")
+    assert isinstance(local, LocalEngineRuntime) and local.serving_model is None
+    assert repository.names == ("inference_proxy", "local_engine", "none", "remote_serving", "tinker")
 
 
 @pytest.mark.unit
@@ -64,7 +75,7 @@ def test_runtime_repository_preserves_optional_recipe_context() -> None:
 
 def deployment_settings(tmp_path, runtime):
     """The settings of a deployment whose ``inference.runtime`` section is ``runtime``."""
-    raw = {"inference": {"upstream-model": "Qwen/Qwen3.5-27B", "runtime": runtime}}
+    raw = {"inference": {"runtime": runtime}}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     return service_config_from_mapping(config)
 
@@ -97,10 +108,11 @@ def test_runtime_resolution_does_not_probe_runtime(tmp_path, monkeypatch) -> Non
         coordination=memory_coordination(),
     )
 
-    scenario = dispatcher.get_or_create_scenario("math")
+    scenario = dispatcher.get_or_create_scenario("math", ModelStart("Qwen/Qwen3.5-27B"))
 
     assert scenario.runtime is not None
-    assert live.runtime.model_path == "Qwen/Qwen3.5-27B"
+    # The deployment names no model: each scenario names its own.
+    assert live.runtime.model_path == ""
 
 
 @pytest.mark.unit
@@ -138,7 +150,7 @@ def test_http_app_routes_scenarios_to_runtime_specific_inference_services(tmp_pa
                 # It loads no weights, so it binds no artifact's weights.
                 return None
 
-            def endpoint_model_name(self, scenario: str) -> str | None:
+            def endpoint_model_name(self, scenario: str, model: str | None = None) -> str | None:
                 # A record-only snapshot loads no weights: this runtime's model answers it.
                 return self.model_path
 

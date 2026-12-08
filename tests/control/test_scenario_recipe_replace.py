@@ -16,11 +16,11 @@ from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.scenario.factory import RecipeLoader
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.trajectory.atif import source_record_id
-from reef.recipe.base import Recipe
-from reef.recipe.errors import RecipeConfigError
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobStatus, TrainingJob

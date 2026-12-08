@@ -215,11 +215,11 @@ def test_teacher_public_config_resolves_to_owned_dependency(tmp_path):
 
     config, _ = resolve_deployment_config(
         {
-            "inference": {"model-path": "/student", "num-gpus": 1},
+            "inference": {"num-gpus": 1},
             "teacher": {"model-path": "/teacher", "num-gpus": 2, "port": 30123},
             "training": {
                 "backend": "slime",
-                "options": {"opd-teacher": "separate", "opd-top-k": 1, "global-batch-size": 1},
+                "options": {"opd-teacher": "separate", "opd-top-k": 1},
             },
         },
         None,
@@ -243,7 +243,6 @@ def test_unsupported_training_backend_rejects_teacher():
                 "reef": {
                     "training_backend": "tinker",
                     "training_backend_options": {"state-dir": "tinker-state"},
-                    "model_path": "student",
                     "teacher_model_path": "teacher",
                 }
             }

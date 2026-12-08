@@ -8,6 +8,10 @@ own engines through ``EngineChat``. The assembled rollout becomes the fields of 
 reward. Slime then computes the advantages and trains its loss as for any other sample. Nothing here depends on an
 objective.
 
+A job that names no agent runs ``TRAINING_AGENT``. When a call's prompt fills the context (``rollout_context_tokens``),
+the chat refuses it, the agent's run ends, and the verifier scores the workspace. The answered calls before it form
+a ``truncated`` sample; a rollout without an answered call is a removed sample.
+
 Each rollout runs on an event loop of its own, on a thread of the session, because Harbor runs in the calling process
 and a blocking agent must not stop Slime's event loop. The session's thread count is ``harbor.concurrency``.
 
@@ -50,7 +54,14 @@ from reef.train.slime_backend.objectives.native import (
     SLIME_SYNC_ROLLOUT_PATH,
 )
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
-from reef.train.task_rollouts import ROLLOUT_SCENARIO, ChatEndpoint, HarborSettings, rollout_assembly, rollout_sample
+from reef.train.task_rollouts import (
+    ROLLOUT_SCENARIO,
+    ChatEndpoint,
+    HarborSettings,
+    harbor_values,
+    rollout_assembly,
+    rollout_sample,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +75,14 @@ LOGGING_FLUSH_SECONDS = 10.0
 GENERATE_FUNCTION_PATH = "reef.train.slime_backend.rollouts.generate_task_rollout"
 #: The estimators for which Slime subtracts each prompt group's mean reward (``BatchBuilder._post_process_rewards``).
 GROUP_BASELINE_ESTIMATORS = ("grpo", "gspo", "cispo", "reinforce_plus_plus_baseline")
+#: The Harbor agent of a task job that names none: Terminus 2 without summarization, whose run ends for the verifier
+#: when its context is full. A summary rewrites the history, so the calls after it do not assemble into one linear
+#: sample with the calls before it, and Harbor's summary of a model that it does not know may not shorten the history.
+TRAINING_AGENT: Mapping[str, object] = {
+    "import_path": "reef.harness.harbor.terminus:ContextEndedTerminus2",
+    "model_name": "openai/{model}",
+    "kwargs": {"api_base": "{base_url}/v1", "enable_summarize": False, "llm_kwargs": {"api_key": "{api_key}"}},
+}
 
 Prompt = TypeVar("Prompt")
 ResultT = TypeVar("ResultT")
@@ -163,7 +182,7 @@ class TaskJobSource:
             record["job_id"],
             record["token"],
             tuple((name, path) for name, path in record["tasks"]),
-            HarborSettings(**record["harbor"]),
+            HarborSettings(**harbor_values(record["harbor"])),
             record["job_directory"],
             record["timeout_seconds"],
             record["skip_rollouts"],
@@ -207,12 +226,12 @@ class SampleFields:
     ``response_length`` is positive. ``loss_mask`` and ``rollout_log_probs`` have one entry per response token; a
     mask of 1 marks a token that the model sampled, whose entry is its sampled log-prob, and a mask of 0 marks a
     prompt token of a later call, whose entry is 0.0. ``status`` is the value of Slime's ``Sample.Status``:
-    ``completed``, ``truncated`` (the last call reached its token limit) or ``aborted``. ``remove_sample`` holds if
-    and only if the status is ``aborted``, and then every mask entry is 0 and ``reward`` is 0.0. ``weight_versions``
-    holds the engines' weight version of each model call that gave one. ``topk_token_ids`` and ``topk_log_probs`` are
-    None, or both hold one row per response token of Slime's score centering width. ``error`` says why a removed
-    sample ran no training rollout, and is "" otherwise. Purpose: ``HarborRolloutSession`` makes it, and
-    ``apply_fields`` writes it.
+    ``completed``, ``truncated`` (the last call reached its token limit, or the chat refused the next prompt because
+    it fills the context) or ``aborted``. ``remove_sample`` holds if and only if the status is ``aborted``, and then
+    every mask entry is 0 and ``reward`` is 0.0. ``weight_versions`` holds the engines' weight version of each model
+    call that gave one. ``topk_token_ids`` and ``topk_log_probs`` are None, or both hold one row per response token of
+    Slime's score centering width. ``error`` says why a removed sample ran no training rollout, and is "" otherwise.
+    Purpose: ``HarborRolloutSession`` makes it, and ``apply_fields`` writes it.
     """
 
     tokens: tuple[int, ...]
@@ -271,11 +290,15 @@ def removed_fields(error: str, top_k: int) -> SampleFields:
     )
 
 
-def assembled_fields(rollout: TaskRollout, sample: TrajectorySample, top_k: int) -> SampleFields | None:
+def assembled_fields(
+    rollout: TaskRollout, sample: TrajectorySample, top_k: int, *, context_refused: bool
+) -> SampleFields | None:
     """The Slime fields of a rollout's assembled ``sample``, or None when it has no trained token or lacks a head.
 
     The assembly already follows Slime's multi-turn shape: the prompt of the first call is the prompt, and each later
     call's new prompt tokens are response tokens with mask 0 and log-prob 0.0. An unscored rollout produces no fields.
+    ``context_refused`` says that the chat refused the rollout's last call for a prompt that fills the context
+    (``TrialEngineChat.context_refused``); the sample is then ``truncated``.
     """
     training = sample.training
     loss_mask = tuple(training["loss_mask"])
@@ -298,7 +321,7 @@ def assembled_fields(rollout: TaskRollout, sample: TrajectorySample, top_k: int)
         loss_mask=loss_mask,
         rollout_log_probs=log_probs,
         reward=rollout.reward,
-        status="truncated" if captures[-1].get("finish_reason") == "length" else "completed",
+        status="truncated" if context_refused or captures[-1].get("finish_reason") == "length" else "completed",
         remove_sample=False,
         response=captures[-1]["response_message"]["content"],
         weight_versions=tuple(capture["weight_version"] for capture in captures if "weight_version" in capture),
@@ -504,11 +527,12 @@ class HarborRolloutSession:
     """The Harbor rollouts of one driver of one task job, in Slime's rollout manager.
 
     ``source`` is the recorded job, ``chat`` answers the agent's model calls, and ``model`` is the model name the agent
-    sends. ``top_k`` is the sampler log-probs per response token, or 0. ``lab`` runs each rollout; None is reef-eval's
-    Harbor lab. ``run`` gives the Slime fields of one rollout and appends its result; a failed rollout gives
-    ``removed_fields``, and cancelling ``run`` cancels the rollout and waits for its cleanup. At most
-    ``harbor.concurrency`` rollouts and environment builds run at a time. ``close`` closes the chat endpoint and lets
-    the threads end when their work ends.
+    sends. The agent is the job's ``harbor.agent``, or ``TRAINING_AGENT`` when the job names none. ``top_k`` is the
+    sampler log-probs per response token, or 0. ``lab`` runs each rollout; None is reef-eval's Harbor lab. Each rollout
+    answers its calls with a ``TrialEngineChat`` of its own over ``chat``. ``run`` gives the Slime fields of one
+    rollout and appends its result; a failed rollout gives ``removed_fields``, and cancelling ``run`` cancels the
+    rollout and waits for its cleanup. At most ``harbor.concurrency`` rollouts and environment builds run at a time.
+    ``close`` closes the chat endpoint and lets the threads end when their work ends.
 
     ``builds`` maps each remote task path to the current build attempt on Slime's event loop. Each entry holds
     the nonnegative index of the prompt group that started the attempt and its future. The future returns an empty
@@ -541,15 +565,15 @@ class HarborRolloutSession:
             scenario=ROLLOUT_SCENARIO,
             model=model,
             work_dir=Path(source.job_directory) / "rollouts",
-            agent=settings.agent,
+            agent=settings.agent if settings.agent is not None else TRAINING_AGENT,
             agent_host=settings.agent_host,
-            environment=settings.environment,
+            environment=settings.sandbox,
             is_reporting=False,
             is_unrecorded=True,
             verifier_timeout_reward=settings.verifier_timeout_reward,
             lab=lab,
             concurrency=settings.concurrency,
-            task_images=task_images_from_environ(settings.environment, os.environ),
+            task_images=task_images_from_environ(settings.sandbox, os.environ),
         )
 
     def close(self) -> None:
@@ -600,11 +624,10 @@ class HarborRolloutSession:
     ) -> SampleFields:
         """Run and assemble one rollout on this thread's own loop."""
         try:
-            if sampling_params is None:
-                rollout = await self.runner.run_async(task_path)
-            else:
-                with ChatEndpoint(TrialEngineChat(self.chat, sampling_params)) as endpoint:
-                    rollout = await self.runner.run_async(task_path, inference_url=endpoint.url)
+            # The trial's own chat records how the rollout's last call ended, apart from the session's other rollouts.
+            trial = TrialEngineChat(self.chat, sampling_params or {})
+            with ChatEndpoint(trial) as endpoint:
+                rollout = await self.runner.run_async(task_path, inference_url=endpoint.url)
         # Harbor and the agent raise their own types, and one rollout must not stop the Slime rollout's other samples.
         except Exception as exc:
             logger.warning("a rollout of task %s failed", task, exc_info=True)
@@ -614,7 +637,11 @@ class HarborRolloutSession:
             return self.finish(task, group_index, removed_fields(rollout.error, self.top_k), None)
         reward = rollout.reward
         sample = rollout_sample(rollout, task, self.assembly, self.source.job_id)
-        fields = None if sample is None else assembled_fields(rollout, sample, self.top_k)
+        fields = (
+            None
+            if sample is None
+            else assembled_fields(rollout, sample, self.top_k, context_refused=trial.context_refused)
+        )
         if fields is None:
             if reward is None:
                 error = "the verifier returned no finite primary reward"
@@ -663,6 +690,17 @@ class HarborRolloutSession:
             raise
 
 
+def rollout_context_tokens(args: SlimeArguments) -> int | None:
+    """The tokens of one rollout call's prompt and reply together, or None when neither limit below is set.
+
+    It is the smaller of Slime's ``--rollout-max-context-len`` and the engines' ``--sglang-context-length``, each
+    when set, as Slime's own agent adapters bound a call. An engine limit that neither names stays unknown here; the
+    engine chat turns the engine's refusal into the same context refusal.
+    """
+    limits = [limit for limit in (args.rollout_max_context_len, args.sglang_context_length) if limit is not None]
+    return min(limits, default=None)
+
+
 #: The session of the driver that the save root's record names, by its token: at most one, in the rollout manager.
 SESSIONS: dict[str, HarborRolloutSession] = {}
 
@@ -682,11 +720,14 @@ def task_session(args: SlimeArguments, token: str) -> HarborRolloutSession | Non
     for previous in SESSIONS.values():
         previous.close()
     SESSIONS.clear()
+    model = args.hf_checkpoint
+    if model is None:
+        raise RuntimeError("a task job's rollouts need the --hf-checkpoint of the scenario's model")
     source = TaskJobSource.from_record(record)
     top_k = head_count(args)
     chat = EngineChat(
         f"http://{args.sglang_router_ip}:{args.sglang_router_port}",
-        model_path=args.hf_checkpoint,
+        model_path=model,
         timeout_s=source.timeout_seconds,
         runtime_load_id=f"slime:{source.job_id}",
         distribution={
@@ -695,10 +736,11 @@ def task_session(args: SlimeArguments, token: str) -> HarborRolloutSession | Non
             "top_k": args.rollout_top_k,
         },
         max_response_tokens=args.rollout_max_response_len,
+        max_context_tokens=rollout_context_tokens(args),
         topk_logprobs=top_k,
         template_kwargs=args.apply_chat_template_kwargs,
     )
-    SESSIONS[token] = HarborRolloutSession(source, chat=chat, model=args.hf_checkpoint, top_k=top_k)
+    SESSIONS[token] = HarborRolloutSession(source, chat=chat, model=model, top_k=top_k)
     return SESSIONS[token]
 
 

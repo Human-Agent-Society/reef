@@ -114,7 +114,8 @@ class TrainingJob:
     trainer names none. ``previous_job_id`` is the last job whose end the trainer committed, or None before the
     first: a component whose state advances also in a job that saves no checkpoint, such as a harness, continues the
     state after it. ``train_from_artifact_id`` is the artifact that ``start`` came from, or None when the trainer did
-    not give it. Reef's job listing reads it; a component does not need it.
+    not give it. Reef's job listing reads it; a component does not need it. ``model`` is the model that the
+    scenario names, or None for a scenario that names none; a harness binds its runs to it.
 
     Reef makes the value and names the job with ``job_id_for``, so a retry of
     the same request has the same ID. A component reads it in ``submit``.
@@ -130,6 +131,7 @@ class TrainingJob:
     component: str | None = field(default=None, kw_only=True)
     previous_job_id: str | None = field(default=None, kw_only=True)
     train_from_artifact_id: str | None = field(default=None, kw_only=True)
+    model: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.job_id, str) or not self.job_id:
@@ -144,7 +146,7 @@ class TrainingJob:
             raise TypeError("TrainingJob.data must be a JobDataRef")
         if not isinstance(self.parameters, Mapping):
             raise TypeError("TrainingJob.parameters must be a mapping")
-        for name in ("request_id", "component", "previous_job_id", "train_from_artifact_id"):
+        for name in ("request_id", "component", "previous_job_id", "train_from_artifact_id", "model"):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value):
                 raise ValueError(f"TrainingJob.{name} must be a non-empty string or None")
@@ -409,6 +411,22 @@ class TrainingBackendFacts(ABC):
         (``reef.artifact.sources.REFERENCE_FILE``), and no weight file. The backend's component starts a
         scenario's first job from a root that holds these files (``TrainingComponent.root_start``).
         """
+
+    @property
+    def trains_scenario_models(self) -> bool:
+        """Whether the backend trains each scenario from the model that the scenario names (``model_start``).
+
+        False, the default: every scenario starts from the model of the backend's configuration.
+        """
+        return False
+
+    def model_start(self, model: str) -> DefaultStart:
+        """The default start of a scenario that names ``model``: as ``default_start``, with ``model`` in place of
+        the configured model in its files and its ``inputs``. ``check_root_start`` accepts a root of it.
+
+        Raise ``ValueError`` when the backend trains only its configured model, as the default does.
+        """
+        raise ValueError("this training backend trains only the model of its configuration")
 
     def component_spec(self) -> ComponentSpec:
         """The scenario component that the backend's jobs train, as the facts alone declare it: its files, its

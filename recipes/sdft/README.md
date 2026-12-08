@@ -47,7 +47,7 @@ Use another recipe for other feedback:
 
 ## Configuration
 
-Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.jobs.job-samples`: the samples of one job. Set it to Slime's `global-batch-size`.
   Sample again after the new artifact serves: an older response does not train.
@@ -63,14 +63,14 @@ Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configu
     above 0, the workers run the general functions of the distillation base.
   - `importance-sampling-cap`: the importance weight compares the trainer with the sampler when every sample records
     the sampler's log-probabilities, and with the job's start weights otherwise.
+- `recipe.config.job-parameters.options`: Slime's training hyperparameters of each job. `global-batch-size` is the
+  samples of one optimizer step. Training refuses `calculate-per-token-loss` with a
+  `recipe.algorithm.skip-response-tokens` above 0.
 - The recipe refuses a `recipe.config.optimization` section.
 
 Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
 
-- `training.options.global-batch-size` and `seq-length`: the samples of one optimizer step and the longest sequence.
-  The examples set the batch size from `training.config.global_batch_size`.
-- `training.options.calculate-per-token-loss`: training refuses it with a `recipe.algorithm.skip-response-tokens`
-  above 0.
+- `training.options.seq-length`: the longest sequence that trains.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the keys of `DistillSamples`
 and the other keys.

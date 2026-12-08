@@ -1,10 +1,33 @@
 # The SAO recipe of the smoke stack, serve.yaml beside this file. run.sh mounts it on the drivers' scenario once
 # Reef serves:
 #   reef scenario mount sao-smoke recipes/sao/examples/imo_answerbench/recipe.yaml --token reef-local
+# The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
+# training host.
+model: ~/models/Qwen2.5-1.5B-Instruct
 recipe:
   implementation: recipes.sao.recipe:SAORecipe
+  config:
+    job-parameters:
+      # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+      options:
+        num-rollout: "100000000"
+        rollout-batch-size: "1"
+        global-batch-size: "1"  # smoke only; the paper trains 128 rollouts per optimizer step
+        rollout-max-response-len: "2048"
+        optimizer: "adam"
+        lr: "1e-6"
+        lr-decay-style: "constant"
+        eps-clip: "0.3"
+        eps-clip-high: "5.0"
+        critic-steps-per-actor: "2"
+        critic-lr: "5e-6"
+        num-critic-only-steps: "10"
+        gamma: "1.0"
+        lambd: "1.0"
+        entropy-coef: "0.0"
+        n-samples-per-prompt: "1"
   jobs:
-    # The fewest samples of one job: one optimizer step of Slime's global batch, training.config.global_batch_size.
+    # The fewest samples of one job: one optimizer step of global-batch-size above.
     job-samples: 1
   algorithm:
     # How many artifacts a rollout can lag behind the served one and still train.

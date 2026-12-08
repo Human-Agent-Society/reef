@@ -53,7 +53,7 @@ DROPPED_WORDS = (
 @pytest.fixture
 def run_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     """recipes/beta/reefine/examples/run.py as a module, loaded from its path: it is a script, not a package."""
-    monkeypatch.setenv("REEF_UPSTREAM_MODEL", "provider/model-a")
+    monkeypatch.setenv("REEFINE_MODEL", "provider/model-a")
     spec = importlib.util.spec_from_file_location("harness_requests_run", TUTORIAL / "run.py")
     if spec is None or spec.loader is None:
         raise RuntimeError("run.py could not be loaded")
@@ -67,10 +67,10 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     accepted instruction and no failure driven step between them) and the evaluation's floor over the one health task,
     so a change publishes when the tree still works and an extension still waits."""
     from reef.api.assembly.server import DeploymentRecipes, deployment_objects
-    from reef.deploy.scenario_cli import recipe_object
+    from reef.deploy.scenario_cli import read_recipe_file, recipe_object
 
     monkeypatch.setenv("REEF_UPSTREAM_URL", "http://127.0.0.1:8000")
-    monkeypatch.setenv("REEF_UPSTREAM_MODEL", "provider/model-a")
+    monkeypatch.setenv("REEFINE_MODEL", "provider/model-a")
     monkeypatch.setenv("REEF_UPSTREAM_API_KEY", "dummy")
     monkeypatch.setenv("REEF_PYTHON", sys.executable)
     monkeypatch.setenv("PWD", str(REPO_ROOT))
@@ -120,7 +120,9 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     assert built.training_mode == "manual"
     assert (built.evaluation_settings.policy, built.evaluation_settings.floor_score) == ("floor", 1.0)
     assert isinstance(objects_of(component).scorer, AnswerScorer)
-    assert component.models.served().model == "provider/model-a"
+    # The recipe file names the scenario's model, which its runs call; the deployment names none.
+    model = read_recipe_file(TUTORIAL / "configs" / "recipe-demo.yaml").model
+    assert model == "provider/model-a" and component.models.served("reefine-demo", model).model == model
     # No seed in the deployment: the first tree is the recipe's own, the starter skill.
     assert built.seed == HarnessTree.read(SEED_DIRECTORY)
 

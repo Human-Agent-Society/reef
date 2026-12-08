@@ -667,8 +667,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         super().__init__(
             upstream_url, request_headers=request_headers, timeout_s=timeout_s, error_label=client.error_label
         )
-        if tokenizer is None and not model_path:
-            raise ValueError("token-native chat requires model_path")
+        # A handler without a model answers its serving fields; it tokenizes nothing (``_require_tokenizer``).
         self._client = client
         self._model_path = model_path
         self._tokenizer = tokenizer
@@ -932,6 +931,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     def _require_tokenizer(self):
         if self._tokenizer is None:
+            if not self._model_path:
+                raise ValueError("token-native chat needs a model_path or a tokenizer to render a request")
             from transformers import AutoTokenizer
 
             self._tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)

@@ -63,18 +63,19 @@ Known limitations:
 
 ## Configuration
 
-Recipe file (`recipe.yaml`, [mounted on a scenario](../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.samples.group-size`: the scored attempts of one parent that make a group; 4 by default,
   2 in the example ([`CoralSettings`](samples.py)).
 - `recipe.samples.accept-multi-turn-policy-samples`: train all calls of an attempt as one sample;
   on by default in this recipe.
 - `recipe.jobs.job-samples`: the samples of one job; 4 in the example, equal to `global-batch-size`.
+- `recipe.config.job-parameters.options`: Slime's training hyperparameters of each job, such as `global-batch-size`
+  (4) and `lr` (`4e-5`). Set `n-samples-per-prompt` to `group-size`.
 
 Deployment file (`serve.yaml`, [the deployment file](../../../docs/reference/configuration.rst)):
 
-- `training.options`: the Slime options, such as `global-batch-size`, the LoRA rank and `lr`. Set
-  `n-samples-per-prompt` to `group-size`.
+- `training.options`: the other Slime options, such as the GPUs and the LoRA rank.
 
 The example's `run.py` flags: `--agents`, `--max-attempts`, `--runtime` and `--model`.
 

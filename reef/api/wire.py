@@ -21,6 +21,9 @@ from reef.core.records_types import SCENARIO_HEADER, RequestType, parse_referenc
 #: fallback; a tag is what a harness offers when its agent does not resend
 #: the transcript it is continuing.
 TAG_HEADER_PREFIX = "x-reef-tag-"
+#: The receipt of the earlier call of the same scenario that a model call follows (RFC #1964). The service keeps it in
+#: the record as ``metadata.parent``; the store links the call to that call when the content continues it.
+PARENT_HEADER = "x-reef-parent"
 
 
 class HeaderError(ReefError):
@@ -33,6 +36,8 @@ class RequestHeaders:
     request_type: RequestType
     #: ``x-reef-tag-<name>`` pairs, lowercased names, opaque values.
     tags: Mapping[str, str] = field(default_factory=dict)
+    #: The receipt that ``x-reef-parent`` names, or None.
+    parent: str | None = None
 
 
 def scenario_header(headers: Mapping[str, str]) -> str:
@@ -58,6 +63,7 @@ def parse_request_headers(headers: Mapping[str, str], request_type: RequestType)
         scenario=scenario,
         request_type=request_type,
         tags=tags,
+        parent=normalized.get(PARENT_HEADER, "").strip() or None,
     )
 
 
@@ -117,14 +123,19 @@ class ReportPayload:
 
 
 def with_request_tags(payload: Mapping[str, Any], parsed: RequestHeaders) -> Mapping[str, Any]:
-    """Carry ``x-reef-tag-*`` through to the INFERENCE record's metadata.
+    """Carry ``x-reef-tag-*`` and ``x-reef-parent`` through to the INFERENCE record's metadata, as ``tags`` and
+    ``parent``.
 
     Only inference: a tag is context about a served exchange, and the
     stages that read one correlate on the inference side. This stores
-    every pair as sent; the service reads no value.
+    every pair as sent; the service reads no value. The store reads ``parent`` when it links the call
+    (``reef.core.trajectory.index.declared_parent``).
     """
-    if parsed.request_type is not RequestType.INFERENCE or not parsed.tags:
+    if parsed.request_type is not RequestType.INFERENCE or not (parsed.tags or parsed.parent):
         return payload
     metadata = dict(payload.get("metadata") or {})
-    metadata["tags"] = {**(metadata.get("tags") or {}), **parsed.tags}
+    if parsed.tags:
+        metadata["tags"] = {**(metadata.get("tags") or {}), **parsed.tags}
+    if parsed.parent:
+        metadata["parent"] = parsed.parent
     return {**payload, "metadata": metadata}

@@ -17,7 +17,7 @@ from pathlib import Path
 
 from reef_eval import Lab
 
-MODEL = "gpt-4o"  # provider model the recipe proxies to
+MODEL = "gpt-4o"  # the scenario's model: the provider's, or the model that local-sglang.yaml's engine starts with
 
 HERE = Path(__file__).resolve().parent
 

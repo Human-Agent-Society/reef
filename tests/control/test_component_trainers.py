@@ -41,6 +41,7 @@ from tests.support.component_trainers import (
     wait_for_job_check,
 )
 from tests.support.polling import became_true
+from tests.support.record_stages import JudgedTurns
 from tests.support.records import memory_records, report
 from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, harness_live_objects, job_sized_stages
 from tests.support.samples_service import make_samples, without_samples_worker
@@ -55,6 +56,8 @@ from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFile
 from reef.artifact.repository import Repository
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
+from reef.control.recipe import CompositeRecipe, Recipe
+from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario import Scenario
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.scenario.scenario import validate_component_trainers
@@ -70,9 +73,7 @@ from reef.core.snapshot import RootSource
 from reef.execution.jobs import SupportsReceipt
 from reef.execution.listener import bind_listener
 from reef.execution.workers import SERVICE_NAMES
-from reef.recipe import CompositeRecipe, Recipe
-from reef.recipe.stages import PipelineSpec
-from reef.samples import GroupDecision, JudgedSamples, RecordJudging, ReportContext, ReportGrouping
+from reef.samples import GroupDecision, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.samples.service import SAMPLES_QUEUE
@@ -912,34 +913,32 @@ def test_a_weights_commit_that_fails_leaves_its_batch_to_the_weights_trainer_aft
     assert append_commit(rebuilt, WEIGHTS) == [("i1", "r1")]
 
 
-class _RetiringRetriesJudging(RecordJudging):
-    """A turn is judged once its successor arrives, and a retry of a turn already seen is retired, as OpenClaw-RL
-    retires a client's duplicate turn."""
+class _RetiringRetriesSamples(JudgedTurns):
+    """A turn is judged once its successor arrives, and a retry of a turn already seen ends untrained, as OpenClaw-RL
+    retires a client's duplicate turn; one-token stub samples, each judged at the next poll."""
 
     def __init__(self) -> None:
+        super().__init__(JudgedAtOnce())
         self.seen: set[str] = set()
-
-    def observe(self, item: AgentRecord, now: float, stage: JudgedSamples) -> None:
-        if item.payload.get("completes"):
-            stage.dispatch(Judgment(item.payload["completes"]))
-        if item.payload["turn"] in self.seen:
-            stage.retire(item.agent_record_id)
-            return
-        self.seen.add(item.payload["turn"])
-        stage.track(item)
-
-    async def judge(self, job: SupportsReceipt) -> SupportsReceipt:
-        return job
-
-
-class _RetiringRetriesSamples(JudgedSamples):
-    """One-token stub samples for every judged turn of a ``_RetiringRetriesJudging``, each judged at the next poll."""
+        self.retries: set[str] = set()
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
-        return cls(_RetiringRetriesJudging(), JudgedAtOnce())
+        return cls()
 
-    def make_sample(self, record: AgentRecord, judgment: Judgment) -> Any:
+    def completes(self, record: AgentRecord) -> str | None:
+        if record.payload["turn"] in self.seen:
+            self.retries.add(record.agent_record_id)
+        self.seen.add(record.payload["turn"])
+        return record.payload.get("completes")
+
+    def tracks(self, record: AgentRecord) -> bool:
+        return record.agent_record_id not in self.retries
+
+    def job(self, receipt: str) -> SupportsReceipt:
+        return Judgment(receipt)
+
+    def make_sample(self, record: AgentRecord, judgment: SupportsReceipt) -> Any:
         return policy_trajectory(
             source_agent_record_id=record.agent_record_id,
             tokens=(1, 2),
@@ -1276,7 +1275,7 @@ def test_a_new_pipeline_judges_the_stored_samples_once_under_the_same_config(
     row_two = stage_item_id("agent", f"{WEIGHTS}:r2:0")
     assert [stored.stale for stored in scenario.trainer_for(WEIGHTS).pipeline.store.read([row_two])] == [False]
 
-    monkeypatch.setattr("reef.recipe.classic.lags_behind", lambda samples, served, max_artifact_lag: True)
+    monkeypatch.setattr("reef.control.recipe.classic.lags_behind", lambda samples, served, max_artifact_lag: True)
     upgraded = dispatcher.registry.reload("agent")
     pipeline = upgraded.trainer_for(WEIGHTS).pipeline
     make_samples(upgraded)

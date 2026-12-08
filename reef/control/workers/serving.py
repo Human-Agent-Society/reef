@@ -454,9 +454,11 @@ class ServingWorker(QueueWorker):
         components = scenario_components(self.live)
         # The runtime reports each artifact's startup phases to the item's progress (RFC #1283).
         reporter = QueueStartupReporter(self.queue, item, self.worker_id)
-        # Before the activation, so that an engine that starts for the artifact starts with the override.
+        # Before the activation, so that an engine that starts for the artifact starts with the override and with the
+        # scenario's model.
         serving_config = dict(request.serving_config)
         runtime.apply_serving_config(item.scenario, serving_config)
+        runtime.set_scenario_model(item.scenario, request.model)
         has_weight_component = components.loaded_component is not None
         # The artifacts are resolved here, so that the threads only call the runtime.
         beside_artifacts: dict[str, Artifact] = {
@@ -515,8 +517,9 @@ class ServingWorker(QueueWorker):
         if has_weight_component:
             active = runtime.served_artifact(artifact_id, item.scenario)
         else:
-            # The runtime's configured model answers the snapshot's requests; the route names no weights.
-            endpoint_model = runtime.endpoint_model_name(item.scenario)
+            # The scenario's model, or the runtime's configured one, answers the snapshot's requests; the route names no
+            # weights.
+            endpoint_model = runtime.endpoint_model_name(item.scenario, request.model)
             active = None if endpoint_model is None else ServedArtifact(artifact_id, runtime.base_url, endpoint_model)
         if active is None:
             raise ValueError("the inference runtime provides no route for the selected artifact")

@@ -1,5 +1,7 @@
 # The Reefine recipe (beta) of serve.yaml beside this file. Once Reef serves, mount it on your scenario:
 #   reef scenario mount my-harness recipes/beta/reefine/examples/configs/recipe.yaml --url http://127.0.0.1:8901
+# The model that the scenario serves and its runs call: here a local Ollama model.
+model: gemma4:26b
 recipe:
   implementation: recipes.beta.reefine.recipe:ReefineRecipe
   # The recipe uses the upstream runtime's model for evaluation as well as serving.

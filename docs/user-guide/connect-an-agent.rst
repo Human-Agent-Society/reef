@@ -1,13 +1,13 @@
 Connect an agent
 ================
 
-To connect an agent, you put Reef between the agent and its model. This page shows the four ways to do that, from
-the simplest to the most work:
+An agent is a harness and a model. To connect an agent to Reef, its harness sends the model calls and the feedback
+to Reef. This page shows the four ways to do that, from the simplest to the most work:
 
 .. list-table::
    :header-rows: 1
 
-   * - Your agent
+   * - Your harness
      - Section
    * - A program or a framework that calls the OpenAI or the Anthropic API
      - `Any OpenAI-compatible client`_
@@ -24,9 +24,9 @@ code.
 How a client talks to Reef
 --------------------------
 
-Every way to connect does the same two things. First, the agent sends each model call to Reef instead of to the
+Every way to connect does the same two things. First, the harness sends each model call to Reef instead of to the
 provider. Reef forwards the call to the model, stores the call as a record, and returns the answer with the record's
-ID. That ID is the **receipt**. Second, when a run ends, the agent sends a **report**: your feedback on the run, such
+ID. That ID is the **receipt**. Second, when a run ends, the harness sends a **report**: your feedback on the run, such
 as a score. The report names the run by a receipt. The scenario's recipe learns from the reports and the calls that
 they name.
 
@@ -49,23 +49,24 @@ the environment active:
 .. code:: bash
 
    export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
-   reef serve --model openai/gpt-4o-mini
+   reef serve --provider openai
 
-With `Ollama <https://ollama.com>`__, run ``reef serve --model ollama/<model>``; it needs no key. ``reef serve`` stays
+With `Ollama <https://ollama.com>`__, run ``reef serve --provider ollama``; it needs no key. ``reef serve`` stays
 in the foreground: run the commands of this page in another terminal, with ``REEF_URL`` and ``REEF_TOKEN`` set.
 
-``--model openai/<model>`` sets ``inference.upstream-url`` and ``inference.upstream-model``, and takes the key from
-``REEF_UPSTREAM_API_KEY``. A deployment file sets the same keys
-(`recipes/basic/external-provider.yaml <../../recipes/basic/external-provider.yaml>`__).
+``--provider openai`` sets ``inference.upstream-url``, and takes the key from ``REEF_UPSTREAM_API_KEY``. A deployment
+file sets the same keys (`recipes/basic/external-provider.yaml <../../recipes/basic/external-provider.yaml>`__). Each
+scenario names its model when it is created (`The model <recipes/recipe-file.rst#the-model>`__).
 ``inference.upstream-api`` says which API Reef speaks when it calls the model itself: ``openai`` (the default),
 ``responses`` or ``anthropic``.
 
-Then make the scenario. A scenario holds one workload: its records, its samples and its versions.
+Then make the scenario, with the model that serves it. A scenario holds one workload: its records, its samples and
+its versions.
 
 .. code:: bash
 
-   curl -fsS "$REEF_URL/reef/scenarios" \
-     -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/json' -d '{"name": "demo"}'
+   curl -fsS "$REEF_URL/reef/scenarios" -H "Authorization: Bearer $REEF_TOKEN" \
+     -H 'Content-Type: application/json' -d '{"name": "demo", "model": "gpt-4o-mini"}'
    curl -fsS "$REEF_URL/reef/scenarios/demo/inference/status" -H "Authorization: Bearer $REEF_TOKEN"
 
 Repeat the second request until ``state`` is ``ready``. When it is ``failed``, ``error`` says why. A scenario that
@@ -114,7 +115,10 @@ The report
 
 When a run ends, send one report to ``POST /reef/report``, with the header ``x-reef-scenario``. The body names the run
 in ``references``: the receipt of the run's last call. Reef finds the earlier calls of the run from the last one,
-because the last request holds the whole conversation. The other keys are what the scenario's recipe reads, such as
+because the last request holds the whole conversation. When your client knows which call a call follows, it can say
+so: send the earlier call's receipt in the header ``x-reef-parent`` of the later call. Reef then links the two
+exactly, instead of choosing among calls with the same messages (`Headers <../reference/http-api.rst#headers>`__).
+With ``reef-client``, pass it in ``extra_headers``. The other keys are what the scenario's recipe reads, such as
 ``score``. A recipe's report class declares its keys (`Write a recipe
 <../developer-guide/write-a-recipe.rst#the-report>`__).
 

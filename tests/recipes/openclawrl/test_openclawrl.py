@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 
 import pytest
 from tests.support.chat_templates import CharTemplate
@@ -16,9 +17,11 @@ from recipes.openclawrl import OpenClawRLJobData, OpenClawRLRecipe
 from recipes.openclawrl.jobs import OpenClawRLJobSettings
 from recipes.openclawrl.prm import PRMJudge
 from recipes.openclawrl.samples import OpenClawRLJudgingSettings, OpenClawRLSamples
-from recipes.openclawrl.sessions import SessionIndex
+from recipes.openclawrl.sessions import SessionTags
 from recipes.openclawrl.turns import TurnJudgment
 from reef.config.training import training_recipe_config
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.live_objects import scenario_components
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
@@ -26,8 +29,6 @@ from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, SupportsReceipt
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.loading import load_recipe
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
@@ -150,7 +151,7 @@ def test_interleaved_sessions_with_distinct_prefixes_stay_separate() -> None:
 
 
 @pytest.mark.unit
-def test_side_calls_and_retried_turns_are_terminal() -> None:
+def test_side_calls_are_terminal_and_an_untagged_retry_takes_the_turns_place() -> None:
     worker = FakeWorker()
     processor = _processor(worker=worker)
     side = AgentRecord.create(
@@ -166,10 +167,12 @@ def test_side_calls_and_retried_turns_are_terminal() -> None:
     processor.push(_turn("t1", Q1))
     processor.push(_turn("t1-retry", Q1))  # identical request: retried logical turn
 
-    releasable = processor.stage.releasable_record_ids()
-    assert {"side", "t1-retry"} <= set(releasable)
-    assert "t1" not in processor.stage.releasable_record_ids()
-    assert not worker.jobs
+    assert "side" in processor.stage.releasable_record_ids()
+    assert not worker.jobs, "a retry is no next state"
+    # Without a tag, the retry takes the turn's place: the next turn resends the newest answer, so the retry is judged,
+    # and the turn that it replaced never trains twice.
+    processor.push(_turn("t2", _successor(Q1, "thanks")))
+    assert [job.receipt for job in worker.jobs] == ["t1-retry"]
 
 
 @pytest.mark.unit
@@ -247,10 +250,10 @@ def test_background_jobs_running_and_close_propagation() -> None:
 
 
 @pytest.mark.unit
-def test_session_index_matching_ignores_tool_call_ids() -> None:
-    index = SessionIndex(ttl_s=900.0)
-    first = [{"role": "user", "content": "q"}]
-    index.observe("t1", first, now=0.0)
+def test_a_tool_result_is_the_next_state_whatever_the_reply_calls_its_tool_call() -> None:
+    worker = FakeWorker()
+    processor = _processor(worker=worker)
+    processor.push(_turn("t1", [{"role": "user", "content": "q"}]))
     successor = [
         {"role": "user", "content": "q"},
         {
@@ -260,12 +263,9 @@ def test_session_index_matching_ignores_tool_call_ids() -> None:
         },
         {"role": "tool", "content": "ok"},
     ]
-    observation = index.observe("t2", successor, now=1.0)
-    # The rewritten call id did not break the match, and the tool result is
-    # t1's next state — the judge decides what it means, the index does not.
-    assert observation.binding is not None
-    assert observation.binding.receipt == "t1"
-    assert observation.binding.next_state_role == "tool"
+    processor.push(_turn("t2", successor))
+    # The request of t2 extends t1's: the tool result is t1's next state, and the judge decides what it means.
+    assert [(job.receipt, job.next_state_role) for job in worker.jobs] == [("t1", "tool")]
 
 
 @pytest.mark.unit
@@ -378,8 +378,8 @@ def test_the_pipeline_section_configures_the_stages() -> None:
         assert judging.prm.generate_url == "http://prm:23001/generate"
         assert judging.prm.timeout_s == 3600.0
         assert judging.max_hint_candidates == 2
-        assert judging.index.ttl_s == 60.0 and judging.index.max_sessions == 16
-        assert isinstance(built.stage.worker, BackgroundJobWorker), "a PRM judge starts the judging worker"
+        assert judging.tags.ttl_s == 60.0 and judging.tags.max_sessions == 16
+        assert isinstance(built.samples.worker, BackgroundJobWorker), "a PRM judge starts the judging worker"
         assert (built.jobs.job_samples, built.buffer_size) == (2, 8)
         assert built.jobs.openclawrl_judging is judging, "the job data reports what the sample stage judged"
         assert str(built.jobs.record_path) == "/tmp/prm-records.jsonl"
@@ -393,7 +393,7 @@ def test_the_default_stages_are_correlate_only_and_buffer_one_job() -> None:
         openclawrl_recipe({"jobs": {"config": {"job_samples": 16}}}).stages(), PipelineContext("s")
     )
     assert isinstance(built.samples, OpenClawRLSamples)
-    assert built.samples.openclawrl_judging.prm is None and built.stage.worker is None
+    assert built.samples.openclawrl_judging.prm is None and built.samples.worker is None
     assert built.buffer_size == 16
     assert isinstance(built.jobs, OpenClawRLJobData) and built.jobs.record_path is None
     built.close()
@@ -506,12 +506,13 @@ def test_broken_worker_rejects_submissions() -> None:
     assert worker.submit(job) is False
 
 
+@pytest.mark.unit
 def test_session_tag_binds_across_a_client_that_restarts_its_transcript() -> None:
-    """A tagged conversation binds turns the header-free path cannot see.
+    """A tagged conversation binds turns that the messages cannot link.
 
     Hermes keeps history locally: every turn starts a fresh
     ``[system, user]`` request, so no request extends the one before it and
-    trace matching binds nothing across the student reply — the one message
+    the content links nothing across the student reply — the one message
     that carries this method's reward. The tag names the conversation, so
     binding follows arrival order instead.
     """
@@ -519,7 +520,7 @@ def test_session_tag_binds_across_a_client_that_restarts_its_transcript() -> Non
     def request(student: str, *, replied: bool = False) -> list[dict]:
         messages = [{"role": "system", "content": "hermes"}, {"role": "user", "content": student}]
         if replied:
-            messages += [{"role": "assistant", "content": ""}, {"role": "tool", "content": "file contents"}]
+            messages += [{"role": "assistant", "content": "a"}, {"role": "tool", "content": "file contents"}]
         return messages
 
     calls = [
@@ -528,23 +529,31 @@ def test_session_tag_binds_across_a_client_that_restarts_its_transcript() -> Non
         ("c3", request("too AI-written, redo it naturally")),
     ]
 
-    # Header-free: only the intra-turn tool step extends its predecessor, so
-    # that is the one binding trace matching can see. The student reply is
-    # invisible to it — which is the whole reason the tag exists.
-    untagged = SessionIndex(900.0)
-    seen = [binding for i, (rid, ms) in enumerate(calls) if (binding := untagged.observe(rid, ms, float(i)).binding)]
-    assert [(b.receipt, b.next_state_role) for b in seen] == [("c1", "tool")]
+    def jobs(session: str | None) -> list:
+        worker = FakeWorker()
+        processor = _processor(worker=worker)
+        for receipt, messages in calls:
+            processor.push(_turn(receipt, messages, session=session))
+        return worker.jobs
 
-    tagged = SessionIndex(900.0)
-    bound = [
-        binding
-        for i, (rid, ms) in enumerate(calls)
-        if (binding := tagged.observe(rid, ms, float(i), session_tag="hw-0").binding)
-    ]
-    # Every main turn is judged against whatever arrived next: c1 by its own
-    # tool result, c2 by the student's reaction.
-    assert [(b.receipt, b.next_state_role) for b in bound] == [("c1", "tool"), ("c2", "user")]
-    assert bound[1].next_state_text.startswith("too AI-written")
+    # Without a tag, only the intra-turn tool step extends its predecessor. The student reply is invisible to the
+    # content — which is the whole reason the tag exists.
+    assert [(job.receipt, job.next_state_role) for job in jobs(None)] == [("c1", "tool")]
+    # Every main turn is judged against whatever arrived next: c1 by its own tool result, c2 by the student's reaction.
+    tagged = jobs("hw-0")
+    assert [(job.receipt, job.next_state_role) for job in tagged] == [("c1", "tool"), ("c2", "user")]
+    assert tagged[1].next_state_text.startswith("too AI-written")
+
+
+@pytest.mark.unit
+def test_x_reef_parent_binds_across_a_client_that_restarts_its_transcript() -> None:
+    """A client that names the turn before (``x-reef-parent``) binds it without a tag, also across a restart."""
+    worker = FakeWorker()
+    processor = _processor(worker=worker)
+    processor.push(_turn("c1", [{"role": "user", "content": "solve homework/0.txt"}]))
+    restart = _turn("c2", [{"role": "user", "content": "too AI-written, redo it naturally"}])
+    processor.push(replace(restart, payload={**restart.payload, "metadata": {"parent": "c1"}}))
+    assert [(job.receipt, job.next_state_text) for job in worker.jobs] == [("c1", "too AI-written, redo it naturally")]
 
 
 @pytest.mark.unit
@@ -592,80 +601,65 @@ def test_every_main_turn_is_judged_whatever_its_next_state_is() -> None:
     assert worker.jobs[1].next_state_text == "too AI-written, redo it"
 
 
+@pytest.mark.unit
 def test_session_tag_treats_a_repeated_request_as_a_retry() -> None:
-    index = SessionIndex(900.0)
+    """In a tagged session the first turn keeps its slot: the retry ends at once, untrained, and the next turn is the
+    first turn's next state."""
+    worker = FakeWorker()
+    processor = _processor(worker=worker)
     messages = [{"role": "user", "content": "same"}]
-    assert index.observe("first", messages, 0.0, session_tag="hw-1").binding is None
-    retry = index.observe("second", messages, 1.0, session_tag="hw-1")
-    assert retry.duplicate is True and retry.binding is None
-
-
-def _overlapping_sessions() -> SessionIndex:
-    """Two live sessions, one's transcript a prefix of the other's.
-
-    ``b1`` re-opens with the canonically identical first request after ``a1``
-    has already progressed, so the table holds a long session (last active at
-    1.0) and a short one that is a prefix of it (last active at 2.0). Any
-    later extension is a candidate successor to BOTH.
-    """
-    index = SessionIndex(900.0)
-    index.observe("a1", Q1, 0.0)
-    index.observe("a2", _successor(Q1, "reply"), 1.0)  # session A: [u, a, u]
-    index.observe("b1", Q1, 2.0)  # session B: [u], more recently active
-    return index
+    processor.push(_turn("first", messages, session="hw-1"))
+    processor.push(_turn("second", messages, session="hw-1"))
+    assert not worker.jobs
+    assert "second" in processor.stage.releasable_record_ids()
+    processor.push(_turn("third", _successor(messages, "next"), session="hw-1"))
+    assert [job.receipt for job in worker.jobs] == ["first"]
 
 
 @pytest.mark.unit
-def test_a_prefix_match_goes_to_the_most_recently_active_candidate() -> None:
-    """The documented tie rule, which the scan must hold without sorting."""
-    index = _overlapping_sessions()
-    extension = _successor(_successor(Q1, "reply"), "and then")
-    observation = index.observe("c1", extension, 3.0)
-    # B was active later than A, so B claims the successor — not whichever
-    # candidate the session table happens to yield first.
-    assert observation.binding is not None
-    assert observation.binding.receipt == "b1"
-    assert observation.binding.next_state_text == "and then"
+def test_a_turn_binds_the_turn_whose_whole_conversation_it_continues() -> None:
+    """Two conversations open alike, and the later turn continues the longer one: it binds that conversation's newest
+    turn, the longest prefix of its request, not the other conversation's opener."""
+    worker = FakeWorker()
+    processor = _processor(worker=worker)
+    processor.push(_turn("a1", Q1))
+    processor.push(_turn("a2", _successor(Q1, "reply")))  # conversation A: [u, a, u]
+    processor.push(_turn("b1", Q1))  # conversation B opens alike
+    processor.push(_turn("c1", _successor(_successor(Q1, "reply"), "and then")))
+    assert [(job.receipt, job.next_state_text) for job in worker.jobs] == [("a1", "reply"), ("a2", "and then")]
 
 
 @pytest.mark.unit
-def test_a_retry_outranks_a_prefix_match_it_is_found_after() -> None:
-    """Equality wins wherever it turns up in the scan, or a retry trains twice."""
-    index = _overlapping_sessions()
-    # Identical to A's last request (a retry), and at the same time a valid
-    # extension of B, which is the more recently active of the two.
-    observation = index.observe("a2-retry", _successor(Q1, "reply"), 3.0)
-    assert observation.duplicate is True
-    assert observation.binding is None
+def test_a_retry_is_never_judged_as_a_next_state() -> None:
+    """A request identical to a turn's request is a retry, not the turn's next state, or a retry would train twice."""
+    worker = FakeWorker()
+    processor = _processor(worker=worker)
+    processor.push(_turn("a1", Q1))
+    processor.push(_turn("a2", _successor(Q1, "reply")))
+    processor.push(_turn("a2-retry", _successor(Q1, "reply")))
+    assert [job.receipt for job in worker.jobs] == ["a1"]
 
 
 @pytest.mark.unit
-def test_the_session_table_is_capped_at_max_sessions() -> None:
-    """Requests the fallback never matches must not grow the table forever.
-
-    Trace matching opens a session per unmatched request, so a client it
-    cannot follow would otherwise leave one entry per request standing for a
-    whole TTL — and every scan runs on the trainer thread.
-    """
-    index = SessionIndex(900.0, max_sessions=2)
+def test_the_session_tag_table_is_capped_at_max_sessions() -> None:
+    """Tags that are not stable for a conversation must not grow the table forever."""
+    tags = SessionTags(900.0, max_sessions=2)
     for i in range(3):
-        index.observe(f"r{i}", [{"role": "user", "content": f"unrelated {i}"}], float(i))
-    evicted = index.expire(3.0)  # nothing is near the TTL; this is the ceiling
-    assert evicted == ("r0",)  # the least recently active
-    assert index.stats.evicted == 1
-    assert index.stats.dropped_unbound == 1  # r0 never bound: it never trains
+        tags.follow(f"tag-{i}", f"r{i}", [{"role": "user", "content": f"unrelated {i}"}], float(i))
+    assert list(tags.sessions) == ["tag-1", "tag-2"]  # the least recently active went
+    assert tags.evicted == 1
 
 
 @pytest.mark.unit
 def test_sessions_that_never_bind_are_counted_apart_from_ordinary_final_turns() -> None:
-    """A conversation's last turn is unbound by nature; a session that bound
-    nothing at all is the signature of correlation failing."""
-    index = SessionIndex(900.0)
-    index.observe("t1", Q1, 0.0)
-    index.observe("t2", _successor(Q1, "ok"), 1.0)  # binds t1
-    index.observe("lonely", Q2, 2.0)  # never gets a successor
-    assert index.expire(1000.0) == ("t2", "lonely")
-    stats = index.stats
+    """A conversation's last turn is unbound by nature; a turn that bound nothing at all is the signature of
+    correlation failing."""
+    processor = _processor(worker=FakeWorker())
+    processor.push(_turn("t1", Q1))
+    processor.push(_turn("t2", _successor(Q1, "ok")))  # binds t1
+    processor.push(_turn("lonely", Q2))  # never gets a successor
+    processor.stage.advance(time.monotonic() + 10_000.0)
+    stats = processor.samples.openclawrl_judging.stats
     assert stats.bound == 1
     assert stats.dropped_unbound == 1  # only "lonely"; t2 is an ordinary tail
     assert (stats.tagged, stats.untagged) == (0, 3)
@@ -675,7 +669,7 @@ def test_sessions_that_never_bind_are_counted_apart_from_ordinary_final_turns() 
 def test_traffic_without_a_session_tag_says_so_instead_of_training_on_nothing(caplog) -> None:
     """The silent case: an agent that keeps history locally binds nothing.
 
-    Every turn opens its own session and expires untrained. Without a log
+    Every turn waits for a next state that never comes and ends untrained. Without a log
     line the only symptom is a training set that never fills, diagnosable
     solely by reading the processor.
     """
@@ -683,10 +677,10 @@ def test_traffic_without_a_session_tag_says_so_instead_of_training_on_nothing(ca
     with caplog.at_level("WARNING"):
         for i in range(9):  # Hermes shape: each turn restarts the transcript
             processor.push(_turn(f"t{i}", [{"role": "user", "content": f"homework {i}"}]))
-        assert "x-reef-tag-session" in caplog.text  # the fallback announced itself
+        assert "x-reef-tag-session" in caplog.text  # the content fallback announced itself
         caplog.clear()
-        processor.stage.judging.expire(time.monotonic() + 10_000.0)  # every session times out unbound
-    assert "without ever binding" in caplog.text
+        processor.stage.advance(time.monotonic() + 10_000.0)  # every turn times out unbound
+    assert "without a next state" in caplog.text
     assert "x-reef-tag-session" in caplog.text
 
 
@@ -696,7 +690,7 @@ def test_a_tagged_run_stays_quiet(caplog) -> None:
     with caplog.at_level("WARNING"):
         processor.push(_turn("t1", Q1, session="hw-1"))
         processor.push(_turn("t2", Q2, session="hw-1"))
-        processor.stage.judging.expire(time.monotonic() + 10_000.0)
+        processor.stage.advance(time.monotonic() + 10_000.0)
     assert caplog.text == ""
 
 

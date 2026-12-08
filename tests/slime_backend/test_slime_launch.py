@@ -18,7 +18,7 @@ def test_native_training_options_become_slime_flags_unread():
     settings = {
         # Slime's own engine and placement options reach Slime as they are; Reef reads none of them.
         "training_backend_options": {
-            "lr": 1e-6,
+            "seq-length": 4096,
             "use-critic": True,
             "colocate": True,
             "sglang-mem-fraction-static": 0.5,
@@ -29,7 +29,7 @@ def test_native_training_options_become_slime_flags_unread():
         "inference_options": {"context-length": 8192},
     }
     assert slime_arguments(settings) == [
-        "--lr=1e-06",
+        "--seq-length=4096",
         "--use-critic",
         "--colocate",
         "--sglang-mem-fraction-static=0.5",
@@ -48,7 +48,7 @@ def test_relative_paths_in_the_slime_options_resolve_against_the_working_directo
             "eval-prompt-data": ["aime", "data/aime.jsonl", "gsm8k", "/data/gsm8k.jsonl"],
             # A dotted reference and a value of another option stay as written.
             "custom-rm-path": "recipes.demo.reward:score",
-            "lr": 1e-6,
+            "seq-length": 4096,
         },
     }
     assert slime_arguments(settings) == [
@@ -61,7 +61,7 @@ def test_relative_paths_in_the_slime_options_resolve_against_the_working_directo
         "gsm8k",
         "/data/gsm8k.jsonl",
         "--custom-rm-path=recipes.demo.reward:score",
-        "--lr=1e-06",
+        "--seq-length=4096",
     ]
 
 
@@ -81,8 +81,9 @@ def test_slime_trains_and_the_inference_section_serves_its_checkpoints_on_an_inf
     assert "objectives" not in runtime
     assert "algorithm_options" not in runtime
     assert "loss-type" not in runtime["settings"]["training_backend_options"]
-    # Slime and the serving engines read the one resolved model path; Slime gets no serving settings.
-    assert runtime["settings"]["training_backend_options"]["hf-checkpoint"] == MODEL
+    # Slime gets no model (each job's driver gets its scenario's model) and no serving settings.
+    assert "hf-checkpoint" not in runtime["settings"]["training_backend_options"]
+    assert runtime["settings"]["model_path"] is None
     assert set(runtime["settings"]) == {
         "model_path",
         "training_backend_options",
@@ -105,9 +106,15 @@ def test_slime_trains_and_the_inference_section_serves_its_checkpoints_on_an_inf
         # Reef's serving shares no GPUs with training: colocation is Slime's own, for its rollout engines.
         ({}, {"colocate": True}, "unknown config fields: training.colocate"),
         ({"backend": "vllm", "num-gpus": 2, "tensor-parallel-size": 1}, {}, "vllm serves one engine"),
-        ({}, {"options": {"global-batch-size": 4, "hf-checkpoint": "/models/other"}}, "must match"),
-        ({}, {"options": {"lr": 1e-6}}, "global-batch-size"),
-        ({}, {"options": {"global-batch-size": 4, "use-rollout-routing-replay": True}}, "routed experts"),
+        # Each scenario names its model in its recipe file.
+        ({}, {"options": {"hf-checkpoint": "/models/other"}}, "hf-checkpoint names a model"),
+        # Each job's parameters carry the training hyperparameters (SLIME_JOB_OPTIONS).
+        (
+            {},
+            {"options": {"lr": 1e-6, "global_batch_size": 4}},
+            "hyperparameters global-batch-size, lr: .*job-parameters",
+        ),
+        ({}, {"options": {"use-rollout-routing-replay": True}}, "routed experts"),
     ],
 )
 def test_the_deployment_refuses_what_slime_cannot_train_or_serve(tmp_path, inference, training, message):
@@ -138,7 +145,7 @@ def test_the_factory_builds_only_the_training_component(tmp_path, created_compon
     assert settings.teacher_options == {}
     # The deployment's execution sections select the training workers' executor.
     assert settings.execution == runtime["execution"]
-    assert "--global-batch-size=4" in settings.arguments
+    assert "--seq-length=4096" in settings.arguments
     # Without a configured timeout the component keeps its default worker timeout.
     component_factory(runtime, MODEL, {})
     assert created_components["settings"][1].train_timeout_s == slime_component.DEFAULT_TRAIN_TIMEOUT_S

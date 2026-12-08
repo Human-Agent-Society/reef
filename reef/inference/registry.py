@@ -39,6 +39,7 @@ class RuntimeFactory(ConfiguredFactory):
 #: Bundled kinds, as references so that importing this module loads no integration.
 BUILTIN_FACTORIES = {
     "inference_proxy": "reef.inference.http:InferenceProxyRuntimeFactory",
+    "local_engine": "reef.inference.local_engine:LocalEngineRuntimeFactory",
     "none": "reef.inference.null:NullRuntimeFactory",
     "remote_serving": "reef.inference.remote.runtime:RemoteServingRuntimeFactory",
     "tinker": "reef.inference.tinker:TinkerInferenceRuntimeFactory",

@@ -44,24 +44,24 @@ When a task scores each attempt, use [SAO](../sao/README.md).
 
 ## Configuration
 
-The agent sends the `x-reef-tag-session` request header: one value for each conversation, unique in the
-scenario. Without it, the stage matches transcripts; identical histories or compaction can break the match.
+Each turn is judged by the turn after it. The agent says which turn that is in one of two ways: the
+`x-reef-parent` request header, the receipt of the turn before; or the `x-reef-tag-session` header, one value
+for each conversation, unique in the scenario. Without either, the stage links a turn to the turn whose messages it
+continues; an agent that rewrites its history (compaction, a fresh process each turn) then links nothing. Without a
+session tag, a client's retry of a turn takes the turn's place; with one, the first turn keeps it.
 
-Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.samples.prm-url` and `prm-tokenizer-path`: the judge. With an empty `prm-url` the stage
   rebuilds sessions and trains nothing.
 - `recipe.samples`: the judge's limits and `session-ttl-s`
   ([`OpenClawRLJudgingSettings`](samples.py)).
 - `recipe.jobs.job-samples`: set it to Slime's `global-batch-size`.
+- `recipe.config.job-parameters.options`: Slime's training hyperparameters of each job. `global-batch-size` is the
+  turns of one optimizer step (16 in the example).
 - `recipe.jobs.prm-record-file`: a JSON line of the judged turns for each job.
 - `recipe.algorithm`: the options of [`slime/algorithm.py`](slime/algorithm.py), each the Slime flag
   `openclawrl-<name>`. Serving and training use one chat template.
-
-Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
-
-- `training.options.global-batch-size`: the turns of one optimizer step. The example sets it from
-  `training.config.global_batch_size`.
 
 A turn trains when the judge scores it +1 or -1 or accepts a hint. The
 [settings reference](../../docs/reference/configuration-settings.rst) describes the other keys.

@@ -208,42 +208,51 @@ def test_a_method_that_runs_an_agent_needs_harness_agent(tmp_path: Path) -> None
 
 def test_agent_settings_choose_the_adapter_and_the_isolation(monkeypatch, tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
-    assert agent_settings(None, {}, state_dir=state_dir) is None
-    settings = agent_settings({"sandbox": "none", "timeout_s": 60}, {}, state_dir=state_dir)
+    none = {"provider": "none"}
+    assert agent_settings(None, none, {}, state_dir=state_dir) is None
+    settings = agent_settings({"timeout_s": 60}, none, {}, state_dir=state_dir)
     assert settings is not None and isinstance(settings.executor, LocalExecutor)
     assert (settings.adapter, settings.binary, settings.timeout_s) == ("pi", None, 60.0)
-    claude = agent_settings({"sandbox": "none", "adapter": "claude", "binary": "/opt/claude"}, {}, state_dir=state_dir)
+    claude = agent_settings({"adapter": "claude", "binary": "/opt/claude"}, none, {}, state_dir=state_dir)
     assert claude is not None and (claude.adapter, claude.binary) == ("claude", "/opt/claude")
-    unset = agent_settings({}, {"REEF_AGENT_SANDBOX": "none"}, state_dir=state_dir)
-    assert unset is not None and isinstance(unset.executor, LocalExecutor)
+    # The sandbox and its options are in sandbox.harness-agent, not in harness.agent.
+    with pytest.raises(
+        ValueError, match=r"not sandbox: the agent's sandbox and its options are in sandbox\.harness-agent"
+    ):
+        agent_settings({"sandbox": "none"}, None, {}, state_dir=state_dir)
     monkeypatch.setattr("reef.train.harness_backend.agent.settings.host_sandbox", lambda: BwrapExecutor)
-    with pytest.raises(ValueError, match="one of 'bwrap', 'e2b', 'modal', 'none' on this host"):
-        agent_settings({"sandbox": "docker"}, {}, state_dir=state_dir)
-    # Each host runs one local sandbox: the other host's name is refused at startup, not at preflight.
-    with pytest.raises(ValueError, match="one of 'bwrap', 'e2b', 'modal', 'none' on this host"):
-        agent_settings({"sandbox": "seatbelt"}, {}, state_dir=state_dir)
+    with pytest.raises(ValueError, match="one of 'host', 'none', 'e2b', 'modal'"):
+        agent_settings({}, {"provider": "docker"}, {}, state_dir=state_dir)
+    # The host's sandbox has one name on every host: bwrap and seatbelt are refused at startup.
+    with pytest.raises(ValueError, match="one of 'host', 'none', 'e2b', 'modal'"):
+        agent_settings({}, {"provider": "seatbelt"}, {}, state_dir=state_dir)
+    with pytest.raises(ValueError, match="options only with a cloud provider"):
+        agent_settings({}, {"provider": "host", "e2b_template": "mine"}, {}, state_dir=state_dir)
     with pytest.raises(ValueError, match="positive number"):
-        agent_settings({"timeout_s": 0}, {}, state_dir=state_dir)
-    # E2B: the key from the section, else the environment; none at all is refused at startup.
-    with pytest.raises(ValueError, match=r"sandbox is e2b, but .*E2B_API_KEY"):
-        agent_settings({"sandbox": "e2b"}, {}, state_dir=state_dir)
+        agent_settings({"timeout_s": 0}, none, {}, state_dir=state_dir)
+    # E2B: the key from the options, else the environment; none at all is refused at startup.
+    with pytest.raises(ValueError, match=r"provider is e2b, but .*E2B_API_KEY"):
+        agent_settings({}, {"provider": "e2b"}, {}, state_dir=state_dir)
     monkeypatch.setattr(E2BExecutor, "preflight", lambda self: None)  # the e2b package is an extra
-    remote = agent_settings({"sandbox": "e2b", "timeout_s": 900}, {"E2B_API_KEY": "e2b-env"}, state_dir=state_dir)
+    remote = agent_settings({"timeout_s": 900}, {"provider": "e2b"}, {"E2B_API_KEY": "e2b-env"}, state_dir=state_dir)
     assert remote is not None and isinstance(remote.executor, E2BExecutor)
     assert (remote.executor.api_key, remote.executor.timeout_s, remote.executor.template) == ("e2b-env", 900.0, "")
     assert "e2b-env" not in repr(remote)
     # The deployment's state directory names its sandboxes, so a later start can stop the ones a stopped run left.
     assert remote.executor.owner == deployment_owner(state_dir)
     configured = agent_settings(
-        {"sandbox": "e2b", "e2b_api_key": "e2b-cfg", "e2b_template": "mine"},
+        {},
+        {"provider": "e2b", "e2b_api_key": "e2b-cfg", "e2b_template": "mine"},
         {"E2B_API_KEY": "e2b-env"},
         state_dir=state_dir,
     )
     assert configured is not None and isinstance(configured.executor, E2BExecutor)
     assert (configured.executor.api_key, configured.executor.template) == ("e2b-cfg", "mine")
-    # Modal: the provider's options from the section, the deployment that names its sandboxes, and the timeout.
+    # Modal: the provider's options, the deployment that names its sandboxes, and the timeout.
     monkeypatch.setattr(ModalExecutor, "preflight", lambda self: None)
-    modal = agent_settings({"sandbox": "modal", "modal_app": "reef-agents", "timeout_s": 90}, {}, state_dir=state_dir)
+    modal = agent_settings(
+        {"timeout_s": 90}, {"provider": "modal", "modal_app": "reef-agents"}, {}, state_dir=state_dir
+    )
     assert modal is not None and isinstance(modal.executor, ModalExecutor)
     assert (modal.executor.app_name, modal.executor.timeout_s) == ("reef-agents", 90.0)
     assert modal.executor.owner == deployment_owner(state_dir)
@@ -255,13 +264,14 @@ def test_agent_settings_choose_the_adapter_and_the_isolation(monkeypatch, tmp_pa
     monkeypatch.setattr(BwrapExecutor, "preflight", unavailable)
     monkeypatch.setattr("reef.train.harness_backend.agent.settings.host_sandbox", lambda: BwrapExecutor)
     # Unset on a host that cannot isolate: the agent is off and the served model answers in text.
-    assert agent_settings({}, {}, state_dir=state_dir) is None
+    assert agent_settings({}, None, {}, state_dir=state_dir) is None
+    assert agent_settings({}, {}, {}, state_dir=state_dir) is None
     with pytest.raises(ValueError, match="no bwrap here"):
-        agent_settings({"sandbox": "bwrap"}, {}, state_dir=state_dir)
+        agent_settings({}, {"provider": "host"}, {}, state_dir=state_dir)
     # Unset on macOS: the agent runs under Seatbelt with the internet but no host port.
     monkeypatch.setattr(SeatbeltExecutor, "preflight", lambda self: None)
     monkeypatch.setattr("reef.train.harness_backend.agent.settings.host_sandbox", lambda: SeatbeltExecutor)
-    jailed = agent_settings({}, {}, state_dir=state_dir)
+    jailed = agent_settings({}, None, {}, state_dir=state_dir)
     assert jailed is not None and isinstance(jailed.executor, SeatbeltExecutor)
     assert jailed.executor.network == "isolated"
 
@@ -269,13 +279,13 @@ def test_agent_settings_choose_the_adapter_and_the_isolation(monkeypatch, tmp_pa
 def test_agent_settings_run_the_agent_on_a_provider_that_a_reference_names(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     settings = agent_settings(
-        {"sandbox": STAND_IN_PROVIDER, "region": "eu", "timeout_s": 120}, {}, state_dir=state_dir
+        {"timeout_s": 120}, {"provider": STAND_IN_PROVIDER, "region": "eu"}, {}, state_dir=state_dir
     )
     assert settings is not None and isinstance(settings.executor, StandInRemoteExecutor)
     # The provider's own option reaches it; the timeout and the deployment's owner apply as for e2b and modal.
     assert (settings.executor.region, settings.executor.timeout_s) == ("eu", 120.0)
     assert settings.executor.owner == deployment_owner(state_dir)
     with pytest.raises(ValueError, match=r"remote_sandbox_plugin:Missing, but cannot import cloud sandbox"):
-        agent_settings({"sandbox": "tests.support.remote_sandbox_plugin:Missing"}, {}, state_dir=state_dir)
+        agent_settings({}, {"provider": "tests.support.remote_sandbox_plugin:Missing"}, {}, state_dir=state_dir)
     with pytest.raises(ValueError, match="must name a class that inherits RemoteExecutor"):
-        agent_settings({"sandbox": "reef.execution.sandbox.process:LocalExecutor"}, {}, state_dir=state_dir)
+        agent_settings({}, {"provider": "reef.execution.sandbox.process:LocalExecutor"}, {}, state_dir=state_dir)

@@ -50,7 +50,7 @@ Use another recipe for other feedback:
 
 ## Configuration
 
-Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.jobs.job-samples`: the rollouts of one job. Set it to Slime's `global-batch-size`
   (the paper uses 128, the smoke example 1).
@@ -59,13 +59,13 @@ Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configu
   Reef also reads the older key `recipe.samples.max-artifact-lag`.
 - `recipe.algorithm`: the other options of [`slime/algorithm.py`](slime/algorithm.py), such as
   `length-adaptive-lambda` and `lambda-alpha`. Each is the Slime flag `sao-<name>`.
+- `recipe.config.job-parameters.options`: Slime's training hyperparameters of each job. `global-batch-size` is the
+  rollouts of one optimizer step. The objective's flags are `eps-clip` and `eps-clip-high` (the DIS mask),
+  `critic-lr`, `critic-steps-per-actor` and `num-critic-only-steps`.
 
 Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
 
-- `training.options.global-batch-size`: the rollouts of one optimizer step. The examples set it from
-  `training.config.global_batch_size`.
-- `training.options`: the Slime flags of the objective: `use-critic`, `eps-clip` and `eps-clip-high` (the DIS mask),
-  `critic-lr`, `critic-steps-per-actor` and `num-critic-only-steps`.
+- `training.options.use-critic`: it creates the value model that the objective needs.
 - `training.options` model flags, such as `padded-vocab-size` and `add-qkv-bias`: match them to the model family.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the other keys.

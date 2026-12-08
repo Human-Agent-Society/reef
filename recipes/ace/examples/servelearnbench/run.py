@@ -20,7 +20,7 @@ from servelearnbench.engine.types import Task
 from servelearnbench.methods import EpisodeResult, Method
 from servelearnbench.runner import Runner
 
-from reef.deploy.scenario_cli import recipe_object
+from reef.deploy.scenario_cli import read_recipe_file
 from reef.harness.capture import CaptureProxy
 
 BENCHMARK_REVISION = "57aa919b5ae71d60c38a7ed559262447406f1e8b"
@@ -258,10 +258,13 @@ def main() -> None:
                 raise
         else:
             parser.error(f"scenario {scenario!r} already exists; choose a new --reef-scenario")
-    # The deployment holds no recipe. Each new scenario mounts the ACE recipe, as `reef scenario mount` does.
-    recipe = recipe_object(Path(__file__).with_name("recipe.yaml"))
+    # Use the CLI model for the actor and both mounted scenarios, overriding a stale shell value.
+    os.environ["REEF_MODEL"] = args.model
+    recipe_file = read_recipe_file(Path(__file__).with_name("recipe.yaml"))
     for scenario in scenarios:
-        client.post("/reef/scenarios", scenario, {"name": scenario, "recipe": recipe})
+        client.post(
+            "/reef/scenarios", scenario, {"name": scenario, "model": recipe_file.model, "recipe": recipe_file.recipe}
+        )
     proxy, evaluation_proxy = (CaptureProxy(args.reef_url, scenario, token) for scenario in scenarios)
     try:
         proxy.start()

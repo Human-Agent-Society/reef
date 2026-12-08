@@ -405,6 +405,8 @@ Run one training job on the named training component, and record each checkpoint
        the non-empty ID of the last job whose end the trainer committed. Missing reads as null.
    ``train_from_artifact_id`` : string or null
        the non-empty ID of the artifact that the start came from. Missing reads as null.
+   ``model`` : string or null
+       the non-empty model that the scenario names, or null for the deployment's. Missing reads as null.
 
 **Result**
 
@@ -510,8 +512,8 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
        the model that inference serves for the candidate (``PolicyModel``): ``name`` (non-empty string) and ``adapter`` (a non-empty string, the location of a LoRA adapter, or null).
    ``agent`` : object or null
        the Harbor agent configuration; null when ``tree`` is the harness.
-   ``environment`` : string
-       the non-empty Harbor environment type, such as ``docker`` or ``e2b``.
+   ``sandbox`` : string
+       the non-empty Harbor environment type of the task's sandbox, such as ``docker`` or ``e2b``. A rollout that an older Reef queued holds it as ``environment``.
    ``selection`` : object
        the artifact selection that serves the candidate: each component name mapped to an artifact ID (a string).
    ``tree`` : object or null
@@ -519,7 +521,7 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
    ``log_probs`` : boolean
        whether the model calls ask for log probabilities. Missing reads as false.
    ``owner`` : string or null
-       on ``e2b``, the non-empty owner that the scenario's record stored when control accepted the evaluation; null when the record stored none, and on every other environment. Missing reads as null.
+       on ``e2b``, the non-empty owner that the scenario's record stored when control accepted the evaluation; null when the record stored none, and on every other sandbox. Missing reads as null.
    ``requires_prepared_templates`` : boolean
        whether the rollout runs a trial only from its task's prepared templates; true only on ``e2b``. Missing reads as false.
    ``task_digest`` : string
@@ -567,8 +569,8 @@ Build the e2b sandbox templates of one task of an evaluation before its rollouts
        the model that inference serves for the candidate (``PolicyModel``): ``name`` (non-empty string) and ``adapter`` (a non-empty string, the location of a LoRA adapter, or null).
    ``agent`` : object or null
        the Harbor agent configuration; null when ``tree`` is the harness.
-   ``environment`` : string
-       the non-empty Harbor environment type, such as ``docker`` or ``e2b``.
+   ``sandbox`` : string
+       the non-empty Harbor environment type of the task's sandbox, such as ``docker`` or ``e2b``. A rollout that an older Reef queued holds it as ``environment``.
    ``selection`` : object
        the artifact selection that serves the candidate: each component name mapped to an artifact ID (a string).
    ``tree`` : object or null
@@ -576,7 +578,7 @@ Build the e2b sandbox templates of one task of an evaluation before its rollouts
    ``log_probs`` : boolean
        whether the model calls ask for log probabilities. Missing reads as false.
    ``owner`` : string or null
-       on ``e2b``, the non-empty owner that the scenario's record stored when control accepted the evaluation; null when the record stored none, and on every other environment. Missing reads as null.
+       on ``e2b``, the non-empty owner that the scenario's record stored when control accepted the evaluation; null when the record stored none, and on every other sandbox. Missing reads as null.
    ``requires_prepared_templates`` : boolean
        whether the rollout runs a trial only from its task's prepared templates; true only on ``e2b``. Missing reads as false.
    ``task_digest`` : string

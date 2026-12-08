@@ -8,7 +8,9 @@ request did not cause. ``inference_aborted`` reads how a response reports
 an engine abort, for the service, the training pipeline and the training
 components alike. ``UpstreamLimit`` names the provider limit that refused a
 request, for the handler that reads the provider's reply and for the evaluation
-that acts on it.
+that acts on it. ``CONTEXT_LENGTH_EXCEEDED`` starts the message of a refused
+prompt that fills the model's context, for each chat that Reef answers itself,
+and ``CONTEXT_LENGTH_EXCEEDED_CODE`` is the OpenAI error code of that refusal.
 """
 
 import math
@@ -141,6 +143,13 @@ class UpstreamStatusError(ReefError):
 
 class RuntimeConfigError(ConfigError):
     """A ``runtime`` section or a training component config is invalid or misses a required key."""
+
+
+#: The OpenAI error ``code`` of a context overflow, which Slime's rollout engine chat sets on its own HTTP 400.
+CONTEXT_LENGTH_EXCEEDED_CODE = "context_length_exceeded"
+#: The wording of a context overflow, which agents and LiteLLM match to end or compact their history. A chat that Reef
+#: answers itself (Tinker's sampler, Slime's rollout engines) starts the message of its HTTP 400 with it.
+CONTEXT_LENGTH_EXCEEDED = f"{CONTEXT_LENGTH_EXCEEDED_CODE}: the prompt exceeds this model's maximum context length."
 
 
 #: Delivery diagnostic retained by older records that stripped the abort finish reason.

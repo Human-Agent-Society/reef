@@ -415,6 +415,31 @@ html[data-theme="dark"] .fig-diagram .fig-dark { display: block; }
 .config-key { align-self: start; color: var(--foreground); font-family: var(--font-mono); font-size: 13px; overflow-wrap: anywhere; }
 .config-default { margin-right: 10px; padding: 1px 8px; display: inline-block; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; font-family: var(--font-mono); font-size: 12px; }
 .config-desc { color: var(--text); }
+/* An HTTP API endpoint section: a bar with the method, the path and its services under the readable title, small
+   field labels, compact error rows and one card for a request and its response. */
+.markdown-body .endpoint { margin: -6px 0 22px; padding: 9px 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); box-shadow: var(--shadow-sm); scroll-margin-top: 92px; }
+.endpoint-method { --method: var(--muted); padding: 2px 7px; color: var(--method); border-radius: 6px; background: color-mix(in srgb, var(--method) 12%, transparent); font-family: var(--font-mono); font-size: 11px; font-weight: 600; letter-spacing: .04em; line-height: 18px; }
+.endpoint-get { --method: var(--syntax-title); }
+.endpoint-post { --method: var(--syntax-string); }
+.endpoint-put { --method: var(--syntax-number); }
+.endpoint-delete { --method: var(--brand); }
+.markdown-body .endpoint .endpoint-path { min-width: 0; flex: 1 1 auto; padding: 0; color: var(--foreground); background: none; font-size: 13.5px; overflow-wrap: anywhere; }
+.endpoint-param { color: var(--muted); }
+.endpoint-served { margin-left: auto; color: var(--muted); font-size: 13px; white-space: nowrap; }
+.endpoint-served a { margin-left: 4px; }
+.markdown-body .api-field { margin-bottom: 18px; }
+.markdown-body .api-label { margin-bottom: 4px; display: block; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .1em; line-height: 18px; text-transform: uppercase; }
+.markdown-body .api-field + .config-card, .markdown-body .api-field + .api-errors, .markdown-body .api-field + .api-example, .markdown-body .api-field + ul { margin-top: -8px; }
+.markdown-body .api-errors { margin: 0 0 28px; display: grid; grid-template-columns: max-content minmax(0, 1fr); border: 1px solid var(--border); border-radius: 10px; background: var(--card); font-size: 14px; line-height: 1.6; }
+.api-error { padding: 9px 14px; display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; gap: 4px 16px; border-bottom: 1px solid color-mix(in srgb, var(--border) 62%, transparent); }
+.api-error:last-child { border-bottom: 0; }
+.api-statuses { display: flex; flex-wrap: wrap; align-content: start; gap: 4px; }
+.api-status { --status: var(--syntax-number); padding: 0 7px; color: var(--status); border-radius: 6px; background: color-mix(in srgb, var(--status) 12%, transparent); font-family: var(--font-mono); font-size: 12px; font-weight: 600; line-height: 22px; }
+.api-status-5xx { --status: var(--brand); }
+.api-error-desc { color: var(--text); }
+.markdown-body .api-example { margin: 0 0 32px; overflow: hidden; border: 1px solid color-mix(in srgb, var(--border) 88%, transparent); border-radius: 10px; background: var(--code); }
+.markdown-body .api-example .code-block { margin: 0; border: 0; border-radius: 0; }
+.markdown-body .api-example .code-block + .code-block { border-top: 1px solid color-mix(in srgb, var(--border) 88%, transparent); }
 .markdown-body .admonition { margin: 24px 0 32px; padding: 14px 18px; border: 1px solid; border-radius: 10px; }
 .markdown-body .admonition p { margin: 0 0 10px; }
 .markdown-body .admonition p:last-child { margin-bottom: 0; }
@@ -481,6 +506,8 @@ html[data-theme="dark"] .fig-diagram .fig-dark { display: block; }
   .fig-flow-track .fig-arrow-next { transform: rotate(90deg); }
   .fig-flow-loop { text-align: center; }
   .markdown-body .config-card, .config-row { grid-template-columns: 1fr; }
+  .markdown-body .api-errors, .api-error { grid-template-columns: 1fr; }
+  .endpoint-served { margin-left: 0; }
 }
 
 @media (max-width: 600px) {

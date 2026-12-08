@@ -13,17 +13,20 @@ hold for the trainer (``task_items``).
 from __future__ import annotations
 
 import json
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
 from reef.core.job_data import TaskSample
-from reef.core.tasks import read_harbor_task
+from reef.core.tasks import HarborTaskError, read_harbor_task
 from reef.core.values import canonical_json, require_integer, require_text
 from reef.samples.generated_tasks.generator import check_rewards
-from reef.storage.data.tasks import GenerationState, StoredTask, TaskStore
+from reef.storage.data.tasks import GenerationState, StoredTask, TaskStore, TaskStoreError
 from reef.storage.scenario.samples import StoredSample, TrainerSamples
+
+logger = logging.getLogger(__name__)
 
 #: The task store of the stage, and the prefix of the names of the samples that it makes.
 TASK_STORE_NAME = "generated-tasks"
@@ -73,6 +76,21 @@ def task_item(store: TaskStore, generation: int, stored: StoredTask, *, use_inde
         metadata={"task": identity},
         files=store.task_files(stored.files_digest),
     )
+
+
+def readable_task_item(
+    store: TaskStore, scenario: str, generation: int, stored: StoredTask, *, use_index: int = 0
+) -> TaskSample | None:
+    """``task_item``, or None with an error in the log when the store cannot give the task's files now, or they hold
+    no Harbor task. A load and a job end make the next sample of each task of a scenario: one task that cannot be
+    read leaves only its own sample out, and the next load or job end tries it again."""
+    try:
+        return task_item(store, generation, stored, use_index=use_index)
+    except (TaskStoreError, HarborTaskError, OSError):
+        logger.exception(
+            "generated task %r of scenario %r is left out: its files cannot be read", stored.name, scenario
+        )
+        return None
 
 
 def sample_name(task: TaskSample) -> str:

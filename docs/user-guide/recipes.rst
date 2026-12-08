@@ -96,19 +96,24 @@ Copy the recipe file, ``recipe.yaml``, of the recipe's example, and mount it on 
 Reef refuses with 400 a recipe that trains a part that the deployment file does not declare: weights need
 ``training.backend``, and a harness needs a ``harness`` section. Each scenario mounts its own recipe, so the
 scenarios of one deployment can use different recipes. `Use Reef <use-reef.rst>`__ runs one from start to finish,
-and `The recipe file <../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__ gives every key.
+and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ gives every key.
 
 ``recipe.implementation`` in the recipe file names the recipe class:
 
 - A weight recipe names its class, such as ``recipes.sao.recipe:SAORecipe``.
+- A weight method without a recipe class names ``reef.control.recipe:WeightTrainingRecipe``, and its recipe file
+  names the report type, the samples and jobs classes and the objective, as `SFT <recipes/sft.rst>`__ does.
 - A harness recipe names its class, such as ``recipes.gepa.recipe:GEPARecipe``, with the method's own settings in
   ``recipe.config.evolution.method.config``. A method without a recipe class runs with
-  ``reef.recipe.harness:HarnessEvolutionRecipe`` and the method in ``recipe.config.evolution.method``.
+  ``reef.control.recipe.harness:HarnessEvolutionRecipe`` and the method in ``recipe.config.evolution.method``.
 - A task generator (AutoEnvScaling, continual environments, SPADE) names
-  ``reef.recipe.generated_tasks:GeneratedTaskRecipe``, with the generator in ``recipe.samples.generator``. The
-  ``generator`` section of the deployment file starts the generator process that the recipe calls.
+  ``reef.control.recipe:WeightTrainingRecipe`` with the generated-task classes
+  (`Generated tasks <recipes/generated-tasks.rst>`__), and the generator in
+  ``recipe.samples.generator``. The ``generator`` section of the deployment file starts the generator process that
+  the recipe calls.
 
-``reef.recipe.sft:SFTRecipe`` ships in the wheel. The other recipes are in ``recipes/`` of a checkout.
+The classes of SFT and of generated tasks ship in the wheel. The recipe classes of the other methods are in
+``recipes/`` of a checkout.
 
 .. warning::
 

@@ -18,8 +18,8 @@
 
 <div align="left">
 
-Reef 位于你的 Agent 和它的模型之间。它记录每一次模型调用，以及对这次调用的反馈，例如测试结果、评分器打分或用户评价。
-Reef 根据这些反馈训练模型权重或 Agent harness（提示词、规则和技能）的新版本，并在 Agent 持续运行的同时上线你选择的版本。
+AI Agent 由 harness 和模型组成，Reef 涵盖这两者。它记录每一次模型调用，以及对这次调用的反馈，例如测试结果、评分器打分或用户评价。
+Reef 根据这些反馈训练模型权重或 harness（提示词、规则和技能）的新版本，并在 Agent 持续运行的同时上线你选择的版本。
 
 **适用人群：** 构建或研究 Agent、希望 Agent 从自身使用中不断改进的人。你可以在自己的 GPU 上用 Slime 和 SGLang
 或在 Tinker 上训练权重，也可以只用模型 API 进化 harness。
@@ -39,21 +39,22 @@ Reef 根据这些反馈训练模型权重或 Agent harness（提示词、规则�
 
 你需要 [uv](https://docs.astral.sh/uv/)（需要时它会下载 Python 3.12）、`git-lfs`（`brew install git-lfs` 或
 `apt install git-lfs`），以及一个 OpenAI API key 或
-[Ollama](https://ollama.com)（`--model ollama/<model>`，不需要 key）。不需要 GPU。把 Reef 启动在模型前面：
+[Ollama](https://ollama.com)（`--provider ollama`，不需要 key）。不需要 GPU。把 Reef 启动在模型前面：
 
 ```bash
 git lfs install
 git clone https://github.com/Human-Agent-Society/reef.git && cd reef
 uv venv --python 3.12 && source .venv/bin/activate && uv pip install -e .
 export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
-reef serve --model openai/gpt-4o-mini
+reef serve --provider openai
 ```
 
-在第二个终端中，使用同一个 `REEF_TOKEN`，创建一个 scenario，并等待它开始 serve：
+在第二个终端中，使用同一个 `REEF_TOKEN`，创建一个带有模型的 scenario，并等待它开始 serve。使用 Ollama 时，请写一个已拉取的模型：
 
 ```bash
 H="Authorization: Bearer $REEF_TOKEN"
-curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" -d '{"name": "hello"}'
+curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" \
+  -d '{"name": "hello", "model": "gpt-4o-mini"}'
 until curl -fsS http://127.0.0.1:8900/reef/scenarios/hello/inference/status -H "$H" | grep -q '"state": "ready"'
 do sleep 1; done
 ```
@@ -122,7 +123,7 @@ curl http://127.0.0.1:8900/reef/scenarios/hello/records -H "$H"
 |---|---|---|
 | **1&nbsp;·&nbsp;Inference** | 响应 Agent 请求，记录每次调用及其反馈。 | [`api/`](reef/api) — Agent 请求与交互记录<br>[`inference/`](reef/inference) — 推理与 artifact 更新 |
 | **2&nbsp;·&nbsp;Sample** | 将 report 及其引用的调用变成训练样本。 | [`storage/scenario/records.py`](reef/storage/scenario/records.py) — 已存储的交互与反馈<br>[`samples/`](reef/samples) — 反馈匹配、条件判定与样本生成 |
-| **3&nbsp;·&nbsp;Train** | 用样本训练新的权重或新的 harness。 | [`recipe/`](reef/recipe) — recipe 接入<br>[`train/`](reef/train) — 训练管线、训练任务数据（job data）与训练任务 |
+| **3&nbsp;·&nbsp;Train** | 用样本训练新的权重或新的 harness。 | [`control/recipe/`](reef/control/recipe) — recipe 接入<br>[`train/`](reef/train) — 训练管线、训练任务数据（job data）与训练任务 |
 | **4&nbsp;·&nbsp;Evaluate** | 决定新版本是否上线，并保留每个版本。 | [`evaluation/`](reef/evaluation) — 候选评估<br>[`artifact/`](reef/artifact) — 版本历史与 snapshot 组件 |
 
 ## 📦 安装
@@ -161,8 +162,8 @@ python3 -c "import reef; print(reef.__version__)"
 
 ## 🔧 使用 Reef
 
-训练时，Reef 还要读取两个文件。部署文件（`serve.yaml`）设置 Reef 运行什么：模型、训练后端和存储。recipe 文件（`recipe.yaml`）
-设置一个 scenario 如何学习；你在 Reef 运行时把它挂载到 scenario 上。[Reef 如何工作](docs/getting-started/concepts.rst)用五分钟讲清这些概念。
+训练时，Reef 还要读取两个文件。部署文件（`serve.yaml`）设置 Reef 运行什么：GPU、训练后端和存储。recipe 文件（`recipe.yaml`）
+设置一个 scenario 如何学习，并指定该 scenario 的模型；你在 Reef 运行时把它挂载到 scenario 上。[Reef 如何工作](docs/getting-started/concepts.rst)用五分钟讲清这些概念。
 
 最小的示例是 `minimal` recipe，见
 [`recipes/minimal/examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml) 和
@@ -207,7 +208,7 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 说明了运行过程和输出。
 
 `GET /reef/harness` 提供按部署的 adapter 渲染的已发布 tree。这些文件不含端点、密钥或模型：客户端把它们写到 agent
-读取的位置，并把 agent 的模型指向 Reef（见[接入 agent](docs/user-guide/connect-an-agent.rst)）。请把 tree 写到 agent
+读取的位置，并把 harness 的模型调用指向 Reef（见[接入 agent](docs/user-guide/connect-an-agent.rst)）。请把 tree 写到 agent
 的项目之外：会话能写自己项目里的文件，放在项目里的 tree 可能改变下一次会话运行的内容。
 
 ## 📚 Recipes 与示例
@@ -235,7 +236,7 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-  <img src="docs/assets/architecture-light.svg" alt="Reef 架构：你的 agent 通过 Reef 的推理服务调用模型，推理服务记录每次调用；agent 为每次运行发送 report。recipe 的四个类从中学习：report 类型检查每条 report，samples 类把 report 和调用变成样本和一个 job，algorithm 训练这个 job，evaluation 决定候选成为新版本，或者让当前版本继续服务。" width="1200">
+  <img src="docs/assets/architecture-light.svg" alt="Reef 架构：你的 harness 通过 Reef 的推理服务调用模型，推理服务记录每次调用；harness 为每次运行发送 report。recipe 的四个类从中学习：report 类型检查每条 report，samples 类把 report 和调用变成样本和一个 job，algorithm 训练这个 job，evaluation 决定候选成为新版本，或者让当前版本继续服务。" width="1200">
 </picture>
 </div>
 

@@ -16,7 +16,13 @@ from urllib.parse import quote, urlencode
 from reef.core.weight_layout import WEIGHT_LAYOUTS, WeightFiles, WeightLayout
 from reef.inference.deployment import InferenceConnection, InferenceResources, InferenceService
 from reef.inference.interfaces import InferenceBackend, InferenceOwnerLostError
-from reef.inference.remote.config import CONTROL_PATH, OWNER_SEQUENCE_HEADER, RemoteInferenceSettings
+from reef.inference.remote.config import (
+    CONTROL_PATH,
+    DEFAULT_ENGINE_GROUP,
+    OWNER_SEQUENCE_HEADER,
+    RemoteInferenceSettings,
+    engine_group_url,
+)
 
 #: Bound on one control call other than an engine start; a full-weight upload legitimately takes hours.
 CONTROL_TIMEOUT_S = 14_400
@@ -24,9 +30,10 @@ HEALTH_TIMEOUT_S = 30
 
 
 class RemoteControl:
-    """Blocking calls to one component's control routes.
+    """Blocking calls to the control routes of one engine group, or of the component itself.
 
-    ``url`` is the component's base URL and ``token`` its control token. Each
+    ``url`` is a group's base URL (``engine_group_url``) for the group's routes, or the component's base URL for
+    the component's own routes, such as ``GET groups``. ``token`` is the component's control token. Each
     call sends one request under ``CONTROL_PATH`` and returns the decoded JSON
     answer; an HTTP error or an unreachable component raises ``RuntimeError``
     with the component's message. ``owner_sequence`` is None, or the positive serving-owner sequence that
@@ -38,7 +45,7 @@ class RemoteControl:
 
     def __init__(self, url: str, token: str) -> None:
         if not url or not token:
-            raise ValueError("a remote control client needs the component URL and its control token")
+            raise ValueError("a remote control client needs a component or engine group URL and the control token")
         self.url = url.rstrip("/")
         self.token = token
         self.owner_sequence: int | None = None
@@ -105,7 +112,7 @@ class RemoteInferenceBackend(InferenceBackend):
         self.initial_version = runtime_load_id
 
     def inference_url(self) -> str:
-        """The component itself: it forwards inference requests to its engines."""
+        """The engine group's URL on the component, which forwards inference requests to the group's engines."""
         return self.control.url
 
     def runtime_load_ids(self) -> Sequence[str]:
@@ -186,16 +193,18 @@ class RemoteInferenceBackend(InferenceBackend):
 
 
 class RemoteInferenceService(InferenceService):
-    """Start engines on a remote component and control them over HTTP.
+    """Start the engines of one engine group on a remote component and control them over HTTP.
 
-    ``start`` asks the component to start ``engine_config`` with the backend
-    that ``engine`` names (``inference.backend``) on ``num_gpus`` GPUs, replacing any engines
-    it runs, and returns a connection without a control executor. Weight
+    ``group`` is the name of the engine group, which matches ``ENGINE_GROUP_NAME``; its routes are under
+    ``engine_group_url(settings.url, group)``. ``start`` asks the component to start ``engine_config`` with the backend
+    that ``engine`` names (``inference.backend``) on ``num_gpus`` GPUs, replacing the engines that
+    the group runs, and returns a connection without a control executor. The component refuses the start when its
+    other groups leave fewer than ``num_gpus`` GPUs free. Weight
     files reach the engines through :class:`RemoteInferenceBackend`.
     ``instance`` is the component process that runs the engines; the engines
-    are lost when the component reports another process or no engines
+    are lost when the component reports another process or no engines in the group
     (``engines_lost``), and ``restart_engines`` starts them again.
-    ``close`` stops the engines.
+    ``close`` stops the group's engines.
 
     ``request_pinning`` separates weight serving from uses that claim no artifact binding. Serving of published
     weights always sets it
@@ -220,6 +229,7 @@ class RemoteInferenceService(InferenceService):
         request_pinning: bool = False,
         weight_layout: WeightLayout = "full",
         drain_timeout_s: float = 300.0,
+        group: str = DEFAULT_ENGINE_GROUP,
     ) -> None:
         if not engine:
             raise ValueError("remote inference needs the engine backend that the component starts")
@@ -240,7 +250,8 @@ class RemoteInferenceService(InferenceService):
         self.engine = engine
         self.engine_config = dict(engine_config)
         self.num_gpus = num_gpus
-        self.control = RemoteControl(settings.url, control_token)
+        self.group = group
+        self.control = RemoteControl(engine_group_url(settings.url, group), control_token)
         self.started = False
         self.closed = False
         self.instance: str | None = None
@@ -256,14 +267,13 @@ class RemoteInferenceService(InferenceService):
         (the ``inference.backend`` name), ``engine_config`` (that backend's own
         input) and ``num_gpus``. The control token is read from this process's
         environment. The service does not request ``request_pinning``: these are a trainer's rollout engines, which
-        serve no published weights. They run on the one component at ``url``, so a section with ``slot_urls`` raises
+        serve no published weights. They run on one component, so a section with more than one component raises
         ``ValueError`` before anything reads a token or starts an engine.
         """
         settings = RemoteInferenceSettings.from_mapping(config["remote"])
-        if settings.slot_urls:
+        if len(settings.components) > 1:
             raise ValueError(
-                "inference.remote.slot-urls names components that serve published full-weight checkpoints; a "
-                "trainer's rollout engines run on the one component at inference.remote.url, so remove slot-urls"
+                "a trainer's rollout engines run on one inference component, so inference.remote.components names one"
             )
         return cls(
             settings,
@@ -289,7 +299,7 @@ class RemoteInferenceService(InferenceService):
         return InferenceConnection(None)
 
     def restart_engines(self) -> int:
-        """Start the engines on the component, replacing any it runs; return the number of engines."""
+        """Start the group's engines on the component, replacing any that the group runs; return their number."""
         payload: dict[str, Any] = {"backend": self.engine, "config": self.engine_config, "num_gpus": self.num_gpus}
         if self.request_pinning:
             if self.control.owner_sequence is None:

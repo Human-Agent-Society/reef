@@ -18,7 +18,6 @@ request:
    inference:
      upstream-url: https://api.openai.com
      upstream-api-key: ${REEF_UPSTREAM_API_KEY:?}
-     upstream-model: gpt-4o-mini
 
 Set the token and your provider key, and start Reef:
 
@@ -31,17 +30,25 @@ A file reads an environment variable only through ``${VAR}``. So with a file tha
 ``reef.tokens``, a Reef on ``127.0.0.1`` takes requests without a token, even when ``REEF_TOKEN`` is set. Without a
 file, Reef reads ``REEF_TOKEN`` (`How Reef reads values`_).
 
-Without a file, ``reef serve --model openai/gpt-4o-mini`` starts an equivalent server
-(`Quickstart <../getting-started/quickstart.rst>`__). It serves ``gpt-4o-mini``, and takes its token from
-``REEF_TOKEN`` when that variable is set.
+Without a file, ``reef serve --provider openai`` starts an equivalent server
+(`Quickstart <../getting-started/quickstart.rst>`__). It takes its token from ``REEF_TOKEN`` when that variable is
+set.
 
-For local inference, remove the upstream keys and set ``inference.model-path``. Local inference needs the engine
-and GPU-enabled PyTorch.
+For local inference, remove the upstream keys and set ``inference.backend`` (``sglang`` or ``vllm``). The engine
+starts when the first scenario serves, with that scenario's model, and serves only that model: a scenario of another
+model fails to start. Local inference needs the engine and GPU-enabled PyTorch.
 
 Reef reads the file once, at startup. To change it, stop Reef, edit the file and start Reef again.
 
 The deployment file holds no recipe. Each scenario mounts its recipe from a separate recipe file, while Reef runs
-(`The recipe file <configuration-recipe.rst>`__).
+(`The recipe file <../user-guide/recipes/recipe-file.rst>`__).
+
+The deployment file names no model. Each scenario names its model: its recipe file's ``model``, ``reef scenario mount
+--model``, or the ``model`` of ``POST /reef/scenarios`` (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__). Reef
+refuses a scenario that names none. A Spindle deployment is the one exception: it trains the repository of its
+``training.options.base``, which is the model of a scenario that names none. ``inference.model-path``,
+``inference.upstream-model`` and ``inference.remote.model-path`` were removed, and a file that sets one fails to load
+with a message that says where the model goes.
 
 The sections
 ------------
@@ -56,7 +63,7 @@ A deployment file can have these sections:
    * - ``reef``
      - The server: its address, its tokens and the scenario limits.
    * - ``inference``
-     - The model, the serving engine or the upstream provider, and the serving runtime.
+     - The serving engine or the upstream provider, and the serving runtime.
    * - ``teacher``
      - The teacher engine of a distillation recipe.
    * - ``training``
@@ -70,9 +77,12 @@ A deployment file can have these sections:
    * - ``task-import``
      - The Harbor tasks that Reef imports.
    * - ``generator``
-     - The generator process, which writes, checks and runs Harbor tasks.
+     - The generator process, which writes, checks and runs Harbor tasks (`The generator section`_).
    * - ``execution`` and ``executors``
      - Where each kind of worker runs, and named executor profiles.
+   * - ``sandbox``
+     - Where tasks and agents run: the Harbor tasks of evaluations and the generator, the runs of a harness recipe,
+       and a harness method's coding agent.
    * - ``observability``
      - Experiment tracking and record tracing.
    * - ``harness``
@@ -80,7 +90,7 @@ A deployment file can have these sections:
 
 Reef refuses a deployment file with a ``recipe``, ``pipeline`` or ``activation`` section. Move these sections to a
 recipe file, and mount it on a scenario (`Mount a recipe on a scenario
-<configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__).
+<../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__).
 
 What the deployment declares
 ----------------------------
@@ -96,6 +106,29 @@ The sections decide which components a recipe can train, and how the deployment 
 
 A scenario that mounts no recipe keeps its records and trains nothing, whatever the deployment declares.
 
+The ``generator`` section
+-------------------------
+
+The ``generator`` section configures the generator process of `generated tasks
+<../user-guide/recipes/generated-tasks.rst>`__. Reef starts the generator before the HTTP server. Select its executor
+with ``execution.generator``.
+
+Install Harbor and the sandbox provider on the generator host. With Tinker, install them on the training host too.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Provider
+     - Needs
+   * - Docker
+     - A running daemon
+   * - E2B
+     - ``reef-infra[e2b]`` and ``E2B_API_KEY``
+   * - Modal
+     - ``reef-infra[modal]``, ``MODAL_TOKEN_ID`` and ``MODAL_TOKEN_SECRET``
+
+The `settings reference <configuration-settings.rst#generator>`__ lists the keys of the section.
+
 How Reef reads values
 ---------------------
 
@@ -107,15 +140,15 @@ Reef takes each value from the first source that sets it:
 #. the default.
 
 The environment fallbacks apply only when Reef starts without a file (no ``-c``). Then Reef reads
-``REEF_UPSTREAM_URL``, ``REEF_UPSTREAM_MODEL``, ``REEF_UPSTREAM_API_KEY`` and ``REEF_TOKEN``. With a file, name each
+``REEF_UPSTREAM_URL``, ``REEF_UPSTREAM_API_KEY`` and ``REEF_TOKEN``. With a file, name each
 variable in the file with ``${VAR}``.
 
-One flag is the exception: ``--model openai/<model>`` always reads ``REEF_UPSTREAM_API_KEY``, also with a file. It
+One flag is the exception: ``--provider openai`` always reads ``REEF_UPSTREAM_API_KEY``, also with a file. It
 fails when the variable is empty, unless ``--inference.upstream-api-key`` gives the key.
 
 Rules for values:
 
-- A flag uses the path of a deployment key, such as ``--inference.model-path``. Flags take deployment keys only: set
+- A flag uses the path of a deployment key, such as ``--inference.backend``. Flags take deployment keys only: set
   recipe keys in the recipe file.
 - In YAML, ``${VAR}`` expands to an environment variable or an empty string. Use ``${VAR:?}`` to require a value.
 - Use ``${dotted.path}`` for an explicit file or flag value. References to defaults remain literal.

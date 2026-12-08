@@ -1,5 +1,5 @@
 # SPADE on Tinker: the served model writes tasks as the Designer and trains on them as the Reasoning Agent.
-# The built-in generated-task recipe hands the tasks to Tinker, which rolls them out and trains; SPADE is the task generator.
+# The generated-task recipe hands the tasks to Tinker, which rolls them out and trains; SPADE is the task generator.
 # Supply TINKER_API_KEY through the shell, never here; REEF_SPADE_STATE_DIR is where this deployment keeps its state.
 # The generator runs under the same interpreter as Reef. Start it, then mount the recipe file beside it:
 #   reef serve -c recipes/beta/spade/examples/tinker/serve.yaml
@@ -12,7 +12,6 @@ reef:
   # The Tinker runtime downloads tokenizer files and saves the initial checkpoint before /healthz answers.
   ready-timeout: 600
 inference:
-  model-path: Qwen/Qwen3-8B
   # An agent's rollout is many turns; a Designer call is one long reply.
   timeout-s: 1800
 # The generator: writes and checks the Designer's tasks and plays their hint arms, on the host that has Docker and harbor.

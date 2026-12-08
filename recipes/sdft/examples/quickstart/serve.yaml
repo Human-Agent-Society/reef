@@ -9,7 +9,6 @@ reef:
   run-dir: work/stack
   ready-timeout: 3600
 inference:
-  model-path: ~/models/Qwen2.5-1.5B-Instruct
   num-gpus: 1
   tensor-parallel-size: 1
   options:
@@ -20,25 +19,19 @@ training:
   backend: slime
   config:
     checkpoint_dir: work/checkpoints
-    global_batch_size: 4
   options:
     megatron-to-hf-mode: bridge
     load: ${training.config.checkpoint_dir}/megatron
     save: ${training.config.checkpoint_dir}/megatron
     save-interval: 1
     save-hf: ${training.config.checkpoint_dir}/hf/{rollout_id}
-    num-rollout: 100000000
-    rollout-batch-size: ${training.config.global_batch_size}
-    global-batch-size: ${training.config.global_batch_size}
     micro-batch-size: 1
-    n-samples-per-prompt: 1
     actor-num-nodes: 1
     actor-num-gpus-per-node: 1
     num-gpus-per-node: 2
     tensor-model-parallel-size: 1
     pipeline-model-parallel-size: 1
     seq-length: 2048
-    rollout-max-response-len: 256
     # Qwen2.5 architecture flags beyond the sizes that Reef reads from the model's config.
     padded-vocab-size: 151936
     position-embedding-type: rope
@@ -46,13 +39,6 @@ training:
     disable-bias-linear: true
     add-qkv-bias: true
     normalization: RMSNorm
-    optimizer: adam
-    lr: 1e-5
-    lr-decay-style: constant
-    weight-decay: 0.0
-    clip-grad: 1.0
-    # The sdft loss computes its own signal: Slime's advantage pass stays off.
-    disable-compute-advantages-and-returns: true
 storage:
   artifact-repository: work/artifacts.git
   artifact-work-dir: work/artifact-work

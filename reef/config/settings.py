@@ -23,6 +23,7 @@ from reef.core.config import ConfigArgument, config_arguments, config_metadata, 
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.trials import TrialObserver
 from reef.evaluation.service.worker import ON_STOP_CHOICES, check_finish_timeout
+from reef.execution.sandbox.task_environment import checked_task_environment
 from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
 from reef.storage.data.segments import SegmentStore
 from reef.storage.data.store import JOB_DIRECTORY_TTL_SECONDS, DataStore
@@ -118,9 +119,6 @@ class ServiceSettings:
         public_path=("inference", "url"),
         help="Reserved. Startup refuses a value, because Reef starts or names its engines itself.",
     )
-    model_path: str | None = config_option(
-        None, public_path=("inference", "model_path"), help="Local model directory or Hugging Face repository ID."
-    )
     inference_backend: str | None = config_option(
         None,
         public_path=("inference", "backend"),
@@ -135,9 +133,10 @@ class ServiceSettings:
         None,
         public_path=("inference", "num_gpus"),
         help=(
-            "Total inference GPUs, or those of each component with inference.remote.slot-urls; "
-            "defaults to inference.tensor-parallel-size. A positive multiple of that size; "
-            "standalone and vLLM serving need them equal."
+            "GPUs of the inference component that reef serve starts on this host; its engine groups hold them "
+            "together. Without inference.profiles it is also the GPU count of each engine group, and defaults to "
+            "inference.tensor-parallel-size: a positive multiple of that size, equal to it for standalone and "
+            "vLLM serving. With a profile it defaults to the profile's num-gpus."
         ),
     )
     inference_options: Mapping[str, Any] = field(
@@ -148,6 +147,18 @@ class ServiceSettings:
                 "refuses the options that it sets itself."
             ),
             public_path=("inference", "options"),
+        ),
+    )
+    inference_profiles: Mapping[str, Any] = field(
+        default_factory=dict,
+        metadata=config_metadata(
+            (
+                "Engine shapes by name: each has num-gpus (the GPUs of one engine group), tensor-parallel-size "
+                "and options, as the top-level keys of the same names describe them. A deployment names at most "
+                "one profile, which every engine group runs, and then sets no top-level tensor-parallel-size or "
+                "options. Without a profile, the top-level keys describe the one engine group."
+            ),
+            public_path=("inference", "profiles"),
         ),
     )
     inference_remote: Mapping[str, Any] = field(
@@ -239,20 +250,13 @@ class ServiceSettings:
             public_path=("training", "options"),
         ),
     )
-    #: The OpenAI-compatible provider no-update recipes proxy to (no ``/v1``
-    #: suffix), its credential, and the model name to request from it. The
-    #: only place the upstream is named: the Reef server forwards to it, and
-    #: the training side derives the model binding it hands to methods and
-    #: evaluation rollouts from it. ``upstream_model`` is a provider model
-    #: name, unlike ``model_path``, which is local weights for training.
+    #: The OpenAI-compatible provider that no-update recipes proxy to (no ``/v1`` suffix) and its credential. The
+    #: Reef server forwards each request to it, under the model that the request's scenario names.
     upstream_url: str | None = config_option(
         None, public_path=("inference", "upstream_url"), help="Upstream provider base URL, without the /v1 suffix."
     )
     upstream_api_key: str | None = config_option(
         None, public_path=("inference", "upstream_api_key"), help="Upstream provider credential."
-    )
-    upstream_model: str | None = config_option(
-        None, public_path=("inference", "upstream_model"), help="Model name requested from the upstream provider."
     )
     #: The provider's API dialect: ``openai`` (default), ``responses``, or ``anthropic``.
     upstream_api: str = config_option(
@@ -371,6 +375,40 @@ class ServiceSettings:
         help=(
             "The address at which a task's container reaches this host, for an evaluation with a "
             "harness tree on docker. Other environments do not use it."
+        ),
+    )
+    #: The provider of the sandboxes of Harbor task trials, which the evaluations and the generator run: a
+    #: ``PROBED_TASK_ENVIRONMENTS`` name. An evaluation request that names no provider takes it.
+    task_sandbox_provider: str = config_option(
+        "docker",
+        public_path=("sandbox", "tasks", "provider"),
+        help=(
+            "Where Harbor task trials run, for the evaluations and the generator: docker, e2b or modal. An "
+            "evaluation request that names no sandbox uses it."
+        ),
+    )
+    #: The sandbox of each run of a harness recipe: ``provider`` and that provider's options
+    #: (``reef.execution.sandbox.config.build_executor``).
+    harness_run_sandbox: Mapping[str, Any] = config_option(
+        default_factory=dict,
+        public_path=("sandbox", "harness_runs"),
+        help=(
+            "Where the runs of a harness recipe run: provider (none, host, e2b, modal or a "
+            "package.module:ClassName; default none) and its options. none runs on the Reef host without "
+            "isolation; host is the host's sandbox, bubblewrap on Linux and Seatbelt on macOS. Options: "
+            "egress_hosts, limits and env_from for host; the provider's options, forward_ports and env_from for a "
+            "cloud sandbox."
+        ),
+    )
+    #: The sandbox of a harness method's own coding agent: ``provider`` and that provider's options
+    #: (``reef.train.harness_backend.agent.settings.agent_settings``); None for the default.
+    harness_agent_sandbox: Mapping[str, Any] | None = config_option(
+        None,
+        public_path=("sandbox", "harness_agent"),
+        help=(
+            "Where a harness method's own coding agent (harness.agent) runs: provider (host, none, e2b, modal or a "
+            "package.module:ClassName) and its options. Unset runs the agent in the host's sandbox where the "
+            "host has one, and runs no agent where it has none."
         ),
     )
     #: The rollouts that one process of the evaluation service runs at once, across evaluations. Each one holds a
@@ -623,7 +661,7 @@ class ServiceSettings:
         metadata=config_metadata(
             (
                 "Workload variables that the file's other values reference, such as "
-                "${training.config.global_batch_size}. Reef passes none of them to the training "
+                "${training.config.checkpoint_dir}. Reef passes none of them to the training "
                 "backend."
             ),
             path=("training",),
@@ -650,6 +688,10 @@ class ServiceSettings:
             path=("harness",),
         ),
     )
+    #: The one model of a training backend whose deployment fixes it (``TrainingDeployment.configured_model``, such as
+    #: the repository of Spindle's ``base``), which ``reef serve`` writes to ``reef.model_path``; None for every other
+    #: deployment, whose scenarios each name their model (RFC #1972). No deployment file sets it.
+    model_path: str | None = field(default=None)
     #: The deployment's ``inference.runtime`` section, the runtime of a deployment that trains no weights (``type``
     #: and the factory's own keys), or None; ``reef.inference.registry.RuntimeRegistry`` builds it.
     inference_runtime: Mapping[str, Any] | None = field(default=None, repr=False)
@@ -658,6 +700,13 @@ class ServiceSettings:
     execution_config: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
+        checked_task_environment(self.task_sandbox_provider, "sandbox.tasks.provider")
+        for sandbox, name in (
+            (self.harness_run_sandbox, "harness_runs"),
+            (self.harness_agent_sandbox, "harness_agent"),
+        ):
+            if sandbox is not None and not isinstance(sandbox, Mapping):
+                raise ValueError(f"sandbox.{name} must be an object")
         if self.routing_manifest is not None and (
             not isinstance(self.routing_manifest, str) or not self.routing_manifest
         ):

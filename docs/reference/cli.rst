@@ -36,15 +36,13 @@ deployment file <configuration.rst>`__). Press Ctrl-C to stop it.
    * - ``-c FILE``, ``--config FILE``
      - Reads the deployment file ``FILE``. Without it, Reef starts from flags and environment variables only.
    * - ``--<section>.<key> VALUE``
-     - Overrides one deployment key, such as ``--inference.model-path`` or ``--reef.port``. Flags take deployment
+     - Overrides one deployment key, such as ``--inference.backend`` or ``--reef.port``. Flags take deployment
        keys only (`How Reef reads values <configuration.rst#how-reef-reads-values>`__).
-   * - ``--model ollama/MODEL``
-     - Uses ``MODEL`` on the local Ollama server.
-   * - ``--model openai/MODEL``
-     - Uses ``MODEL`` on OpenAI, with the key in ``REEF_UPSTREAM_API_KEY``.
-   * - ``--model MODEL``
-     - Sets the upstream model only. The upstream URL comes from the file or the environment. Explicit URL and key
-       flags take priority over ``--model``.
+   * - ``--provider ollama``
+     - Proxies to the local Ollama server.
+   * - ``--provider openai``
+     - Proxies to OpenAI, with the key in ``REEF_UPSTREAM_API_KEY``. Explicit URL and key flags take priority over
+       ``--provider``. Each scenario names its model when it is created.
    * - ``--service NAME``
      - Runs one service in this process: ``control``, ``inference``, ``training``, ``evaluation``, ``data`` or
        ``harness``. Without it, one process runs all of them (`Split the services
@@ -89,11 +87,11 @@ Exit status:
 
 .. code:: text
 
-   reef scenario mount SCENARIO RECIPE_FILE [--url URL] [--token TOKEN]
+   reef scenario mount SCENARIO RECIPE_FILE [--model MODEL] [--url URL] [--token TOKEN]
 
 ``reef scenario mount`` mounts the recipe file ``RECIPE_FILE`` on the scenario ``SCENARIO`` of a running Reef. It
 creates the scenario when it does not exist (`Mount a recipe on a scenario
-<configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__).
+<../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__).
 
 .. list-table::
    :header-rows: 1
@@ -107,8 +105,13 @@ creates the scenario when it does not exist (`Mount a recipe on a scenario
      - Required
    * - ``RECIPE_FILE``
      - A YAML file with a ``recipe`` section and, optionally, ``activation`` and ``pipeline`` sections (`The recipe
-       file <configuration-recipe.rst>`__). The command expands its ``${VAR}`` references from the environment.
+       file <../user-guide/recipes/recipe-file.rst>`__). The command expands its ``${VAR}`` references from the environment.
      - Required
+   * - ``--model MODEL``
+     - The model that a new scenario serves, such as a provider's model name, in place of the recipe file's
+       ``model`` (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__). An existing scenario must serve it already. A
+       deployment that trains weights takes no model.
+     - The recipe file's ``model``, else the deployment's
    * - ``--url URL``
      - The Reef server. The command does not read ``REEF_URL``: pass ``--url "$REEF_URL"`` for another server.
      - ``http://127.0.0.1:8900``
@@ -131,7 +134,7 @@ On success, the command prints the scenario and the stored recipe as JSON, and e
 
    {
      "scenario": "my-scenario",
-     "recipe": {"implementation": "reef.recipe.sft:SFTRecipe", "jobs": {"job-samples": 4}}
+     "recipe": {"implementation": "reef.control.recipe:WeightTrainingRecipe", "jobs": {"job-samples": 4}}
    }
 
 On failure, the command prints ``[reef] ERROR:`` with the reason, and exits with status 2:

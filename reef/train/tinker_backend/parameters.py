@@ -10,7 +10,7 @@ from typing import Any, Self
 from reef.storage.data.job_data import JobDataKind
 from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
 from reef.train.step_scheduling import StepScheduling
-from reef.train.task_rollouts import RolloutSettings
+from reef.train.task_rollouts import RolloutSettings, harbor_values
 from reef.train.tinker_backend.settings import TinkerServiceSettings
 
 
@@ -19,6 +19,7 @@ def rollout_settings(parameters: Mapping[str, Any]) -> RolloutSettings:
     value = parameters.get("rollout")
     if not isinstance(value, Mapping):
         raise ValueError("a task job needs the rollout parameter as an object")
+    value = harbor_values(value)
     unknown = set(value) - set(RolloutSettings.__dataclass_fields__)
     if unknown:
         raise ValueError(f"the rollout parameter takes no {sorted(unknown)}")
@@ -141,7 +142,11 @@ def tinker_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
         "required": ["rollouts_per_task"],
         "properties": {
             "rollouts_per_task": {"type": "integer", "minimum": 2},
-            "environment": {"type": "string", "minLength": 1},
+            "sandbox": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The Harbor environment: docker, e2b or modal.",
+            },
             "concurrency": {"type": "integer", "minimum": 1},
             "agent": {"type": ["object", "null"]},
             "agent_host": {"type": ["string", "null"], "minLength": 1},

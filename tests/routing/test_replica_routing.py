@@ -257,7 +257,7 @@ def test_external_routing_is_only_for_the_inference_component(tmp_path: Path) ->
                     "routing_manifest": str(path),
                     "routing_deployment": {"lifecycle": "external"},
                 },
-                "inference": {"upstream_url": "http://127.0.0.1:1", "upstream_model": "student"},
+                "inference": {"upstream_url": "http://127.0.0.1:1"},
             }
         ),
         encoding="utf-8",
@@ -280,7 +280,7 @@ def test_render_writes_a_router_config_bound_to_the_replica_loopback(
                     "routing_manifest": str(manifest),
                     "routing_deployment": {"lifecycle": "external", "sr_management_port": 50100},
                 },
-                "inference": {"upstream_url": "http://127.0.0.1:1", "upstream_model": "student"},
+                "inference": {"upstream_url": "http://127.0.0.1:1"},
             }
         ),
         encoding="utf-8",

@@ -22,9 +22,9 @@ from dataclasses import dataclass
 
 from recipes.reasoning_bank.algorithm import ReasoningBank
 from recipes.reasoning_bank.samples import RunSamples
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.reports import ScoredRolloutReport
 from reef.evaluation.harness import NoEvaluationPolicy
-from reef.recipe.harness import HarnessEvolutionRecipe
 
 
 @dataclass(frozen=True)

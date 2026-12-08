@@ -37,6 +37,7 @@ from tests.support.component_trainers import (
     two_trainer_recipe,
 )
 from tests.support.harness_jobs import TEST_METHOD
+from tests.support.record_stages import JudgedTurns
 from tests.support.records import report, token_inference
 from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving
@@ -45,52 +46,51 @@ from tests.support.trajectories import policy_trajectory
 
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario import Scenario
 from reef.core import AgentRecord, RequestType
 from reef.core.reports import Report
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
-from reef.recipe.stages import PipelineSettings
-from reef.samples import GroupDecision, JudgedSamples, RecordJudging, ReportContext, ReportGrouping
+from reef.samples import GroupDecision, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.types import JobData, Sample
 
 
-class _SessionJudging(RecordJudging):
-    """OpenClawRL's tagged path: a turn equal to its session's last request is a client retry and retires; the
-    next turn of a session dispatches the one before it; reports retire."""
+class _SessionSamples(JudgedTurns):
+    """OpenClawRL's tagged path, with one-token stub samples: the next turn of a session completes the one before it,
+    and the worker judges it at the next poll; a turn equal to its session's last request is a client retry and ends
+    untrained, as do reports. A turn marked declined is unusable."""
 
     def __init__(self) -> None:
+        super().__init__(JudgedAtOnce())
         self.sessions: dict[str, tuple[str, int]] = {}
-
-    def observe(self, item: AgentRecord, now: float, stage: JudgedSamples) -> None:
-        if item.request_type is not RequestType.INFERENCE or "session" not in item.payload:
-            stage.retire(item.agent_record_id)
-            return
-        session, key = item.payload["session"], int(item.payload["key"])
-        last = self.sessions.get(session)
-        if last is not None and last[1] == key:
-            stage.retire(item.agent_record_id)
-            return
-        if last is not None and stage.tracked_record(last[0]) is not None:
-            stage.dispatch(Judgment(last[0]))
-        self.sessions[session] = (item.agent_record_id, key)
-        stage.track(item)
-
-    async def judge(self, job: SupportsReceipt) -> SupportsReceipt:
-        return job
-
-
-class _SessionSamples(JudgedSamples):
-    """One-token stub samples for the judged turns of a ``_SessionJudging``, each judged at the next poll; a turn
-    marked declined is unusable."""
+        self.retries: set[str] = set()
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
-        return cls(_SessionJudging(), JudgedAtOnce())
+        return cls()
 
-    def make_sample(self, record: AgentRecord, judgment: Judgment) -> Any:
+    def admits(self, record: AgentRecord) -> bool:
+        return "session" in record.payload
+
+    def completes(self, record: AgentRecord) -> str | None:
+        session, key = record.payload["session"], int(record.payload["key"])
+        last = self.sessions.get(session)
+        if last is not None and last[1] == key:
+            self.retries.add(record.agent_record_id)
+            return None
+        self.sessions[session] = (record.agent_record_id, key)
+        return None if last is None else last[0]
+
+    def tracks(self, record: AgentRecord) -> bool:
+        return record.agent_record_id not in self.retries
+
+    def job(self, receipt: str) -> SupportsReceipt:
+        return Judgment(receipt)
+
+    def make_sample(self, record: AgentRecord, judgment: SupportsReceipt) -> Any:
         if record.payload.get("declined"):
             return None
         return policy_trajectory(
