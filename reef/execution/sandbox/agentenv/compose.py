@@ -18,6 +18,9 @@ A deployment selects this with ``REEF_E2B_COMPOSE`` (``compose_mode``), and the 
 deployment, which a deployment without Compose tasks never has. A deployment that manages that repository with its
 own tools must make them read these records first.
 
+``aenv compose up`` reads no variable of its own environment for the project's interpolation. Reef passes it
+``CPUS``, ``MEMORY`` and the host variables that ``REEF_E2B_COMPOSE_VARIABLES`` lists (``ComposeSandbox.interpolation``).
+
 The ``aenv`` CLI and its planner ``aenv-compose-plan`` must be on ``PATH``, in one directory.
 """
 
@@ -58,6 +61,11 @@ logger = logging.getLogger(__name__)
 #: image, as Harbor's class does; the default) or ``aenv`` (the project, with ``aenv compose up``).
 COMPOSE_VARIABLE = "REEF_E2B_COMPOSE"
 COMPOSE_MODES = ("off", "aenv")
+#: The variable that lists, separated by commas, the names of the host variables that a task's Compose file may
+#: interpolate, such as the key of a service that a task's sidecar calls. ``aenv compose up`` reads no host variable:
+#: Reef passes each listed variable that is set and not empty with ``--env``. Every task of the deployment can read
+#: them, so list only values that the deployment gives to its tasks.
+COMPOSE_VARIABLES_VARIABLE = "REEF_E2B_COMPOSE_VARIABLES"
 #: The file of a task's environment that names its Compose services, as Harbor reads it.
 COMPOSE_FILE = "docker-compose.yaml"
 #: The Compose project name that ``aenv compose up`` gives every project.
@@ -172,39 +180,26 @@ def uses_bare_compose_variable(value: object, name: str) -> bool:
 
 
 @contextlib.contextmanager
-def aenv_environment(
-    templates: AgentEnvTemplates, extra_env: Mapping[str, str | None] | None = None
-) -> Iterator[dict[str, str]]:
+def aenv_environment(templates: AgentEnvTemplates) -> Iterator[dict[str, str]]:
     """The process environment of an ``aenv`` command on ``templates``' deployment, for the time of the block.
     ``aenv`` reads the deployment from a credentials file in a new configuration directory, which the block removes.
-    Each ``str`` entry in ``extra_env`` overrides the inherited host variable; each ``None`` entry unsets it.
-    ``XDG_CONFIG_HOME`` always points to the credentials directory."""
+    ``XDG_CONFIG_HOME`` points to that directory."""
     with tempfile.TemporaryDirectory(prefix="reef-aenv-") as config_home:
         credentials = Path(config_home) / "aenv" / "credentials"
         credentials.parent.mkdir(mode=0o700)
         credentials.write_text(tomli_w.dumps({"url": templates.api_url, "api_key": templates.api_key}))
         credentials.chmod(0o600)
-        environment = dict(os.environ)
-        for key, value in (extra_env or {}).items():
-            if value is None:
-                environment.pop(key, None)
-            else:
-                environment[key] = value
-        environment["XDG_CONFIG_HOME"] = config_home
-        yield environment
+        yield {**os.environ, "XDG_CONFIG_HOME": config_home}
 
 
 async def run_aenv(
     arguments: Sequence[str],
     templates: AgentEnvTemplates,
     standard_input: bytes = b"",
-    *,
-    extra_env: Mapping[str, str | None] | None = None,
 ) -> tuple[int, str, str]:
-    """Run ``aenv`` with ``arguments`` on ``templates``' deployment, with ``standard_input`` as its input and
-    ``extra_env`` applied to the process environment. Return its exit code, its standard output and its standard
-    error. A cancelled run kills the process."""
-    with aenv_environment(templates, extra_env=extra_env) as environment:
+    """Run ``aenv`` with ``arguments`` on ``templates``' deployment, with ``standard_input`` as its input. Return
+    its exit code, its standard output and its standard error. A cancelled run kills the process."""
+    with aenv_environment(templates) as environment:
         process = await asyncio.create_subprocess_exec(
             "aenv",
             *arguments,
@@ -228,9 +223,7 @@ class ComposeSandbox:
 
     Values: ``project`` is the project, with an image for each service (``compose_project``). ``cpu_count`` and
     ``memory_mb`` are positive integers for the sandbox's resources, or None for AgentENV's default; all services
-    share them. ``compose_environment`` resolves ``CPUS`` and ``MEMORY`` for ``aenv compose up`` interpolation in
-    precedence order: task explicit value, then non-empty host environment value, then ``DEFAULT_COMPOSE_CPUS`` /
-    ``DEFAULT_COMPOSE_MEMORY_MB`` when ``project`` references the bare variable without a file-level default.
+    share them. ``interpolation`` gives the variables of ``aenv compose up``'s interpolation.
     ``lifetime_seconds`` is the sandbox's lifetime once the services run, and ``startup_seconds`` the limit of the
     start: Docker's readiness, the registration of the images and the wait for the services. Both are at least 1.
     Purpose: ``KillOnTimeoutE2BEnvironment`` makes one for a trial of a task with a Compose file and starts it.
@@ -250,40 +243,43 @@ class ComposeSandbox:
         if self.lifetime_seconds < 1 or self.startup_seconds < 1:
             raise ValueError("a Compose sandbox needs a lifetime and a startup limit of at least 1 s")
 
-    def arguments(self) -> list[str]:
-        """The arguments of ``aenv`` for this start. The project is the command's standard input."""
+    def arguments(self, variables: Mapping[str, str]) -> list[str]:
+        """The arguments of ``aenv`` for this start, with ``variables`` for interpolation. The project is the
+        command's standard input."""
         arguments = ["compose", "up", "--file", "-", "--timeout", str(self.lifetime_seconds)]
         arguments += ["--startup-timeout", str(self.startup_seconds)]
         if self.cpu_count is not None:
             arguments += ["--cpu", str(self.cpu_count)]
         if self.memory_mb is not None:
             arguments += ["--memory", str(self.memory_mb)]
+        for name, value in variables.items():
+            arguments += ["--env", f"{name}={value}"]
         return arguments
 
-    def compose_environment(self, host_environ: Mapping[str, str] | None = None) -> dict[str, str | None]:
-        """The ``CPUS`` and ``MEMORY`` overrides for ``aenv compose up`` interpolation.
+    def interpolation(self, host_environ: Mapping[str, str] | None = None) -> dict[str, str]:
+        """The variables of ``aenv compose up``'s interpolation, which reads none from its own environment.
 
-        Precedence per variable: explicit task resource, then non-empty value in ``host_environ`` (defaulting to
-        ``os.environ``), then ``DEFAULT_COMPOSE_CPUS`` / ``DEFAULT_COMPOSE_MEMORY_MB`` only when ``self.project``
-        references the variable bare without a file-level default; otherwise ``None`` so an empty host variable is
-        unset and file-level defaults such as ``${MEMORY:-8G}`` apply.
+        They are the variables that ``COMPOSE_VARIABLES_VARIABLE`` in ``host_environ`` (default ``os.environ``) names
+        and that are set and not empty there, and ``CPUS`` and ``MEMORY``. For each of these two, the precedence is:
+        the task's value, then a value in ``host_environ`` that is not empty, then ``DEFAULT_COMPOSE_CPUS`` or
+        ``DEFAULT_COMPOSE_MEMORY_MB`` when ``self.project`` references the bare variable without a file-level
+        default. Otherwise the variable is absent, so that a file-level default such as ``${MEMORY:-8G}`` applies.
         """
         host = os.environ if host_environ is None else host_environ
-        overrides: dict[str, str | None] = {}
+        names = (name.strip() for name in host.get(COMPOSE_VARIABLES_VARIABLE, "").split(","))
+        variables = {name: host[name] for name in names if name and host.get(name)}
         resources = (
             ("CPUS", None if self.cpu_count is None else str(self.cpu_count), str(DEFAULT_COMPOSE_CPUS)),
             ("MEMORY", None if self.memory_mb is None else f"{self.memory_mb}M", f"{DEFAULT_COMPOSE_MEMORY_MB}M"),
         )
-        for name, explicit_value, default_value in resources:
-            if explicit_value is not None:
-                overrides[name] = explicit_value
+        for name, task_value, default_value in resources:
+            if task_value is not None:
+                variables[name] = task_value
             elif host.get(name, "").strip():
-                overrides[name] = host[name].strip()
+                variables[name] = host[name].strip()
             elif uses_bare_compose_variable(self.project, name):
-                overrides[name] = default_value
-            else:
-                overrides[name] = None
-        return overrides
+                variables[name] = default_value
+        return variables
 
     async def start(self, templates: AgentEnvTemplates) -> str:
         """Start the sandbox on ``templates``' deployment and return its ID, when every service runs. Raise
@@ -291,10 +287,9 @@ class ComposeSandbox:
         ``SandboxRequestError`` for HTTP 400, ``TransientStartError`` for an explicit capacity refusal,
         and ``ComposeStartError`` for other failures. ``aenv`` deletes the sandbox of a start that fails."""
         code, output, errors = await run_aenv(
-            self.arguments(),
+            self.arguments(self.interpolation()),
             templates,
             json.dumps(self.project).encode(),
-            extra_env=self.compose_environment(),
         )
         logger.debug("aenv compose up:\n%s", errors)
         if code == 0:

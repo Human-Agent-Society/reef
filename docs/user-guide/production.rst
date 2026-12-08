@@ -450,7 +450,9 @@ each. Choose a provider:
    * - E2B
      - ``reef-infra[e2b]``
      - ``E2B_API_KEY``
-     - Starts the task's own image. A task with several Compose services needs an AgentENV deployment
+     - Starts the task's own image. A task with several Compose services needs an AgentENV deployment. Its
+       Compose file can read only the host variables that ``REEF_E2B_COMPOSE_VARIABLES`` lists, separated by
+       commas. Every task can read them.
    * - Modal
      - ``reef-infra[modal]``
      - ``MODAL_TOKEN_ID``, ``MODAL_TOKEN_SECRET``
