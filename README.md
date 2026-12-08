@@ -41,7 +41,7 @@ your GPUs with Slime and SGLang or on Tinker, or evolve a harness with only a mo
 ## ⚡ See it work in five minutes
 
 You need [uv](https://docs.astral.sh/uv/) (it downloads Python 3.12 if needed), `git-lfs` (`brew install git-lfs`
-or `apt install git-lfs`), and an OpenAI API key or [Ollama](https://ollama.com) (`--model ollama/<model>`, no key).
+or `apt install git-lfs`), and an OpenAI API key or [Ollama](https://ollama.com) (`--provider ollama`, no key).
 No GPU. Start Reef in front of the model:
 
 ```bash
@@ -49,14 +49,16 @@ git lfs install
 git clone https://github.com/Human-Agent-Society/reef.git && cd reef
 uv venv --python 3.12 && source .venv/bin/activate && uv pip install -e .
 export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
-reef serve --model openai/gpt-4o-mini
+reef serve --provider openai
 ```
 
-In a second terminal, with the same `REEF_TOKEN`, create a scenario and wait until it serves:
+In a second terminal, with the same `REEF_TOKEN`, create a scenario with its model and wait until it serves. With
+Ollama, name a pulled model:
 
 ```bash
 H="Authorization: Bearer $REEF_TOKEN"
-curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" -d '{"name": "hello"}'
+curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" \
+  -d '{"name": "hello", "model": "gpt-4o-mini"}'
 until curl -fsS http://127.0.0.1:8900/reef/scenarios/hello/inference/status -H "$H" | grep -q '"state": "ready"'
 do sleep 1; done
 ```
@@ -170,8 +172,8 @@ python3 -c "import reef; print(reef.__version__)"
 ## 🔧 Using Reef
 
 To train, Reef reads two more files. The deployment file (`serve.yaml`) says what Reef runs: the GPUs, the training
-backend, the storage, and the model of a scenario that names none. The recipe file (`recipe.yaml`) says how one
-scenario learns, and can name the scenario's own model; you mount it on a scenario while Reef runs. [How Reef works](docs/getting-started/concepts.rst) explains these ideas in five minutes.
+backend and the storage. The recipe file (`recipe.yaml`) says how one scenario learns and names the scenario's model;
+you mount it on a scenario while Reef runs. [How Reef works](docs/getting-started/concepts.rst) explains these ideas in five minutes.
 
 The smallest example is the `minimal` recipe, in
 [`recipes/minimal/examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml) and

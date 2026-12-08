@@ -126,7 +126,7 @@ def main(argv: Sequence[str]) -> None:
         default=None,
         help=(
             "The model that a new scenario serves, such as a provider's model, in place of the recipe file's model "
-            "(default: the recipe file's, else the deployment's)."
+            "(default: the recipe file's)."
         ),
     )
     arguments = parser.parse_args(list(argv))

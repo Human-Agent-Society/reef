@@ -1,4 +1,4 @@
-"""Managed SGLang launch contracts, using a CPU stand-in for lifecycle tests."""
+"""Local inference launch contracts (``inference.backend``), using a CPU stand-in for lifecycle tests."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ import reef
 from reef.cli import main
 from reef.config.loading import load_config
 from reef.deploy import orchestrator
-from reef.deploy.process import _command_argv
 
 
 @pytest.fixture
@@ -32,17 +31,8 @@ def isolated(tmp_path, monkeypatch):
 
 
 @pytest.mark.usefixtures("isolated")
-def test_model_is_resolved_once_and_shared_with_the_children(tmp_path, monkeypatch):
+def test_a_local_backend_starts_only_reef_and_leaves_the_model_to_the_first_scenario(monkeypatch):
     captured = {}
-    model = tmp_path / "downloaded model"
-    model.mkdir()
-
-    def resolve(config):
-        captured["original"] = config["reef"]["model_path"]
-        config["reef"]["model_path"] = str(model)
-        return True
-
-    monkeypatch.setattr(orchestrator, "resolve_model_paths", resolve)
 
     class Stack:
         exit_code = 0
@@ -64,8 +54,8 @@ def test_model_is_resolved_once_and_shared_with_the_children(tmp_path, monkeypat
         main(
             [
                 "serve",
-                "--inference.model-path",
-                "org/model",
+                "--inference.backend",
+                "sglang",
                 "--inference.tensor-parallel-size",
                 "2",
                 "--inference.options.mem-fraction-static",
@@ -74,16 +64,16 @@ def test_model_is_resolved_once_and_shared_with_the_children(tmp_path, monkeypat
         )
     assert result.value.code == 0
     config = captured["config"]
-    engine, http = config["processes"]
-    command = _command_argv(config, engine["command"])
-    assert config["reef"]["tensor_parallel_size"] == 2 and captured["original"] == "org/model"
-    assert command[command.index("--model-path") + 1] == str(model)
-    assert "--mem-fraction-static=0.8" in command
-    assert command[command.index("--served-model-name") + 1] == "org/model"
-    assert http["depends_on"] == ["sglang"]
-    assert config["reef"]["upstream_url"] == engine["endpoint"]
-    assert config["reef"]["upstream_model"] == "org/model"
-    assert config["reef"]["inference_backend"] == "sglang"
+    # The deployment starts no engine: the inference worker starts it with the first scenario's model.
+    assert [process["name"] for process in config["processes"]] == ["reef"]
+    runtime = config["reef"]["runtime"]
+    command = runtime["command"]
+    assert runtime["type"] == "local_engine" and command[1:3] == ["-m", "sglang.launch_server"]
+    assert command[command.index("--model-path") + 1] == "{model_path}"
+    assert command[command.index("--served-model-name") + 1] == "{served_model_name}"
+    assert command[command.index("--tp") + 1] == "2" and "--mem-fraction-static=0.8" in command
+    assert runtime["base_url"] == f"http://127.0.0.1:{command[command.index('--port') + 1]}"
+    assert not {"upstream_url", "model_path"} & config["reef"].keys()
 
 
 @pytest.mark.usefixtures("isolated")
@@ -94,7 +84,7 @@ def test_model_is_resolved_once_and_shared_with_the_children(tmp_path, monkeypat
         (["--inference.tensor-parallel-size", "oops"], "tensor_parallel_size"),
         (["--inference.backend", "unknown"], "supports"),
         (["--inference.upstream-url", "http://localhost:8000"], "cannot be combined"),
-        (["--inference.upstream-model", "remote"], "cannot be combined"),
+        (["--inference.upstream-api", "anthropic"], "cannot be combined"),
         (["--reef.port", "65536"], "valid --reef.port"),
     ],
 )
@@ -104,7 +94,7 @@ def test_local_invalid_settings_fail_before_downloads(monkeypatch, capsys, extra
 
     monkeypatch.setattr(orchestrator, "resolve_model_paths", unexpected)
     with pytest.raises(SystemExit) as result:
-        main(["serve", "--inference.model-path", "org/model", *extra])
+        main(["serve", "--inference.backend", "sglang", *extra])
     assert result.value.code == 2
     assert match in capsys.readouterr().err
 
@@ -157,6 +147,14 @@ def _wait_file(path, process, log):
         time.sleep(0.05)
 
 
+def create_scenario(base_url: str, name: str, model: Path) -> None:
+    """Create the scenario ``name`` of ``model`` on the Reef server at ``base_url``."""
+    body = json.dumps({"name": name, "model": str(model)}).encode()
+    request = Request(f"{base_url}/reef/scenarios", body, {"Content-Type": "application/json"})
+    with urlopen(request, timeout=10) as response:
+        assert response.status == 201
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("mode", ["serve", "interrupt_startup", "reef_failure"])
 def test_managed_lifecycle_with_cpu_engine_standin(tmp_path, mode):
@@ -170,6 +168,7 @@ def test_managed_lifecycle_with_cpu_engine_standin(tmp_path, mode):
     env["PYTHONPATH"] = os.pathsep.join((str(tmp_path), str(Path(reef.__file__).resolve().parents[1])))
     if mode == "interrupt_startup":
         env["FAKE_SGLANG_WAIT"] = "1"
+    engine = None
     with socket.socket() as held:
         # reef serve binds a free port for port 0 before it starts any process, so no other process can take it.
         port = 0
@@ -184,35 +183,24 @@ def test_managed_lifecycle_with_cpu_engine_standin(tmp_path, mode):
         log_path = tmp_path / "launch.log"
         with log_path.open("w") as log:
             process = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "reef.cli",
-                    "serve",
-                    "--inference.model-path",
-                    str(model),
-                    "--reef.port",
-                    str(port),
-                ],
+                [sys.executable, "-m", "reef.cli", "serve", "--inference.backend", "sglang", "--reef.port", str(port)],
                 cwd=tmp_path,
                 env=env,
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
             try:
-                _wait_file(tmp_path / "engine.json", process, log_path)
-                engine = json.loads((tmp_path / "engine.json").read_text())
-                if mode == "serve":
+                if mode != "reef_failure":
                     base_url = reef_server_url(process, log_path, timeout_seconds=20)
                     assert base_url.startswith("http://127.0.0.1:") and not base_url.endswith(":0")
+                    # The engine starts with the model of the first scenario that serves.
+                    create_scenario(base_url, "local", model)
+                    _wait_file(tmp_path / "engine.json", process, log_path)
+                    engine = json.loads((tmp_path / "engine.json").read_text())
+                    assert engine["model_path"] == engine["served_model_name"] == str(model)
+                if mode == "serve":
                     payload = {"model": str(model), "messages": [{"role": "user", "content": "hello"}]}
                     headers = {"Content-Type": "application/json", "x-reef-scenario": "local"}
-                    # An inference call never creates a scenario: create it first.
-                    with urlopen(
-                        Request(f"{base_url}/reef/scenarios", json.dumps({"name": "local"}).encode(), headers),
-                        timeout=10,
-                    ) as response:
-                        assert response.status == 201
                     deadline = time.monotonic() + 20
                     while True:
                         with urlopen(f"{base_url}/reef/scenarios/local/inference/status", timeout=1) as response:
@@ -231,7 +219,7 @@ def test_managed_lifecycle_with_cpu_engine_standin(tmp_path, mode):
                     assert json.loads((tmp_path / "request.json").read_text()) == payload
                 if mode != "reef_failure":
                     process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=20) == (1 if mode == "reef_failure" else 0), log_path.read_text()
+                assert process.wait(timeout=40) == (1 if mode == "reef_failure" else 0), log_path.read_text()
             finally:
                 if process.poll() is None:
                     process.send_signal(signal.SIGTERM)
@@ -240,10 +228,14 @@ def test_managed_lifecycle_with_cpu_engine_standin(tmp_path, mode):
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
-        with pytest.raises(ProcessLookupError):
-            os.kill(engine["pid"], 0)
-        with socket.socket() as check:
-            assert check.connect_ex(("127.0.0.1", int(engine["port"]))) != 0
+        if engine is None:
+            # A Reef server that does not start serves no scenario, so no engine starts.
+            assert not (tmp_path / "engine.json").exists()
+        else:
+            with pytest.raises(ProcessLookupError):
+                os.kill(engine["pid"], 0)
+            with socket.socket() as check:
+                assert check.connect_ex(("127.0.0.1", int(engine["port"]))) != 0
     assert not (tmp_path / "reef.yaml").exists()
 
 
@@ -261,55 +253,55 @@ def test_backend_definition_controls_launch_without_backend_specific_code(monkey
                 "example.engine",
                 "--model",
                 "{model_path}",
+                "--name",
+                "{served_model_name}",
                 "--parallel",
                 "{tensor_parallel_size}",
             ),
             health_path="/readyz",
         ),
     )
-    config = {"reef": {"model_path": "org/model"}}
+    config = {"reef": {"inference_backend": "example"}}
     settings = ServiceSettings(
-        model_path="org/model",
-        inference_backend="example",
-        tensor_parallel_size=2,
-        inference_options={"max-tokens": 128},
+        inference_backend="example", tensor_parallel_size=2, inference_options={"max-tokens": 128}
     )
-    service = prepare_inference(config, settings)
-    assert service["name"] == "example"
-    assert service["command"][1:] == [
+    prepare_inference(config, settings)
+    runtime = config["reef"]["runtime"]
+    # The runtime fills the model fields with the model of the first scenario that serves.
+    assert runtime["command"][1:] == [
         "-m",
         "example.engine",
         "--model",
-        "${reef.model_path}",
+        "{model_path}",
+        "--name",
+        "{served_model_name}",
         "--parallel",
         "2",
         "--max-tokens=128",
     ]
-    assert service["ready"][-1] == service["endpoint"] + "/readyz"
-    assert config["reef"]["upstream_url"] == service["endpoint"]
+    assert runtime["type"] == "local_engine" and runtime["health_path"] == "/readyz"
 
 
 def test_vllm_backend_launches_the_openai_server_with_native_options():
     from reef.config.settings import ServiceSettings
     from reef.deploy.inference import prepare_inference
 
-    config = {"reef": {"model_path": "org/model"}}
+    config = {"reef": {}}
     settings = ServiceSettings(
-        model_path="org/model",
         inference_backend="vllm",
         tensor_parallel_size=2,
         inference_options={"logprobs-mode": "processed_logprobs"},
     )
-    service = prepare_inference(config, settings)
-    assert service["name"] == "vllm"
-    port = service["endpoint"].rsplit(":", 1)[1]
-    assert service["command"][1:] == [
+    prepare_inference(config, settings)
+    runtime = config["reef"]["runtime"]
+    port = runtime["base_url"].rsplit(":", 1)[1]
+    assert runtime["command"][1:] == [
         "-m",
         "vllm.entrypoints.openai.api_server",
         "--model",
-        "${reef.model_path}",
+        "{model_path}",
         "--served-model-name",
-        "org/model",
+        "{served_model_name}",
         "--host",
         "127.0.0.1",
         "--port",
@@ -318,5 +310,4 @@ def test_vllm_backend_launches_the_openai_server_with_native_options():
         "2",
         "--logprobs-mode=processed_logprobs",
     ]
-    assert service["ready"][-1] == service["endpoint"] + "/health"
-    assert config["reef"]["inference_backend"] == "vllm"
+    assert runtime["health_path"] == "/health"

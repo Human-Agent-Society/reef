@@ -187,7 +187,7 @@ def item(sample):
 
 def local_engine_config(tmp_path):
     return {
-        "inference": {"model-path": "Qwen/Qwen3-8B", "backend": "sglang", "num-gpus": 2},
+        "inference": {"backend": "sglang", "num-gpus": 2},
         "training": {
             "backend": "tinker",
             "options": {"state-dir": str(tmp_path / "state"), "lora-rank": 16},
@@ -287,7 +287,6 @@ def test_remote_engines_keep_the_section_and_start_no_local_component(tmp_path):
         "control_token_env": "REEF_REMOTE_CONTROL_TOKEN",
         "inference_token_env": "GPU_HOST_TOKEN",
         "startup_timeout_s": 3600.0,
-        "model_path": "Qwen/Qwen3-8B",
         "shared_filesystem": False,
     }
     assert serving_config(config)["remote"] == config["reef"]["inference_remote"]
@@ -396,7 +395,7 @@ def test_engines_serve_tinker_adapters_only_on_an_engine_that_loads_them(tmp_pat
 
 def test_tinker_samples_in_process_without_engines(tmp_path):
     raw = local_engine_config(tmp_path)
-    raw["inference"] = {"model-path": "Qwen/Qwen3-8B"}
+    raw.pop("inference")
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert [service["name"] for service in config["processes"]] == ["reef"]
     assert not local_model_required(config)

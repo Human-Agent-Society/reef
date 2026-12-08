@@ -30,7 +30,9 @@ from typing import Any
 import yaml
 
 from reef.config.layout import (
+    MODEL_SETTING_REPLACEMENT,
     RECIPE_SECTIONS,
+    REMOVED_MODEL_SETTINGS,
     component_config_arguments,
     normalize_component_config,
     normalize_component_layout,
@@ -52,6 +54,7 @@ from reef.config.settings import ServiceSettings, service_config_arguments
 from reef.control.recipe.errors import RecipeConfigError
 from reef.core.errors import InternalError, RuntimeConfigError
 from reef.deploy.cli import (
+    PROVIDERS,
     InvalidOverrideError,
     _apply_overrides,
     _parse_overrides,
@@ -460,7 +463,10 @@ def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, 
     resolved_config_path = Path(source).resolve()
     config = translate_layout(config)
     overrides = {translate_override_key(key): value for key, value in (overrides or {}).items()}
+    removed = {".".join(path) for path in REMOVED_MODEL_SETTINGS}
     for key in overrides:
+        if key.replace("-", "_") in removed:
+            raise DeployConfigError(f"--{key} was removed: {MODEL_SETTING_REPLACEMENT}")
         if key.partition(".")[0] in RECIPE_SECTIONS:
             raise DeployConfigError(
                 f"--{key} sets a recipe, and the deployment file holds none: set it in a recipe file and mount it "
@@ -491,10 +497,9 @@ def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, 
         # A deployment trains weights exactly when it names a training backend; ${VAR} is applied by now.
         training = bool(config_value(config, "reef", "training_backend"))
         reject_null_settings(config, arguments)
-        for name, flag in (("host", "reef.host"), ("model_path", "inference.model-path")):
-            value = config.get("reef", {}).get(name)
-            if isinstance(value, str) and not value.strip():
-                raise DeployConfigError(f"--{flag} must be non-empty")
+        host = config.get("reef", {}).get("host")
+        if isinstance(host, str) and not host.strip():
+            raise DeployConfigError("--reef.host must be non-empty")
         normalized_config = normalize_component_config(normalize_service_config(config), arguments)
     except DeployConfigError:
         raise
@@ -809,26 +814,12 @@ def _run_orchestrator(
                 loaded.listener.close()
 
 
-#: ``--model <provider>/<model>``: the upstream URL and the key a provider prefix stands for. A key of None
-#: comes from ``REEF_UPSTREAM_API_KEY`` and is required; ollama ignores its key, so any word will do.
-_PROVIDERS: dict[str, tuple[str, str | None]] = {
-    "ollama": ("http://127.0.0.1:11434", "ollama"),
-    "openai": ("https://api.openai.com", None),
-}
-
-
-def _model_overrides(
-    spec: str, environ: Mapping[str, str], overrides: Mapping[str, str] | None = None
+def provider_overrides(
+    provider: str, environ: Mapping[str, str], overrides: Mapping[str, str] | None = None
 ) -> dict[str, str]:
-    """The overrides ``--model`` stands for.
-
-    A known provider prefix fills the URL and the key; any other spelling,
-    a prefix of another kind included (``Qwen/Qwen3-8B``), is the model id
-    alone and the URL comes from the config or the environment."""
-    provider, _, model = spec.partition("/")
-    if provider not in _PROVIDERS or not model:
-        return {"inference.upstream-model": spec}
-    url, key = _PROVIDERS[provider]
+    """The overrides that ``--provider`` stands for: the provider's URL and key (``PROVIDERS``). A key of None comes
+    from ``REEF_UPSTREAM_API_KEY`` or ``--inference.upstream-api-key``, and is required."""
+    url, key = PROVIDERS[provider]
     if key is None:
         key = environ.get("REEF_UPSTREAM_API_KEY", "").strip()
         for name, value in (overrides or {}).items():
@@ -837,9 +828,10 @@ def _model_overrides(
                 key = value.strip()
         if not key:
             raise DeployConfigError(
-                f"--model {spec}: set REEF_UPSTREAM_API_KEY to the {provider} key or pass --inference.upstream-api-key"
+                f"--provider {provider}: set REEF_UPSTREAM_API_KEY to the {provider} key or pass "
+                "--inference.upstream-api-key"
             )
-    return {"inference.upstream-url": url, "inference.upstream-model": model, "inference.upstream-api-key": key}
+    return {"inference.upstream-url": url, "inference.upstream-api-key": key}
 
 
 def _resolve_config(config: str | None) -> str | None:
@@ -866,13 +858,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     args, extras = parser.parse_known_args(argv)
     try:
         overrides = _parse_overrides(extras)
-        if args.model:
-            # An explicit --key beats what the provider prefix fills in.
-            model_defaults = _model_overrides(args.model, os.environ, overrides)
+        if args.model is not None:
+            raise DeployConfigError(
+                "reef serve --model was removed: each scenario names its model. Start Reef with "
+                "--provider or -c <file>, and create each scenario with its model (reef scenario mount --model, or "
+                "the model of POST /reef/scenarios)"
+            )
+        if args.provider:
+            # An explicit --key beats what the provider fills in.
+            provider_defaults = provider_overrides(args.provider, os.environ, overrides)
             for key, value in overrides.items():
-                model_defaults.pop(key, None)
-                model_defaults[key] = value
-            overrides = model_defaults
+                provider_defaults.pop(key, None)
+                provider_defaults[key] = value
+            overrides = provider_defaults
         config_path = _resolve_config(args.config)
         if args.service is not None and not args.print_config:
             exit_code = run_one_service(config_path, overrides, args.service)

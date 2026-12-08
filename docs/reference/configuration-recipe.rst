@@ -78,11 +78,10 @@ The model
   hosts and the training host see. Slime trains it in the scenario's own save root
   (`Slime options <configuration-training.rst>`__), and Tinker trains a LoRA of it. Spindle trains only the model of
   its ``training.options.base``.
-- A scenario without a ``model`` serves the deployment's model, ``inference.upstream-model`` or
-  ``inference.model-path``. A provider deployment without ``inference.upstream-model``, and a local engine, Slime or
-  Tinker deployment without ``inference.model-path``, refuse such a scenario.
-- A record-only deployment on a local engine without ``inference.model-path`` starts its engine with the model of
-  the first scenario that serves. The engine serves one model: a scenario of another model fails to start.
+- Reef refuses a scenario without a ``model``, except on Spindle: there it trains the repository of
+  ``training.options.base``.
+- A record-only deployment on a local engine starts its engine with the model of the first scenario that serves.
+  The engine serves one model: a scenario of another model fails to start.
 - A scenario's model is set when it is created: a recipe file with another model fails on an existing scenario
   (409). Mounting another recipe keeps the scenario's model, so its artifacts stay of one model.
 - ``reef scenario mount --model`` names the model in place of the file's.

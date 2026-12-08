@@ -102,13 +102,10 @@ INFERENCE_COMMANDS = {
 }
 
 
-def prepare_inference(config: dict[str, Any], settings: ServiceSettings) -> dict[str, Any] | None:
-    """Resolve launch choices once, before model downloads or process creation.
-
-    With ``inference.model-path``, return the engine process, which the deployment starts with that model before the
-    Reef server. Without it, write the ``local_engine`` runtime section (``reef.inference.local_engine``) and return
-    None: the inference worker starts the engine with the model of the first scenario that serves (RFC #1972).
-    """
+def prepare_inference(config: dict[str, Any], settings: ServiceSettings) -> None:
+    """Write the ``local_engine`` runtime section (``reef.inference.local_engine``) for ``inference.backend``: the
+    inference worker starts the engine with the model of the first scenario that serves (RFC #1972). Resolve the
+    launch choices once, before any process starts."""
     if settings.inference_profiles:
         raise DeployConfigError(
             "standalone inference launches one engine; inference.profiles shapes the engine groups of a training "
@@ -126,55 +123,27 @@ def prepare_inference(config: dict[str, Any], settings: ServiceSettings) -> dict
         raise DeployConfigError(
             "standalone inference launches one engine; inference.num-gpus must equal inference.tensor-parallel-size"
         )
-    if settings.upstream_url or settings.upstream_model or settings.upstream_api != "openai":
+    if settings.upstream_url or settings.upstream_api != "openai":
         raise DeployConfigError("a local inference engine cannot be combined with upstream provider selection")
     reserved = {token[2:] for token in definition.command if token.startswith("--")}
     extra_args = native_arguments(settings.inference_options, reserved=reserved | set(definition.reserved_options))
-    python = os.environ.get("REEF_PYTHON", sys.executable)
     port = free_loopback_port(settings.port)
-    endpoint = f"http://127.0.0.1:{port}"
-    if settings.model_path:
-        model_fields = {"model_path": "${reef.model_path}", "served_model_name": settings.model_path}
-    else:
-        # The runtime fills both fields with the model of the first scenario that serves.
-        model_fields = {"model_path": "{model_path}", "served_model_name": "{served_model_name}"}
     bindings = {
-        "python": python,
+        "python": os.environ.get("REEF_PYTHON", sys.executable),
         "host": "127.0.0.1",
         "port": str(port),
         "tensor_parallel_size": str(parallel_size),
-        **model_fields,
+        # The runtime fills both fields with the model of the first scenario that serves.
+        "model_path": "{model_path}",
+        "served_model_name": "{served_model_name}",
     }
-    command = [*(token.format_map(bindings) for token in definition.command), *extra_args]
-    ready_timeout = config.get("ready_timeout", 3600)
-    if not settings.model_path:
-        reef_section = config["reef"]
-        for name in ("inference_backend", "tensor_parallel_size", "inference_num_gpus", "inference_options"):
-            reef_section.pop(name, None)
-        reef_section["runtime"] = {
-            "type": "local_engine",
-            "command": command,
-            "base_url": endpoint,
-            "health_path": definition.health_path,
-            "ready_timeout_s": ready_timeout,
-            "timeout_s": settings.inference_timeout_s,
-        }
-        return None
-    config["reef"].update(
-        inference_backend=backend,
-        tensor_parallel_size=parallel_size,
-        inference_num_gpus=num_gpus,
-        upstream_url=endpoint,
-        upstream_model=settings.model_path,
-        upstream_api_key=None,
-    )
-    return {
-        "name": backend,
-        "executor": "uni",
-        "endpoint": endpoint,
-        "command": command,
-        "ready": http_readiness_command(python, endpoint + definition.health_path),
-        "ready_timeout": ready_timeout,
+    config["reef"]["runtime"] = {
+        "type": "local_engine",
+        "command": [*(token.format_map(bindings) for token in definition.command), *extra_args],
+        "base_url": f"http://127.0.0.1:{port}",
+        "health_path": definition.health_path,
+        "ready_timeout_s": config.get("ready_timeout", 3600),
+        "timeout_s": settings.inference_timeout_s,
     }
 
 
@@ -278,7 +247,6 @@ def local_inference_component(config: dict[str, Any], settings: ServiceSettings)
 #: The public fields command-line startup reads from the environment.
 _ENVIRONMENT_FIELDS = {
     ("inference", "upstream-url"): "REEF_UPSTREAM_URL",
-    ("inference", "upstream-model"): "REEF_UPSTREAM_MODEL",
     ("inference", "upstream-api-key"): "REEF_UPSTREAM_API_KEY",
     ("reef", "token"): "REEF_TOKEN",
 }
@@ -327,17 +295,14 @@ def assemble_provider_processes(config: dict[str, Any]) -> None:
             raise DeployConfigError("invalid reef.host or reef.port")
         config["processes"] = [reef_server_process(config, settings)]
         return
-    local_inference = None
-    if settings.model_path or settings.inference_backend is not None:
+    if settings.inference_backend is not None:
         # Validate the public bind and timeout before checking GPU dependencies.
         if not 1 <= settings.port <= 65535 or settings.inference_timeout_s <= 0:
             raise DeployConfigError("local inference requires a valid --reef.port and positive --inference.timeout-s")
-        local_inference = prepare_inference(config, settings)
-        if local_inference is None:
-            config["processes"] = [reef_server_process(config, service_config_from_mapping(config))]
-            return
-        settings = service_config_from_mapping(config)
-    elif (
+        prepare_inference(config, settings)
+        config["processes"] = [reef_server_process(config, service_config_from_mapping(config))]
+        return
+    if (
         settings.tensor_parallel_size is not None
         or settings.inference_num_gpus is not None
         or settings.inference_options
@@ -348,10 +313,11 @@ def assemble_provider_processes(config: dict[str, Any]) -> None:
         )
     if not settings.upstream_url:
         raise DeployConfigError(
-            "provider startup requires --inference.upstream-url (or REEF_UPSTREAM_URL); each scenario names its model, "
-            "or --inference.upstream-model names the model of a scenario that names none.\n"
-            "  Example: reef serve --inference.upstream-url http://localhost:8000 --inference.upstream-model my-model\n"
-            "  Or start local inference: reef serve --inference.model-path Qwen/Qwen2.5-1.5B-Instruct\n"
+            "provider startup requires --inference.upstream-url (or REEF_UPSTREAM_URL); each scenario names its "
+            "model.\n"
+            "  Example: reef serve --inference.upstream-url http://localhost:8000\n"
+            "  Or a known provider: reef serve --provider openai\n"
+            "  Or start local inference: reef serve --inference.backend sglang\n"
             "  Alternatively pass -c <file>"
         )
     try:
@@ -372,9 +338,6 @@ def assemble_provider_processes(config: dict[str, Any]) -> None:
     if settings.inference_timeout_s <= 0:
         raise DeployConfigError("--inference.timeout-s must be positive")
     config["processes"] = [reef_server_process(config, settings)]
-    if local_inference is not None:
-        config["processes"][0]["depends_on"] = [local_inference["name"]]
-        config["processes"].insert(0, local_inference)
 
 
 def local_server_url(settings: ServiceSettings) -> str:
@@ -440,7 +403,7 @@ def resolve_hf_snapshot(repo_id: str) -> str:
     if "/" not in value or value.startswith(("/", "~")):
         raise DeployConfigError(
             f"model path is not a local directory and not a valid HF repo ID: {repo_id}\n"
-            f"  set reef.model_path to a local path or an HF repo ID like 'Qwen/Qwen2.5-1.5B-Instruct'"
+            "  name a local path or an HF repo ID like 'Qwen/Qwen2.5-1.5B-Instruct'"
         )
     try:
         from reef.artifact.sources import download_huggingface_snapshot, parse_huggingface_source
@@ -456,16 +419,15 @@ def resolve_hf_snapshot(repo_id: str) -> str:
 def resolve_model_paths(config: dict[str, Any]) -> None:
     """Download HF repo IDs for model paths and replace them with local snapshot paths.
 
-    Handles ``reef.model_path``, ``reef.teacher_model_path`` and ``training.megatron_checkpoint_path``.
+    Handles ``reef.teacher_model_path`` and ``training.megatron_checkpoint_path``. Each scenario's model downloads
+    where it loads.
     """
     reef_section = config.get("reef")
-    if isinstance(reef_section, dict):
-        for name in ("model_path", "teacher_model_path"):
-            if isinstance(reef_section.get(name), str):
-                resolved = resolve_hf_snapshot(reef_section[name])
-                if resolved != reef_section[name]:
-                    log_status(f"downloaded HF model {reef_section[name]} -> {resolved}")
-                    reef_section[name] = resolved
+    if isinstance(reef_section, dict) and isinstance(reef_section.get("teacher_model_path"), str):
+        resolved = resolve_hf_snapshot(reef_section["teacher_model_path"])
+        if resolved != reef_section["teacher_model_path"]:
+            log_status(f"downloaded HF model {reef_section['teacher_model_path']} -> {resolved}")
+            reef_section["teacher_model_path"] = resolved
     training_section = config.get("training")
     if isinstance(training_section, dict) and isinstance(training_section.get("megatron_checkpoint_path"), str):
         resolved = resolve_hf_snapshot(training_section["megatron_checkpoint_path"])

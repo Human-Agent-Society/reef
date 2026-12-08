@@ -53,19 +53,21 @@ def parsed(tmp_path, monkeypatch):
     )
 
     def use(**parsed_values: object) -> None:
-        values.update({"megatron_lora_rank": 0, "hf_checkpoint": MODEL, **parsed_values})
+        # The deployment names no model, so Slime parses no --hf-checkpoint.
+        values.update({"megatron_lora_rank": 0, "hf_checkpoint": None, **parsed_values})
 
     return use
 
 
 def roots(tmp_path: Path, facts: SlimeFacts) -> list[ScenarioRoot]:
-    """A root of the facts' default start, one of its inputs with another model, one of other inputs, and one of an
-    imported item."""
+    """A root of the facts' start of ``MODEL``, one of its inputs with another model, one of other inputs, and one of
+    an imported item."""
     artifact = Artifact.local(tmp_path)
+    inputs = facts.model_start(MODEL).inputs
     return [
-        ScenarioRoot(artifact, RootSource("default", inputs=facts.default_start_inputs)),
-        ScenarioRoot(artifact, RootSource("default", inputs={**facts.default_start_inputs, "model": "/models/other"})),
-        ScenarioRoot(artifact, RootSource("default", inputs={**facts.default_start_inputs, "other": "input"})),
+        ScenarioRoot(artifact, RootSource("default", inputs=inputs)),
+        ScenarioRoot(artifact, RootSource("default", inputs={**inputs, "model": "/models/other"})),
+        ScenarioRoot(artifact, RootSource("default", inputs={**inputs, "other": "input"})),
         ScenarioRoot(artifact, RootSource("item", item="upload-1", uri="file:///upload/", version="")),
     ]
 
@@ -106,9 +108,12 @@ def test_the_facts_of_a_config_answer_as_the_component_of_the_same_config(
             component.shares_scenarios,
             component.concurrent_jobs,
         )
-        default = facts.default_start()
-        assert dict(default.files) == {BASE_FILE: BaseRoot(facts.default_start_inputs).to_text()}
-        assert default.inputs == facts.default_start_inputs
+        # The deployment names no model, so each scenario starts from a base root of the model that it names.
+        with pytest.raises(ValueError, match="names no model"):
+            facts.default_start()
+        start = facts.model_start(MODEL)
+        assert dict(start.files) == {BASE_FILE: BaseRoot(start.inputs).to_text()}
+        assert start.inputs == {**facts.default_start_inputs, "model": MODEL}
         for kind in ("trajectory", "task"):
             assert facts.parameters_schema(kind) == component.parameters_schema(kind)
         answers = [
@@ -118,15 +123,14 @@ def test_the_facts_of_a_config_answer_as_the_component_of_the_same_config(
         # Each scenario trains its own model, so only the inputs other than the model must be the configured ones.
         assert [mine is None for mine, _ in answers] == [True, True, False, False]
         assert all(mine == theirs for mine, theirs in answers)
-        # The deployment's model starts from the startup weights; another model from startup weights of its own,
-        # which name the model, in a save root of each scenario that trains it.
-        default_root, other_root = roots(tmp_path, facts)[:2]
-        assert component.root_start(default_root) == component.base_start
-        start = Path(component.root_start(other_root))
-        assert start != Path(component.base_start) and start.parent == Path(component.base_start).parent
-        assert json.loads((start / MODEL_FILE).read_text()) == {"model": "/models/other"}
-        job = TrainingJob("job-1", "slime", str(start), job_data_ref(JobData("data-1", ())), scenario="math")
-        assert component.model_of(job) == "/models/other" and component.is_base_start(start)
+        # Each model starts from startup weights of its own, which name the model, in a save root of each scenario
+        # that trains it.
+        model_root, other_root = roots(tmp_path, facts)[:2]
+        model_start, other_start = Path(component.root_start(model_root)), Path(component.root_start(other_root))
+        assert model_start != other_start and model_start.parent == other_start.parent
+        assert json.loads((other_start / MODEL_FILE).read_text()) == {"model": "/models/other"}
+        job = TrainingJob("job-1", "slime", str(other_start), job_data_ref(JobData("data-1", ())), scenario="math")
+        assert component.model_of(job) == "/models/other" and component.is_base_start(other_start)
     finally:
         component.close()
 
@@ -209,12 +213,11 @@ def test_the_facts_need_no_training_framework() -> None:
         "sys.modules.update(dict.fromkeys(('ray', 'torch', 'slime', 'sglang', 'megatron', 'tinker'))); "
         "from reef.core.weight_layout import ArtifactFormat; "
         "from reef.train.component import training_backend_facts; "
-        "options = {'hf-checkpoint': '${reef.model_path}', 'megatron-lora-rank': 8}; "
-        "settings = {'model_path': '/models/demo', 'training_backend_options': options}; "
+        "settings = {'model_path': None, 'training_backend_options': {'megatron-lora-rank': 8}}; "
         "config = {'type': 'reef.train.slime_backend.launch:component_factory', 'settings': settings}; "
-        "facts = training_backend_facts(config, model_path='/models/demo', environ={}); "
+        "facts = training_backend_facts(config, model_path='', environ={}); "
         "assert facts.artifact_format.adapter_rank == 8, facts; "
-        "assert facts.default_start_inputs['model'] == '/models/demo', facts; "
+        "assert facts.model_start('org/coder').inputs['model'] == 'org/coder', facts; "
         "assert facts.parameters_schema('trajectory')"
     )
     subprocess.run([sys.executable, "-c", code], check=True, text=True, capture_output=True)

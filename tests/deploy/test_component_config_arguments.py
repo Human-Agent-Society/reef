@@ -232,10 +232,7 @@ def test_launch_rejects_invalid_extension_before_model_download(extension, tmp_p
     path.write_text(
         yaml.safe_dump(
             {
-                "inference": {
-                    "model-path": "/models/demo",
-                    "runtime": {"type": "reef_config_extension:Runtime"},
-                },
+                "inference": {"runtime": {"type": "reef_config_extension:Runtime"}},
             }
         )
     )

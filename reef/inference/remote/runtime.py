@@ -262,9 +262,8 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
     the input that every group starts with, on ``num_gpus`` GPUs, with the group's model (``with_model``).
     ``layout`` is the weight layout of the snapshots: a group runs a ``FullWeightServingRuntime`` for ``full``,
     and an ``AdapterServingRuntime`` of ``adapter_capacity`` adapters for ``adapter``. ``model_path`` is the
-    deployment's model, which a scenario that names none uses: its engines load ``engine_model_path``, the path of
-    that model on the components' hosts. Any other model is loaded and tokenized as it is named, so it is a Hugging
-    Face repository or a path that both hosts see. ``control_token`` and ``inference_token`` are the components'
+    deployment's model, or empty (``ServiceSettings.model_path``). Each group loads and tokenizes its model as it is
+    named, so it is a Hugging Face repository or a path that both hosts see. ``control_token`` and ``inference_token`` are the components'
     tokens. ``handler_factory`` builds the request handler of a group's URL with the group's model,
     ``inference_timeout_s`` and ``handler_config``, and ``weights`` gives each group the snapshots' weight files.
     ``inference_handler`` is the handler of the deployment's model at the first component's default group, which
@@ -293,7 +292,6 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         handler_factory: type[InferenceHandler],
         handler_config: Mapping[str, Any],
         model_path: str,
-        engine_model_path: str,
         inference_timeout_s: float,
         weights: ArtifactWeights | None,
     ) -> None:
@@ -313,7 +311,6 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         self.handler_factory = handler_factory
         self.handler_config = dict(handler_config)
         self._model_path = model_path
-        self.engine_model_path = engine_model_path
         self._inference_timeout_s = inference_timeout_s
         self.weights = weights
         self.placements: dict[str, int] = {}
@@ -394,9 +391,7 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
             # The settings of one group name only the group's component.
             replace(self.remote, components=(component,)),
             engine=self.engine,
-            engine_config=with_model(
-                self.engine_config, self.engine_model_path if model == self.model_path else model
-            ),
+            engine_config=with_model(self.engine_config, model),
             num_gpus=self.num_gpus,
             control_token=self.control_token,
             request_pinning=True,
@@ -509,7 +504,7 @@ class RemoteServingRuntimeFactory(RuntimeFactory):
         try:
             engine_config = serving_engine_config(
                 engine,
-                model_path=remote.model_path or model_path,
+                model_path=model_path,
                 num_gpus=config["num_gpus"],
                 tensor_parallel_size=config["tensor_parallel_size"],
                 options=config["options"],
@@ -536,7 +531,6 @@ class RemoteServingRuntimeFactory(RuntimeFactory):
             handler_factory=handler_factory,
             handler_config=config["inference_handler_config"],
             model_path=model_path,
-            engine_model_path=remote.model_path or model_path,
             inference_timeout_s=config["inference_timeout_s"],
             weights=weights,
         )

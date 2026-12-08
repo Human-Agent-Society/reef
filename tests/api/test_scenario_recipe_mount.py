@@ -83,7 +83,7 @@ def deployment(
 ) -> ServiceSettings:
     """The settings of a deployment that trains weights on the CPU training ``backend``, whose stores are under
     ``tmp_path``."""
-    raw = {"inference": {"model-path": "/models/test"}, "training": {"backend": backend}}
+    raw = {"training": {"backend": backend}}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     return replace(
         service_config_from_mapping(config),

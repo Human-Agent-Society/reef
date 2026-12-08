@@ -74,6 +74,8 @@ class LocalDeployment(InProcessTrainingDeployment):
 
     component_type = "tests.support.training_deployment:component_factory"
     default_serving = "trainer"
+    # Each scenario names the model that it trains.
+    trains_scenario_models = True
 
     def trainer_serving_config(self, settings):
         return {"type": LocalServingFactory.kind}

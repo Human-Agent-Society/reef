@@ -18,7 +18,6 @@ request:
    inference:
      upstream-url: https://api.openai.com
      upstream-api-key: ${REEF_UPSTREAM_API_KEY:?}
-     upstream-model: gpt-4o-mini
 
 Set the token and your provider key, and start Reef:
 
@@ -31,9 +30,9 @@ A file reads an environment variable only through ``${VAR}``. So with a file tha
 ``reef.tokens``, a Reef on ``127.0.0.1`` takes requests without a token, even when ``REEF_TOKEN`` is set. Without a
 file, Reef reads ``REEF_TOKEN`` (`How Reef reads values`_).
 
-Without a file, ``reef serve --model openai/gpt-4o-mini`` starts an equivalent server
-(`Quickstart <../getting-started/quickstart.rst>`__). It serves ``gpt-4o-mini``, and takes its token from
-``REEF_TOKEN`` when that variable is set.
+Without a file, ``reef serve --provider openai`` starts an equivalent server
+(`Quickstart <../getting-started/quickstart.rst>`__). It takes its token from ``REEF_TOKEN`` when that variable is
+set.
 
 For local inference, remove the upstream keys and set ``inference.backend`` (``sglang`` or ``vllm``). The engine
 starts when the first scenario serves, with that scenario's model, and serves only that model: a scenario of another
@@ -44,11 +43,12 @@ Reef reads the file once, at startup. To change it, stop Reef, edit the file and
 The deployment file holds no recipe. Each scenario mounts its recipe from a separate recipe file, while Reef runs
 (`The recipe file <configuration-recipe.rst>`__).
 
-The deployment's model is the model of each scenario that names none. A scenario names its own model in its recipe
-file (`The model <configuration-recipe.rst#the-model>`__). A provider deployment can leave out
-``inference.upstream-model``, and a local engine, Slime or Tinker deployment ``inference.model-path``: each scenario
-must then name its model, and Reef refuses a scenario that names none. A Spindle deployment's model is the repository of its
-``training.options.base``.
+The deployment file names no model. Each scenario names its model: its recipe file's ``model``, ``reef scenario mount
+--model``, or the ``model`` of ``POST /reef/scenarios`` (`The model <configuration-recipe.rst#the-model>`__). Reef
+refuses a scenario that names none. A Spindle deployment is the one exception: it trains the repository of its
+``training.options.base``, which is the model of a scenario that names none. ``inference.model-path``,
+``inference.upstream-model`` and ``inference.remote.model-path`` were removed, and a file that sets one fails to load
+with a message that says where the model goes.
 
 The sections
 ------------
@@ -63,7 +63,7 @@ A deployment file can have these sections:
    * - ``reef``
      - The server: its address, its tokens and the scenario limits.
    * - ``inference``
-     - The serving engine or the upstream provider, the serving runtime, and the model of a scenario that names none.
+     - The serving engine or the upstream provider, and the serving runtime.
    * - ``teacher``
      - The teacher engine of a distillation recipe.
    * - ``training``
@@ -140,15 +140,15 @@ Reef takes each value from the first source that sets it:
 #. the default.
 
 The environment fallbacks apply only when Reef starts without a file (no ``-c``). Then Reef reads
-``REEF_UPSTREAM_URL``, ``REEF_UPSTREAM_MODEL``, ``REEF_UPSTREAM_API_KEY`` and ``REEF_TOKEN``. With a file, name each
+``REEF_UPSTREAM_URL``, ``REEF_UPSTREAM_API_KEY`` and ``REEF_TOKEN``. With a file, name each
 variable in the file with ``${VAR}``.
 
-One flag is the exception: ``--model openai/<model>`` always reads ``REEF_UPSTREAM_API_KEY``, also with a file. It
+One flag is the exception: ``--provider openai`` always reads ``REEF_UPSTREAM_API_KEY``, also with a file. It
 fails when the variable is empty, unless ``--inference.upstream-api-key`` gives the key.
 
 Rules for values:
 
-- A flag uses the path of a deployment key, such as ``--inference.model-path``. Flags take deployment keys only: set
+- A flag uses the path of a deployment key, such as ``--inference.backend``. Flags take deployment keys only: set
   recipe keys in the recipe file.
 - In YAML, ``${VAR}`` expands to an environment variable or an empty string. Use ``${VAR:?}`` to require a value.
 - Use ``${dotted.path}`` for an explicit file or flag value. References to defaults remain literal.

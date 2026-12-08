@@ -15,7 +15,7 @@ Keys accept hyphens or underscores unless stated otherwise.
 Deployment file
 ---------------
 
-The settings of the deployment file, such as ``serve.yaml``, which ``reef serve`` reads once at startup. A ``reef serve`` flag uses the same path, such as ``--inference.model-path``. See `The deployment file <configuration.rst>`__ for the sections and the value syntax.
+The settings of the deployment file, such as ``serve.yaml``, which ``reef serve`` reads once at startup. A ``reef serve`` flag uses the same path, such as ``--inference.backend``. See `The deployment file <configuration.rst>`__ for the sections and the value syntax.
 
 Server
 ~~~~~~
@@ -235,9 +235,6 @@ Request providers and engines that serve trained weights.
    ``inference.url`` : string : unset
        Reserved. Startup refuses a value, because Reef starts or names its engines itself.
 
-   ``inference.model-path`` : string : unset
-       Local model directory or Hugging Face repository ID: the model of a scenario that names none. Unset with Slime, each scenario names its model (the recipe file's model).
-
    ``inference.backend`` : string : unset
        Managed inference engine: sglang (default), vllm, or none. none trains without an inference engine.
 
@@ -273,9 +270,6 @@ Request providers and engines that serve trained weights.
 
    ``inference.upstream-api-key`` : string : unset
        Upstream provider credential.
-
-   ``inference.upstream-model`` : string : unset
-       Model name requested from the upstream provider for a scenario that names no model. Unset, each scenario names its model (the recipe file's model).
 
    ``inference.upstream-api`` : string : openai
        Provider API dialect: openai (Chat Completions), responses (OpenAI Responses) or anthropic (Anthropic Messages).
@@ -316,9 +310,6 @@ Request providers and engines that serve trained weights.
 
    ``inference.remote.startup-timeout-s`` : number : 3600
        Deadline of one engine start on the component, in seconds, including the model download.
-
-   ``inference.remote.model-path`` : string : unset
-       Model that the component loads: a Hugging Face repository ID or a path on the component's host. Unset takes inference.model-path as written.
 
    ``inference.remote.shared-filesystem`` : boolean : false
        Whether the components see the control plane's files at the same paths. A full-weight load then sends the path instead of uploading the files; each component must run with --shared-filesystem. reef serve sets it for the component that it starts on its own host.
@@ -364,7 +355,7 @@ Request providers and engines that serve trained weights.
    ``inference.runtime.parameterization`` : string : lora
        lora: each snapshot is a LoRA's manifest; full: Spindle's full-parameter snapshots.
 
-**inference.runtime.** With ``inference.runtime.type: local_engine``, which ``reef serve`` writes for ``inference.backend`` without ``inference.model-path``.
+**inference.runtime.** With ``inference.runtime.type: local_engine``, which ``reef serve`` writes for ``inference.backend`` on a deployment that trains no weights.
 
 .. container:: config
 

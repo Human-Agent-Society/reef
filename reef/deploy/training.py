@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from typing import Any
 
 from reef.api.assembly.serving import ENGINES, NONE, prepare_engine_serving, serving_mode
-from reef.config.loading import DeployConfigError, config_value
+from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.config.training import training_deployment_for
@@ -82,20 +82,15 @@ def assemble_training_processes(config: dict[str, Any]) -> None:
         validate_no_inference(settings)
     if settings.teacher_model_path and not backend.supports_teacher_engine:
         raise DeployConfigError("selected training backend does not support a teacher engine")
-    model = config_value(config, "reef", "model_path")
     configured = backend.configured_model(asdict(settings))
     if configured is not None:
-        if isinstance(model, str) and model and model != configured:
-            raise DeployConfigError(
-                f"inference.model-path {model!r} is not the model {configured!r} that training.options name: "
-                "leave inference.model-path unset"
-            )
-        # The training options name the deployment's model.
-        config["reef"]["model_path"] = model = configured
+        # The training options name the deployment's one model.
+        config["reef"]["model_path"] = configured
         settings = service_config_from_mapping(config)
-    if (not isinstance(model, str) or not model) and not backend.trains_scenario_models:
+    elif not backend.trains_scenario_models:
         raise DeployConfigError(
-            "this training backend trains the model of the deployment only: set --inference.model-path"
+            "this training backend trains one model, but its training.options name none: each scenario names its "
+            "model only on a backend that trains each scenario's model"
         )
     if not settings.host.strip() or not 1 <= settings.port <= 65535:
         raise DeployConfigError("weight training requires a non-empty --reef.host and valid --reef.port")
@@ -103,12 +98,7 @@ def assemble_training_processes(config: dict[str, Any]) -> None:
         raise DeployConfigError("training.ready-timeout and inference.timeout-s must be positive")
     if settings.train_timeout_s is not None and settings.train_timeout_s <= 0:
         raise DeployConfigError("training.timeout-s must be positive")
-    if (
-        settings.upstream_url
-        or settings.upstream_model
-        or settings.upstream_api_key
-        or settings.upstream_api != "openai"
-    ):
+    if settings.upstream_url or settings.upstream_api_key or settings.upstream_api != "openai":
         raise DeployConfigError(
             "automatic weight training requires managed inference; remove upstream provider settings"
         )
@@ -125,11 +115,8 @@ def assemble_training_processes(config: dict[str, Any]) -> None:
         if not settings.inference_remote:
             component = local_inference_component(config, settings)
             settings = service_config_from_mapping(config)
-        # Every later reader gets the validated section, with underscore keys and defaults filled in. The
-        # component loads the model as the file names it: a later download replaces reef.model_path on this host.
+        # Every later reader gets the validated section, with underscore keys and defaults filled in.
         remote = RemoteInferenceSettings.from_mapping(settings.inference_remote)
-        if remote.model_path is None:
-            remote = replace(remote, model_path=settings.model_path)
         config["reef"]["inference_remote"] = remote.to_dict()
         settings = service_config_from_mapping(config)
         # The Reef server starts the engines before it serves its first request.

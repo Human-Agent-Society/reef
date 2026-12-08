@@ -20,7 +20,7 @@ import sys
 from collections.abc import Mapping
 from typing import Any
 
-from reef.core.config import config_value, interpolate_config
+from reef.core.config import interpolate_config
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.execution.executor.arguments import MANAGED_ENGINE_OPTIONS, native_arguments, normalize_native_options
 from reef.execution.executor.config import role_executor_settings, select_executor
@@ -212,7 +212,6 @@ class SlimeDeployment(TrainingDeployment):
     component_type = "reef.train.slime_backend.launch:component_factory"
 
     def prepare(self, config: dict[str, Any], settings: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
-        model = config_value(config, "reef", "model_path")
         require_ray_roles(config, "training", backend="Slime")
         options = normalize_native_options(settings["training_backend_options"])
         native_arguments(options)
@@ -227,22 +226,11 @@ class SlimeDeployment(TrainingDeployment):
                 "training.options.use-rollout-routing-replay needs each rollout's routed experts, "
                 "which Reef's served samples do not record"
             )
-        checkpoint = options.get("hf-checkpoint")
-        if model is None:
+        if "hf-checkpoint" in options:
             # Each scenario names the model that it trains; each job's driver gets it (--hf-checkpoint).
-            if checkpoint is not None:
-                raise DeployConfigError(
-                    "training.options.hf-checkpoint names a model, but inference.model-path names none: name each "
-                    "scenario's model in its recipe file, or set inference.model-path to the same model"
-                )
-        elif checkpoint is not None and (
-            not isinstance(checkpoint, str)
-            or os.path.expanduser(interpolate_config(config, checkpoint).strip()) != model
-        ):
-            raise DeployConfigError("training.options.hf-checkpoint must match inference.model-path")
-        else:
-            # Resolve/download the model once; Slime and the serving engines read that same path.
-            options["hf-checkpoint"] = "${reef.model_path}"
+            raise DeployConfigError(
+                "training.options.hf-checkpoint names a model: name each scenario's model in its recipe file instead"
+            )
         config["reef"].update(training_backend_options=options)
         # The Reef server parses Slime's arguments, with Megatron's parser, before it serves its first request.
         config["ready_timeout"] = max(int(config.get("ready_timeout", 30)), int(settings["training_ready_timeout"]))

@@ -375,8 +375,9 @@ def test_a_spindle_deployment_takes_its_model_from_its_base(tmp_path, monkeypatc
     raw = {"training": {"backend": "spindle_full", "options": options}}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert config["reef"]["model_path"] == MODEL
-    with pytest.raises(DeployConfigError, match=f"is not the model '{MODEL}' that training.options name"):
-        resolve_deployment_config({**raw, "inference": {"model-path": "other/model"}}, None, tmp_path / "other.yaml")
+    # The base is the deployment's one model: the deployment file names none.
+    with pytest.raises(DeployConfigError, match=r"inference\.model-path was removed"):
+        resolve_deployment_config({**raw, "inference": {"model-path": MODEL}}, None, tmp_path / "other.yaml")
 
 
 @pytest.mark.unit

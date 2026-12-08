@@ -163,7 +163,7 @@ DEPLOYMENT_FILE_SECTIONS = (
                 "inference.runtime",
                 LocalEngineSettings,
                 "With ``inference.runtime.type: local_engine``, which ``reef serve`` writes for ``inference.backend`` "
-                "without ``inference.model-path``.",
+                "on a deployment that trains no weights.",
             ),
         ),
     ),
@@ -285,7 +285,7 @@ PARTS = (
     Part(
         "Deployment file",
         "The settings of the deployment file, such as ``serve.yaml``, which ``reef serve`` reads once at startup. "
-        "A ``reef serve`` flag uses the same path, such as ``--inference.model-path``. See `The deployment file "
+        "A ``reef serve`` flag uses the same path, such as ``--inference.backend``. See `The deployment file "
         "<configuration.rst>`__ for the sections and the value syntax.",
         DEPLOYMENT_FILE_SECTIONS,
     ),

@@ -36,15 +36,13 @@ deployment file <configuration.rst>`__). Press Ctrl-C to stop it.
    * - ``-c FILE``, ``--config FILE``
      - Reads the deployment file ``FILE``. Without it, Reef starts from flags and environment variables only.
    * - ``--<section>.<key> VALUE``
-     - Overrides one deployment key, such as ``--inference.model-path`` or ``--reef.port``. Flags take deployment
+     - Overrides one deployment key, such as ``--inference.backend`` or ``--reef.port``. Flags take deployment
        keys only (`How Reef reads values <configuration.rst#how-reef-reads-values>`__).
-   * - ``--model ollama/MODEL``
-     - Uses ``MODEL`` on the local Ollama server.
-   * - ``--model openai/MODEL``
-     - Uses ``MODEL`` on OpenAI, with the key in ``REEF_UPSTREAM_API_KEY``.
-   * - ``--model MODEL``
-     - Sets the upstream model only. The upstream URL comes from the file or the environment. Explicit URL and key
-       flags take priority over ``--model``.
+   * - ``--provider ollama``
+     - Proxies to the local Ollama server.
+   * - ``--provider openai``
+     - Proxies to OpenAI, with the key in ``REEF_UPSTREAM_API_KEY``. Explicit URL and key flags take priority over
+       ``--provider``. Each scenario names its model when it is created.
    * - ``--service NAME``
      - Runs one service in this process: ``control``, ``inference``, ``training``, ``evaluation``, ``data`` or
        ``harness``. Without it, one process runs all of them (`Split the services

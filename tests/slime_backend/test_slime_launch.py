@@ -81,8 +81,9 @@ def test_slime_trains_and_the_inference_section_serves_its_checkpoints_on_an_inf
     assert "objectives" not in runtime
     assert "algorithm_options" not in runtime
     assert "loss-type" not in runtime["settings"]["training_backend_options"]
-    # Slime and the serving engines read the one resolved model path; Slime gets no serving settings.
-    assert runtime["settings"]["training_backend_options"]["hf-checkpoint"] == MODEL
+    # Slime gets no model (each job's driver gets its scenario's model) and no serving settings.
+    assert "hf-checkpoint" not in runtime["settings"]["training_backend_options"]
+    assert runtime["settings"]["model_path"] is None
     assert set(runtime["settings"]) == {
         "model_path",
         "training_backend_options",
@@ -105,7 +106,8 @@ def test_slime_trains_and_the_inference_section_serves_its_checkpoints_on_an_inf
         # Reef's serving shares no GPUs with training: colocation is Slime's own, for its rollout engines.
         ({}, {"colocate": True}, "unknown config fields: training.colocate"),
         ({"backend": "vllm", "num-gpus": 2, "tensor-parallel-size": 1}, {}, "vllm serves one engine"),
-        ({}, {"options": {"hf-checkpoint": "/models/other"}}, "must match"),
+        # Each scenario names its model in its recipe file.
+        ({}, {"options": {"hf-checkpoint": "/models/other"}}, "hf-checkpoint names a model"),
         # Each job's parameters carry the training hyperparameters (SLIME_JOB_OPTIONS).
         (
             {},

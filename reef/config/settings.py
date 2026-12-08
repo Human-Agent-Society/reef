@@ -119,14 +119,6 @@ class ServiceSettings:
         public_path=("inference", "url"),
         help="Reserved. Startup refuses a value, because Reef starts or names its engines itself.",
     )
-    model_path: str | None = config_option(
-        None,
-        public_path=("inference", "model_path"),
-        help=(
-            "Local model directory or Hugging Face repository ID: the model of a scenario that names none. Unset with"
-            " Slime, each scenario names its model (the recipe file's model)."
-        ),
-    )
     inference_backend: str | None = config_option(
         None,
         public_path=("inference", "backend"),
@@ -258,27 +250,13 @@ class ServiceSettings:
             public_path=("training", "options"),
         ),
     )
-    #: The OpenAI-compatible provider no-update recipes proxy to (no ``/v1``
-    #: suffix), its credential, and the model name to request from it. The
-    #: only place the upstream is named: the Reef server forwards to it, and
-    #: the training side derives the model binding it hands to methods and
-    #: evaluation rollouts from it. ``upstream_model`` is a provider model
-    #: name, unlike ``model_path``, which is local weights for training: the
-    #: model of a scenario that names none, or None when each scenario names
-    #: its own.
+    #: The OpenAI-compatible provider that no-update recipes proxy to (no ``/v1`` suffix) and its credential. The
+    #: Reef server forwards each request to it, under the model that the request's scenario names.
     upstream_url: str | None = config_option(
         None, public_path=("inference", "upstream_url"), help="Upstream provider base URL, without the /v1 suffix."
     )
     upstream_api_key: str | None = config_option(
         None, public_path=("inference", "upstream_api_key"), help="Upstream provider credential."
-    )
-    upstream_model: str | None = config_option(
-        None,
-        public_path=("inference", "upstream_model"),
-        help=(
-            "Model name requested from the upstream provider for a scenario that names no model. Unset, each scenario"
-            " names its model (the recipe file's model)."
-        ),
     )
     #: The provider's API dialect: ``openai`` (default), ``responses``, or ``anthropic``.
     upstream_api: str = config_option(
@@ -710,6 +688,10 @@ class ServiceSettings:
             path=("harness",),
         ),
     )
+    #: The one model of a training backend whose deployment fixes it (``TrainingDeployment.configured_model``, such as
+    #: the repository of Spindle's ``base``), which ``reef serve`` writes to ``reef.model_path``; None for every other
+    #: deployment, whose scenarios each name their model (RFC #1972). No deployment file sets it.
+    model_path: str | None = field(default=None)
     #: The deployment's ``inference.runtime`` section, the runtime of a deployment that trains no weights (``type``
     #: and the factory's own keys), or None; ``reef.inference.registry.RuntimeRegistry`` builds it.
     inference_runtime: Mapping[str, Any] | None = field(default=None, repr=False)

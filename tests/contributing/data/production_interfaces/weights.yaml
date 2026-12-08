@@ -11,7 +11,6 @@ training:
   options:
     lora-rank: 8
 inference:
-  model-path: Qwen/Qwen3-8B
   # The serving runtime: a RuntimeFactory class. The factory gets serving-config as its config.
   serving: tests.support.training_deployment:LocalServingFactory
   serving-config:

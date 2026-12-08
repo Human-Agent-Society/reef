@@ -1,6 +1,6 @@
 """A local inference engine that starts with the model of the first scenario that it serves (RFC #1972).
 
-A deployment that trains no weights and names ``inference.backend`` without ``inference.model-path`` runs one
+A deployment that trains no weights and names ``inference.backend`` runs one
 SGLang or vLLM server on this host. The deployment does not start it: the inference worker starts it when the first
 scenario's record-only snapshot serves, with that scenario's model, and stops it at shutdown. The engine serves one
 base model. A scenario of another model fails its startup with an error that names both models.
@@ -146,7 +146,7 @@ def stop_process(process: subprocess.Popen[bytes]) -> None:
 @dataclass(frozen=True)
 class LocalEngineSettings:
     """The ``inference.runtime`` section of a local engine (``type: local_engine``), which ``reef serve`` writes for
-    ``inference.backend`` without ``inference.model-path``.
+    ``inference.backend`` on a deployment that trains no weights.
 
     Values: ``command`` holds both ``MODEL_FIELDS``; ``base_url`` is non-empty; ``ready_timeout_s`` and
     ``timeout_s`` are positive. ``LocalEngineRuntimeFactory`` reads it.

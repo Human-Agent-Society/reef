@@ -18,4 +18,3 @@ sandbox:
 inference:
   upstream-url: https://api.openai.com
   upstream-api-key: ${REEF_UPSTREAM_API_KEY}
-  upstream-model: gpt-4o

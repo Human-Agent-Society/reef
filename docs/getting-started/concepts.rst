@@ -52,8 +52,8 @@ scenario does with its feedback. A few choices change per scenario through the H
    * - You want to set
      - Where
    * - The model of a scenario
-     - Recipe file: ``model`` (`The model <../reference/configuration-recipe.rst#the-model>`__). A scenario that names
-       none uses the deployment's model.
+     - Recipe file: ``model`` (`The model <../reference/configuration-recipe.rst#the-model>`__). Each scenario names
+       its model.
    * - The GPUs, the inference engine or the provider
      - Deployment file: ``inference`` (`Inference <../reference/configuration-inference.rst>`__)
    * - The training backend (Slime, Tinker or your own)

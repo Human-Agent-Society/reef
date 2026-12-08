@@ -16,7 +16,7 @@ follows ACE, [Agentic Context Engineering](https://arxiv.org/abs/2510.04618) (Zh
 From the repository root, start Reef with the deployment file:
 
 ```bash
-export REEF_UPSTREAM_URL=http://127.0.0.1:8000 REEF_UPSTREAM_MODEL=qwen3-8b
+export REEF_UPSTREAM_URL=http://127.0.0.1:8000 ACE_MODEL=qwen3-8b
 reef serve -c recipes/ace/examples/serve.yaml
 ```
 

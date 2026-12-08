@@ -369,7 +369,7 @@ def deployment_settings(tmp_path, inference):
 
 
 def test_a_weight_recipe_on_a_deployment_that_trains_no_weights_requires_a_training_backend(tmp_path) -> None:
-    settings = deployment_settings(tmp_path, {"model-path": "Qwen/Qwen3.5-27B"})
+    settings = deployment_settings(tmp_path, {"upstream-url": "http://127.0.0.1:30000"})
     recipe = DeploymentRecipes(settings, {}).load({"implementation": "recipes.sao.recipe:SAORecipe"})
     live = deployment_objects(settings, {}, runs_training=False)
 
@@ -379,23 +379,18 @@ def test_a_weight_recipe_on_a_deployment_that_trains_no_weights_requires_a_train
 
 def test_the_deployment_runtime_resolves_a_provider_by_its_section(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "test-minimax-key")
-    # A local proxy: the deployment's own endpoint and model.
+    # A local proxy: the deployment's own endpoint. It names no model: each scenario names its own.
     local = deployment_settings(
-        tmp_path,
-        {
-            "upstream-model": "Qwen/Qwen3.6-27B",
-            "runtime": {"type": "inference_proxy", "base_url": "http://127.0.0.1:30000", "timeout_s": 300},
-        },
+        tmp_path, {"runtime": {"type": "inference_proxy", "base_url": "http://127.0.0.1:30000", "timeout_s": 300}}
     )
     local_runtime = deployment_objects(local, {}, runs_training=False).runtime
     assert isinstance(local_runtime, InferenceProxyRuntime)
-    assert local_runtime.model_path == "Qwen/Qwen3.6-27B"
+    assert (local_runtime.base_url, local_runtime.model_path) == ("http://127.0.0.1:30000", "")
 
     # A hosted provider reads its key from the variable that api_key_env names.
     hosted = deployment_settings(
         tmp_path,
         {
-            "upstream-model": "MiniMax-M3",
             "runtime": {
                 "type": "inference_proxy",
                 "base_url": "https://api.minimax.io/anthropic",
@@ -406,7 +401,6 @@ def test_the_deployment_runtime_resolves_a_provider_by_its_section(monkeypatch, 
     )
     runtime = deployment_objects(hosted, {"ANTHROPIC_AUTH_TOKEN": "test-minimax-key"}, runs_training=False).runtime
     assert isinstance(runtime, InferenceProxyRuntime)
-    assert runtime.model_path == "MiniMax-M3"
     assert runtime.base_url == "https://api.minimax.io/anthropic"
     assert runtime.provider_key == "test-minimax-key"
 

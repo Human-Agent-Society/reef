@@ -2,7 +2,7 @@
 # (the seed path is relative to it):
 #   reef scenario mount ace recipes/ace/examples/recipe.yaml
 # The model that the scenario serves and its runs call.
-model: ${REEF_UPSTREAM_MODEL:?}
+model: ${ACE_MODEL:?}
 recipe:
   # The recipe class fixes the method, and keeps each valid playbook without running a task.
   implementation: recipes.ace.recipe:ACERecipe

@@ -342,7 +342,6 @@ To serve without the sampler's limits, serve the adapters on your own SGLang eng
 .. code:: yaml
 
    inference:
-     model-path: Qwen/Qwen3-8B
      backend: sglang
      num-gpus: 2
      max-loaded-adapters: 2        # one for each scenario, plus one for an update
@@ -352,7 +351,8 @@ To serve without the sampler's limits, serve the adapters on your own SGLang eng
        state-dir: /var/lib/reef/tinker
        lora-rank: 32
 
-Reef converts each checkpoint to a PEFT adapter. Use the same base model, tokenizer and chat template on both sides,
+Each scenario names its base model, such as ``Qwen/Qwen3-8B``, in its recipe file. Reef converts each checkpoint to
+a PEFT adapter. Use the same base model, tokenizer and chat template on both sides,
 and an SGLang that supports ``lm_head`` adapters. Spindle checkpoints cannot serve this way. Only tests with a stub
 engine cover this setup.
 
@@ -360,8 +360,8 @@ Train all parameters on Spindle
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 To train all parameters without your own GPUs, deploy a `Spindle <https://github.com/modal-projects/spindle>`__
-full-parameter engine on Modal for the exact base revision. The deployment's model is the repository of ``base``, so
-leave ``inference.model-path`` out:
+full-parameter engine on Modal for the exact base revision. The deployment's model is the repository of ``base``:
+a scenario that names no model trains it.
 
 .. code:: yaml
 

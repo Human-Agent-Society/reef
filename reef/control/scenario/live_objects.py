@@ -341,7 +341,7 @@ def default_start(recipe: Recipe, live: LiveObjects, model: str | None = None) -
     the input ``MODEL_INPUT``. A model that equals the deployment's starts as a scenario without one does. Raise
     ``ReefError`` for another model on a deployment whose training backend trains only its own model
     (``trains_scenario_models``) or whose runtime serves only its own model (``serves_scenario_models``), and for no
-    model on a deployment whose runtime names none, such as a provider proxy without ``inference.upstream-model``.
+    model on a deployment whose runtime names none, such as a provider proxy.
 
     Each component that the deployment declares starts from the default start of the recipe that trains it, when
     that recipe has one of its own: a harness recipe's seed tree (``HarnessEvolutionRecipe.default_start``). Any
@@ -356,15 +356,15 @@ def default_start(recipe: Recipe, live: LiveObjects, model: str | None = None) -
         if model is None and live.runtime is not None and not live.runtime.model_path:
             # The provider would get the scenario's requests under no model name.
             raise ReefError(
-                "this deployment names no model (inference.upstream-model), so each scenario names its model: set "
-                "model in the recipe file, or pass --model to reef scenario mount"
+                "each scenario names its model: set model in the recipe file, pass --model to reef scenario mount, "
+                "or give model in POST /reef/scenarios"
             )
         start = component_default_start(recipe, live)
         return start if model is None else DefaultStart(files=start.files, inputs={**start.inputs, MODEL_INPUT: model})
     if model is None and names_no_model(facts):
         raise ReefError(
-            "this deployment names no model (inference.model-path), so each scenario names the model that it "
-            "trains: set model in the recipe file, or pass --model to reef scenario mount"
+            "each scenario names the model that it trains: set model in the recipe file, pass --model to reef "
+            "scenario mount, or give model in POST /reef/scenarios"
         )
     if model is not None and model != facts.default_start_inputs.get(MODEL_INPUT):
         runtime = live.runtime
