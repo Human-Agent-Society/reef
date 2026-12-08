@@ -67,7 +67,7 @@ from reef.deploy.execution import process_executor_config, process_executor_sele
 from reef.deploy.generator import attach_generator_process
 from reef.deploy.inference import assemble_provider_processes, command_line_config, resolve_model_paths
 from reef.deploy.process import DEFAULT_GRACE_TIMEOUT_SECONDS, log_status
-from reef.deploy.training import assemble_training_processes, local_model_required
+from reef.deploy.training import apply_configured_model, assemble_training_processes, local_model_required
 from reef.execution.executor import Executor
 from reef.execution.executor.config import ExecutorSelection, role_executor_settings, select_executor
 from reef.execution.executor.ray import RayExecutor
@@ -501,6 +501,8 @@ def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, 
         if isinstance(host, str) and not host.strip():
             raise DeployConfigError("--reef.host must be non-empty")
         normalized_config = normalize_component_config(normalize_service_config(config), arguments)
+        if training:
+            apply_configured_model(normalized_config)
     except DeployConfigError:
         raise
     except ValueError as exc:

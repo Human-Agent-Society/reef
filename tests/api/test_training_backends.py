@@ -26,7 +26,7 @@ from reef.core import plugins
 from reef.core.errors import RuntimeConfigError
 from reef.deploy import training
 from reef.deploy.inference import command_line_config
-from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.orchestrator import load_service_settings, resolve_deployment_config
 
 BACKEND = "tests.support.training_deployment:LocalDeployment"
 RECIPE = "recipes.sao.recipe:SAORecipe"
@@ -73,6 +73,18 @@ def test_a_backend_that_trains_one_model_takes_it_from_its_options(tmp_path, mon
     assert runtime.received_model_path == "/models/test"
     inference.shutdown()
     runtime.close()
+
+
+def test_a_split_service_reads_the_model_that_the_training_options_name(tmp_path, monkeypatch):
+    """A process that reads the deployment file with ``load_service_settings``, as each split service of a Cell does,
+    gets the model that ``reef serve`` gets, and one of a backend that names none gets none."""
+    path = tmp_path / "serve.yaml"
+    path.write_text(yaml.safe_dump(deployment()))
+    assert load_service_settings(path).model_path is None
+    monkeypatch.setattr(LocalDeployment, "configured_model", lambda self, settings: "/models/test")
+    assert load_service_settings(path).model_path == "/models/test"
+    config, _ = resolve_deployment_config(deployment(), None, path)
+    assert service_config_from_mapping(config).model_path == "/models/test"
 
 
 @pytest.mark.parametrize("options", [{"lora-rank": 0}, {"unknown": 1}, {"type": "ray_training"}, {"connect": "x"}])
@@ -249,7 +261,7 @@ class NoTrainingStack:
             raise RuntimeError('unexpected training dependency: ' + fullname)
 sys.meta_path.insert(0, NoTrainingStack())
 from reef.api.assembly.services import build_service_app
-from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.orchestrator import load_service_settings, resolve_deployment_config
 from reef.config.parsing import service_config_from_mapping
 directory = Path(sys.argv[1])
 raw = {
