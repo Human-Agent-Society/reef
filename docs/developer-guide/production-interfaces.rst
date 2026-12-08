@@ -7,7 +7,7 @@ write a class of your own, or to know what a built-in option guarantees.
 
 The deployment file, ``serve.yaml`` (`The deployment file <../reference/configuration.rst>`__), holds the setting
 of each plug point except the activation rule. The recipe file holds that one, so each scenario can have its own
-(`The recipe file <../reference/configuration-recipe.rst>`__).
+(`The recipe file <../user-guide/recipes/recipe-file.rst>`__).
 
 .. figure:: ../assets/production-interfaces-light.svg
    :alt: The plug points of a Reef deployment around its seven services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, each plug point has a setting and a base class. The deployment file holds each setting, except activation: the recipe file that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
@@ -102,7 +102,7 @@ run that the call belongs to.
 
 The inference service answers each model call, stores it as a record, and returns the record's ID: the receipt.
 Control answers each report, and checks it with the recipe's
-`report type <../reference/recipe-classes.rst#report>`__. In a
+`report type <../user-guide/recipes/recipe-classes.rst#report>`__. In a
 `split deployment <../user-guide/production.rst#split-the-services>`__ the two services have their own addresses.
 
 **Base class.** None: a client needs no Reef package. This table is the whole contract; the
@@ -600,7 +600,7 @@ fields of the dataclass that the factory's ``config_type`` returns, with a hyphe
 - No test of CI trains on a GPU or calls the Tinker service. The TTT-Discover recipe states that its Tinker backend
   has no measured results.
 - An algorithm with its own loss needs one class for each backend
-  (`Recipe classes <../reference/recipe-classes.rst#algorithm>`__). The built-in ``sft`` algorithm has a class for
+  (`Recipe classes <../user-guide/recipes/recipe-classes.rst#algorithm>`__). The built-in ``sft`` algorithm has a class for
   Slime and a class for Tinker only.
 
 Activation rule
@@ -615,7 +615,7 @@ when a person activates it. Control calls it at two moments:
    activates the version when the answer is true.
 
 A plain ``Evaluation`` answers in ``accepts`` instead. `When control asks
-<../reference/recipe-classes.rst#when-control-asks>`__ compares the two kinds of class.
+<../user-guide/recipes/recipe-classes.rst#when-control-asks>`__ compares the two kinds of class.
 
 **Base class.** ``ActivationRule`` (`reef/core/activation.py <../../reef/core/activation.py>`__; the built-in rules
 are in `reef/evaluation/activation.py <../../reef/evaluation/activation.py>`__).
@@ -644,12 +644,12 @@ are in `reef/evaluation/activation.py <../../reef/evaluation/activation.py>`__).
      - The rule
 
 **Setting.** The ``activation`` section of the recipe file, ``recipe.yaml``, for every scenario that mounts it
-(`The activation section <../reference/configuration-recipe.rst#the-activation-section>`__). For a weight recipe,
+(`The activation section <../user-guide/recipes/recipe-file.rst#the-activation-section>`__). For a weight recipe,
 the rule that decides is, in order (`Who decides <write-a-recipe.rst#who-decides>`__):
 
 #. the scenario's own ``activation`` setting, a built-in rule (below);
 #. else the recipe file's ``activation`` section;
-#. else the recipe class's ``evaluation`` (`Recipe classes <../reference/recipe-classes.rst#evaluation>`__). Its
+#. else the recipe class's ``evaluation`` (`Recipe classes <../user-guide/recipes/recipe-classes.rst#evaluation>`__). Its
    default is ``always``.
 
 An activation rule subclasses ``Evaluation`` and can take a config. For a weight recipe, control never calls its
@@ -710,7 +710,7 @@ imports:
 
 **Minimal example.** A rule with one setting, the test double of the repository
 (`activation_rule_plugin.py <../../tests/support/activation_rule_plugin.py>`__). It serves the new versions of one
-component, which matters for a `composite recipe <../reference/configuration-recipe.rst#composite-recipes>`__ with a
+component, which matters for a `composite recipe <../user-guide/recipes/recipe-file.rst#composite-recipes>`__ with a
 weight component and a harness component:
 
 .. code:: python

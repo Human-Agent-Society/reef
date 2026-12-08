@@ -117,7 +117,7 @@ In a second terminal, from the checkout root, when ``/healthz`` answers:
    reef scenario mount demo recipes/minimal/examples/tinker/recipe.yaml
 
 `The deployment file <../reference/configuration.rst>`__ and `The recipe file
-<../reference/configuration-recipe.rst>`__ list every key.
+<recipes/recipe-file.rst>`__ list every key.
 
 2. Call the model
 -----------------

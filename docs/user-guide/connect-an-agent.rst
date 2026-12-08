@@ -56,7 +56,7 @@ in the foreground: run the commands of this page in another terminal, with ``REE
 
 ``--provider openai`` sets ``inference.upstream-url``, and takes the key from ``REEF_UPSTREAM_API_KEY``. A deployment
 file sets the same keys (`recipes/basic/external-provider.yaml <../../recipes/basic/external-provider.yaml>`__). Each
-scenario names its model when it is created (`The model <../reference/configuration-recipe.rst#the-model>`__).
+scenario names its model when it is created (`The model <recipes/recipe-file.rst#the-model>`__).
 ``inference.upstream-api`` says which API Reef speaks when it calls the model itself: ``openai`` (the default),
 ``responses`` or ``anthropic``.
 

@@ -51,7 +51,7 @@ Look things up
 --------------
 
 - `Install Reef <installation.rst>`__: the server, the GPU image for training, or the client only.
-- `The deployment file <../reference/configuration.rst>`__ and `The recipe file <../reference/configuration-recipe.rst>`__:
+- `The deployment file <../reference/configuration.rst>`__ and `The recipe file <../user-guide/recipes/recipe-file.rst>`__:
   what each file holds.
 - `Settings <../reference/configuration-settings.rst>`__: every key, with its type and default.
 - `HTTP API <../reference/http-api.rst>`__ and `Reef CLI <../reference/cli.rst>`__.

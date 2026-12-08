@@ -74,7 +74,7 @@ The [settings reference](../../../docs/reference/configuration-settings.rst#harn
 `recipe.config.evolution` keys.
 
 Recipe file ([`configs/recipe.yaml`](examples/configs/recipe.yaml),
-[mounted on a scenario](../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+[mounted on a scenario](../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.implementation`: `recipes.beta.reefine.recipe:ReefineRecipe`, whose classes and defaults are in
   [`recipe.py`](recipe.py). `reef.control.recipe.harness:HarnessEvolutionRecipe` with

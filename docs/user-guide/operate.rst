@@ -69,7 +69,7 @@ Over HTTP, send the recipe in ``recipe`` of
      "$REEF_URL/reef/scenarios/demo/update"
 
 ``{"recipe": null}`` unmounts the recipe: the scenario keeps its records and trains nothing.
-`The recipe file <../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__ gives every key and check.
+`The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ gives every key and check.
 
 Hold new versions back
 ----------------------
@@ -95,12 +95,12 @@ Result: after the next job, the new artifact has ``active: false`` in the artifa
 - ``always``: each new version serves at once. Its config ``review_kinds`` lists kinds of harness file, such as
   ``[skill]``: a new harness version that changes one of them waits until you serve it. Without an ``activation``
   section, the recipe decides the rule, and ``always`` is its default
-  (`The activation section <../reference/configuration-recipe.rst#the-activation-section>`__).
+  (`The activation section <recipes/recipe-file.rst#the-activation-section>`__).
 - ``never``: you `set what the scenario serves <#set-what-a-scenario-serves>`__.
 - ``evaluated``: a version serves when its evaluation mean score reaches ``min_mean_score``. It needs the
   evaluation of the next section.
 
-See `The activation section <../reference/configuration-recipe.rst#the-activation-section>`__ for each rule's
+See `The activation section <recipes/recipe-file.rst#the-activation-section>`__ for each rule's
 config.
 
 Serve only evaluated versions

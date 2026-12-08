@@ -2,7 +2,7 @@ HTTP API: scenarios
 ===================
 
 A scenario is one workload: its records, trainers, artifacts and settings. Every scenario uses the deployment's
-components and runtime, and its settings survive restarts. A scenario runs the recipe that it mounts, or keeps its records and trains nothing when it mounts none (`Mount a recipe on a scenario <configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__). Create it before inference, or let a report or a
+components and runtime, and its settings survive restarts. A scenario runs the recipe that it mounts, or keeps its records and trains nothing when it mounts none (`Mount a recipe on a scenario <../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__). Create it before inference, or let a report or a
 record import create it (``reef.allow-implicit-scenario-creation``). ``reef.max-scenarios`` and
 ``reef.max-loaded-scenarios`` limit scenarios (`Server settings <configuration-settings.rst#server>`__).
 
@@ -167,7 +167,7 @@ Changes one or more settings.
    ``recipe`` : object or null
        The recipe that the scenario runs: ``implementation`` and the other keys of a recipe file's ``recipe``
        section, and ``pipeline`` and ``activation``
-       (`Mount a recipe on a scenario <configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__). null unmounts it,
+       (`Mount a recipe on a scenario <../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__). null unmounts it,
        and the scenario keeps its records and trains nothing. A running job goes on. The trainers reload and replay the
        records that no job consumed; the training start stays. Only the service token sets it.
 
@@ -186,7 +186,7 @@ Changes one or more settings.
        changes of the review kinds), ``{"module": "never"}``, or ``{"module": "evaluated", "config":
        {"min_mean_score": <n>}}`` after an automatic evaluation reaches the score; ``evaluated`` needs
        ``artifact_evaluation``. null restores the rule of the scenario's recipe (`The activation section
-       <configuration-recipe.rst#the-activation-section>`__). A change applies to later artifacts and
+       <../user-guide/recipes/recipe-file.rst#the-activation-section>`__). A change applies to later artifacts and
        evaluations.
 
    ``serving_config`` : object

@@ -63,7 +63,7 @@ Known limitations:
 
 ## Configuration
 
-Recipe file (`recipe.yaml`, [mounted on a scenario](../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.samples.group-size`: the scored attempts of one parent that make a group; 4 by default,
   2 in the example ([`CoralSettings`](samples.py)).

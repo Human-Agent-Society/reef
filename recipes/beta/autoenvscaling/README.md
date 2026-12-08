@@ -101,7 +101,7 @@ See [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and 
 ### Recipe file
 
 The recipe file (`recipe.yaml` or `recipe-tinker.yaml`,
-[mounted on a scenario](../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)) sets the
+[mounted on a scenario](../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)) sets the
 generator's keys in `recipe.samples.generator.config`. A mode `off` may be a bare YAML `off`.
 
 - `generator_url` (required): the generator of the deployment's `generator` section, `http://127.0.0.1:8910` at its

@@ -91,7 +91,7 @@ Exit status:
 
 ``reef scenario mount`` mounts the recipe file ``RECIPE_FILE`` on the scenario ``SCENARIO`` of a running Reef. It
 creates the scenario when it does not exist (`Mount a recipe on a scenario
-<configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__).
+<../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__).
 
 .. list-table::
    :header-rows: 1
@@ -105,11 +105,11 @@ creates the scenario when it does not exist (`Mount a recipe on a scenario
      - Required
    * - ``RECIPE_FILE``
      - A YAML file with a ``recipe`` section and, optionally, ``activation`` and ``pipeline`` sections (`The recipe
-       file <configuration-recipe.rst>`__). The command expands its ``${VAR}`` references from the environment.
+       file <../user-guide/recipes/recipe-file.rst>`__). The command expands its ``${VAR}`` references from the environment.
      - Required
    * - ``--model MODEL``
      - The model that a new scenario serves, such as a provider's model name, in place of the recipe file's
-       ``model`` (`The model <configuration-recipe.rst#the-model>`__). An existing scenario must serve it already. A
+       ``model`` (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__). An existing scenario must serve it already. A
        deployment that trains weights takes no model.
      - The recipe file's ``model``, else the deployment's
    * - ``--url URL``

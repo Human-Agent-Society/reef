@@ -2,7 +2,7 @@ Slime training options and jobs
 ===============================
 
 This page covers Slime's native options under ``training.options`` of the deployment file (``serve.yaml``), and
-the Slime job parameters in the recipe file (``recipe.yaml``, `The recipe file <configuration-recipe.rst>`__). The
+the Slime job parameters in the recipe file (``recipe.yaml``, `The recipe file <../user-guide/recipes/recipe-file.rst>`__). The
 deployment file sets the GPUs and the layout of the workers. The recipe file sets the training hyperparameters of
 each job. To choose a training backend, see `Train <../user-guide/production.rst#train>`__.
 
@@ -97,7 +97,7 @@ driver starts. A worker-specific error fails the job.
   to ``reef-scenarios-archive/``.
 - The deployment runs one Slime job at a time: the jobs of its scenarios take turns on the training GPUs. A task or
   dataset job of another scenario stops the rollout engines of the scenario before it.
-- Each scenario trains the model that it names (`The model <configuration-recipe.rst#the-model>`__). Its jobs load
+- Each scenario trains the model that it names (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__). Its jobs load
   the model's Hugging Face config, tokenizer and weights as ``hf-checkpoint``, and Reef derives the architecture
   flags that ``training.options`` leaves out from that config. Reef knows the layout of Llama, Mistral, Qwen2 and
   Qwen3 models, dense and MoE. ``training.options`` cannot set ``hf-checkpoint``.

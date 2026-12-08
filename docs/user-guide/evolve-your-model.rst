@@ -112,7 +112,7 @@ reply, and the teacher's request then the same reply tokens. So the teacher scor
 ``recipe.samples`` of the recipe file sets two settings. ``max-teacher-tokens`` is the longest teacher sequence that
 trains. ``context-template`` is the demonstration block; it must contain ``{context}``, and its default asks for "a
 response of your own, including the thinking process". The full contract of a samples class is in
-`Recipe classes <../reference/recipe-classes.rst#samples>`__.
+`Recipe classes <recipes/recipe-classes.rst#samples>`__.
 
 The job
 -------

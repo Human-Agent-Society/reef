@@ -52,7 +52,7 @@ scenario does with its feedback. A few choices change per scenario through the H
    * - You want to set
      - Where
    * - The model of a scenario
-     - Recipe file: ``model`` (`The model <../reference/configuration-recipe.rst#the-model>`__). Each scenario names
+     - Recipe file: ``model`` (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__). Each scenario names
        its model.
    * - The GPUs, the inference engine or the provider
      - Deployment file: ``inference`` (`Inference <../reference/configuration-inference.rst>`__)
@@ -63,7 +63,7 @@ scenario does with its feedback. A few choices change per scenario through the H
    * - The address, the tokens, the storage
      - Deployment file: ``reef``, ``storage`` (`The deployment file <../reference/configuration.rst>`__)
    * - The training method of a scenario
-     - Recipe file: ``recipe.implementation`` (`The recipe file <../reference/configuration-recipe.rst>`__)
+     - Recipe file: ``recipe.implementation`` (`The recipe file <../user-guide/recipes/recipe-file.rst>`__)
    * - Which reports train, and how many make one job
      - Recipe file: ``recipe.samples``, ``recipe.jobs``
    * - The options of the training algorithm

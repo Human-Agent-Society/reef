@@ -61,7 +61,7 @@ The [settings reference](../../docs/reference/configuration-settings.rst#harness
 `recipe.config.evolution` keys.
 
 Recipe file ([`recipe.yaml`](examples/recipe.yaml),
-[mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+[mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.implementation`: `recipes.reasoning_bank.recipe:ReasoningBankRecipe`. The class names the method, so a
   recipe file sets no `evolution.method.module`.

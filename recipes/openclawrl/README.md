@@ -50,7 +50,7 @@ for each conversation, unique in the scenario. Without either, the stage links a
 continues; an agent that rewrites its history (compaction, a fresh process each turn) then links nothing. Without a
 session tag, a client's retry of a turn takes the turn's place; with one, the first turn keeps it.
 
-Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.samples.prm-url` and `prm-tokenizer-path`: the judge. With an empty `prm-url` the stage
   rebuilds sessions and trains nothing.

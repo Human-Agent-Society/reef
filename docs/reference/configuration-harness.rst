@@ -3,7 +3,7 @@ The harness section
 
 This page covers the ``harness`` section of the deployment file (``serve.yaml``): the harness that every scenario of
 the deployment evolves. How a recipe evolves it (the method, the seed tree, the job and evaluation limits) is in the
-recipe file: see `Harness evolution <configuration-recipe.rst#harness-evolution>`__. The `settings reference
+recipe file: see `Harness evolution <../user-guide/recipes/recipe-file.rst#harness-evolution>`__. The `settings reference
 <configuration-settings.rst#harness>`__ lists every key and default.
 
 A minimal example

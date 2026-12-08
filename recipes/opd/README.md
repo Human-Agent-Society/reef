@@ -50,7 +50,7 @@ To learn from demonstrations, use [SDFT](../sdft/README.md).
 
 ## Configuration
 
-Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.algorithm.teacher`: `separate` with a teacher engine (the deployment file's `teacher` section). The engine
   takes the place of `recipe.algorithm.teacher-checkpoint`: set only one of the two.

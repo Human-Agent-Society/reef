@@ -50,7 +50,7 @@ options of the method:
 
          reef serve -c recipes/reasoning_bank/examples/serve.yaml
 
-   #. `Mount <../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__ the recipe file on the
+   #. `Mount <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ the recipe file on the
       scenario of the clients, here ``reasoning-bank``:
 
       .. code:: bash
@@ -153,7 +153,7 @@ clients that report a score for each run (`Configuration <../../recipes/reasonin
 
 **Class:** ``RunSamples`` (`samples.py <../../recipes/reasoning_bank/samples.py>`__), written by ReasoningBank.
 **Implements:** ``trajectory_sample(record_set)``
-(`definition <../reference/recipe-classes.rst#samples-without-a-report>`__).
+(`definition <recipes/recipe-classes.rst#samples-without-a-report>`__).
 
 Each model call of a run holds the transcript before it. So the call that ends with a final reply holds the whole
 run. The class reads model calls, not reports (its base class is ``InferenceSamples``, a ``TrajectorySamples`` whose

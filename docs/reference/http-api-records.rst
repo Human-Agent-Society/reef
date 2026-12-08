@@ -38,7 +38,7 @@ Stores a report about earlier inference records.
    ``metadata`` : object
        Data for the recipe, such as ``task`` or ``harbor.task_name`` of a Harbor task.
 
-The recipe's `report type <recipe-classes.rst#report>`__ checks ``score`` and its
+The recipe's `report type <../user-guide/recipes/recipe-classes.rst#report>`__ checks ``score`` and its
 ``metadata`` fields. ``report_schema`` of `GET .../contract
 <http-api-scenarios.rst#get-reef-scenarios-scenario-contract>`__ is the JSON Schema of the bodies that it takes.
 

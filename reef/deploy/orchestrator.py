@@ -470,7 +470,7 @@ def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, 
         if key.partition(".")[0] in RECIPE_SECTIONS:
             raise DeployConfigError(
                 f"--{key} sets a recipe, and the deployment file holds none: set it in a recipe file and mount it "
-                "with reef scenario mount (docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)"
+                "with reef scenario mount (docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)"
             )
     selected, source_root = _component_selection(config, overrides or {}, resolved_config_path)
     if source_root is not None:

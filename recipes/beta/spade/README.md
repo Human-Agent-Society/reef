@@ -71,7 +71,7 @@ See [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and 
 [settings reference](../../../docs/reference/configuration-settings.rst#recipe).
 
 Recipe file (`recipe.yaml`,
-[mounted on a scenario](../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)), the
+[mounted on a scenario](../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)), the
 generator's keys in `recipe.samples.generator.config`:
 
 - `generator_url` (required): the generator of the deployment's `generator` section, `http://127.0.0.1:8910` at its

@@ -75,7 +75,7 @@ See [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and 
 [settings reference](../../../docs/reference/configuration-settings.rst#recipe).
 
 The recipe file (`recipe.yaml`,
-[mounted on a scenario](../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)) sets the
+[mounted on a scenario](../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)) sets the
 generator's keys in `recipe.samples.generator.config`:
 
 - `service_url`, `spec`, `generator` (required): the Platform's URL, the spec (`<name>` or `<name>@<version>`), and

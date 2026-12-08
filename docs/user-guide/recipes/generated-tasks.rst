@@ -27,7 +27,7 @@ its two complete files. The deployment file, ``serve.yaml``, runs the generator 
 
 The recipe file, ``recipe.yaml``, runs 20 rounds of generation and rolls out each task four times. Mount it with
 ``reef scenario mount my-agent recipe.yaml``
-(`Mount a recipe on a scenario <../../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__):
+(`Mount a recipe on a scenario <recipe-file.rst#mount-a-recipe-on-a-scenario>`__):
 
 .. code:: yaml
 
