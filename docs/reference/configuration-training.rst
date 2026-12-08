@@ -206,6 +206,11 @@ Sampling and chat
 - Slime supplies the temperature, top-p, top-k, stop conditions and the trial seed. Trial settings override matching
   agent options.
 - The smallest response-token limit of the agent, the trial and the job applies.
+- ``rollout-max-context-len`` and ``sglang-context-length`` limit the rendered prompt and reply together.
+  When both are set, the smaller limit applies.
+- When a prompt leaves no room for a reply, the default Terminus 2 agent stops and the verifier scores its work.
+  Slime keeps any trainable turns as a ``truncated`` sample. A custom agent can handle HTTP 400
+  ``context_length_exceeded`` by sending a shorter prompt.
 - A reply that ends at a ``rollout-stop`` string keeps that string, unlike an OpenAI reply. The text then matches the
   tokens that train.
 - Set the chat template defaults with ``apply-chat-template-kwargs``. An agent can override single keys.
