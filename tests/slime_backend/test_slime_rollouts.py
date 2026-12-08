@@ -21,8 +21,11 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from harbor.agents.terminus_2 import Terminus2
+from harbor.utils.import_path import import_class
 
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
+from reef.harness.harbor.terminus import ContextEndedTerminus2
 from reef.storage.durable_files import write_json
 from reef.train.slime_backend import rollouts as slime_rollouts
 from reef.train.slime_backend.dataset import DATASET_FILE
@@ -40,6 +43,7 @@ from reef.train.slime_backend.rollouts import (
     generate_task_rollout,
     read_task_rollout_results,
     removed_fields,
+    rollout_context_tokens,
     task_job_metrics,
 )
 from reef.train.task_rollouts import HarborSettings
@@ -50,7 +54,14 @@ DISTRIBUTION = {"temperature": 1.0, "top_p": 1.0, "top_k": -1}
 class Chat(EngineChat):
     """An engine chat whose template renders ``len(messages)`` prompt tokens per message, with a fixed answer."""
 
-    def __init__(self, answer: tuple[int, Any], *, topk_logprobs: int = 0, max_response_tokens: int | None = None):
+    def __init__(
+        self,
+        answer: tuple[int, Any],
+        *,
+        topk_logprobs: int = 0,
+        max_response_tokens: int | None = None,
+        max_context_tokens: int | None = None,
+    ):
         super().__init__(
             "http://router:3000",
             model_path="/models/m",
@@ -58,6 +69,7 @@ class Chat(EngineChat):
             runtime_load_id="slime:job",
             distribution=DISTRIBUTION,
             max_response_tokens=max_response_tokens,
+            max_context_tokens=max_context_tokens,
             topk_logprobs=topk_logprobs,
         )
         self.reply = answer
@@ -82,6 +94,52 @@ GENERATED = {
 }
 LIMITED = {**GENERATED, "meta_info": {**GENERATED["meta_info"], "finish_reason": {"type": "length"}}}
 CHAT = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2, "temperature": 0.7, "seed": 3}
+ROLES = {"system": 1, "user": 2, "assistant": 3}
+
+
+class CharacterTokenizer:
+    """A chat template of one token per character, for ``EngineChat.render``.
+
+    Each message is its role's token (``ROLES``) and the code point of each character. A generation prompt adds the
+    assistant's token, and with ``enable_thinking`` False an empty think block of two tokens (4, 4) after it. A
+    prefill (``continue_final_message``) adds nothing after its last message.
+    """
+
+    def apply_chat_template(
+        self, messages, *, tokenize, return_dict, add_generation_prompt, continue_final_message, enable_thinking=True
+    ) -> list[int]:
+        tokens = [token for message in messages for token in (ROLES[message["role"]], *map(ord, message["content"]))]
+        if add_generation_prompt:
+            tokens += [ROLES["assistant"]] if enable_thinking else [ROLES["assistant"], 4, 4]
+        return tokens
+
+
+class CharacterChat(EngineChat):
+    """An engine chat over ``CharacterTokenizer`` whose engines answer ``reply``, cut to the call's response limit.
+
+    A cut reply finishes with ``length``, a whole one with ``stop``. ``bodies`` keeps each request that reached the
+    engines, in order.
+    """
+
+    def __init__(self, reply: str, *, max_context_tokens: int | None) -> None:
+        super().__init__(
+            "http://router:3000",
+            model_path="/models/m",
+            timeout_s=10.0,
+            runtime_load_id="slime:job",
+            distribution=DISTRIBUTION,
+            max_context_tokens=max_context_tokens,
+        )
+        self.tokenizer = CharacterTokenizer()
+        self.reply = reply
+        self.bodies: list[dict[str, Any]] = []
+
+    def generate(self, body):
+        self.bodies.append(body)
+        text = self.reply[: body["sampling_params"]["max_new_tokens"]]
+        pairs = [[-0.1, ord(character), None] for character in text]
+        finish = "stop" if text == self.reply else "length"
+        return 200, {"text": text, "meta_info": {"output_token_logprobs": pairs, "finish_reason": {"type": finish}}}
 
 
 def post(agent: dict[str, Any], messages: list[dict[str, str]], **options: Any) -> dict[str, Any]:
@@ -322,6 +380,115 @@ def test_calls_that_do_not_assemble_are_a_removed_sample(tmp_path) -> None:
     assert fields.remove_sample and "do not assemble" in fields.error
     (result,) = read_task_rollout_results(Path(source.job_directory))
     assert (result.reward, result.assembled) == (1.0, False)
+
+
+class TerminusLab(AgentLab):
+    """An agent like Slime's training agent, Terminus 2 without summarization, with the verifier's ``reward``.
+
+    It sends the task, then each reply and a next message: ``shorter`` after a cut reply (Terminus 2 asks for a
+    shorter answer then), else ``next``. When the chat refuses a prompt that fills the context, its run ends and the
+    verifier scores it. Another refusal fails the run, and a run whose context does not fill in ``turns`` calls ends
+    without a score.
+    """
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        self.runs += 1
+        messages = [{"role": "user", "content": "task"}]
+        for _ in range(self.turns):
+            try:
+                choice = post(agent, messages)["choices"][0]
+            except urllib.error.HTTPError as error:
+                if error.code != 400 or "context_length_exceeded" not in error.read().decode():
+                    raise
+                return RolloutRow(rewards={"reward": self.reward})
+            note = "shorter" if choice["finish_reason"] == "length" else "next"
+            messages += [choice["message"], {"role": "user", "content": note}]
+        return RolloutRow(rewards={}, error="the context never filled")
+
+
+def run_with_character_chat(tmp_path: Path, chat: CharacterChat, reward: float) -> SampleFields:
+    """One rollout of ``TerminusLab`` with the verifier's ``reward``, whose calls ``chat`` answers."""
+    source = source_of(tmp_path)
+    lab = TerminusLab(reward=reward, turns=10)
+    session = HarborRolloutSession(source, chat=chat, model="/models/m", top_k=0, lab=lab)
+    try:
+        return run_one(session, source)
+    finally:
+        session.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("reply", "context", "reply_limits", "trained"),
+    [
+        # Prompts of 6, 14 and 22 tokens leave 24, 16 and 8 for "ok"; the fourth, of 30 tokens, fills the context.
+        ("ok", 30, [24, 16, 8], 6),
+        # The second reply is cut to the 6 tokens left, and the agent sends it back with a request to answer shorter.
+        # That prompt is longer than the context, so the resend ends the rollout instead of making another call.
+        ("abcdefgh", 26, [20, 6], 14),
+    ],
+)
+def test_a_full_context_ends_the_rollout_with_its_scored_calls_as_a_truncated_sample(
+    tmp_path, reply, context, reply_limits, trained
+) -> None:
+    chat = CharacterChat(reply, max_context_tokens=context)
+    fields = run_with_character_chat(tmp_path, chat, 0.75)
+    # Each call's reply fits the context with its prompt, and the prompt that fills it reaches no engine.
+    assert [body["sampling_params"]["max_new_tokens"] for body in chat.bodies] == reply_limits
+    assert all(len(body["input_ids"]) + body["sampling_params"]["max_new_tokens"] == context for body in chat.bodies)
+    # The sample is the linear history of the answered calls: the engines' tokens train, the agent's notes do not.
+    assert not fields.remove_sample and (fields.reward, fields.status) == (0.75, "truncated")
+    assert fields.tokens[:6] == (ROLES["user"], *map(ord, "task"), ROLES["assistant"])
+    assert len(fields.tokens) <= context and sum(fields.loss_mask) == trained
+    assert set(zip(fields.loss_mask, fields.rollout_log_probs, strict=True)) == {(1, -0.1), (0, 0.0)}
+    (result,) = read_task_rollout_results(tmp_path / "job")
+    assert result == TaskRolloutResult("token", "add", 0, 0.75, True, "")
+
+
+@pytest.mark.unit
+def test_a_first_prompt_that_fills_the_context_trains_no_token(tmp_path) -> None:
+    chat = CharacterChat("ok", max_context_tokens=6)
+    fields = run_with_character_chat(tmp_path, chat, 1.0)
+    assert chat.bodies == []
+    assert fields.remove_sample and not any(fields.loss_mask) and "context_length_exceeded" in fields.error
+    # The verifier's score is reported, but no call was answered, so nothing trains.
+    (result,) = read_task_rollout_results(tmp_path / "job")
+    assert (result.reward, result.assembled) == (1.0, False)
+
+
+class AgentRecordingLab(AgentLab):
+    """An ``AgentLab`` that keeps the bound Harbor agent config of each rollout in ``agents``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.agents: list[Mapping[str, Any]] = []
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        self.agents.append(agent)
+        return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+
+
+@pytest.mark.unit
+def test_a_job_without_an_agent_runs_terminus_2_that_ends_at_a_full_context_and_a_named_agent_runs_as_named(
+    tmp_path, sessions
+) -> None:
+    default, named = AgentRecordingLab(), AgentRecordingLab()
+    default_source = source_of(tmp_path / "default")
+    run_one(sessions(default_source, default), default_source)
+    agent = {"name": "pi", "model_name": "openai/{model}", "kwargs": {"api_base": "{base_url}/v1"}}
+    named_source = source_of(tmp_path / "named", agent=agent)
+    run_one(sessions(named_source, named), named_source)
+    assert len(default.agents) == len(named.agents) == 1
+    default_agent = default.agents[0]
+    named_agent = named.agents[0]
+    # Without summarization, a full context raises Harbor's context error, which the agent's run turns into its end.
+    assert "name" not in default_agent and default_agent["kwargs"]["enable_summarize"] is False
+    assert default_agent["model_name"] == "openai//models/m"
+    # The class is the harness's own, so training imports no part of the task generator.
+    agent_class = import_class(default_agent["import_path"])
+    assert agent_class is ContextEndedTerminus2 and issubclass(agent_class, Terminus2)
+    # A named agent keeps its own configuration, and with it its own handling of a full context.
+    assert named_agent["name"] == "pi" and named_agent["kwargs"].keys() == {"api_base"}
 
 
 class BlockingLab(AgentLab):
@@ -729,6 +896,8 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
         rollout_top_p=1.0,
         rollout_top_k=-1,
         rollout_max_response_len=64,
+        rollout_max_context_len=None,
+        sglang_context_length=6,
         apply_chat_template_kwargs={"enable_thinking": False},
         use_score_centering=False,
         score_centering_top_k=2,
@@ -759,7 +928,9 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
                 "sampling_seed": index,
                 "stop": [name],
                 "stop_token_ids": [index],
-                "max_new_tokens": 4,
+                # The engines' context of 6 tokens, with no job limit, leaves 3 after the 3-token prompt: fewer than
+                # the trial's 4.
+                "max_new_tokens": 3,
             },
         }
         for index, (name, _) in enumerate(source.tasks)
@@ -839,6 +1010,123 @@ def test_slimes_response_limit_bounds_each_call() -> None:
     chat = Chat((200, GENERATED), max_response_tokens=1)
     assert chat.answer("/v1/chat/completions", CHAT)[0] == 200
     assert chat.bodies[0]["sampling_params"]["max_new_tokens"] == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("messages", "options", "prompt_length"),
+    [
+        # 1 role token, 7 characters and the generation prompt's token: 9 tokens leave 1 of the 10.
+        ([{"role": "user", "content": "abcdefg"}], {}, 9),
+        ([{"role": "user", "content": "abcdefgh"}], {}, 10),
+        # A prefill continues the assistant's message, with no generation prompt after it.
+        ([{"role": "user", "content": "abcd"}, {"role": "assistant", "content": "efg"}], {}, 9),
+        # The template options count: an empty think block takes 2 tokens.
+        ([{"role": "user", "content": "abcdef"}], {"chat_template_kwargs": {"enable_thinking": False}}, 10),
+    ],
+)
+def test_the_rollout_context_bounds_the_rendered_prompt_and_its_reply(messages, options, prompt_length) -> None:
+    chat = CharacterChat("ok", max_context_tokens=10)
+    status, body = chat.answer("/v1/chat/completions", {"messages": messages, **options})
+    if prompt_length >= 10:
+        # The prompt fills the context: the engines never get it, and the agent reads an OpenAI context overflow.
+        assert chat.bodies == [] and status == 400
+        assert (body["error"]["type"], body["error"]["code"]) == ("invalid_request_error", "context_length_exceeded")
+        assert body["error"]["message"].startswith("context_length_exceeded: the prompt exceeds this model's maximum")
+        assert f"{prompt_length} prompt tokens fill the rollout context of 10 tokens" in body["error"]["message"]
+    else:
+        assert len(chat.bodies) == 1
+        sent = chat.bodies[0]
+        assert (len(sent["input_ids"]), sent["sampling_params"]["max_new_tokens"]) == (prompt_length, 1)
+        assert status == 200 and body["choices"][0]["finish_reason"] == "length"
+        assert body["usage"]["total_tokens"] == len(body["training"]["tokens"]) == 10
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("job_context", "engine_context", "expected"),
+    [
+        (None, None, None),
+        (8192, None, 8192),
+        # The engines' configured context applies when the job sets none, and the smaller of both otherwise.
+        (None, 32768, 32768),
+        (8192, 32768, 8192),
+        (65536, 32768, 32768),
+    ],
+)
+def test_the_rollout_context_is_the_smaller_of_the_job_and_engine_contexts_that_are_set(
+    job_context, engine_context, expected
+) -> None:
+    args = SimpleNamespace(rollout_max_context_len=job_context, sglang_context_length=engine_context)
+    assert rollout_context_tokens(args) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("agent_limit", "job_limit", "trial_limit", "expected"),
+    [
+        # The 3-token prompt leaves 6 tokens of the context of 9; the smallest limit applies.
+        (None, None, None, 6),
+        (3, None, None, 3),
+        (None, 2, None, 2),
+        (None, None, 4, 4),
+        (8, 7, 9, 6),
+        (5, 4, 3, 3),
+    ],
+)
+def test_the_smallest_of_the_agent_job_trial_and_context_limits_bounds_the_reply(
+    agent_limit, job_limit, trial_limit, expected
+) -> None:
+    chat = Chat((200, GENERATED), max_response_tokens=job_limit, max_context_tokens=9)
+    trial = TrialEngineChat(chat, {} if trial_limit is None else {"max_new_tokens": trial_limit})
+    request = {"messages": CHAT["messages"], **({} if agent_limit is None else {"max_tokens": agent_limit})}
+    assert trial.answer("/v1/chat/completions", request)[0] == 200
+    assert chat.bodies[0]["sampling_params"]["max_new_tokens"] == expected
+
+
+@pytest.mark.unit
+def test_a_refused_prompt_leaves_a_shorter_one_free_and_the_trial_records_the_last_call_only() -> None:
+    # An agent that shortens its history after the refusal sends a prompt that fits, and its rollout goes on.
+    chat = CharacterChat("ok", max_context_tokens=10)
+    trial = TrialEngineChat(chat, {})
+    assert not trial.context_refused
+    status, _ = trial.answer("/v1/chat/completions", {"messages": [{"role": "user", "content": "abcdefgh"}]})
+    assert (status, chat.bodies, trial.context_refused) == (400, [], True)
+    status, body = trial.answer("/v1/chat/completions", {"messages": [{"role": "user", "content": "abcdefg"}]})
+    assert (status, len(chat.bodies), trial.context_refused) == (200, 1, False)
+    assert body["training"]["tokens"] == [ROLES["user"], *map(ord, "abcdefg"), ROLES["assistant"], ord("o")]
+    # Another refusal is no context overflow.
+    status, _ = trial.answer("/v1/chat/completions", {"messages": [{"role": "tool", "content": "x"}]})
+    assert (status, trial.context_refused) == (400, False)
+
+
+#: SGLang's refusal of a prompt longer than its own context, as the engines of a pilot job answered it.
+ENGINE_INPUT_TOO_LONG = "The input (32803 tokens) is longer than the model's context length (32768 tokens)."
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("answer", "is_context"),
+    [
+        # SGLang's two refusals of a prompt for its own context, which can be smaller than the job's.
+        ((400, json.dumps({"error": {"message": ENGINE_INPUT_TOO_LONG}})), True),
+        ((400, "Requested token count exceeds the model's maximum context length of 32768 tokens."), True),
+        # Other refusals and failures keep their status and their own message.
+        ((400, "sampling_params.top_k must be -1 or positive"), False),
+        ((503, ENGINE_INPUT_TOO_LONG), False),
+    ],
+)
+def test_an_engines_own_context_refusal_is_a_context_overflow_and_other_errors_keep_their_status(
+    answer, is_context
+) -> None:
+    chat = Chat(answer, max_context_tokens=65536)
+    trial = TrialEngineChat(chat, {})
+    status, body = trial.answer("/v1/chat/completions", CHAT)
+    message = body["error"]["message"]
+    assert len(chat.bodies) == 1 and status == answer[0] and trial.context_refused == is_context
+    assert (body["error"].get("code") == "context_length_exceeded") == is_context
+    assert message.startswith("context_length_exceeded") == is_context
+    assert message.endswith(answer[1])
 
 
 HEADS = [[[-0.1, 7, None], [-2.5, 9, None]], [[-0.2, 8, None], [-1.9, 7, None]]]

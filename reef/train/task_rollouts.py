@@ -59,9 +59,10 @@ class HarborSettings:
     """How a training component runs Harbor rollouts of a task job's tasks.
 
     Values: ``agent`` is a Harbor agent config with ``{model}``, ``{base_url}`` and ``{api_key}`` placeholders, or None
-    for ``TaskRolloutRunner``'s default agent. ``sandbox`` is a non-empty Harbor environment type, the provider of the
-    task sandboxes, such as ``docker``, ``e2b`` or ``modal``. ``agent_host`` is the host at which an agent in the sandbox reaches the host that
-    runs the rollouts, or None for an agent on that host. ``concurrency`` is a positive int, the rollouts in flight.
+    for the component's default agent (Slime's ``TRAINING_AGENT``, otherwise ``TaskRolloutRunner``'s default).
+    ``sandbox`` is a non-empty Harbor environment type, the provider of the task sandboxes, such as ``docker``, ``e2b``
+    or ``modal``. ``agent_host`` is the host at which an agent in the sandbox reaches the host that runs the rollouts,
+    or None for an agent on that host. ``concurrency`` is a positive int, the rollouts in flight.
     ``verifier_timeout_reward`` is the reward of a rollout whose verifier timed out, or None to leave it unscored.
     ``scaffold_tolerance`` is a non-negative int, the most tokens at the end of a prompt that the next prompt's history
     may drop (a thinking template's scaffold) while the response after them still trains. Purpose: a training

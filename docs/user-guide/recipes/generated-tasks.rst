@@ -110,7 +110,7 @@ configuration. Both configurations use underscore keys.
      - ``harbor.verifier_timeout_reward``
 
 - Both backends exclude verifier timeouts by default. To score them, set the timeout reward to a number.
-- The agent defaults to ``terminus-2``. Its model calls must use text chat without tools.
+- The default agent is Terminus 2. Its model calls must use text chat without tools.
 - Set ``sandbox`` to the sandbox provider. Set ``agent_host`` when a sandboxed agent must reach the rollout host.
 
 To write a task generator, see `Task generators <../../developer-guide/write-a-recipe.rst#where-to-go-next>`__.

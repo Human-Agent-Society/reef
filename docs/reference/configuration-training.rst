@@ -206,6 +206,9 @@ Sampling and chat
 - Slime supplies the temperature, top-p, top-k, stop conditions and the trial seed. Trial settings override matching
   agent options.
 - The smallest response-token limit of the agent, the trial and the job applies.
+- ``rollout-max-context-len`` and ``sglang-context-length`` limit the prompt and reply together. If both are set,
+  the smaller limit applies. When the prompt fills the window, the default agent stops and the verifier scores
+  its work so far.
 - A reply that ends at a ``rollout-stop`` string keeps that string, unlike an OpenAI reply. The text then matches the
   tokens that train.
 - Set the chat template defaults with ``apply-chat-template-kwargs``. An agent can override single keys.
