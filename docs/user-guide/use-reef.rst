@@ -284,7 +284,7 @@ With Slime, the recipe file names the model; with Tinker, the deployment file do
      - ``inference.num-gpus``; ``actor-num-gpus-per-node`` and ``num-gpus-per-node`` of ``training.options``
      - The GPUs that serve, the GPUs that train, and their sum
    * - Tinker
-     - ``inference.model-path`` of ``serve.yaml``
+     - ``model`` of ``recipe.yaml``
      - A model that Tinker offers, such as ``Qwen/Qwen3-8B``
 
 Then check the file. This prints each setting with its source, and starts nothing:

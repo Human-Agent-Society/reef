@@ -93,7 +93,7 @@ prefix but keep ``router-``. On the command line:
 
 .. code:: bash
 
-   reef serve --inference.model-path Qwen/Qwen2.5-1.5B-Instruct \
+   reef serve --inference.backend sglang \
      --inference.options.mem-fraction-static 0.8
 
 - Set the model, the parallel sizes, the bind address and the API key with Reef settings, not with options.

@@ -28,9 +28,11 @@ def build_proxy(config, model_path, recipe_config, environ):
 
 
 def test_bundled_kinds_resolve_lazily_to_their_factories():
-    assert set(RuntimeRegistry().names) == {"inference_proxy", "none", "remote_serving", "tinker"}
+    assert set(RuntimeRegistry().names) == {"inference_proxy", "local_engine", "none", "remote_serving", "tinker"}
     assert isinstance(runtime_factory_for("none"), NullRuntimeFactory)
-    with pytest.raises(PluginConfigError, match="unknown runtime type 'unknown'; use one of: inference_proxy, none"):
+    with pytest.raises(
+        PluginConfigError, match="unknown runtime type 'unknown'; use one of: inference_proxy, local_engine, none"
+    ):
         runtime_factory_for("unknown")
 
 

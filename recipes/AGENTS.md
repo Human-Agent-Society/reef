@@ -186,9 +186,7 @@ storage:
 ```
 
 The deployment file names no model: each example's recipe file names its scenario's model under `model`, and the
-scenario serves and trains that model. A script that creates a scenario sends that model too. The one exception is
-a record-only deployment on a local engine (`recipes/basic/local-sglang.yaml`), whose engine starts with
-`inference.model-path`.
+scenario serves and trains that model. A script that creates a scenario sends that model too.
 
 Training examples set `training.backend`, and put native training flags in `training.options`, engine flags in
 `inference.options`, and inference GPU capacity/parallelism in `inference.num-gpus` and

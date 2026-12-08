@@ -18,9 +18,9 @@ recipes/basic/run.sh
 `run.sh` starts `reef serve` with `external-provider.yaml` and its state in `work/`, waits for `/healthz`, and runs
 `run.py`. `run.py` prints `rollout reward: ...`. The service log is `work/reef.log`.
 
-`reef serve -c recipes/basic/local-sglang.yaml` starts the same record-only deployment on a local SGLang engine with
-`Qwen/Qwen2.5-7B-Instruct`. A record-only engine starts with the deployment's model, so this file names it. Set
-`MODEL` in `run.py` to the same model.
+`reef serve -c recipes/basic/local-sglang.yaml` starts the same record-only deployment on a local SGLang engine. Set
+`MODEL` in `run.py` to a Hugging Face repository or a model directory, such as `Qwen/Qwen2.5-7B-Instruct`. The engine
+starts with that model when the scenario first serves, and serves only that model.
 
 ## How it works
 

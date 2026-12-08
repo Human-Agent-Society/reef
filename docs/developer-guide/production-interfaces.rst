@@ -295,7 +295,6 @@ of the serving itself.
 .. code:: yaml
 
    inference:
-     model-path: Qwen/Qwen2.5-7B-Instruct
      backend: sglang
      tensor-parallel-size: 1
 

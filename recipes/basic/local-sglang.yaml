@@ -1,21 +1,22 @@
 # Local inference (SGLang) — 1+ GPUs, no training: each scenario records its traffic.
-# Reef creates the SGLang and Reef server processes from the inference settings.
 # Set CUDA_VISIBLE_DEVICES=0 to select a particular GPU.
 #
-# inference.model-path accepts a local HF model directory or an HF repo ID
-# (e.g. Qwen/Qwen2.5-7B-Instruct); the repo ID is auto-downloaded on start.
+# The file names no model. The SGLang engine starts when the first scenario
+# serves, with that scenario's model: a local HF model directory or an HF repo
+# ID (e.g. Qwen/Qwen2.5-7B-Instruct), which Reef downloads. The engine serves
+# one model: a scenario of another model fails to start.
 #
-# Start the configured stack with
-# `reef serve -c recipes/basic/local-sglang.yaml`. Reef waits for the engine
-# before accepting traffic; ${REEF_TOKEN} comes from the environment.
+# Start Reef with `reef serve -c recipes/basic/local-sglang.yaml`;
+# ${REEF_TOKEN} comes from the environment. Then create a scenario with its model:
 #   export REEF_TOKEN=$(openssl rand -hex 16)
+#   curl http://127.0.0.1:8900/reef/scenarios -H "Authorization: Bearer $REEF_TOKEN" \
+#     -H "content-type: application/json" -d '{"name": "demo", "model": "Qwen/Qwen2.5-7B-Instruct"}'
 
 reef:
   host: 0.0.0.0
   port: 8900
   token: ${REEF_TOKEN}
 inference:
-  model-path: Qwen/Qwen2.5-7B-Instruct
   backend: sglang
   tensor-parallel-size: 1
 storage:

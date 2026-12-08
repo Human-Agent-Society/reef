@@ -221,6 +221,21 @@ def test_null_is_kept_for_optional_fields(tmp_path):
     assert config["reef"]["upstream_api_key"] is None
 
 
+def test_a_local_engine_without_a_model_starts_with_the_first_scenarios_model(tmp_path):
+    raw = {"inference": {"backend": "vllm", "tensor-parallel-size": 2, "options": {"max-model-len": 4096}}}
+    config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+    runtime = config["reef"]["runtime"]
+    # The deployment starts only the Reef server; the inference worker starts the engine with a scenario's model.
+    assert [process["name"] for process in config["processes"]] == ["reef"]
+    assert runtime["type"] == "local_engine" and runtime["health_path"] == "/health"
+    command = runtime["command"]
+    assert command[command.index("--model") + 1] == "{model_path}"
+    assert command[command.index("--served-model-name") + 1] == "{served_model_name}"
+    assert command[command.index("--tensor-parallel-size") + 1] == "2" and "--max-model-len=4096" in command
+    assert runtime["base_url"] == f"http://127.0.0.1:{command[command.index('--port') + 1]}"
+    assert not {"inference_backend", "upstream_url", "upstream_model"} & config["reef"].keys()
+
+
 def mounted(recipe):
     """The settings of the recipe object ``recipe`` that a scenario mounts."""
     return mounted_recipe_settings(recipe)
@@ -460,7 +475,7 @@ def test_provider_without_local_model_rejects_gpu_request(tmp_path):
             "num-gpus": 1,
         },
     }
-    with pytest.raises(DeployConfigError, match=r"require --inference\.model-path"):
+    with pytest.raises(DeployConfigError, match=r"engine settings require --inference\.backend"):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "c")
 
 

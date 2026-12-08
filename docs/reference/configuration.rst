@@ -35,8 +35,9 @@ Without a file, ``reef serve --model openai/gpt-4o-mini`` starts an equivalent s
 (`Quickstart <../getting-started/quickstart.rst>`__). It serves ``gpt-4o-mini``, and takes its token from
 ``REEF_TOKEN`` when that variable is set.
 
-For local inference, remove the upstream keys and set ``inference.model-path``. Local inference needs the engine
-and GPU-enabled PyTorch.
+For local inference, remove the upstream keys and set ``inference.backend`` (``sglang`` or ``vllm``). The engine
+starts when the first scenario serves, with that scenario's model, and serves only that model: a scenario of another
+model fails to start. Local inference needs the engine and GPU-enabled PyTorch.
 
 Reef reads the file once, at startup. To change it, stop Reef, edit the file and start Reef again.
 
@@ -45,8 +46,8 @@ The deployment file holds no recipe. Each scenario mounts its recipe from a sepa
 
 The deployment's model is the model of each scenario that names none. A scenario names its own model in its recipe
 file (`The model <configuration-recipe.rst#the-model>`__). A provider deployment can leave out
-``inference.upstream-model``, and a Slime or Tinker deployment ``inference.model-path``: each scenario must then name
-its model, and Reef refuses a scenario that names none. A Spindle deployment's model is the repository of its
+``inference.upstream-model``, and a local engine, Slime or Tinker deployment ``inference.model-path``: each scenario
+must then name its model, and Reef refuses a scenario that names none. A Spindle deployment's model is the repository of its
 ``training.options.base``.
 
 The sections
