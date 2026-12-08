@@ -102,8 +102,13 @@ INFERENCE_COMMANDS = {
 }
 
 
-def prepare_inference(config: dict[str, Any], settings: ServiceSettings) -> dict[str, Any]:
-    """Resolve launch choices once, before model downloads or process creation."""
+def prepare_inference(config: dict[str, Any], settings: ServiceSettings) -> dict[str, Any] | None:
+    """Resolve launch choices once, before model downloads or process creation.
+
+    With ``inference.model-path``, return the engine process, which the deployment starts with that model before the
+    Reef server. Without it, write the ``local_engine`` runtime section (``reef.inference.local_engine``) and return
+    None: the inference worker starts the engine with the model of the first scenario that serves (RFC #1972).
+    """
     if settings.inference_profiles:
         raise DeployConfigError(
             "standalone inference launches one engine; inference.profiles shapes the engine groups of a training "
@@ -122,12 +127,39 @@ def prepare_inference(config: dict[str, Any], settings: ServiceSettings) -> dict
             "standalone inference launches one engine; inference.num-gpus must equal inference.tensor-parallel-size"
         )
     if settings.upstream_url or settings.upstream_model or settings.upstream_api != "openai":
-        raise DeployConfigError("--inference.model-path cannot be combined with upstream provider selection")
+        raise DeployConfigError("a local inference engine cannot be combined with upstream provider selection")
     reserved = {token[2:] for token in definition.command if token.startswith("--")}
     extra_args = native_arguments(settings.inference_options, reserved=reserved | set(definition.reserved_options))
     python = os.environ.get("REEF_PYTHON", sys.executable)
     port = free_loopback_port(settings.port)
     endpoint = f"http://127.0.0.1:{port}"
+    if settings.model_path:
+        model_fields = {"model_path": "${reef.model_path}", "served_model_name": settings.model_path}
+    else:
+        # The runtime fills both fields with the model of the first scenario that serves.
+        model_fields = {"model_path": "{model_path}", "served_model_name": "{served_model_name}"}
+    bindings = {
+        "python": python,
+        "host": "127.0.0.1",
+        "port": str(port),
+        "tensor_parallel_size": str(parallel_size),
+        **model_fields,
+    }
+    command = [*(token.format_map(bindings) for token in definition.command), *extra_args]
+    ready_timeout = config.get("ready_timeout", 3600)
+    if not settings.model_path:
+        reef_section = config["reef"]
+        for name in ("inference_backend", "tensor_parallel_size", "inference_num_gpus", "inference_options"):
+            reef_section.pop(name, None)
+        reef_section["runtime"] = {
+            "type": "local_engine",
+            "command": command,
+            "base_url": endpoint,
+            "health_path": definition.health_path,
+            "ready_timeout_s": ready_timeout,
+            "timeout_s": settings.inference_timeout_s,
+        }
+        return None
     config["reef"].update(
         inference_backend=backend,
         tensor_parallel_size=parallel_size,
@@ -136,21 +168,13 @@ def prepare_inference(config: dict[str, Any], settings: ServiceSettings) -> dict
         upstream_model=settings.model_path,
         upstream_api_key=None,
     )
-    bindings = {
-        "python": python,
-        "model_path": "${reef.model_path}",
-        "served_model_name": settings.model_path,
-        "host": "127.0.0.1",
-        "port": str(port),
-        "tensor_parallel_size": str(parallel_size),
-    }
     return {
         "name": backend,
         "executor": "uni",
         "endpoint": endpoint,
-        "command": [*(token.format_map(bindings) for token in definition.command), *extra_args],
+        "command": command,
         "ready": http_readiness_command(python, endpoint + definition.health_path),
-        "ready_timeout": config.get("ready_timeout", 3600),
+        "ready_timeout": ready_timeout,
     }
 
 
@@ -304,21 +328,23 @@ def assemble_provider_processes(config: dict[str, Any]) -> None:
         config["processes"] = [reef_server_process(config, settings)]
         return
     local_inference = None
-    if settings.model_path:
+    if settings.model_path or settings.inference_backend is not None:
         # Validate the public bind and timeout before checking GPU dependencies.
         if not 1 <= settings.port <= 65535 or settings.inference_timeout_s <= 0:
             raise DeployConfigError("local inference requires a valid --reef.port and positive --inference.timeout-s")
         local_inference = prepare_inference(config, settings)
+        if local_inference is None:
+            config["processes"] = [reef_server_process(config, service_config_from_mapping(config))]
+            return
         settings = service_config_from_mapping(config)
     elif (
-        settings.inference_backend is not None
-        or settings.tensor_parallel_size is not None
+        settings.tensor_parallel_size is not None
         or settings.inference_num_gpus is not None
         or settings.inference_options
         or settings.inference_profiles
     ):
         raise DeployConfigError(
-            "--inference.backend and --inference.tensor-parallel-size require --inference.model-path"
+            "--inference.tensor-parallel-size and the other engine settings require --inference.backend"
         )
     if not settings.upstream_url:
         raise DeployConfigError(

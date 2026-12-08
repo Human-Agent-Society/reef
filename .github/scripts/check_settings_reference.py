@@ -35,6 +35,7 @@ from reef.deploy.generator import GeneratorSettings
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.executor.config import ExecutorSettings, WorkerResources
 from reef.inference.http import InferenceProxySettings
+from reef.inference.local_engine import LocalEngineSettings
 from reef.inference.remote.config import RemoteInferenceSettings
 from reef.inference.tinker import TinkerInferenceSettings
 from reef.observability.tracing import TracingSettings
@@ -158,6 +159,12 @@ DEPLOYMENT_FILE_SECTIONS = (
             ),
             Table("inference.runtime", InferenceProxySettings, "With ``inference.runtime.type: inference_proxy``."),
             Table("inference.runtime", TinkerInferenceSettings, "With ``inference.runtime.type: tinker``."),
+            Table(
+                "inference.runtime",
+                LocalEngineSettings,
+                "With ``inference.runtime.type: local_engine``, which ``reef serve`` writes for ``inference.backend`` "
+                "without ``inference.model-path``.",
+            ),
         ),
     ),
     Section(

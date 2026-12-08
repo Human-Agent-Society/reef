@@ -19,6 +19,7 @@ from reef.core.served_models import ServedArtifact
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler, InferenceRuntime
+from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -32,8 +33,18 @@ def test_runtime_repository_builds_all_available_runtime_types() -> None:
         model_path="Qwen/Qwen3.5-27B",
     )
 
+    local = repository.build(
+        {
+            "type": "local_engine",
+            "command": ["engine", "{model_path}", "{served_model_name}"],
+            "base_url": "http://127.0.0.1:30000",
+        },
+        model_path="",
+    )
+
     assert isinstance(proxy, InferenceProxyRuntime)
-    assert repository.names == ("inference_proxy", "none", "remote_serving", "tinker")
+    assert isinstance(local, LocalEngineRuntime) and local.serving_model is None
+    assert repository.names == ("inference_proxy", "local_engine", "none", "remote_serving", "tinker")
 
 
 @pytest.mark.unit

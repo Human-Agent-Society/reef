@@ -6,7 +6,8 @@ inference component; ``registry`` the serving runtime kinds; ``serving`` and
 ``residency`` the serving of saved weights on engines; ``engine_groups`` the
 serving of each scenario's full weights in engine groups of their own. They import no concrete
 integration. ``engine_clients`` picks the handler of each ``served_models`` row
-for a separate inference service.
+for a separate inference service. ``local_engine`` runs the one engine of a
+deployment that trains no weights, started with the model of its first scenario.
 
 ``engines`` runs serving engines on this machine: ``engines.sglang`` and
 ``engines.vllm``, each with the same module for each role, on the shared

@@ -364,6 +364,25 @@ Request providers and engines that serve trained weights.
    ``inference.runtime.parameterization`` : string : lora
        lora: each snapshot is a LoRA's manifest; full: Spindle's full-parameter snapshots.
 
+**inference.runtime.** With ``inference.runtime.type: local_engine``, which ``reef serve`` writes for ``inference.backend`` without ``inference.model-path``.
+
+.. container:: config
+
+   ``inference.runtime.command`` : list : []
+       The engine's command line, with {model_path} and {served_model_name}.
+
+   ``inference.runtime.base-url`` : string : empty
+       The engine's HTTP address.
+
+   ``inference.runtime.health-path`` : string : /health
+       The path that answers 200 when the engine is ready.
+
+   ``inference.runtime.ready-timeout-s`` : number : 3600
+       Seconds that the engine gets to start.
+
+   ``inference.runtime.timeout-s`` : number : 300
+       Inference request timeout in seconds.
+
 Training
 ~~~~~~~~
 
