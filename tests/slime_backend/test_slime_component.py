@@ -55,6 +55,7 @@ from reef.train.slime_backend.component import (
     start_slime_runner,
 )
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, TrainResult
+from reef.train.slime_backend.objectives.distill import algorithm as distill_algorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.parameters import SlimeJobParameters
@@ -1852,6 +1853,58 @@ def test_a_job_with_a_teacher_option_is_refused_when_the_deployment_has_a_teache
         )
         with pytest.raises(ValueError, match="the teacher section sets the teacher URL"):
             component.check_job(job)
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_a_deployment_without_a_model_checks_the_teacher_tokenizer_against_each_job_s_model(
+    monkeypatch, tmp_path, build_calls
+) -> None:
+    opd = resolve_loss_family(SLIME_ALGORITHMS["opd"])
+    args = build_calls["args"]
+    vars(args).update(
+        loss_type=opd.loss_type, use_critic=False, rollout_temperature=1.0, calculate_per_token_loss=False
+    )
+
+    def parse(arguments):
+        # Slime's parse keeps the last --hf-checkpoint, and none for a deployment that names no model.
+        models = [argument.split("=", 1)[1] for argument in arguments if argument.startswith("--hf-checkpoint=")]
+        args.hf_checkpoint = models[-1] if models else None
+        return args
+
+    checked: list[str] = []
+
+    def check_tokenizer(student_path: str, teacher_path: str) -> None:
+        checked.append(student_path)
+        if student_path != str(tmp_path / "student"):
+            raise ValueError("a distillation teacher engine must use the student's token-to-ID vocabulary")
+
+    monkeypatch.setattr(startup, "parse_slime_args", parse)
+    monkeypatch.setattr(distill_algorithm, "validate_teacher_tokenizer", check_tokenizer)
+    teacher = {"teacher-url": "http://teacher:30001", "teacher-model-path": "/models/teacher", "teacher-timeout": 60.0}
+    component = slime_component.SlimeTrainingComponent(settings(teacher_options=teacher))
+    try:
+        job = TrainingJob(
+            "job-0",
+            "slime",
+            component.base_start,
+            job_data_ref(batch_for(0)),
+            {"objective": SLIME_ALGORITHMS["opd"]},
+            scenario="s",
+        )
+        # The check has no model: it leaves the tokenizer to each job's driver.
+        component.check_job(job)
+        assert checked == []
+        # Each job's driver parses with its scenario's model, and refuses a teacher of another vocabulary.
+        parameters = SlimeJobParameters.from_parameters(job.parameters)
+        root = slime_component.scenario_save_root(component.root, job.scenario)
+        slime_component.job_slime_arguments(component.save_root_settings(root, tmp_path / "student"), opd, parameters)
+        with pytest.raises(ValueError, match="token-to-ID vocabulary"):
+            slime_component.job_slime_arguments(
+                component.save_root_settings(root, tmp_path / "other"), opd, parameters
+            )
+        assert checked == [str(tmp_path / "student"), str(tmp_path / "other")]
     finally:
         component.close()
 
