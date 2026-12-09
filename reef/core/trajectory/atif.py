@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -91,6 +91,46 @@ def recorded_payload(item: TrajectorySample) -> Mapping[str, Any]:
     if any(key in last for key in ("messages", "input", "prompt")):
         return last
     return {**_project_exchange(item.trajectory), **last}
+
+
+def prompt_of(sample: TrajectorySample) -> str | None:
+    """The trace's last user message, the prompt an evaluation would run; ``None`` for a tool-only turn."""
+    messages = recorded_payload(sample).get("messages")
+    if not isinstance(messages, Sequence):
+        return None
+    for message in reversed(list(messages)):
+        if not isinstance(message, Mapping) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str) and content.strip():
+            return content
+        if isinstance(content, Sequence) and not isinstance(content, str):
+            text = "".join(
+                part.get("text", "") for part in content if isinstance(part, Mapping) and part.get("type") == "text"
+            )
+            if text.strip():
+                return text
+    return None
+
+
+def reply_of(sample: TrajectorySample) -> str | None:
+    """The final assistant text of a trajectory, read from its last agent step that is not copied context.
+
+    ``None`` when there is no such step, or when that step calls a tool: then the trace ends in the middle of a
+    run (one model call of several), and no reply exists yet.
+    """
+    for step in reversed(sample.trajectory["steps"]):
+        if not isinstance(step, Mapping) or step.get("source") != "agent" or step.get("is_copied_context"):
+            continue
+        if step.get("tool_calls"):
+            return None
+        message = step.get("message")
+        if isinstance(message, str):
+            return message
+        if isinstance(message, list):
+            return "".join(str(part.get("text", "")) for part in message if isinstance(part, Mapping))
+        return None
+    return None
 
 
 def string_fields(value: Mapping[str, Any], *, nested: str | None = None) -> bool:

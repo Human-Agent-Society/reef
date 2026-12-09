@@ -47,7 +47,6 @@ from urllib.parse import urlencode
 
 from reef_client import ReefClient, ReefClientError
 
-from recipes.beta.reefine.agent import launch_pi, tool_calls
 from reef.control.operations.harness import result_of
 from reef.execution.sandbox.process import LocalExecutor, ProgramTimeoutError
 from reef.harness.adapters import get_adapter
@@ -55,6 +54,7 @@ from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.trajectory import final_assistant_text
 from reef.harness.runs.vendor_install import AdapterProgram
 from reef.harness.tree import HarnessTree, render_tree
+from reef.train.harness_backend.methods.reefine.agent import launch_pi, tool_calls
 
 SERVICE_URL = "http://127.0.0.1:8901"  # serve-demo.yaml's port
 SCENARIO = "reefine-demo"  # this workload's isolated lane

@@ -3,7 +3,8 @@
 GEPA improves the text of an agent's harness by reflection. A reflection model reads a candidate's runs with their
 feedback and rewrites one file; Reef keeps the new tree when its mean validation score beats the served tree's. The
 recipe reproduces [GEPA](https://arxiv.org/abs/2507.19457), reflective prompt evolution, after upstream GEPA v0.1.2,
-and does not depend on the `gepa` package.
+and does not depend on the `gepa` package. The method is Reef's built-in harness method `gepa`; this directory holds
+its example.
 
 - **You will:** evolve the rules of a Pi harness on AIME 2025 problems, then score the first and the final tree on a
   held-out split.
@@ -42,8 +43,9 @@ One GEPA iteration starts in each job:
    child when its mean validation score is above the served tree's.
 5. The next job adds the validation scores to the archive.
 
-[`recipe.py`](recipe.py) names the class that runs each part. [`algorithm.py`](algorithm.py) describes the iteration
-and the metric-call budget, and [`archive.py`](archive.py) the Pareto fronts and parent sampling.
+The example's [`recipe.yaml`](examples/aime/recipe.yaml) names the method and the evaluation.
+[`algorithm.py`](../../reef/train/harness_backend/methods/gepa/algorithm.py) describes the iteration and the metric-call budget, and
+[`archive.py`](../../reef/train/harness_backend/methods/gepa/archive.py) the Pareto fronts and parent sampling.
 
 ## When to use it
 
@@ -61,20 +63,17 @@ The [settings reference](../../docs/reference/configuration-settings.rst#harness
 Recipe file ([`recipe.yaml`](examples/aime/recipe.yaml),
 [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
-- `recipe.implementation`: `recipes.gepa.recipe:GEPARecipe`. The class names the method, the size of a job and the
-  publication policy, so a recipe file sets none of them.
-- `recipe.config.evolution.method.config`: the fields of `GEPASettings` in [`algorithm.py`](algorithm.py), such as
-  `minibatch_size` (3), `max_metric_calls` and `components` (`[rules, skill]`). A job starts when `minibatch_size`
+- `recipe.implementation`: `reef.control.recipe.harness:HarnessEvolutionRecipe`, Reef's harness recipe.
+- `recipe.config.evolution.method.module`: `gepa`, the built-in method.
+- `recipe.config.evolution.method.config`: the fields of `GEPASettings` in [`algorithm.py`](../../reef/train/harness_backend/methods/gepa/algorithm.py), such
+  as `minibatch_size` (3), `max_metric_calls` and `components` (`[rules, skill]`). A job starts when `minibatch_size`
   reported runs wait; the recipe refuses a `recipe.jobs.job-samples` of another size.
-- `recipe.config.evolution.evaluation`: the validation `tasks` and a `scorer`. The policy is `compare` on the `mean`;
-  the recipe refuses another policy or statistic.
+- `recipe.config.evolution.evaluation`: the validation `tasks`, a `scorer`, and GEPA's validation pass:
+  `policy: compare` with `statistic: mean`. The method refuses another policy or statistic.
 
 Deployment file ([`serve.yaml`](examples/aime/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):
 
 - `harness.models.reflection`: the reflection model. Without it, the served model reflects.
-
-A recipe file of `reef.control.recipe.harness:HarnessEvolutionRecipe` with `evolution.method: recipes.gepa:GEPA` also runs
-the method. It must set `statistic: mean` and `recipe.jobs.job-samples` itself.
 
 ## Results
 
@@ -93,17 +92,22 @@ held-out gain of 16.00 points against 12.67 for upstream; the order changes betw
 
 ```text
 gepa/
-  __init__.py           exports GEPARecipe, GEPA, GEPASettings, Feedback and ScoreFeedback
-  recipe.py             GEPARecipe: the class of each part of an iteration, by the service that runs it
-  jobs.py               control: MinibatchJobData, the data of a job; one job is one minibatch
-  algorithm.py          training: GEPA, its settings, one proposal per job, and the archive update of the next job
-  evaluation.py         evaluation: ValidationMeanPolicy, the validation pass that keeps a child by its mean score
+  README.md             this page
+  examples/aime/        the AIME 2025 validation run: harness, seed tree, serve.yaml, recipe.yaml and results
+```
+
+The method is in [`reef/train/harness_backend/methods/gepa/`](../../reef/train/harness_backend/methods/gepa/):
+
+```text
+gepa/
+  __init__.py           exports GEPA, GEPASettings, Feedback and ScoreFeedback
+  algorithm.py          GEPA, its settings, its recipe checks, one proposal per job, and the archive update of the next job
   feedback.py           the minibatch examples and the Feedback hook that reflection reads
   archive.py            the candidates, Pareto fronts, parent sampling and budget, in state/archive.json
   components.py         the tree's evolvable files as named texts
   reflection.py         the upstream reflection prompt's rendering and its reply extractor
   reflection_prompt.md  the upstream reflection prompt, verbatim
-  examples/aime/        the AIME 2025 validation run: harness, seed tree, serve.yaml, recipe.yaml and results
 ```
 
-The tests are in [`tests/recipes/gepa/`](../../tests/recipes/gepa/).
+The method's tests are in [`tests/train/harness_backend/methods/gepa/`](../../tests/train/harness_backend/methods/gepa/),
+and the example's in [`tests/recipes/gepa/`](../../tests/recipes/gepa/).

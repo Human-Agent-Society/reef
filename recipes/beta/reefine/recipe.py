@@ -4,13 +4,18 @@
 one tree:
 
 1. ``recipe.py``: the four classes, the defaults of the ``evolution`` section, and the checks of a deployment.
-2. ``algorithm.py``: ``ReefineMethod.run``, one job step by step.
-3. ``agent.py`` and ``answer.py``: the two ways the method answers a request, the coding agent on pi and the
-   served model in text.
+2. ``reef/train/harness_backend/methods/reefine/algorithm.py``: ``ReefineMethod.run``, one job step by step.
+3. ``agent.py`` and ``answer.py`` beside it: the two ways the method answers a request, the coding agent on pi
+   and the served model in text.
 4. ``scorer.py``: ``AnswerScorer``, which scores the health task for the evaluation.
 
-Reefine's own code is the method. The report, the samples, the jobs and the publication policy are Reef's
-classes: the recipe names them and sets ``training_mode`` to ``manual``, so a job runs once per request.
+Reefine's own code is the method, Reef's built-in ``reefine``. The report, the samples, the jobs and the
+publication policy are Reef's classes: the recipe names them and sets ``training_mode`` to ``manual``, so a job
+runs once per request.
+
+The recipe keeps a class of its own because two of its defaults depend on the deployment's adapter, which a recipe
+file cannot read: the health task runs as a task directory on an adapter that plays task directories, and the
+default activation rule reviews the parts of ``REVIEWED_PARTS`` that the adapter's tree has.
 
 The recipe builds nothing. The class attributes and ``section_defaults`` declare the defaults that the loader
 merges under the recipe's ``evolution`` section. The defaults that depend on the deployment's adapter are set when
@@ -22,7 +27,7 @@ The deployment's ``harness.agent`` says where the coding agent that answers a re
 section names another. Without that section the method answers in text. ``ReefineMethod`` reads its own two
 settings from ``evolution.method.config``:
 ``trial_timeout_s``, the limit of each trial, and ``multimodal``, the gateway for images, embeddings, speech and
-decisions (``recipes.beta.reefine.multimodal``).
+decisions (``reef.train.harness_backend.methods.reefine.multimodal``).
 """
 
 from __future__ import annotations
@@ -32,7 +37,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
-from recipes.beta.reefine.algorithm import ReefineMethod
 from recipes.beta.reefine.scorer import HEALTH_TASK_DIRECTORY, AnswerScorer
 from reef.control.recipe.config_fields import config_field
 from reef.control.recipe.errors import RecipeConfigError
@@ -79,9 +83,10 @@ class ReefineRecipe(HarnessEvolutionRecipe):
     # A job holds the request of a person and the traces that the request names, possibly none. With training_mode
     # auto, each report also starts a job with its one trace.
     samples = ReportSamples
-    # training: ReefineMethod.run makes the tree of the job. It answers the request with a change to the tree:
-    # the coding agent on pi, else the served model in text. A job without a request learns one skill.
-    algorithm = ReefineMethod
+    # training: the built-in method reefine (ReefineMethod.run) makes the tree of the job. It answers the request
+    # with a change to the tree: the coding agent on pi, else the served model in text. A job without a request
+    # learns one skill.
+    algorithm = "reefine"
     # evaluation: whether the job's tree is kept. FloorPolicy runs the candidate alone on the deployment's tasks
     # and keeps it when every task meets the floor. On the health task this checks that the tree still works,
     # not that the change does what the person asked: the job's design and review and the person judge that.
