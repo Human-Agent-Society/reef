@@ -1136,7 +1136,8 @@ def test_task_pins_the_upstream_commit_and_ships_no_credentials() -> None:
     deployment = yaml.safe_load(serve)
     # The recipe is in the recipe file that run.sh mounts on the rollout's scenario; a job is one optimizer step.
     recipe = yaml.safe_load((EXAMPLE_DIR / "recipe.yaml").read_text(encoding="utf-8"))["recipe"]
-    assert recipe["implementation"] == "recipes.sao.recipe:SAORecipe"
+    assert recipe["implementation"] == "reef.control.recipe:WeightTrainingRecipe"
+    assert recipe["config"]["job-parameters"]["objective"] == "sao"
     # About a week of decision turns per step.
     options = recipe["config"]["job-parameters"]["options"]
     assert (

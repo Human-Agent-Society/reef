@@ -18,16 +18,16 @@ from tests.support.reference_algorithms import sao
 
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
-#: The reference of the SAO algorithm on Slime: each job's objective, and the workers' loss family.
-SAO = "recipes.sao.slime.algorithm:SaoAlgorithm"
+#: The built-in name of the SAO algorithm on Slime: each job's objective, and the workers' loss family.
+SAO = "sao"
 
 
 def _sao_backend_args(**overrides):
     values = {
         "loss_type": "policy_loss",
         "use_rollout_logprobs": False,
-        "custom_advantage_function_path": "recipes.sao.slime.worker.sao_advantages",
-        "custom_pg_loss_function_path": "recipes.sao.slime.worker.sao_loss",
+        "custom_advantage_function_path": "reef.train.slime_backend.objectives.sao.worker.sao_advantages",
+        "custom_pg_loss_function_path": "reef.train.slime_backend.objectives.sao.worker.sao_loss",
         "use_critic": True,
         "eps_clip": 0.3,
         "eps_clip_high": 5.0,

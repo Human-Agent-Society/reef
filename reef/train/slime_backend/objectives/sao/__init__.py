@@ -1,4 +1,6 @@
-"""SAO on the Slime backend, one module for each process that runs a part.
+"""SAO, Single-Rollout Asynchronous Optimization (arXiv:2607.07508), the built-in ``sao`` algorithm of Slime.
+
+A job names it in its ``objective`` parameter as ``sao``. Each module runs in one kind of process:
 
 - ``algorithm`` — the training service and each worker's start: ``SaoSettings``, ``SaoSchedule`` and
   ``SaoAlgorithm``, no torch. SAO trains a critic beside the actor; ``SaoAlgorithm.train`` runs the critic's

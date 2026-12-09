@@ -32,7 +32,6 @@ from reef.deploy.orchestrator import _Stack, resolve_deployment_config
 from reef.execution.listener import bind_listener
 from reef.train.slime_backend.launch import SlimeDeployment, slime_arguments
 
-RECIPE = "recipes.sao.recipe:SAORecipe"
 CONTROL_TOKEN_ENV = "REEF_REMOTE_CONTROL_TOKEN"
 FULL_WEIGHTS = ArtifactFormat("full")
 INFERENCE_TOKEN_ENV = "REEF_REMOTE_INFERENCE_TOKEN"

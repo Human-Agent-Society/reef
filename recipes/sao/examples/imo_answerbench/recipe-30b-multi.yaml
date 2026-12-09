@@ -1,13 +1,21 @@
-# The SAO recipe of serve-30b-multi.yaml beside this file. run.sh mounts it on the drivers' scenario once Reef
+# The SAO recipe file of serve-30b-multi.yaml beside this file. run.sh mounts it on the drivers' scenario once Reef
 # serves (SAO_SERVE_YAML=serve-30b-multi.yaml); SAO_BATCH comes from the shell:
 #   reef scenario mount sao-smoke recipes/sao/examples/imo_answerbench/recipe-30b-multi.yaml --token reef-local
 # The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
 # training host.
 model: ~/models/Qwen3-30B-A3B-Thinking-2507
 recipe:
-  implementation: recipes.sao.recipe:SAORecipe
+  implementation: reef.control.recipe:WeightTrainingRecipe
+  # A report holds one rollout and its score.
+  report: reef.core.reports:ScoredRolloutReport
   config:
     job-parameters:
+      # Slime's built-in SAO algorithm trains each job.
+      objective: sao
+      # SAO's options: the --sao-* flags of Slime.
+      algorithm_options:
+        length-adaptive-lambda: true
+        lambda-alpha: "1.5"
       # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
       options:
         num-rollout: "100000000"
@@ -38,5 +46,7 @@ recipe:
   algorithm:
     # How many artifacts a rollout can lag behind the served one and still train.
     max-artifact-lag: 4
-    length-adaptive-lambda: true
-    lambda-alpha: "1.5"
+pipeline:
+  # Each scored rollout is one sample, which trains by itself; a job holds the samples as they come.
+  samples:
+    module: reef.samples.scored_rollout:ScoredRolloutSamples

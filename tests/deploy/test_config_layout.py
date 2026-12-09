@@ -341,31 +341,34 @@ def test_a_deployment_file_refuses_a_reference_to_a_recipe_value(tmp_path):
 
 def test_recipe_config_refuses_the_removed_artifact_cadence():
     # The training backend's saves decide which versions become artifacts; no recipe setting does.
-    recipe = {"implementation": "recipes.sao.recipe:SAORecipe", "config": {"checkpoint-every-n-versions": 1}}
+    recipe = {
+        "implementation": "reef.control.recipe:WeightTrainingRecipe",
+        "config": {"checkpoint-every-n-versions": 1},
+    }
     with pytest.raises(DeployConfigError, match=r"unknown recipe\.config field: checkpoint_every_n_versions"):
         mounted(recipe)
 
 
 def test_recipe_config_refuses_a_stage_setting():
     # The training backend owns batch_size; the recipe config has no such field.
-    recipe = {"implementation": "recipes.sao.recipe:SAORecipe", "config": {"batch-size": 4}}
+    recipe = {"implementation": "reef.control.recipe:WeightTrainingRecipe", "config": {"batch-size": 4}}
     with pytest.raises(DeployConfigError, match=r"unknown recipe\.config field: batch_size"):
         mounted(recipe)
 
 
 def test_the_recipe_object_holds_the_settings_of_the_recipe_s_stages_and_algorithm():
     recipe = {
-        "implementation": "recipes.sao.recipe:SAORecipe",
+        "implementation": "reef.control.recipe:WeightTrainingRecipe",
         "samples": {"max-artifact-lag": 2},
         "jobs": {"job-samples": 4},
         "algorithm": {"lambda-alpha": 0.5},
-        "pipeline": {"samples": {"module": "recipes.sao.samples:SAOSamples"}},
+        "pipeline": {"samples": {"module": "reef.samples.scored_rollout:ScoredRolloutSamples"}},
     }
     settings = mounted(recipe)
     # The pipeline section names the samples class; the jobs stage names the recipe's own class (RFC #1861).
     assert settings.pipeline_settings == {
-        "samples": {"module": "recipes.sao.samples:SAOSamples", "config": {"max-artifact-lag": 2}},
-        "jobs": {"module": "recipes.sao.jobs:SAOJobData", "config": {"job-samples": 4}},
+        "samples": {"module": "reef.samples.scored_rollout:ScoredRolloutSamples", "config": {"max-artifact-lag": 2}},
+        "jobs": {"module": "reef.train.jobs.distill:DistillJobData", "config": {"job-samples": 4}},
     }
     assert settings.algorithm_options == {"lambda-alpha": 0.5}
 
@@ -376,7 +379,7 @@ def test_the_recipe_object_holds_the_settings_of_the_recipe_s_stages_and_algorit
 
 def test_a_mounted_recipe_refuses_the_older_key_recipe_objective():
     # recipe.objective was the older key of recipe.algorithm (removed by RFC #1918).
-    recipe = {"implementation": "recipes.sao.recipe:SAORecipe", "objective": {"lambda-alpha": 0.5}}
+    recipe = {"implementation": "reef.control.recipe:WeightTrainingRecipe", "objective": {"lambda-alpha": 0.5}}
     with pytest.raises(DeployConfigError, match=r"recipe\.objective"):
         mounted(recipe)
 

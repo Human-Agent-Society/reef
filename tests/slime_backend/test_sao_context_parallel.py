@@ -26,7 +26,7 @@ def context_parallel_worker(rank, rendezvous):
     from slime.backends.megatron_utils.cp_utils import all_gather_with_cp, slice_log_prob_with_cp
     from tests.support.reference_algorithms import sao
 
-    from recipes.sao.slime.worker import get_skip_observation_advantages_and_returns
+    from reef.train.slime_backend.objectives.sao.worker import get_skip_observation_advantages_and_returns
 
     values = torch.tensor([0.2, 0.3, 8, 9, 0.4, 0.6, 7, 0.1], dtype=torch.float64)
     mask = [1, 1, 0, 0, 1, 1, 0, 1]

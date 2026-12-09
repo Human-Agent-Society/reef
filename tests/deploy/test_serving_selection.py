@@ -19,7 +19,6 @@ from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.train.slime_backend.launch import SlimeDeployment
 from reef.train.tinker_backend.launch import TinkerDeployment
 
-RECIPE = "recipes.sao.recipe:SAORecipe"
 ADAPTER = ArtifactFormat("adapter", 16, ("all",))
 
 

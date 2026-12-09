@@ -368,7 +368,8 @@ gives what it needs.
 
 - **A critic.** SAO trains a value model beside the policy. ``SaoAlgorithm`` refuses a deployment without
   ``training.options.use-critic``. Its ``train`` runs the critic's updates, then the policy's
-  (`recipes/sao/slime/algorithm.py <../../recipes/sao/slime/algorithm.py>`__).
+  (`reef/train/slime_backend/objectives/sao/algorithm.py
+  <../../reef/train/slime_backend/objectives/sao/algorithm.py>`__).
 - **A teacher.** A distillation algorithm reads a teacher's distribution: the model itself (SDFT), a checkpoint
   that the workers load, or the deployment's ``teacher`` engine
   (`recipes/opd/slime/algorithm.py <../../recipes/opd/slime/algorithm.py>`__).

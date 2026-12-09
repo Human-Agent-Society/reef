@@ -185,7 +185,7 @@ Jobs
 - The result has the ID ``data_id``. Its ``samples`` are the samples that the job trains, in training order.
 - The default of a weight recipe, ``DistillJobData``, holds the samples as they come
   (`distill.py <../../../reef/train/jobs/distill.py>`__).
-- A jobs class's name ends in ``JobData`` by convention, such as ``SAOJobData``.
+- A jobs class's name ends in ``JobData`` by convention, such as ``SFTJobData``.
 - Its ``settings_type`` subclasses ``JobsSettings``, which holds ``job-samples`` and ``buffer-size``. Settings that
   subclass only ``PluginSettings`` refuse ``recipe.jobs.job-samples`` as an unknown field.
 - ``recipe.jobs.job-samples`` sets how many samples start a job.
@@ -266,6 +266,8 @@ backend runs. ``recipe.algorithm`` of the recipe file sets its options, which ea
 
 - ``sft`` on both backends: cross-entropy on each reply of the model.
 - ``slime_dataset`` on Slime: Slime's own rollouts and loss on a prompt dataset.
+- ``sao`` on Slime: SAO's critic beside the policy, which trains on single scored rollouts
+  (`SAO <../../../recipes/sao/README.md>`__).
 - Base classes to subclass on Tinker (`losses.py <../../../reef/train/tinker_backend/objectives/losses.py>`__):
   ``ImportanceSamplingLoss`` (the trajectory's advantage on each trained token) and ``ScoreCenteredLoss``
   (Spindle's ``cispo`` loss with score centering). ``TinkerCustomLoss``

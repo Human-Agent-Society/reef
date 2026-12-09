@@ -141,7 +141,7 @@ COOKBOOK_PACKAGE = "recipes"
 def recipe_source_root(config_path: str | Path) -> Path | None:
     """The directory that the recipe cookbook (``COOKBOOK_PACKAGE``) imports from, found beside the deployment file.
 
-    A scenario mounts a recipe such as ``recipes.sao.recipe:SAORecipe``, whose package is not pip-installed: the
+    A scenario mounts a recipe such as ``recipes.tttd.recipe:TTTDRecipe``, whose package is not pip-installed: the
     ``recipes/`` cookbook ships at the root of the source checkout, beside its ``pyproject.toml`` and above the
     deployment file that serves it. Walk up from the file to the nearest project root that holds the package and
     return it, so ``reef serve`` can put it on the import path of every process. A ``recipes`` package below the

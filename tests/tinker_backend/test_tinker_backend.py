@@ -572,7 +572,7 @@ def test_skip_and_an_algorithm_of_another_backend_do_not_mutate_remote(component
     skipped = train(component, batch(), reference(SkippingObjective()))
     assert skipped.state == "finished" and skipped.checkpoints == ()
     with pytest.raises(ValueError, match="must name a class that inherits TinkerAlgorithm"):
-        train(component, batch(2), "recipes.sao.slime.algorithm:SaoAlgorithm")
+        train(component, batch(2), "reef.train.slime_backend.objectives.sao.algorithm:SaoAlgorithm")
     assert not client.calls
 
 

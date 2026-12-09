@@ -12,15 +12,14 @@ from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import policy_trajectory
 
 from recipes.openclawrl import OpenClawRLJobData, OpenClawRLRecipe
-from recipes.sao import SAOJobData, SAORecipe
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe
 from reef.api.assembly.server import DeploymentRecipes, deployment_objects
 from reef.config.parsing import service_config_from_mapping
-from reef.control.recipe import Recipe, RecipeConfigError, load_recipe_config
+from reef.control.recipe import Recipe, RecipeConfigError, WeightTrainingRecipe, load_recipe_config
 from reef.control.recipe.config import recipe_config_from_mapping
 from reef.control.recipe.loading import build_recipe, load_recipe
 from reef.control.recipe.registry import recipe_class_for
-from reef.control.recipe.stages import PipelineSettings
+from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
@@ -29,7 +28,8 @@ from reef.core.reports import ScoredRolloutReport
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.http import InferenceProxyRuntime
 from reef.samples.context import PipelineContext
-from reef.train.jobs import NoJobData
+from reef.samples.scored_rollout import ScoredRolloutSamples
+from reef.train.jobs import DistillJobData, NoJobData
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.types import JobData
 
@@ -37,6 +37,21 @@ from reef.train.types import JobData
 def pipeline_stages(recipe_type: type[Recipe], section: dict) -> PipelineSettings:
     """The recipe's stages configured by a deployment ``pipeline`` section, with jobs of one sample."""
     return job_sized_stages(recipe_type.pipeline_spec(), section)
+
+
+#: The stages that SAO's recipe files name: each scored rollout is one sample, and a job holds the samples as they
+#: come.
+SAO_STAGES = PipelineSpec(ScoredRolloutSamples, DistillJobData)
+
+
+def sao_recipe(section: dict) -> WeightTrainingRecipe:
+    """The recipe of an SAO recipe file: the generic weight recipe with the ``sao`` objective, a report of one scored
+    rollout, and ``SAO_STAGES`` configured by a deployment ``pipeline`` section, with jobs of one sample."""
+    return WeightTrainingRecipe(
+        pipeline_stages=job_sized_stages(SAO_STAGES, section),
+        job_parameters={"objective": "sao"},
+        configured_report=ScoredRolloutReport,
+    )
 
 
 def tttd_grid(groups_per_step: int, rollouts_per_group: int) -> PipelineSettings:
@@ -47,39 +62,47 @@ def tttd_grid(groups_per_step: int, rollouts_per_group: int) -> PipelineSettings
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("recipe_type", [OpenClawRLRecipe, SAORecipe, TTTDRecipe])
-def test_a_pipeline_section_that_sets_max_staleness_is_refused_with_what_to_do(recipe_type) -> None:
+@pytest.mark.parametrize("spec", [OpenClawRLRecipe.pipeline_spec(), SAO_STAGES, TTTDRecipe.pipeline_spec()])
+def test_a_pipeline_section_that_sets_max_staleness_is_refused_with_what_to_do(spec) -> None:
     for key in ("max_staleness", "max-staleness"):
         with pytest.raises(
             PluginConfigError, match=r"max_staleness was removed.*Remove the key.*recipe\.algorithm\.max-artifact-lag"
         ):
-            pipeline_stages(recipe_type, {"samples": {"config": {key: 0}}})
+            job_sized_stages(spec, {"samples": {"config": {key: 0}}})
 
 
 @pytest.mark.unit
-def test_sao_takes_its_lag_bound_from_its_algorithm() -> None:
+def test_an_sao_recipe_file_takes_its_lag_bound_from_its_algorithm_section() -> None:
     def config(algorithm: dict, samples: dict) -> dict:
-        pipeline = {"samples": {"config": samples}, "jobs": {"config": {"job_samples": 1}}}
-        return {"pipeline": pipeline, **({"algorithm": algorithm} if algorithm else {})}
+        pipeline = {
+            "samples": {"module": "reef.samples.scored_rollout:ScoredRolloutSamples", "config": samples},
+            "jobs": {"config": {"job_samples": 1}},
+        }
+        return {
+            "data": {"job_parameters": {"objective": "sao"}},
+            "pipeline": pipeline,
+            **({"algorithm": algorithm} if algorithm else {}),
+        }
 
     def bound(algorithm: dict, samples: dict) -> int | None:
-        recipe = load_recipe(SAORecipe, config(algorithm, samples), {})
+        recipe = load_recipe(WeightTrainingRecipe, config(algorithm, samples), {})
         return recipe_trainer(
             recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT
         ).pipeline.recipe.max_artifact_lag
 
-    assert bound({}, {}) == 0, "SaoAlgorithm.max_artifact_lag"
+    # A recipe that names no algorithm class has the default bound of WeightAlgorithm.max_artifact_lag.
+    assert bound({}, {}) == 0
     assert bound({"max-artifact-lag": 18}, {}) == 18
     # The older key in the samples config still gives the bound, and the samples class never sees it.
     assert bound({}, {"max-artifact-lag": 18}) == 18
     for algorithm, samples in (({"max-artifact-lag": -1}, {}), ({}, {"max_artifact_lag": -1})):
         with pytest.raises(RecipeConfigError, match="max-artifact-lag must be a non-negative int"):
-            load_recipe(SAORecipe, config(algorithm, samples), {})
+            load_recipe(WeightTrainingRecipe, config(algorithm, samples), {})
 
 
 @pytest.mark.unit
 def test_control_keeps_the_lag_bound_out_of_the_jobs() -> None:
-    recipe = load_recipe(SAORecipe, {"algorithm": {"max-artifact-lag": 4, "lambda-alpha": "1.5"}}, {})
+    recipe = load_recipe(OpenClawRLRecipe, {"algorithm": {"max-artifact-lag": 4, "lambda-alpha": "1.5"}}, {})
     parameters = recipe.parameters_by_kind("slime")
     assert parameters["trajectory"]["algorithm_options"] == {"lambda-alpha": "1.5"}
 
@@ -97,19 +120,18 @@ def test_cookbook_weight_training_recipe_loss_family_mappings() -> None:
         recipe_type.__name__: resolve_objective(
             recipe_type.default_parameters("slime")["trajectory"]["objective"]
         ).loss_family
-        for recipe_type in (OpenClawRLRecipe, SAORecipe, TTTDRecipe)
+        for recipe_type in (OpenClawRLRecipe, TTTDRecipe)
     }
 
     assert mappings == {
         "OpenClawRLRecipe": "openclawrl",
-        "SAORecipe": "sao",
         "TTTDRecipe": "tttd",
     }
 
 
 def test_dotted_reference_resolves_an_external_recipe_class() -> None:
     assert recipe_class_for("reef.control.recipe.base:Recipe") is Recipe
-    assert recipe_class_for("recipes.sao.recipe:SAORecipe") is SAORecipe
+    assert recipe_class_for("recipes.openclawrl.recipe:OpenClawRLRecipe") is OpenClawRLRecipe
 
 
 @pytest.mark.parametrize(
@@ -140,12 +162,10 @@ def test_dotted_recipe_rejects_bad_references(reference: str, match: str) -> Non
             None,
         ),
         (
-            SAORecipe(
-                pipeline_stages=pipeline_stages(SAORecipe, {"jobs": {"config": {"buffer_size": 4}}}),
-            ),
+            sao_recipe({"jobs": {"config": {"buffer_size": 4}}}),
+            "recipe",
+            DistillJobData,
             "sao",
-            SAOJobData,
-            "recipes.sao.slime.algorithm:SaoAlgorithm",
             ScoredRolloutReport,
         ),
         (
@@ -227,7 +247,7 @@ def _turn_inference(agent_record_id: str, tokens: list[int], log_prob: float) ->
 @pytest.mark.parametrize(
     ("recipe", "metadata"),
     [
-        (SAORecipe(pipeline_stages=pipeline_stages(SAORecipe, {})), {}),
+        (sao_recipe({}), {}),
         (
             TTTDRecipe(pipeline_stages=tttd_grid(1, 3)),
             {
@@ -370,7 +390,7 @@ def deployment_settings(tmp_path, inference):
 
 def test_a_weight_recipe_on_a_deployment_that_trains_no_weights_requires_a_training_backend(tmp_path) -> None:
     settings = deployment_settings(tmp_path, {"upstream-url": "http://127.0.0.1:30000"})
-    recipe = DeploymentRecipes(settings, {}).load({"implementation": "recipes.sao.recipe:SAORecipe"})
+    recipe = DeploymentRecipes(settings, {}).load({"implementation": "reef.control.recipe:WeightTrainingRecipe"})
     live = deployment_objects(settings, {}, runs_training=False)
 
     with pytest.raises(RecipeConfigError, match="requires the facts of its training backend"):
@@ -415,7 +435,7 @@ def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
     second = first.with_metadata(source_agent_record_id="i2", reward=1.5)
     third = first.with_metadata(source_agent_record_id="i3", reward=1.0)
     checked = set()
-    for recipe_type in (OpenClawRLRecipe, SAORecipe, TTTDRecipe):
+    for recipe_type in (OpenClawRLRecipe, TTTDRecipe):
         objective = recipe_type.default_parameters("slime")["trajectory"]["objective"]
         expected_family = resolve_objective(objective).loss_family
         assert recipe_type.pipeline_spec().jobs is not NoJobData
@@ -442,7 +462,7 @@ def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
         assert algorithm.loss_family == expected_family, recipe_type.__name__
         assert resolve_loss_family(loss_family_reference(algorithm)).loss_family == expected_family
         checked.add(recipe_type.__name__)
-    assert checked == {"OpenClawRLRecipe", "SAORecipe", "TTTDRecipe"}
+    assert checked == {"OpenClawRLRecipe", "TTTDRecipe"}
 
 
 def test_opd_recipe_uses_configured_runtime() -> None:

@@ -100,7 +100,7 @@ and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ g
 
 ``recipe.implementation`` in the recipe file names the recipe class:
 
-- A weight recipe names its class, such as ``recipes.sao.recipe:SAORecipe``.
+- A weight recipe names its class, such as ``recipes.tttd.recipe:TTTDRecipe``.
 - A weight method without a recipe class names ``reef.control.recipe:WeightTrainingRecipe``, and its recipe file
   names the report type, the samples and jobs classes and the objective, as `SFT <recipes/sft.rst>`__ does.
 - A harness recipe names its class, such as ``recipes.gepa.recipe:GEPARecipe``, with the method's own settings in

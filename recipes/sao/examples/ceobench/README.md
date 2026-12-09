@@ -314,7 +314,7 @@ harness/               the benchmark's bash agent (imports reef_client, not reef
   harbor_agent.py        plays one trial with the agent served by Reef and its weeks credited
   report.py              the reward, from weeks and valuation to scaled scores, posting, and the pacer
 serve.yaml             Reef + Ray + Slime/Megatron + SGLang, Qwen3.6-27B through LoRA, critic on the actor GPUs
-recipe.yaml            the SAO recipe, which run.sh mounts on the rollout's scenario
+recipe.yaml            the recipe file of the sao algorithm, which run.sh mounts on the rollout's scenario
 docker-compose.yaml    the stack in the reef image with host networking and six GPUs
 run.py                 one rollout, trained while it is played
 run.sh                 brings the stack up, mounts the recipe, and runs run.py through reef-eval

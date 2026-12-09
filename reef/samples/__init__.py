@@ -45,6 +45,8 @@ Samples classes, each with its stage:
   teacher sequence. ``TeacherRenderer`` renders the teacher's request with the served model's chat template.
 * ``SFTSamples`` (``sft.py``): the samples class of supervised fine-tuning: one report into the recorded request with
   its target response.
+* ``ScoredRolloutSamples`` (``scored_rollout.py``): one scored rollout into one trajectory sample that trains by
+  itself, with the time of its last call; SAO's examples use it.
 * ``GeneratedTaskSamples`` (subpackage ``generated_tasks``): the samples class of the generated-task method: new
   Harbor tasks from a description and, optionally, from recorded sessions.
   Its stage gives each published train task to the pipeline (``made_samples``), which stores it as a sample; the

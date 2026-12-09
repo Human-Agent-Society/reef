@@ -330,7 +330,10 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     # Reef server as an environment variable once its service is up.
     environ = {TEACHER_URL_ENV: "http://127.0.0.1:30010"}
     arguments = [*slime_arguments(runtime["settings"]), *native_arguments(parameters.get("options", {}))]
-    algorithm_options = job_algorithm_options(recipe_settings_from_mapping(config).algorithm_options)
+    # The recipe's own algorithm options, unless the job parameters give them, as WeightTrainingRecipe does.
+    algorithm_options = parameters.get(
+        "algorithm_options", job_algorithm_options(recipe_settings_from_mapping(config).algorithm_options)
+    )
     options = {**algorithm_options, **teacher_options(runtime["settings"], environ)}
     flags = native_arguments({f"{loss_family}-{name}": value for name, value in options.items()})
     written = any(argument.startswith("--loss-type") for argument in arguments)
@@ -674,9 +677,7 @@ def test_critic_steps_per_actor_defaults_to_the_paper_k() -> None:
     args, _ = parser.parse_known_args(_REQUIRED_BASELINE)
 
     assert args.critic_steps_per_actor is None
-    bound = resolve_loss_family("recipes.sao.slime.algorithm:SaoAlgorithm").bind(
-        critic_steps_per_actor=args.critic_steps_per_actor
-    )
+    bound = resolve_loss_family("sao").bind(critic_steps_per_actor=args.critic_steps_per_actor)
     assert bound.schedule.critic_steps_per_actor == 2
 
 

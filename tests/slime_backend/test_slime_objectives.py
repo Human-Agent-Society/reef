@@ -10,7 +10,6 @@ import pytest
 from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.trajectories import policy_trajectory
 
-from recipes.sao.slime.algorithm import SaoAlgorithm
 from recipes.tttd.advantages import adaptive_entropic_advantages
 from recipes.tttd.slime.algorithm import TttdAlgorithm
 from reef.core.plugins import PluginConfigError
@@ -23,6 +22,7 @@ from reef.train.slime_backend.objectives.loss_families import (
     resolve_loss_family,
 )
 from reef.train.slime_backend.objectives.native import SlimeNativeAlgorithm
+from reef.train.slime_backend.objectives.sao.algorithm import SaoAlgorithm
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.signals import TrainingSignal
@@ -55,7 +55,7 @@ def plain_preparation(batch, state):
 
 
 def test_a_built_in_name_resolves_to_its_algorithm_class():
-    assert set(BUILTIN_ALGORITHMS) == {"sft", "slime_dataset"}
+    assert set(BUILTIN_ALGORITHMS) == {"sao", "sft", "slime_dataset"}
     sft = resolve_objective("sft")
     assert type(sft) is SftAlgorithm and sft.loss_family == "sft"
     # Each resolution builds a new instance, which prepares the job.
@@ -109,7 +109,7 @@ def test_an_unknown_name_lists_the_built_in_names():
     with pytest.raises(
         ValueError,
         match=(
-            r"unknown Slime objective 'missing': the built-in ones are sft, slime_dataset; "
+            r"unknown Slime objective 'missing': the built-in ones are sao, sft, slime_dataset; "
             r"or name a 'package\.module:WeightAlgorithm' class"
         ),
     ):
@@ -206,7 +206,8 @@ def test_group_advantages_are_computed_before_optimizer_partitioning():
 
 def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_class():
     # The process imports the recipe class that the config names, and nothing that registers an objective. A recipe
-    # names its algorithm classes, so the recipe's import loads their modules. They load no torch, Ray or Slime.
+    # names its algorithm classes, so the recipe's import loads their modules. They load no torch, Ray or Slime, and
+    # neither does a built-in algorithm such as sao.
     subprocess.run(
         [
             sys.executable,
@@ -216,15 +217,17 @@ def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_c
                 "from reef.control.recipe.registry import recipe_class_for\n"
                 "coral = recipe_class_for('recipes.beta.coral.recipe:CoralRecipe')\n"
                 "recipes = [coral] + [recipe_class_for(f'recipes.{name}.recipe:{cls}') for name, cls in (\n"
-                "    ('tttd', 'TTTDRecipe'), ('sao', 'SAORecipe'), ('openclawrl', 'OpenClawRLRecipe'))]\n"
+                "    ('tttd', 'TTTDRecipe'), ('openclawrl', 'OpenClawRLRecipe'))]\n"
                 "from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family\n"
                 "from reef.train.slime_backend.objectives import resolve_objective\n"
                 "from reef.train.step_scheduling import StepScheduling\n"
-                "for recipe in recipes:\n"
-                "    objective = resolve_objective(recipe.default_parameters('slime')['trajectory']['objective'])\n"
+                "names = [recipe.default_parameters('slime')['trajectory']['objective'] for recipe in recipes]\n"
+                "for name in [*names, 'sao']:\n"
+                "    objective = resolve_objective(name)\n"
                 "    objective.validate_scheduling(StepScheduling())\n"
                 "    family = resolve_loss_family(loss_family_reference(objective))\n"
-                "    assert loss_family_reference(family).endswith(':' + type(family).__name__)\n"
+                "    reference = loss_family_reference(family)\n"
+                "    assert reference == family.loss_family or reference.endswith(':' + type(family).__name__)\n"
                 "assert not {'torch', 'ray', 'slime', 'tinker'} & sys.modules.keys()\n"
             ),
         ],

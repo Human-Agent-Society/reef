@@ -24,7 +24,7 @@ uses the deployment's model:
      config:
        components:
          weights:
-           implementation: recipes.sao.recipe:SAORecipe
+           implementation: recipes.tttd.recipe:TTTDRecipe
            config:
              pipeline: {jobs: {config: {job_samples: 8, buffer_size: 32}}}
          harness:
