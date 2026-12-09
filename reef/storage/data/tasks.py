@@ -368,6 +368,16 @@ class TaskFileStore(Plugin, ABC):
         hold the digest.
         """
 
+    def stored_path(self, scenario: str, digest: str) -> Path:
+        """Return a local task directory with the files of ``digest`` as ``write`` saved them.
+
+        A store whose ``path`` gives a view of the files for trials overrides this method. Such a view can rewrite
+        files, or wait until a build makes something that the trials need. A template build reads this directory,
+        because the build makes that thing itself. The default is ``path``. Raises ``TaskStoreError`` if the store
+        does not hold the digest.
+        """
+        return self.path(scenario, digest)
+
     def hold(self, path: Path) -> AbstractContextManager[None]:
         """Keep ``path``, a directory that ``path`` returned, on disk until the block ends.
 

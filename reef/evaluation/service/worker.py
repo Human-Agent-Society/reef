@@ -638,8 +638,10 @@ class TaskTemplateWorker(QueueWorker):
 
     Values: as ``QueueWorker``, on the template items of the evaluations queue (``TASK_TEMPLATE_KIND``), with one
     item in each slot. An item's payload is the payload of the task's first rollout (``EvaluationRollout``).
-    ``endpoints`` gives each task's directory and the owner that the scenario's record stores now, and ``builder``
-    makes the task's templates ready for that owner (``TaskTemplateBuilder.build_for_version``). An item whose payload
+    ``endpoints`` gives the directory of each task's stored files (``stored_task_version``) and the owner that the
+    scenario's record stores now, and ``builder`` makes the task's templates ready for that owner
+    (``TaskTemplateBuilder.build_for_version``). The trials' view of a task can wait until that build is done, so the
+    item reads the stored files and waits in ``builder`` only. An item whose payload
     names an owner fails for good, with no build, when the record stores another owner or none. An item that an older
     Reef queued names no owner, so the record's owner alone counts. Every failure of a build is retryable, until the
     item uses up its attempts. Control adds a task's rollouts once its item is final, also when the build failed. The
@@ -689,7 +691,7 @@ class TaskTemplateWorker(QueueWorker):
                 f"scenario {rollout.scenario!r} has {found} now, not {rollout.owner!r}, the owner of the evaluation's "
                 f"tasks: the templates of task {rollout.task_name!r} are not built for another owner"
             )
-        task_directory, task_digest = self.endpoints.task_version(rollout)
+        task_directory, task_digest = self.endpoints.stored_task_version(rollout)
         if rollout.task_digest is not None and task_digest != rollout.task_digest:
             raise ItemFailedError("the task resolver returned different files from the pinned version")
         images = asyncio.run(

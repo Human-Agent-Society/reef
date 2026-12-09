@@ -262,6 +262,16 @@ class SampleStore:
         uses.sort(key=lambda use: use.sequence)
         return tuple(stored for batch in batched(uses, MAX_QUERY_LIMIT) for stored in self.stored(batch))
 
+    def task_item(self, task_name: str) -> StoredItem | None:
+        """The task item ``task_name`` without its content, when the scenario uses it; else None.
+
+        Unlike ``read``, it gives no task directory. A task file store can wait before it gives a directory
+        (``TaskFileStore.path``), so a caller that holds a lock reads the item here and the directory after the lock.
+        """
+        splits = self.data.item_splits(self.owner, self.scenario, (task_name,))
+        items = self.data.read_many(self.owner, list(splits), content=False)
+        return next((item for item in items if item.kind == "task"), None)
+
     def listed(self, sample_ids: Sequence[str]) -> tuple[ListedSample, ...]:
         """The samples of ``sample_ids`` that the scenario uses, without their content, one for each item, in the
         order of their items, as ``read`` gives them. It reads ``MAX_QUERY_LIMIT`` at a time and no content, so a
