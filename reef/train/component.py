@@ -353,8 +353,8 @@ class TrainingBackendFacts(ABC):
     ``name``, ``artifact_format``, ``shares_scenarios`` and ``concurrent_jobs`` equal the component's,
     ``parameters_schema(kind)`` equals ``component.parameters_schema(kind)``, ``check_root_start(root)`` raises
     exactly when ``component.root_start(root)`` raises, and ``check_import_start(artifact_dir)`` exactly when
-    ``component.import_start(artifact_dir)`` raises, each with the same message. ``builtin_algorithms`` holds
-    exactly the names, without ``:``, that the component resolves as a job's ``objective``
+    ``component.import_start(artifact_dir)`` raises, each with the same message. ``builtin_algorithms``, when it is
+    not None, holds exactly the names, without ``:``, that the component resolves as a job's ``objective``
     (``reef.train.objectives.resolve_algorithm``). The component holds a value and answers these members from it,
     and the facts read the built-in names from the table that the component resolves them with, so the two cannot
     differ. Only the facts state the default start: the component has no ``default_start`` and no
@@ -475,15 +475,17 @@ class TrainingBackendFacts(ABC):
 
     @property
     @abstractmethod
-    def builtin_algorithms(self) -> frozenset[str]:
+    def builtin_algorithms(self) -> frozenset[str] | None:
         """The names of the backend's built-in algorithms: each name, without ``:``, that a job's ``objective`` can
-        give. A job names any other algorithm by the ``package.module:Name`` reference of its class, which the
-        backend imports when it checks the job. A backend that runs no weight algorithm states an empty set.
+        give; or None for a backend whose names depend on each job and that checks a job's ``objective`` only when it
+        admits the job, such as a backend whose jobs each name their own training image. A job names any other
+        algorithm by the ``package.module:Name`` reference of its class, which the backend imports when it checks
+        the job. A backend that runs no weight algorithm states an empty set.
 
         Purpose: control refuses a recipe whose jobs name another algorithm by a name when it mounts the recipe
         (``reef.control.scenario.live_objects.check_recipe_objects``), so the error comes before any job uses data.
-        Every backend states its names: a default would refuse every name, such as ``sft``, of a backend that
-        forgot to state them.
+        With None, control checks no name at mount. Every backend states its names, or None: a default would refuse
+        every name, such as ``sft``, of a backend that forgot to state them.
         """
 
     @property
