@@ -18,7 +18,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.job_data import JobData, Sample, TrajectorySample
-from reef.core.trajectory.atif import atif_messages
+from reef.core.trajectory.atif import atif_messages, step_finish_reason
+from reef.core.trajectory.payloads import ABNORMAL_FINISH_REASONS
 
 
 def flatten_content(content: Any) -> str:
@@ -144,7 +145,11 @@ def trajectory_tools(trajectory: Mapping[str, Any]) -> list[dict[str, Any]] | No
 
 def trained_turns(trajectory: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[int]]:
     """The chat messages of an ATIF trajectory, normalized for a chat template, and the positions of its trained
-    turns: the agent steps that are not copied context (``render_trajectory``).
+    turns: the agent steps that are not copied context and whose call did not end abnormally (``render_trajectory``).
+
+    A call ended abnormally when its step's ``metrics.extra.finish_reason`` is in ``ABNORMAL_FINISH_REASONS``: a
+    truncated reply, for example, would train as a complete turn with the template's end of turn after it. A step
+    without a finish reason trains, as in an uploaded trajectory.
 
     ``ValueError``: ``is_copied_context`` is not a boolean; the trajectory has no agent step that trains, or its first
     trained step has no step before it. A trajectory that passes may still fail to render, with a chat template that
@@ -153,13 +158,22 @@ def trained_turns(trajectory: Mapping[str, Any]) -> tuple[list[dict[str, Any]], 
     steps = trajectory.get("steps") or []
     conversation = normalize_messages_for_template(atif_messages(trajectory))
     # atif_messages turns each agent step into exactly one assistant message, in step order.
-    copied = [step.get("is_copied_context", False) for step in steps if step["source"] == "agent"]
+    agent_steps = [step for step in steps if step["source"] == "agent"]
+    copied = [step.get("is_copied_context", False) for step in agent_steps]
     if any(not isinstance(value, bool) for value in copied):
         raise ValueError("ATIF is_copied_context must be a boolean")
+    abnormal = [step_finish_reason(step) in ABNORMAL_FINISH_REASONS for step in agent_steps]
     agent_turns = [index for index, message in enumerate(conversation) if message["role"] == "assistant"]
-    trained = [index for index, is_copied in zip(agent_turns, copied, strict=True) if not is_copied]
+    trained = [
+        index
+        for index, is_copied, is_abnormal in zip(agent_turns, copied, abnormal, strict=True)
+        if not is_copied and not is_abnormal
+    ]
     if not trained:
-        raise ValueError("a trajectory needs one or more agent steps to train; copied context steps train nothing")
+        raise ValueError(
+            "a trajectory needs one or more agent steps to train; copied context steps and steps whose call ended "
+            "abnormally train nothing"
+        )
     if trained[0] == 0:
         raise ValueError("a trajectory needs a system or user step before its first trained agent step")
     return conversation, trained
@@ -168,8 +182,9 @@ def trained_turns(trajectory: Mapping[str, Any]) -> tuple[list[dict[str, Any]], 
 def render_trajectory(template: ChatTemplate, trajectory: Mapping[str, Any]) -> tuple[RenderedTrajectory, ...]:
     """Render an ATIF trajectory with ``template`` as the serving engine rendered each call, in one or more segments.
 
-    Each agent step that is not copied context trains. An agent step with ``is_copied_context: true`` (ATIF's mark
-    for a step copied from earlier context) is context: it renders, and it trains nothing. The tools are the agent's
+    Each agent step that is not copied context trains, unless its call ended abnormally (``trained_turns``). An
+    agent step with ``is_copied_context: true`` (ATIF's mark for a step copied from earlier context), or whose call
+    ended abnormally, is context: it renders, and it trains nothing. The tools are the agent's
     ``tool_definitions``. The steps after the last trained turn train nothing and are left out.
 
     Each trained turn renders as its call did: the conversation before it with the generation prompt, then the turn.

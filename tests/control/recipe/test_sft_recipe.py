@@ -484,7 +484,7 @@ def test_copied_context_agent_steps_render_and_train_nothing(tokenizer: TurnToke
     ("steps", "reason"),
     [
         ((ASK, THANKS), "needs one or more agent steps"),
-        ((ASK, {**ANSWER, "is_copied_context": True}), "copied context steps train nothing"),
+        ((ASK, {**ANSWER, "is_copied_context": True}), "copied context steps and steps whose call ended abnormally"),
         ((ASK, {**ANSWER, "is_copied_context": "yes"}), "is_copied_context must be a boolean"),
         ((ANSWER, THANKS), "needs a system or user step before its first trained agent step"),
         (({"step_id": 1, "message": "no source"},), "string source"),
