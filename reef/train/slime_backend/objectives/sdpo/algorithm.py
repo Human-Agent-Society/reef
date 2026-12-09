@@ -1,11 +1,11 @@
 """Training, in the training service: SDPO's algorithm on Slime, and its settings.
 
 The training service resolves ``SdpoAlgorithm`` when it starts, and so does each GPU worker. Once for each job,
-the service calls ``prepare_job`` with the job's data, which is one complete sampling step (``jobs.py``). Every
-job trains, and no sample has an advantage: the signal of a sample is its teacher's distribution, which the
-workers compute. For each optimizer step, the class parses the options of ``recipe.algorithm``, the ``--sdpo-*``
-flags, into ``SdpoSettings``, checks the backend's arguments, and shapes each sample into the row that the
-workers get: the student's tokens, the teacher sequence, and the sample's weight. The base class
+the service calls ``prepare_job`` with the job's data, which is one complete sampling step
+(``reef.train.jobs.grid``). Every job trains, and no sample has an advantage: the signal of a sample is its teacher's
+distribution, which the workers compute. For each optimizer step, the class parses the job's ``algorithm_options``,
+the ``--sdpo-*`` flags, into ``SdpoSettings``, checks the backend's arguments, and shapes each sample into the row
+that the workers get: the student's tokens, the teacher sequence, and the sample's weight. The base class
 ``DistillAlgorithm`` holds that part, which SDPO shares with SDFT and OPD. This module imports no torch. The loss
 runs on the GPU workers, in the two functions of ``worker.py`` that the class names.
 """
@@ -50,7 +50,7 @@ class SdpoAlgorithm(DistillAlgorithm):
 
     Values: the attributes of ``DistillAlgorithm``; ``name`` is ``sdpo``, the settings are
     ``SdpoSettings``, and a job trains its data once.
-    Purpose: ``SDPORecipe.algorithm`` names it, and a job's ``objective`` parameter selects it by its reference. Each
+    Purpose: a job's ``objective`` parameter ``sdpo`` selects it (``BUILTIN_ALGORITHMS``). Each
     worker imports the two functions that the class names: the self-teacher's pass before the worker trains the
     job's samples (``before_train``), and the loss of each optimizer step (``loss``). A sample whose teacher read no demonstration and no feedback has the weight 0 in its row.
     """
@@ -61,9 +61,9 @@ class SdpoAlgorithm(DistillAlgorithm):
     supports_multiple_epochs = False
     settings_type = SdpoSettings
     # GPU workers, before they train the job's samples: the self-teacher's pass over each sample.
-    before_train = "recipes.sdpo.slime.worker:sdpo_actor_pre_train"
+    before_train = "reef.train.slime_backend.objectives.sdpo.worker:sdpo_actor_pre_train"
     # GPU workers, at each optimizer step: the divergence on the student's top-K ids.
-    loss = "recipes.sdpo.slime.worker:sdpo_loss"
+    loss = "reef.train.slime_backend.objectives.sdpo.worker:sdpo_loss"
 
     def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         # Every job trains, as in the default; SDPO only refuses a job without samples, which is no sampling step.

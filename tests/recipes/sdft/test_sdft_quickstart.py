@@ -59,11 +59,11 @@ def test_four_reports_make_one_job_of_the_sdft_algorithm(pipeline) -> None:
 
     reported_call(pipeline, "What is 3 + 1?", "It is 4.", "Answer: 4")
     job = pipeline.next_job()
-    # The quickstart's backend is Slime: each job names the recipe's Slime class, with the options of recipe.algorithm
-    # and the training hyperparameters of the recipe file's job-parameters.
+    # The quickstart's backend is Slime: each job names Slime's built-in sdft algorithm, with the algorithm's
+    # options and the training hyperparameters of the recipe file's job-parameters.
     assert job is not None
     assert {key: value for key, value in job.parameters.items() if key != "options"} == {
-        "objective": "recipes.sdft.slime.algorithm:SdftAlgorithm",
+        "objective": "sdft",
         "algorithm_options": {"divergence": "forward"},
     }
     assert job.parameters["options"]["global-batch-size"] == 4

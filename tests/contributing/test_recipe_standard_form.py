@@ -49,7 +49,7 @@ def reference(recipe: type[Recipe]) -> str:
 @pytest.mark.unit
 def test_the_repository_has_the_recipes_that_the_test_checks() -> None:
     names = {recipe.__name__ for recipe in RECIPES}
-    assert {"MinimalRecipe", "SDFTRecipe", "SAORecipe", "TTTDRecipe", "ReefineRecipe"} <= names
+    assert {"MinimalRecipe", "SAORecipe", "TTTDRecipe", "ReefineRecipe"} <= names
 
 
 @pytest.mark.unit

@@ -92,6 +92,6 @@ harbor/chemistry/
     stage.py                    the runner: samples each grid, reports it, waits, evaluates
   tests/grade.py                the verifier: the last test score from the runner's curve
 serve.yaml                      the training stack: Qwen3-8B on four GPUs
-recipe.yaml                     the sdpo recipe, which run.sh mounts on the rollout's scenario
+recipe.yaml                     the recipe file of the sdpo algorithm, which run.sh mounts on the rollout's scenario
 results/                        the learning curve of the recorded run
 ```

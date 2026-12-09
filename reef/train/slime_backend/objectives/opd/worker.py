@@ -5,8 +5,8 @@ when it starts. Before a worker trains the samples of a job, it calls ``opd_acto
 samples. It then calls ``opd_loss`` for each micro-batch of each optimizer step, with the logits of the training
 forward pass.
 
-A sample holds one token sequence: the request, then the student's reply (``samples.py``). The teacher is a
-separate, frozen model with the student's token ids. It reads that same sequence, so the teacher and the student
+A sample holds one token sequence: the request, then the student's reply (``reef.samples.distill``). The teacher is
+a separate, frozen model with the student's token ids. It reads that same sequence, so the teacher and the student
 each give a probability to each token of the reply that the student sampled. The loss lowers the student's
 probability of a token that the teacher finds less likely than the student does, and raises it in the other
 case: an estimate of the reverse KL, KL(student || teacher), at the sampled tokens.

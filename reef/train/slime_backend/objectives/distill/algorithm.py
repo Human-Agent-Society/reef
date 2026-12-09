@@ -1,6 +1,6 @@
-"""The driver side of a distillation family: its settings, its wire row and the base every recipe subclasses.
+"""The driver side of a distillation family: its settings, its wire row and the base every family subclasses.
 
-A recipe's family is a thin subclass of :class:`DistillAlgorithm`: it names
+A distillation family, such as the built-in ``sdft``, ``opd`` and ``sdpo``, is a thin subclass of :class:`DistillAlgorithm`: it names
 itself (``loss_family``), carries its defaults in a :class:`DistillAlgorithmSettings`
 subclass, and its worker module forwards the worker hooks to
 :mod:`.objective` or writes them with that module's step functions.

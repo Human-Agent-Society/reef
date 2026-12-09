@@ -3,7 +3,7 @@
 The training service resolves ``OpdAlgorithm`` when it starts, and so does each GPU worker. Once for each job,
 the service calls ``prepare_job`` with the job's data. Every job trains, and no sample has an advantage: the
 signal of a sample is its teacher's log-probabilities. For each optimizer step, the class parses the options of
-``recipe.algorithm``, the ``--opd-*`` flags, into ``OpdSettings``, checks the backend's arguments, and shapes
+the job's ``algorithm_options``, the ``--opd-*`` flags, into ``OpdSettings``, checks the backend's arguments, and shapes
 each sample into the row that the workers get: the student's tokens, with the teacher sequence beside them,
 which in OPD is the same sequence. The base class ``DistillAlgorithm`` holds that part, which OPD shares with
 SDFT and SDPO. This module imports no torch.
@@ -15,7 +15,7 @@ process scores the batch:
   gives its address as ``--opd-teacher-url``. ``DistillAlgorithm.bind`` then makes a ``TeacherEngine`` client,
   and ``DistillAlgorithm.prepare_rollout`` sends each sample's token sequence to the engine before the step, in
   the training service. The engine returns the teacher's log-probability of each token of the reply.
-- a teacher checkpoint, ``teacher-checkpoint`` under ``recipe.algorithm``: weights that fit the student's
+- a teacher checkpoint, the ``teacher-checkpoint`` option: weights that fit the student's
   model and parallel layout. The GPU workers load them once and score the batch before each step
   (``worker.py``).
 
@@ -60,7 +60,7 @@ class OpdAlgorithm(DistillAlgorithm):
 
     Values: the attributes of ``DistillAlgorithm``; ``name`` is ``opd``, the settings are ``OpdSettings``,
     and a job trains its data once.
-    Purpose: ``OPDRecipe.algorithm`` names it, and a job's ``objective`` parameter selects it by its reference. Each
+    Purpose: a job's ``objective`` parameter ``opd`` selects it (``BUILTIN_ALGORITHMS``). Each
     worker imports the two functions that the class names: the teacher's scores before the worker trains the
     job's samples (``before_train``), and the loss of each optimizer step (``loss``).
     """
@@ -71,9 +71,9 @@ class OpdAlgorithm(DistillAlgorithm):
     supports_multiple_epochs = False
     settings_type = OpdSettings
     # GPU workers, before they train the job's samples: the teacher scores the tokens that the student sampled.
-    before_train = "recipes.opd.slime.worker:opd_actor_pre_train"
+    before_train = "reef.train.slime_backend.objectives.opd.worker:opd_actor_pre_train"
     # GPU workers, at each optimizer step: the reverse KL at each sampled token.
-    loss = "recipes.opd.slime.worker:opd_loss"
+    loss = "reef.train.slime_backend.objectives.opd.worker:opd_loss"
 
     def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         # Every job trains, as in the default; OPD only refuses a job without samples.

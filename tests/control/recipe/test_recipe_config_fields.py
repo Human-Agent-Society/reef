@@ -402,9 +402,7 @@ def test_default_build_requires_a_jobs_stage() -> None:
 
 
 @pytest.mark.unit
-def test_opd_config_keeps_objective_options_out_of_recipe_fields() -> None:
-    from recipes.opd import OPDRecipe
-
+def test_weight_recipe_config_keeps_objective_options_out_of_recipe_fields() -> None:
     # The stage settings belong to the pipeline section, and the objective options to the backend.
     for name in ("batch_size", "max_teacher_tokens", "teacher_checkpoint", "tokenizer_path"):
-        assert name not in {argument.name for argument in config_arguments(OPDRecipe)}
+        assert name not in {argument.name for argument in config_arguments(WeightTrainingRecipe)}

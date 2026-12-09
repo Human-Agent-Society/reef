@@ -256,12 +256,13 @@ are in three layers. Most algorithms write only the first:
    * - The contract
      - ``loss``, ``token_loss``, ``token_advantages``, ``before_train``, ``at_worker_start``
      - The worker functions. Each attribute names one function as a reference ``package.module:function``, such
-       as ``recipes.sdft.slime.worker:sdft_loss``. ``loss`` is required for ``custom_loss``.
+       as ``reef.train.slime_backend.objectives.sdft.worker:sdft_loss``. ``loss`` is required for ``custom_loss``.
    * - The contract
      - ``settings_type``
      - The algorithm's options: a frozen dataclass. Each field ``name`` is the flag ``--<algorithm>-<name>``.
-       The recipe file sets the options under ``recipe.algorithm``, and each job of the algorithm carries them in
-       its ``algorithm_options`` parameter. A ``bool`` field is a switch, another field takes one value of its type.
+       The recipe file sets the options under ``recipe.algorithm``, or, for a built-in algorithm that it names by
+       ``objective``, under ``recipe.config.job-parameters.algorithm_options``. Each job of the algorithm carries
+       them in its ``algorithm_options`` parameter. A ``bool`` field is a switch, another field takes one value of its type.
        The job's driver, the process that runs one job on the GPU workers, gives the job's options to the workers
        as these flags. The base class parses the flags,
        checks the type of ``bind``'s config, and writes each value on Slime's arguments as ``<algorithm>_<name>``,
@@ -300,17 +301,17 @@ are in three layers. Most algorithms write only the first:
      - For an algorithm with a second model, such as a critic (SAO), or a teacher engine (the distillation
        base): how one job runs on the worker groups.
 
-SDFT's class sets only names: its base class ``DistillAlgorithm`` holds the rest
-(`recipes/sdft/slime/algorithm.py <../../recipes/sdft/slime/algorithm.py>`__):
+The class of the built-in ``sdft`` algorithm sets only names: its base class ``DistillAlgorithm`` holds the rest
+(`sdft/algorithm.py <../../reef/train/slime_backend/objectives/sdft/algorithm.py>`__):
 
 .. code:: python
 
    name = "sdft"
    settings_type = SdftSettings
    # GPU workers, before they train the job's samples: the self-teacher scores the student's reply of each sample.
-   before_train = "recipes.sdft.slime.worker:sdft_actor_pre_train"
+   before_train = "reef.train.slime_backend.objectives.sdft.worker:sdft_actor_pre_train"
    # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
-   loss = "recipes.sdft.slime.worker:sdft_loss"
+   loss = "reef.train.slime_backend.objectives.sdft.worker:sdft_loss"
 
 **The worker functions.** The training service sends a job to the workers in one call for each checkpoint that the
 job saves. A call holds one or more optimizer steps.
@@ -349,7 +350,7 @@ So a misspelt reference fails when the training service resolves the algorithm, 
 the first job of the algorithm. The error names the class, the attribute and the reference. Mounting the recipe
 checks only that the recipe has a class for the deployment's backend.
 
-SDFT's loss function (`recipes/sdft/slime/worker.py <../../recipes/sdft/slime/worker.py>`__):
+SDFT's loss function (`sdft/worker.py <../../reef/train/slime_backend/objectives/sdft/worker.py>`__):
 
 .. code:: python
 
@@ -373,7 +374,7 @@ gives what it needs.
   (`recipes/sao/slime/algorithm.py <../../recipes/sao/slime/algorithm.py>`__).
 - **A teacher.** A distillation algorithm reads a teacher's distribution: the model itself (SDFT), a checkpoint
   that the workers load, or the deployment's ``teacher`` engine
-  (`recipes/opd/slime/algorithm.py <../../recipes/opd/slime/algorithm.py>`__).
+  (`opd/algorithm.py <../../reef/train/slime_backend/objectives/opd/algorithm.py>`__).
 
 Rules
 -----
@@ -384,7 +385,8 @@ Rules
 - Install the class's package, or put it on ``PYTHONPATH``, for the training service and, on Slime, the GPU
   workers.
 - On Slime, name the algorithm's own flags ``--<name>-<option>``. Set each flag in one file only: the recipe file
-  (``recipe.algorithm``) or the deployment file (``training.options``). The training service refuses a job whose
+  (``recipe.algorithm`` or ``algorithm_options`` in ``recipe.config.job-parameters``) or the deployment file
+  (``training.options``). The training service refuses a job whose
   ``algorithm_options`` set a flag that ``training.options`` also sets.
 - A ``loss-type`` in the job's ``options`` must agree with the algorithm's ``loss_type``, or the training service
   refuses the algorithm's jobs.
@@ -400,7 +402,7 @@ Test it
 - ``prepare_job``: ``OfflinePipeline.from_deployment(serve, recipe).prepare(job)``, with a deployment file of the
   backend that your class subclasses, as in `The smallest algorithm`_. ``OfflinePipeline(recipe, backend=...)``
   takes a recipe object and the backend's name instead.
-- The loss on small CPU tensors, as `test_sdft_worker.py <../../tests/recipes/sdft/test_sdft_worker.py>`__ does.
+- The loss on small CPU tensors, as `test_sdft_worker.py <../../tests/slime_backend/test_sdft_worker.py>`__ does.
 - A Slime algorithm's conventions: add its name to
   `test_slime_algorithm_contract.py <../../tests/slime_backend/test_slime_algorithm_contract.py>`__.
 - One job on the GPU stack.

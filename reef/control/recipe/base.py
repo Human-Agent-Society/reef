@@ -333,7 +333,7 @@ class WeightTrainingRecipe(Recipe):
         if set(options) - {MAX_ARTIFACT_LAG_OPTION} and type(self).algorithm is None:
             raise RecipeConfigError(
                 f"{type(self).__name__} names no algorithm, so recipe.algorithm has no algorithm to configure: "
-                "remove recipe.algorithm, or give the options in each request's algorithm_options"
+                "name the algorithm in job-parameters.objective and its options in job-parameters.algorithm_options"
             )
         self.activation_rule()
 

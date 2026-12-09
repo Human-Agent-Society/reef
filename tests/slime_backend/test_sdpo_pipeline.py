@@ -1,4 +1,5 @@
-"""SDPO's full-step barrier, feedback selection and backend wire contract.
+"""The ``sdpo`` algorithm with the stages of a sampling grid: the full-step barrier, the sibling demonstration, the
+feedback selection, and the backend wire contract.
 
 Torch/ray free like ``test_sdft_pipeline.py``: the stages render nothing, and
 ``CharTemplate`` stands in for the training component's chat template; the
@@ -14,31 +15,32 @@ from typing import Any
 
 import pytest
 from tests.support.chat_templates import CharTemplate
+from tests.support.recipe_files import SDPO_MOUNT, mounted_recipe
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT
 
-from recipes.sdpo import SDPOJobData, SDPORecipe, SDPOReport, SDPOSamples
-from recipes.sdpo.jobs import SDPODemonstrationSettings
-from recipes.sdpo.samples import SDPOGrouping, SDPOSettings
-from recipes.sdpo.slime.algorithm import SdpoAlgorithm, SdpoSettings
 from reef.config.training import training_recipe_config
+from reef.control.recipe import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.loading import load_recipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
+from reef.core.reports import GridRolloutReport
 from reef.core.trajectory.rendering import rendered_job_data
+from reef.samples.grid import GridGrouping, GridSamples, GridSettings
 from reef.train import PipelineContext
+from reef.train.jobs.grid import SiblingDemonstrationJobData, SiblingDemonstrationSettings
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.sdpo import SdpoAlgorithm, SdpoSettings
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 
-#: The reference of the SDPO algorithm on Slime: each job's objective, and the workers' loss family.
-SDPO = "recipes.sdpo.slime.algorithm:SdpoAlgorithm"
+#: The built-in name of the SDPO algorithm on Slime: each job's objective, and the workers' loss family.
+SDPO = "sdpo"
 
 QUESTION = [{"role": "user", "content": "What is the boiling point of water?"}]
 TOOLS = [
@@ -50,20 +52,20 @@ TOOLS = [
 
 
 def processor(**config: Any) -> TrainingPipeline:
-    """An SDPO pipeline; a test asks it for job data of one grid, so one job is one optimizer step."""
+    """The pipeline of a sampling grid; a test asks it for job data of one grid, so one job is one optimizer step."""
     config = {"groups_per_step": 1, "rollouts_per_group": 2, "max_teacher_tokens": 18432, **config}
-    context = PipelineContext("science", SDPOReport)
+    context = PipelineContext("science", GridRolloutReport)
 
     def _settings(settings_type: type):
         # Each stage takes its own keys of the shared test config.
         names = {field.name for field in fields(settings_type)}
         return settings_type(**{key: value for key, value in config.items() if key in names})
 
-    samples = SDPOSamples(context, _settings(SDPOSettings))
+    samples = GridSamples(context, _settings(GridSettings))
     return TrainingPipeline(
         context,
         samples=samples,
-        jobs=SDPOJobData(context, _settings(SDPODemonstrationSettings), samples),
+        jobs=SiblingDemonstrationJobData(context, _settings(SiblingDemonstrationSettings), samples),
     )
 
 
@@ -98,7 +100,7 @@ def push(
             },
         )
     )
-    body = SDPOReport(step=step, group=group, rollout=rollout, score=score, teacher_context=feedback).to_dict(
+    body = GridRolloutReport(step=step, group=group, rollout=rollout, score=score, teacher_context=feedback).to_dict(
         references=(name,)
     )
     target.push(
@@ -129,7 +131,8 @@ def test_the_trainer_refuses_job_samples_above_one_grid() -> None:
 
     build(4).close()
     with pytest.raises(
-        PluginConfigError, match="SDPOJobData holds at most 4 samples in one job's data, not job_samples 5"
+        PluginConfigError,
+        match="SiblingDemonstrationJobData holds at most 4 samples in one job's data, not job_samples 5",
     ):
         build(5)
 
@@ -257,43 +260,46 @@ def test_a_teacher_sequence_over_the_window_leaves_out_its_sample_and_not_the_st
 def test_the_prompt_window_sits_inside_the_teacher_window() -> None:
     with pytest.raises(ValueError, match="max_teacher_prompt_tokens"):
         processor(max_teacher_prompt_tokens=0)
-    # The shared processor's 0 disables its window; SDPO's teacher window has no unlimited value.
+    # The shared processor's 0 disables its window; the grid's teacher window has no unlimited value.
     with pytest.raises(ValueError, match="max_teacher_prompt_tokens"):
         processor(max_teacher_tokens=0)
 
 
-def recipe_from(config: Mapping[str, Any]) -> SDPORecipe:
-    recipe = load_recipe(SDPORecipe, config, {})
-    assert isinstance(recipe, SDPORecipe)
-    return recipe
+def recipe_from(config: Mapping[str, Any]) -> WeightTrainingRecipe:
+    return mounted_recipe(SDPO_MOUNT, config)
 
 
 @pytest.mark.unit
-def test_sdpo_recipe_trains_samples_from_the_paper_grid() -> None:
+def test_sdpo_recipe_file_trains_samples_from_the_paper_grid() -> None:
     recipe = recipe_from({})
-    assert recipe.report_type is SDPOReport
-    assert resolve_objective(recipe.default_parameters("slime")["trajectory"]["objective"]).rollout_unit == "sample"
-    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", SDPOReport))
+    assert recipe.report_type is GridRolloutReport
+    assert recipe.parameters_by_kind("slime")["trajectory"] == {"objective": SDPO}
+    assert resolve_objective(recipe.parameters_by_kind("slime")["trajectory"]["objective"]).rollout_unit == "sample"
+    # The algorithm declares no staleness bound of its own: a grid of an artifact that no longer serves does not
+    # train.
+    assert recipe.max_artifact_lag == 0
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", GridRolloutReport))
     samples, jobs = pipeline.samples, pipeline.jobs
-    assert isinstance(samples, SDPOSamples)
-    assert isinstance(jobs, SDPOJobData)
+    assert isinstance(samples, GridSamples)
+    assert isinstance(jobs, SiblingDemonstrationJobData)
     grouping = samples.grouping
-    assert isinstance(grouping, SDPOGrouping)
+    assert isinstance(grouping, GridGrouping)
     assert (grouping.groups_per_step, grouping.rollouts_per_group) == (32, 8)
     assert samples.exclusive_sources, "each report owns its inference record"
     settings = samples.settings
     assert (settings.max_teacher_prompt_tokens, settings.max_teacher_tokens) == (10240, 18432)
     assert jobs.settings.allow_own_success_as_demonstration is False
     assert jobs.max_job_samples == 256, "a batch is at most one grid of 32 groups of 8 rollouts"
+    # The recipe file names no algorithm class: the algorithm's options go in job_parameters.algorithm_options.
     with pytest.raises(RecipeConfigError, match=r"recipe\.algorithm"):
-        recipe_from({"optimization": {"divergence": "forward"}})
+        recipe_from({"algorithm": {"divergence": "forward"}})
 
 
 @pytest.mark.unit
 def test_algorithm_trains_every_step_once_and_refuses_a_job_without_samples() -> None:
-    # A job's ``objective`` parameter, the class's reference, resolves to the recipe's algorithm class.
+    # A job's ``objective`` parameter, the built-in name, resolves to the algorithm class.
     algorithm = resolve_objective(SDPO)
-    assert SDPORecipe.default_parameters("slime")["trajectory"] == {"objective": SDPO}
+    assert type(algorithm) is SdpoAlgorithm
     target = processor()
     push(target, 0, score=1.0)
     push(target, 1)
@@ -326,9 +332,9 @@ def test_the_pipeline_section_configures_each_stage_and_the_job_stage_reads_the_
             }
         }
     )
-    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", SDPOReport))
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", GridRolloutReport))
     samples, jobs = pipeline.samples, pipeline.jobs
-    assert isinstance(samples, SDPOSamples) and isinstance(jobs, SDPOJobData)
+    assert isinstance(samples, GridSamples) and isinstance(jobs, SiblingDemonstrationJobData)
     # The job stage reads the grid and the teacher's windows from the sample stage.
     assert (samples.settings.groups_per_step, samples.settings.rollouts_per_group) == (4, 2)
     assert jobs.max_job_samples == 8
@@ -337,7 +343,7 @@ def test_the_pipeline_section_configures_each_stage_and_the_job_stage_reads_the_
         2048,
         4096,
     )
-    assert isinstance(jobs.settings, SDPODemonstrationSettings)
+    assert isinstance(jobs.settings, SiblingDemonstrationSettings)
     assert (jobs.settings.success_reward_threshold, jobs.settings.include_environment_feedback) == (
         1.0,
         True,
@@ -350,7 +356,7 @@ def test_the_sample_stage_refuses_rendering_settings(key: str, value: Any) -> No
     # The training component renders with its own chat template and template arguments.
     recipe = recipe_from({"pipeline": {"samples": {"config": {key: value}}}})
     with pytest.raises(PluginConfigError, match=f"unknown config fields: {key}"):
-        TrainingPipeline.of(recipe.stages(), PipelineContext("science", SDPOReport))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("science", GridRolloutReport))
 
 
 @pytest.mark.unit
@@ -359,9 +365,9 @@ def test_the_recipe_refuses_stage_settings_in_the_wrong_place() -> None:
     with pytest.raises(RecipeConfigError, match="does not consume"):
         recipe_from({"data": {"groups_per_step": 4}})
     with pytest.raises(RecipeConfigError, match="does not consume"):
-        training_recipe_config(SDPORecipe, {"tokenizer-path": "/models/test"}, model_path="/models/test")
+        training_recipe_config(WeightTrainingRecipe, {"tokenizer-path": "/models/test"}, model_path="/models/test")
     # A key in the wrong stage, and an invalid teacher window, fail when the pipeline builds.
-    context = PipelineContext("science", SDPOReport)
+    context = PipelineContext("science", GridRolloutReport)
     with pytest.raises(PluginConfigError, match="success_reward_threshold"):
         TrainingPipeline.of(
             recipe_from({"pipeline": {"samples": {"config": {"success_reward_threshold": 1}}}}).stages(), context

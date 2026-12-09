@@ -68,7 +68,6 @@ tests/train/harness_backend/methods/gepa/test_gepa.py
 tests/train/harness_backend/methods/gepa/test_gepa_fidelity.py
 tests/train/harness_backend/methods/meta_harness/test_meta_harness.py
 tests/train/harness_backend/methods/meta_harness/test_meta_harness_artifact_transactions.py
-tests/recipes/opd/test_opd_pipeline.py
 tests/recipes/openclawrl/test_openclawrl.py
 tests/recipes/openclawrl/test_openclawrl_gpu_pool.py
 tests/train/harness_backend/methods/reasoning_bank/test_reasoning_bank.py
@@ -81,9 +80,6 @@ tests/recipes/reefine/test_reefine_recipe.py
 tests/recipes/reefine/test_reefine_tutorial.py
 tests/recipes/sao/test_sao_pipeline.py
 tests/recipes/sao/test_sao_reference.py
-tests/recipes/sdft/test_sdft_pipeline.py
-tests/recipes/sdpo/test_sdpo_parity.py
-tests/recipes/sdpo/test_sdpo_pipeline.py
 tests/recipes/tttd/test_tttd.py
 tests/samples/test_generator_designer.py
 tests/samples/test_generator_harbor.py
@@ -180,10 +176,14 @@ tests/slime_backend/test_checkpoint_storage.py
 tests/slime_backend/test_distill_algorithm.py
 tests/slime_backend/test_distill_parity.py
 tests/slime_backend/test_distill_score_centering.py
+tests/slime_backend/test_opd_pipeline.py
 tests/slime_backend/test_openclawrl_algorithm.py
 tests/slime_backend/test_openclawrl_worker.py
 tests/slime_backend/test_score_centering.py
 tests/slime_backend/test_score_centering_parity.py
+tests/slime_backend/test_sdft_pipeline.py
+tests/slime_backend/test_sdpo_parity.py
+tests/slime_backend/test_sdpo_pipeline.py
 tests/slime_backend/test_slime_algorithm_contract.py
 tests/slime_backend/test_slime_component.py
 tests/slime_backend/test_slime_job_preparation.py

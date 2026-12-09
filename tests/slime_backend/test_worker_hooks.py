@@ -378,11 +378,11 @@ def test_score_centering_adds_to_the_family_loss_and_skips_the_critic(monkeypatc
         "sdft",
         score_centering=True,
         loss_type="custom_loss",
-        custom_loss_function_path="recipes.sdft.slime.worker.sdft_loss",
+        custom_loss_function_path="reef.train.slime_backend.objectives.sdft.worker.sdft_loss",
     )
     worker_hooks._install_score_centering(distill)
     worker_hooks._install_score_centering(distill)
-    assert distill.custom_loss_function_path == "recipes.sdft.slime.worker.sdft_loss"
+    assert distill.custom_loss_function_path == "reef.train.slime_backend.objectives.sdft.worker.sdft_loss"
 
     # The critic derives its namespace from the actor's: nothing to center.
     critic = SimpleNamespace(score_centering=True, loss_type="value_loss", custom_loss_function_path=None)

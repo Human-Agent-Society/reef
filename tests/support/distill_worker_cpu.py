@@ -1,7 +1,7 @@
-"""CPU inputs for the tests of the worker hooks of a recipe that keeps the teacher's values at K ids.
+"""CPU inputs for the tests of the worker hooks of an algorithm that keeps the teacher's values at K ids.
 
-SDPO and OPD write their worker hooks as explicit steps (``recipes/sdpo/slime/worker.py``,
-``recipes/opd/slime/worker.py``). Their tests compare those hooks with the library's general hooks
+SDPO and OPD write their worker hooks as explicit steps (``reef/train/slime_backend/objectives/sdpo/worker.py``,
+``reef/train/slime_backend/objectives/opd/worker.py``). Their tests compare those hooks with the library's general hooks
 (``reef.train.slime_backend.objectives.distill.objective``). ``top_k_loss_inputs`` gives one micro-batch as the teacher's pass
 leaves it, ``loss_and_gradient`` runs a loss on it, and ``two_step_teacher_passes`` runs a pre-train hook for two
 optimizer steps of a fresh worker, with a plain forward pass in place of Megatron's. A consumer skips without

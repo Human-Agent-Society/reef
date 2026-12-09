@@ -63,8 +63,8 @@ def test_student_support_survives_teacher_packing_and_duplicate_sequences(monkey
     import sys
     from types import SimpleNamespace
 
-    from recipes.sdpo.slime.algorithm import SdpoAlgorithm, SdpoSettings
     from reef.train.slime_backend.objectives.distill import teacher
+    from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoAlgorithm, SdpoSettings
 
     mpu = SimpleNamespace(
         get_context_parallel_world_size=lambda: 1,

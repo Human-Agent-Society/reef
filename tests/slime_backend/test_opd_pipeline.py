@@ -1,30 +1,30 @@
-"""Same-prefix OPD contracts from captured inference through Slime settings."""
+"""The ``opd`` algorithm's same-prefix contracts, from captured inference and its samples class through Slime
+settings."""
 
 from types import SimpleNamespace
 
 import pytest
 from tests.support.chat_templates import CharTemplate
+from tests.support.recipe_files import OPD_MOUNT, mounted_recipe
 
-from recipes.opd import OPDRecipe, OPDSamples
-from recipes.opd.slime.algorithm import OpdAlgorithm, OpdSettings
-from reef.control.recipe.loading import build_recipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.reports import TeacherContextReport
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.samples.context import PipelineContext
-from reef.samples.distill import DistillSamplesSettings
+from reef.samples.distill import DistillSamplesSettings, StudentSequenceSamples
 from reef.train.jobs import DistillJobData
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.distill import settings_from_args
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.opd import OpdAlgorithm, OpdSettings
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 
-#: The reference of the OPD algorithm on Slime: each job's objective, and the workers' loss family.
-OPD = "recipes.opd.slime.algorithm:OpdAlgorithm"
+#: The built-in name of the OPD algorithm on Slime: each job's objective, and the workers' loss family.
+OPD = "opd"
 
 QUESTION = [{"role": "user", "content": "Compute 1 + 1."}]
 REPLY = "2"
@@ -34,7 +34,7 @@ def opd_pipeline(max_teacher_tokens: int = 0) -> TrainingPipeline:
     context = PipelineContext("math", TeacherContextReport)
     return TrainingPipeline(
         context,
-        samples=OPDSamples(context, DistillSamplesSettings(max_teacher_tokens=max_teacher_tokens)),
+        samples=StudentSequenceSamples(context, DistillSamplesSettings(max_teacher_tokens=max_teacher_tokens)),
         jobs=DistillJobData(context, 1, None),
     )
 
@@ -105,22 +105,19 @@ def test_privileged_teacher_context_is_rejected(processor: TrainingPipeline) -> 
 
 
 @pytest.mark.unit
-def test_recipe_resolves_and_rejects_multiple_epochs() -> None:
-    recipe = build_recipe(
-        "recipes.opd.recipe:OPDRecipe",
-        {},
-        {},
-    )
-    assert isinstance(recipe, OPDRecipe)
+def test_recipe_file_resolves_and_rejects_multiple_epochs() -> None:
+    recipe = mounted_recipe(OPD_MOUNT)
     assert recipe.report_type is TeacherContextReport
-    assert recipe.default_parameters("slime")["trajectory"] == {"objective": OPD}
+    assert recipe.parameters_by_kind("slime")["trajectory"] == {"objective": OPD}
+    # The algorithm declares no staleness bound of its own: training is on-policy.
+    assert recipe.max_artifact_lag == 0
     assert OpdAlgorithm.loss_family == "opd"
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("math", TeacherContextReport))
-    assert isinstance(pipeline.samples, OPDSamples)
+    assert isinstance(pipeline.samples, StudentSequenceSamples)
     assert pipeline.samples.exclusive_sources, "each report owns its inference records"
     assert isinstance(pipeline.jobs, DistillJobData)
     assert OpdAlgorithm.rollout_unit == "sample"
-    # A job's ``objective`` parameter, the class's reference, resolves to the recipe's algorithm class.
+    # A job's ``objective`` parameter, the built-in name, resolves to the algorithm class.
     algorithm = resolve_objective(OPD)
     assert type(algorithm) is OpdAlgorithm
     with pytest.raises(ValueError, match="epochs"):
