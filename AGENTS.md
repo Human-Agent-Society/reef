@@ -71,9 +71,11 @@ package, to find the owner of a change.
 - A package imports only from its own layer and from the layers below, at any
   scope. Fix an import that goes up by moving the shared code down, not by
   moving the import into a function.
-- Keep shared mechanisms in `reef/` and method-specific policy in `recipes/`.
-  The core must not import cookbook methods; `recipes/` does not ship in the
-  Reef wheel.
+- A training algorithm, such as a Slime or Tinker loss or a harness evolution
+  method, is a built-in of its backend in `reef/train/<backend>/`, named by a
+  short name. `recipes/` holds control recipes and the examples of the
+  built-in algorithms, and does not ship in the Reef wheel. The core must not
+  import `recipes`.
 - Keep `reef-client` a separate, dependency-free protocol client. Harnesses
   consume `reef_client`; they should not need Reef's server or training stack.
 - Keep the base installation usable on CPU. GPU dependencies belong to the
@@ -371,7 +373,7 @@ keep unrelated working-tree changes intact.
 - Before adding a component, read
   [Extending Reef](docs/contributing/codebase-structure.rst#extending-reef).
 - For recipes and examples, read [recipes/AGENTS.md](recipes/AGENTS.md) and the
-  method's README. Keep examples self-contained.
+  README of the recipe or algorithm. Keep examples self-contained.
 - For harness adapters, read
   [Connect an agent](docs/user-guide/connect-an-agent.rst#write-an-adapter).
   Golden harness trees under `tests/harness/data/harness_goldens/` are

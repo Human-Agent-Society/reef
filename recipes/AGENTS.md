@@ -1,21 +1,59 @@
-# How to write a new recipe or example
+# How to write a new recipe, algorithm or example
+
+## What belongs in `recipes/`
+
+`recipes/` holds two kinds of directory, and the Reef wheel ships neither:
+
+- **A recipe package**: a recipe class, the control classes that only it uses, and its examples. A recipe is
+  control's part of learning: what a report becomes, when a job starts, and which version serves.
+- **The examples of an algorithm**: `README.md` and `examples/`, with no Python package of the algorithm. The
+  algorithm is a built-in of its training backend, in `reef/train/<backend>/`.
+
+`basic/` is the one other directory: the record-only example, with no recipe.
+
+A training algorithm, such as a loss on Slime or Tinker or a harness evolution method, belongs to its backend.
+`reef/` must not import `recipes`.
 
 ## A new recipe
 
 Copy `recipes/minimal/`. [Write a recipe](../docs/developer-guide/write-a-recipe.rst)
-gives the parts of a recipe, how to test it, and the layout of its package.
+gives the parts of a recipe, how to test it, and the layout of its package. The recipe class names the algorithm of
+its jobs: a built-in by its name, such as `"sft"`.
 
-Give every recipe's `README.md` these headings, in this order. Keep each
-section to a few lines, and link to the docs and docstrings instead of
-repeating them. [`minimal/README.md`](minimal/README.md) follows the template.
+## A new training algorithm
+
+Add the algorithm to its backend as a built-in, with its tests beside the backend's tests, such as
+`tests/slime_backend/`. [Write an algorithm](../docs/developer-guide/write-an-algorithm.rst) gives the contract.
+
+- Slime: `reef/train/slime_backend/objectives/<name>/`, with `algorithm.py` and `worker.py`, registered in
+  `BUILTIN_LOSS_FAMILIES` of `loss_families.py` and `BUILTIN_ALGORITHMS` of `__init__.py` in
+  `reef/train/slime_backend/objectives/`.
+- Tinker: a class in `reef/train/tinker_backend/objectives/`, registered in `BUILTIN_ALGORITHMS` there.
+- Harness: `reef/train/harness_backend/methods/<name>/`, registered in `BUILTIN_METHODS` of
+  `reef/train/harness_backend/methods/__init__.py`.
+
+Name a built-in in `snake_case`, such as `slime_dataset` or `reasoning_bank`. Then add `recipes/<name>/` with
+`README.md` and `examples/`. Each example's recipe file names Reef's generic recipe and the algorithm:
+`reef.control.recipe:WeightTrainingRecipe` with `recipe.config.job-parameters.objective`, or
+`reef.control.recipe.harness:HarnessEvolutionRecipe` with `recipe.config.evolution.method`. A control class that
+the algorithm needs, such as a samples class, goes into core with a name that says what it does
+(`reef/samples/`, `reef/train/jobs/`, `reef/core/reports.py`).
+
+## The README
+
+Give the `README.md` of every recipe and of every algorithm's examples these headings, in this order. Keep each
+section to a few lines, and link to the docs and docstrings instead of repeating them.
+[`minimal/README.md`](minimal/README.md) follows the template for a recipe, and
+[`sdft/README.md`](sdft/README.md) for an algorithm.
 
 ```markdown
-# <Recipe name>
+# <Recipe or algorithm name>
 
 (The name as the paper or method writes it, such as SAO or ReasoningBank; the docs site uses it as the page title.)
 
-Two or three plain sentences: what the recipe trains on, what improves, and the paper or method it follows, with a
-link.
+Two or three plain sentences: what the recipe or algorithm trains on, what improves, and the paper or method it
+follows, with a link. For an algorithm, say that it is the backend's built-in `<name>` and that the directory holds
+its examples.
 
 - **You will:** the outcome of the example, in one line.
 - **You need:** the backend (Slime, Tinker or a model endpoint), GPUs, accounts, keys and installs, as sub-items.
@@ -28,11 +66,13 @@ The commands that start the example, and what the reader sees when it works.
 
 ## What it trains
 
-The weights or the harness, the feedback that it reads, and the algorithm.
+The weights or the harness, the feedback that it reads, and the algorithm. A recipe names its built-in algorithm.
+An algorithm's README names the generic recipe and the classes that its recipe files name.
 
 ## When to use it
 
-The tasks and the feedback that fit the recipe. Name the recipe to use instead when another fits better.
+The tasks and the feedback that fit the recipe or the algorithm. Name the one to use instead when another fits
+better.
 
 ## Configuration
 
@@ -55,15 +95,16 @@ The measured results, each with a link to its results page. Else: "No measured r
 
 ## Files
 
-A tree of the package with one line for each file, and the path of the tests.
+A tree of the directory with one line for each file, and the path of the tests. For an algorithm, also list its
+files in `reef/`, each with the service that runs it.
 ```
 
 ## A new example
 
 Every example is a self-contained Harbor task + Reef harness that `run.sh`
 wires together through [reef-eval](https://github.com/Human-Agent-Society/reef-eval).
-Copy `recipes/basic/` as a starting point; a method's examples live under
-`recipes/<method>/examples/<example>/`; it is the minimal valid structure.
+Copy `recipes/basic/` as a starting point: it is the minimal valid structure. The examples of a recipe or an
+algorithm live under `recipes/<directory>/examples/<example>/`.
 
 ## Directory layout
 

@@ -303,7 +303,7 @@ Limits
 Next steps
 ----------
 
-- `Example: SDFT <evolve-your-model.rst>`__: a recipe that trains weights.
-- `Example: GEPA <evolve-your-harness.rst>`__: a recipe that rewrites the rules, skills and commands of a harness.
-- `The ReasoningBank recipe <../../recipes/reasoning_bank/README.md>`__: its configuration and its differences
+- `Example: SDFT <evolve-your-model.rst>`__: an algorithm that trains weights.
+- `Example: GEPA <evolve-your-harness.rst>`__: a harness method that rewrites the rules, skills and commands of a harness.
+- `ReasoningBank's page <../../recipes/reasoning_bank/README.md>`__: its configuration and its differences
   from the paper.
