@@ -252,9 +252,12 @@ def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_opt
     """Make the workers load the checkpoint of rollout ``rollout_id``, as ``check_start_checkpoint`` decides.
 
     A saved rollout loads its Megatron iteration from ``args.save`` (``--ckpt-step``), with or without its
-    optimizer state, so a job can continue any rollout that retention kept, not only the latest. The startup
-    weights, on a first start, keep what Slime's parse chose. Call it after ``prepare_checkpoint_storage``, which pins ``args.save`` to the
-    storage's Megatron root. ``ValueError``: ``check_start_checkpoint`` refuses.
+    optimizer state, so a job can continue any rollout that retention kept, not only the latest. The workers
+    resume that rollout, whatever Slime's parse chose: they load its RNG state and, as the job decides, its
+    optimizer state, and the next rollout is ``rollout_id + 1`` (``--start-rollout-id``), from which the runner
+    reads the rollout that its workers hold. The startup weights, on a first start, keep what Slime's parse chose.
+    Call it after ``prepare_checkpoint_storage``, which pins ``args.save`` to the storage's Megatron root.
+    ``ValueError``: ``check_start_checkpoint`` refuses.
     """
     is_loaded = check_start_checkpoint(args, rollout_id, load_optimizer_state)
     # The critic decides from its own checkpoint with the same choice (apply_critic_checkpoint_roots).
@@ -263,6 +266,12 @@ def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_opt
         return
     args.load = args.save
     args.ckpt_step = rollout_id
+    # Slime's parse sees a first start when the --load that it gets holds no checkpoint, as in the driver of a job
+    # in a scenario's save root: it sets --start-rollout-id 0, --no-load-rng and --finetune, which loads the
+    # weights as iteration 0 without the optimizer state. A saved rollout resumes, as in Slime's own resume.
+    args.start_rollout_id = rollout_id + 1
+    args.finetune = False
+    args.no_load_rng = False
     args.no_load_optim = not is_loaded
     if not is_loaded:
         logger.warning(
