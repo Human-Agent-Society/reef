@@ -3,7 +3,7 @@
 The training service resolves ``SdftAlgorithm`` when it starts, and so does each GPU worker. Once for each job,
 the service calls ``prepare_job`` with the job's data. SDFT keeps the default: every job trains, and no sample has
 an advantage, because the signal of a sample is its teacher's distribution, which the workers compute. For each
-optimizer step, the class parses the options of ``recipe.algorithm``, the ``--sdft-*`` flags, into
+optimizer step, the class parses the job's ``algorithm_options``, the ``--sdft-*`` flags, into
 ``SdftSettings``, checks the backend's arguments, and shapes each sample into the row that the workers get: the
 student's tokens, with the teacher sequence beside them. The base class ``DistillAlgorithm`` holds that part, which SDFT shares with SDPO
 and OPD. This module imports no torch. The loss runs on the GPU workers, in the two functions of ``worker.py``
@@ -43,16 +43,16 @@ class SdftAlgorithm(DistillAlgorithm):
     ``before_train`` and ``loss`` name the two functions of ``worker.py``. A job trains its data once: the teacher
     is the policy at the start of the job, so a second pass over the data would distil a teacher that the first
     pass already moved away from.
-    Purpose: ``SDFTRecipe.algorithm`` names it, and a job's ``objective`` parameter selects it by its reference. Each
-    worker imports the two functions when it starts.
+    Purpose: a job's ``objective`` parameter ``sdft`` selects it (``BUILTIN_ALGORITHMS``). Each worker imports the
+    two functions when it starts.
     """
 
     name = "sdft"
     settings_type = SdftSettings
     # GPU workers, before they train the job's samples: the self-teacher scores the student's reply of each sample.
-    before_train = "recipes.sdft.slime.worker:sdft_actor_pre_train"
+    before_train = "reef.train.slime_backend.objectives.sdft.worker:sdft_actor_pre_train"
     # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
-    loss = "recipes.sdft.slime.worker:sdft_loss"
+    loss = "reef.train.slime_backend.objectives.sdft.worker:sdft_loss"
 
 
 __all__ = ["SdftAlgorithm", "SdftSettings"]

@@ -23,6 +23,9 @@ from reef.train.slime_backend.objectives.loss_families import (
     resolve_loss_family,
 )
 from reef.train.slime_backend.objectives.native import SlimeNativeAlgorithm
+from reef.train.slime_backend.objectives.opd import OpdAlgorithm
+from reef.train.slime_backend.objectives.sdft import SdftAlgorithm
+from reef.train.slime_backend.objectives.sdpo import SdpoAlgorithm
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.signals import TrainingSignal
@@ -55,7 +58,7 @@ def plain_preparation(batch, state):
 
 
 def test_a_built_in_name_resolves_to_its_algorithm_class():
-    assert set(BUILTIN_ALGORITHMS) == {"sft", "slime_dataset"}
+    assert set(BUILTIN_ALGORITHMS) == {"sft", "slime_dataset", "sdft", "opd", "sdpo"}
     sft = resolve_objective("sft")
     assert type(sft) is SftAlgorithm and sft.loss_family == "sft"
     # Each resolution builds a new instance, which prepares the job.
@@ -109,7 +112,7 @@ def test_an_unknown_name_lists_the_built_in_names():
     with pytest.raises(
         ValueError,
         match=(
-            r"unknown Slime objective 'missing': the built-in ones are sft, slime_dataset; "
+            r"unknown Slime objective 'missing': the built-in ones are opd, sdft, sdpo, sft, slime_dataset; "
             r"or name a 'package\.module:WeightAlgorithm' class"
         ),
     ):
@@ -142,7 +145,23 @@ def test_the_workers_import_a_cookbook_family_by_the_reference_of_the_jobs_algor
     assert loss_family_reference(example) == f"{__name__}:ExampleObjective"
 
 
-@pytest.mark.parametrize("objective", ["sft", "slime_dataset"])
+@pytest.mark.parametrize(
+    ("objective", "algorithm_class"), [("sdft", SdftAlgorithm), ("opd", OpdAlgorithm), ("sdpo", SdpoAlgorithm)]
+)
+def test_a_distillation_algorithm_is_a_built_in_name(objective, algorithm_class):
+    # A job names the algorithm by its short name; the driver stamps the name, and the workers import its family.
+    algorithm = resolve_objective(objective)
+    assert type(algorithm) is algorithm_class
+    assert algorithm.objective_name() == algorithm.loss_family == objective
+    assert loss_family_reference(algorithm) == objective
+    assert resolve_loss_family(objective) is resolve_loss_family(BUILTIN_ALGORITHMS[objective])
+    assert algorithm.worker_function_problems() == []
+    # A distillation teacher scores the weights that a job starts with: one pass over the data, and on-policy data.
+    assert not algorithm.supports_multiple_epochs
+    assert algorithm_class.max_artifact_lag == 0
+
+
+@pytest.mark.parametrize("objective", ["sft", "slime_dataset", "sdft", "opd", "sdpo"])
 def test_a_built_in_family_stays_a_name(objective):
     family = resolve_objective(objective)
     assert loss_family_reference(family) == family.loss_family

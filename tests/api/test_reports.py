@@ -13,7 +13,6 @@ from typing import Any
 import jsonschema
 import pytest
 
-from recipes.sdpo import SDPOReport
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTTDSettings
 from reef.api.request_handling import normalize_request_payload
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -22,7 +21,13 @@ from reef.control.recipe.base import Recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
-from reef.core.reports import Report, ReportValidationError, ScoredRolloutReport, TeacherContextReport
+from reef.core.reports import (
+    GridRolloutReport,
+    Report,
+    ReportValidationError,
+    ScoredRolloutReport,
+    TeacherContextReport,
+)
 from reef.core.reports.any_component import AnyComponentReport, any_component_report
 from reef.core.reports.base import JSON_SCHEMA_DIALECT
 from reef.storage.sql.coordination.store import memory_coordination
@@ -287,7 +292,9 @@ SHIPPED_REPORT_BODIES: dict[str, dict[str, Any]] = {
     "TTTDGroupedRolloutReport": TTTDGroupedRolloutReport(
         score=1.0, step=0, group=1, rollout=2, groups_per_step=2, rollouts_per_group=3
     ).to_dict(),
-    "SDPOReport": SDPOReport(teacher_context="feedback", score=0.5, step=0, group=1, rollout=2).to_dict(),
+    "GridRolloutReport": GridRolloutReport(
+        teacher_context="feedback", score=0.5, step=0, group=1, rollout=2
+    ).to_dict(),
 }
 
 

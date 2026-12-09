@@ -10,15 +10,15 @@ from pathlib import Path
 
 import pytest
 from tests.support.interface_control import MemoryControl, StoredEntry
-from tests.support.recipe_files import sft_recipe
+from tests.support.recipe_files import SDPO_MOUNT, mounted_recipe, sft_recipe
 from tests.support.trajectories import recorded_trajectory
 
-from reef.control.recipe import load_recipe
 from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.interface import ArtifactMade, RecordArrived, ServedChanged, TimePassed, TrainingRequested
 from reef.control.trainers.pipeline import grouped
 from reef.core.activation import MadeArtifact
 from reef.core.records_types import AgentRecord, RequestType
+from reef.core.reports import GridRolloutReport
 from reef.core.training_request import TrainingRequest
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
@@ -63,21 +63,17 @@ def demonstrations(pipeline: OfflinePipeline) -> None:
 
 
 def sdpo() -> OfflinePipeline:
-    from recipes.sdpo import SDPORecipe
-
     config = {
         "pipeline": {
             "samples": {"config": {"groups_per_step": 1, "rollouts_per_group": 2}},
             "jobs": {"config": {"job_samples": 2}},
         }
     }
-    return OfflinePipeline(load_recipe(SDPORecipe, config, {}), backend="slime", scenario="science")
+    return OfflinePipeline(mounted_recipe(SDPO_MOUNT, config), backend="slime", scenario="science")
 
 
 def sdpo_steps(pipeline: OfflinePipeline) -> None:
     """Two steps of one group of two rollouts; the second rollout of each step answers correctly."""
-    from recipes.sdpo import SDPOReport
-
     for step in range(2):
         for rollout in range(2):
             name = f"s{step}r{rollout}"
@@ -93,9 +89,9 @@ def sdpo_steps(pipeline: OfflinePipeline) -> None:
                     },
                 )
             )
-            body = SDPOReport(step=step, group=0, rollout=rollout, score=float(rollout), teacher_context="").to_dict(
-                references=(name,)
-            )
+            body = GridRolloutReport(
+                step=step, group=0, rollout=rollout, score=float(rollout), teacher_context=""
+            ).to_dict(references=(name,))
             pipeline.push(
                 AgentRecord.create(
                     scenario=pipeline.scenario,

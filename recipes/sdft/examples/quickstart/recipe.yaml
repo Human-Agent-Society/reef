@@ -1,12 +1,17 @@
-# The SDFT recipe of serve.yaml beside this file, and its settings. Once Reef serves, mount it on the client's scenario:
+# The recipe file of serve.yaml beside this file: the sdft algorithm and the stages that feed it. Once Reef serves,
+# mount it on the client's scenario:
 #   reef scenario mount sdft-quickstart recipes/sdft/examples/quickstart/recipe.yaml
 # The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
 # training host.
 model: ~/models/Qwen2.5-1.5B-Instruct
 recipe:
-  implementation: recipes.sdft.recipe:SDFTRecipe
+  implementation: reef.control.recipe:WeightTrainingRecipe
+  # A report holds one model call and its demonstration, as metadata.teacher_context.
+  report: reef.core.reports:TeacherContextReport
   config:
     job-parameters:
+      # Slime's built-in sdft algorithm trains each job.
+      objective: sdft
       # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
       options:
         num-rollout: 100000000
@@ -21,6 +26,10 @@ recipe:
         clip-grad: 1.0
         # The sdft loss computes its own signal: Slime's advantage pass stays off.
         disable-compute-advantages-and-returns: true
+      # The sdft algorithm's options, the --sdft-* flags. SDFT's own loss: KL(teacher || student) over the whole
+      # vocabulary.
+      algorithm_options:
+        divergence: forward
   samples:
     # A teacher sequence (the request, the demonstration and the response) longer than the trainer's window
     # does not train.
@@ -28,6 +37,7 @@ recipe:
   jobs:
     # A job starts when four reports wait: one optimizer step of global-batch-size above.
     job-samples: 4
-  algorithm:
-    # SDFT's own loss: KL(teacher || student) over the whole vocabulary.
-    divergence: forward
+pipeline:
+  # Each report becomes one sample; the teacher reads the request with the demonstration added.
+  samples:
+    module: reef.samples.distill:DemonstrationSamples

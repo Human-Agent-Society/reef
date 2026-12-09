@@ -5,8 +5,8 @@ when it starts. Before a worker trains the samples of a job, which is one comple
 ``sdpo_actor_pre_train`` once, with those samples. It then calls ``sdpo_loss`` for each micro-batch, with the
 logits of the training forward pass.
 
-A sample holds two token sequences. Control gives their requests (``jobs.py``), and the training service renders
-them:
+A sample holds two token sequences. Control gives their requests (``reef.train.jobs.grid``), and the training
+service renders them:
 
 - the student's sequence: the question, then the student's reply;
 - the teacher sequence: the question with a correct sibling's reply or the environment's feedback, then the same
@@ -127,8 +127,8 @@ def sdpo_loss(
     )
 
     # 4. The weight of each sample, from its row: 1 when its teacher read a demonstration or feedback, else 0
-    #    (``jobs.py``). A sample of weight 0 adds nothing to the loss, and still counts in the batch size that
-    #    Slime divides by.
+    #    (``reef.train.jobs.grid``). A sample of weight 0 adds nothing to the loss, and still counts in the batch size
+    #    that Slime divides by.
     sample_weights = batch_sample_weights(batch)
 
     # 5. Truncated importance weights: min(p / q, ``importance_sampling_cap``) for each sampled token, where p is

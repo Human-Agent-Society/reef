@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 import tests
+from tests.support.grouped_pg import PgAlgorithm
+from tests.support.recipe_files import OPD_MOUNT, mounted_recipe
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent, job_sized_stages, live_objects
 from tests.support.trainers import recipe_trainer
@@ -16,7 +19,7 @@ from recipes.sao import SAOJobData, SAORecipe
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe
 from reef.api.assembly.server import DeploymentRecipes, deployment_objects
 from reef.config.parsing import service_config_from_mapping
-from reef.control.recipe import Recipe, RecipeConfigError, load_recipe_config
+from reef.control.recipe import Recipe, RecipeConfigError, WeightTrainingRecipe, load_recipe_config
 from reef.control.recipe.config import recipe_config_from_mapping
 from reef.control.recipe.loading import build_recipe, load_recipe
 from reef.control.recipe.registry import recipe_class_for
@@ -317,11 +320,18 @@ def test_training_recipe_requires_its_training_component() -> None:
         check_recipe_objects(build_recipe("recipes.tttd.recipe:TTTDRecipe", {}), LiveObjects())
 
 
+@dataclass(frozen=True, kw_only=True)
+class SlimeOnlyRecipe(WeightTrainingRecipe):
+    """A weight recipe whose algorithm is one Slime class (``PgAlgorithm``), and no class of another backend."""
+
+    algorithm = PgAlgorithm
+
+
 @pytest.mark.parametrize(
     ("recipe", "algorithm_backend", "message"),
     [
-        # SDFT has a Slime class only.
-        ("recipes.sdft.recipe:SDFTRecipe", "tinker", r"has a class for slime \(SdftAlgorithm\), and none for tinker"),
+        # The test recipe's algorithm has a Slime class only.
+        (SlimeOnlyRecipe, "tinker", r"has a class for slime \(PgAlgorithm\), and none for tinker"),
         # A backend that runs only its built-in algorithms runs no class of a recipe.
         ("recipes.tttd.recipe:TTTDRecipe", None, "and none for a backend that runs only its built-in algorithms"),
         ("recipes.tttd.recipe:TTTDRecipe", "tinker", None),
@@ -330,10 +340,10 @@ def test_training_recipe_requires_its_training_component() -> None:
     ],
 )
 def test_a_recipe_whose_algorithm_has_no_class_for_the_backend_is_refused_at_mount(
-    recipe: str, algorithm_backend: str | None, message: str | None
+    recipe: str | type[Recipe], algorithm_backend: str | None, message: str | None
 ) -> None:
     live = live_objects(StubTrainingComponent(algorithm_backend=algorithm_backend))
-    built = build_recipe(recipe, {})
+    built = build_recipe(recipe, {}) if isinstance(recipe, str) else load_recipe(recipe, {}, {})
     if message is None:
         check_recipe_objects(built, live)
         return
@@ -445,16 +455,7 @@ def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
     assert checked == {"OpenClawRLRecipe", "SAORecipe", "TTTDRecipe"}
 
 
-def test_opd_recipe_uses_configured_runtime() -> None:
-    from recipes.opd import OPDRecipe
-
-    recipe = build_recipe(
-        "recipes.opd.recipe:OPDRecipe",
-        {},
-        config={
-            "pipeline": {"jobs": {"config": {"job_samples": 4, "buffer_size": 16}}},
-        },
-    )
-    assert isinstance(recipe, OPDRecipe)
+def test_opd_recipe_file_uses_configured_runtime() -> None:
+    recipe = mounted_recipe(OPD_MOUNT, {"pipeline": {"jobs": {"config": {"job_samples": 4, "buffer_size": 16}}}})
     jobs = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).jobs
     assert (jobs.job_samples, jobs.buffer_size) == (4, 16)

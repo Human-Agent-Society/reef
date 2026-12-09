@@ -266,6 +266,10 @@ backend runs. ``recipe.algorithm`` of the recipe file sets its options, which ea
 
 - ``sft`` on both backends: cross-entropy on each reply of the model.
 - ``slime_dataset`` on Slime: Slime's own rollouts and loss on a prompt dataset.
+- ``sdft``, ``opd`` and ``sdpo`` on Slime: distillation from a teacher's distribution over the student's own reply
+  (`SDFT <../../../recipes/sdft/README.md>`__, `OPD <../../../recipes/opd/README.md>`__,
+  `SDPO <../../../recipes/sdpo/README.md>`__). A recipe file names one in ``recipe.config.job-parameters.objective``
+  and gives its options as ``algorithm_options`` there.
 - Base classes to subclass on Tinker (`losses.py <../../../reef/train/tinker_backend/objectives/losses.py>`__):
   ``ImportanceSamplingLoss`` (the trajectory's advantage on each trained token) and ``ScoreCenteredLoss``
   (Spindle's ``cispo`` loss with score centering). ``TinkerCustomLoss``

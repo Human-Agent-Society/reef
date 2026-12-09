@@ -798,6 +798,25 @@ Recipe selection, artifact activation and pipeline stages.
    ``recipe.jobs.evaluation-split`` : boolean : false
        Whether each job names the task paths of the scenario's eval split, which a harness step evaluates on. A harness recipe sets it from evolution.evaluation.imported_tasks.
 
+**recipe.jobs.** The jobs class ``SiblingDemonstrationJobData`` of a sampling grid.
+
+.. container:: config
+
+   ``recipe.jobs.success-reward-threshold`` : number : 0.5
+       An attempt at or above this score is correct.
+
+   ``recipe.jobs.allow-own-success-as-demonstration`` : boolean : false
+       Let a correct attempt read its own response.
+
+   ``recipe.jobs.remove-thinking-from-demonstration`` : boolean : true
+       Strip <think> blocks from the demonstration.
+
+   ``recipe.jobs.include-environment-feedback`` : boolean : false
+       Add the report's teacher_context to the teacher's prompt.
+
+   ``recipe.jobs.environment-feedback-only-without-solution`` : boolean : true
+       Use the feedback only when no correct sibling exists.
+
 **recipe.samples.** The samples class ``TrajectorySamples``.
 
 .. container:: config
@@ -820,6 +839,38 @@ Recipe selection, artifact activation and pipeline stages.
 
    ``recipe.samples.max-teacher-tokens`` : integer : 0
        The longest teacher sequence the trainer scores; a longer sample does not train. 0 is no limit.
+
+**recipe.samples.** The samples class ``DemonstrationSamples``, with the keys of ``DistillSamples``.
+
+.. container:: config
+
+   ``recipe.samples.context-template`` : string : "This is an example for a response to the question:\n{context}\n\nNow answer with a response of your own, including the thinking process."
+       The text added to the final user message; {context} marks the demonstration.
+
+**recipe.samples.** The samples class ``GridSamples``.
+
+.. container:: config
+
+   ``recipe.samples.accept-multi-turn-policy-samples`` : boolean : false
+       Train a report's trajectory of several model calls as one multi-turn sample; otherwise the report trains only the last call of its trajectory.
+
+   ``recipe.samples.realign-threshold`` : integer : 1024
+       Tokens a multi-turn sample may realign where a later prompt rewrote an earlier response.
+
+   ``recipe.samples.scaffold-tolerance`` : integer : 0
+       Tokens at the end of a prompt that the next prompt's history may drop, such as a thinking template's scaffold; the sample keeps them, and the response after them trains.
+
+   ``recipe.samples.groups-per-step`` : integer : 32
+       The questions in one sampling grid.
+
+   ``recipe.samples.rollouts-per-group`` : integer : 8
+       The attempts at each question; at least 2.
+
+   ``recipe.samples.max-teacher-prompt-tokens`` : integer : 10240
+       The rendered teacher prompt is cut to this many tokens.
+
+   ``recipe.samples.max-teacher-tokens`` : integer : 18432
+       The longest teacher sequence the trainer scores; a longer sample does not train.
 
 **recipe.samples.** The samples class ``SFTSamples``.
 

@@ -1,14 +1,15 @@
-"""Samples, the data of one SDPO job: one complete sampling step with the request that each teacher reads.
+"""The data of one job of a sampling grid: one complete step, with the request that each teacher reads.
 
-Control calls ``SDPOJobData.make_job_data`` with the samples of one step, which the samples service made
-(``samples.py``). This is where SDPO's demonstration comes from. The attempts at one question are siblings, and
-the reply of the first correct sibling is the demonstration for the others. No client sends a demonstration.
+Control calls ``SiblingDemonstrationJobData.make_job_data`` with the samples of one step, which ``GridSamples``
+made (``reef.samples.grid``). This is where the demonstration comes from. The attempts at one question are siblings,
+and the reply of the first correct sibling is the demonstration for the others. No client sends a demonstration.
 
 For each attempt, ``make_job_data`` writes the teacher's request into the sample's metadata: the question, then
-the demonstration, then the environment's feedback when the deployment enables it, in the reprompt template of
-the reference (lasgroup/SDPO at ``7c457fc1b1f6``, ``verl/trainer/config/sdpo.yaml``). An attempt whose teacher
+the demonstration, then the environment's feedback when the recipe file enables it, in the reprompt template of
+the SDPO reference (lasgroup/SDPO at ``7c457fc1b1f6``, ``verl/trainer/config/sdpo.yaml``). An attempt whose teacher
 would read nothing more than the student gets the weight 0. The stage renders no tokens: the training service
-renders each request with the model's chat template, and puts the student's reply tokens after it.
+renders each request with the model's chat template, and puts the student's reply tokens after it. The ``sdpo``
+algorithm trains the job.
 """
 
 from __future__ import annotations
@@ -19,18 +20,18 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Self
 
-from recipes.sdpo.samples import SDPOSamples
 from reef.core.config import config_option
+from reef.core.job_data import JobData, Sample, TrajectorySample, trajectories
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import trajectory_reward
 from reef.core.trajectory.rendering import TeacherRequest
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.train.jobs import Jobs, JobsSettings
-from reef.train.types import JobData, Sample, TrajectorySample, trajectories
+from reef.samples.grid import GridSamples
+from reef.train.jobs.base import Jobs, JobsSettings
 
-#: The reference's reprompt strings (``sdpo.yaml`` at the pin), used verbatim. The teacher's final user message is
-#: ``REPROMPT_TEMPLATE``: the question, the demonstration block, the feedback block, and the instruction.
+#: The SDPO reference's reprompt strings (``sdpo.yaml`` at the pin), used verbatim. The teacher's final user message
+#: is ``REPROMPT_TEMPLATE``: the question, the demonstration block, the feedback block, and the instruction.
 REPROMPT_TEMPLATE = "{prompt}{solution}{feedback}\n\nCorrectly solve the original question."
 SOLUTION_TEMPLATE = "\nCorrect solution:\n\n{successful_previous_attempt}"
 FEEDBACK_TEMPLATE = "\nThe following is feedback from your unsuccessful earlier attempt:\n\n{feedback_raw}"
@@ -38,13 +39,13 @@ THINKING_BLOCK = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
 
 
 @dataclass(frozen=True)
-class SDPODemonstrationSettings(JobsSettings):
-    """The settings of ``SDPOJobData``, which a deployment sets under ``recipe.jobs``.
+class SiblingDemonstrationSettings(JobsSettings):
+    """The settings of ``SiblingDemonstrationJobData``, which a recipe file sets under ``recipe.jobs``.
 
     Values: the keys of ``JobsSettings``; ``success_reward_threshold`` is a finite number; the other four
     keys are bools. The constructor refuses other values.
-    Purpose: ``SDPOJobData`` parses its config with it and reads it as ``self.settings``: which sibling is the
-    demonstration, and whether the teacher reads the environment's feedback.
+    Purpose: ``SiblingDemonstrationJobData`` parses its config with it and reads it as ``self.settings``: which
+    sibling is the demonstration, and whether the teacher reads the environment's feedback.
     """
 
     success_reward_threshold: float = config_option(0.5, help="An attempt at or above this score is correct.")
@@ -65,25 +66,26 @@ class SDPODemonstrationSettings(JobsSettings):
             raise ValueError("success_reward_threshold must be finite")
 
 
-class SDPOJobData(Jobs):
-    """SDPO's job stage: one complete sampling step is one job's data, and each sample gets its teacher's request.
+class SiblingDemonstrationJobData(Jobs):
+    """One complete sampling step is one job's data, and each sample gets its teacher's request, with a correct
+    sibling's reply as the demonstration.
 
-    Values: the fields of ``Jobs``; ``settings`` is an ``SDPODemonstrationSettings``; ``samples_settings``
-    is the ``SDPOSettings`` of the scenario's ``SDPOSamples``, for the grid and the teacher's two limits.
+    Values: the fields of ``Jobs``; ``settings`` is a ``SiblingDemonstrationSettings``; ``samples_settings``
+    is the ``GridSettings`` of the scenario's ``GridSamples``, for the grid and the teacher's two limits.
     ``max_job_samples`` is the grid, ``groups_per_step`` times ``rollouts_per_group``: the trainer refuses a
     larger ``job_samples``, so one job's data is exactly one grid. Set ``job_samples`` to the grid.
-    Purpose: ``SDPORecipe.jobs`` names it. ``make_job_data`` returns the step's samples in the order of their
-    coordinates, each with the teacher's request (``TeacherRequest``) in its metadata and
-    ``distill_sample_weight`` in its training fields. A teacher sequence longer than ``max_teacher_tokens`` does
-    not train: the training service leaves that sample out.
+    Purpose: a recipe file names it in ``pipeline.jobs``, with ``GridSamples`` in ``pipeline.samples``.
+    ``make_job_data`` returns the step's samples in the order of their coordinates, each with the teacher's request
+    (``TeacherRequest``) in its metadata and ``distill_sample_weight`` in its training fields. A teacher sequence
+    longer than ``max_teacher_tokens`` does not train: the training service leaves that sample out.
 
     The stage has a ``from_config`` of its own because it reads the settings of the samples stage.
     """
 
-    settings_type = SDPODemonstrationSettings
-    settings: SDPODemonstrationSettings
+    settings_type = SiblingDemonstrationSettings
+    settings: SiblingDemonstrationSettings
 
-    def __init__(self, context: PipelineContext, settings: SDPODemonstrationSettings, samples: SDPOSamples) -> None:
+    def __init__(self, context: PipelineContext, settings: SiblingDemonstrationSettings, samples: GridSamples) -> None:
         grid = samples.settings.groups_per_step * samples.settings.rollouts_per_group
         # One job's data is one grid: a larger job_samples would mix the coordinates of two grids.
         super().__init__(context, settings.buffer_size, settings.job_samples, max_job_samples=grid)
@@ -100,9 +102,9 @@ class SDPOJobData(Jobs):
         environ: Mapping[str, str],
     ) -> Self:
         settings = cls.settings_type.parse(config, plugin_class=cls)
-        if not isinstance(samples, SDPOSamples):
+        if not isinstance(samples, GridSamples):
             raise PluginConfigError(
-                f"{cls.__name__} needs SDPOSamples as its samples class, not {type(samples).__name__}"
+                f"{cls.__name__} needs GridSamples as its samples class, not {type(samples).__name__}"
             )
         return cls(context, settings, samples)
 
@@ -114,15 +116,15 @@ class SDPOJobData(Jobs):
         demonstration, unless ``allow_own_success_as_demonstration``. The reply loses its ``<think>`` blocks when
         ``remove_thinking_from_demonstration``.
         """
-        group = sample.metadata["sdpo"]["group"]
+        group = sample.metadata["grid"]["group"]
         for candidate in samples:
-            if candidate.metadata["sdpo"]["group"] != group:
+            if candidate.metadata["grid"]["group"] != group:
                 continue
             if trajectory_reward(candidate) < self.settings.success_reward_threshold:
                 continue
             if candidate is sample and not self.settings.allow_own_success_as_demonstration:
                 continue
-            response = candidate.metadata["sdpo"]["response"]
+            response = candidate.metadata["grid"]["response"]
             return THINKING_BLOCK.sub("", response) if self.settings.remove_thinking_from_demonstration else response
         return None
 
@@ -130,17 +132,17 @@ class SDPOJobData(Jobs):
         job_data = JobData(data_id, items)
         # The attempts of the step in the order of the grid: by question, then by attempt.
         samples = sorted(
-            trajectories(job_data), key=lambda s: (s.metadata["sdpo"]["group"], s.metadata["sdpo"]["rollout"])
+            trajectories(job_data), key=lambda s: (s.metadata["grid"]["group"], s.metadata["grid"]["rollout"])
         )
         result: list[TrajectorySample] = []
         solutions_used = feedback_used = 0
         for sample in samples:
-            data = sample.metadata["sdpo"]
+            data = sample.metadata["grid"]
 
             # 1. The demonstration: the reply of a correct sibling, when the question has one.
             solution = self.demonstration(sample, samples)
 
-            # 2. The environment's feedback on this attempt, from its report, when the deployment enables it. By
+            # 2. The environment's feedback on this attempt, from its report, when the recipe file enables it. By
             #    default the teacher reads the feedback only when the question has no demonstration.
             feedback = data["feedback"] if self.settings.include_environment_feedback and data["feedback"] else None
             if solution is not None and self.settings.environment_feedback_only_without_solution:
@@ -176,9 +178,10 @@ class SDPOJobData(Jobs):
             )
             solutions_used += solution is not None
             feedback_used += feedback is not None
+        # The metrics keep the names that the sdpo algorithm's runs log (sdpo/solution_fraction and the others).
         self.experiment_logger.log(
             {
-                "step": samples[0].metadata["sdpo"]["step"],
+                "step": samples[0].metadata["grid"]["step"],
                 "samples": len(samples),
                 "solution_fraction": solutions_used / len(samples),
                 "feedback_fraction": feedback_used / len(samples),
@@ -193,6 +196,6 @@ __all__ = [
     "FEEDBACK_TEMPLATE",
     "REPROMPT_TEMPLATE",
     "SOLUTION_TEMPLATE",
-    "SDPODemonstrationSettings",
-    "SDPOJobData",
+    "SiblingDemonstrationJobData",
+    "SiblingDemonstrationSettings",
 ]

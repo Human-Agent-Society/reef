@@ -1,13 +1,17 @@
-# The opd recipe of serve.yaml beside this file. run.sh mounts it on the campaign's scenario (REEF_SCENARIO,
-# opd-math by default) once Reef serves:
+# The recipe file of serve.yaml beside this file: the opd algorithm and its stages. run.sh mounts it on the
+# campaign's scenario (REEF_SCENARIO, opd-math by default) once Reef serves:
 #   reef scenario mount opd-math recipes/opd/examples/math/recipe.yaml
 # The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
 # training host.
 model: ${OPD_MODEL_PATH:?}
 recipe:
-  implementation: recipes.opd.recipe:OPDRecipe
+  implementation: reef.control.recipe:WeightTrainingRecipe
+  # A report holds one model call, with an empty metadata.teacher_context.
+  report: reef.core.reports:TeacherContextReport
   config:
     job-parameters:
+      # Slime's built-in opd algorithm trains each job.
+      objective: opd
       # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
       options:
         num-rollout: '100000000'
@@ -27,14 +31,20 @@ recipe:
         disable-compute-advantages-and-returns: true
         n-samples-per-prompt: '1'
         rollout-temperature: '1.0'
+      # The opd algorithm's options, the --opd-* flags: a separate, frozen teacher and the reverse KL at the
+      # tokens that the student sampled. The deployment's teacher section serves the teacher.
+      algorithm_options:
+        teacher: separate
+        teacher-update-rate: '0'
+        divergence: reverse
+        top-k: '1'
+        importance-sampling-cap: '0'
   samples:
     max-teacher-tokens: 32768
   jobs:
     # The fewest samples of one job: one optimizer step of global-batch-size above.
     job-samples: 256
-  algorithm:
-    teacher: separate
-    teacher-update-rate: '0'
-    divergence: reverse
-    top-k: '1'
-    importance-sampling-cap: '0'
+pipeline:
+  # Each report becomes one sample; the teacher scores the student's own sequence.
+  samples:
+    module: reef.samples.distill:StudentSequenceSamples

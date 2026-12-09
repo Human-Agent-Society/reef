@@ -83,9 +83,9 @@ SDFT_CARDS = [
     (0, 6, None, "Calls again", ["gets the", "new version"]),
     (1, 0, 1, "The student", ["answers without", "the demonstration"]),
     (2, 1, 2, "Demonstration", ["`teacher_context", "of the report"]),
-    (3, 2, 3, "Teacher's request", ["`samples.py", "adds the block"]),
+    (3, 2, 3, "Teacher's request", ["`distill.py", "adds the block"]),
     (2, 3, 4, "A job", ["the samples", "as they come"]),
-    (4, 4, 5, "Self-teacher, KL", ["`slime/worker.py", "teacher's pass, loss"]),
+    (4, 4, 5, "Self-teacher, KL", ["`sdft/worker.py", "teacher's pass, loss"]),
     (2, 5, 6, "Commits a version", ["nothing to write"]),
     (1, 6, 7, "Serves it", ["nothing to write"]),
 ]
@@ -341,8 +341,9 @@ def example_sdft(theme: str, fonts) -> str:
         SDFT_CARDS,
         "The ideas of SDFT at the steps of the loop, from top to bottom. Inference: the student answers the call "
         "without the demonstration. Control: the report holds the demonstration as its teacher_context. Samples: "
-        "samples.py makes the teacher's request, the student's request with the demonstration. Control: a job "
-        "holds the samples as they come. Training: slime/worker.py runs the self-teacher's pass and the KL loss. "
+        "DemonstrationSamples in distill.py makes the teacher's request, the student's request with the "
+        "demonstration. Control: a job holds the samples as they come. Training: the sdft algorithm's worker.py "
+        "runs the self-teacher's pass and the KL loss. "
         "Control commits a version, and inference serves it: nothing to write.",
         "SDFT on Reef",
         "The method's three ideas are at the steps 2, 3 and 5. Reef does the other steps.",

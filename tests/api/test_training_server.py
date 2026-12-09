@@ -947,8 +947,10 @@ def test_opd_example_trains_an_adapter_against_the_teacher_engine(monkeypatch, c
     # The campaign's scenario mounts the recipe file beside the deployment file.
     recipe = recipe_object((deploy.PROJECT_ROOT / config_path).with_name("recipe.yaml"))
     mounted = mounted_recipe_settings(recipe)
-    assert mounted.recipe == "recipes.opd.recipe:OPDRecipe"
-    objective = mounted.algorithm_options
+    assert mounted.recipe == "reef.control.recipe:WeightTrainingRecipe"
+    parameters = recipe["config"]["job-parameters"]
+    assert parameters["objective"] == "opd"
+    objective = parameters["algorithm_options"]
     assert (objective["teacher"], objective["top-k"]) == ("separate", "1")
     assert "teacher-checkpoint" not in objective
     # Each job carries the training hyperparameters; the deployment sets the adapter.
