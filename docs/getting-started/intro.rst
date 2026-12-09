@@ -40,8 +40,9 @@ Start here
    * - Pick a ready-made training method
      - `Recipes <../user-guide/recipes.rst>`__
      - Depends on the recipe
-   * - Write your own training method
-     - `Write a recipe <../developer-guide/write-a-recipe.rst>`__
+   * - Write your own recipe or training algorithm
+     - `Write a recipe <../developer-guide/write-a-recipe.rst>`__, `Write an algorithm
+       <../developer-guide/write-an-algorithm.rst>`__
      - Python
    * - Run Reef for a team or a product
      - `Run Reef in production <../user-guide/production.rst>`__, then `Operate <../user-guide/operate.rst>`__

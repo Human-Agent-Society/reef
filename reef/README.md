@@ -103,8 +103,8 @@ Shared building blocks that the layers above use.
 ## Other files and folders
 
 - `reef/cli.py` is the `reef` command. `reef/__init__.py` exports the public names.
-- `recipes/` holds the training methods, and `tutorials/` holds runnable examples. Both are separate from the `reef`
-  package.
+- `recipes/` holds the recipes and the examples of the built-in training algorithms, and `tutorials/` holds runnable
+  examples. Both are separate from the `reef` package. The training algorithms are in `train/`.
 - `tests/` holds the tests ([`tests/AGENTS.md`](../tests/AGENTS.md) lists the suites), `docs/` the documentation, and
   `docker/` the container images.
 

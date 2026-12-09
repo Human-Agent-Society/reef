@@ -383,4 +383,4 @@ Limits
   are options of the shared distillation library. With one of them, the two functions call the library's own.
 
 `Evolve a harness <evolve-your-harness.rst>`__ and `a memory <evolve-your-harness-memory.rst>`__ evolve a harness
-instead of the weights. `The SDFT recipe <../../recipes/sdft/README.md>`__ lists its settings and measured results.
+instead of the weights. `SDFT's page <../../recipes/sdft/README.md>`__ lists its settings and measured results.

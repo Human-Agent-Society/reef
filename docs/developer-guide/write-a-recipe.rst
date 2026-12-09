@@ -289,9 +289,11 @@ contract. It keeps the default ``prepare_job`` and names two functions that run 
        # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
        loss = "reef.train.slime_backend.objectives.sdft.worker:sdft_loss"
 
-A Tinker algorithm gives its loss in another form, so a recipe that supports both backends names one class for each.
-`Write an algorithm <write-an-algorithm.rst>`__ explains both forms and how to test an algorithm. `Evolve a model
-<../user-guide/evolve-your-model.rst>`__ writes the SDFT loss in full.
+A new loss is a new algorithm, and it belongs to the training backend, not to the recipe: add it to the backend as a
+built-in, and name it in the recipe by its name. A Tinker algorithm gives its loss in another form, so a built-in that
+both backends hold, such as ``tttd``, has one class on each. `Write an algorithm <write-an-algorithm.rst>`__ explains
+both forms and how to test an algorithm. `Evolve a model <../user-guide/evolve-your-model.rst>`__ writes the SDFT loss
+in full.
 
 The evaluation
 --------------
@@ -434,13 +436,13 @@ The files of a recipe package:
      report.py            the report class
      samples.py           the samples class and its settings
      jobs.py              a jobs class, when the recipe arranges a job
-     slime/algorithm.py   the algorithm on Slime, and slime/worker.py its loss
-     tinker.py            the algorithm on Tinker
      evaluation.py        the evaluation class
      examples/            serve.yaml (the deployment), recipe.yaml (the recipe file), and optionally run.sh or a client script
    tests/recipes/<name>/  the recipe's tests
 
 Only ``README.md``, ``__init__.py`` and ``recipe.py`` are required. A beta recipe goes in ``recipes/beta/<name>/``.
+The package holds no algorithm: the algorithm that the recipe names is a built-in of the training backend, in
+``reef/train/<backend>/`` (`Write an algorithm <write-an-algorithm.rst>`__).
 
 Where the package can be
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -662,9 +664,10 @@ same classes fill the same steps. Two of them work differently:
   one that is not accepted is dropped. The activation rule then decides whether the new version serves.
 
 The base recipe already names a report class and a samples class: each reported run becomes one trace, and one trace
-starts one job. So a harness recipe often writes only its algorithm, and a recipe file names it in
-``recipe.config.evolution.method`` with ``reef.control.recipe.harness:HarnessEvolutionRecipe``: a built-in method by
-its name, such as ``gepa``, or your class by its ``package.module:ClassName``. `Evolve a harness
+starts one job. So a harness method often needs no recipe class of its own: a recipe file names it in
+``recipe.config.evolution.method`` with ``reef.control.recipe.harness:HarnessEvolutionRecipe``, a built-in method by
+its name, such as ``gepa``, or your class by its ``package.module:ClassName``. A new method that Reef ships is a
+built-in of the harness backend, in ``reef/train/harness_backend/methods/``. `Evolve a harness
 <../user-guide/evolve-your-harness.rst>`__ writes GEPA in full, and `its memory example
 <../user-guide/evolve-your-harness-memory.rst>`__ writes ReasoningBank. The rules of ``run`` are in `Recipe classes
 <../user-guide/recipes/recipe-classes.rst#harness-algorithm>`__.
@@ -672,11 +675,11 @@ its name, such as ``gepa``, or your class by its ``package.module:ClassName``. `
 Where to go next
 ----------------
 
-- `Evolve a model <../user-guide/evolve-your-model.rst>`__: a weight recipe with its own samples and loss, SDFT.
-- `Evolve a harness <../user-guide/evolve-your-harness.rst>`__: a harness recipe, GEPA.
+- `Evolve a model <../user-guide/evolve-your-model.rst>`__: a weight algorithm with its own samples and loss, SDFT.
+- `Evolve a harness <../user-guide/evolve-your-harness.rst>`__: a harness method, GEPA.
 - `Recipe classes <../user-guide/recipes/recipe-classes.rst>`__: the full contract of each class, and the classes that Reef has.
 - `Write an algorithm <write-an-algorithm.rst>`__: every member of an algorithm on Slime and Tinker.
-- `The recipes that ship <../user-guide/recipes.rst>`__: what each recipe trains.
+- `Recipes <../user-guide/recipes.rst>`__: the recipes and the algorithms that come with Reef.
 - Less common parts: a recipe for each component (``CompositeRecipe``), a task generator
   (`Generated tasks <../user-guide/recipes/generated-tasks.rst>`__), and the task scorer and collector of a
   harness recipe (`The recipe file <../user-guide/recipes/recipe-file.rst>`__).
