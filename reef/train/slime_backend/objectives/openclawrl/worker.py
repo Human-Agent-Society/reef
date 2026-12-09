@@ -11,8 +11,8 @@
    ``OpenclawrlAlgorithm.prepare_job`` stay as they are.
 4. ``openclawrl_loss``, for each micro-batch, with the logits of the training forward pass.
 
-A sample is one judged turn (``recipes/openclawrl/samples.py``). It holds two signals, and the loss has one term
-for each:
+A sample is one judged turn (the samples stage of the OpenClaw-RL recipe). It holds two signals, and the loss has
+one term for each:
 
 - the reward term: the judge's score of the turn, +1, -1 or 0, is the advantage of the tokens of the reply;
 - the distillation term: at each token, the student's distribution on its own top-K ids moves toward the frozen
@@ -46,8 +46,12 @@ from megatron.core import mpu
 from slime.backends.megatron_utils.loss import get_log_probs_and_entropy, get_responses
 from slime.utils.ppo_utils import compute_approx_kl, compute_policy_loss
 
-from recipes.openclawrl.slime.distillation import PPO_KL_CLAMP, DistillationTerm, distillation_term
 from reef.train.slime_backend.objectives.distill.teacher import student_topk
+from reef.train.slime_backend.objectives.openclawrl.distillation import (
+    PPO_KL_CLAMP,
+    DistillationTerm,
+    distillation_term,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -115,7 +119,7 @@ def openclawrl_actor_pre_train(actor: Any, rollout_data: dict) -> None:
     from slime.observability.timer import timer
 
     # The teacher's module imports Megatron's forward pass, which only a GPU worker has.
-    from recipes.openclawrl.slime.teacher import compute_openclaw_teacher_cands
+    from reef.train.slime_backend.objectives.openclawrl.teacher import compute_openclaw_teacher_cands
 
     # 1. The student's K most probable ids at each token of its reply (S^q), and its log-probabilities at them.
     #    One forward-only pass on the weights that the step starts from gives them: the old policy of the step,

@@ -2,23 +2,21 @@
 
 A job names an algorithm class by its ``package.module:Name`` reference (``reef.train.objectives.job_objective``),
 and Slime's workers import a loss family by the same reference. ``SLIME_ALGORITHMS`` maps the name of the Slime
-algorithm of each cookbook recipe, the name of each built-in algorithm (``BUILTIN_ALGORITHMS``), and the test family
-``pg`` (``tests.support.grouped_pg.PgAlgorithm``: Slime's
-``policy_loss`` with one advantage for each sample), to that reference. ``TINKER_ALGORITHMS`` maps the names of the
-Tinker algorithms of the cookbook recipes.
+algorithm of each cookbook recipe that names its algorithm classes, the name of each built-in algorithm
+(``BUILTIN_ALGORITHMS``), and the test family ``pg`` (``tests.support.grouped_pg.PgAlgorithm``: Slime's
+``policy_loss`` with one advantage for each sample), to that reference. A recipe that names a built-in algorithm,
+such as ``tttd``, has no entry: a test names the algorithm by its built-in name.
 """
 
 from __future__ import annotations
 
 from tests.support.grouped_pg import PG_FAMILY
 
-from recipes.openclawrl.recipe import OpenClawRLRecipe
 from recipes.sao.recipe import SAORecipe
-from recipes.tttd.recipe import TTTDRecipe
 from reef.train.objectives import class_reference, declared_classes
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS
 
-COOKBOOK_RECIPES = (OpenClawRLRecipe, SAORecipe, TTTDRecipe)
+COOKBOOK_RECIPES = (SAORecipe,)
 
 
 def algorithm_references(backend: str) -> dict[str, str]:
@@ -28,4 +26,3 @@ def algorithm_references(backend: str) -> dict[str, str]:
 
 
 SLIME_ALGORITHMS = {**algorithm_references("slime"), **BUILTIN_ALGORITHMS, "pg": PG_FAMILY}
-TINKER_ALGORITHMS = algorithm_references("tinker")

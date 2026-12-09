@@ -34,7 +34,16 @@ from reef.inference.http import InferenceProxyRuntime
 from reef.samples.context import PipelineContext
 from reef.train.jobs import NoJobData
 from reef.train.slime_backend.objectives import resolve_objective
+from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
+from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 from reef.train.types import JobData
+
+
+@dataclass(frozen=True, kw_only=True)
+class ClassAlgorithmRecipe(WeightTrainingRecipe):
+    """A recipe whose algorithm is one class for each backend, Slime and Tinker."""
+
+    algorithm = (TttdAlgorithm, TttdTinkerAlgorithm)
 
 
 def pipeline_stages(recipe_type: type[Recipe], section: dict) -> PipelineSettings:
@@ -139,7 +148,7 @@ def test_dotted_recipe_rejects_bad_references(reference: str, match: str) -> Non
             ),
             "openclawrl",
             OpenClawRLJobData,
-            "recipes.openclawrl.slime.algorithm:OpenclawrlAlgorithm",
+            "openclawrl",
             None,
         ),
         (
@@ -155,7 +164,7 @@ def test_dotted_recipe_rejects_bad_references(reference: str, match: str) -> Non
             TTTDRecipe(pipeline_stages=tttd_grid(2, 3)),
             "tttd",
             TTTDJobData,
-            "recipes.tttd.slime.algorithm:TttdAlgorithm",
+            "tttd",
             TTTDGroupedRolloutReport,
         ),
     ],
@@ -198,7 +207,7 @@ def test_tttd_build_resolves_its_declared_objective_in_a_fresh_process() -> None
                 "recipe = TTTDRecipe(pipeline_stages=stages)\n"
                 "trainer = recipe_trainer(recipe, live_objects(), 'math', memory_records('math'), root=STUB_ROOT)\n"
                 "objective = trainer.pipeline.context.job_parameters['trajectory']['objective']\n"
-                "assert objective == 'recipes.tttd.slime.algorithm:TttdAlgorithm'\n"
+                "assert objective == 'tttd'\n"
                 "from reef.train.slime_backend.objectives import resolve_objective\n"
                 "assert resolve_objective(objective).loss_family == 'tttd'\n"
             ),
@@ -333,9 +342,11 @@ class SlimeOnlyRecipe(WeightTrainingRecipe):
         # The test recipe's algorithm has a Slime class only.
         (SlimeOnlyRecipe, "tinker", r"has a class for slime \(PgAlgorithm\), and none for tinker"),
         # A backend that runs only its built-in algorithms runs no class of a recipe.
-        ("recipes.tttd.recipe:TTTDRecipe", None, "and none for a backend that runs only its built-in algorithms"),
+        (f"{__name__}:ClassAlgorithmRecipe", None, "and none for a backend that runs only its built-in algorithms"),
+        (f"{__name__}:ClassAlgorithmRecipe", "tinker", None),
+        # A recipe that names no algorithm class runs on such a backend: TTTD names the built-in tttd.
         ("recipes.tttd.recipe:TTTDRecipe", "tinker", None),
-        # A recipe that names no algorithm class runs on such a backend.
+        ("recipes.tttd.recipe:TTTDRecipe", None, None),
         ("reef.control.recipe:WeightTrainingRecipe", None, None),
     ],
 )

@@ -3,7 +3,7 @@
 When sibling groups are ready (``samples.py``), the trainer of the scenario calls ``make_job_data`` with the
 samples of the next job: up to ``buffer_size`` samples, and the rest of each group that those touch. The job's
 data holds each sample with its group as ``group_id``. Each group is one comparison set: the ``tttd`` algorithm
-computes the advantage of an attempt from the rewards of its siblings (``recipes/tttd/advantages.py``).
+computes the advantage of an attempt from the rewards of its siblings (``reef.train.entropic_advantages``).
 
 A group whose attempts all have the same reward stays in the job's data: the stage keeps it for a well-defined
 zero-gradient step. TTT-Discover's own stage leaves such a group out when another group of the step trains.

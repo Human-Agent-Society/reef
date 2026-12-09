@@ -38,6 +38,8 @@ BUILTIN_LOSS_FAMILIES: Mapping[str, str] = MappingProxyType(
         "sdft": "reef.train.slime_backend.objectives.sdft.algorithm:SdftAlgorithm",
         "opd": "reef.train.slime_backend.objectives.opd.algorithm:OpdAlgorithm",
         "sdpo": "reef.train.slime_backend.objectives.sdpo.algorithm:SdpoAlgorithm",
+        "tttd": "reef.train.slime_backend.objectives.tttd.algorithm:TttdAlgorithm",
+        "openclawrl": "reef.train.slime_backend.objectives.openclawrl.algorithm:OpenclawrlAlgorithm",
     }
 )
 

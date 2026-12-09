@@ -17,8 +17,6 @@ from tests.support.staged_recipe import StagedRecipe
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trainers import recipe_trainer
 
-from recipes.tttd.slime.algorithm import TttdAlgorithm
-from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.config.layout import translate_override_key
 from reef.config.training import training_recipe_config
 from reef.control.recipe import RecipeConfigError, config_field
@@ -35,6 +33,8 @@ from reef.samples import NoSamples
 from reef.samples.context import PipelineContext
 from reef.train.jobs import NoJobData
 from reef.train.jobs.traces import TraceJobData, TraceJobDataSettings
+from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
+from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 
 
 @dataclass(frozen=True)

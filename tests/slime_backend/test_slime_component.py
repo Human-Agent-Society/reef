@@ -896,7 +896,7 @@ def test_a_jobs_objective_resolves_by_its_reference_and_accepts_the_jobs_schedul
     sao = SLIME_ALGORITHMS["sao"]
     assert stack.component.job_parameters({"objective": sao, "scheduling": {"epochs": 2}}).objective == sao
     with pytest.raises(ValueError, match="'tttd' does not support 2 epochs per job"):
-        stack.component.job_parameters({"objective": SLIME_ALGORITHMS["tttd"], "scheduling": {"epochs": 2}})
+        stack.component.job_parameters({"objective": "tttd", "scheduling": {"epochs": 2}})
     # A recipe's algorithm is no name that the component knows.
     with pytest.raises(ValueError, match="unknown Slime objective 'sao'"):
         stack.component.job_parameters({"objective": "sao"})
@@ -993,10 +993,10 @@ def test_a_jobs_family_brings_its_loss_type_and_options_onto_a_copy_of_the_deplo
         offload_train=False,
         custom_critic_args_hook_path=None,
     )
-    tttd_family = resolve_loss_family(SLIME_ALGORITHMS["tttd"])
+    tttd_family = resolve_loss_family("tttd")
     tttd, _ = startup.loss_family_arguments(deployment, tttd_family, ["--lr=1e-06"])
     assert (tttd.loss_family, tttd.loss_type) == ("tttd", "custom_loss")
-    assert tttd.loss_family_ref == "recipes.tttd.slime.algorithm:TttdAlgorithm"
+    assert tttd.loss_family_ref == "reef.train.slime_backend.objectives.tttd.algorithm:TttdAlgorithm"
     # The family's checks run on its arguments: TTTD needs a positive --kl-coef.
     with pytest.raises(RuntimeError, match="positive finite --kl-coef"):
         startup.loss_family_arguments(
@@ -2124,7 +2124,7 @@ def test_reef_and_slime_objectives_must_match(loss_family, loss_type, use_rollou
 
 @pytest.mark.unit
 def test_the_tttd_custom_objective_is_accepted() -> None:
-    resolve_loss_family(SLIME_ALGORITHMS["tttd"]).validate_backend_args(
+    resolve_loss_family("tttd").validate_backend_args(
         SimpleNamespace(
             loss_type="custom_loss", use_rollout_logprobs=False, compute_advantages_and_returns=True, kl_coef=0.1
         ),

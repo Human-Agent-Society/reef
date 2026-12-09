@@ -11,7 +11,6 @@ import pytest
 from tests.support.job_data import job_data_ref
 from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient
 
-from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.core.errors import DeployConfigError
 from reef.core.evaluation import RolloutScore, RolloutScores
 from reef.core.job_data import JobData, TaskSample, TrajectorySample
@@ -31,6 +30,7 @@ from reef.train.tinker_backend.objectives.losses import (
     ImportanceSamplingLoss,
     ScoreCenteredLoss,
 )
+from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.rollouts import SamplerChat
 from reef.train.tinker_backend.settings import ScoreCentering

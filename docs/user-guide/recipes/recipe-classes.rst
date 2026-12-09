@@ -270,6 +270,10 @@ backend runs. ``recipe.algorithm`` of the recipe file sets its options, which ea
   (`SDFT <../../../recipes/sdft/README.md>`__, `OPD <../../../recipes/opd/README.md>`__,
   `SDPO <../../../recipes/sdpo/README.md>`__). A recipe file names one in ``recipe.config.job-parameters.objective``
   and gives its options as ``algorithm_options`` there.
+- ``tttd`` on both backends: TTT-Discover's adaptive-entropic advantages of each comparison set, with a KL penalty
+  to the frozen base model (`TTT-Discover <../../../recipes/tttd/README.md>`__ and CORAL name it).
+- ``openclawrl`` on Slime: OpenClaw-RL's judged reward and distillation toward a frozen teacher that reads a hint
+  (`OpenClaw-RL <../../../recipes/openclawrl/README.md>`__ names it).
 - Base classes to subclass on Tinker (`losses.py <../../../reef/train/tinker_backend/objectives/losses.py>`__):
   ``ImportanceSamplingLoss`` (the trajectory's advantage on each trained token) and ``ScoreCenteredLoss``
   (Spindle's ``cispo`` loss with score centering). ``TinkerCustomLoss``

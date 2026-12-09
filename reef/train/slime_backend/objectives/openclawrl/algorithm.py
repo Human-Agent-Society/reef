@@ -1,4 +1,4 @@
-"""Training, in the training service: OpenClaw-RL's algorithm on Slime, and its settings.
+"""Training, in the training service: OpenClaw-RL's algorithm on Slime, the built-in ``openclawrl``, and its settings.
 
 The training service resolves ``OpenclawrlAlgorithm`` when it starts, and so does each GPU worker. Once for each
 job, the service calls ``prepare_job`` with the job's complete data: every job trains, and the advantage of a
@@ -71,10 +71,11 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
 
     Values: the attributes of ``SlimeAlgorithm``; ``name`` is ``openclawrl``, the loss is a custom loss,
     each sample has an advantage, and a job trains its data once. The settings are ``OpenclawrlSettings``.
-    Purpose: ``OpenClawRLRecipe.algorithm`` names it, and a job's ``objective`` parameter selects it
-    by its reference. Each worker imports the four functions that the class names: the frozen teacher at the worker's start
-    (``at_worker_start``), the student's top-K and the teacher's passes before the worker trains the job's samples
-    (``before_train``), the advantages (``token_advantages``), and the loss of each optimizer step (``loss``).
+    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``openclawrl``, the name that ``OpenClawRLRecipe.algorithm`` gives,
+    and a job's ``objective`` parameter selects it by that name. Each worker imports the four functions that the
+    class names: the frozen teacher at the worker's start (``at_worker_start``), the student's top-K and the
+    teacher's passes before the worker trains the job's samples (``before_train``), the advantages
+    (``token_advantages``), and the loss of each optimizer step (``loss``).
     """
 
     name = "openclawrl"
@@ -91,13 +92,13 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
     # externally supplied advantages while allowing that recomputation to run.
     allows_slime_advantage_computation = True
     # GPU workers, once when a worker starts: the frozen teacher.
-    at_worker_start = "recipes.openclawrl.slime.worker:openclawrl_actor_init"
+    at_worker_start = "reef.train.slime_backend.objectives.openclawrl.worker:openclawrl_actor_init"
     # GPU workers, before they train the job's samples: the student's top-K and the teacher's passes.
-    before_train = "recipes.openclawrl.slime.worker:openclawrl_actor_pre_train"
+    before_train = "reef.train.slime_backend.objectives.openclawrl.worker:openclawrl_actor_pre_train"
     # GPU workers, in Slime's advantage pass: keep the advantages of the payload.
-    token_advantages = "recipes.openclawrl.slime.worker:openclawrl_advantages"
+    token_advantages = "reef.train.slime_backend.objectives.openclawrl.worker:openclawrl_advantages"
     # GPU workers, at each optimizer step: the reward term plus the distillation term toward the teacher.
-    loss = "recipes.openclawrl.slime.worker:openclawrl_loss"
+    loss = "reef.train.slime_backend.objectives.openclawrl.worker:openclawrl_loss"
 
     # Wire surface the adapter layer serves generically: per-sample payload
     # keys, their tensor dtypes, the keys Megatron's get_batch forwards, and
@@ -237,7 +238,7 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
             teacher_tokens_cand.append(sample_tokens)
 
         # The student's top-K and the numeric prm_teacher_*_cand tensors are filled trainer-side by the
-        # Megatron teacher pass (recipes/openclawrl/slime/teacher.py);
+        # Megatron teacher pass (teacher.py);
         # the wire carries only the candidate sequences it forwards.
         data["teacher_tokens_cand"] = teacher_tokens_cand
         return data

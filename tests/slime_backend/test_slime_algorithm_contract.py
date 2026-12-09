@@ -111,7 +111,6 @@ NOT_A_SPEC = object()
 AN_INSTANCE = ToyAlgorithm()
 
 TOY = f"{__name__}:ToyAlgorithm"
-TTTD_REFERENCE = "recipes.tttd.slime.algorithm:TttdAlgorithm"
 
 
 def cookbook_family(name: str) -> SlimeAlgorithm:
@@ -125,19 +124,31 @@ def test_a_cookbook_family_resolves_by_the_reference_of_its_class() -> None:
         assert cookbook_family(family).loss_type == "custom_loss"
     assert cookbook_family("sao").loss_type == "policy_loss"
     # A reference resolves to one instance in a process.
-    assert cookbook_family("tttd") is resolve_loss_family(TTTD_REFERENCE)
-    assert loss_family_reference(cookbook_family("tttd")) == TTTD_REFERENCE
+    assert cookbook_family("sao") is resolve_loss_family(SLIME_ALGORITHMS["sao"])
+    assert loss_family_reference(cookbook_family("sao")) == SLIME_ALGORITHMS["sao"]
 
 
 @pytest.mark.unit
 def test_a_built_in_family_resolves_by_its_name() -> None:
-    assert set(BUILTIN_LOSS_FAMILIES) == {"importance_sampling", "sft", "slime", "sdft", "opd", "sdpo"}
+    assert set(BUILTIN_LOSS_FAMILIES) == {
+        "importance_sampling",
+        "sft",
+        "slime",
+        "sdft",
+        "opd",
+        "sdpo",
+        "tttd",
+        "openclawrl",
+    }
     assert resolve_loss_family("sft").loss_type == "sft_loss"
     assert resolve_loss_family("importance_sampling").loss_type == "custom_loss"
     assert resolve_loss_family("slime").loss_type == "policy_loss"
     assert loss_family_reference(resolve_loss_family("sft")) == "sft"
     assert loss_family_reference(resolve_loss_family("sdpo")) == "sdpo"
     assert resolve_loss_family(BUILTIN_LOSS_FAMILIES["sft"]) is resolve_loss_family("sft")
+    for name in ("tttd", "openclawrl"):
+        assert loss_family_reference(resolve_loss_family(name)) == name
+        assert resolve_loss_family(BUILTIN_LOSS_FAMILIES[name]) is resolve_loss_family(name)
 
 
 @pytest.mark.unit
@@ -169,13 +180,11 @@ def test_an_unknown_family_lists_the_built_in_names() -> None:
     with pytest.raises(
         UnknownLossFamilyError,
         match=(
-            r"unsupported Slime loss family 'missing': the built-in ones are importance_sampling, opd, sdft, sdpo, "
-            r"sft, slime; or name a 'package\.module:SPEC' class"
+            r"unsupported Slime loss family 'missing': the built-in ones are importance_sampling, opd, openclawrl, "
+            r"sdft, sdpo, sft, slime, tttd; or name a 'package\.module:SPEC' class"
         ),
     ):
         resolve_loss_family("missing")
-    with pytest.raises(UnknownLossFamilyError, match="unsupported Slime loss family 'tttd'"):
-        resolve_loss_family("tttd")
 
 
 @pytest.mark.unit
@@ -233,7 +242,7 @@ def test_openclawrl_validation_refuses_a_diverged_old_actor() -> None:
 def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
     # The objective reads its knobs off args by name, so the parse -> stamp
     # path is what keeps a Megatron actor from silently running a default.
-    from recipes.openclawrl.slime.algorithm import OpenclawrlSettings
+    from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
 
     topk = cookbook_family("openclawrl")
     settings, remaining = topk.parse_driver_options(
@@ -283,7 +292,7 @@ def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
 @pytest.mark.parametrize("name", ["w_rl", "w_opd", "adv_diff_clip"])
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), True, "1.0", None])
 def test_openclawrl_rejects_non_finite_numeric_settings(name, value) -> None:
-    from recipes.openclawrl.slime.algorithm import OpenclawrlSettings
+    from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
 
     with pytest.raises(ValueError, match=name):
         OpenclawrlSettings(**{name: value})
@@ -303,7 +312,7 @@ def test_openclawrl_rejects_non_finite_numeric_settings(name, value) -> None:
     ],
 )
 def test_openclawrl_rejects_unknown_choices_and_a_bad_topk(name, value) -> None:
-    from recipes.openclawrl.slime.algorithm import OpenclawrlSettings
+    from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
 
     with pytest.raises(ValueError, match=name):
         OpenclawrlSettings(**{name: value})
@@ -322,7 +331,7 @@ def test_openclawrl_settings_validate_on_the_cli_path_too() -> None:
 
 @pytest.mark.unit
 def test_openclawrl_keeps_valid_configurations() -> None:
-    from recipes.openclawrl.slime.algorithm import OpenclawrlSettings
+    from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
 
     assert OpenclawrlSettings() == OpenclawrlSettings(
         w_rl=1.0,

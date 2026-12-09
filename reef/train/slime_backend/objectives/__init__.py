@@ -5,6 +5,7 @@ loss family. ``sft``, ``native`` and ``importance_sampling/`` are the built-in l
 a correction that a compatible family adds to its loss, and ``distill/`` is the base of the distillation algorithms.
 ``sdft/``, ``opd/`` and ``sdpo/`` are the built-in distillation algorithms, each a ``distill/`` subclass with its
 worker module.
+``tttd/`` (TTT-Discover) and ``openclawrl/`` (OpenClaw-RL) are built-in algorithms, each with its worker module.
 
 A job's ``objective`` names the ``SlimeAlgorithm`` that trains the job: a built-in name (``BUILTIN_ALGORITHMS``), or
 the ``package.module:Name`` reference of a class, such as a recipe's algorithm (``resolve_objective``). The driver
@@ -32,6 +33,8 @@ BUILTIN_ALGORITHMS: Mapping[str, str] = MappingProxyType(
         "sdft": BUILTIN_LOSS_FAMILIES["sdft"],
         "opd": BUILTIN_LOSS_FAMILIES["opd"],
         "sdpo": BUILTIN_LOSS_FAMILIES["sdpo"],
+        "tttd": BUILTIN_LOSS_FAMILIES["tttd"],
+        "openclawrl": BUILTIN_LOSS_FAMILIES["openclawrl"],
     }
 )
 

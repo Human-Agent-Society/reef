@@ -1,4 +1,5 @@
-"""OpenClaw-RL on the Slime backend, one module for each process that runs a part.
+"""The built-in ``openclawrl`` algorithm on the Slime backend: OpenClaw-RL (arXiv:2603.10165), one module for each
+process that runs a part.
 
 - ``algorithm`` — the training service and each worker's start: ``OpenclawrlSettings`` and
   ``OpenclawrlAlgorithm``, no torch. Every job trains, with the judge's score as the advantage of each sample.
