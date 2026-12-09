@@ -33,8 +33,10 @@ The served model's weights, while the model serves. The agent uses Reef as its i
 report. The samples class rebuilds sessions from the recorded traffic.
 
 A judge model (the PRM) scores each turn by
-its next state, and also writes hindsight hints. The `openclawrl` objective combines the rewards with distillation
-toward the frozen base model that reads an accepted hint.
+its next state, and also writes hindsight hints. Each job trains the Slime backend's built-in `openclawrl` algorithm,
+which combines the rewards with distillation toward the frozen base model that reads an accepted hint. The recipe
+names it by its name (`algorithm = "openclawrl"`); the code is in
+[`reef/train/slime_backend/objectives/openclawrl/`](../../reef/train/slime_backend/objectives/openclawrl/).
 
 ## When to use it
 
@@ -60,7 +62,8 @@ Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipe
 - `recipe.config.job-parameters.options`: Slime's training hyperparameters of each job. `global-batch-size` is the
   turns of one optimizer step (16 in the example).
 - `recipe.jobs.prm-record-file`: a JSON line of the judged turns for each job.
-- `recipe.algorithm`: the options of [`slime/algorithm.py`](slime/algorithm.py), each the Slime flag
+- `recipe.algorithm`: the options of the `openclawrl` algorithm
+  ([`OpenclawrlSettings`](../../reef/train/slime_backend/objectives/openclawrl/algorithm.py)), each the Slime flag
   `openclawrl-<name>`. Serving and training use one chat template.
 
 A turn trains when the judge scores it +1 or -1 or accepts a hint. The
@@ -74,24 +77,21 @@ A turn trains when the judge scores it +1 or -1 or accepts a hint. The
 
 ## Files
 
+The recipe names the built-in `openclawrl` algorithm, so the package holds no training code:
+
 ```text
 openclawrl/
   __init__.py            exports the recipe, its stages and settings
-  recipe.py              OpenClawRLRecipe: the class of each service
+  recipe.py              OpenClawRLRecipe: the class of each service, and the name of the algorithm, openclawrl
   samples.py             samples: sessions from recorded traffic, the judging of turns, judged turns into samples
   sessions.py            how a session is recognized from the records
   turns.py               what the judging of one turn gets and answers
   prm.py                 one call of the PRM judge
   jobs.py                samples, the data of a job: OpenClawRLJobData (the judged turns of a job, and the PRM record file)
-  slime/
-    algorithm.py         training service: the openclawrl algorithm and its --openclawrl-* flags
-    worker.py            GPU workers: the four worker functions that the class names, the loss as steps
-    teacher.py           the frozen Megatron teacher
-    selection.py         the selection of the teacher's top-K tensors
-    distillation.py      the distillation term: the top-K surrogate, ported from upstream
-    vocab_parallel.py    the student's log-probabilities at chosen ids under tensor parallelism
   examples/
     openclawrl/          the GSM8K homework stream with a simulated student
 ```
 
-The tests are in [`tests/recipes/openclawrl/`](../../tests/recipes/openclawrl/).
+The tests are in [`tests/recipes/openclawrl/`](../../tests/recipes/openclawrl/). The tests of the `openclawrl`
+algorithm's worker functions are in
+[`tests/slime_backend/test_openclawrl_worker.py`](../../tests/slime_backend/test_openclawrl_worker.py).

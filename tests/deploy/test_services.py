@@ -600,10 +600,10 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
     deployment = weight_settings(tmp_path, training, inference)
     live = assembly.deployment_objects(deployment, {}, runs_training=False)
     try:
-        # OpenClawRL's algorithm has a Slime class only: Tinker cannot train it. TTTD's can.
+        # A recipe whose algorithm has a Slime class only cannot train on Tinker. TTTD's built-in algorithm can.
         recipes = assembly.DeploymentRecipes(deployment, {})
-        with pytest.raises(RecipeConfigError, match=r"OpenClawRLRecipe cannot train on the tinker training backend"):
-            check_recipe_objects(recipes.load({"implementation": "recipes.openclawrl.recipe:OpenClawRLRecipe"}), live)
+        with pytest.raises(RecipeConfigError, match=r"SlimeOnlyRecipe cannot train on the tinker training backend"):
+            check_recipe_objects(recipes.load({"implementation": "tests.support.grouped_pg:SlimeOnlyRecipe"}), live)
         check_recipe_objects(recipes.load({"implementation": "recipes.tttd.recipe:TTTDRecipe"}), live)
         assert built == [] and live.training_component is None
         assert isinstance(live.training_facts, TinkerFacts)

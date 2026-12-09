@@ -112,7 +112,7 @@ def test_loss_family_projection_uses_public_slime_primitives() -> None:
     assert sao.advantage_estimator == "cispo"
     assert sao.compute_advantages_and_returns is True
 
-    topk = slime_args(loss_family="openclawrl", loss_family_ref=SLIME_ALGORITHMS["openclawrl"])
+    topk = slime_args(loss_family="openclawrl", loss_family_ref="openclawrl")
     configure_reef_loss_args(topk)
     assert topk.compute_advantages_and_returns is True
 

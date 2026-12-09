@@ -36,6 +36,13 @@ The served model that reads the demonstration in its prompt is the teacher. The 
 student. The `sdft` loss is the forward KL over the whole vocabulary along the student's response. By default the
 teacher moves 1% toward the policy after each step. Scores do not enter the loss.
 
+SDFT has no recipe class. The recipe file names Reef's `WeightTrainingRecipe` with these parts, which ship with Reef:
+
+- `report: reef.core.reports:TeacherContextReport`: a report holds the demonstration.
+- `pipeline.samples.module: reef.samples.distill:DemonstrationSamples`: each report becomes one sample, and the
+  teacher's request is the student's request with the demonstration block.
+- `recipe.config.job-parameters.objective: sdft`: Slime's built-in `sdft` algorithm trains each job.
+
 ## When to use it
 
 - You have demonstrations, and the model must learn a new skill and forget less of the old ones.
@@ -53,8 +60,8 @@ Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipe
   Sample again after the new artifact serves: an older response does not train.
 - `recipe.samples.max-teacher-tokens`: set it to the trainer's `seq-length`.
 - `recipe.samples.context-template`: the demonstration block of the teacher prompt
-  ([`SDFTSettings`](samples.py)).
-- `recipe.algorithm`: the options of the
+  ([`DemonstrationSettings`](../../reef/samples/distill.py)).
+- `recipe.config.job-parameters.algorithm_options`: the options of the `sdft` algorithm and its
   [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py). Each is the Slime flag
   `sdft-<name>`.
   - `teacher-update-rate`: the self-teacher is a copy of the weights that a job starts with, and this rate moves it
@@ -64,9 +71,8 @@ Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipe
   - `importance-sampling-cap`: the importance weight compares the trainer with the sampler when every sample records
     the sampler's log-probabilities, and with the job's start weights otherwise.
 - `recipe.config.job-parameters.options`: Slime's training hyperparameters of each job. `global-batch-size` is the
-  samples of one optimizer step. Training refuses `calculate-per-token-loss` with a
-  `recipe.algorithm.skip-response-tokens` above 0.
-- The recipe refuses a `recipe.config.optimization` section.
+  samples of one optimizer step. Training refuses `calculate-per-token-loss` with a `skip-response-tokens` option
+  above 0.
 
 Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
 
@@ -82,19 +88,23 @@ and the other keys.
 
 ## Files
 
-Each file holds the part of the method that one service runs:
+The directory holds the examples and their recipe files:
 
 ```text
 sdft/
-  __init__.py            exports the recipe and its samples stage
-  recipe.py              SDFTRecipe: the class of each step; the report is TeacherContextReport
-  samples.py             samples service: the teacher's request is the student's request with the demonstration
-  slime/
-    algorithm.py         training service: every job trains; SDFT's settings; a sample's row holds its teacher sequence
-    worker.py            GPU workers: the self-teacher's pass before each step, and the KL loss of each step
   examples/
     quickstart/          two GPUs: five steps of the loop on sums, with a demonstration for each answer
     skill_stream/        Tool Use, then Science Q&A, against an SFT control
 ```
 
-The tests are in [`tests/recipes/sdft/`](../../tests/recipes/sdft/).
+The code ships with Reef, one file for each service that runs a part:
+
+- [`reef/samples/distill.py`](../../reef/samples/distill.py): samples service, `DemonstrationSamples`.
+- [`reef/train/slime_backend/objectives/sdft/algorithm.py`](../../reef/train/slime_backend/objectives/sdft/algorithm.py):
+  training service: every job trains; SDFT's settings; a sample's row holds its teacher sequence.
+- [`reef/train/slime_backend/objectives/sdft/worker.py`](../../reef/train/slime_backend/objectives/sdft/worker.py):
+  GPU workers: the self-teacher's pass before each step, and the KL loss of each step.
+
+The tests are in [`tests/slime_backend/test_sdft_pipeline.py`](../../tests/slime_backend/test_sdft_pipeline.py),
+[`tests/slime_backend/test_sdft_worker.py`](../../tests/slime_backend/test_sdft_worker.py) and, for the examples,
+[`tests/recipes/sdft/`](../../tests/recipes/sdft/).

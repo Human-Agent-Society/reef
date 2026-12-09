@@ -133,6 +133,15 @@ def reply_of(sample: TrajectorySample) -> str | None:
     return None
 
 
+def step_finish_reason(step: Mapping[str, Any]) -> str | None:
+    """The finish reason of the call that made the ATIF agent step ``step``: its ``metrics.extra.finish_reason``
+    (``response_metrics``) when that is a non-empty string, else ``None``."""
+    metrics = step.get("metrics")
+    extra = metrics.get("extra") if isinstance(metrics, Mapping) else None
+    reason = extra.get("finish_reason") if isinstance(extra, Mapping) else None
+    return reason if isinstance(reason, str) and reason else None
+
+
 def string_fields(value: Mapping[str, Any], *, nested: str | None = None) -> bool:
     """Whether a plain dictionary has only string keys and string or null fields, except for one named field."""
     return type(value) is dict and all(

@@ -242,8 +242,8 @@ the inference backend, Reef renders the prompt once and calls SGLang `/generate`
   on-policy, so these are the weights that sampled the grid. Slime refuses `--use-rollout-logprobs`.
 - Reef routes every request to the scenario's own adapter revision. The harness never selects one, and the backend
   never adds a fallback.
-- Slime configs name the worker functions by the `recipes.tttd.slime.worker.*` paths. The `reef_adapters.tttd.*`
-  paths no longer exist.
+- The recipe names the Slime backend's built-in `tttd` algorithm, whose class names its worker functions in
+  `reef.train.slime_backend.objectives.tttd.worker`.
 
 ## Earlier Erdős 50-step experiment
 

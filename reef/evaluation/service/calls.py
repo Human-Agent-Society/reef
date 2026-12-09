@@ -23,6 +23,7 @@ from reef_client.serve import CapturedTurn, has_tools
 
 from reef.core.errors import UpstreamLimit
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
+from reef.core.trajectory.payloads import TRUNCATED_FINISH_REASONS
 from reef.evaluation.service.artifact_endpoint import refusal_limit
 from reef.evaluation.service.endpoints import CandidateEndpoints
 from reef.evaluation.service.messages import EvaluationRollout
@@ -31,11 +32,6 @@ from reef.storage.coordination.work_queue import JsonValue
 
 logger = logging.getLogger(__name__)
 
-#: The finish reasons of a reply that the token limit cut short: of a chat completion, a response and a message.
-#: A chat completion's ``length`` does not tell a stop at the context window from one at ``max_tokens``, and counts
-#: either way; a message names a stop at the context window, and it counts too. A response that would pass the
-#: context window is an error, not a reply.
-TRUNCATED_REASONS = frozenset({"length", "max_output_tokens", "max_tokens", "model_context_window_exceeded"})
 #: The most captured calls that one evaluation worker holds for the data store. A rollout that ends waits while its
 #: worker holds more, so the memory of the calls stays bounded when the store is slower than the agents.
 MAX_PENDING_CALLS = 1000
@@ -368,7 +364,7 @@ class RolloutCalls(CaptureObserver):
 
     ``pending`` counts the calls that the data store does not keep yet, with those of the worker's other rollouts.
     ``submitted`` is the number of calls given to the writer thread, at most ``next_index``, and ``truncated`` the
-    number of those whose reply a token limit cut short (``TRUNCATED_REASONS``), at most ``submitted``.
+    number of those whose reply a token limit cut short (``TRUNCATED_FINISH_REASONS``), at most ``submitted``.
 
     Purpose: ``EvaluationRolloutWorker.score`` gives one to the rollout's runner, and closes it when the trial ends.
     One writer thread keeps the calls in call order, so neither the agent nor the end of the rollout waits for the
@@ -458,7 +454,7 @@ class RolloutCalls(CaptureObserver):
                 return
             self.submitted += 1
             # Only the calls that the store gets count, as in ``submitted``: the calls route lists those.
-            self.truncated += call.summary.finish_reason in TRUNCATED_REASONS
+            self.truncated += call.summary.finish_reason in TRUNCATED_FINISH_REASONS
 
     def service_failure(self) -> str | None:
         """The error of a rollout whose score would judge the inference service rather than the model, or None.
@@ -498,7 +494,6 @@ __all__ = [
     "MAX_PENDING_CALLS",
     "MAX_VERIFIER_BYTES",
     "MAX_VERIFIER_CALLS",
-    "TRUNCATED_REASONS",
     "VERIFIER_CALLS_FILE",
     "VERIFIER_JUDGE_DIR",
     "VERIFIER_TRAJECTORY_FILES",

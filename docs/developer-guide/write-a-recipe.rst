@@ -264,10 +264,10 @@ A job names its algorithm in its ``objective`` parameter: a built-in name such a
 
 On Tinker, the same name selects a cross-entropy loss of Tinker. Most recipes start with ``"sft"``.
 
-A recipe with its own loss writes a class for its training backend. SDFT's class subclasses ``DistillAlgorithm`` of
-``reef.train.slime_backend.objectives.distill``, which holds the rest of the Slime contract. It keeps the default
-``prepare_job`` and names two functions that run on the GPU workers
-(`slime/algorithm.py <../../recipes/sdft/slime/algorithm.py>`__):
+A loss of its own is an algorithm class for a training backend. Reef's built-in ``sdft`` algorithm is such a class: it
+subclasses ``DistillAlgorithm`` of ``reef.train.slime_backend.objectives.distill``, which holds the rest of the Slime
+contract. It keeps the default ``prepare_job`` and names two functions that run on the GPU workers
+(`sdft/algorithm.py <../../reef/train/slime_backend/objectives/sdft/algorithm.py>`__):
 
 .. code:: python
 
@@ -278,16 +278,16 @@ A recipe with its own loss writes a class for its training backend. SDFT's class
        ``before_train`` and ``loss`` name the two functions of ``worker.py``. A job trains its data once: the teacher
        is the policy at the start of the job, so a second pass over the data would distil a teacher that the first
        pass already moved away from.
-       Purpose: ``SDFTRecipe.algorithm`` names it, and a job's ``objective`` parameter selects it by its reference. Each
-       worker imports the two functions when it starts.
+       Purpose: a job's ``objective`` parameter ``sdft`` selects it (``BUILTIN_ALGORITHMS``). Each worker imports the
+       two functions when it starts.
        """
 
        name = "sdft"
        settings_type = SdftSettings
        # GPU workers, before they train the job's samples: the self-teacher scores the student's reply of each sample.
-       before_train = "recipes.sdft.slime.worker:sdft_actor_pre_train"
+       before_train = "reef.train.slime_backend.objectives.sdft.worker:sdft_actor_pre_train"
        # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
-       loss = "recipes.sdft.slime.worker:sdft_loss"
+       loss = "reef.train.slime_backend.objectives.sdft.worker:sdft_loss"
 
 A Tinker algorithm gives its loss in another form, so a recipe that supports both backends names one class for each.
 `Write an algorithm <write-an-algorithm.rst>`__ explains both forms and how to test an algorithm. `Evolve a model

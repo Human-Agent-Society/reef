@@ -893,13 +893,14 @@ def test_the_workers_of_a_runner_train_only_their_own_loss_family(tmp_path, stac
 @pytest.mark.unit
 def test_a_jobs_objective_resolves_by_its_reference_and_accepts_the_jobs_schedule(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
-    sao = SLIME_ALGORITHMS["sao"]
-    assert stack.component.job_parameters({"objective": sao, "scheduling": {"epochs": 2}}).objective == sao
+    pg = SLIME_ALGORITHMS["pg"]
+    assert stack.component.job_parameters({"objective": pg}).objective == pg
+    assert stack.component.job_parameters({"objective": "sao", "scheduling": {"epochs": 2}}).objective == "sao"
     with pytest.raises(ValueError, match="'tttd' does not support 2 epochs per job"):
-        stack.component.job_parameters({"objective": SLIME_ALGORITHMS["tttd"], "scheduling": {"epochs": 2}})
-    # A recipe's algorithm is no name that the component knows.
-    with pytest.raises(ValueError, match="unknown Slime objective 'tttd'"):
-        stack.component.job_parameters({"objective": "tttd"})
+        stack.component.job_parameters({"objective": "tttd", "scheduling": {"epochs": 2}})
+    # A class's loss family name is no name that the component knows: a job names the class by its reference.
+    with pytest.raises(ValueError, match="unknown Slime objective 'pg'"):
+        stack.component.job_parameters({"objective": "pg"})
     with pytest.raises(ValueError, match="unknown Slime objective 'nothing'"):
         stack.component.job_parameters({"objective": "nothing"})
 
@@ -993,10 +994,10 @@ def test_a_jobs_family_brings_its_loss_type_and_options_onto_a_copy_of_the_deplo
         offload_train=False,
         custom_critic_args_hook_path=None,
     )
-    tttd_family = resolve_loss_family(SLIME_ALGORITHMS["tttd"])
+    tttd_family = resolve_loss_family("tttd")
     tttd, _ = startup.loss_family_arguments(deployment, tttd_family, ["--lr=1e-06"])
     assert (tttd.loss_family, tttd.loss_type) == ("tttd", "custom_loss")
-    assert tttd.loss_family_ref == "recipes.tttd.slime.algorithm:TttdAlgorithm"
+    assert tttd.loss_family_ref == "reef.train.slime_backend.objectives.tttd.algorithm:TttdAlgorithm"
     # The family's checks run on its arguments: TTTD needs a positive --kl-coef.
     with pytest.raises(RuntimeError, match="positive finite --kl-coef"):
         startup.loss_family_arguments(
@@ -2099,6 +2100,38 @@ def test_the_next_driver_loads_the_optimizer_state_only_when_its_checkpoint_hold
         assert runner.args.no_load_optim is not saves_optimizer
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("rollout_id", [0, 2])
+def test_a_job_that_continues_a_saved_rollout_trains_on_the_rollout_its_driver_loaded(
+    build_calls, tmp_path, rollout_id
+) -> None:
+    # The driver of a job in a scenario's save root gets a --load that holds no checkpoint, so Slime's parse sees a
+    # first start, as for the scenario's first job.
+    vars(build_calls["args"]).update(start_rollout_id=0, finetune=True, no_load_rng=True, ckpt_step=None)
+    actor = FakeTrainGroup(str(tmp_path / "hf" / "{rollout_id}"), megatron_root=tmp_path / "megatron")
+    storage = checkpoint_storage(tmp_path)
+    for saved in (0, 2):
+        with storage.admit(rollout_id=saved):
+            actor.save_model(saved)
+            storage.complete(f"job-{saved}", saved, reward=None)
+    job, directory = first_job(tmp_path, rollout_id)
+    runner = start_slime_runner(settings(), job, directory)
+    runner.close()
+    # The workers resume the rollout, with its optimizer state, and the runner holds that rollout.
+    args = runner.args
+    assert (args.ckpt_step, args.start_rollout_id, args.finetune, args.no_load_rng, args.no_load_optim) == (
+        rollout_id,
+        rollout_id + 1,
+        False,
+        False,
+        False,
+    )
+    assert runner.loaded_rollout_id == rollout_id
+    runner.check_start(job, SlimeJobParameters.from_parameters(job.parameters))
+    # The job saves after the latest rollout, so it overwrites none.
+    assert runner.next_rollout_id == 3
+
+
 # -- The loss family's checks of the workers' arguments, which the component runs before the workers start
 
 
@@ -2124,7 +2157,7 @@ def test_reef_and_slime_objectives_must_match(loss_family, loss_type, use_rollou
 
 @pytest.mark.unit
 def test_the_tttd_custom_objective_is_accepted() -> None:
-    resolve_loss_family(SLIME_ALGORITHMS["tttd"]).validate_backend_args(
+    resolve_loss_family("tttd").validate_backend_args(
         SimpleNamespace(
             loss_type="custom_loss", use_rollout_logprobs=False, compute_advantages_and_returns=True, kl_coef=0.1
         ),

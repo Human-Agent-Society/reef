@@ -88,7 +88,8 @@ class SFTSamples(ReportSamples):
         return sample.with_metadata(max_tokens=self.max_tokens) if self.max_tokens else sample
 
     def uploaded_sample(self, trajectory: TrajectorySample) -> TrajectorySample:
-        """An uploaded ATIF conversation, which trains with every agent turn that is not copied context.
+        """An uploaded ATIF conversation, which trains with every agent turn that is not copied context and whose
+        call did not end abnormally (``trained_turns``).
 
         ``ValueError``: the trajectory has no turn that trains (``trained_turns``).
         """

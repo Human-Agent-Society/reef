@@ -1,11 +1,12 @@
-"""Distillation on the Slime backend: one implementation that every distilling recipe's family shares.
+"""Distillation on the Slime backend: one implementation that every distillation algorithm shares.
 
 - ``algorithm`` — the driver side, torch-free: the two axes, teacher source
   and divergence, with the representation (whole distribution or top-K),
   the EMA rate, the importance-sampling cap and the skipped tokens
   (:class:`DistillAlgorithmSettings`); the seven-column wire row (the policy row plus
   ``teacher_tokens`` and ``sample_weight``); and :class:`DistillAlgorithm`,
-  the base a recipe's family subclasses with its prefix and its defaults.
+  the base that each distillation algorithm (``sdft``, ``opd``, ``sdpo``)
+  subclasses with its prefix and its defaults.
 - ``objective`` — the worker side: forward and reverse KL and the
   generalized JSD over the vocabulary shards of tensor parallel, exact or
   top-K, with their gradients; the steps of the loss as functions; and the

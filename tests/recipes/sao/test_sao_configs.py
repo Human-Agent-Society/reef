@@ -330,7 +330,7 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     # Reef server as an environment variable once its service is up.
     environ = {TEACHER_URL_ENV: "http://127.0.0.1:30010"}
     arguments = [*slime_arguments(runtime["settings"]), *native_arguments(parameters.get("options", {}))]
-    # The recipe's own algorithm options, unless the job parameters give them, as WeightTrainingRecipe does.
+    # A recipe file that names a built-in algorithm gives its options in its job parameters.
     algorithm_options = parameters.get(
         "algorithm_options", job_algorithm_options(recipe_settings_from_mapping(config).algorithm_options)
     )

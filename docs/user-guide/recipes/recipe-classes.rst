@@ -266,6 +266,14 @@ backend runs. ``recipe.algorithm`` of the recipe file sets its options, which ea
 
 - ``sft`` on both backends: cross-entropy on each reply of the model.
 - ``slime_dataset`` on Slime: Slime's own rollouts and loss on a prompt dataset.
+- ``sdft``, ``opd`` and ``sdpo`` on Slime: distillation from a teacher's distribution over the student's own reply
+  (`SDFT <../../../recipes/sdft/README.md>`__, `OPD <../../../recipes/opd/README.md>`__,
+  `SDPO <../../../recipes/sdpo/README.md>`__). A recipe file names one in ``recipe.config.job-parameters.objective``
+  and gives its options as ``algorithm_options`` there.
+- ``tttd`` on both backends: TTT-Discover's adaptive-entropic advantages of each comparison set, with a KL penalty
+  to the frozen base model (`TTT-Discover <../../../recipes/tttd/README.md>`__ and CORAL name it).
+- ``openclawrl`` on Slime: OpenClaw-RL's judged reward and distillation toward a frozen teacher that reads a hint
+  (`OpenClaw-RL <../../../recipes/openclawrl/README.md>`__ names it).
 - ``sao`` on Slime: SAO's critic beside the policy, which trains on single scored rollouts
   (`SAO <../../../recipes/sao/README.md>`__).
 - Base classes to subclass on Tinker (`losses.py <../../../reef/train/tinker_backend/objectives/losses.py>`__):

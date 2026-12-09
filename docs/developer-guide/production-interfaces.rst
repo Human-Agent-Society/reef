@@ -532,8 +532,8 @@ the two hosted backends.
      - The Tinker service. The Reef host needs no GPU.
      - ``reef-infra[tinker]``
      - ``TINKER_API_KEY``
-     - LoRA only. A recipe trains on it when its algorithm has a Tinker class: the built-in ``sft``, and
-       TTT-Discover. Refuses a job with ``algorithm_options``, so a recipe file for it sets no
+     - LoRA only. A recipe trains on it when its algorithm has a Tinker class: the built-in ``sft`` and
+       ``tttd`` (TTT-Discover). Refuses a job with ``algorithm_options``, so a recipe file for it sets no
        ``recipe.algorithm``.
      - Fake: `tests/tinker_backend/ <../../tests/tinker_backend>`__ replaces the Tinker SDK. Real, opt-in:
        `tutorials/tinker/smoke.py <../../tutorials/tinker/smoke.py>`__ trains one step, and costs Tinker credits.
@@ -600,8 +600,8 @@ fields of the dataclass that the factory's ``config_type`` returns, with a hyphe
 - No test of CI trains on a GPU or calls the Tinker service. The TTT-Discover recipe states that its Tinker backend
   has no measured results.
 - An algorithm with its own loss needs one class for each backend
-  (`Recipe classes <../user-guide/recipes/recipe-classes.rst#algorithm>`__). The built-in ``sft`` algorithm has a class for
-  Slime and a class for Tinker only.
+  (`Recipe classes <../user-guide/recipes/recipe-classes.rst#algorithm>`__). The built-in ``sft`` and ``tttd``
+  algorithms have a class for Slime and a class for Tinker; ``openclawrl`` has a class for Slime only.
 
 Activation rule
 ---------------

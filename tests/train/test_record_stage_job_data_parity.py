@@ -32,8 +32,6 @@ from tests.support.trainers import give_requests
 from tests.support.trajectories import policy_trajectory
 
 from recipes.beta.coral.recipe import CoralRecipe
-from recipes.sdpo import SDPOReport
-from recipes.sdpo.recipe import SDPORecipe
 from recipes.tttd import TTTDGroupedRolloutReport
 from recipes.tttd.recipe import TTTDRecipe
 from reef.control.recipe.stages import PipelineSpec
@@ -41,17 +39,19 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import NoSettings
-from reef.core.reports import Report, TeacherContextReport
+from reef.core.reports import GridRolloutReport, Report, TeacherContextReport
 from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import SupportsReceipt
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples, Samples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.distill import DistillSamples
+from reef.samples.grid import GridSamples
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train import PipelineContext
 from reef.train.jobs import DistillJobData, Jobs, JobsSettings
+from reef.train.jobs.grid import SiblingDemonstrationJobData
 from reef.train.jobs.traces import TraceJobData
 from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
@@ -106,7 +106,7 @@ def describe_item(item: Sample) -> dict[str, object]:
         "training": described,
         "recipe": {
             name: json_value(metadata[name])
-            for name in ("tttd", "coral", "sdpo", "task", "teacher")
+            for name in ("tttd", "coral", "grid", "task", "teacher")
             if name in metadata
         },
     }
@@ -315,6 +315,7 @@ THRESHOLD_STAGES = PipelineSpec(samples=ThresholdSamples, jobs=ThresholdJobData)
 SLOT_GROUP_STAGES = PipelineSpec(samples=SlotGroupSamples, jobs=SlotJobData)
 ORDERED_MIX_STAGES = PipelineSpec(samples=OrderedMixSamples, jobs=SlotJobData)
 DISTILL_STAGES = PipelineSpec(samples=DistillSamples, jobs=DistillJobData)
+GRID_STAGES = PipelineSpec(samples=GridSamples, jobs=SiblingDemonstrationJobData)
 #: The harness-evolution pipeline of reported traces.
 TRACE_STAGES = PipelineSpec(samples=ReportSamples, jobs=TraceJobData)
 
@@ -579,7 +580,9 @@ def sdpo_records(step: int, rollout: int, *, score: float, question: str = "What
         },
         artifact_id="slime-v3",
     )
-    body = SDPOReport(step=step, group=0, rollout=rollout, score=score, teacher_context="").to_dict(references=(name,))
+    body = GridRolloutReport(step=step, group=0, rollout=rollout, score=score, teacher_context="").to_dict(
+        references=(name,)
+    )
     return [
         record,
         AgentRecord.create(
@@ -667,7 +670,7 @@ def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
             coral_steps(),
         ),
         "distill_overflow": (StreamRun(DISTILL_STAGES, distill, TeacherContextReport), distill_steps()),
-        "sdpo": (StreamRun(SDPORecipe.pipeline_spec(), sdpo, SDPOReport), sdpo_steps()),
+        "sdpo": (StreamRun(GRID_STAGES, sdpo, GridRolloutReport), sdpo_steps()),
         "computed_exact_version": (StreamRun(TOY_COMPUTED_STAGES, job_samples=2), computed_steps()),
         "computed_window": (
             StreamRun(TOY_COMPUTED_STAGES, stage_configs(samples={"max_artifact_lag": 1}), job_samples=2),

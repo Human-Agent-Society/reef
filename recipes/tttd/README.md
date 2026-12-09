@@ -41,8 +41,11 @@ The served model's weights, as a LoRA adapter. Each step is a grid of `groups-pe
  "metadata": {"step": 0, "group": 0, "rollout": 0, "groups_per_step": 8, "rollouts_per_group": 64}}
 ```
 
-When the grid is complete, the `tttd` objective trains on it with grouped adaptive-entropic advantages and a KL
-term to the frozen base model. The step drops each group whose rollouts all have the same reward. The next grid
+When the grid is complete, the job trains the built-in `tttd` algorithm of the training backend, Slime or Tinker,
+with grouped adaptive-entropic advantages and a KL term to the frozen base model. The recipe names it by its name
+(`algorithm = "tttd"`); the code is in
+[`reef/train/slime_backend/objectives/tttd/`](../../reef/train/slime_backend/objectives/tttd/) and
+[`reef/train/tinker_backend/objectives/tttd.py`](../../reef/train/tinker_backend/objectives/tttd.py). The step drops each group whose rollouts all have the same reward. The next grid
 runs on the new weights.
 
 ## When to use it
@@ -86,23 +89,21 @@ The Tinker backend has no measured results.
 
 ## Files
 
-Each file holds the part of the method that one service runs:
+Each file holds the part of the method that one service runs. The recipe names the built-in `tttd` algorithm,
+so the package holds no training code:
 
 ```text
 tttd/
   __init__.py            exports the recipe, its report and its stages
-  recipe.py              TTTDRecipe: the class of each step
+  recipe.py              TTTDRecipe: the class of each step, and the name of the algorithm, tttd
   report.py              control: TTTDGroupedRolloutReport, one rollout's score and its place in the grid
   samples.py             samples service: TTTDSamples, one rollout as one sample; a step waits for its complete grid
   jobs.py                samples, the data of a job: TTTDJobData, one complete grid as one job, without its constant-reward groups
-  advantages.py          training service: the grouped adaptive-entropic advantages that both backends compute
-  tinker.py              training service on Tinker: TttdTinkerAlgorithm, the advantages and the KL to the base model
-  slime/
-    algorithm.py         training service: TttdAlgorithm, the advantages of each job; no torch
-    worker.py            GPU workers: the KL to the base model, and the importance-sampling loss
   examples/
     tttd/                Erdős minimum overlap and circle packing as Harbor tasks, with a PUCT search
     guidance_ttt/        Guidance-TTT on four discovery tasks
 ```
 
-The tests are in [`tests/recipes/tttd/`](../../tests/recipes/tttd/).
+The tests are in [`tests/recipes/tttd/`](../../tests/recipes/tttd/). The tests of the `tttd` algorithm are in
+[`tests/slime_backend/test_tttd_algorithm.py`](../../tests/slime_backend/test_tttd_algorithm.py) and
+[`tests/tinker_backend/test_tinker_objectives.py`](../../tests/tinker_backend/test_tinker_objectives.py).

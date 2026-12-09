@@ -39,6 +39,15 @@ for the rest of the vocabulary.
 One complete grid is one job and one optimizer step. An attempt without a correct
 sibling has weight 0, but stays in the step's mean.
 
+SDPO has no recipe class. The recipe file names Reef's `WeightTrainingRecipe` with these parts, which ship with Reef:
+
+- `report: reef.core.reports:GridRolloutReport`: a report holds an attempt's score and its place in the grid.
+- `pipeline.samples.module: reef.samples.grid:GridSamples`: the reports of one step wait for the complete grid, and
+  each attempt becomes one sample.
+- `pipeline.jobs.module: reef.train.jobs.grid:SiblingDemonstrationJobData`: one grid is one job, and a correct
+  sibling's response goes into each teacher's request.
+- `recipe.config.job-parameters.objective: sdpo`: Slime's built-in `sdpo` algorithm trains each job.
+
 ## When to use it
 
 - Each question gets several scored attempts, and some of them succeed.
@@ -59,14 +68,14 @@ Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipe
 - `recipe.jobs.job-samples`: set it, and Slime's `global-batch-size`, to groups times rollouts.
   Sample the next grid after the new artifact serves.
 - `recipe.jobs.success-reward-threshold`: the score of a correct attempt (0.5 by default). `recipe.jobs` also
-  chooses the demonstration and the environment feedback ([`SDPODemonstrationSettings`](jobs.py)).
-- `recipe.algorithm`: the options of the
+  chooses the demonstration and the environment feedback
+  ([`SiblingDemonstrationSettings`](../../reef/train/jobs/grid.py)).
+- `recipe.config.job-parameters.algorithm_options`: the options of the `sdpo` algorithm and its
   [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py). Each is the Slime flag
   `sdpo-<name>`. SDPO's method is `teacher: self` with `top-k-source: student` and `top-k-distribution: tail`. With
   another value of these, or a `top-k` of 0, the workers run the general hooks of the distillation base.
 - `recipe.config.job-parameters.options`: Slime's training hyperparameters of each job. `global-batch-size` is
   groups times rollouts (256 in the example). Set `attention-dropout: 0` and `hidden-dropout: 0`.
-- The recipe refuses a `recipe.config.optimization` section.
 
 Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
 
@@ -81,20 +90,28 @@ The [settings reference](../../docs/reference/configuration-settings.rst) descri
 
 ## Files
 
-Each file holds the part of the method that one service runs:
+The directory holds the example and its recipe file:
 
 ```text
 sdpo/
-  __init__.py            exports the recipe, its report and its stages
-  recipe.py              SDPORecipe: the class of each step
-  report.py              control: SDPOReport, TeacherContextReport with the attempt's step, group and rollout
-  samples.py             samples service: one step's reports wait for the complete grid; each attempt is one sample
-  jobs.py                samples, the data of a job: one grid, one job; a correct sibling's response goes into the teacher's request
-  slime/
-    algorithm.py         training service: SDPO's settings; a sample's row holds its teacher sequence and weight
-    worker.py            GPU workers: the self-teacher's pass before each step, and the loss of each step
   examples/
     sciknoweval/         the Chemistry split of SciKnowEval on Qwen3-8B
 ```
 
-The tests are in [`tests/recipes/sdpo/`](../../tests/recipes/sdpo/).
+The code ships with Reef, one file for each service that runs a part:
+
+- [`reef/core/reports/grid_rollout.py`](../../reef/core/reports/grid_rollout.py): control, `GridRolloutReport`:
+  `TeacherContextReport` with the attempt's step, group and rollout.
+- [`reef/samples/grid.py`](../../reef/samples/grid.py): samples service, `GridSamples`: one step's reports wait for
+  the complete grid; each attempt is one sample.
+- [`reef/train/jobs/grid.py`](../../reef/train/jobs/grid.py): the data of a job, `SiblingDemonstrationJobData`: one
+  grid, one job; a correct sibling's response goes into the teacher's request.
+- [`reef/train/slime_backend/objectives/sdpo/algorithm.py`](../../reef/train/slime_backend/objectives/sdpo/algorithm.py):
+  training service: SDPO's settings; a sample's row holds its teacher sequence and weight.
+- [`reef/train/slime_backend/objectives/sdpo/worker.py`](../../reef/train/slime_backend/objectives/sdpo/worker.py):
+  GPU workers: the self-teacher's pass before each step, and the loss of each step.
+
+The tests are in [`tests/slime_backend/test_sdpo_pipeline.py`](../../tests/slime_backend/test_sdpo_pipeline.py),
+[`tests/slime_backend/test_sdpo_worker.py`](../../tests/slime_backend/test_sdpo_worker.py),
+[`tests/slime_backend/test_sdpo_parity.py`](../../tests/slime_backend/test_sdpo_parity.py) and, for the example,
+[`tests/recipes/sdpo/`](../../tests/recipes/sdpo/).

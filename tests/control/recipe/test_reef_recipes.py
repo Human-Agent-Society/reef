@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 import tests
+from tests.support.grouped_pg import PgAlgorithm
+from tests.support.recipe_files import OPD_MOUNT, mounted_recipe
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent, job_sized_stages, live_objects
 from tests.support.trainers import recipe_trainer
@@ -31,7 +34,16 @@ from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.train.jobs import DistillJobData, NoJobData
 from reef.train.slime_backend.objectives import resolve_objective
+from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
+from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 from reef.train.types import JobData
+
+
+@dataclass(frozen=True, kw_only=True)
+class ClassAlgorithmRecipe(WeightTrainingRecipe):
+    """A recipe whose algorithm is one class for each backend, Slime and Tinker."""
+
+    algorithm = (TttdAlgorithm, TttdTinkerAlgorithm)
 
 
 def pipeline_stages(recipe_type: type[Recipe], section: dict) -> PipelineSettings:
@@ -158,7 +170,7 @@ def test_dotted_recipe_rejects_bad_references(reference: str, match: str) -> Non
             ),
             "openclawrl",
             OpenClawRLJobData,
-            "recipes.openclawrl.slime.algorithm:OpenclawrlAlgorithm",
+            "openclawrl",
             None,
         ),
         (
@@ -172,7 +184,7 @@ def test_dotted_recipe_rejects_bad_references(reference: str, match: str) -> Non
             TTTDRecipe(pipeline_stages=tttd_grid(2, 3)),
             "tttd",
             TTTDJobData,
-            "recipes.tttd.slime.algorithm:TttdAlgorithm",
+            "tttd",
             TTTDGroupedRolloutReport,
         ),
     ],
@@ -215,7 +227,7 @@ def test_tttd_build_resolves_its_declared_objective_in_a_fresh_process() -> None
                 "recipe = TTTDRecipe(pipeline_stages=stages)\n"
                 "trainer = recipe_trainer(recipe, live_objects(), 'math', memory_records('math'), root=STUB_ROOT)\n"
                 "objective = trainer.pipeline.context.job_parameters['trajectory']['objective']\n"
-                "assert objective == 'recipes.tttd.slime.algorithm:TttdAlgorithm'\n"
+                "assert objective == 'tttd'\n"
                 "from reef.train.slime_backend.objectives import resolve_objective\n"
                 "assert resolve_objective(objective).loss_family == 'tttd'\n"
             ),
@@ -337,23 +349,32 @@ def test_training_recipe_requires_its_training_component() -> None:
         check_recipe_objects(build_recipe("recipes.tttd.recipe:TTTDRecipe", {}), LiveObjects())
 
 
+@dataclass(frozen=True, kw_only=True)
+class SlimeOnlyRecipe(WeightTrainingRecipe):
+    """A weight recipe whose algorithm is one Slime class (``PgAlgorithm``), and no class of another backend."""
+
+    algorithm = PgAlgorithm
+
+
 @pytest.mark.parametrize(
     ("recipe", "algorithm_backend", "message"),
     [
-        # SDFT has a Slime class only.
-        ("recipes.sdft.recipe:SDFTRecipe", "tinker", r"has a class for slime \(SdftAlgorithm\), and none for tinker"),
+        # The test recipe's algorithm has a Slime class only.
+        (SlimeOnlyRecipe, "tinker", r"has a class for slime \(PgAlgorithm\), and none for tinker"),
         # A backend that runs only its built-in algorithms runs no class of a recipe.
-        ("recipes.tttd.recipe:TTTDRecipe", None, "and none for a backend that runs only its built-in algorithms"),
+        (f"{__name__}:ClassAlgorithmRecipe", None, "and none for a backend that runs only its built-in algorithms"),
+        (f"{__name__}:ClassAlgorithmRecipe", "tinker", None),
+        # A recipe that names no algorithm class runs on such a backend: TTTD names the built-in tttd.
         ("recipes.tttd.recipe:TTTDRecipe", "tinker", None),
-        # A recipe that names no algorithm class runs on such a backend.
+        ("recipes.tttd.recipe:TTTDRecipe", None, None),
         ("reef.control.recipe:WeightTrainingRecipe", None, None),
     ],
 )
 def test_a_recipe_whose_algorithm_has_no_class_for_the_backend_is_refused_at_mount(
-    recipe: str, algorithm_backend: str | None, message: str | None
+    recipe: str | type[Recipe], algorithm_backend: str | None, message: str | None
 ) -> None:
     live = live_objects(StubTrainingComponent(algorithm_backend=algorithm_backend))
-    built = build_recipe(recipe, {})
+    built = build_recipe(recipe, {}) if isinstance(recipe, str) else load_recipe(recipe, {}, {})
     if message is None:
         check_recipe_objects(built, live)
         return
@@ -465,16 +486,7 @@ def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
     assert checked == {"OpenClawRLRecipe", "TTTDRecipe"}
 
 
-def test_opd_recipe_uses_configured_runtime() -> None:
-    from recipes.opd import OPDRecipe
-
-    recipe = build_recipe(
-        "recipes.opd.recipe:OPDRecipe",
-        {},
-        config={
-            "pipeline": {"jobs": {"config": {"job_samples": 4, "buffer_size": 16}}},
-        },
-    )
-    assert isinstance(recipe, OPDRecipe)
+def test_opd_recipe_file_uses_configured_runtime() -> None:
+    recipe = mounted_recipe(OPD_MOUNT, {"pipeline": {"jobs": {"config": {"job_samples": 4, "buffer_size": 16}}}})
     jobs = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).jobs
     assert (jobs.job_samples, jobs.buffer_size) == (4, 16)

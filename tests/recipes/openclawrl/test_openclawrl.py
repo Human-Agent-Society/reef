@@ -36,7 +36,7 @@ from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 
 #: The reference of the OpenClaw-RL algorithm on Slime: each job's objective, and the workers' loss family.
-OPENCLAWRL = "recipes.openclawrl.slime.algorithm:OpenclawrlAlgorithm"
+OPENCLAWRL = "openclawrl"
 
 
 class FakeWorker:
@@ -339,6 +339,15 @@ def test_recipe_serves_loaded_weights_and_builds_a_trainer() -> None:
     assert trainer.job_loop is not None
     assert trainer.pipeline.context.job_parameters["trajectory"]["objective"] == OPENCLAWRL
     trainer.close()
+
+
+@pytest.mark.unit
+def test_each_job_names_the_built_in_algorithm_with_the_recipes_algorithm_options() -> None:
+    recipe = load_recipe(OpenClawRLRecipe, {"data": {}, "algorithm": {"w-rl": 0.5, "topk": 8}}, {})
+    expected = {"objective": OPENCLAWRL, "algorithm_options": {"w-rl": 0.5, "topk": 8}}
+    assert recipe.parameters_by_kind("slime") == {"trajectory": expected, "task": expected}
+    # The bound of the algorithm class that the recipe named before: on-policy data only.
+    assert recipe.max_artifact_lag == 0
 
 
 def openclawrl_recipe(pipeline: dict | None = None, **data) -> OpenClawRLRecipe:

@@ -543,7 +543,7 @@
     {
      "group": "report-s0r0",
      "recipe": {
-      "sdpo": {
+      "grid": {
        "feedback": "",
        "group": 0,
        "messages": [
@@ -597,7 +597,7 @@
     {
      "group": "report-s0r0",
      "recipe": {
-      "sdpo": {
+      "grid": {
        "feedback": "",
        "group": 0,
        "messages": [
@@ -661,7 +661,7 @@
     {
      "group": "report-s2r1",
      "recipe": {
-      "sdpo": {
+      "grid": {
        "feedback": "",
        "group": 0,
        "messages": [
@@ -715,7 +715,7 @@
     {
      "group": "report-s2r1",
      "recipe": {
-      "sdpo": {
+      "grid": {
        "feedback": "",
        "group": 0,
        "messages": [
