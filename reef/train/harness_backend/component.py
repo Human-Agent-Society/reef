@@ -28,9 +28,10 @@ the job's queue item (``job_progress``) and stores an ended job's record directo
 
 The component builds itself (RFC #1390). ``HarnessTrainingComponent.from_settings`` builds the run executor and the
 agent settings that the deployment's ``harness`` section names. For each job, the component builds the method, the
-scorer and the collector that the job's ``harness`` parameter names (``JobObjects``), and the backend of the job's
-scenario component with its history, its evaluator, its tasks and its bound agent. It keeps both while the next
-jobs name the same settings. No recipe takes part.
+scorer and the collector that the job's ``harness`` parameter names (``JobObjects``); the method by its built-in
+name (``reef.train.harness_backend.methods``) or its reference. It also builds the backend of the job's scenario
+component with its history, its evaluator, its tasks and its bound agent. It keeps both while the next jobs name
+the same settings. No recipe takes part.
 """
 
 from __future__ import annotations
@@ -80,6 +81,7 @@ from reef.train.harness_backend.agent.settings import DEFAULT_ADAPTER, AgentSett
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.harness_backend.facts import HARNESS_COMPONENT, HarnessFacts
+from reef.train.harness_backend.methods import build_method
 from reef.train.harness_backend.records import JobRecord
 from reef.train.harness_backend.settings import (
     HarnessDeploymentSettings,
@@ -231,7 +233,7 @@ class HarnessTrainingComponent(LocalJobComponent):
             return built
         evaluation = settings.evaluation
         try:
-            method = HarnessAlgorithm.from_setting(settings.method, setting="evolution.method")
+            method = build_method(settings.method, setting="evolution.method")
             scorer = (
                 None
                 if evaluation.scorer is None

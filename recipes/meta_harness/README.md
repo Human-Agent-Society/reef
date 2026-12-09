@@ -3,7 +3,8 @@
 Meta-Harness searches over complete harness trees, code included, for a fixed model. In each job a proposer model
 reads the whole search so far and writes one new tree; Reef publishes it when its mean score on fixed evaluation tasks
 beats the served tree's. The recipe follows [Meta-Harness](https://github.com/stanford-iris-lab/meta-harness)
-(Lee et al., [arXiv:2603.28052](https://arxiv.org/abs/2603.28052)).
+(Lee et al., [arXiv:2603.28052](https://arxiv.org/abs/2603.28052)). The method is Reef's built-in harness method
+`meta_harness`; this directory holds its example and its results.
 
 - **You will:** search for a better Terminus 2 agent on Terminal-Bench 2, one training request per step.
 - **You need:** a Reef checkout, the model under test and a separate proposer model, no GPU. The Terminal-Bench
@@ -42,7 +43,7 @@ A training request starts each job:
 2. The proposer branches from any candidate and returns one complete tree.
 3. Reef evaluates that tree and publishes it when its mean score is above the served tree's.
 
-[`algorithm.py`](algorithm.py) describes the job, the prompt and the refused replies.
+[`algorithm.py`](../../reef/train/harness_backend/methods/meta_harness/algorithm.py) describes the job, the prompt and the refused replies.
 
 ## When to use it
 
@@ -54,12 +55,11 @@ To learn from live sessions, use [ACE](../ace/README.md) or [ReasoningBank](../r
 
 ## Configuration
 
-`recipe.implementation: recipes.meta_harness.recipe:MetaHarnessRecipe` selects the recipe.
-[`MetaHarnessRecipe`](recipe.py) names the class of each service and fixes three settings, so a recipe file sets none
-of them:
+`recipe.implementation: reef.control.recipe.harness:HarnessEvolutionRecipe` selects Reef's harness recipe. The report,
+the samples and the jobs are its defaults, and the recipe file sets three settings:
 
-- the method class;
-- `training_mode: manual`, so each `POST /reef/train` runs one job
+- `recipe.config.evolution.method.module: meta_harness`, the built-in method;
+- `recipe.config.training-mode: manual`, so each `POST /reef/train` runs one job
   ([manual training](../../docs/reference/http-api-training.rst#post-reef-train));
 - the evaluation policy `compare` with `statistic: mean`.
 
@@ -69,7 +69,7 @@ The [settings reference](../../docs/reference/configuration-settings.rst#harness
 Recipe file ([`recipe.yaml`](examples/terminal_bench/recipe.yaml),
 [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
-- `recipe.config.evolution.method.config`: the fields of `MetaHarnessSettings` in [`algorithm.py`](algorithm.py):
+- `recipe.config.evolution.method.config`: the fields of `MetaHarnessSettings` in [`algorithm.py`](../../reef/train/harness_backend/methods/meta_harness/algorithm.py):
   `mode`, `model`, `components`, `max_files`, `max_runs` and `run_chars`.
 - `recipe.config.evolution.evaluation`: fixed `tasks` and a `scorer`. Keep the tasks fixed (no task collection), so
   that the scores of all candidates stay comparable.
@@ -92,23 +92,13 @@ give the settings, and [`results/reef_harness.py`](results/reef_harness.py) is t
 
 Upstream's proposer is a coding agent that reads the search as files. `MetaHarness` runs no coding agent: it makes one
 model call per job with an excerpt of the history. [`agent/`](agent/README.md) runs the upstream form on the
-deployment's coding agent, as a recipe of Reef's `AgentMethod`.
+deployment's coding agent, as a folder of prompts for Reef's `AgentMethod`.
 
 ## Files
 
-Each file holds the part of the method that one service runs:
-
 ```text
 meta_harness/
-  __init__.py          exports MetaHarnessRecipe, MetaHarness and MetaHarnessSettings
-  recipe.py            MetaHarnessRecipe: the class of each service, and the deployments that it refuses
-  algorithm.py         training service: MetaHarness.run, one complete tree per job from the whole search history
-  population.py        the candidates of the history that a proposal may branch from
-  excerpts.py          what a prompt shows of the candidates' evaluation runs
-  proposal.py          the fields of the proposer's reply, and the files that a proposal must keep
-  evaluation.py        the evaluation step of a job: KeepHigherMean keeps a tree whose mean score is above the head's
-  system_prompt.md     the proposer's system prompt
-  proposal_prompt.md   the instructions in front of the search state
+  README.md            this page
   agent/               the same search with a coding agent as the proposer (AgentMethod prompts)
   examples/terminal_bench/
                        the Terminal-Bench search and its terminus adapter
@@ -116,5 +106,19 @@ meta_harness/
   results/             the selected harness of that comparison
 ```
 
-The report, the samples and the jobs are Reef's shared classes of harness evolution, so the package has no
-`samples.py` or `jobs.py`. The tests are in [`tests/recipes/meta_harness/`](../../tests/recipes/meta_harness/).
+The method is in [`reef/train/harness_backend/methods/meta_harness/`](../../reef/train/harness_backend/methods/meta_harness/). Each file holds one part of a job:
+
+```text
+meta_harness/
+  __init__.py          exports MetaHarness and MetaHarnessSettings
+  algorithm.py         MetaHarness.run, one complete tree per job from the whole search history; the recipe check
+  population.py        the candidates of the history that a proposal may branch from
+  excerpts.py          what a prompt shows of the candidates' evaluation runs
+  proposal.py          the fields of the proposer's reply, and the files that a proposal must keep
+  system_prompt.md     the proposer's system prompt
+  proposal_prompt.md   the instructions in front of the search state
+```
+
+The method's tests are in
+[`tests/train/harness_backend/methods/meta_harness/`](../../tests/train/harness_backend/methods/meta_harness/), and the
+example's in [`tests/recipes/meta_harness/`](../../tests/recipes/meta_harness/).

@@ -14,8 +14,6 @@ from pathlib import Path
 from typing import Any
 
 from harness import benchmark
-from recipes.meta_harness.population import search_population
-from recipes.meta_harness.recipe import MetaHarnessRecipe
 from reef.artifact import GitLFSRepositoryBackend
 from reef.config.loading import load_config
 from reef.control.dispatcher import Dispatcher
@@ -34,6 +32,8 @@ from reef.inference.http import InferenceProxyRuntime
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.component import HISTORY_DIR, HarnessTrainingComponent
+from reef.train.harness_backend.methods.meta_harness import MetaHarness
+from reef.train.harness_backend.methods.meta_harness.population import search_population
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 HERE = Path(__file__).resolve().parent
@@ -71,7 +71,7 @@ def campaign_id(sections: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
-def load_recipe(sections: Mapping[str, Any], directory: Path) -> tuple[MetaHarnessRecipe, LiveObjects]:
+def load_recipe(sections: Mapping[str, Any], directory: Path) -> tuple[HarnessEvolutionRecipe, LiveObjects]:
     """Load the recipe, and build the runtime and the harness training component that run it, with deployment
     credentials, never candidate credentials; the history lives in ``directory``."""
     config = json.loads(json.dumps(sections))
@@ -89,10 +89,10 @@ def load_recipe(sections: Mapping[str, Any], directory: Path) -> tuple[MetaHarne
         api_key=os.environ.get("REEF_UPSTREAM_API_KEY") or None,
         inference_timeout_s=config["evolution"]["evaluation"]["task_timeout_s"],
     )
-    # The recipe class fixes the method, the request-started jobs and the selection on mean scores.
+    # The recipe file names the method, the request-started jobs and the selection on mean scores.
     recipe = build_recipe(config["implementation"], config=config)
-    if not isinstance(recipe, MetaHarnessRecipe):
-        raise TypeError("the example runs the Meta-Harness recipe")
+    if not isinstance(recipe, HarnessEvolutionRecipe) or recipe.method_reference().plugin_class is not MetaHarness:
+        raise TypeError("the example runs the harness evolution recipe with the method meta_harness")
     # The deployment's harness section builds the component; the component builds the method and the scorer of
     # each job from the recipe's job settings.
     component = HarnessTrainingComponent.from_settings(

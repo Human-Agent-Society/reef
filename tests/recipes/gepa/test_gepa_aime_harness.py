@@ -129,28 +129,34 @@ def test_scorer_snapshot_and_feedback_survive_serialization_without_registry(aim
         evaluate("unknown", pi_run("### 17"))
 
 
-def test_the_example_config_loads_the_gepa_recipe(load):
-    """recipe.yaml names the recipe class, and no method class, policy, statistic or job size: the class gives
-    them."""
+def test_the_example_config_loads_the_built_in_gepa_method(load):
+    """recipe.yaml names the harness recipe, the built-in method gepa and GEPA's validation pass, and no job size:
+    the method's minibatch_size gives it."""
     import yaml
 
-    from recipes.gepa import GEPA, GEPARecipe, MinibatchJobData, ValidationMeanPolicy
+    from reef.control.recipe.harness import HarnessEvolutionRecipe
+    from reef.train.harness_backend.methods.gepa import GEPA
+    from reef.train.jobs.traces import TraceJobData
 
     section = yaml.safe_load((EXAMPLE_DIR / "recipe.yaml").read_text(encoding="utf-8"))["recipe"]
-    assert section["implementation"] == "recipes.gepa.recipe:GEPARecipe" and "jobs" not in section
+    assert section["implementation"] == "reef.control.recipe.harness:HarnessEvolutionRecipe" and "jobs" not in section
     evolution = section["config"]["evolution"]
-    assert set(evolution["method"]) == {"config"} and set(evolution["evaluation"]) == {"tasks", "scorer"}
+    assert evolution["method"]["module"] == "gepa"
+    assert {key: evolution["evaluation"][key] for key in ("policy", "statistic")} == {
+        "policy": "compare",
+        "statistic": "mean",
+    }
 
     driver = load("run")
     _, recipe, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
-    assert isinstance(recipe, GEPARecipe)
+    assert type(recipe) is HarnessEvolutionRecipe
     assert type(objects_of(driver.harness_component(live)).method) is GEPA
     # One job is one minibatch: the job stage takes the method's minibatch_size.
     job_stage = recipe.stages().jobs
-    assert (job_stage.plugin_class, job_stage.config) == (MinibatchJobData, {"job_samples": 3})
-    # The validation pass keeps a candidate by its mean score.
+    assert (job_stage.plugin_class, job_stage.config) == (TraceJobData, {"job_samples": 3})
+    # The validation pass keeps a candidate by its mean score: Reef's compare policy on the mean.
     assert (recipe.evaluation_settings.policy, recipe.evaluation_settings.statistic) == ("compare", "mean")
-    assert recipe.publication_policy() is ValidationMeanPolicy
+    assert recipe.publication_policy() is None
 
 
 def test_driver_preserves_executor_profiles(load, monkeypatch, tmp_path):
@@ -245,8 +251,8 @@ def test_driver_evaluates_with_isolated_workers(load, monkeypatch, tmp_path, exe
 
 
 def test_driver_binds_the_example_hooks_to_one_snapshot_and_keeps_other_hooks(load, monkeypatch):
-    from recipes.gepa import ScoreFeedback
     from reef.evaluation.harness import VerifierRewardScorer
+    from reef.train.harness_backend.methods.gepa import ScoreFeedback
 
     driver = load("run")
     _, _, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
@@ -258,7 +264,7 @@ def test_driver_binds_the_example_hooks_to_one_snapshot_and_keeps_other_hooks(lo
     recipe_file = driver.load_config(EXAMPLE_DIR / "recipe.yaml")
     evolution = recipe_file["recipe"]["config"]["evolution"]
     evolution["evaluation"]["scorer"] = "reef.evaluation.harness:VerifierRewardScorer"
-    evolution["method"]["config"]["feedback"] = "recipes.gepa:ScoreFeedback"
+    evolution["method"]["config"]["feedback"] = "reef.train.harness_backend.methods.gepa:ScoreFeedback"
     read_in_place(monkeypatch, driver, {"recipe.yaml": recipe_file})
     _, _, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
     component = driver.harness_component(live)

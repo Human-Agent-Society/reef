@@ -1,7 +1,7 @@
 # ReasoningBank on pi, online and without ground truth: the served model's own traffic teaches the memory.
 #
 # Reef records every model call that a pi client sends through it, so no client has to report a score. The recipe
-# class names the class of each service (recipes/reasoning_bank/recipe.py). A call that ends with a reply ends a
+# file names the method and the samples stage (recipe.yaml beside this file). A call that ends with a reply ends a
 # run and becomes one trace sample; a call that ends with a tool call is the middle of a run and becomes none. Each
 # finished run starts one step: the judge labels the run a success or a failure, the extractor writes at most
 # three memory items from it, and the step publishes the bank at once as the skills skills/rb-*/SKILL.md (the

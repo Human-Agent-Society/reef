@@ -2,7 +2,7 @@
 
 This folder runs the upstream form of Meta-Harness: a coding agent with the filesystem of the search proposes each
 tree. It is a method made of prompts (`reef.train.harness_backend:AgentMethod`), not Python code.
-`recipes.meta_harness:MetaHarness` is the same search with one model call per job, which sees an excerpt of the
+Reef's built-in method `meta_harness` is the same search with one model call per job, which sees an excerpt of the
 history in its prompt.
 
 ## How a job runs

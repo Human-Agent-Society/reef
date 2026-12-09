@@ -13,7 +13,7 @@ reef:
 
 harness:
   adapter: pi
-  # No agent: the recipe's method, recipes.beta.reefine:ReefineMethod, answers a request in text, with the
+  # No agent: the recipe's method, the built-in reefine, answers a request in text, with the
   # skills, rules, commands and extensions a request may write on pi.
   agent: null
   # Each step's workspace (its tree, material, calls and output) and the history of every candidate, one
