@@ -1,11 +1,11 @@
 """The objectives of the Slime backend, and Slime's algorithms by the name that a job's ``objective`` parameter gives.
 
 ``base`` is the base class of every algorithm (``SlimeAlgorithm``), and ``loss_families`` resolves an algorithm by its
-loss family. ``sft``, ``native`` and ``importance_sampling/`` are the built-in loss families, ``score_centering/`` is
-a correction that a compatible family adds to its loss, and ``distill/`` is the base of the distillation algorithms.
-``sdft/``, ``opd/`` and ``sdpo/`` are the built-in distillation algorithms, each a ``distill/`` subclass with its
-worker module.
-``tttd/`` (TTT-Discover) and ``openclawrl/`` (OpenClaw-RL) are built-in algorithms, each with its worker module.
+loss family. ``sft``, ``native``, ``importance_sampling/`` and ``sao/`` are the built-in loss families,
+``score_centering/`` is a correction that a compatible family adds to its loss, and ``distill/`` is the base of the
+distillation algorithms. ``sdft/``, ``opd/`` and ``sdpo/`` are the built-in distillation algorithms, each a
+``distill/`` subclass with its worker module. ``tttd/`` (TTT-Discover) and ``openclawrl/`` (OpenClaw-RL) are
+built-in algorithms, each with its worker module.
 
 A job's ``objective`` names the ``SlimeAlgorithm`` that trains the job: a built-in name (``BUILTIN_ALGORITHMS``), or
 the ``package.module:Name`` reference of a class, such as a recipe's algorithm (``resolve_objective``). The driver
@@ -30,6 +30,7 @@ BUILTIN_ALGORITHMS: Mapping[str, str] = MappingProxyType(
     {
         "sft": BUILTIN_LOSS_FAMILIES["sft"],
         "slime_dataset": BUILTIN_LOSS_FAMILIES["slime"],
+        "sao": BUILTIN_LOSS_FAMILIES["sao"],
         "sdft": BUILTIN_LOSS_FAMILIES["sdft"],
         "opd": BUILTIN_LOSS_FAMILIES["opd"],
         "sdpo": BUILTIN_LOSS_FAMILIES["sdpo"],

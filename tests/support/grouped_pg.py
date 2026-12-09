@@ -17,9 +17,10 @@ from __future__ import annotations
 
 from argparse import Namespace
 from collections.abc import Hashable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, Self
 
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.records_types import AgentRecord
 from reef.core.trajectory.atif import trajectory_reward
@@ -123,3 +124,17 @@ def grouped_policy_pipeline(
         samples=ComparisonSetSamples(context),
         jobs=GroupedPolicyJobData(context, buffer_size, job_samples),
     )
+
+
+@dataclass(frozen=True, kw_only=True)
+class SlimeOnlyRecipe(WeightTrainingRecipe):
+    """A weight recipe whose algorithm has a Slime class only: the test family ``pg``.
+
+    Every cookbook recipe names a built-in algorithm, so the tests that need a recipe that some backend cannot train
+    name this one, as ``tests.support.grouped_pg:SlimeOnlyRecipe``.
+    """
+
+    __test__ = False
+
+    name: str = "slime_only"
+    algorithm = PgAlgorithm

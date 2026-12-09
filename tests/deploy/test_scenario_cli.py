@@ -27,7 +27,7 @@ def test_a_recipe_file_is_one_recipe_object(tmp_path: Path, monkeypatch: pytest.
         "  jobs:\n"
         "    job-samples: ${JOB_SAMPLES}\n"
         "pipeline:\n"
-        "  samples: {module: recipes.sao.samples:SAOSamples}\n"
+        "  samples: {module: reef.samples.scored_rollout:ScoredRolloutSamples}\n"
         "activation:\n"
         "  module: never\n",
     )
@@ -35,7 +35,7 @@ def test_a_recipe_file_is_one_recipe_object(tmp_path: Path, monkeypatch: pytest.
         "implementation": "reef.control.recipe:WeightTrainingRecipe",
         # A reference expands to text; the recipe's checks read the number.
         "jobs": {"job-samples": "4"},
-        "pipeline": {"samples": {"module": "recipes.sao.samples:SAOSamples"}},
+        "pipeline": {"samples": {"module": "reef.samples.scored_rollout:ScoredRolloutSamples"}},
         "activation": {"module": "never"},
     }
 

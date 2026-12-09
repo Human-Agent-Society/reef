@@ -325,11 +325,9 @@ class _RootFiles(StubTrainingComponent):
 
 @pytest.mark.unit
 def test_each_component_of_an_item_root_is_checked_by_its_own_backend(tmp_path: Path) -> None:
-    from recipes.sao.recipe import SAORecipe
-
     recipe = CompositeRecipe(
         components={
-            "weights": SAORecipe(),
+            "weights": WeightTrainingRecipe(),
             "harness": HarnessEvolutionRecipe(
                 evolution=EvolutionSettings(method=TEST_METHOD), evaluation_settings=EvaluationSettings(policy="none")
             ),
@@ -405,7 +403,7 @@ def test_each_component_of_a_composite_sets_its_own_report_type() -> None:
 
 
 _WEIGHTS_AND_HARNESS = {
-    "weights": {"implementation": "recipes.sao.recipe:SAORecipe"},
+    "weights": {"implementation": "recipes.openclawrl.recipe:OpenClawRLRecipe"},
     "harness": {"implementation": TREE},
 }
 _LOCAL_TRAINING = "tests.support.training_deployment:LocalDeployment"
@@ -413,18 +411,18 @@ _LOCAL_TRAINING = "tests.support.training_deployment:LocalDeployment"
 
 @pytest.mark.unit
 def test_composite_recipe_names_its_weight_training_component() -> None:
-    from recipes.sao.recipe import SAORecipe
+    from recipes.openclawrl.recipe import OpenClawRLRecipe
 
     selected = weight_training_selection(CompositeRecipe, {"components": _WEIGHTS_AND_HARNESS})
     assert selected is not None
     # The selected component's config comes back flat, as its recipe reads it.
-    assert selected == (SAORecipe, {"implementation": "recipes.sao.recipe:SAORecipe", "data": {}})
+    assert selected == (OpenClawRLRecipe, {"implementation": "recipes.openclawrl.recipe:OpenClawRLRecipe", "data": {}})
     assert (
         weight_training_selection(CompositeRecipe, {"components": {"harness": _WEIGHTS_AND_HARNESS["harness"]}})
         is None
     )
     assert weight_training_selection(_TreeRecipe, {}) is None
-    assert weight_training_selection(SAORecipe, {"data": {}}) == (SAORecipe, {"data": {}})
+    assert weight_training_selection(OpenClawRLRecipe, {"data": {}}) == (OpenClawRLRecipe, {"data": {}})
     # A snapshot loads one component, so two weight components are refused before any runtime is connected.
     with pytest.raises(RecipeConfigError, match=r"\['weights', 'weights2'\] all train weights"):
         weight_training_selection(
@@ -475,7 +473,7 @@ def test_the_recipes_algorithm_options_reach_the_recipe_that_trains_weights() ->
     options = {"lambda-alpha": 1.5, "length-adaptive-lambda": True}
     settings = service_config_from_mapping({"reef": {"model_path": "demo-model", "training_backend": _LOCAL_TRAINING}})
     recipes = DeploymentRecipes(settings, {})
-    alone = recipes.load({"implementation": "recipes.sao.recipe:SAORecipe", "algorithm": options})
+    alone = recipes.load({"implementation": "recipes.openclawrl.recipe:OpenClawRLRecipe", "algorithm": options})
     composite = recipes.load(
         {"implementation": COMPOSITE, "config": {"components": _WEIGHTS_AND_HARNESS}, "algorithm": options}
     )
@@ -496,11 +494,11 @@ def test_deployment_trains_by_its_backend_and_a_composite_names_its_weight_compo
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert config["reef"]["training_backend"] == _LOCAL_TRAINING
     assert [process["name"] for process in validate_processes(config, "test")] == ["reef"]
-    from recipes.sao.recipe import SAORecipe
+    from recipes.openclawrl.recipe import OpenClawRLRecipe
 
     # The service trains the weight component's class and loss family.
     mounted = {"reef": {"recipe": COMPOSITE, "components": _WEIGHTS_AND_HARNESS}}
-    assert selected_weight_training(CompositeRecipe, mounted) is SAORecipe
+    assert selected_weight_training(CompositeRecipe, mounted) is OpenClawRLRecipe
 
     # An unimportable component is refused the way an unimportable recipe is.
     broken = {

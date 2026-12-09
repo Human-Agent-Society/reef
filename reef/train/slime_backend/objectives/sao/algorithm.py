@@ -13,7 +13,7 @@ deployment sets ``use-critic`` in ``training.options``; SAO refuses to start wit
 The training service resolves ``SaoAlgorithm`` when it starts, and so does each GPU worker. Its parts, in the
 order of this file:
 
-- ``SaoSettings``: the options of ``recipe.algorithm``, the ``--sao-*`` flags.
+- ``SaoSettings``: the options of a job's ``algorithm_options``, the ``--sao-*`` flags.
 - ``SaoSchedule``: how often each model trains. Each rollout updates the critic K times
   (``critic-steps-per-actor``), then the actor once. The first ``num-critic-only-steps`` rollouts update the
   critic only: the warmup.
@@ -39,9 +39,9 @@ from dataclasses import dataclass
 from numbers import Integral, Real
 from typing import Any
 
-from recipes.sao.slime.rows import build_sao_rollout_data, sao_sample_row
 from reef.core.job_data import JobData, TrajectorySample, trajectories
 from reef.train.slime_backend.objectives.base import PolicyGradientWeight, SlimeAlgorithm, TrainResult
+from reef.train.slime_backend.objectives.sao.rows import build_sao_rollout_data, sao_sample_row
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
 
@@ -58,7 +58,8 @@ DEFAULT_CRITIC_STEPS_PER_ACTOR = 2
 
 @dataclass(frozen=True)
 class SaoSettings:
-    """SAO's options, parsed from the ``--sao-*`` flags, which a deployment sets under ``recipe.algorithm``.
+    """SAO's options, parsed from the ``--sao-*`` flags, which a recipe file sets in the job parameter
+    ``algorithm_options``.
 
     Values: ``length_adaptive_lambda`` and ``freeze_critic_attention`` are bools; ``lambda_alpha`` and
     ``critic_lambda`` are floats. ``SaoAlgorithm.validate_specific_args`` checks their ranges on Slime's
@@ -132,7 +133,7 @@ class SaoAlgorithm(SlimeAlgorithm):
     Values: the attributes of ``SlimeAlgorithm``; ``name`` is ``sao``, the loss is Slime's ``policy_loss``
     with SAO's per-token term, and a job may train its data more than once. An instance that ``bind`` made holds
     ``schedule``, the ``SaoSchedule`` of the run.
-    Purpose: ``SAORecipe.algorithm`` names it, and a job's ``objective`` parameter selects it by its reference. ``train``
+    Purpose: a job's ``objective`` parameter selects it by its built-in name, ``sao``. ``train``
     runs the critic's updates and then the actor's update of each rollout, as ``schedule`` plans them. Each
     worker imports the two functions that the class names: the advantages from the critic's values
     (``token_advantages``), and the per-token term of the policy loss (``token_loss``).
@@ -150,9 +151,9 @@ class SaoAlgorithm(SlimeAlgorithm):
     # measure this lag: the bound is the only limit on it.
     max_artifact_lag = 0
     # GPU workers, in Slime's advantage pass: each token's advantage from the critic's values.
-    token_advantages = "recipes.sao.slime.worker:sao_advantages"
+    token_advantages = "reef.train.slime_backend.objectives.sao.worker:sao_advantages"
     # GPU workers, at each optimizer step: the per-token term of Slime's policy loss, with the masked ratio.
-    token_loss = "recipes.sao.slime.worker:sao_loss"
+    token_loss = "reef.train.slime_backend.objectives.sao.worker:sao_loss"
 
     # The critic. A job's payload holds no advantages: Slime's pass before each training calls ``sao_advantages``,
     # which makes them from the critic's values.

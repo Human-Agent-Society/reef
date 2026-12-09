@@ -79,7 +79,8 @@ on exit.
 
 `training.options` in `serve.yaml` holds the model, GPU and parallelism settings of Slime. In `recipe.yaml`,
 `recipe.config.job-parameters.options` holds Slime's training hyperparameters, such as `lr` and `global-batch-size`.
-`recipe.algorithm` in `recipe.yaml` holds the SAO options.
+`recipe.config.job-parameters.algorithm_options` holds the SAO options, and `recipe.algorithm.max-artifact-lag`
+holds how far a rollout can lag behind the served artifact.
 
 Command-line overrides of `reef serve` use the paths of `serve.yaml`, for example
 `--training.options.seq-length 8192`. They do not change a training hyperparameter: `reef serve` refuses it in
@@ -165,7 +166,7 @@ reef-eval starts one Harbor trial for the next problem
   -> Reef records the provider exchange and the artifact that answered, without tokens
   -> the agent extracts \boxed{} and scores it against the gold answer
   -> the agent reports the score against that rollout's receipt
-  -> SAOSamples accepts the report and emits one ATIF TrajectorySample
+  -> ScoredRolloutSamples accepts the report and emits one ATIF TrajectorySample
   -> the training component renders the sample with the model's chat template
   -> the sao training objective hands Slime a batch of one
   -> the critic computes values; skip-observation GAE builds the advantages
@@ -469,8 +470,8 @@ harness/              agent harness (imports reef_client, not reef)
 serve.yaml            smoke stack config: Reef + Ray + Slime/Megatron + SGLang, critic on the actor GPU
 serve-30b.yaml        Qwen3-30B-A3B-Thinking-2507 on two 8-GPU nodes (one trains, one serves), fed by stream.py
 serve-30b-multi.yaml  the same model with data-parallel training nodes and separate serving engines, batch 128
-recipe*.yaml          the SAO recipe and Slime's training hyperparameters of each stack config (recipe.yaml: batch 1),
-                      which run.sh mounts on the drivers' scenario, sao-smoke
+recipe*.yaml          the recipe file of each stack config: the sao algorithm and Slime's training hyperparameters
+                      (recipe.yaml: batch 1), which run.sh mounts on the drivers' scenario, sao-smoke
 run.py                the loop, written out: solve, verify, report, task by task
 run.sh                starts the Reef training stack, then runs run.py or SAO_DRIVER
 stream.py             the paper-shaped streaming driver: one rollout per prompt, many prompts in flight

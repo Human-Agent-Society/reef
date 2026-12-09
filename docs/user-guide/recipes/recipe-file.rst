@@ -104,9 +104,17 @@ model.
 .. code:: json
 
    {
-     "implementation": "recipes.sao.recipe:SAORecipe",
+     "implementation": "reef.control.recipe:WeightTrainingRecipe",
+     "report": "reef.core.reports:ScoredRolloutReport",
+     "config": {
+       "job-parameters": {
+         "objective": "sao",
+         "algorithm_options": {"length-adaptive-lambda": true, "lambda-alpha": "1.5"}
+       }
+     },
      "jobs": {"job-samples": 128},
-     "algorithm": {"max-artifact-lag": 18, "length-adaptive-lambda": true, "lambda-alpha": "1.5"}
+     "algorithm": {"max-artifact-lag": 18},
+     "pipeline": {"samples": {"module": "reef.samples.scored_rollout:ScoredRolloutSamples"}}
    }
 
 What Reef checks

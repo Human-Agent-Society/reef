@@ -7,10 +7,10 @@ from collections.abc import Mapping
 from dataclasses import replace
 
 import pytest
+from tests.support.grouped_pg import PgAlgorithm
 from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.trajectories import policy_trajectory
 
-from recipes.sao.slime.algorithm import SaoAlgorithm
 from reef.core.plugins import PluginConfigError
 from reef.train.entropic_advantages import adaptive_entropic_advantages
 from reef.train.objectives import class_reference
@@ -23,6 +23,7 @@ from reef.train.slime_backend.objectives.loss_families import (
 )
 from reef.train.slime_backend.objectives.native import SlimeNativeAlgorithm
 from reef.train.slime_backend.objectives.opd import OpdAlgorithm
+from reef.train.slime_backend.objectives.sao.algorithm import SaoAlgorithm
 from reef.train.slime_backend.objectives.sdft import SdftAlgorithm
 from reef.train.slime_backend.objectives.sdpo import SdpoAlgorithm
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
@@ -58,7 +59,7 @@ def plain_preparation(batch, state):
 
 
 def test_a_built_in_name_resolves_to_its_algorithm_class():
-    assert set(BUILTIN_ALGORITHMS) == {"sft", "slime_dataset", "sdft", "opd", "sdpo", "tttd", "openclawrl"}
+    assert set(BUILTIN_ALGORITHMS) == {"sft", "slime_dataset", "sao", "sdft", "opd", "sdpo", "tttd", "openclawrl"}
     sft = resolve_objective("sft")
     assert type(sft) is SftAlgorithm and sft.loss_family == "sft"
     # Each resolution builds a new instance, which prepares the job.
@@ -112,7 +113,7 @@ def test_an_unknown_name_lists_the_built_in_names():
     with pytest.raises(
         ValueError,
         match=(
-            r"unknown Slime objective 'missing': the built-in ones are opd, openclawrl, sdft, sdpo, sft, slime_dataset, tttd; "
+            r"unknown Slime objective 'missing': the built-in ones are opd, openclawrl, sao, sdft, sdpo, sft, slime_dataset, tttd; "
             r"or name a 'package\.module:WeightAlgorithm' class"
         ),
     ):
@@ -128,14 +129,14 @@ def test_a_tinker_algorithm_is_no_slime_algorithm():
         resolve_objective("reef.train.tinker_backend.objectives.tttd:TttdTinkerAlgorithm")
 
 
-def test_the_workers_import_a_cookbook_family_by_the_reference_of_the_jobs_algorithm():
-    objective = resolve_objective(SLIME_ALGORITHMS["sao"])
+def test_the_workers_import_a_class_family_by_the_reference_of_the_jobs_algorithm():
+    objective = resolve_objective(SLIME_ALGORITHMS["pg"])
     reference = loss_family_reference(objective)
-    assert reference == SLIME_ALGORITHMS["sao"]
-    assert type(resolve_loss_family(reference)) is SaoAlgorithm
-    # The family's name alone names no family: the workers start without the recipe.
-    with pytest.raises(RuntimeError, match="unsupported Slime loss family 'sao'"):
-        resolve_loss_family("sao")
+    assert reference == SLIME_ALGORITHMS["pg"]
+    assert type(resolve_loss_family(reference)) is PgAlgorithm
+    # The family's name alone names no family: only a built-in family resolves by its name.
+    with pytest.raises(RuntimeError, match="unsupported Slime loss family 'pg'"):
+        resolve_loss_family("pg")
     # A subclass under another name keeps its base's loss family, and the workers import the subclass itself.
     example = resolve_objective(f"{__name__}:ExampleObjective")
     assert example.loss_family == "sft"
@@ -232,12 +233,13 @@ def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_c
                 "from reef.control.recipe.registry import recipe_class_for\n"
                 "coral = recipe_class_for('recipes.beta.coral.recipe:CoralRecipe')\n"
                 "recipes = [coral] + [recipe_class_for(f'recipes.{name}.recipe:{cls}') for name, cls in (\n"
-                "    ('tttd', 'TTTDRecipe'), ('sao', 'SAORecipe'), ('openclawrl', 'OpenClawRLRecipe'))]\n"
+                "    ('tttd', 'TTTDRecipe'), ('openclawrl', 'OpenClawRLRecipe'))]\n"
                 "from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family\n"
                 "from reef.train.slime_backend.objectives import resolve_objective\n"
                 "from reef.train.step_scheduling import StepScheduling\n"
-                "for recipe in recipes:\n"
-                "    objective = resolve_objective(recipe.default_parameters('slime')['trajectory']['objective'])\n"
+                "names = [recipe.default_parameters('slime')['trajectory']['objective'] for recipe in recipes]\n"
+                "for name in [*names, 'sao']:\n"
+                "    objective = resolve_objective(name)\n"
                 "    objective.validate_scheduling(StepScheduling())\n"
                 "    family = resolve_loss_family(loss_family_reference(objective))\n"
                 "    assert type(family) is type(objective)\n"

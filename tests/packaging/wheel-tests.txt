@@ -79,12 +79,12 @@ tests/train/harness_backend/methods/reefine/test_reefine_multimodal.py
 tests/recipes/reefine/test_reefine_recipe.py
 tests/recipes/reefine/test_reefine_tutorial.py
 tests/recipes/sao/test_sao_pipeline.py
-tests/recipes/sao/test_sao_reference.py
 tests/recipes/tttd/test_tttd.py
 tests/samples/test_generator_designer.py
 tests/samples/test_generator_harbor.py
 tests/samples/test_generator_server.py
 tests/samples/test_record_sets.py
+tests/samples/test_scored_rollout_samples.py
 tests/control/recipe/test_composite_recipe.py
 tests/control/recipe/test_generated_tasks.py
 tests/control/recipe/test_recipe_config_fields.py
@@ -179,6 +179,8 @@ tests/slime_backend/test_distill_score_centering.py
 tests/slime_backend/test_opd_pipeline.py
 tests/slime_backend/test_openclawrl_algorithm.py
 tests/slime_backend/test_openclawrl_worker.py
+tests/slime_backend/test_sao_job_preparation.py
+tests/slime_backend/test_sao_reference.py
 tests/slime_backend/test_score_centering.py
 tests/slime_backend/test_score_centering_parity.py
 tests/slime_backend/test_sdft_pipeline.py

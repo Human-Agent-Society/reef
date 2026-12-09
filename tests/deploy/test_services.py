@@ -467,8 +467,12 @@ def test_the_inference_service_alone_answers_the_model_routes_of_a_split_deploym
     asyncio.run(run())
 
 
-#: The recipe that the scenarios of a weight deployment mount: SAO, with jobs of one sample.
-SAO_RECIPE = {"implementation": "recipes.sao.recipe:SAORecipe", "jobs": {"job-samples": 1}}
+#: The recipe that the scenarios of a weight deployment mount: SAO's built-in algorithm, with jobs of one sample.
+SAO_RECIPE = {
+    "implementation": "reef.control.recipe:WeightTrainingRecipe",
+    "config": {"job-parameters": {"objective": "sao"}},
+    "jobs": {"job-samples": 1},
+}
 
 
 def weight_settings(tmp_path: Path, training: dict, inference: dict | None = None) -> ServiceSettings:
@@ -596,10 +600,10 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
     deployment = weight_settings(tmp_path, training, inference)
     live = assembly.deployment_objects(deployment, {}, runs_training=False)
     try:
-        # SAO's algorithm has a Slime class only: Tinker cannot train it. TTTD's can.
+        # A recipe whose algorithm has a Slime class only cannot train on Tinker. TTTD's built-in algorithm can.
         recipes = assembly.DeploymentRecipes(deployment, {})
-        with pytest.raises(RecipeConfigError, match=r"SAORecipe cannot train on the tinker training backend"):
-            check_recipe_objects(recipes.load(SAO_RECIPE), live)
+        with pytest.raises(RecipeConfigError, match=r"SlimeOnlyRecipe cannot train on the tinker training backend"):
+            check_recipe_objects(recipes.load({"implementation": "tests.support.grouped_pg:SlimeOnlyRecipe"}), live)
         check_recipe_objects(recipes.load({"implementation": "recipes.tttd.recipe:TTTDRecipe"}), live)
         assert built == [] and live.training_component is None
         assert isinstance(live.training_facts, TinkerFacts)

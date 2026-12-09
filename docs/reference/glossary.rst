@@ -140,8 +140,8 @@ One training input: a recorded trajectory or a task to run. ``recipe.jobs.job-sa
 SAO
 ---
 
-`Single-Rollout Asynchronous Optimization <../../recipes/sao/README.md>`__: a recipe that trains on one graded
-rollout at a time.
+`Single-Rollout Asynchronous Optimization <../../recipes/sao/README.md>`__: a built-in algorithm of Slime, ``sao``,
+that trains on one graded rollout at a time.
 
 Scenario
 --------

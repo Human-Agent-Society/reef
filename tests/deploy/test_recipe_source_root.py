@@ -1,6 +1,6 @@
 """``reef serve`` puts the recipe cookbook on every service's import path.
 
-A cookbook recipe such as ``recipes.sao.recipe:SAORecipe``, which a scenario
+A cookbook recipe such as ``recipes.tttd.recipe:TTTDRecipe``, which a scenario
 mounts, is not pip-installed; the ``recipes`` package lives above the
 ``serve.yaml`` of the deployment. The orchestrator resolves that directory
 from the config file and exports it, so example launchers no longer hand-roll

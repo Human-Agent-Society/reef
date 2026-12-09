@@ -20,7 +20,6 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import written_pid
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
-from recipes.sao.recipe import SAORecipe
 from reef import deploy
 from reef.api.app import create_app
 from reef.api.assembly.server import recipe_of
@@ -29,6 +28,7 @@ from reef.config.parsing import mounted_recipe_settings, recipe_settings_from_ma
 from reef.config.settings import RecipeSettings, ServiceSettings
 from reef.config.training import training_recipe_config
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario.factory import FixedRecipe
@@ -43,7 +43,6 @@ from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.service.worker import JobQueueComponent
 
 OPENCLAWRL_RECIPE = "recipes.openclawrl.recipe:OpenClawRLRecipe"
-SAO_RECIPE = "recipes.sao.recipe:SAORecipe"
 WEIGHT_TRAINING_RECIPE = "reef.control.recipe:WeightTrainingRecipe"
 
 
@@ -182,22 +181,22 @@ def test_service_config_preserves_inference_handler_config() -> None:
 def test_a_recipe_file_preserves_the_activation_section() -> None:
     activation = {"module": "evaluated", "config": {"min_mean_score": 0.8}}
 
-    recipe = recipe_settings_from_mapping({"reef": {"recipe": SAO_RECIPE}, "activation": activation})
+    recipe = recipe_settings_from_mapping({"reef": {"recipe": WEIGHT_TRAINING_RECIPE}, "activation": activation})
 
     assert recipe.activation_settings == activation
     with pytest.raises(ValueError, match="activation must be an object"):
-        recipe_settings_from_mapping({"reef": {"recipe": SAO_RECIPE}, "activation": "never"})
+        recipe_settings_from_mapping({"reef": {"recipe": WEIGHT_TRAINING_RECIPE}, "activation": "never"})
 
 
 @pytest.mark.unit
 def test_a_recipe_file_reads_the_pipeline_section() -> None:
     section = {"samples": {"module": "reef.samples.generated_tasks:GeneratedTaskSamples", "config": {"rounds": 1}}}
 
-    recipe = recipe_settings_from_mapping({"reef": {"recipe": SAO_RECIPE}, "pipeline": section})
+    recipe = recipe_settings_from_mapping({"reef": {"recipe": WEIGHT_TRAINING_RECIPE}, "pipeline": section})
 
     assert recipe.pipeline_settings == section
     with pytest.raises(ValueError, match="pipeline must be an object"):
-        recipe_settings_from_mapping({"reef": {"recipe": SAO_RECIPE}, "pipeline": "generated"})
+        recipe_settings_from_mapping({"reef": {"recipe": WEIGHT_TRAINING_RECIPE}, "pipeline": "generated"})
 
 
 @pytest.mark.unit
@@ -448,9 +447,11 @@ def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured
 
 
 @pytest.mark.unit
-def test_sao_loads_as_a_training_recipe_and_the_deployment_builds_its_component(stub_repository, tmp_path) -> None:
-    # A training recipe loads through the weight-recipe branch: SAORecipe reads the deployment's model path.
-    assert load(recipe=SAO_RECIPE).name == "sao"
+def test_a_weight_recipe_loads_as_a_training_recipe_and_the_deployment_builds_its_component(
+    stub_repository, tmp_path
+) -> None:
+    # A training recipe loads through the weight-recipe branch.
+    assert isinstance(load(recipe=WEIGHT_TRAINING_RECIPE), WeightTrainingRecipe)
     # The deployment's training backend built the component.
     (component,) = build(tmp_path).job_components
     assert component.received_model_path == "/models/demo"
@@ -470,8 +471,8 @@ def test_a_stage_key_reaches_the_record_to_sample_stage_only(stub_repository, tm
 @pytest.mark.unit
 def test_a_weight_recipe_of_a_deployment_that_names_no_model_loads_without_one(stub_repository, tmp_path) -> None:
     # Each scenario names its model (RFC #1972): the deployment's recipes load with no model of their own.
-    assert load(recipe=SAO_RECIPE, model_path="") is not None
-    assert training_recipe_config(SAORecipe, {}, model_path=None) == {"data": {}}
+    assert load(recipe=WEIGHT_TRAINING_RECIPE, model_path="") is not None
+    assert training_recipe_config(WeightTrainingRecipe, {}, model_path=None) == {"data": {}}
 
 
 class HeldJobComponent(StubTrainingComponent):

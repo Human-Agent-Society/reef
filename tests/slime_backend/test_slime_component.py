@@ -894,13 +894,14 @@ def test_the_workers_of_a_runner_train_only_their_own_loss_family(tmp_path, stac
 @pytest.mark.unit
 def test_a_jobs_objective_resolves_by_its_reference_and_accepts_the_jobs_schedule(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
-    sao = SLIME_ALGORITHMS["sao"]
-    assert stack.component.job_parameters({"objective": sao, "scheduling": {"epochs": 2}}).objective == sao
+    pg = SLIME_ALGORITHMS["pg"]
+    assert stack.component.job_parameters({"objective": pg}).objective == pg
+    assert stack.component.job_parameters({"objective": "sao", "scheduling": {"epochs": 2}}).objective == "sao"
     with pytest.raises(ValueError, match="'tttd' does not support 2 epochs per job"):
         stack.component.job_parameters({"objective": "tttd", "scheduling": {"epochs": 2}})
-    # A recipe's algorithm is no name that the component knows.
-    with pytest.raises(ValueError, match="unknown Slime objective 'sao'"):
-        stack.component.job_parameters({"objective": "sao"})
+    # A class's loss family name is no name that the component knows: a job names the class by its reference.
+    with pytest.raises(ValueError, match="unknown Slime objective 'pg'"):
+        stack.component.job_parameters({"objective": "pg"})
     with pytest.raises(ValueError, match="unknown Slime objective 'nothing'"):
         stack.component.job_parameters({"objective": "nothing"})
 
@@ -2005,10 +2006,10 @@ def test_the_component_stamps_a_dotted_family_reference_for_the_workers() -> Non
     startup.stamp_loss_family_reference(builtin, "sft")
     assert builtin.loss_family_ref == "reef.train.slime_backend.objectives.sft:SftAlgorithm"
 
-    # A cookbook family's name gets no reference: the driver stamps the reference of the job's algorithm class.
-    unreferenced = SimpleNamespace(loss_family="sao")
-    startup.stamp_loss_family_reference(unreferenced, "sao")
-    assert vars(unreferenced) == {"loss_family": "sao"}
+    # Another name gets no reference: the driver stamps the reference of the job's algorithm class.
+    unreferenced = SimpleNamespace(loss_family="toy")
+    startup.stamp_loss_family_reference(unreferenced, "toy")
+    assert vars(unreferenced) == {"loss_family": "toy"}
 
 
 @pytest.mark.unit
@@ -2220,8 +2221,8 @@ def sao_backend_args(**overrides) -> SimpleNamespace:
     values = {
         "loss_type": "policy_loss",
         "use_rollout_logprobs": False,
-        "custom_advantage_function_path": "recipes.sao.slime.worker.sao_advantages",
-        "custom_pg_loss_function_path": "recipes.sao.slime.worker.sao_loss",
+        "custom_advantage_function_path": "reef.train.slime_backend.objectives.sao.worker.sao_advantages",
+        "custom_pg_loss_function_path": "reef.train.slime_backend.objectives.sao.worker.sao_loss",
         "use_critic": True,
         "eps_clip": 0.3,
         "eps_clip_high": 5.0,
@@ -2258,7 +2259,7 @@ def test_sao_options_are_stripped_from_slimes_arguments_and_projected_onto_args(
     # The --sao-* family is owned by the sao plugin: the component strips the
     # flags before Slime's parser sees them and projects the values back onto
     # args so the Megatron-side advantage function can observe them.
-    from recipes.sao.slime.algorithm import SaoSettings
+    from reef.train.slime_backend.objectives.sao.algorithm import SaoSettings
 
     spec = resolve_loss_family(SLIME_ALGORITHMS["sao"])
     settings_value, remaining = spec.parse_specific_options(

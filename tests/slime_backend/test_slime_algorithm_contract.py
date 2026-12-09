@@ -14,7 +14,6 @@ from types import SimpleNamespace
 import pytest
 from tests.support.objectives import SLIME_ALGORITHMS
 
-from recipes.sao.slime.algorithm import CRITIC_ATTENTION_PARAM_PATTERN, SaoSchedule
 from reef.train.slime_backend.objectives.base import WORKER_FUNCTION_ARGUMENTS, SlimeAlgorithm, module_level_names
 from reef.train.slime_backend.objectives.loss_families import (
     BUILTIN_LOSS_FAMILIES,
@@ -24,6 +23,7 @@ from reef.train.slime_backend.objectives.loss_families import (
     resolve_loss_family,
     resolve_objective_paths,
 )
+from reef.train.slime_backend.objectives.sao.algorithm import CRITIC_ATTENTION_PARAM_PATTERN, SaoSchedule
 
 
 class _Group:
@@ -123,9 +123,11 @@ def test_a_cookbook_family_resolves_by_the_reference_of_its_class() -> None:
     for family in ("tttd", "openclawrl", "sdft", "sdpo"):
         assert cookbook_family(family).loss_type == "custom_loss"
     assert cookbook_family("sao").loss_type == "policy_loss"
-    # A reference resolves to one instance in a process.
-    assert cookbook_family("sao") is resolve_loss_family(SLIME_ALGORITHMS["sao"])
-    assert loss_family_reference(cookbook_family("sao")) == SLIME_ALGORITHMS["sao"]
+    # A built-in algorithm keeps its name; a class reference, such as the test family pg's, resolves to one
+    # instance in a process.
+    assert loss_family_reference(cookbook_family("sao")) == "sao"
+    assert cookbook_family("pg") is resolve_loss_family(SLIME_ALGORITHMS["pg"])
+    assert loss_family_reference(cookbook_family("pg")) == SLIME_ALGORITHMS["pg"]
 
 
 @pytest.mark.unit
@@ -134,6 +136,7 @@ def test_a_built_in_family_resolves_by_its_name() -> None:
         "importance_sampling",
         "sft",
         "slime",
+        "sao",
         "sdft",
         "opd",
         "sdpo",
@@ -181,7 +184,7 @@ def test_an_unknown_family_lists_the_built_in_names() -> None:
         UnknownLossFamilyError,
         match=(
             r"unsupported Slime loss family 'missing': the built-in ones are importance_sampling, opd, openclawrl, "
-            r"sdft, sdpo, sft, slime, tttd; or name a 'package\.module:SPEC' class"
+            r"sao, sdft, sdpo, sft, slime, tttd; or name a 'package\.module:SPEC' class"
         ),
     ):
         resolve_loss_family("missing")

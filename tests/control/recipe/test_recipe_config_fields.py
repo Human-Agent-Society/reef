@@ -206,13 +206,12 @@ def test_the_recipe_config_refuses_max_staleness() -> None:
 
 @pytest.mark.unit
 def test_a_stage_setting_in_the_recipe_config_is_refused_with_its_pipeline_key() -> None:
-    from recipes.sao import SAORecipe
     from reef.samples.context import PipelineContext
 
     with pytest.raises(RecipeConfigError, match="does not consume"):
-        load_recipe(SAORecipe, {"data": {"batch_size": 4}}, {})
+        load_recipe(WeightTrainingRecipe, {"data": {"batch_size": 4}}, {})
     # The stage's own range check fails when the pipeline builds.
-    recipe = load_recipe(SAORecipe, {"pipeline": {"jobs": {"config": {"buffer_size": -1}}}}, {})
+    recipe = load_recipe(WeightTrainingRecipe, {"pipeline": {"jobs": {"config": {"buffer_size": -1}}}}, {})
     with pytest.raises(PluginConfigError, match="buffer_size must be None or a positive int"):
         TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
 
