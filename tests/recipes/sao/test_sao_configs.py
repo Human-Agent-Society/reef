@@ -589,7 +589,9 @@ def test_cookbook_training_config_parses_and_validates(config_path: Path) -> Non
         "reef.train.slime_backend.objectives.distill.algorithm.validate_teacher_tokenizer"
     ) as validate_tokenizers:
         spec.validate_backend_args(args)
-    if getattr(args, "distill_teacher_url", ""):
+    # A deployment without a model names no student here: each job's driver checks the tokenizer against the job's
+    # model (test_a_deployment_without_a_model_checks_the_teacher_tokenizer_against_each_job_s_model).
+    if getattr(args, "distill_teacher_url", "") and args.hf_checkpoint:
         validate_tokenizers.assert_called_once_with(args.hf_checkpoint, args.distill_teacher_model_path)
     else:
         validate_tokenizers.assert_not_called()
