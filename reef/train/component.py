@@ -474,15 +474,17 @@ class TrainingBackendFacts(ABC):
         return None
 
     @property
+    @abstractmethod
     def builtin_algorithms(self) -> frozenset[str]:
         """The names of the backend's built-in algorithms: each name, without ``:``, that a job's ``objective`` can
         give. A job names any other algorithm by the ``package.module:Name`` reference of its class, which the
-        backend imports when it checks the job. The default is empty: a backend without built-in algorithms.
+        backend imports when it checks the job. A backend that runs no weight algorithm states an empty set.
 
         Purpose: control refuses a recipe whose jobs name another algorithm by a name when it mounts the recipe
         (``reef.control.scenario.live_objects.check_recipe_objects``), so the error comes before any job uses data.
+        Every backend states its names: a default would refuse every name, such as ``sft``, of a backend that
+        forgot to state them.
         """
-        return frozenset()
 
     @property
     @abstractmethod

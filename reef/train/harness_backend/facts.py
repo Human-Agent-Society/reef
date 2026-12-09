@@ -113,6 +113,12 @@ class HarnessFacts(TrainingBackendFacts):
         return tree
 
     @property
+    def builtin_algorithms(self) -> frozenset[str]:
+        """Empty: the harness backend runs no weight algorithm. Its methods are ``BUILTIN_METHODS``, which a harness
+        recipe checks when it loads."""
+        return frozenset()
+
+    @property
     def start_files(self) -> None:
         """None: the checks read the whole harness tree, which is text."""
         return None

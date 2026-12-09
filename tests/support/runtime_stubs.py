@@ -396,6 +396,10 @@ class DeclaredFacts(TrainingBackendFacts):
         return True
 
     @property
+    def builtin_algorithms(self) -> frozenset[str]:
+        return frozenset()
+
+    @property
     def concurrent_jobs(self) -> bool:
         return False
 
