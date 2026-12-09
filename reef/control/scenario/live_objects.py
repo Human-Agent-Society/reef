@@ -38,6 +38,7 @@ from reef.train.component import (
 )
 from reef.train.harness_backend.facts import HARNESS_COMPONENT, HarnessFacts
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
+from reef.train.objectives import check_objective_name
 
 
 @dataclass(frozen=True)
@@ -202,11 +203,13 @@ def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
     A recipe that trains weights, alone or as a component of a composite, needs a runtime and the facts of its
     training backend (``LiveObjects.training_facts``). Its algorithm must run on that backend
     (``WeightTrainingRecipe.parameters_by_kind``): a recipe that names algorithm classes needs a class of the facts'
-    ``algorithm_backend``, and a backend whose ``algorithm_backend`` is None runs only built-in names. A weight recipe
-    whose jobs are task jobs (``WeightTrainingRecipe.trains_task_jobs``) needs a training component that takes the
-    recipe's task parameters (``TrainingComponent.check_task_jobs``); a process that holds the facts and no component
-    runs no job and leaves that check to the training service, which holds the component. Raise
-    ``RecipeConfigError`` otherwise.
+    ``algorithm_backend``, and a backend whose ``algorithm_backend`` is None runs only built-in names. The
+    ``objective`` of each job, from the recipe's algorithm or from its ``job_parameters``, must be a name of the facts'
+    ``builtin_algorithms``, or a ``package.module:Name`` reference, which the backend imports when it checks the job
+    (``check_objective_name``). A weight recipe whose jobs are task jobs (``WeightTrainingRecipe.trains_task_jobs``)
+    needs a training component that takes the recipe's task parameters (``TrainingComponent.check_task_jobs``); a
+    process that holds the facts and no component runs no job and leaves that check to the training service, which
+    holds the component. Raise ``RecipeConfigError`` otherwise.
     """
     for _, one in component_recipes(recipe):
         if not isinstance(one, WeightTrainingRecipe):
@@ -215,11 +218,16 @@ def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
             raise RecipeConfigError(f"{type(one).__name__} requires the facts of its training backend")
         if live.runtime is None:
             raise RecipeConfigError("weight recipes require an independent inference runtime")
+        facts = live.training_facts
         try:
-            parameters = one.parameters_by_kind(live.training_facts.algorithm_backend)
+            parameters = one.parameters_by_kind(facts.algorithm_backend)
+            for values in parameters.values():
+                objective = values.get("objective")
+                if isinstance(objective, str):
+                    check_objective_name(objective, facts.builtin_algorithms, facts.name)
         except ValueError as exc:
             raise RecipeConfigError(
-                f"{type(one).__name__} cannot train on the {live.training_facts.name} training backend: {exc}"
+                f"{type(one).__name__} cannot train on the {facts.name} training backend: {exc}"
             ) from exc
         if live.training_component is not None and one.trains_task_jobs:
             try:

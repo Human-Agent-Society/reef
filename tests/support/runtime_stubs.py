@@ -33,6 +33,7 @@ from reef.train.component import (
     TrainingJob,
 )
 from reef.train.harness_backend.facts import HarnessFacts
+from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS as SLIME_ALGORITHMS
 
 #: The artifact format of a stub component that does not name one.
 FULL_WEIGHTS = ArtifactFormat("full")
@@ -56,7 +57,8 @@ class StubTrainingComponent(TrainingComponent):
     :attr:`TrainingComponent.artifact_format` (full weights by default). Like
     the Tinker component, it runs task jobs that carry a ``rollout`` object.
     ``algorithm_backend`` is the key of the algorithm classes that its facts state
-    (``StubFacts``): ``slime`` by default.
+    (``StubFacts``): ``slime`` by default. ``builtin_algorithms`` are the built-in names that its facts state: the
+    names of Slime's ``BUILTIN_ALGORITHMS`` by default.
     """
 
     def __init__(
@@ -68,11 +70,14 @@ class StubTrainingComponent(TrainingComponent):
         artifact_format: ArtifactFormat | None = FULL_WEIGHTS,
         job_defaults: Mapping[str, Any] | None = None,
         algorithm_backend: str | None = "slime",
+        builtin_algorithms: frozenset[str] = frozenset(SLIME_ALGORITHMS),
     ) -> None:
         self.checkpoint_root = checkpoint_root
         self.backend_name = name
         #: The ``WeightAlgorithm.backend`` key that the component's facts state: by default, Slime's classes.
         self.algorithm_backend = algorithm_backend
+        #: The built-in algorithm names that the component's facts state.
+        self.builtin_algorithms = builtin_algorithms
         self.scenarios_shared = shares_scenarios
         self.snapshot_format = artifact_format
         self.job_parameter_defaults = dict(job_defaults or {})
@@ -347,6 +352,10 @@ class StubFacts(TrainingBackendFacts):
     @property
     def algorithm_backend(self) -> str | None:
         return self.component.algorithm_backend
+
+    @property
+    def builtin_algorithms(self) -> frozenset[str]:
+        return self.component.builtin_algorithms
 
     @property
     def start_files(self) -> tuple[str, ...] | None:

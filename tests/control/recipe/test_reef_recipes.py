@@ -8,9 +8,15 @@ from pathlib import Path
 import pytest
 import tests
 from tests.support.grouped_pg import PgAlgorithm
-from tests.support.recipe_files import OPD_MOUNT, mounted_recipe
+from tests.support.recipe_files import OPD_MOUNT, SDPO_MOUNT, mounted_recipe
 from tests.support.records import memory_records
-from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent, job_sized_stages, live_objects
+from tests.support.runtime_stubs import (
+    STUB_ROOT,
+    StubInferenceRuntime,
+    StubTrainingComponent,
+    job_sized_stages,
+    live_objects,
+)
 from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import policy_trajectory
 
@@ -32,10 +38,14 @@ from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.http import InferenceProxyRuntime
 from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
+from reef.train.component import TrainingBackendFacts
 from reef.train.jobs import DistillJobData, NoJobData
+from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
+from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
+from reef.train.tinker_backend.parameters import TinkerJobDefaults
 from reef.train.types import JobData
 
 
@@ -379,6 +389,58 @@ def test_a_recipe_whose_algorithm_has_no_class_for_the_backend_is_refused_at_mou
         check_recipe_objects(built, live)
         return
     with pytest.raises(RecipeConfigError, match=f"cannot train on the stub training backend: .*{message}"):
+        check_recipe_objects(built, live)
+
+
+#: The facts of a Slime and of a Tinker deployment, which state the built-in algorithm names of their backends.
+SLIME_FACTS = SlimeFacts("/models/base")
+TINKER_FACTS = TinkerFacts("org/base", None, 8, TinkerJobDefaults(1, 1e-4, 0.0))
+SLIME_NAMES = "opd, openclawrl, sao, sdft, sdpo, sft, slime_dataset, tttd"
+
+
+@pytest.mark.parametrize(
+    ("facts", "recipe", "objective", "message"),
+    [
+        # OpenClaw-RL's recipe names the built-in openclawrl, which only Slime has.
+        (
+            TINKER_FACTS,
+            "recipes.openclawrl.recipe:OpenClawRLRecipe",
+            None,
+            (
+                r"OpenClawRLRecipe cannot train on the tinker training backend: unknown tinker objective "
+                r"'openclawrl': the built-in ones are sft, tttd;"
+            ),
+        ),
+        (SLIME_FACTS, "recipes.openclawrl.recipe:OpenClawRLRecipe", None, None),
+        # SDPO's recipe file (None) with another job-parameters.objective.
+        (
+            TINKER_FACTS,
+            None,
+            "sdpo",
+            r"WeightTrainingRecipe cannot train on the tinker training backend: unknown tinker objective 'sdpo'",
+        ),
+        (SLIME_FACTS, None, "sdpo", None),
+        (SLIME_FACTS, None, "sdpoo", f"unknown slime objective 'sdpoo': the built-in ones are {SLIME_NAMES};"),
+        # TTTD's built-in algorithm is on both backends.
+        (TINKER_FACTS, "recipes.tttd.recipe:TTTDRecipe", None, None),
+        (SLIME_FACTS, "recipes.tttd.recipe:TTTDRecipe", None, None),
+        # Mount imports no class reference: the backend imports it when it checks the job.
+        (TINKER_FACTS, None, "my_methods.losses:MyLoss", None),
+    ],
+)
+def test_mount_refuses_an_algorithm_name_that_the_training_backend_does_not_have(
+    facts: TrainingBackendFacts, recipe: str | None, objective: str | None, message: str | None
+) -> None:
+    built = (
+        build_recipe(recipe, {})
+        if recipe is not None
+        else mounted_recipe(SDPO_MOUNT, {"data": {"job_parameters": {"objective": objective}}})
+    )
+    live = LiveObjects(runtime=StubInferenceRuntime(), training_facts=facts)
+    if message is None:
+        check_recipe_objects(built, live)
+        return
+    with pytest.raises(RecipeConfigError, match=message):
         check_recipe_objects(built, live)
 
 

@@ -258,7 +258,7 @@ The loss depends on the backend:
 
 The attribute ``algorithm`` takes the name of a class that Reef has, one class, or one class for each backend. The
 deployment's ``training.backend`` selects the class that runs, and Reef refuses to mount a recipe that has no class
-for it (400). Each job names its class as ``package.module:Class``, so the class must be importable where the
+for it, or that names a class that the backend does not have (400). Each job names its class as ``package.module:Class``, so the class must be importable where the
 backend runs. ``recipe.algorithm`` of the recipe file sets its options, which each job carries as
 ``algorithm_options``.
 

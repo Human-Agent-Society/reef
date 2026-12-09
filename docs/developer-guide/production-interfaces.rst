@@ -486,6 +486,12 @@ process: the subclass names only its factory.
        ``tinker`` for Tinker and Spindle. A job names the recipe's class of that key by its
        ``package.module:Class`` reference, and the backend imports it. Reef refuses a recipe that has no class of
        that key. The default, ``None``, is a backend that runs only its built-in algorithms
+   * - ``TrainingBackendFacts.builtin_algorithms``
+     - No
+     - Reef mounts a weight recipe
+     - The names that a job's ``objective`` can give, such as ``sft`` and ``tttd``: the names of the table that
+       the component resolves an objective with. Reef refuses a recipe whose jobs name another algorithm by a
+       name. The default is empty
    * - ``TrainingBackendFacts.job_defaults(kind)``
      - No
      - Before each job of that kind is submitted
