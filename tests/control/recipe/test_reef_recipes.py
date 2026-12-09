@@ -444,6 +444,14 @@ def test_mount_refuses_an_algorithm_name_that_the_training_backend_does_not_have
         check_recipe_objects(built, live)
 
 
+@pytest.mark.parametrize("objective", ["sft", "a_name_of_some_image", "my_methods.losses:MyLoss"])
+def test_mount_checks_no_name_on_a_backend_that_checks_each_jobs_objective(objective: str) -> None:
+    # A backend whose names depend on each job, such as one whose jobs each name a training image, states no names:
+    # it checks the objective when it admits the job.
+    live = live_objects(StubTrainingComponent(algorithm_backend=None, builtin_algorithms=None))
+    check_recipe_objects(mounted_recipe(SDPO_MOUNT, {"data": {"job_parameters": {"objective": objective}}}), live)
+
+
 def test_recipe_config_routes_sections_to_their_consumers() -> None:
     settings = recipe_config_from_mapping(
         {

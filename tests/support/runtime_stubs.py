@@ -58,7 +58,8 @@ class StubTrainingComponent(TrainingComponent):
     the Tinker component, it runs task jobs that carry a ``rollout`` object.
     ``algorithm_backend`` is the key of the algorithm classes that its facts state
     (``StubFacts``): ``slime`` by default. ``builtin_algorithms`` are the built-in names that its facts state: the
-    names of Slime's ``BUILTIN_ALGORITHMS`` by default.
+    names of Slime's ``BUILTIN_ALGORITHMS`` by default, or None for a backend that checks each job's objective only
+    when it admits the job.
     """
 
     def __init__(
@@ -70,7 +71,7 @@ class StubTrainingComponent(TrainingComponent):
         artifact_format: ArtifactFormat | None = FULL_WEIGHTS,
         job_defaults: Mapping[str, Any] | None = None,
         algorithm_backend: str | None = "slime",
-        builtin_algorithms: frozenset[str] = frozenset(SLIME_ALGORITHMS),
+        builtin_algorithms: frozenset[str] | None = frozenset(SLIME_ALGORITHMS),
     ) -> None:
         self.checkpoint_root = checkpoint_root
         self.backend_name = name
@@ -354,7 +355,7 @@ class StubFacts(TrainingBackendFacts):
         return self.component.algorithm_backend
 
     @property
-    def builtin_algorithms(self) -> frozenset[str]:
+    def builtin_algorithms(self) -> frozenset[str] | None:
         return self.component.builtin_algorithms
 
     @property
