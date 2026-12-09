@@ -1,9 +1,11 @@
 Write an algorithm
 ==================
 
-An algorithm is the part of a recipe that trains each job
+An algorithm trains each job of a recipe
 (`Recipe classes <../user-guide/recipes/recipe-classes.rst#algorithm>`__): it decides what the job trains, and gives the loss
-of each optimizer step. This page shows the smallest algorithm and its test, then each member of the base classes.
+of each optimizer step. An algorithm belongs to its training backend, not to a recipe. An algorithm that Reef ships is
+a built-in of the backend, and a recipe names it by its name. This page shows the smallest algorithm and its test,
+where to put a built-in algorithm, then each member of the base classes.
 
 - **You will:** write an algorithm class, name it in a recipe, and test it without a GPU.
 - **You need:** a recipe (`Write a recipe <write-a-recipe.rst>`__). To train: a deployment with the class's
@@ -100,9 +102,24 @@ blocks in one module, such as ``tests/recipes/<name>/test_algorithm.py``:
        assert signal.advantages == (0.5, 1.0)
        assert signal.next_algorithm_state == {"jobs": 1}
 
-In a recipe package, the classes go in ``recipes/<name>/``, the test imports them, and the recipe file of your
-example names them (``recipes/<name>/examples/``). The recipe file's keys are in `The recipe file
-<../user-guide/recipes/recipe-file.rst#the-recipe-section>`__.
+Here the test module defines the classes, and the recipe names the algorithm by its reference. The recipe file's
+keys are in `The recipe file <../user-guide/recipes/recipe-file.rst#the-recipe-section>`__.
+
+**Where a built-in algorithm goes.** An algorithm that Reef ships goes in its backend, and its name goes in the
+backend's table of built-ins:
+
+- Slime: ``reef/train/slime_backend/objectives/<name>/``, in ``BUILTIN_LOSS_FAMILIES`` of
+  `loss_families.py <../../reef/train/slime_backend/objectives/loss_families.py>`__ and in ``BUILTIN_ALGORITHMS`` of
+  `objectives/__init__.py <../../reef/train/slime_backend/objectives/__init__.py>`__.
+- Tinker: ``reef/train/tinker_backend/objectives/``, in ``BUILTIN_ALGORITHMS`` of
+  `objectives/__init__.py <../../reef/train/tinker_backend/objectives/__init__.py>`__.
+
+A recipe class then names it in ``algorithm``, such as ``algorithm = "sft"``. A recipe file names it in
+``recipe.config.job-parameters.objective``, with ``reef.control.recipe:WeightTrainingRecipe``. The algorithm's
+examples go in ``recipes/<name>/examples/``, beside a README (`recipes/AGENTS.md <../../recipes/AGENTS.md>`__). Do not
+put the class in ``recipes/``: the Reef wheel does not hold that directory, so a deployment that installs the wheel
+could not train the algorithm. A class in a package of your own is named by its reference ``package.module:Class``
+(`Rules`_).
 
 Compute a group statistic, such as an advantage relative to the group's mean, in ``prepare_job``. It gets the
 whole job, so the result does not depend on how the backend cuts the job into steps.
@@ -233,7 +250,7 @@ files, and the class names each function of the second one:
 
 .. code:: text
 
-   recipes/<name>/slime/
+   reef/train/slime_backend/objectives/<name>/
      algorithm.py    the algorithm class and its settings; runs in the training service; imports no torch
      worker.py       the functions that the GPU workers call; imports torch
 

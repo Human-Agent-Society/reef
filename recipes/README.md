@@ -1,11 +1,16 @@
 # Recipes and examples
 
-This directory is Reef's cookbook: training methods (recipes) and the examples that run them. Pick a recipe from the
-table, run its example, or copy one to write your own. A recipe is how a scenario learns
-([How Reef works](../docs/getting-started/concepts.rst)).
+This directory is Reef's cookbook. It holds two kinds of directory:
 
-[SFT](../docs/user-guide/recipes/sft.rst) ships with `reef-infra`. Every other recipe here is a package of this
-repository, and does not ship in the Reef wheel: run it from a Reef checkout.
+- **A recipe**: a package with a recipe class. A recipe is control's part of learning: what a report becomes, when a
+  job starts, and which version serves. It names the training algorithm that trains each job
+  ([How Reef works](../docs/getting-started/concepts.rst)).
+- **The examples of an algorithm**: a README and the examples that run one training algorithm. A training algorithm,
+  such as a loss on Slime or Tinker, or a harness evolution method, belongs to its training backend. It is a built-in
+  of the backend and ships with `reef-infra`. Each example's recipe file names Reef's generic recipe and the algorithm
+  by its name.
+
+The recipe packages and the examples do not ship in the Reef wheel: run them from a Reef checkout.
 
 ## Run an example
 
@@ -30,43 +35,87 @@ Docker) and what it prints. A few drivers, such as GEPA's and Meta-Harness's, ru
 To run the two files by hand:
 
 ```bash
-reef serve -c recipes/<method>/examples/<example>/serve.yaml
-reef scenario mount <scenario> recipes/<method>/examples/<example>/recipe.yaml
+reef serve -c recipes/<directory>/examples/<example>/serve.yaml
+reef scenario mount <scenario> recipes/<directory>/examples/<example>/recipe.yaml
 ```
 
 ## The catalog
 
-Weight recipes need the GPU training stack. Harness recipes need only a model endpoint. The root
-[README](../README.md#-recipes-and-examples) and the [recipes guide](../docs/user-guide/recipes.rst) show the
-same catalog.
+A recipe file names the algorithm of each job: `recipe.config.job-parameters.objective` for weights, and
+`recipe.config.evolution.method` for a harness. A recipe class can name the algorithm instead. Weight algorithms need
+the GPU training stack or Tinker. Harness methods need only a model endpoint. The root
+[README](../README.md#-recipes-and-examples) and the [recipes guide](../docs/user-guide/recipes.rst) show the same
+catalog.
 
-| Recipe | Task type | Evolves | Example |
-|---|---|---|---|
-| [SFT](../docs/user-guide/recipes/sft.rst) | Every task type: demonstrations or imported examples | model weights | Ships with `reef-infra` |
-| [TTT-Discover](tttd/README.md) | Open-ended discovery | model weights | [Circle packing and Erdős minimum overlap](tttd/examples/tttd/README.md) |
-| [Guidance-TTT](tttd/examples/guidance_ttt/README.md) | Open-ended discovery | guidance-model weights; the executor stays frozen | [TriMul](tttd/examples/guidance_ttt/README.md) |
-| [SAO](sao/README.md) | Offline tasks with a known answer | model weights | [IMOAnswerBench](sao/examples/imo_answerbench/README.md), [CEO-Bench](sao/examples/ceobench/README.md) |
-| [SDFT](sdft/README.md) | Offline tasks with a known answer | model weights | [A skill stream](sdft/examples/skill_stream/README.md) |
-| [SDPO](sdpo/README.md) | Offline tasks with a known answer | model weights | [SciKnowEval Chemistry](sdpo/examples/sciknoweval/README.md) |
-| [OPD](opd/README.md) | Offline tasks with a known answer | model weights | [Mathematical reasoning](opd/examples/math/README.md) |
-| [GEPA](gepa/README.md) | Offline tasks with a known answer | harness tree: rules, skills and agent commands | [AIME 2025](gepa/examples/aime/README.md) |
-| [Meta-Harness](meta_harness/README.md) | Offline tasks with a known answer | harness: complete trees | [Terminal-Bench](meta_harness/examples/terminal_bench/README.md) ([results](meta_harness/RESULTS.md)) |
-| [OpenClaw-RL](openclawrl/README.md) | Online learning from usage | model weights | [GSM8K homework stream](openclawrl/examples/openclawrl/README.md) |
-| [ACE](ace/README.md) | Online learning from usage | harness rules: a playbook of lessons | [`serve.yaml` and `recipe.yaml`](ace/examples/) |
-| [ReasoningBank](reasoning_bank/README.md) | Online learning from usage | harness skills: memory items | [`serve.yaml` and `recipe.yaml`](reasoning_bank/examples/) |
+### Recipes
 
-The task types:
+Beta recipes are marked (beta). They stay under `recipes/beta/` until they publish complete, reproducible learning
+results. Their integration and smoke tests check the wiring, not the learning performance.
+
+| Recipe | Task type | What the recipe decides | Algorithm | Example |
+|---|---|---|---|---|
+| [minimal](minimal/README.md) | Every task type; the template for a new recipe | A reported run that passes your check is one sample. Each new version serves at once. | `sft` | [Slime and Tinker](minimal/examples/) |
+| [TTT-Discover](tttd/README.md) | Open-ended discovery | The scored attempts of one step form a grid of groups. One complete grid is one job. | `tttd` | [Circle packing and Erdős minimum overlap](tttd/examples/tttd/README.md); [Guidance-TTT](tttd/examples/guidance_ttt/README.md) on TriMul, where a guidance model trains and the executor stays frozen |
+| [OpenClaw-RL](openclawrl/README.md) | Online learning from usage | A judge model scores each turn of a session from what follows it. Each judged turn is one sample. The agent sends no report. | `openclawrl` | [GSM8K homework stream](openclawrl/examples/openclawrl/README.md) |
+| [CORAL TTT](beta/coral/README.md) (beta) | Open-ended discovery | [CORAL](https://github.com/Human-Agent-Society/CORAL) agents make graded attempts in git worktrees. The sibling attempts of one parent commit form one group. | `tttd` | [`coral_demo`](beta/coral/examples/coral_demo/), with a no-GPU smoke run |
+| [Reefine](beta/reefine/README.md) (beta) | Requests in plain language | Each request starts one job. A person activates a tree that changes a code extension. | `reefine` | [Example](beta/reefine/examples/README.md) |
+| [AutoEnvScaling](beta/autoenvscaling/README.md) (beta) | Generated tasks | A pi coding agent rebuilds recorded coding-agent sessions as Harbor tasks, and revises each task until its oracle and nop checks pass. | `slime_dataset` on Slime; its own algorithm on Tinker | [Recorded sessions and TMax seeds](beta/autoenvscaling/examples/) |
+| [Continual environments](beta/continual_envs/README.md) (beta) | Generated tasks | The failed sessions of each window of live traffic become Harbor tasks. The next window is the traffic of the trained policy. | `slime_dataset` | [TerminalWorld](beta/continual_envs/examples/terminalworld/) |
+| [SPADE](beta/spade/README.md) (beta) | Generated tasks | One policy writes Harbor tasks and learns in them ([arXiv:2608.19197](https://arxiv.org/abs/2608.19197)). | A Tinker algorithm of your own | [Tinker](beta/spade/examples/tinker/) |
+
+AutoEnvScaling, Continual environments and SPADE are task generators: each names Reef's generated-task classes and its
+generator in `recipe.samples.generator` ([Generated tasks](../docs/user-guide/recipes/generated-tasks.rst)).
+
+### Algorithms
+
+Each algorithm is a built-in of its backend. A recipe file names it by the name in the first column.
+
+| Algorithm | Backend | Task type | What it trains | Example |
+|---|---|---|---|---|
+| `sft` | Slime, Tinker | Every task type | Weights: cross-entropy on demonstrations, responses or conversations | [SFT](../docs/user-guide/recipes/sft.rst); the [minimal](minimal/README.md) recipe names it |
+| `sao` | Slime | Offline tasks with a known answer | Weights: one scored rollout per prompt, with a critic as the baseline | [SAO](sao/README.md): IMOAnswerBench, CEO-Bench |
+| `sdft` | Slime | Offline tasks with a known answer | Weights: the model with a demonstration in its prompt teaches the model without it | [SDFT](sdft/README.md): a skill stream |
+| `sdpo` | Slime | Offline tasks with a known answer | Weights: the correct attempts at a question teach the other attempts | [SDPO](sdpo/README.md): SciKnowEval Chemistry |
+| `opd` | Slime | Offline tasks with a known answer | Weights: a frozen teacher model scores each token of the student's own response | [OPD](opd/README.md): mathematical reasoning |
+| `tttd` | Slime, Tinker | Open-ended discovery | Weights (LoRA): an adaptive-entropic advantage in each group, with a KL penalty to the base model | The [TTT-Discover](tttd/README.md) and [CORAL TTT](beta/coral/README.md) recipes name it |
+| `openclawrl` | Slime | Online learning from usage | Weights: the judge's reward, and distillation toward a frozen teacher that reads a hint | The [OpenClaw-RL](openclawrl/README.md) recipe names it |
+| `slime_dataset` | Slime | Generated tasks | Weights: Slime's own rollouts and loss on a prompt dataset | The [Continual environments](beta/continual_envs/README.md) and [AutoEnvScaling](beta/autoenvscaling/README.md) recipes name it |
+| `gepa` | Harness | Offline tasks with a known answer | Harness text: rules, skills and agent commands, one file at each reflection | [GEPA](gepa/README.md): AIME 2025 |
+| `meta_harness` | Harness | Offline tasks with a known answer | Complete harness trees, code included | [Meta-Harness](meta_harness/README.md): Terminal-Bench ([results](meta_harness/RESULTS.md)) |
+| `ace` | Harness | Online learning from usage | A playbook of lessons in the harness rules | [ACE](ace/README.md): [`serve.yaml` and `recipe.yaml`](ace/examples/) |
+| `reasoning_bank` | Harness | Online learning from usage | Memory items, served as harness skills | [ReasoningBank](reasoning_bank/README.md): [`serve.yaml` and `recipe.yaml`](reasoning_bank/examples/) |
+| `reefine` (beta) | Harness | Requests in plain language | Changes to the harness tree: skills, rules, agent commands or pi extensions | The [Reefine](beta/reefine/README.md) recipe names it |
+
+The examples of a weight algorithm name `reef.control.recipe:WeightTrainingRecipe` and the stages that the algorithm
+reads. The examples of a harness method name `reef.control.recipe.harness:HarnessEvolutionRecipe`.
+
+### Task types
 
 - **Open-ended discovery**: one hard problem with a measurable objective and no known answer. The recipe makes
   repeated attempts and trains on them at test time.
 - **Offline tasks with a known answer**: independent tasks from a fixed set, each with a reference answer.
 - **Online learning from usage**: sessions with a user, where the interaction itself is the signal. ACE and
   ReasoningBank learn without ground truth and run no evaluation rollout (`policy: none`).
+- **Generated tasks**: Harbor tasks that a task generator writes. The recipe runs them and trains on their verifier
+  scores.
+- **Requests in plain language**: a person asks for a change to the harness, and each request starts one job.
+
+## Add a recipe or an algorithm
+
+- **A new recipe** gives a method its own control: its report type, how a report becomes samples, how samples make a
+  job, or when a version serves. Copy [`minimal/`](minimal/) and read
+  [Write a recipe](../docs/developer-guide/write-a-recipe.rst). The recipe names a built-in algorithm by its name.
+- **A new training algorithm** is a loss or a harness evolution method. Add it to its backend as a built-in, under
+  `reef/train/<backend>/`, and register its name ([Write an algorithm](../docs/developer-guide/write-an-algorithm.rst)).
+  Then add `recipes/<algorithm>/` with a README and the examples that run it. Its recipe files name Reef's generic
+  recipe and the algorithm. Do not put the algorithm's code in `recipes/`: the Reef wheel does not hold it, so a
+  deployment that installs the wheel cannot train it.
+
+[`recipes/AGENTS.md`](AGENTS.md) gives the README template and the layout of an example.
 
 ## Start from a small example
 
-- [`minimal/`](minimal/) is the smallest complete weight recipe. Copy it to write a recipe, and read
-  [Write a recipe](../docs/developer-guide/write-a-recipe.rst).
+- [`minimal/`](minimal/) is the smallest complete weight recipe. Copy it to write a recipe.
 - [`basic/`](basic/) is the smallest complete loop, with no recipe: one Harbor task (`harbor/`), a harness that
   calls the model through Reef and reports the verifier's reward (`harness/`), `run.py` and `run.sh`. Its scenario
   mounts no recipe, so Reef records the traffic and trains nothing. It has two deployment files:
@@ -81,19 +130,3 @@ Copy a deployment file and adapt it. A flag overrides one key of the file, for e
 of the cookbook and loads its recipe file. Add a new deployment file to the expected set of
 `test_user_facing_example_deployments_are_discovered`, or the test fails. The module skips where `torch` is not
 installed, so run it where torch is, as CI does.
-
-## Beta recipes
-
-Beta recipes live under `recipes/beta/` until they publish complete, reproducible learning results. Their
-integration and smoke tests check the wiring, not the learning performance.
-
-| Recipe | What it does |
-|---|---|
-| [CORAL TTT](beta/coral/README.md) | Runs a [CORAL](https://github.com/Human-Agent-Society/CORAL) discovery task (parallel coding agents in git worktrees, graded attempts on one problem) with every agent call served through Reef. Sibling attempts of one parent commit train as one grouped step. Example: [`coral_demo`](beta/coral/examples/coral_demo/), with a no-GPU smoke run. |
-| [SPADE](beta/spade/README.md) | Self play in adaptive synthetic executable environments ([arXiv:2608.19197](https://arxiv.org/abs/2608.19197)). One policy is an Environment Designer that writes Harbor tasks and a Reasoning Agent that learns in them. A task generator (`recipe.samples.generator`). |
-| [AutoEnvScaling](beta/autoenvscaling/README.md) | A task generator: a pi coding agent in an E2B sandbox rebuilds recorded coding-agent sessions as Harbor tasks. It runs each task's oracle and nop check, and revises the task until the check passes. |
-| [Continual environments](beta/continual_envs/README.md) | A task generator that turns the failed sessions of each window of live traffic into Harbor tasks. The next window is the traffic of the trained policy. |
-| [Reefine](beta/reefine/README.md) | Turns a plain-language request into a harness update: skills, rules, agent commands or pi extensions. Code extensions wait for a promote before they serve. [Example](beta/reefine/examples/README.md). |
-
-For SPADE, AutoEnvScaling and Continual environments, the generated-task recipe runs the generated tasks
-and trains on them. See each recipe's README to run it.
