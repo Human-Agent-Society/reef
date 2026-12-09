@@ -2099,6 +2099,38 @@ def test_the_next_driver_loads_the_optimizer_state_only_when_its_checkpoint_hold
         assert runner.args.no_load_optim is not saves_optimizer
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("rollout_id", [0, 2])
+def test_a_job_that_continues_a_saved_rollout_trains_on_the_rollout_its_driver_loaded(
+    build_calls, tmp_path, rollout_id
+) -> None:
+    # The driver of a job in a scenario's save root gets a --load that holds no checkpoint, so Slime's parse sees a
+    # first start, as for the scenario's first job.
+    vars(build_calls["args"]).update(start_rollout_id=0, finetune=True, no_load_rng=True, ckpt_step=None)
+    actor = FakeTrainGroup(str(tmp_path / "hf" / "{rollout_id}"), megatron_root=tmp_path / "megatron")
+    storage = checkpoint_storage(tmp_path)
+    for saved in (0, 2):
+        with storage.admit(rollout_id=saved):
+            actor.save_model(saved)
+            storage.complete(f"job-{saved}", saved, reward=None)
+    job, directory = first_job(tmp_path, rollout_id)
+    runner = start_slime_runner(settings(), job, directory)
+    runner.close()
+    # The workers resume the rollout, with its optimizer state, and the runner holds that rollout.
+    args = runner.args
+    assert (args.ckpt_step, args.start_rollout_id, args.finetune, args.no_load_rng, args.no_load_optim) == (
+        rollout_id,
+        rollout_id + 1,
+        False,
+        False,
+        False,
+    )
+    assert runner.loaded_rollout_id == rollout_id
+    runner.check_start(job, SlimeJobParameters.from_parameters(job.parameters))
+    # The job saves after the latest rollout, so it overwrites none.
+    assert runner.next_rollout_id == 3
+
+
 # -- The loss family's checks of the workers' arguments, which the component runs before the workers start
 
 
