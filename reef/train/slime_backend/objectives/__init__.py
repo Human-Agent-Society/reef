@@ -3,6 +3,7 @@
 ``base`` is the base class of every algorithm (``SlimeAlgorithm``), and ``loss_families`` resolves an algorithm by its
 loss family. ``sft``, ``native`` and ``importance_sampling/`` are the built-in loss families, ``score_centering/`` is
 a correction that a compatible family adds to its loss, and ``distill/`` is the base of the distillation recipes.
+``tttd/`` (TTT-Discover) and ``openclawrl/`` (OpenClaw-RL) are built-in algorithms, each with its worker module.
 
 A job's ``objective`` names the ``SlimeAlgorithm`` that trains the job: a built-in name (``BUILTIN_ALGORITHMS``), or
 the ``package.module:Name`` reference of a class, such as a recipe's algorithm (``resolve_objective``). The driver
@@ -23,7 +24,12 @@ from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMIL
 #: The built-in algorithms that a job names, as references. ``slime_dataset`` is the algorithm of the ``slime`` loss
 #: family. The families ``importance_sampling`` and ``slime`` are no job's name.
 BUILTIN_ALGORITHMS: Mapping[str, str] = MappingProxyType(
-    {"sft": BUILTIN_LOSS_FAMILIES["sft"], "slime_dataset": BUILTIN_LOSS_FAMILIES["slime"]}
+    {
+        "sft": BUILTIN_LOSS_FAMILIES["sft"],
+        "slime_dataset": BUILTIN_LOSS_FAMILIES["slime"],
+        "tttd": BUILTIN_LOSS_FAMILIES["tttd"],
+        "openclawrl": BUILTIN_LOSS_FAMILIES["openclawrl"],
+    }
 )
 
 

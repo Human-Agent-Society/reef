@@ -180,6 +180,8 @@ tests/slime_backend/test_checkpoint_storage.py
 tests/slime_backend/test_distill_algorithm.py
 tests/slime_backend/test_distill_parity.py
 tests/slime_backend/test_distill_score_centering.py
+tests/slime_backend/test_openclawrl_algorithm.py
+tests/slime_backend/test_openclawrl_worker.py
 tests/slime_backend/test_score_centering.py
 tests/slime_backend/test_score_centering_parity.py
 tests/slime_backend/test_slime_algorithm_contract.py
@@ -188,6 +190,7 @@ tests/slime_backend/test_slime_job_preparation.py
 tests/slime_backend/test_slime_objectives.py
 tests/slime_backend/test_slime_schedule.py
 tests/slime_backend/test_teacher_engine.py
+tests/slime_backend/test_tttd_algorithm.py
 tests/storage/test_postgres_records.py
 tests/storage/test_sqlite_database.py
 tests/storage/test_scenario_store.py
@@ -199,6 +202,7 @@ tests/tinker_backend/test_tinker_objectives.py
 tests/tinker_backend/test_tinker_schedule.py
 tests/train/test_computed_feedback_pipeline.py
 tests/train/test_distill_stage.py
+tests/train/test_entropic_advantages.py
 tests/train/test_harness_backend.py
 tests/train/test_harness_evolve_stages.py
 tests/train/test_record_stage.py

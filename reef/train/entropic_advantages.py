@@ -1,11 +1,12 @@
-"""Training, in the training service: TTT-Discover's advantages, which each backend's algorithm computes for a job.
+"""Training, in the training service: TTT-Discover's advantages, which each backend's ``tttd`` algorithm computes for
+a job.
 
-``prepare_job`` of the Slime algorithm (``slime/algorithm.py``) and of the Tinker loss (``tinker.py``) both call
-``comparison_set_advantages`` once for each job, with the job's complete data. This module names no training
-backend and imports no torch.
+``prepare_job`` of the Slime algorithm (``reef.train.slime_backend.objectives.tttd``) and of the Tinker algorithm
+(``reef.train.tinker_backend.objectives.tttd``) both call ``comparison_set_advantages`` once for each job, with the
+job's complete data. This module names no training backend and imports no torch.
 
-The advantage of a rollout is relative to the other rollouts of its comparison set, the group that the job-data
-stage made (``jobs.py``):
+The advantage of a rollout is relative to the other rollouts of its comparison set, the group that the recipe's
+jobs class made (``reef.train.types.trajectory_groups``):
 
 1. The weight of a rollout with reward ``r`` is ``exp(beta * r)``: a higher reward weighs more, and a larger
    ``beta`` moves more of the weight to the best rollouts.

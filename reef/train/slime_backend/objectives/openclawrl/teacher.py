@@ -24,7 +24,7 @@ synthetic floor — computed from logits divided by ``rollout_temperature``,
 the same scale ``get_log_probs_and_entropy`` puts ``ell_cur``/``ell_old`` on.
 The packing schedule and the sharded gathers are the Slime backend's
 distillation base (``reef.train.slime_backend.objectives.distill``), shared with the
-distilling recipes.
+distillation algorithms.
 
 The forward itself is slime's own ``forward_only`` (the compute_log_prob
 path, byte-identical model execution). S^q rows reach the callback through a

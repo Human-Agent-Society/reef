@@ -78,8 +78,12 @@ def test_algorithms_consume_json_roundtripped_atif_with_identical_payloads(algor
     loaded = JobData(
         "batch", tuple(replace(item, trajectory=json.loads(json.dumps(item.trajectory))) for item in items)
     )
-    prepared = prepare_slime_job(loaded, SLIME_ALGORITHMS[algorithm], {}, SCHEDULING, step_size=STEP_SIZE)
-    assert prepared == prepare_slime_job(original, SLIME_ALGORITHMS[algorithm], {}, SCHEDULING, step_size=STEP_SIZE)
+    prepared = prepare_slime_job(
+        loaded, SLIME_ALGORITHMS.get(algorithm, algorithm), {}, SCHEDULING, step_size=STEP_SIZE
+    )
+    assert prepared == prepare_slime_job(
+        original, SLIME_ALGORITHMS.get(algorithm, algorithm), {}, SCHEDULING, step_size=STEP_SIZE
+    )
     assert loaded.samples[0].training["artifact_id"] == "weights-1"
 
 
@@ -183,7 +187,7 @@ def test_existing_algorithms_reject_tasks_without_consuming_or_changing_state(al
     batch = JobData("mixed", (replace(captured_trajectory(), group_id="a"), TaskSample(Path("tasks/example"))))
     state = {"steps": 3}
     with pytest.raises(TypeError, match="unsupported sample 1"):
-        prepare_slime_job(batch, SLIME_ALGORITHMS[algorithm], state, SCHEDULING, step_size=STEP_SIZE)
+        prepare_slime_job(batch, SLIME_ALGORITHMS.get(algorithm, algorithm), state, SCHEDULING, step_size=STEP_SIZE)
     assert state == {"steps": 3}
     assert isinstance(batch.samples[1], TaskSample)
 
@@ -209,8 +213,8 @@ def test_groups_preserve_row_and_advantage_order():
     batch = JobData("groups", items)
     assert trajectories(batch) == items
     assert trajectory_groups(batch) == (items[:3], items[3:])
-    from recipes.tttd.advantages import adaptive_entropic_advantages
-    from recipes.tttd.slime.algorithm import TttdAlgorithm
+    from reef.train.entropic_advantages import adaptive_entropic_advantages
+    from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
 
     algorithm = TttdAlgorithm()
     expected = tuple(
@@ -307,7 +311,7 @@ def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job(
 @pytest.mark.parametrize("algorithm", ["sao", "openclawrl"])
 def test_independent_algorithms_ignore_group_metadata(algorithm):
     batch = JobData("grouped", tuple(replace(captured_trajectory(str(index)), group_id="a") for index in range(2)))
-    result = prepare_slime_job(batch, SLIME_ALGORITHMS[algorithm], {}, SCHEDULING, step_size=STEP_SIZE)
+    result = prepare_slime_job(batch, SLIME_ALGORITHMS.get(algorithm, algorithm), {}, SCHEDULING, step_size=STEP_SIZE)
     assert result.payload["rollout_ids"] == [0, 1]
     assert result.payload["producing_artifact_ids"] == ["weights-1", "weights-1"]
 

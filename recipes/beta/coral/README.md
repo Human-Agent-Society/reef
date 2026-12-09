@@ -46,8 +46,9 @@ The served model's weights; the example trains a rank-32 LoRA of Qwen3-8B on Sli
 score of each attempt: a watcher reports each finalized attempt once, with the inference records of its calls.
 
 The scored attempts that start from one parent commit form a group. When `group_size` of them have a score, the group
-trains one step with the `tttd` algorithm (grouped leave-one-out advantages), and later attempts run
-on the new weights. [`samples.py`](samples.py) gives the grouping, and [`recipe.py`](recipe.py) names the training.
+trains one step with the training backend's built-in `tttd` algorithm, TTT-Discover's (grouped leave-one-out
+advantages), and later attempts run on the new weights. [`samples.py`](samples.py) gives the grouping, and
+[`recipe.py`](recipe.py) names the algorithm (`algorithm = "tttd"`).
 
 ## When to use it
 
@@ -90,7 +91,7 @@ No measured results. The tests and the smoke run check the wiring, not learning.
 ```text
 coral/
   __init__.py            exports the adapter and CoralRecipe
-  recipe.py              CoralRecipe: the class of each step; the algorithm is TTT-Discover's
+  recipe.py              CoralRecipe: the class of each step; the algorithm is the built-in tttd
   samples.py             samples service: CoralSamples and CoralGrouping, sibling groups of one parent commit
   jobs.py                samples, the data of a job: CoralJobData, complete sibling groups as one job
   middleware.py          ReefGatewayMiddleware: Reef scenario and tag headers on CORAL's gateway calls, and receipts

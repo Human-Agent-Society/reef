@@ -1,14 +1,15 @@
-"""Training, on Tinker: TTT-Discover's algorithm, with Tinker's built-in importance-sampling loss.
+"""The built-in ``tttd`` algorithm on Tinker: TTT-Discover's algorithm, with Tinker's built-in importance-sampling
+loss.
 
 The training service resolves ``TttdTinkerAlgorithm`` for a job whose ``objective`` is ``tttd``. Once for each job, it
 calls ``prepare_job`` with the job's complete data, which gives each rollout its adaptive-entropic advantage
-(``advantages.py``), as the Slime algorithm does. For each optimizer step, it calls ``inputs`` with the rows of
-the step. Tinker computes the loss on its side: ``importance_sampling`` takes a log-probability and an advantage
-for each token and sums ``-(p / q) * advantage`` over the tokens. So this class only shapes the advantages of
-each token, and adds the KL penalty to the frozen base model to them.
+(``reef.train.entropic_advantages``), as the Slime algorithm does. For each optimizer step, it calls ``inputs`` with
+the rows of the step. Tinker computes the loss on its side: ``importance_sampling`` takes a log-probability and an
+advantage for each token and sums ``-(p / q) * advantage`` over the tokens. So this class only shapes the advantages
+of each token, and adds the KL penalty to the frozen base model to them.
 
-``recipes/tttd/slime/worker.py`` is the same method on Slime, where the recipe computes the loss itself. This
-module imports no Tinker SDK and no torch.
+``reef.train.slime_backend.objectives.tttd`` is the same method on Slime, where the algorithm computes the loss
+itself. This module imports no Tinker SDK and no torch.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from recipes.tttd.advantages import comparison_set_advantages
+from reef.train.entropic_advantages import comparison_set_advantages
 from reef.train.tinker_backend.objectives.base import MatrixInput, TinkerAlgorithm, TokenRow
 from reef.train.tinker_backend.schedule import next_steps
 from reef.train.tinker_backend.signals import TrainingSignal
@@ -28,11 +29,11 @@ class TttdTinkerAlgorithm(TinkerAlgorithm):
     with a centered KL penalty to the frozen base model.
 
     Values: the attributes of ``TinkerAlgorithm``; ``name`` is ``tttd``. A job's ``objective`` parameter selects
-    the class by its reference. ``loss_fn`` is Tinker's ``importance_sampling``. A job
-    trains its data once.
-    Purpose: ``TTTDRecipe.algorithm`` and ``CoralRecipe.algorithm`` name it. The training service calls
-    ``prepare_job`` once for each job and ``inputs`` for each optimizer step. With a ``kl_coef`` above 0, the
-    service also gives the log-probabilities of each row's response tokens under the frozen base model.
+    the class by its built-in name. ``loss_fn`` is Tinker's ``importance_sampling``. A job trains its data once.
+    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``tttd``, the name that ``TTTDRecipe.algorithm`` and
+    ``CoralRecipe.algorithm`` give. The training service calls ``prepare_job`` once for each job and ``inputs``
+    for each optimizer step. With a ``kl_coef`` above 0, the service also gives the log-probabilities of each
+    row's response tokens under the frozen base model.
     """
 
     name = "tttd"

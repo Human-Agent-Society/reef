@@ -12,7 +12,7 @@ tokens of the rollout's response. On each worker, Slime then calls the two funct
   loss on those advantages.
 
 Both follow the reference implementation (``test-time-training/discover@6c40e82``), which trains with Tinker's
-built-in ``importance_sampling`` loss. ``recipes/tttd/tinker.py`` is the same method on Tinker.
+built-in ``importance_sampling`` loss. ``reef.train.tinker_backend.objectives.tttd`` is the same method on Tinker.
 """
 
 from __future__ import annotations
