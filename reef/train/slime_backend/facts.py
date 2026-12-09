@@ -19,6 +19,7 @@ from reef.core.weight_layout import ArtifactFormat
 from reef.storage.data.job_data import JobDataKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
 from reef.train.slime_backend.checkpoints import PUBLISHED_START, published_start
+from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.parameters import slime_parameters_schema
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
@@ -88,7 +89,7 @@ class SlimeFacts(TrainingBackendFacts):
     its own, so a job's weights depend only on its start, data and parameters, and scenarios share the component
     (``shares_scenarios``). The component runs one job at a time (``concurrent_jobs`` is False), so the scenarios
     take turns on the training GPUs. The backend runs the ``SlimeAlgorithm`` classes (``algorithm_backend`` is
-    ``slime``).
+    ``slime``), and its built-in algorithms are the names of Slime's ``BUILTIN_ALGORITHMS``.
 
     Purpose: ``SlimeComponentFactory.facts`` makes one from the deployment's options (``from_arguments``);
     ``SlimeJobs`` makes one from its parsed arguments (``from_parsed``) and answers from it.
@@ -161,6 +162,10 @@ class SlimeFacts(TrainingBackendFacts):
     @property
     def algorithm_backend(self) -> str:
         return SlimeAlgorithm.backend
+
+    @property
+    def builtin_algorithms(self) -> frozenset[str]:
+        return frozenset(BUILTIN_ALGORITHMS)
 
     @property
     def artifact_format(self) -> ArtifactFormat:

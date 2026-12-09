@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
+from reef.control.recipe import RecipeConfigError, load_recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.plugins import PluginConfigError
 from reef.train.harness_backend import HarnessAlgorithm
@@ -60,6 +61,17 @@ def test_a_recipe_class_names_a_built_in_method_by_its_name() -> None:
 
         class EmptyName(HarnessEvolutionRecipe):
             algorithm = " "
+
+
+def test_a_recipe_that_names_no_built_in_method_is_refused_when_it_loads() -> None:
+    class Misspelled(HarnessEvolutionRecipe):
+        algorithm = "gepaa"
+
+    # A scenario loads the recipe when it mounts it, so the mount answers this error.
+    unknown = r"unknown evolution\.method 'gepaa'; use one of: ace, gepa, meta_harness, reasoning_bank, reefine"
+    for recipe_class, method in ((Misspelled, {}), (HarnessEvolutionRecipe, {"method": "gepaa"})):
+        with pytest.raises(RecipeConfigError, match=unknown):
+            load_recipe(recipe_class, {"evolution": {**method, "evaluation": {"policy": "none"}}}, {})
 
 
 def test_the_files_that_the_methods_read_ship_in_the_wheel() -> None:

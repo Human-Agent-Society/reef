@@ -277,7 +277,8 @@ class WeightTrainingRecipe(Recipe):
     its ``prepare_job`` decides whether the job trains, and gives the advantages and the algorithm's state; at each
     optimizer step, the class gives the loss and what the loss needs. None gives a job no default algorithm.
     A job names a built-in algorithm by its name, and a class by the reference of the class for the deployment's
-    backend (``reef.train.objectives.job_objective``); the backend imports that class."""
+    backend (``reef.train.objectives.job_objective``); the backend imports that class. A mount refuses a name that
+    the backend does not have (``TrainingBackendFacts.builtin_algorithms``)."""
 
     evaluation: ClassVar[type[Evaluation]] = AlwaysActivate
     """Evaluation: the class that decides whether a version that training made serves, an ``Evaluation`` class.

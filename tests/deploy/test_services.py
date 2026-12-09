@@ -20,6 +20,7 @@ from tests.support.artifact_versions import ImportingComponent
 from tests.support.harness_jobs import runtime
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
+from tests.support.recipe_files import SDPO_MOUNT
 from tests.support.runtime_stubs import (
     VERSION_FILE,
     DeclaredFacts,
@@ -600,11 +601,21 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
     deployment = weight_settings(tmp_path, training, inference)
     live = assembly.deployment_objects(deployment, {}, runs_training=False)
     try:
-        # A recipe whose algorithm has a Slime class only cannot train on Tinker. TTTD's built-in algorithm can.
+        # A recipe whose algorithm has a Slime class only cannot train on Tinker, nor can a recipe that names an
+        # algorithm that only Slime has. TTTD's built-in algorithm can, and so can a class that a job names.
         recipes = assembly.DeploymentRecipes(deployment, {})
         with pytest.raises(RecipeConfigError, match=r"SlimeOnlyRecipe cannot train on the tinker training backend"):
             check_recipe_objects(recipes.load({"implementation": "tests.support.grouped_pg:SlimeOnlyRecipe"}), live)
+        unknown = (
+            "cannot train on the tinker training backend: unknown tinker objective '{}': the built-in ones are sft"
+        )
+        with pytest.raises(RecipeConfigError, match="OpenClawRLRecipe " + unknown.format("openclawrl")):
+            check_recipe_objects(recipes.load({"implementation": "recipes.openclawrl.recipe:OpenClawRLRecipe"}), live)
+        with pytest.raises(RecipeConfigError, match="WeightTrainingRecipe " + unknown.format("sdpo")):
+            check_recipe_objects(recipes.load(SDPO_MOUNT), live)
         check_recipe_objects(recipes.load({"implementation": "recipes.tttd.recipe:TTTDRecipe"}), live)
+        reference = {"job_parameters": {"objective": "my_methods.losses:MyLoss"}}
+        check_recipe_objects(recipes.load({**SDPO_MOUNT, "config": reference}), live)
         assert built == [] and live.training_component is None
         assert isinstance(live.training_facts, TinkerFacts)
         # Tinker's snapshots hold no weight files, so the engines load what the deployment's weights plugin fetches.

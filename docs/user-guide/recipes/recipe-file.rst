@@ -129,8 +129,9 @@ Reef checks the recipe when a scenario mounts it, not at startup. It answers 400
 - The deployment declares each component that the recipe trains (`The trained component
   <#the-trained-component>`__).
 - The training backend can run the recipe's algorithm: the recipe names a built-in algorithm, or a class for that
-  backend. The training service checks the rest of a Slime algorithm, such as its worker functions, at the first job
-  of the algorithm.
+  backend. A name, in the recipe class or in ``recipe.config.job-parameters.objective``, must be a built-in algorithm
+  of the deployment's backend: on Tinker, ``objective: sdpo`` fails here. The training service checks the rest of a
+  Slime algorithm, such as its worker functions, at the first job of the algorithm.
 
 For a harness recipe, the training service also checks the method, the scorer and the evaluation class of each job
 when control submits it.
