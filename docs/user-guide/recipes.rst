@@ -103,9 +103,10 @@ and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ g
 - A weight recipe names its class, such as ``recipes.tttd.recipe:TTTDRecipe``.
 - A weight method without a recipe class names ``reef.control.recipe:WeightTrainingRecipe``, and its recipe file
   names the report type, the samples and jobs classes and the objective, as `SFT <recipes/sft.rst>`__ does.
-- A harness recipe names its class, such as ``recipes.gepa.recipe:GEPARecipe``, with the method's own settings in
-  ``recipe.config.evolution.method.config``. A method without a recipe class runs with
-  ``reef.control.recipe.harness:HarnessEvolutionRecipe`` and the method in ``recipe.config.evolution.method``.
+- A harness recipe names ``reef.control.recipe.harness:HarnessEvolutionRecipe`` and the method in
+  ``recipe.config.evolution.method``: a built-in method by its name, such as ``gepa``, with the method's own settings
+  in ``recipe.config.evolution.method.config``. A harness recipe whose control is its own names its class, such as
+  ``recipes.beta.reefine.recipe:ReefineRecipe``.
 - A task generator (AutoEnvScaling, continual environments, SPADE) names
   ``reef.control.recipe:WeightTrainingRecipe`` with the generated-task classes
   (`Generated tasks <recipes/generated-tasks.rst>`__), and the generator in

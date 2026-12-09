@@ -286,16 +286,24 @@ This recipe file (``recipe.yaml``) evolves a harness with GEPA. The `recipe file
 .. code:: yaml
 
    recipe:
-     implementation: recipes.gepa.recipe:GEPARecipe
+     implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
      config:
        evolution:
          seed: seed
+         method:
+           module: gepa
+           config: {minibatch_size: 3}
          evaluation:
            tasks: []
            scorer: harness.aime:AIMEAnswerScorer
+           policy: compare
+           statistic: mean
 
 Set a seed directory, a method and one evaluation task source: ``tasks``, ``task-manifest`` with ``tasks-root``,
-or ``imported-tasks``.
+or ``imported-tasks``. ``evolution.method.module`` names a built-in method by its name (``ace``, ``gepa``,
+``meta_harness``, ``reasoning_bank`` or ``reefine``), or any ``HarnessAlgorithm`` by its
+``package.module:ClassName``. The method checks the recipe file when it loads: GEPA, for example, refuses another
+policy than ``compare`` on the ``mean``.
 
 - A relative ``seed`` resolves against the working directory of the Reef process.
 - A seed change applies only to new scenarios.

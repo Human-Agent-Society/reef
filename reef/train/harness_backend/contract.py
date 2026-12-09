@@ -17,12 +17,12 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from reef.core.plugins import ConfiguredPlugin
-from reef.evaluation.harness import RunRecord
+from reef.evaluation.harness import EvaluationSettings, RunRecord
 from reef.execution.sandbox.process import ProgramExecutor
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.gateway import ModelCalls
@@ -202,10 +202,13 @@ class HarnessAlgorithm(ConfiguredPlugin, ABC):
     ``Services.agent`` as ``None``; the harness training component refuses a
     deployment that configures no agent for any other method that
     ``runs_agent``.
-    Purpose: a deployment names the class in ``evolution.method``, the
-    harness training component builds it with ``from_config`` (its ``config``
-    holds the method's own settings, such as a time limit), and the backend
-    calls ``run`` once per job. A method takes what runs, such as a model, the
+    Purpose: a recipe names the class in ``evolution.method``, by its
+    built-in name (``reef.train.harness_backend.methods``) or by its
+    reference. The harness recipe asks :meth:`check_recipe` and
+    :meth:`job_samples` when it loads. The harness training component builds
+    the method with ``from_config`` (its ``config`` holds the method's own
+    settings, such as a time limit), and the backend calls ``run`` once per
+    job. A method takes what runs, such as a model, the
     coding agent or the evaluation, from ``job.services``, never from its
     constructor. A method keeps what it learns across jobs in the workspace's
     ``state/``; the backend commits that directory with the job.
@@ -213,6 +216,28 @@ class HarnessAlgorithm(ConfiguredPlugin, ABC):
 
     runs_agent: ClassVar[bool] = False
     runs_without_agent: ClassVar[bool] = False
+
+    @classmethod
+    def check_recipe(
+        cls, config: Mapping[str, Any], descriptor: AdapterDescriptor, evaluation: EvaluationSettings
+    ) -> None:
+        """Raise ``PluginConfigError`` for a recipe on which this method cannot run, before any job.
+
+        ``config`` is the method's own config (``evolution.method.config``), ``descriptor`` the adapter of the
+        deployment's tree, and ``evaluation`` the recipe's ``evolution.evaluation`` section. The default refuses
+        nothing; a method refuses here what its first job would otherwise fail on, such as a part that the
+        adapter's tree does not have.
+        """
+
+    @classmethod
+    def job_samples(cls, config: Mapping[str, Any]) -> int | None:
+        """The number of reported runs that one job of the method reads, for its ``config``; None (the default)
+        when a job may hold any number.
+
+        A harness recipe whose jobs are trace jobs gives that number to its job stage as ``job_samples`` and
+        ``buffer_size``, so control starts a job when that many runs wait, and the job holds exactly those.
+        """
+        return None
 
     @abstractmethod
     def run(self, job: HarnessJob) -> None:

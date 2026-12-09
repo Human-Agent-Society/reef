@@ -40,7 +40,8 @@ Samples classes, each with its stage:
   a recipe overrides ``make_sample``, and its ``ReportGrouping`` decides which reports train and how they form
   groups.
 * ``InferenceSamples`` (``traces.py``): a ``TrajectorySamples`` whose every call is its own run: each recorded request,
-  as served, into one unscored trace sample, for harness evolution without reports.
+  as served, into one unscored trace sample, for harness evolution without reports. ``FinishedRunSamples``, in the
+  same module, keeps only the calls that end a run with a final reply.
 * ``DistillSamples`` (``distill.py``): one report into one distillation sample, the student's sample plus the
   teacher sequence. ``TeacherRenderer`` renders the teacher's request with the served model's chat template.
 * ``SFTSamples`` (``sft.py``): the samples class of supervised fine-tuning: one report into the recorded request with

@@ -156,7 +156,7 @@ A method that learns from the recorded traffic alone subclasses ``TrajectorySamp
      - A conversation, after it is idle
    * - ``InferenceSamples`` (`traces.py <../../../reef/samples/traces.py>`__)
      - Each call by itself, at once: one unscored trace of each call
-   * - ``RunSamples`` of ReasoningBank (`samples.py <../../../recipes/reasoning_bank/samples.py>`__)
+   * - ``FinishedRunSamples`` (`traces.py <../../../reef/samples/traces.py>`__)
      - Each call by itself; only a call that ends with a final reply trains
 
 A class can also:
@@ -283,8 +283,20 @@ Harness algorithm
 
    class HarnessAlgorithm:                        # reef/train/harness_backend/contract.py
        def run(self, job: HarnessJob) -> None
+       @classmethod
+       def check_recipe(cls, config, descriptor, evaluation) -> None   # optional
+       @classmethod
+       def job_samples(cls, config) -> int | None                     # optional
 
 - ``run`` is called once for each job, in a new workspace.
+- ``check_recipe`` runs when the recipe loads. It gets the method's config, the adapter and the
+  ``evolution.evaluation`` section, and raises ``PluginConfigError`` for a recipe that the method cannot run. The
+  default refuses nothing.
+- ``job_samples`` is the number of runs that one job of the method reads, or None for any number. The harness recipe
+  gives it to a ``TraceJobData`` job stage, and refuses a ``recipe.jobs.job-samples`` of another size.
+- Reef's built-in methods are ``ace``, ``gepa``, ``meta_harness``, ``reasoning_bank`` and ``reefine``
+  (`reef/train/harness_backend/methods/ <../../../reef/train/harness_backend/methods/__init__.py>`__). A recipe names
+  one by its name in ``evolution.method``, and any other method by its ``package.module:ClassName``.
 - Write only files that a part of the adapter takes: ``workspace.host()["parts"]`` lists them.
 - An unchanged tree skips the job. An exception fails the job, and Reef keeps none of its changes.
 - Take the models and the coding agent from ``job.services``. Wrap trace text in ``untrusted_text``. Keep

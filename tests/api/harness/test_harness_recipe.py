@@ -409,7 +409,7 @@ def test_a_deployment_that_names_another_policy_gets_the_built_in_policy_of_that
 
 
 def test_a_recipe_class_with_a_wrong_declaration_is_refused_when_it_is_defined() -> None:
-    with pytest.raises(TypeError, match="algorithm is a HarnessAlgorithm class"):
+    with pytest.raises(TypeError, match="algorithm is a method's name or a HarnessAlgorithm class"):
 
         class WrongAlgorithm(HarnessEvolutionRecipe):
             algorithm = ComparePolicy  # type: ignore[assignment]  # the refused value
