@@ -49,6 +49,10 @@ from reef.samples.trajectories import TrajectorySettings
 from reef.storage.sql.data.store import PostgresDataStoreSettings
 from reef.storage.sql.scenario.postgres import PostgresStorageSettings
 from reef.train.harness_backend.agent.method import AgentMethodSettings
+from reef.train.harness_backend.methods.ace import ACESettings
+from reef.train.harness_backend.methods.gepa import GEPASettings
+from reef.train.harness_backend.methods.meta_harness import MetaHarnessSettings
+from reef.train.harness_backend.methods.reasoning_bank import ReasoningBankSettings
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 from reef.train.jobs.base import JobsSettings
 from reef.train.jobs.grid import SiblingDemonstrationSettings
@@ -291,6 +295,18 @@ RECIPE_FILE_SECTIONS = (
                 "recipe.config.evolution.method.config",
                 AgentMethodSettings,
                 "With ``method.module: reef.train.harness_backend.agent:AgentMethod``.",
+            ),
+            Table("recipe.config.evolution.method.config", ACESettings, "With the built-in ``method.module: ace``."),
+            Table("recipe.config.evolution.method.config", GEPASettings, "With the built-in ``method.module: gepa``."),
+            Table(
+                "recipe.config.evolution.method.config",
+                MetaHarnessSettings,
+                "With the built-in ``method.module: meta_harness``.",
+            ),
+            Table(
+                "recipe.config.evolution.method.config",
+                ReasoningBankSettings,
+                "With the built-in ``method.module: reasoning_bank``.",
             ),
         ),
     ),

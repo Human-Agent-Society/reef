@@ -211,11 +211,12 @@ the number counts the jobs of the scenario. A job that a training request starts
 ``<scenario>:request:<request id>``. The training service and the job's records use this ID.
 
 A recipe that must arrange the samples of a job names a jobs class in the attribute ``jobs``: a subclass of ``Jobs``
-(``from reef.train.jobs import Jobs``). Name the class after the data that it makes, such as GEPA's
-``MinibatchJobData``. Its ``make_job_data(samples, data_id)`` gets the waiting samples, oldest first, and the ID that
+(``from reef.train.jobs import Jobs``). Name the class after the data that it makes, such as TTT-Discover's
+``TTTDJobData``. Its ``make_job_data(samples, data_id)`` gets the waiting samples, oldest first, and the ID that
 control chose. It returns a ``JobData`` with that same ID and the samples in the order to train them. For example,
-TTT-Discover arranges one step as groups of rollouts (`jobs.py <../../recipes/tttd/jobs.py>`__), and GEPA makes each
-job one minibatch (`jobs.py <../../recipes/gepa/jobs.py>`__).
+TTT-Discover arranges one step as groups of rollouts (`jobs.py <../../recipes/tttd/jobs.py>`__). A harness method
+that reads a fixed number of runs in each job, such as GEPA's minibatch, names the number with
+``HarnessAlgorithm.job_samples``, and the harness recipe gives it to its jobs class.
 
 The algorithm
 -------------
@@ -661,7 +662,9 @@ same classes fill the same steps. Two of them work differently:
   one that is not accepted is dropped. The activation rule then decides whether the new version serves.
 
 The base recipe already names a report class and a samples class: each reported run becomes one trace, and one trace
-starts one job. So a harness recipe often writes only its algorithm. `Evolve a harness
+starts one job. So a harness recipe often writes only its algorithm, and a recipe file names it in
+``recipe.config.evolution.method`` with ``reef.control.recipe.harness:HarnessEvolutionRecipe``: a built-in method by
+its name, such as ``gepa``, or your class by its ``package.module:ClassName``. `Evolve a harness
 <../user-guide/evolve-your-harness.rst>`__ writes GEPA in full, and `its memory example
 <../user-guide/evolve-your-harness-memory.rst>`__ writes ReasoningBank. The rules of ``run`` are in `Recipe classes
 <../user-guide/recipes/recipe-classes.rst#harness-algorithm>`__.

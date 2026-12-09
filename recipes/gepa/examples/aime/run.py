@@ -48,16 +48,12 @@ from aiohttp import web
 import harness
 from harness import aime
 from harness.heldout import CheckpointedEvaluator
-from recipes.gepa import GEPA
-from recipes.gepa.algorithm import ARCHIVE_FILE, archive_for_job
-from recipes.gepa.archive import Archive
-from recipes.gepa.components import texts_of
-from recipes.gepa.recipe import GEPARecipe
 from reef.api.app import create_app
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.loading import load_config
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.config import recipe_config_from_file_layout
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import build_recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, harness_models
@@ -76,6 +72,10 @@ from reef.storage.scenario.records import RecordStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.component import HISTORY_DIR, HarnessTrainingComponent
+from reef.train.harness_backend.methods.gepa import GEPA
+from reef.train.harness_backend.methods.gepa.algorithm import ARCHIVE_FILE, archive_for_job
+from reef.train.harness_backend.methods.gepa.archive import Archive
+from reef.train.harness_backend.methods.gepa.components import texts_of
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 from reef.train.harness_backend.state import HarnessState
 
@@ -110,7 +110,7 @@ RESULTS = HERE / "results" / "quickstart-seed-0-2026-09-01" / "manifest.json"
 
 def load_recipe(
     tasks: list[str], *, api_key: str, seed: int = 0, trainset_size: int
-) -> tuple[str, GEPARecipe, LiveObjects]:
+) -> tuple[str, HarnessEvolutionRecipe, LiveObjects]:
     """The name of the recipe recipe.yaml declares, the recipe with the validation split filled in, and the
     live objects that run it: the runtime and the harness training component, from serve.yaml's harness section.
 
@@ -145,10 +145,13 @@ def load_recipe(
     # The deployment's harness section: the recipe checks its seed tree against the adapter.
     sections["harness"] = dict(config["harness"])
     recipe = build_recipe(str(sections["implementation"]), config=sections)
-    if not isinstance(recipe, GEPARecipe):
-        raise SystemExit("recipe.yaml must name the GEPA recipe, recipes.gepa.recipe:GEPARecipe")
+    if not isinstance(recipe, HarnessEvolutionRecipe) or recipe.method_reference().plugin_class is not GEPA:
+        raise SystemExit(
+            "recipe.yaml must name the harness evolution recipe, reef.control.recipe.harness:HarnessEvolutionRecipe, "
+            "with evolution.method gepa"
+        )
     # The deployment's harness section builds the component; the component builds the method and the scorer of
-    # each job from the recipe's job settings. The method is GEPA: the recipe class names it.
+    # each job from the recipe's job settings. The method is GEPA, which the recipe file names.
     deployment = HarnessDeploymentSettings.from_config(config["harness"], setting="harness")
     component = HarnessTrainingComponent.from_settings(
         deployment,
@@ -179,7 +182,7 @@ def harness_component(live: LiveObjects) -> HarnessTrainingComponent:
 
 
 @contextmanager
-def worker_runtime(recipe: GEPARecipe, live: LiveObjects):
+def worker_runtime(recipe: HarnessEvolutionRecipe, live: LiveObjects):
     """Ship only the example's harness package; nodes provide Reef and Pi.
 
     Ray reads RAY_ADDRESS when set; without it, start a local Ray runtime.
@@ -234,7 +237,7 @@ class RunService:
         *,
         scenario: str,
         recipe_name: str,
-        recipe: GEPARecipe,
+        recipe: HarnessEvolutionRecipe,
         live: LiveObjects,
         run_dir: Path,
         upstream_url: str,
@@ -491,7 +494,9 @@ def search(
     print(f"stopped after {budget} rounds without reaching the metric-call budget")
 
 
-def test_passes(service: RunService, recipe: GEPARecipe, client: Any, binary: str, testset: list) -> dict[str, float]:
+def test_passes(
+    service: RunService, recipe: HarnessEvolutionRecipe, client: Any, binary: str, testset: list
+) -> dict[str, float]:
     """The sealed split, once on the seed tree and once on the served one."""
     evaluator = CheckpointedEvaluator(WORK / "heldout", workers=WORKERS)
     tasks = [str(example["input"]) for example in testset]

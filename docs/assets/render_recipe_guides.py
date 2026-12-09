@@ -100,9 +100,9 @@ GEPA_CARDS = [
     (1, 0, 1, "Stores the call", ["nothing to write"]),
     (2, 1, 2, "A scored run", ["the default", "report type"]),
     (3, 2, 3, "One trace", ["`ReportSamples", "the run, its score"]),
-    (2, 3, 4, "One minibatch", ["`jobs.py", "is one job"]),
+    (2, 3, 4, "One minibatch", ["`minibatch_size", "runs, one job"]),
     (4, 4, 5, "Reflects, accepts", ["`GEPA.run", "on the minibatch"]),
-    (5, 5, 6, "Validation pass", ["`evaluation.py", "keeps by mean"]),
+    (5, 5, 6, "Validation pass", ["`compare", "on the mean"]),
     (2, 6, 7, "Commits the tree", ["when it is kept"]),
     (4, 8, 8, "Archive update", ["`archive_for_job", "the Pareto fronts"]),
 ]
@@ -115,11 +115,11 @@ REASONING_BANK_CARDS = [
     (0, 0, None, "Runs a task", ["calls the model", "through Reef"]),
     (0, 7, None, "Pulls the tree", ["opens the skills", "that fit its task"]),
     (1, 0, 1, "Stores each call", ["nothing to write"]),
-    (3, 1, 2, "A finished run", ["`samples.py", "is one sample"]),
+    (3, 1, 2, "A finished run", ["`traces.py", "is one sample"]),
     (2, 2, 3, "One run, one job", ["the default", "job data"]),
     (4, 3, 4, "Labels, extracts", ["`algorithm.py", "judge, extractor"]),
     (4, 4, 5, "Writes the skills", ["`memory.py", "one for each item"]),
-    (5, 5, 6, "Keeps the tree", ["the default policy,", "no task runs"]),
+    (5, 5, 6, "Keeps the tree", ["the none policy,", "no task runs"]),
     (2, 6, 7, "Commits the tree", ["nothing to write"]),
 ]
 REASONING_BANK_ARROWS = [(0, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 1)]
@@ -358,9 +358,9 @@ def example_gepa(theme: str, fonts) -> str:
         "The ideas of GEPA at the steps of the loop, from top to bottom. The agent runs a task with the served "
         "tree, and inference stores the call. The agent reports the run with its score. Control: the report is the "
         "default report type, a scored run. Samples: ReportSamples makes one trace of the run and its score. "
-        "Control: jobs.py makes one job of one minibatch. Training, in job N: GEPA.run reflects on the minibatch "
-        "and accepts a child that beats its parent on the minibatch. Evaluation, in the same job N: evaluation.py "
-        "runs the validation pass and keeps the child by the mean score. Control commits the tree when it is "
+        "Control: minibatch_size runs make one job, one minibatch. Training, in job N: GEPA.run reflects on the "
+        "minibatch and accepts a child that beats its parent on the minibatch. Evaluation, in the same job N: the "
+        "compare policy on the mean runs the validation pass and keeps the child by the mean score. Control commits the tree when it is "
         "kept. The agent pulls the tree, and the steps 1 to 4 make the next minibatch. Training, in job N+1: "
         "archive_for_job updates the archive and its Pareto fronts with the validation scores of job N.",
         "GEPA on Reef",
@@ -375,10 +375,10 @@ def example_reasoning_bank(theme: str, fonts) -> str:
         fonts,
         REASONING_BANK_CARDS,
         "The ideas of ReasoningBank at the steps of the loop, from top to bottom. The agent runs a task and calls "
-        "the model through Reef. Inference stores each call. Samples: samples.py makes one sample of the call that "
+        "the model through Reef. Inference stores each call. Samples: FinishedRunSamples makes one sample of the call that "
         "ends a run: a finished run is one sample, and no client reports. Control: one run is one job, the default job data. Training: algorithm.py "
         "labels the run with the judge and extracts memory items with the extractor, and memory.py writes one "
-        "skill for each item. Evaluation: the default policy keeps the tree, and no task runs. Control commits "
+        "skill for each item. Evaluation: the none policy keeps the tree, and no task runs. Control commits "
         "the tree. The agent pulls the tree, and opens the skills that fit its task.",
         "ReasoningBank on Reef",
         "No client reports, and no step retrieves: the agent opens the skills that fit its task.",

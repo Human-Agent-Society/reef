@@ -87,7 +87,7 @@ def meta_harness_sections(tmp_path: Path, *, adapter: str = "pi", **method: Any)
         "harness": {"adapter": adapter, "binary": str(tmp_path / "fake-pi"), "state_dir": str(tmp_path / "harness")},
         "evolution": {
             "seed": str(seed),
-            "method": {"module": "recipes.meta_harness:MetaHarness", "config": dict(method)},
+            "method": {"module": "meta_harness", "config": dict(method)},
             "evaluation": {
                 "tasks": [TASK],
                 "scorer": "tests.support.harness_methods:MarkerScorer",
