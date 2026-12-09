@@ -97,7 +97,10 @@ These keys are in the recipe file:
 To train on whole conversations,
 `upload ATIF trajectories <../../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__:
 
-- Agent turns train, except turns with ``is_copied_context: true``.
+- Agent turns train, except turns with ``is_copied_context: true`` and turns whose call ended abnormally:
+  ``metrics.extra.finish_reason`` is a truncation (``length``, ``max_tokens``, ``max_output_tokens``,
+  ``model_context_window_exceeded``), ``abort``, ``content_filter``, ``refusal``, ``error``, ``failed`` or
+  ``cancelled``. These turns stay in the conversation as context. A turn without a finish reason trains.
 - Reef refuses images.
 - A trajectory with a segment over ``max_tokens`` does not train. SFT skips untrainable ones with a warning.
 
