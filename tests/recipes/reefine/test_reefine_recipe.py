@@ -10,8 +10,7 @@ import pytest
 from reef_terminus.runner import trial_record
 from tests.support.harness_jobs import configured_component, configured_objects, objects_of
 
-from recipes.beta.reefine import ReefineMethod, ReefineRecipe
-from recipes.beta.reefine.multimodal import MultimodalSettings
+from recipes.beta.reefine import ReefineRecipe
 from recipes.beta.reefine.recipe import SEED_DIRECTORY
 from recipes.beta.reefine.scorer import HEALTH_TASK_DIRECTORY, AnswerScorer
 from reef.control.recipe.errors import RecipeConfigError
@@ -28,6 +27,8 @@ from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.samples.reports import ReportSamples
+from reef.train.harness_backend.methods.reefine import ReefineMethod
+from reef.train.harness_backend.methods.reefine.multimodal import MultimodalSettings
 from reef.train.jobs.traces import TraceJobData
 
 HEALTH = "[health] Run `echo reef-ok` and reply with its output."
@@ -53,14 +54,14 @@ def test_the_recipe_class_names_one_class_for_each_service() -> None:
         ReefineRecipe.algorithm,
         ReefineRecipe.evaluation,
     )
-    assert declared == (ScoredRolloutReport, ReportSamples, TraceJobData, ReefineMethod, FloorPolicy)
+    assert declared == (ScoredRolloutReport, ReportSamples, TraceJobData, "reefine", FloorPolicy)
     # The four classes of a recipe are written in the class itself, also one that keeps the base class's value.
     # The data of a job is the default of the base class, so the recipe does not name it.
     assert {"report", "samples", "algorithm", "evaluation"} <= set(vars(ReefineRecipe))
     assert "jobs" not in vars(ReefineRecipe)
     # The method and the policy come from the attributes; section_defaults holds what no attribute names.
     assert ReefineRecipe.section_defaults["evolution"] == {
-        "method": {"module": "recipes.beta.reefine.algorithm:ReefineMethod"},
+        "method": {"module": "reefine"},
         "evaluation": {"policy": "floor", "scorer": "recipes.beta.reefine.scorer:AnswerScorer"},
         "seed": str(SEED_DIRECTORY),
     }
@@ -80,7 +81,7 @@ def test_the_recipe_class_names_one_class_for_each_service() -> None:
     other = evolution(method="tests.support.harness_jobs:IdleMethod")
     with pytest.raises(RecipeConfigError, match="ReefineRecipe runs the method ReefineMethod"):
         load_recipe(ReefineRecipe, {"evolution": other}, {})
-    named = evolution(method={"module": "recipes.beta.reefine:ReefineMethod"})
+    named = evolution(method={"module": "reef.train.harness_backend.methods.reefine:ReefineMethod"})
     assert isinstance(load_recipe(ReefineRecipe, {"evolution": named}, {}), ReefineRecipe)
 
 
@@ -228,7 +229,7 @@ def test_each_scenarios_backend_binds_the_agent_and_the_method_holds_its_own_con
     assert isinstance(built, ReefineRecipe)
     # The deployment's method config goes over the recipe's default method.
     assert built.evolution.method == {
-        "module": "recipes.beta.reefine.algorithm:ReefineMethod",
+        "module": "reefine",
         "config": method_config,
     }
     component = configured_component(

@@ -1,15 +1,15 @@
 # The recipe the AIME driver boots with serve.yaml beside this file: run.py
 # loads both files, as reef serve and reef scenario mount would.
 #
-# The GEPA recipe names the class of each part of a GEPA iteration: one job is
-# one minibatch, the method is GEPA (the archive, Pareto parent sampling, and
-# the reflective proposal), and the evaluation is GEPA's validation pass, which
-# keeps a candidate by a strict improvement of its mean score. This file gives
-# only what the example chooses.
+# The harness evolution recipe runs Reef's built-in method gepa (the archive,
+# Pareto parent sampling, and the reflective proposal). One job is one
+# minibatch: the method's minibatch_size sets the job size. The evaluation is
+# GEPA's validation pass, the compare policy on the mean, which keeps a
+# candidate by a strict improvement of its mean score.
 # The model that the scenario serves and its runs call.
 model: ${REEF_MODEL}
 recipe:
-  implementation: recipes.gepa.recipe:GEPARecipe
+  implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
 
   config:
     evolution:
@@ -20,6 +20,7 @@ recipe:
       # request envelope and never change. run.py resolves the path.
       seed: seed
       method:
+        module: gepa
         config:
           # The archive is the method's state/archive.json, which Reef commits
           # with each step: the candidates, their validation vectors and the
@@ -48,6 +49,8 @@ recipe:
         # package. run.py binds this scorer and the feedback hook to a
         # serializable answer and context snapshot after it builds the recipe.
         scorer: harness.aime:AIMEAnswerScorer
-        # The recipe's policy is GEPA's rule: publish a candidate whose validation
-        # mean is strictly above the served tree's. The served tree's scores come
-        # from the score cache.
+        # GEPA's rule, which the method requires: publish a candidate whose
+        # validation mean is strictly above the served tree's. The served tree's
+        # scores come from the score cache.
+        policy: compare
+        statistic: mean

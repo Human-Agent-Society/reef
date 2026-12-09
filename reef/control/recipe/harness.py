@@ -10,25 +10,31 @@ trainer submits each job to the component with the recipe's method, evaluation
 and limits in the job's parameters (``HarnessJobSettings``), and the component
 builds the method, the scorer and the selection policy of each job.
 
-A method's recipe is a subclass that names one class for each service::
+A recipe file uses this class and names the method in ``evolution.method``: a built-in method by its name
+(``reef.train.harness_backend.methods.BUILTIN_METHODS``, such as ``gepa``), or any
+``reef.train.harness_backend.HarnessAlgorithm`` by its reference::
+
+    evolution:
+      seed: seed/
+      method:
+        module: gepa                      # or methods.add_tool:AddTool
+        config: {minibatch_size: 3}
+      evaluation:
+        tasks: [...]
+        scorer: methods.scoring:ExactAnswer
+        policy: compare
+
+A recipe whose control is its own is a subclass that names one class for each service::
 
     class MyRecipe(HarnessEvolutionRecipe):
         report = ScoredRolloutReport     # control: what a report holds
         samples = ReportSamples          # samples: what a reported run becomes
         jobs = TraceJobData              # control: the runs of one step
-        algorithm = MyMethod             # training: the HarnessAlgorithm that makes the step's tree
+        algorithm = "gepa"               # training: the method's built-in name, or its HarnessAlgorithm class
         evaluation = ComparePolicy       # evaluation: the Evaluation that says whether the step's tree is kept
 
-The first three have these defaults. A recipe config may also use the base class and name the
-``reef.train.harness_backend.HarnessAlgorithm`` in ``evolution.method``::
-
-    evolution:
-      seed: seed/
-      method: methods.add_tool:AddTool
-      evaluation:
-        tasks: [...]
-        scorer: methods.scoring:ExactAnswer
-        policy: compare
+The first three have these defaults. The method takes part in the recipe's checks: the recipe asks its
+``check_recipe`` when it loads, and gives the job stage the method's ``job_samples``.
 """
 
 from __future__ import annotations
@@ -61,6 +67,7 @@ from reef.harness.tree import HarnessTree, validate_tree
 from reef.samples.base import Samples
 from reef.samples.reports import ReportSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm
+from reef.train.harness_backend.methods import method_reference
 from reef.train.harness_backend.settings import (
     EvolutionSettings,
     HarnessDeploymentSettings,
@@ -68,7 +75,7 @@ from reef.train.harness_backend.settings import (
     configured_tasks,
 )
 from reef.train.jobs.base import Jobs
-from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
+from reef.train.jobs.traces import TraceJobData, TraceJobDataSettings, TrainTaskJobData
 from reef.train.objectives import class_reference
 
 
@@ -117,11 +124,13 @@ class HarnessEvolutionRecipe(Recipe):
     Values: ``evolution`` and ``evaluation_settings`` are the parsed sections ``evolution`` and
     ``evolution.evaluation``, which the loader reads (``section_field``); the loader reads ``seed`` and ``adapter``
     with their readers (``reader_field``).
-    ``evolution.method`` names the ``HarnessAlgorithm``, and ``evaluation_settings.scorer`` and
-    ``evaluation_settings.collector`` the scorer and the collector. A subclass that names :attr:`algorithm` has that
-    class as its ``evolution.method``, and ``__post_init__`` refuses a config that names another method. A subclass
-    that names :attr:`evaluation` has the policy name of that class (``policy_name_of``) as the default of
-    ``evolution.evaluation.policy``; a config may name another policy. ``seed`` is the first tree of a new scenario.
+    ``evolution.method`` names the ``HarnessAlgorithm``, by its built-in name or its reference
+    (``method_reference``), and ``evaluation_settings.scorer`` and ``evaluation_settings.collector`` the scorer and
+    the collector. The method accepts the recipe (``HarnessAlgorithm.check_recipe``). A subclass that names
+    :attr:`algorithm` has that method as its ``evolution.method``, and ``__post_init__`` refuses a config that
+    names another method. A subclass that names :attr:`evaluation` has the policy name of that class
+    (``policy_name_of``) as the default of ``evolution.evaluation.policy``; a config may name another policy.
+    ``seed`` is the first tree of a new scenario.
     ``adapter`` is the deployment's ``harness.adapter``: the adapter whose tree every scenario of the deployment
     evolves, which the seed tree and the activation rule must fit. The recipe builds no method, scorer, executor
     or agent: the harness training component builds them for each job from ``job_settings``, which the trainer
@@ -150,10 +159,10 @@ class HarnessEvolutionRecipe(Recipe):
     # control: the data of one job is the runs of one step of the method.
     jobs: ClassVar[type[Jobs]] = TraceJobData
 
-    algorithm: ClassVar[type[HarnessAlgorithm] | None] = None
-    """Training: the ``HarnessAlgorithm`` whose ``run`` makes the tree of each step. None leaves the method to the
-    config's ``evolution.method``. The class is the default of ``evolution.method``; a config gives the method's
-    own settings in ``evolution.method.config``."""
+    algorithm: ClassVar[str | type[HarnessAlgorithm] | None] = None
+    """Training: the method whose ``run`` makes the tree of each step: a built-in method's name, such as ``gepa``,
+    or a ``HarnessAlgorithm`` class. None leaves the method to the config's ``evolution.method``. The method is the
+    default of ``evolution.method``; a config gives the method's own settings in ``evolution.method.config``."""
 
     evaluation: ClassVar[type[Evaluation] | None] = None
     """Evaluation, a step of each job in the training service, after the method: the ``Evaluation`` class that
@@ -176,9 +185,15 @@ class HarnessEvolutionRecipe(Recipe):
         # ``section_defaults``.
         evolution: dict[str, Any] = {}
         algorithm, evaluation = cls.algorithm, cls.evaluation
-        if algorithm is not None:
+        if isinstance(algorithm, str):
+            if not algorithm.strip():
+                raise TypeError(f"{cls.__name__}.algorithm is a method's name or a HarnessAlgorithm class, not ''")
+            evolution["method"] = {"module": algorithm}
+        elif algorithm is not None:
             if not (isinstance(algorithm, type) and issubclass(algorithm, HarnessAlgorithm)):
-                raise TypeError(f"{cls.__name__}.algorithm is a HarnessAlgorithm class, not {algorithm!r}")
+                raise TypeError(
+                    f"{cls.__name__}.algorithm is a method's name or a HarnessAlgorithm class, not {algorithm!r}"
+                )
             evolution["method"] = {"module": class_reference(algorithm)}
         if evaluation is not None:
             if not (isinstance(evaluation, type) and issubclass(evaluation, Evaluation)):
@@ -190,11 +205,14 @@ class HarnessEvolutionRecipe(Recipe):
     def __post_init__(self) -> None:
         super().__post_init__()
         self.check_method()
-        if self.evolution.method is None:
-            raise RecipeConfigError("evolution.method must name the HarnessAlgorithm that evolves the tree")
+        method = self.method_reference()
         try:
             descriptor = get_adapter(self.adapter)
         except DescriptorError as exc:
+            raise RecipeConfigError(str(exc)) from exc
+        try:
+            HarnessAlgorithm.referenced_class(method).check_recipe(method.config, descriptor, self.evaluation_settings)
+        except (PluginConfigError, ValueError) as exc:
             raise RecipeConfigError(str(exc)) from exc
         # The activation section's review_kinds name parts of this tree; a name the tree lacks is refused here.
         self.activation_rule()
@@ -220,20 +238,32 @@ class HarnessEvolutionRecipe(Recipe):
         # A task manifest is read now, so a deployment with an unreadable one refuses to start.
         self.configured_tasks()
 
+    def method_reference(self) -> PluginReference:
+        """The method class that ``evolution.method`` names, with its config (``method_reference``).
+        ``RecipeConfigError``: the section names no method, or a name or a reference that resolves to none."""
+        if self.evolution.method is None:
+            raise RecipeConfigError("evolution.method must name the HarnessAlgorithm that evolves the tree")
+        try:
+            return method_reference(self.evolution.method, setting="evolution.method")
+        except PluginConfigError as exc:
+            raise RecipeConfigError(str(exc)) from exc
+
     def check_method(self) -> None:
         """Raise ``RecipeConfigError`` when the config names another method than :attr:`algorithm`."""
         algorithm = type(self).algorithm
         if algorithm is None:
             return
-        try:
-            method_class = HarnessAlgorithm.referenced_class(
-                HarnessAlgorithm.reference(self.evolution.method, setting="evolution.method")
-            )
-        except PluginConfigError as exc:
-            raise RecipeConfigError(str(exc)) from exc
-        if method_class is not algorithm:
+        method_class = self.method_reference().plugin_class
+        if isinstance(algorithm, str):
+            try:
+                algorithm_class = method_reference(algorithm, setting=f"{type(self).__name__}.algorithm").plugin_class
+            except PluginConfigError as exc:
+                raise RecipeConfigError(str(exc)) from exc
+        else:
+            algorithm_class = algorithm
+        if method_class is not algorithm_class:
             raise RecipeConfigError(
-                f"{type(self).__name__} runs the method {algorithm.__name__}: evolution.method names "
+                f"{type(self).__name__} runs the method {algorithm_class.__name__}: evolution.method names "
                 f"{method_class.__name__}. Remove its module, or use the recipe of that method"
             )
 
@@ -282,13 +312,46 @@ class HarnessEvolutionRecipe(Recipe):
             raise RecipeConfigError(str(exc)) from exc
 
     def stages(self) -> PipelineSettings:
-        """The pipeline's stages, whose harness stage names the eval split in each job when the jobs evaluate on the
-        imported tasks (``evolution.evaluation.imported_tasks``)."""
+        """The pipeline's stages. A trace job stage (``TraceJobData``) also gets two settings:
+
+        - ``evaluation_split``, when the jobs evaluate on the imported tasks (``evolution.evaluation.imported_tasks``):
+          each job names the eval split;
+        - the method's ``job_samples`` (``HarnessAlgorithm.job_samples``), when it has one, as the stage's
+          ``job_samples``: one job holds exactly that many runs, and the recipe file sets the number once, in the
+          method's config.
+
+        ``RecipeConfigError``: the method has a ``job_samples``, and ``recipe.jobs`` sets another ``job-samples`` or a
+        ``buffer-size`` other than it; or ``evolution.method`` names no method.
+        """
         stages = super().stages()
         jobs = stages.jobs
-        if not self.evaluation_settings.imported_tasks or not issubclass(jobs.plugin_class, TraceJobData):
+        stage_class = jobs.plugin_class
+        if not issubclass(stage_class, TraceJobData):
             return stages
-        config = {**jobs.config, "evaluation_split": True}
+        config = dict(jobs.config)
+        if self.evaluation_settings.imported_tasks:
+            config["evaluation_split"] = True
+        method = self.method_reference()
+        method_class = HarnessAlgorithm.referenced_class(method)
+        try:
+            job_samples = method_class.job_samples(method.config)
+            configured = None if job_samples is None else TraceJobDataSettings.parse(config, plugin_class=stage_class)
+        except (PluginConfigError, ValueError) as exc:
+            raise RecipeConfigError(str(exc)) from exc
+        if configured is not None:
+            for key, value in (("job-samples", configured.job_samples), ("buffer-size", configured.buffer_size)):
+                if value is not None and value != job_samples:
+                    raise RecipeConfigError(
+                        f"recipe.jobs.{key} is {value}, and one job of {method_class.__name__} holds {job_samples} "
+                        f"runs, which its config sets: remove recipe.jobs.{key}"
+                    )
+            # The stage's config takes the hyphen and the field spelling of a key; the size goes in once.
+            config = {
+                key: value
+                for key, value in config.items()
+                if key.replace("-", "_") not in ("job_samples", "buffer_size")
+            }
+            config["job_samples"] = job_samples
         return replace(stages, jobs=replace(jobs, config=config))
 
     def activation_rule(self, reference: PluginReference | None = None) -> ActivationRule:

@@ -5,11 +5,12 @@ Each request becomes a new harness tree with a design and a review that a person
 tree that changes an extension.
 
 The recipe is beta: it stays in `recipes/beta/` until it has complete, reproducible results ([RFC
-#938](https://github.com/Human-Agent-Society/reef/issues/938)).
+#938](https://github.com/Human-Agent-Society/reef/issues/938)). The method is Reef's built-in harness method
+`reefine`; this directory holds the recipe, which is Reefine's control, and the example.
 
 - **You will:** send a request over HTTP, read its result on the request's page, and serve the new tree.
 - **You need:**
-  - a Reef checkout, with `PYTHONPATH` set to it: the recipe is not in the `reef-infra` wheel;
+  - a Reef checkout, with `PYTHONPATH` set to it: the recipe is not in the `reef-infra` wheel, the method is;
   - Node.js, npm, `rg` and `fd` for pi. Reef installs its pinned pi at startup when `harness.binary` is unset;
   - a model endpoint with tool calls: Chat Completions, Responses or Anthropic. No GPU;
   - to isolate the agent: `bwrap` and `pasta` (the `passt` package) for a non-root service with user namespaces, or
@@ -56,8 +57,8 @@ The harness: skills, rules, agent commands and, on pi, extensions. Each request 
 The evaluation runs a health task: it checks that the tree still works, not that the change does what was asked. The
 job page shows the design and the review.
 
-[`recipe.py`](recipe.py) names the class of each Reef service, and [`algorithm.py`](algorithm.py),
-[`agent.py`](agent.py) and [`answer.py`](answer.py) describe the job.
+[`recipe.py`](recipe.py) names the class of each Reef service, and [`algorithm.py`](../../../reef/train/harness_backend/methods/reefine/algorithm.py),
+[`agent.py`](../../../reef/train/harness_backend/methods/reefine/agent.py) and [`answer.py`](../../../reef/train/harness_backend/methods/reefine/answer.py) describe the job.
 
 ## When to use it
 
@@ -77,12 +78,12 @@ Recipe file ([`configs/recipe.yaml`](examples/configs/recipe.yaml),
 [mounted on a scenario](../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.implementation`: `recipes.beta.reefine.recipe:ReefineRecipe`, whose classes and defaults are in
-  [`recipe.py`](recipe.py). `reef.control.recipe.harness:HarnessEvolutionRecipe` with
-  `evolution.method: recipes.beta.reefine:ReefineMethod` runs the method without them.
+  [`recipe.py`](recipe.py). `reef.control.recipe.harness:HarnessEvolutionRecipe` with `evolution.method: reefine`
+  runs the method without them.
 - `recipe.config.training-mode`: `manual` (the default) runs one job per request. `auto` also runs one job per
   report, which learns one skill from it. The method reads every report as a failure, so report failures only.
 - `recipe.config.evolution.method.config`: `trial_timeout_s` (300 s) and `multimodal` (`preset`, `url`, `api_key` or
-  `api_key_env`; see [`multimodal.py`](multimodal.py)).
+  `api_key_env`; see [`multimodal.py`](../../../reef/train/harness_backend/methods/reefine/multimodal.py)).
 - `recipe.config.evolution.evaluation`: `tasks` is required, and the example names the health task. The `floor`
   policy and the health task's scorer are the defaults. Set your own `tasks`, a `scorer` and `policy: compare` to
   require a better score on your own tasks.
@@ -95,7 +96,8 @@ Deployment file ([`configs/serve.yaml`](examples/configs/serve.yaml),
 
 - `harness.adapter`: `pi` in the example. Serve `claude` with `--inference.upstream-api anthropic` and `codex` with
   `responses`. `terminus` needs `pip install -e recipes/meta_harness/examples/terminal_bench`.
-  [`harness_facts/`](harness_facts/) holds what the prompts say about each adapter other than pi.
+  [`harness_facts/`](../../../reef/train/harness_backend/methods/reefine/harness_facts/) holds what the prompts say
+  about each adapter other than pi.
 - `harness.agent`: the `timeout_s` (1800 s) of the agent, as
   [`agent_settings`](../../../reef/train/harness_backend/agent/settings.py) reads it. `null` answers in text, as
   [`configs/serve-demo.yaml`](examples/configs/serve-demo.yaml) does.
@@ -114,9 +116,20 @@ No measured results. The example's [historical runs](examples/README.md#historic
 
 ```text
 beta/reefine/
-  __init__.py          exports ReefineRecipe, ReefineMethod and AnswerScorer
+  __init__.py          exports ReefineRecipe and AnswerScorer
   recipe.py            ReefineRecipe: the class of each Reef service, and the defaults of the evolution section
-  algorithm.py         training: ReefineMethod answers a request, or learns one skill from the job's traces
+  scorer.py            evaluation: AnswerScorer, the health task's scorer
+  seed/                the first tree of a new scenario: one starter skill
+  health/              the health task as a Harbor task directory, for terminus
+  examples/            the example: configs, scripted demos, run.sh and run.py
+```
+
+The method is in [`reef/train/harness_backend/methods/reefine/`](../../../reef/train/harness_backend/methods/reefine/):
+
+```text
+reefine/
+  __init__.py          exports ReefineMethod
+  algorithm.py         ReefineMethod answers a request, or learns one skill from the job's traces
   answer.py            the text answer: the design, the files, the review and the retries
   prompts/             the text answer's and the agent's prompt templates, and their words per harness
   agent.py             the agent answer: pi edits, checks and tries the job's tree
@@ -128,10 +141,8 @@ beta/reefine/
   pi_extension_api.md  the summary of pi's extension API that the agent reads
   harness_facts/       the facts of each adapter other than pi (<adapter>.yaml)
   multimodal.py        the image, speech, embedding and decision gateway settings
-  scorer.py            evaluation: AnswerScorer, the health task's scorer
-  seed/                the first tree of a new scenario: one starter skill
-  health/              the health task as a Harbor task directory, for terminus
-  examples/            the example: configs, scripted demos, run.sh and run.py
 ```
 
-The tests are in [`tests/recipes/reefine/`](../../../tests/recipes/reefine/).
+The method's tests are in
+[`tests/train/harness_backend/methods/reefine/`](../../../tests/train/harness_backend/methods/reefine/), and the
+recipe's and the example's in [`tests/recipes/reefine/`](../../../tests/recipes/reefine/).

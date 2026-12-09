@@ -24,16 +24,18 @@ section. It also names the harness:
      adapter: pi
      state_dir: .reef/reasoning-bank/harness
 
-The recipe file, `recipe.yaml <../../recipes/reasoning_bank/examples/recipe.yaml>`__, selects the recipe and sets the
-options of the method:
+The recipe file, `recipe.yaml <../../recipes/reasoning_bank/examples/recipe.yaml>`__, selects Reef's harness recipe
+with the built-in method ``reasoning_bank``, sets the options of the method, and names the samples class:
 
 .. code:: yaml
 
    recipe:
-     implementation: recipes.reasoning_bank.recipe:ReasoningBankRecipe
+     # The harness evolution recipe runs Reef's built-in method reasoning_bank.
+     implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
      config:
        evolution:
          method:
+           module: reasoning_bank
            config:
              # The served model judges and extracts, as in the paper. To use another model, declare it under
              # harness.models of serve.yaml (url, model, api_key_env) and give its name here.
@@ -41,6 +43,16 @@ options of the method:
              extract_model: served
              max_items_per_trace: 3
              max_items: 50
+         # Every tree that passes validation is kept, and no task runs: the paper adds new items to the memory
+         # without a check of an item before it is kept.
+         evaluation:
+           policy: none
+
+   # Each model call that ends a run with a final reply becomes one unscored trace sample, and a call in the middle of
+   # a run becomes none. Each sample starts one job, so one finished run makes one step.
+   pipeline:
+     samples:
+       module: reef.samples.traces:FinishedRunSamples
 
 .. container:: steps
 
@@ -85,15 +97,15 @@ How it works
 ------------
 
 .. figure:: ../assets/example-reasoning-bank-light.svg
-   :alt: The ideas of ReasoningBank at the steps of the loop. The agent runs a task and calls the model through Reef. Inference stores each call. Samples: samples.py makes one sample of a finished run; no client reports. Control: one run is one job, the default job data. Training: algorithm.py labels the run with the judge and extracts memory items with the extractor, and memory.py writes one skill for each item. Evaluation: the default policy keeps the tree, and no task runs. Control commits the tree. The agent pulls the tree, and opens the skills that fit its task.
+   :alt: The ideas of ReasoningBank at the steps of the loop. The agent runs a task and calls the model through Reef. Inference stores each call. Samples: FinishedRunSamples makes one sample of a finished run; no client reports. Control: one run is one job, the default job data. Training: algorithm.py labels the run with the judge and extracts memory items with the extractor, and memory.py writes one skill for each item. Evaluation: the none policy keeps the tree, and no task runs. Control commits the tree. The agent pulls the tree, and opens the skills that fit its task.
 
-The recipe (`recipe.py <../../recipes/reasoning_bank/recipe.py>`__) is four classes.
+The recipe is four classes, which the recipe file names or keeps as the harness recipe's defaults.
 `Write a recipe <../developer-guide/write-a-recipe.rst>`__ defines each class.
 
 .. list-table::
    :header-rows: 1
 
-   * - Attribute
+   * - Part
      - ReasoningBank's class
      - Written by
      - What it does in ReasoningBank
@@ -102,8 +114,8 @@ The recipe (`recipe.py <../../recipes/reasoning_bank/recipe.py>`__) is four clas
      - Reef
      - It parses a report that holds a score. The example sends no report.
    * - ``samples``
-     - ``RunSamples``
-     - ReasoningBank
+     - ``FinishedRunSamples``
+     - Reef
      - It makes one sample of each finished run. Each sample starts one job, so one run is one job.
    * - ``algorithm``
      - ``ReasoningBank``
@@ -114,29 +126,9 @@ The recipe (`recipe.py <../../recipes/reasoning_bank/recipe.py>`__) is four clas
      - Reef
      - It keeps every tree that passed validation. No task runs.
 
-The recipe class names the four classes. In its comments, a step is one job:
-
-.. code:: python
-
-   # control: what a report holds. The method needs no report: it learns from the recorded model calls. When
-   # the clients report a score for each run, the recipe file names reef.samples.reports:ReportSamples in
-   # pipeline.samples; a report then holds the score of the run that its references name.
-   report = ScoredRolloutReport
-   # samples: what the traffic becomes. RunSamples.make_samples makes one unscored trace sample of each model
-   # call that ends a run, and none of a call in the middle of a run. It gives the run no label: see algorithm.
-   # Each sample starts one job, so one finished run makes one step: the paper extracts the memory items when a
-   # task is completed. recipe.jobs.job-samples sets more runs.
-   samples = RunSamples
-   # training: ReasoningBank.run makes the step's tree. It labels each run a success or a failure (by its score,
-   # else by a judge model), extracts memory items from the run, screens them, consolidates the bank, and writes
-   # each item of the bank as one skill.
-   algorithm = ReasoningBank
-   # evaluation: every tree that passes validation is kept, and no task runs. The paper adds new items to the
-   # memory with "a simple addition operation", without a check of an item before it is kept.
-   evaluation = NoEvaluationPolicy
-
-The class subclasses ``HarnessEvolutionRecipe``: the algorithm edits the tree, and the evaluation decides whether
-the job keeps it
+The recipe file names the method (``evolution.method.module``), the samples class (``pipeline.samples.module``) and
+the policy (``evolution.evaluation.policy: none``). The report class is the default of the harness recipe,
+``HarnessEvolutionRecipe``: the algorithm edits the tree, and the evaluation decides whether the job keeps it
 (`A recipe that evolves a harness <../developer-guide/write-a-recipe.rst#a-recipe-that-evolves-a-harness>`__).
 
 1. Report: no report is needed
@@ -151,7 +143,7 @@ clients that report a score for each run (`Configuration <../../recipes/reasonin
 2. Samples: one run, one sample
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**Class:** ``RunSamples`` (`samples.py <../../recipes/reasoning_bank/samples.py>`__), written by ReasoningBank.
+**Class:** ``FinishedRunSamples`` (`traces.py <../../reef/samples/traces.py>`__), from Reef.
 **Implements:** ``trajectory_sample(record_set)``
 (`definition <recipes/recipe-classes.rst#samples-without-a-report>`__).
 
@@ -176,8 +168,8 @@ as in the paper. To learn from more runs in one job, set ``recipe.jobs.job-sampl
 3. The algorithm (training): runs become memory items
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**Class:** ``ReasoningBank`` (`algorithm.py <../../recipes/reasoning_bank/algorithm.py>`__), written by
-ReasoningBank. **Implements:** ``run(job)``
+**Class:** ``ReasoningBank`` (`algorithm.py <../../reef/train/harness_backend/methods/reasoning_bank/algorithm.py>`__), Reef's built-in
+``reasoning_bank``. **Implements:** ``run(job)``
 (`definition <../developer-guide/write-a-recipe.rst#a-recipe-that-evolves-a-harness>`__).
 
 A job turns its runs into memory items, each with a title, a description and a content. The memory is in two
@@ -211,9 +203,9 @@ places, which change together:
        learned.extend(item.slug for item in safe)
 
 - **Label.** A run with a score of at least ``success_score`` is a success. The judge model labels a run without
-  a score, from the run alone (`judge.md <../../recipes/reasoning_bank/prompts/judge.md>`__).
+  a score, from the run alone (`judge.md <../../reef/train/harness_backend/methods/reasoning_bank/prompts/judge.md>`__).
 - **Extract.** The extractor writes strategies from a success and lessons from a failure
-  (`extract.md <../../recipes/reasoning_bank/prompts/extract.md>`__). It sees the bank's titles, and can reuse one
+  (`extract.md <../../reef/train/harness_backend/methods/reasoning_bank/prompts/extract.md>`__). It sees the bank's titles, and can reuse one
   to replace that item.
 - **Screen.** The tree serves every session, so the bank refuses an item with a credential or an instruction
   override.
@@ -239,7 +231,7 @@ The ``skills/rb-*`` skills become exactly the items of the bank; every other fil
 that passes ``services.check`` is written, with its bank, so the next job starts from a bank that can serve.
 
 Each skill file is a header with the name and the description, then the title and the content
-(`memory.py <../../recipes/reasoning_bank/memory.py>`__):
+(`memory.py <../../reef/train/harness_backend/methods/reasoning_bank/memory.py>`__):
 
 .. code:: python
 
@@ -258,7 +250,8 @@ Each skill file is a header with the name and the description, then the title an
 **Implements:** ``accepts(scores)``, with no sides
 (`definition <../developer-guide/write-a-recipe.rst#the-evaluation>`__).
 
-As the paper adds items with "a simple addition operation", the recipe keeps every tree that passed validation.
+As the paper adds items with "a simple addition operation", the recipe file keeps every tree that passed
+validation.
 No task runs, so the recipe file needs no evaluation tasks and no scorer. The tree becomes a new version. With the
 default activation rule it serves, and a connected client installs it at the start of its next session.
 
@@ -276,7 +269,7 @@ The tests run in memory, with canned replies for the judge and the extractor:
 
 .. code:: bash
 
-   python -m pytest tests/recipes/reasoning_bank -q
+   python -m pytest tests/recipes/reasoning_bank tests/train/harness_backend/methods/reasoning_bank -q
 
 `test_reasoning_bank_recipe.py <../../tests/recipes/reasoning_bank/test_reasoning_bank_recipe.py>`__ sends the
 two model calls of one run through every service. They give one job, one call to each model, and one new skill
@@ -293,8 +286,8 @@ in a kept tree:
    assert (step.metrics["selected"], step.metrics["selection"]["policy"]) == (True, "none")
    assert step.metrics["evaluation_task_count"] == 0
 
-`test_reasoning_bank.py <../../tests/recipes/reasoning_bank/test_reasoning_bank.py>`__ tests each step of ``run``
-alone.
+`test_reasoning_bank.py <../../tests/train/harness_backend/methods/reasoning_bank/test_reasoning_bank.py>`__ tests each
+step of ``run`` alone.
 
 Limits
 ------

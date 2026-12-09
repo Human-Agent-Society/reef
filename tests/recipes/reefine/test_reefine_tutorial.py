@@ -20,8 +20,7 @@ from tests.support.config_helpers import load_harness_deployment as load_config
 from tests.support.harness_jobs import configured_component, objects_of
 
 from recipes.beta import reefine
-from recipes.beta.reefine import AnswerScorer, ReefineMethod, ReefineRecipe
-from recipes.beta.reefine import answer as reefine_answer
+from recipes.beta.reefine import AnswerScorer, ReefineRecipe
 from recipes.beta.reefine.recipe import SEED_DIRECTORY
 from recipes.beta.reefine.scorer import grade_text
 from reef.config.parsing import service_config_from_mapping
@@ -30,6 +29,8 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.evaluation.activation import AlwaysActivate
 from reef.harness.tree import HarnessTree
 from reef.harness.tree.checks import directive_shaped, secret_shaped
+from reef.train.harness_backend.methods.reefine import ReefineMethod
+from reef.train.harness_backend.methods.reefine import answer as reefine_answer
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TUTORIAL = REPO_ROOT / "recipes" / "beta" / "reefine" / "examples"

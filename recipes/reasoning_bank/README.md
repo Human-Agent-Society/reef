@@ -2,12 +2,14 @@
 
 ReasoningBank builds a memory of strategies and lessons that the agent distills from its own runs, without ground
 truth. Each memory item is an Agent Skill, and the agent opens the skills whose description fits its task. The recipe
-follows [ReasoningBank](https://arxiv.org/abs/2509.25140) (Ouyang et al.).
+follows [ReasoningBank](https://arxiv.org/abs/2509.25140) (Ouyang et al.). The method is Reef's built-in harness
+method `reasoning_bank`; this directory holds its example.
 
 - **You will:** serve pi clients whose published harness gains a `skills/rb-*` skill for each lesson that Reef learns
   from their runs.
 - **You need:**
-  - a Reef checkout (`recipes/` is not in the wheel) and an OpenAI-compatible model endpoint, no GPU;
+  - a Reef checkout for the example's files (`recipes/` is not in the wheel) and an OpenAI-compatible model
+    endpoint, no GPU;
   - the pi harness on each client's host. The example runs no task, so Reef installs no pi: it installs its pinned pi
     only for the task runs of a recipe that sets `evolution.evaluation.scorer`.
 
@@ -44,8 +46,8 @@ state.
 Retrieval is no Reef code. The harness lists each skill's description, and the agent opens the skills that fit its
 task, so the description is the retrieval key.
 
-[`recipe.py`](recipe.py) names the class that each Reef service runs, [`algorithm.py`](algorithm.py) describes the
-job, and [`memory.py`](memory.py) the item format.
+The example's [`recipe.yaml`](examples/recipe.yaml) names the class that each Reef service runs,
+[`algorithm.py`](../../reef/train/harness_backend/methods/reasoning_bank/algorithm.py) describes the job, and [`memory.py`](../../reef/train/harness_backend/methods/reasoning_bank/memory.py) the item format.
 
 ## When to use it
 
@@ -63,19 +65,20 @@ The [settings reference](../../docs/reference/configuration-settings.rst#harness
 Recipe file ([`recipe.yaml`](examples/recipe.yaml),
 [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
-- `recipe.implementation`: `recipes.reasoning_bank.recipe:ReasoningBankRecipe`. The class names the method, so a
-  recipe file sets no `evolution.method.module`.
-- `recipe.config.evolution.method.config`: the fields of `ReasoningBankSettings` in [`algorithm.py`](algorithm.py):
+- `recipe.implementation`: `reef.control.recipe.harness:HarnessEvolutionRecipe`, Reef's harness recipe.
+- `recipe.config.evolution.method.module`: `reasoning_bank`, the built-in method.
+- `recipe.config.evolution.method.config`: the fields of `ReasoningBankSettings` in
+  [`algorithm.py`](../../reef/train/harness_backend/methods/reasoning_bank/algorithm.py):
   `judge_model`, `extract_model`, `success_score`, `max_items_per_trace`, `max_items` and `max_traces_per_step`.
 - `recipe.config.evolution.max_model_calls_per_step`: unset in the example, which sets no limit. A job makes at most
   two calls for each run: one to the judge for a run without a score, and one to the extractor. A job past the limit
   fails.
-- `recipe.config.evolution.evaluation.policy`: `none` is the recipe's default. With `compare` or `floor`, the bank
+- `recipe.config.evolution.evaluation.policy`: `none` in the example: every valid tree is kept. With `compare` or `floor`, the bank
   keeps every item that it learned, also from a rejected job, and each job proposes the whole bank again.
 - `recipe.jobs.job-samples`: the runs of one job. The default is 1.
-- `pipeline.samples.module`: unset, the recipe learns from the recorded model calls. Set it to
-  `reef.samples.reports:ReportSamples` when clients report a score for each run (`POST /reef/report`); the score then
-  sets the outcome of the run.
+- `pipeline.samples.module`: `reef.samples.traces:FinishedRunSamples` in the example: one sample of each recorded model
+  call that ends a run. Set it to `reef.samples.reports:ReportSamples` when clients report a score for each run
+  (`POST /reef/report`); the score then sets the outcome of the run.
 
 Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):
 
@@ -101,17 +104,25 @@ No measured results.
 
 ```text
 reasoning_bank/
-  __init__.py            exports ReasoningBankRecipe, RunSamples and ReasoningBank
-  recipe.py              ReasoningBankRecipe: the class of each Reef service
-  samples.py             samples service: RunSamples, one sample for each recorded run
-  algorithm.py           training service: ReasoningBank, the job step by step, and its settings
+  README.md              this page
+  examples/serve.yaml    an online deployment on pi, without ground truth
+  examples/recipe.yaml   its recipe file, which the clients' scenario mounts: the method, the samples, the policy
+```
+
+The method is in [`reef/train/harness_backend/methods/reasoning_bank/`](../../reef/train/harness_backend/methods/reasoning_bank/), and its samples class,
+`FinishedRunSamples`, in [`reef/samples/traces.py`](../../reef/samples/traces.py):
+
+```text
+reasoning_bank/
+  __init__.py            exports ReasoningBank and ReasoningBankSettings
+  algorithm.py           ReasoningBank, the job step by step, and its settings
   memory.py              the memory item, the bank's file, and the skill of an item
   prompts/judge.md       the judge's prompt
   prompts/extract.md     the extractor's prompt
   prompts/success.md     what the extractor looks for in a success
   prompts/failure.md     what the extractor looks for in a failure
-  examples/serve.yaml    an online deployment on pi, without ground truth
-  examples/recipe.yaml   its ReasoningBank recipe, which the clients' scenario mounts
 ```
 
-The tests are in [`tests/recipes/reasoning_bank/`](../../tests/recipes/reasoning_bank/).
+The method's tests are in
+[`tests/train/harness_backend/methods/reasoning_bank/`](../../tests/train/harness_backend/methods/reasoning_bank/),
+and the example's in [`tests/recipes/reasoning_bank/`](../../tests/recipes/reasoning_bank/).

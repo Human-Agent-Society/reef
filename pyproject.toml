@@ -140,6 +140,14 @@ reef = [
     "harness/adapters/codex/default_instructions.md",
     "harness/adapters/codex/bundled_models.json",
     "train/harness_backend/agent/protocol.md",
+    # The prompts and the files of the built-in harness methods, which each method reads beside its modules.
+    "train/harness_backend/methods/*/*.md",
+    "train/harness_backend/methods/*/prompts/*.md",
+    "train/harness_backend/methods/reefine/*.mjs",
+    "train/harness_backend/methods/reefine/*.ts",
+    "train/harness_backend/methods/reefine/prompts/*.yaml",
+    "train/harness_backend/methods/reefine/harness_facts/*.md",
+    "train/harness_backend/methods/reefine/harness_facts/*.yaml",
 ]
 
 [tool.isort]

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 from reef.core.job_data import TrajectorySample
 from reef.core.plugins import ConfiguredPlugin
-from reef.core.trajectory.atif import recorded_payload
+from reef.core.trajectory.atif import prompt_of, recorded_payload
 from reef.harness.tree.checks import directive_shaped, secret_shaped
 
 
@@ -34,26 +34,6 @@ class TaskCollector(ConfiguredPlugin, ABC):
     @abstractmethod
     def collect(self, samples: tuple[TrajectorySample, ...]) -> Sequence[str]:
         """The prompts this job should collect into the evaluation tasks."""
-
-
-def prompt_of(sample: TrajectorySample) -> str | None:
-    """The trace's last user message, the prompt an evaluation would run; ``None`` for a tool-only turn."""
-    messages = recorded_payload(sample).get("messages")
-    if not isinstance(messages, Sequence):
-        return None
-    for message in reversed(list(messages)):
-        if not isinstance(message, Mapping) or message.get("role") != "user":
-            continue
-        content = message.get("content")
-        if isinstance(content, str) and content.strip():
-            return content
-        if isinstance(content, Sequence) and not isinstance(content, str):
-            text = "".join(
-                part.get("text", "") for part in content if isinstance(part, Mapping) and part.get("type") == "text"
-            )
-            if text.strip():
-                return text
-    return None
 
 
 def client_of(sample: TrajectorySample) -> str:
@@ -157,4 +137,4 @@ class EvaluationTasks:
         return JobTasks(tasks, tuple(collected), counts, screened)
 
 
-__all__ = ["EvaluationTasks", "JobTasks", "TaskCollector", "client_of", "prompt_of"]
+__all__ = ["EvaluationTasks", "JobTasks", "TaskCollector", "client_of"]

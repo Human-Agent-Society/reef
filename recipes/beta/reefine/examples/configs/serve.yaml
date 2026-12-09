@@ -11,7 +11,7 @@ reef:
 
 harness:
   adapter: pi
-  # The recipe's method, recipes.beta.reefine:ReefineMethod, answers each request. A coding agent (pi) does
+  # The recipe's method, the built-in reefine, answers each request. A coding agent (pi) does
   # it: the agent edits the step's tree, runs the changed harness to prove it, and stops. Jailed with
   # bubblewrap and pasta where the host has them; without them the served model answers in text, unless
   # sandbox.harness-agent.provider is a cloud sandbox (e2b with E2B_API_KEY, or modal with Modal's token), or
