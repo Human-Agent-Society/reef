@@ -1,10 +1,11 @@
-"""OpenClaw-RL's loss on CPU torch: the steps that the recipe writes out against the loss as one function.
+"""OpenClaw-RL's loss on CPU torch: the steps that the built-in ``openclawrl`` algorithm writes out against the loss as
+one function.
 
-``recipes/openclawrl/slime/worker.py`` writes the loss as steps, and ``distillation.py`` holds the distillation
-term. For every option of the algorithm they must give what the one-function loss gave
-(``tests/recipes/openclawrl/topk_loss_reference.py``): the same loss, metrics and gradient, bit for bit. The tests
-run both on one micro-batch of three samples, with the Megatron and Slime batch functions replaced by plain ones
-(``tests/support/distill_cpu.py``).
+``reef/train/slime_backend/objectives/openclawrl/worker.py`` writes the loss as steps, and ``distillation.py`` holds
+the distillation term. For every option of the algorithm they must give what the one-function loss gave
+(``tests/slime_backend/openclawrl_topk_loss_reference.py``): the same loss, metrics and gradient, bit for bit. The
+tests run both on one micro-batch of three samples, with the Megatron and Slime batch functions replaced by plain
+ones (``tests/support/distill_cpu.py``).
 """
 
 from __future__ import annotations
@@ -19,10 +20,15 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("slime.utils.ppo_utils")
 
-from tests.recipes.openclawrl.topk_loss_reference import reference_loss
+from tests.slime_backend.openclawrl_topk_loss_reference import reference_loss
 from tests.support.distill_cpu import install_cpu_batch_adapters
 
-from recipes.openclawrl.slime.algorithm import HINT_SELECTIONS, SUBSET_MODES, OpenclawrlAlgorithm, OpenclawrlSettings
+from reef.train.slime_backend.objectives.openclawrl.algorithm import (
+    HINT_SELECTIONS,
+    SUBSET_MODES,
+    OpenclawrlAlgorithm,
+    OpenclawrlSettings,
+)
 
 RESPONSE_LENGTHS = [3, 2, 4]
 #: The teacher candidates of each sample: two hints, the anchor alone, and three hints.
@@ -47,7 +53,7 @@ def worker(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
         return None, output
 
     monkeypatch.setattr(loss_module, "get_log_probs_and_entropy", log_probs_and_entropy)
-    module_name = "recipes.openclawrl.slime.worker"
+    module_name = "reef.train.slime_backend.objectives.openclawrl.worker"
     previous = sys.modules.pop(module_name, None)
     try:
         yield importlib.import_module(module_name)

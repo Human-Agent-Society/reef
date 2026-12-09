@@ -1,10 +1,10 @@
-"""Training, in the training service: TTT-Discover's algorithm on Slime.
+"""Training, in the training service: TTT-Discover's algorithm on Slime, the built-in ``tttd``.
 
 The training service resolves ``TttdAlgorithm`` when it starts, and so does each GPU worker. Once for each job,
-the service calls ``prepare_job`` with the job's complete data: one step of the search, as comparison sets
-(``recipes/tttd/jobs.py``). ``prepare_job`` gives each rollout its adaptive-entropic advantage
-(``recipes/tttd/advantages.py``). It runs before the service cuts the data into optimizer steps and
-data-parallel parts, so each advantage comes from the whole comparison set.
+the service calls ``prepare_job`` with the job's complete data: one step of the search, as the comparison sets
+that the recipe's jobs class made (``reef.train.types.trajectory_groups``). ``prepare_job`` gives each rollout its
+adaptive-entropic advantage (``reef.train.entropic_advantages``). It runs before the service cuts the data into
+optimizer steps and data-parallel parts, so each advantage comes from the whole comparison set.
 
 The class also says what the loss needs from Slime, and checks the backend's arguments for it. This module
 imports no torch. The KL penalty and the loss run on the GPU workers, in the two functions of ``worker.py`` that
@@ -17,7 +17,7 @@ from argparse import Namespace
 from collections.abc import Mapping
 from typing import Any
 
-from recipes.tttd.advantages import comparison_set_advantages
+from reef.train.entropic_advantages import comparison_set_advantages
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, is_finite_number
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
@@ -29,11 +29,12 @@ class TttdAlgorithm(SlimeAlgorithm):
     importance-sampling loss that is summed over tokens.
 
     Values: the attributes of ``SlimeAlgorithm``; ``name`` is ``tttd``. A job's ``objective`` parameter selects
-    the class by its reference. A job trains its data once. An optimizer step can hold a
-    part of a comparison set (``rollout_unit`` is ``sample``).
-    Purpose: ``TTTDRecipe.algorithm`` and ``CoralRecipe.algorithm`` name it. The training service calls
-    ``prepare_job`` once for each job. Each worker imports the two functions that the class names: the KL penalty
-    on the advantages (``token_advantages``), and the loss (``loss``).
+    the class by its built-in name. A job trains its data once. An optimizer step can hold a part of a comparison
+    set (``rollout_unit`` is ``sample``).
+    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``tttd``, the name that ``TTTDRecipe.algorithm`` and
+    ``CoralRecipe.algorithm`` give. The training service calls ``prepare_job`` once for each job. Each worker
+    imports the two functions that the class names: the KL penalty on the advantages (``token_advantages``), and
+    the loss (``loss``).
 
     The algorithm needs a positive ``--kl-coef`` (the paper's value is 0.1). The KL penalty reads the
     log-probabilities of the frozen base model, and Slime makes that reference model only when ``--kl-coef`` is
@@ -52,9 +53,9 @@ class TttdAlgorithm(SlimeAlgorithm):
     # The ratio of the loss is not clipped, so a second pass over the data, which is off-policy, is refused.
     supports_multiple_epochs = False
     # GPU workers, in Slime's advantage pass: the KL penalty to the frozen base model on each token's advantage.
-    token_advantages = "recipes.tttd.slime.worker:tttd_advantages"
+    token_advantages = "reef.train.slime_backend.objectives.tttd.worker:tttd_advantages"
     # GPU workers, at each optimizer step: the importance-sampling loss, summed over tokens.
-    loss = "recipes.tttd.slime.worker:tttd_loss"
+    loss = "reef.train.slime_backend.objectives.tttd.worker:tttd_loss"
 
     def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         """Every job trains. Each rollout's advantage comes from the rewards of its whole comparison set.

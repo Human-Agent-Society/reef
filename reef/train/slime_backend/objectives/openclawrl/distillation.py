@@ -24,8 +24,11 @@ from dataclasses import dataclass
 import torch
 from slime.utils.ppo_utils import compute_policy_loss
 
-from recipes.openclawrl.slime.selection import select_teacher_topk
-from recipes.openclawrl.slime.vocab_parallel import gather_student_raw_logits_at_indices, vocab_parallel_global_lse
+from reef.train.slime_backend.objectives.openclawrl.selection import select_teacher_topk
+from reef.train.slime_backend.objectives.openclawrl.vocab_parallel import (
+    gather_student_raw_logits_at_indices,
+    vocab_parallel_global_lse,
+)
 
 NEG_INF = float("-inf")
 # verl-style numerical guard on the log-ratio before exp(). Prevents

@@ -200,7 +200,7 @@ def test_reef_external_fields_are_tensorized_without_patching_slime(monkeypatch:
     # active family declared. Both sets here, so one call covers the table.
     declared = {
         **resolve_loss_family(SLIME_ALGORITHMS["sao"]).rollout_tensor_dtypes,
-        **resolve_loss_family(SLIME_ALGORITHMS["openclawrl"]).rollout_tensor_dtypes,
+        **resolve_loss_family("openclawrl").rollout_tensor_dtypes,
     }
     tensorize_external_fields(data, declared)
 

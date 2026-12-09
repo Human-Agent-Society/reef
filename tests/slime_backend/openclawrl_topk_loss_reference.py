@@ -1,8 +1,9 @@
 # ruff: noqa: RUF019 — the loss as it was, style kept as-is
 """OpenClaw-RL's loss as one function: the reference of ``test_openclawrl_worker.py``.
 
-This is the body that ``openclawrl_loss`` had in ``recipes/openclawrl/slime/objective.py``, before
-``recipes/openclawrl/slime/worker.py`` wrote the loss as steps and ``distillation.py`` took the distillation term.
+This is the body that ``openclawrl_loss`` had in ``recipes/openclawrl/slime/objective.py``, before the worker module
+(now ``reef/train/slime_backend/objectives/openclawrl/worker.py``) wrote the loss as steps and ``distillation.py``
+took the distillation term.
 The statements are unchanged. Two adaptations are mechanical: the kernel's names come from their new modules, and
 the function imports Megatron and Slime's batch functions when it runs, so that a test can put CPU ones in place.
 Remove this module, and the comparison, when the loss changes on purpose.
@@ -16,9 +17,9 @@ from collections.abc import Callable
 import torch
 from slime.utils.ppo_utils import compute_approx_kl, compute_policy_loss
 
-from recipes.openclawrl.slime.distillation import PPO_KL_CLAMP as _PPO_KL_CLAMP
-from recipes.openclawrl.slime.distillation import opd_one_sample as _opd_one_sample
-from recipes.openclawrl.slime.selection import select_teacher_topk
+from reef.train.slime_backend.objectives.openclawrl.distillation import PPO_KL_CLAMP as _PPO_KL_CLAMP
+from reef.train.slime_backend.objectives.openclawrl.distillation import opd_one_sample as _opd_one_sample
+from reef.train.slime_backend.objectives.openclawrl.selection import select_teacher_topk
 
 
 def reference_loss(
