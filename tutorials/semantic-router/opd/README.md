@@ -6,7 +6,7 @@ on-policy distillation (OPD) updates. It uses a separate frozen teacher for scor
 and for two short chat requests.
 
 The scenarios of the routed Reef server mount no recipe: they keep their records and train nothing. For each student request,
-the example adapter calls the native [OPD service](../../../recipes/opd/examples/math/README.md)
+the example adapter calls the native Reef server of the [OPD math example](../../../recipes/opd/examples/math/README.md)
 and includes its receipt in the response. The driver checks the routing record and
 reports the **native student receipt** for training. A teacher chat goes directly
 to the teacher's serving endpoint and produces no student training sample.

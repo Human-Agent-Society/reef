@@ -85,7 +85,8 @@ no executor call. The executor returns a full `<solution>` and a canonical `<sum
 
 - Search uses rank-prior PUCT, `best_child` Q, ancestor visit updates, two children per expansion, and a top-1000
   archive.
-- Training uses Reef's TTTD recipe: adaptive entropic advantages, frozen-base KL, and rank-32 LoRA publication.
+- Training uses the TTT-Discover recipe and the built-in `tttd` algorithm: adaptive entropic advantages, frozen-base
+  KL, and rank-32 LoRA publication.
 - The final Harbor verifier's reward is evaluation-only, because every training rollout reports its own reward.
 
 ## Results

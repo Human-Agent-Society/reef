@@ -234,7 +234,7 @@ class WeightTrainingRecipe(Recipe):
     of another kind trains only for a request that gives its parameters.
 
     ``algorithm_options`` are the options of the recipe's :attr:`algorithm`, from the ``algorithm`` section of the
-    config (the deployment's ``recipe.algorithm``): a mapping from a non-empty option name to a string, a number or a
+    config (``recipe.algorithm`` of the recipe file): a mapping from a non-empty option name to a string, a number or a
     boolean. :meth:`parameters_by_kind` puts them in the parameters of each job that trains that algorithm, as
     ``algorithm_options``, and the job's training component applies them. A recipe without an algorithm takes no
     options.

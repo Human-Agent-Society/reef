@@ -35,7 +35,8 @@
 # harness reports only the turns that changed the company, a few per week),
 # so training keeps pace with the game (about a week of play per step). Paths are the
 # container's; run.sh mounts the model directory and the run directory. Once the stack is healthy, run.sh mounts
-# recipe.yaml, the SAO recipe, on the rollout's scenario (reef scenario mount <scenario> recipe.yaml).
+# recipe.yaml, the recipe file of the sao algorithm, on the rollout's scenario
+# (reef scenario mount <scenario> recipe.yaml).
 
 reef:
   ready-timeout: 3600
@@ -137,7 +138,7 @@ training:
     accumulate-allreduce-grads-in-fp32: true
     attention-backend: "flash"
     use-critic: true
-    # The value model's start: an earlier rollout's critic (see run.sh). Uncomment only after placing a valid
+    # The value model's start: an earlier rollout's critic (see the README). Uncomment only after placing a valid
     # checkpoint in this directory. An explicitly configured but missing checkpoint fails startup.
     # critic-init: /var/lib/reef/critic-init
     padded-vocab-size: "248320"

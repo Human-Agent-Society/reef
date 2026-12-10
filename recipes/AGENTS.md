@@ -37,7 +37,7 @@ Name a built-in in `snake_case`, such as `slime_dataset` or `reasoning_bank`. Th
 `reef.control.recipe:WeightTrainingRecipe` with `recipe.config.job-parameters.objective`, or
 `reef.control.recipe.harness:HarnessEvolutionRecipe` with `recipe.config.evolution.method`. A control class that
 the algorithm needs, such as a samples class, goes into core with a name that says what it does
-(`reef/samples/`, `reef/train/jobs/`, `reef/core/reports.py`).
+(`reef/samples/`, `reef/train/jobs/`, `reef/core/reports/`).
 
 ## The README
 
@@ -78,7 +78,7 @@ better.
 
 The settings that a reader sets or changes, each with one line, in two lists:
 
-Recipe file (`recipe.yaml`): the keys that a scenario mounts, such as `recipe.samples`, `recipe.jobs`,
+Recipe file (`recipe.yaml`): the keys that a scenario mounts, such as `model`, `recipe.samples`, `recipe.jobs`,
 `recipe.algorithm`, `recipe.config`, `pipeline` and `activation`.
 
 Deployment file (`serve.yaml`): the keys that `reef serve` reads, such as `training.options`, `teacher`,
@@ -101,7 +101,7 @@ files in `reef/`, each with the service that runs it.
 
 ## A new example
 
-Every example is a self-contained Harbor task + Reef harness that `run.sh`
+Most examples are a self-contained Harbor task and a Reef harness that `run.sh`
 wires together through [reef-eval](https://github.com/Human-Agent-Society/reef-eval).
 Copy `recipes/basic/` as a starting point: it is the minimal valid structure. The examples of a recipe or an
 algorithm live under `recipes/<directory>/examples/<example>/`.
@@ -182,12 +182,10 @@ logic: call the model through Reef's `/v1/chat/completions`, write the answer
 to the path the instruction names, and stash the inference receipt in
 `context.metadata` so the reporter can link the verifier reward back to it.
 
-Connection settings come from environment variables set by `run.sh`:
-
-- `REEF_SERVICE_URL` (required)
-- `REEF_SCENARIO` (required)
-- `REEF_TOKEN`
-- `REEF_TIMEOUT_S`
+The harness needs the Reef URL, the token and the scenario. `basic/harness/agent.py` writes them as constants
+that match its `run.sh`. A harness that runs in another environment, such as a `uv run` environment or a task
+container, reads them from environment variables that `run.sh` sets, such as `REEF_SERVICE_URL`, `REEF_SCENARIO`
+and `REEF_TOKEN`.
 
 When the task verifier's reward is feedback consumed by the scenario's recipe,
 a background thread watches for Harbor's `result.json` and posts it to Reef via
@@ -250,7 +248,8 @@ this rule:
   `serve-30b.yaml` and `recipe-30b.yaml`. A variant that mounts the same recipe
   as the main pair has no recipe file of its own and uses `recipe.yaml`.
 
-The recipe file holds the `recipe` section and, optionally, `activation` and `pipeline`, nothing else. The settings of
+The recipe file holds the `recipe` section and, optionally, `activation`, `pipeline` and `model` (the scenario's
+model), nothing else: `reef scenario mount` refuses any other section. The settings of
 the recipe's classes go in `recipe.samples`, `recipe.jobs` and `recipe.algorithm`; recipe fields and owned sections go
 under `recipe.config`.
 
@@ -262,16 +261,18 @@ global batch size, as literals. `reef scenario mount
 
 1. Set environment variables (port, token, scenario, work dir).
 2. Start `reef serve -c serve.yaml` in the background; wait for `/healthz`.
-   `reef serve` finds the `recipes/` package beside the YAML and puts it on
-   the `PYTHONPATH` of every process it starts; the script does not set it.
+   `reef serve` finds the checkout that holds the `recipes/` package, above
+   the YAML, and puts it on the import path of every process it starts.
    Then mount the recipe file on the scenario that the harness uses:
    `reef scenario mount <scenario> recipe.yaml`.
-3. Run reef-eval with `--with-editable "$PWD"` (installs `harness/`) and
-   `--with reef-client` (installs the SDK from PyPI).
-4. reef-eval resolves `--agent harness:HarborAgent` and runs the Harbor task.
+3. Run the driver, `run.py`, which runs the Harbor task through reef-eval.
+   reef-eval resolves the agent `harness:HarborAgent`. `basic/` installs
+   `harness/` once with `pip install -e`; an example that runs the driver in a
+   `uv run` environment adds `--with-editable "$PWD"` (installs `harness/`)
+   and `--with reef-client`.
 
-See `basic/run.sh` for the minimal version (60 lines). `tttd/run.sh` adds
-model download and GPU stack startup.
+See `basic/run.sh` for the minimal version (35 lines). `tttd/examples/tttd/run.sh`
+adds model download and GPU stack startup.
 
 ## harbor/`task.toml`
 
@@ -305,14 +306,15 @@ gpus = 0
 The prompt shown to the model. Keep it self-contained: the harness reads it
 from Harbor's `instruction` argument and passes it to the model.
 
-## harbor/`solutions/` (optional)
+## harbor/`solution/` (optional)
 
 Seed or initial solution files the harness loads to bootstrap its search. The harness reads them at startup (e.g. to
 seed a PUCT archive or provide a baseline the model must improve on).
 
-Not every task needs this — `basic/` has none; `tttd/` seeds its archive with empty strings at runtime. The directory
-is a convention for when the task ships concrete starting points that are too large or too structured to inline in
-code.
+Not every task needs this — `basic/` has none; `tttd/examples/tttd/` seeds its archive with an empty program at
+runtime; the `polyomino_packing` task of `tttd/examples/guidance_ttt/` loads its seed library from `solution/`. The
+directory is a convention for when the task ships concrete starting points that are too large or too structured to
+inline in code.
 
 ## harbor/environment/`Dockerfile`
 
@@ -340,8 +342,8 @@ fi
 
 ## Tests
 
-Unit tests for the harness live in `tests/test_<example>_harness.py` at the
-repo root. They import directly from
+Unit tests for the harness live in `tests/recipes/<directory>/`, such as
+`tests/recipes/tttd/test_tttd_harness.py`. They import directly from
 `recipes.<method>.examples.<example>.harness.*` — the test inserts
 `REPO_ROOT` into `sys.path` so `recipes/` is importable and each `examples/`
 directory resolves as a namespace package (each example's `harness/` has its own `__init__.py`, but

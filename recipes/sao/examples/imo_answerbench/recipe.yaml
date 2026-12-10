@@ -1,5 +1,5 @@
-# The SAO recipe file of the smoke stack, serve.yaml beside this file. run.sh mounts it on the drivers' scenario once
-# Reef serves:
+# The recipe file of the smoke stack, serve.yaml beside this file, with the sao algorithm. run.sh mounts it on the
+# drivers' scenario once Reef serves:
 #   reef scenario mount sao-smoke recipes/sao/examples/imo_answerbench/recipe.yaml --token reef-local
 # The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
 # training host.

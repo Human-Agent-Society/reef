@@ -133,7 +133,10 @@ SERVICES: tuple[ServiceContract, ...] = (
         summary="Reads new records and turns them into training samples with the recipe's samples class.",
         http="None besides ``GET /healthz``.",
         stores=("scenario storage: reads records", "data store: writes samples"),
-        recipe="The class that makes the samples (``Recipe.samples``), and the task generator of a generated-task recipe.",
+        recipe=(
+            "The class that makes the samples (``Recipe.samples``), and the task generator of a recipe that trains "
+            "on generated tasks."
+        ),
         lease="No control lease.",
         scaling="Any number of replicas. Each trainer of a scenario has one selection at a time.",
     ),
@@ -197,7 +200,10 @@ SERVICES: tuple[ServiceContract, ...] = (
         summary="Answers the harness client: it gives the current harness tree and queues the trees that clients send back.",
         http="The harness routes ``/reef/harness*`` (Harness API).",
         stores=("scenario storage and artifact repository: reads commits and artifacts",),
-        recipe="The harness adapter of the harness recipe. The service refuses a recipe without a harness.",
+        recipe=(
+            "Whether the scenario's recipe trains a harness: the service answers a scenario whose recipe trains "
+            "none with 404. The deployment's ``harness`` section selects the adapter."
+        ),
         lease="No control lease. An import waits up to 30 seconds for control to commit it.",
         scaling="Any number of replicas.",
     ),

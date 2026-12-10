@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Rebuild the figures of the core guides and of the recipe examples: python3 docs/assets/render_recipe_guides.py
+"""Rebuild the figures of the core guides and of the algorithm examples: python3 docs/assets/render_recipe_guides.py
 
 Writes, each in a light and a dark file:
 
 - reef-loop-*.svg: one model call and its report through the services, for "Use Reef";
-- recipe-by-service-*.svg: the four classes that a recipe names at those steps, for "Write a recipe";
+- recipe-by-service-*.svg: the four parts that a recipe names at those steps, for "Write a recipe";
 - example-sdft-*.svg, example-gepa-*.svg, example-reasoning-bank-*.svg: a method's ideas at those steps, for the
-  three recipe examples;
+  examples of the algorithm sdft and the harness methods gepa and reasoning_bank ("Evolve a model" and the two
+  "Evolve a harness" pages);
 - production-choices-*.svg: where each part of a deployment can run, for "Run Reef in production";
 - production-interfaces-*.svg: the plug points of a deployment, each with its setting and its base class, for
   "Production interfaces".
@@ -320,16 +321,16 @@ def recipe_by_service(theme: str, fonts) -> str:
         theme,
         fonts,
         RECIPE_CARDS,
-        "The four classes that a recipe names, at their steps of the loop, from top to bottom. Inference stores "
+        "The four parts that a recipe names, at their steps of the loop, from top to bottom. Inference stores "
         "the call: nothing to write. Control checks each report with the class report, a Report: what a "
         "report holds. The samples service calls make_sample of the class samples: the sample of a report. "
         "Control makes a job from the samples that wait with the jobs class of the samples, Jobs: by default the "
-        "samples as they come. The training service calls the class algorithm: prepare_job and then its loss for "
-        "a weight recipe, run for a harness recipe. Control commits a version: nothing to "
+        "samples as they come. The training service runs the algorithm, a built-in of the training backend that the "
+        "recipe names: prepare_job and then its loss for a weight recipe, run for a harness recipe. Control commits a version: nothing to "
         "write. Reef calls accepts of the class evaluation, which decides whether the version serves. Inference "
         "serves it: nothing to write.",
-        "The four classes of a recipe",
-        "A recipe names one class at each of the steps 2, 3, 5 and 7; at step 4 a jobs class may arrange the job.",
+        "The four parts of a recipe",
+        "A recipe names one part at each of the steps 2, 3, 5 and 7; at step 4 a jobs class may arrange the job.",
         RECIPE_LAYOUT,
     )
 

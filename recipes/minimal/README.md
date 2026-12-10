@@ -8,8 +8,8 @@ recipe, copy it and rename every `minimal` as
 - **You will:** send runs until four pass, and see Reef train and serve a new version of the model.
 - **You need** one of these, from a Reef checkout:
   - **Two GPUs**, one to serve the model and one to train it, inside the Reef GPU image
-    (`docker/Dockerfile.reef`), with `Qwen/Qwen2.5-1.5B-Instruct` in
-    `~/models/`.
+    (`docker/Dockerfile.reef`). Reef downloads `Qwen/Qwen2.5-1.5B-Instruct` from Hugging Face; to use a local
+    copy, name its directory in `model` of `recipe.yaml`.
   - **A Tinker account** with access to `Qwen/Qwen3-8B`, its key in `TINKER_API_KEY`, and the Tinker extra:
     `uv pip install -e '.[tinker]' -e ./third_party/reef-client`.
 

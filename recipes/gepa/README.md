@@ -2,7 +2,7 @@
 
 GEPA improves the text of an agent's harness by reflection. A reflection model reads a candidate's runs with their
 feedback and rewrites one file; Reef keeps the new tree when its mean validation score beats the served tree's. The
-recipe reproduces [GEPA](https://arxiv.org/abs/2507.19457), reflective prompt evolution, after upstream GEPA v0.1.2,
+method reproduces [GEPA](https://arxiv.org/abs/2507.19457), reflective prompt evolution, after upstream GEPA v0.1.2,
 and does not depend on the `gepa` package. The method is Reef's built-in harness method `gepa`; this directory holds
 its example.
 
@@ -49,7 +49,7 @@ The example's [`recipe.yaml`](examples/aime/recipe.yaml) names the method and th
 
 ## When to use it
 
-To improve harness text on fixed evaluation tasks with a scorer. Use another recipe for other cases:
+To improve harness text on fixed evaluation tasks with a scorer. Use another method for other cases:
 
 - To change the whole tree, code included: [Meta-Harness](../meta_harness/README.md).
 - To learn from live sessions without fixed tasks: [ACE](../ace/README.md) or

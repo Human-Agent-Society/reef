@@ -58,7 +58,7 @@ that a short completion is not spent in the reasoning channel before it writes a
 component the same value, so that it renders each rollout as the engine served it:
 
 - on Slime, `apply-chat-template-kwargs: '{"enable_thinking": false}'` in `training.options`;
-- on Tinker, `chat_template_kwargs: {enable_thinking: false}`.
+- on Tinker, `chat-template-kwargs: {enable_thinking: false}` in `training.options`.
 
 > **Note:** Reef requires at least three rollouts per group. With two different scores, the winner's advantage can
 > approach one trillion. Three rollouts test the path but do not train well: a step that must mean something needs
@@ -160,7 +160,7 @@ The runtime flow is:
 ```text
 PUCT chooses G parents
   -> harness submits G × R OpenAI-compatible chat requests
-  -> the TTTD inference backend renders each prompt once and calls SGLang /generate
+  -> Reef's SGLang chat backend renders each prompt once and calls SGLang /generate
   -> Reef records each provider exchange and the adapter that answered, without tokens
   -> sandbox executes each generated program; the official verifier gives rewards
   -> harness reports every reward against its exact inference receipt
@@ -369,9 +369,9 @@ harness/              agent harness (PUCT search + Reef adapter)
   run_controller.py     training barrier + paired PUCT resume state
   harbor_agent.py       Harbor BaseAgent (imports harbor package)
 serve.yaml            Reef + Ray + Slime/Megatron + SGLang stack config
-recipe.yaml           its tttd recipe and step grid, which run.sh mounts on the task's scenario
+recipe.yaml           its TTT-Discover recipe and step grid, which run.sh mounts on the task's scenario
 serve-tinker.yaml     the same method on Tinker's hosted LoRA training, no local GPU
-recipe-tinker.yaml    its tttd recipe, with the reduced grid
+recipe-tinker.yaml    its TTT-Discover recipe, with the reduced grid
 run.py                one reef-eval rollout owning the complete TTT trajectory
 run.sh                starts the reef training stack, then runs run.py
 pyproject.toml        makes the harness importable

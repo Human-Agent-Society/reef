@@ -50,7 +50,7 @@ SANS = "'DM Sans', ui-sans-serif, system-ui, sans-serif"
 MONO_FAMILY = "'DM Mono', ui-monospace, monospace"
 
 # The two rows of the diagram: what serves a request, and what learns from it. The learning row is the four
-# classes of a recipe (docs/developer-guide/write-a-recipe.rst). Each box is a title and two lines of description.
+# parts of a recipe (docs/developer-guide/write-a-recipe.rst). Each box is a title and two lines of description.
 SERVING = [
     ("Your agent", "the served harness:", "prompts, skills and tools"),
     ("Inference", "serves the active version,", "records each call"),
@@ -196,7 +196,7 @@ def render(theme: str, fonts) -> str:
             f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
             f'width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '
             f'aria-label="Reef architecture: your agent calls the model through Reef inference, which records each '
-            f"call, and reports each run. The recipe's four classes learn from them: the report type checks a "
+            f"call, and reports each run. The recipe's four parts learn from them: the report type checks a "
             f"report, the samples class makes samples and a job, the algorithm trains the job, and the evaluation "
             f'accepts the candidate, which then serves the next call.">'
         ),
@@ -224,7 +224,7 @@ def render(theme: str, fonts) -> str:
 
     # learning row; the hand-off labels sit below the row
     # Right of the two arrows that come down into the report box.
-    o.append(cap(300, Y2 - 18, "learning: the four classes of a recipe", p["faint"]))
+    o.append(cap(300, Y2 - 18, "learning: the four parts of a recipe", p["faint"]))
     for (x, w), (name, line1, line2) in zip(ROW2, LEARNING, strict=True):
         o.append(box(p, x, Y2, w, name, line1, line2))
     labels = ["reports", "a job", "a candidate"]

@@ -46,7 +46,7 @@ export SAAS_BENCH_SIMULATOR_TIMEOUT_S="${SAAS_BENCH_SIMULATOR_TIMEOUT_S:-300}"
 # The untrained baseline: 0 records the rollout without posting a report, so
 # the stack serves the base model throughout and trains nothing.
 export CEOBENCH_REPORTS="${CEOBENCH_REPORTS:-1}"
-# Pace the game to the trainer: the recipe's batch size (recipe.yaml), so each
+# Pace the game to the trainer: recipe.yaml's job-samples, so each
 # new week starts only after the reported weeks' batches have committed.
 export CEOBENCH_PACE_BATCH="${CEOBENCH_PACE_BATCH:-8}"
 # The week gate reads the engine's own MRR through the task container, so the
@@ -73,7 +73,8 @@ echo "==> [1/2] the reef stack at $REEF_SERVICE_URL"
     export REEF_IMAGE MODEL_DIR RUN_DIR REEF_ROOT
     docker compose up -d --wait
 ) || { echo "run.sh: the stack never became healthy; docker compose logs" >&2; exit 1; }
-# The rollout's scenario runs the SAO recipe of recipe.yaml; mounting it again on a reused stack keeps it.
+# The rollout's scenario mounts recipe.yaml, which trains with the sao algorithm; mounting it again on a reused
+# stack keeps it.
 docker exec reef-ceobench reef scenario mount "$REEF_SCENARIO" \
     /workspace/Reef/recipes/sao/examples/ceobench/recipe.yaml --url http://127.0.0.1:28900
 

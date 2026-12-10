@@ -46,7 +46,7 @@ the old-policy log-probabilities. The actor computes these with the weights at t
 - Each prompt gets one scored attempt, such as a math problem with a checker.
 - Each rollout must train as soon as it has a score, while the model keeps serving.
 
-Use another recipe for other feedback:
+Use another algorithm or recipe for other feedback:
 
 - Several scored attempts at each question: [SDPO](../sdpo/README.md).
 - Many attempts at one problem without a known answer: [TTT-Discover](../tttd/README.md).

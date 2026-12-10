@@ -79,7 +79,8 @@ The profile sets the size of each group, and ``inference.num-gpus`` the GPUs tha
 - Without a profile, ``inference.num-gpus``, ``tensor-parallel-size`` and ``options`` describe the one group, and
   the host has room for that group only.
 - On other hosts, each entry of ``inference.remote.components`` has its ``url`` and, optionally, ``num-gpus``. A
-  component without ``num-gpus`` has room for one group. Start each host with the same ``--num-gpus``.
+  component without ``num-gpus`` has room for one group. Start the component on each host with a ``--num-gpus``
+  equal to its entry's ``num-gpus``.
 - When no GPUs are free, a version that needs a new group does not serve: the serving status reports the error,
   and the scenario keeps the version that it served. Stop serving another version to free its group. An adapter
   group frees its GPUs only when Reef stops.

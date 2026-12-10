@@ -306,7 +306,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
             )
         if live.training_component is None or live.training_facts is None:
             raise RecipeConfigError(f"{type(recipe).__name__} requires a training component")
-        # A weight trainer's job size has no default: the deployment sets recipe.jobs.job_samples.
+        # A weight trainer's job size has no default: the recipe file sets recipe.jobs.job-samples.
         job_component = live.training_component
         job_parameters = recipe.parameters_by_kind(live.training_facts.algorithm_backend)
     return TrainerSpec(

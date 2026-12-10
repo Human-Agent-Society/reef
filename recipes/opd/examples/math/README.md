@@ -1,14 +1,14 @@
 # OPD on mathematical reasoning
 
-This example distils `Qwen/Qwen3-32B` into a Qwen3-8B-Base student with the [`opd` recipe](../../README.md), and
+This example distils `Qwen/Qwen3-32B` into a Qwen3-8B-Base student with the [`opd` algorithm](../../README.md), and
 evaluates on AIME'24. Each update samples 64 prompts four times through Reef. The teacher scores every token that the
 student generated, and one optimizer step moves the student toward the teacher.
 
 - **You will:** run 55 updates and get a learning curve: the AIME'24 score of the served student every five updates.
 - **You need:** eight 80 GB GPUs with the repository's Slime GPU image (`docker/README.md`).
 
-The teacher is four times the student's size and shares only its tokenizer. So it runs on the recipe's teacher
-engine, not inside the actor.
+The teacher is four times the student's size and shares only its tokenizer. So it runs on the teacher
+engine of the deployment file's `teacher` section, not inside the actor.
 
 The method follows the
 [Thinking Machines write-up](https://thinkingmachines.ai/blog/on-policy-distillation/), which used the same
@@ -86,8 +86,8 @@ budget, prompt and scorer. The teacher control below was measured that way.
   The weights are used as published, and OPD trains a fresh rank/alpha 128 adapter on every attention and MLP
   projection, the adapter shape of the reference recipe.
 
-  The checkpoint ships a plain ChatML template without thinking tags. The setup below replaces it with the teacher's
-  Qwen3 template, which renders a single-turn prompt identically, so student and teacher read the same ids.
+  The checkpoint ships a plain ChatML template without thinking tags. [Setup](#setup-once) replaces it with the
+  teacher's Qwen3 template, which renders a single-turn prompt identically, so student and teacher read the same ids.
 - Teacher: [`Qwen/Qwen3-32B`](https://huggingface.co/Qwen/Qwen3-32B), frozen on
   its own TP2 SGLang engine. It scores the student's prompt and response ids,
   which the training component renders with the student's chat template. The

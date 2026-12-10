@@ -1,7 +1,7 @@
 # ReasoningBank
 
 ReasoningBank builds a memory of strategies and lessons that the agent distills from its own runs, without ground
-truth. Each memory item is an Agent Skill, and the agent opens the skills whose description fits its task. The recipe
+truth. Each memory item is an Agent Skill, and the agent opens the skills whose description fits its task. The method
 follows [ReasoningBank](https://arxiv.org/abs/2509.25140) (Ouyang et al.). The method is Reef's built-in harness
 method `reasoning_bank`; this directory holds its example.
 
@@ -15,8 +15,8 @@ method `reasoning_bank`; this directory holds its example.
 
 ## Run the example
 
-The example serves `qwen3-8b` from `http://127.0.0.1:8000`; edit its `inference` section for another model. From the
-repository root:
+The example serves `qwen3-8b` (the recipe file's `model`) from `http://127.0.0.1:8000` (the deployment file's
+`inference.upstream-url`); edit both for another model. From the repository root:
 
 ```bash
 reef serve -c recipes/reasoning_bank/examples/serve.yaml
@@ -37,8 +37,8 @@ Each published snapshot carries the bank as `skills/rb-*`.
 The harness: one Agent Skill `skills/rb-<slug>/SKILL.md` for each memory item. The bank of items is the method's
 state.
 
-1. The recipe reads the recorded model calls. A call that ends with a final reply is a run; a call that ends with a
-   tool call is the middle of a run.
+1. The samples stage, `FinishedRunSamples`, reads the recorded model calls. A call that ends with a final reply is a
+   run; a call that ends with a tool call is the middle of a run.
 2. Each run is one sample, and each sample starts one job.
 3. A run's score sets its outcome, success or failure. A judge model labels a run without a score.
 4. An extractor model writes memory items from the run: strategies from a success, lessons from a failure.
@@ -51,7 +51,8 @@ The example's [`recipe.yaml`](examples/recipe.yaml) names the class that each Re
 
 ## When to use it
 
-- To learn from live agent sessions, scored or not, on any adapter (every adapter renders skills).
+- To learn from live agent sessions, scored or not, on any adapter whose tree has skills: every built-in adapter
+  except python.
 - When the lessons are many and each fits a situation that the agent can recognise from a description.
 
 To keep the lessons in one file that every session reads, with helpful and harmful counts, use

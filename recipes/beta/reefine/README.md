@@ -11,7 +11,7 @@ The recipe is beta: it stays in `recipes/beta/` until it has complete, reproduci
 - **You will:** send a request over HTTP, read its result on the request's page, and serve the new tree.
 - **You need:**
   - a Reef checkout, with `PYTHONPATH` set to it: the recipe is not in the `reef-infra` wheel, the method is;
-  - Node.js, npm, `rg` and `fd` for pi. Reef installs its pinned pi at startup when `harness.binary` is unset;
+  - Node.js, npm, `rg` and `fd` for pi. Reef installs its pinned pi at the first job when `harness.binary` is unset;
   - a model endpoint with tool calls: Chat Completions, Responses or Anthropic. No GPU;
   - to isolate the agent: `bwrap` and `pasta` (the `passt` package) for a non-root service with user namespaces, or
     Seatbelt on macOS, or a cloud sandbox (`reef-infra[e2b]` with `E2B_API_KEY`, or `reef-infra[modal]` with Modal's

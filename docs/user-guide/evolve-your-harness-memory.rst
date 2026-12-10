@@ -14,9 +14,9 @@ that fit its next task. The method is `ReasoningBank <https://arxiv.org/abs/2509
 Run it
 ------
 
-The deployment file, `serve.yaml <../../recipes/reasoning_bank/examples/serve.yaml>`__, expects ``qwen3-8b`` at
-``http://127.0.0.1:8000``, with its key in ``REEF_UPSTREAM_API_KEY``. For another model, edit its ``inference``
-section. It also names the harness:
+The example serves ``qwen3-8b``, the ``model`` of the recipe file, from ``http://127.0.0.1:8000``, the
+``inference.upstream-url`` of the deployment file, with its key in ``REEF_UPSTREAM_API_KEY``. For another model, edit
+both. The deployment file, `serve.yaml <../../recipes/reasoning_bank/examples/serve.yaml>`__, also names the harness:
 
 .. code:: yaml
 
@@ -99,7 +99,8 @@ How it works
 .. figure:: ../assets/example-reasoning-bank-light.svg
    :alt: The ideas of ReasoningBank at the steps of the loop. The agent runs a task and calls the model through Reef. Inference stores each call. Samples: FinishedRunSamples makes one sample of a finished run; no client reports. Control: one run is one job, the default job data. Training: algorithm.py labels the run with the judge and extracts memory items with the extractor, and memory.py writes one skill for each item. Evaluation: the none policy keeps the tree, and no task runs. Control commits the tree. The agent pulls the tree, and opens the skills that fit its task.
 
-The recipe is four classes, which the recipe file names or keeps as the harness recipe's defaults.
+The recipe file names four parts, or keeps the harness recipe's defaults: three classes and the method, a built-in
+name of the harness backend.
 `Write a recipe <../developer-guide/write-a-recipe.rst>`__ defines each class.
 
 .. list-table::
@@ -292,13 +293,13 @@ step of ``run`` alone.
 Limits
 ------
 
-- **The recipe differs from the paper.** The agent chooses the items from the skill list, an item with a known
+- **The method differs from the paper.** The agent chooses the items from the skill list, an item with a known
   title replaces the old item, and the bank has a size limit. The
-  `README <../../recipes/reasoning_bank/README.md#what-it-trains>`__ lists every difference.
+  `README <../../recipes/reasoning_bank/README.md#differences-from-the-paper>`__ lists every difference.
 - **A long run loses its middle.** The judge and the extractor read at most 30,000 characters of one run.
 - **The bank keeps what a policy rejects.** With the policy ``compare`` or ``floor``, the bank keeps the items of
   a job whose tree the policy rejected, and each job proposes the whole bank again.
-- **No measured results.** The repository holds no measured result of this recipe.
+- **No measured results.** The repository holds no measured result of this method.
 
 Next steps
 ----------

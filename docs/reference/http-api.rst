@@ -60,8 +60,10 @@ authentication is off. Each token opens every route; a gateway in front of Reef 
 
 Three credentials open fewer routes; Reef never reads a token from a query:
 
-- **Evaluation token:** a recipe's own evaluation calls get it. It opens
-  ``POST /reef/scenarios/{scenario}/evaluation/v1/*`` only.
+- **Evaluation token:** a recipe's own evaluation calls get it. It opens only the ``POST`` evaluation calls:
+  ``/reef/scenarios/{scenario}/evaluation/v1/*``, and the same path after ``components/{component}`` or
+  ``artifacts/{artifact_id}``
+  (`Inference <http-api-inference.rst#post-reef-scenarios-scenario-evaluation-v1-route>`__).
 - **Page key:** the ``key`` of a returned ``page_path``. It opens the two harness pages of one scenario.
 - **Signed URL:** ``?signed=1`` on a download returns a URL that opens it until it expires
   (`archive <http-api-data-items.rst#get-reef-namespaces-owner-data-item-id-archive>`__).
@@ -112,7 +114,8 @@ An error body is the message as plain text; JSON bodies are named in their secti
    * - 401
      - A missing or wrong credential.
    * - 403
-     - An origin that ``reef.console-origins`` does not list, or an engine's 403.
+     - An origin that ``reef.console-origins`` does not list, a ``recipe`` change without the service token, or an
+       engine's 403.
    * - 404
      - An unknown scenario, artifact, item, evaluation or route.
    * - 409
