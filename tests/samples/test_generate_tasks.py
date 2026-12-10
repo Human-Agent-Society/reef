@@ -4,7 +4,8 @@ published train tasks from the task store."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Self
 
@@ -31,7 +32,9 @@ from reef.samples.service import (
     SAMPLES_QUEUE,
     GeneratedTasks,
     QueuedGenerations,
+    SampleSources,
     SamplesWorker,
+    ScenarioStores,
     StoredSampleSources,
     TaskGeneration,
     TaskWork,
@@ -79,7 +82,21 @@ CONFIG = {
 }
 
 
-def queued_rounds(tmp_path: Path, config: Mapping[str, Any] = CONFIG) -> tuple:
+class WithoutSampleStore(SampleSources):
+    """The stores of each scenario without a sample store, as a Cell's samples service opens them."""
+
+    def __init__(self, sources: SampleSources) -> None:
+        self.sources = sources
+
+    @contextmanager
+    def opened(self, scenario: str) -> Iterator[ScenarioStores]:
+        with self.sources.opened(scenario) as stores:
+            yield ScenarioStores(stores.records, stores.tasks, None)
+
+
+def queued_rounds(
+    tmp_path: Path, config: Mapping[str, Any] = CONFIG, *, sample_store_in_service: bool = True
+) -> tuple:
     """A generated-task pipeline of scenario ``tasks`` whose stage queues its jobs, the queue, and a samples worker
     that runs them on the same storage."""
     storage = data_storage(tmp_path / "records")
@@ -105,9 +122,10 @@ def queued_rounds(tmp_path: Path, config: Mapping[str, Any] = CONFIG) -> tuple:
             task_store=stage.task_store,
         )
     )
-    worker = SamplesWorker(
-        queue, None, worker_id="task-generation", generation=TaskGeneration(StoredSampleSources(storage), {})
-    )
+    sources: SampleSources = StoredSampleSources(storage)
+    if not sample_store_in_service:
+        sources = WithoutSampleStore(sources)
+    worker = SamplesWorker(queue, None, worker_id="task-generation", generation=TaskGeneration(sources, {}))
     return pipeline, queue, worker
 
 
@@ -115,9 +133,12 @@ def generate_items(queue) -> list:
     return list(queue.items(SAMPLES_QUEUE, scenario="tasks", kind=GENERATE_TASKS_KIND))
 
 
-def test_a_round_runs_in_the_samples_service_and_its_tasks_train_from_the_task_store(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sample_store_in_service", [True, False])
+def test_a_round_runs_in_the_samples_service_and_its_tasks_train_from_the_task_store(
+    tmp_path: Path, sample_store_in_service: bool
+) -> None:
     CountedGenerator.delivered.clear()
-    pipeline, queue, worker = queued_rounds(tmp_path)
+    pipeline, queue, worker = queued_rounds(tmp_path, sample_store_in_service=sample_store_in_service)
 
     pipeline.ready(1)
     (item,) = generate_items(queue)
@@ -158,6 +179,7 @@ def test_a_round_whose_item_fails_for_good_is_tried_again(tmp_path: Path) -> Non
     assert isinstance(stage, GeneratedTaskStage)
     assert stage.running_round is None and "did not finish" in stage.last_error
     assert handed_out_names(pipeline) == []
+    assert stage.completed_rounds == 0, "a round whose job did not run uses up no round"
     pipeline.close()
 
 
