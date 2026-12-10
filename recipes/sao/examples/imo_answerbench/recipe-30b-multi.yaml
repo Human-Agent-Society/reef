@@ -1,5 +1,5 @@
-# The SAO recipe file of serve-30b-multi.yaml beside this file. run.sh mounts it on the drivers' scenario once Reef
-# serves (SAO_SERVE_YAML=serve-30b-multi.yaml); SAO_BATCH comes from the shell:
+# The recipe file of serve-30b-multi.yaml beside this file, with the sao algorithm. run.sh mounts it on the drivers'
+# scenario once Reef serves (SAO_SERVE_YAML=serve-30b-multi.yaml); SAO_BATCH comes from the shell:
 #   reef scenario mount sao-smoke recipes/sao/examples/imo_answerbench/recipe-30b-multi.yaml --token reef-local
 # The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
 # training host.

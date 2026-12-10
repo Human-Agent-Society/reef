@@ -95,7 +95,8 @@ benchmark_scores, error}``; a repeated ``start_id`` returns it in its current st
    .. code:: json
 
       {"evaluation_id": "e1a2...", "state": "running", "request": {"artifact_id": "8f3c...", "...": "..."},
-       "created_at": 1767000000.0, "finished_at": null, "mean_score": null, "error": null}
+       "created_at": 1767000000.0, "finished_at": null, "policy_evaluation": null, "mean_score": null,
+       "benchmark_scores": [], "error": null}
 
 Read evaluation capabilities
 ----------------------------
@@ -396,7 +397,8 @@ Resume an evaluation
 Runs the cancelled, early-stopped and never-started rollouts, as retry does. Work that a restart lost counts as
 failed, not resumed.
 
-**Request:** as for retry.
+**Request:** optional JSON body ``{"max_concurrent_rollouts": <n or null>}``, as for retry.
+``timed_out`` returns 400.
 
 **Response:** 202 with the ``running`` evaluation.
 

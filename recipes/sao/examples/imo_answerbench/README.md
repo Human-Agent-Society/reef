@@ -1,7 +1,7 @@
 # SAO on IMOAnswerBench
 
-This example trains a model with the [`sao` recipe](../../README.md) on IMOAnswerBench problems. Each prompt gets one
-scored rollout, and each scored rollout trains at once. The page gives a two-GPU smoke run, the paper-scale
+This example trains a model with the [`sao` algorithm](../../README.md) on IMOAnswerBench problems. Each prompt gets
+one scored rollout, and each scored rollout trains at once. The page gives a two-GPU smoke run, the paper-scale
 configurations, and a completed comparison with GRPO(+DIS).
 
 - **You will:** solve three IMOAnswerBench problems in order with Qwen2.5-1.5B-Instruct. Each problem is served by
@@ -145,17 +145,16 @@ self._client.report(SCENARIO, {"score": score, "references": [agent_record_id]},
 
 1. Send inference through a scenario-scoped Reef endpoint (`inference_with_record`). Keep the returned
    `agent_record_id` as the receipt of the generation.
-2. After the local grader computes the reward, report it against that exact receipt. The dispatcher collects the
-   global batch size of reports into one training step. The smoke recipe file sets
-   `global-batch-size: 1`, so each report is one step.
+2. After the local grader computes the reward, report it against that exact receipt. Reef collects
+   `recipe.jobs.job-samples` reports into one job, and Slime trains `global-batch-size` of them in one optimizer
+   step. The smoke recipe file sets both to 1, so each report is one step.
 
 A third part runs after the trial. Harbor writes `result.json` when the verifier finishes. A watcher thread then
 posts the verifier's reward as one more report, which references all six receipts (`harness/report.py`). The report
 ID comes from the trial ID, so a repeated post changes nothing.
 
-That report does not train: its references have
-trained already, and the `sao` recipe does not accept samples with more than one reference. It records the result of
-the trial against the same receipts.
+That report does not train: its references have trained already, and `ScoredRolloutSamples` refuses a report whose
+references form several trajectories. It records the result of the trial against the same receipts.
 
 The runtime flow is:
 
@@ -200,8 +199,8 @@ The integration reproduces:
   old-policy log-probabilities that the actor computes with the weights at the start of the job, not against the
   engine's log-probabilities: Slime refuses `--use-rollout-logprobs`.
 
-  With `max_artifact_lag: 0` the two policies are the same weights. Above 0, the ratio does not measure the gap to the
-  weights that sampled the rollout;
+  With `recipe.algorithm.max-artifact-lag: 0` the two policies are the same weights. Above 0, the ratio does not
+  measure the gap to the weights that sampled the rollout;
 - sampling at `temperature=1.0, top_p=1.0`, a constant policy learning rate of `1e-6`, and no entropy bonus.
 
 ### Batch size is not group size
@@ -220,8 +219,8 @@ it is not the paper's setup:
 - The reward of each step is a coin flip.
 
 The smoke config also serves Qwen2.5-1.5B-Instruct with a 2048-token window, trains on the benchmark's own problems,
-and starts from the public instruction-tuned checkpoint. For a run whose numbers you will read, use the recipe
-default of 128 (`SAO_BATCH` in the paper-scale configs). The runs in [Results](#results) use the paper's model and
+and starts from the public instruction-tuned checkpoint. For a run whose numbers you will read, use the paper's
+batch of 128 (`SAO_BATCH` in the paper-scale configs). The runs in [Results](#results) use the paper's model and
 batch shape, and list their remaining differences.
 
 ## Run at paper scale
@@ -270,7 +269,7 @@ SAO_BATCH=128 SAO_IN_FLIGHT=256 SAO_SERVE_YAML=serve-30b-multi.yaml SAO_DRIVER=s
 SAO_PROBLEMS=work/deepmath.jsonl SAO_PROGRESS_FILE=work/progress SAO_BUDGET=12800 ./run.sh
 ```
 
-The GRPO(+DIS) control is not part of the recipe. It ran the same topology with a loss family that keeps the DIS
+The GRPO(+DIS) control is not part of this example. It ran the same topology with a loss family that keeps the DIS
 primitive and takes Slime's group-relative advantages without a critic: 16 prompts of 8 rollouts per step, with the
 group of each prompt reported together. The Results tables record its configuration and numbers.
 

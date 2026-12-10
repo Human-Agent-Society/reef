@@ -7,7 +7,8 @@ One rollout:
              receipt)
     verify — Harbor's isolated verifier scores the attempt
     learn  — the agent reports the verifier score against the receipt;
-             Reef trains on it and serves the next version
+             Reef records it (the scenario mounts no recipe, so nothing
+             trains)
 
 ``Lab.run`` is reef-eval's one primitive: task in, trusted scored row out.
 """

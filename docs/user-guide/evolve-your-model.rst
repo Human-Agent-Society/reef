@@ -234,9 +234,10 @@ The evaluation: every version serves
 ------------------------------------
 
 SDFT's recipe file names no rule, so it uses ``AlwaysActivate``, as ``minimal`` does: control accepts every new version, no evaluation task runs, and
-each version serves at once. To serve a version only after it passes tasks, name the rule ``evaluated`` in the
-``activation`` section of the recipe file, or write an ``Evaluation`` that reads the scores of the new version
-(`Write a recipe <../developer-guide/write-a-recipe.rst#the-evaluation>`__).
+each version serves at once. SDFT trains on Slime, whose engines answer only from the versions that they serve, so
+Reef cannot evaluate a new version before it serves
+(`Serve only evaluated versions <operate.rst#serve-only-evaluated-versions>`__). To hold new versions back, name the
+rule ``never`` in the ``activation`` section of the recipe file, and choose what serves yourself.
 
 Run it
 ------
@@ -246,9 +247,10 @@ serve the model and one to train it, inside the
 `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__, with
 ``Qwen/Qwen2.5-1.5B-Instruct`` in ``~/models/``.
 
-The deployment file, `serve.yaml <../../recipes/sdft/examples/quickstart/serve.yaml>`__, names the model and trains
-with Slime. The recipe file, `recipe.yaml <../../recipes/sdft/examples/quickstart/recipe.yaml>`__, names the classes
-and sets their settings:
+The deployment file, `serve.yaml <../../recipes/sdft/examples/quickstart/serve.yaml>`__, trains with Slime and sets
+the architecture flags of the model. The recipe file,
+`recipe.yaml <../../recipes/sdft/examples/quickstart/recipe.yaml>`__, names the model and the classes, and sets their
+settings:
 
 .. code:: yaml
 
@@ -350,8 +352,8 @@ runs the loss on small tensors on a CPU (`test_sdft_worker.py <../../tests/slime
 Use your own model
 ------------------
 
-`Choose a recipe <recipes.rst>`__ and start from the two files of its example. Keep their GPU layout, loss flags and
-batch sizes.
+`Choose a recipe or an algorithm <recipes.rst>`__ and start from the two files of its example. Keep their GPU
+layout, loss flags and batch sizes.
 
 - In ``recipe.yaml``, set ``model``. In ``serve.yaml``, set persistent checkpoint paths. An example's ``serve.yaml``
   names no model; its architecture flags describe the model of its ``recipe.yaml``. For a model of another

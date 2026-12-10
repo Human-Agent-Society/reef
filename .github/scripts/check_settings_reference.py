@@ -294,7 +294,7 @@ RECIPE_FILE_SECTIONS = (
             Table(
                 "recipe.config.evolution.method.config",
                 AgentMethodSettings,
-                "With ``method.module: reef.train.harness_backend.agent:AgentMethod``.",
+                "With ``method.module: reef.train.harness_backend.agent.method:AgentMethod``.",
             ),
             Table("recipe.config.evolution.method.config", ACESettings, "With the built-in ``method.module: ace``."),
             Table("recipe.config.evolution.method.config", GEPASettings, "With the built-in ``method.module: gepa``."),

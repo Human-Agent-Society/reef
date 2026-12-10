@@ -116,7 +116,9 @@ def main(argv: Sequence[str]) -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     mounting = commands.add_parser("mount", help="Mount a recipe file on a scenario, creating the scenario.")
     mounting.add_argument("scenario", help="The scenario's name.")
-    mounting.add_argument("recipe_file", type=Path, help="A YAML file with recipe and optional activation, pipeline.")
+    mounting.add_argument(
+        "recipe_file", type=Path, help="A YAML file with recipe and optional activation, pipeline and model."
+    )
     mounting.add_argument("--url", default="http://127.0.0.1:8900", help="The Reef server (default: %(default)s).")
     mounting.add_argument(
         "--token", default=os.environ.get("REEF_TOKEN"), help="The service token (default: $REEF_TOKEN)."

@@ -26,7 +26,7 @@ Queues a training request. A training commit uses it and stores ``training_reque
        method reads it with the traces that it selects.
 
    ``session``, ``artifact_id`` : string : required
-       Where the request comes from. Training uses the current committed state.
+       Where the request comes from; either can be empty. Training uses the current committed state.
 
    ``agent_record_id`` : string
        The request's ID: an identical retry of a request that Reef still keeps returns it.

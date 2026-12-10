@@ -19,9 +19,11 @@ See `Introduction <../getting-started/intro.rst>`__.
 Algorithm
 ---------
 
-The class of a recipe that the training service runs for each job: a ``WeightAlgorithm`` gives the loss of each
-optimizer step, and a ``HarnessAlgorithm`` edits the harness tree. See `Write an algorithm
-<../developer-guide/write-an-algorithm.rst>`__.
+The training algorithm that the training service runs for each job: a weight algorithm gives the loss of each
+optimizer step, and a harness evolution method (a ``HarnessAlgorithm``) edits the harness tree. Each algorithm that
+Reef has is a built-in of its training backend, with a short name, such as ``sft`` or ``gepa``. A recipe file names
+it in ``job-parameters.objective`` or ``evolution.method``, and a recipe class can name it. See `Recipes
+<../user-guide/recipes.rst>`__ and `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__.
 
 Artifact
 --------
@@ -46,7 +48,7 @@ A part of a scenario that Reef trains and versions, ``weights`` or ``harness``, 
 Deployment
 ----------
 
-One running Reef server: the model it serves, the backend that trains, and where it keeps its data. See `How Reef
+One running Reef server: where it serves models, the backend that trains, and where it keeps its data. See `How Reef
 works <../getting-started/concepts.rst>`__.
 
 Deployment file
@@ -70,7 +72,7 @@ See `The harness section <configuration-harness.rst>`__.
 Job
 ---
 
-One training run, with starting weights or harness files, job data and recipe parameters. See `Write a recipe
+One training run, with starting weights or harness files, job data and job parameters. See `Write a recipe
 <../developer-guide/write-a-recipe.rst>`__.
 
 Mount
@@ -106,8 +108,9 @@ new version serves. A scenario that mounts no recipe keeps its records and train
 Recipe file
 -----------
 
-The YAML file, such as ``recipe.yaml``, with a ``recipe`` section and optional ``activation`` and ``pipeline``
-sections. A scenario mounts it. See `The recipe file <../user-guide/recipes/recipe-file.rst>`__.
+The YAML file, such as ``recipe.yaml``, with a ``recipe`` section, optional ``activation`` and ``pipeline``
+sections, and the ``model`` of the scenario. A scenario mounts it. See `The recipe file
+<../user-guide/recipes/recipe-file.rst>`__.
 
 Recipe reference
 ----------------

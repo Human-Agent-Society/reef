@@ -169,7 +169,8 @@ Result: Reef answers before the engines start. Poll
 
 Runtime limits:
 
-- How many versions a scenario serves at once: any number on Tinker, and one on an engine of this host's GPUs.
+- How many versions a scenario serves at once: any number on Tinker's sampler. On engines of your GPUs, one with
+  adapters, and with full weights as many as the engine groups that the GPUs hold.
 - Each version of full weights needs its own engine group, on GPUs of its own. The deployment's GPUs hold as many
   groups as `Share the GPUs among scenarios
   <../reference/configuration-inference.rst#share-the-gpus-among-scenarios>`__ describes, for all scenarios together.
@@ -289,7 +290,7 @@ A report does not train
   samples do not train again.
 - **400:** the body names the failed check. **409:** send the same content again, or use another
   ``agent_record_id``.
-- **Failed job:** read its traceback, and check the recipe's loss flags.
+- **Failed job:** read its traceback, and check the loss flags in ``recipe.config.job-parameters`` of the recipe file.
 - **Disk full:** see `the checkpoint limits <#set-the-checkpoint-cadence>`__. Move files that Reef does not own out
   of the checkpoint directory.
 - **Work repeats after a restart:** only saved checkpoints keep progress.

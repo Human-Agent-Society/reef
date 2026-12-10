@@ -230,7 +230,7 @@ Hosts and credentials
 ~~~~~~~~~~~~~~~~~~~~~
 
 - Install Harbor and the selected environment on the host of the Ray actor.
-- Set ``agent_host`` for sandboxed agents.
+- Set ``harbor.agent_host`` for sandboxed agents.
 - The actor inherits from the training service the E2B credentials, API and sandbox URLs and domain, and the Modal
   credentials.
 

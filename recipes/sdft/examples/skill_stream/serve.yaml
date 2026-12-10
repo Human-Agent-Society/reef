@@ -2,13 +2,14 @@
 #
 # One stage: Qwen2.5-7B-Instruct, or the previous stage's export, fully
 # fine-tuned with the settings of the reference implementation's Figure 3
-# runs (idanshen/Self-Distillation, issue 9): learning rate 1e-5 with a
-# cosine schedule over the stage's steps and 10 warmup steps, 32 prompts per
-# step for two epochs, one on-policy sample per prompt in a 2048-token
-# window, the truncated importance-sampling cap of 2, three skipped leading
-# tokens, the teacher copy moving 2% toward the policy per step, no weight
-# decay, clipping at 1. The KL is the forward one, the reference's default
-# and what the paper's results used (that issue's run switched to reverse).
+# runs (idanshen/Self-Distillation, issue 9), which recipe.yaml beside this
+# file holds: learning rate 1e-5 with a cosine schedule over the stage's
+# steps and 10 warmup steps, 32 prompts per step for two epochs, one
+# on-policy sample per prompt in a 2048-token window, the truncated
+# importance-sampling cap of 2, three skipped leading tokens, a frozen
+# teacher copy of the stage's starting weights, no weight decay, clipping
+# at 1. The KL is the forward one, the reference's default and what the
+# paper's results used (that issue's run switched to reverse).
 #
 # run.py sets SDFT_MODEL_PATH (the stage's starting weights) and
 # SDFT_LR_DECAY_ITERS (its step count) per stage; docker-compose.yaml hands

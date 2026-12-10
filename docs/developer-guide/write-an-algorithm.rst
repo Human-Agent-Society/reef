@@ -165,8 +165,9 @@ The members of every algorithm
      - What it is
    * - ``name``
      - Yes
-     - The algorithm's name. On Slime it is also the prefix of the algorithm's flags. A job's ``objective``
-       selects a built-in algorithm by this name, and your class by its reference ``package.module:Class``.
+     - The algorithm's name. On Slime it is also the prefix of the algorithm's flags, unless the class inherits
+       another ``loss_family``. A job's ``objective`` selects a built-in algorithm by this name, and your class by
+       its reference ``package.module:Class``.
    * - ``prepare_job(data, state)``
      - No
      - Called once for each job, with all the samples of the job and the state that the job before returned.
@@ -181,6 +182,11 @@ The members of every algorithm
    * - ``rollout_unit``
      - No
      - The rows that one optimizer step keeps together: ``"sample"``, the default, or ``"comparison_set"``.
+   * - ``max_artifact_lag``
+     - No
+     - How many versions the data of a job may lag behind the served one: an integer of at least 0, or ``None``
+       for data of any age. The default, 0, trains only the data of the served version. The recipe file sets
+       another bound as ``recipe.algorithm.max-artifact-lag``.
 
 Train on Tinker or Spindle: ``TinkerAlgorithm``
 -----------------------------------------------
@@ -276,14 +282,16 @@ are in three layers. Most algorithms write only the first:
        as ``reef.train.slime_backend.objectives.sdft.worker:sdft_loss``. ``loss`` is required for ``custom_loss``.
    * - The contract
      - ``settings_type``
-     - The algorithm's options: a frozen dataclass. Each field ``name`` is the flag ``--<algorithm>-<name>``.
+     - The algorithm's options: a frozen dataclass. Each field ``name`` is the flag ``--<algorithm>-<name>``,
+       where ``<algorithm>`` is the ``loss_family``.
        The recipe file sets the options under ``recipe.algorithm``, or, for a built-in algorithm that it names by
        ``objective``, under ``recipe.config.job-parameters.algorithm_options``. Each job of the algorithm carries
        them in its ``algorithm_options`` parameter. A ``bool`` field is a switch, another field takes one value of its type.
        The job's driver, the process that runs one job on the GPU workers, gives the job's options to the workers
        as these flags. The base class parses the flags,
        checks the type of ``bind``'s config, and writes each value on Slime's arguments as ``<algorithm>_<name>``,
-       where the worker functions read it.
+       where the worker functions read it. ``settings_attribute_prefix`` replaces ``<algorithm>`` there: the
+       distillation base writes ``distill_<name>``.
    * - The contract
      - ``validate_specific_args(args, source)``
      - Checks the backend's arguments for this algorithm, and raises for a deployment that the loss cannot train.
@@ -365,7 +373,8 @@ function exists, and that the class names the functions it needs: ``loss`` for `
 
 So a misspelt reference fails when the training service resolves the algorithm, before any GPU worker starts: at
 the first job of the algorithm. The error names the class, the attribute and the reference. Mounting the recipe
-checks only that the recipe has a class for the deployment's backend.
+checks only that the recipe has a class for the deployment's backend, and that each ``objective`` that is a name is
+a built-in algorithm of that backend.
 
 SDFT's loss function (`sdft/worker.py <../../reef/train/slime_backend/objectives/sdft/worker.py>`__):
 
@@ -419,7 +428,8 @@ Test it
 
 - ``prepare_job``: ``OfflinePipeline.from_deployment(serve, recipe).prepare(job)``, with a deployment file of the
   backend that your class subclasses, as in `The smallest algorithm`_. ``OfflinePipeline(recipe, backend=...)``
-  takes a recipe object and the backend's name instead.
+  takes a recipe object and the key of the backend's algorithm classes instead: ``slime``, or ``tinker`` for
+  Tinker and Spindle.
 - The loss on small CPU tensors, as `test_sdft_worker.py <../../tests/slime_backend/test_sdft_worker.py>`__ does.
 - A Slime algorithm's conventions: add its name to
   `test_slime_algorithm_contract.py <../../tests/slime_backend/test_slime_algorithm_contract.py>`__.

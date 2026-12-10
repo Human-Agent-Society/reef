@@ -1,5 +1,5 @@
 # AutoEnvScaling on Slime from seed tasks: Qwen3.5-9B trains all its weights on TMax seed tasks, and Claude Code writes a
-# harder or simpler variant of each seed the model solves too often or too rarely. The generated-task recipe trains them.
+# harder or simpler variant of each seed the model solves too often or too rarely. The generated-task method trains them.
 # The tasks, the Designer and the agent are those of serve-tinker.yaml beside this file; Slime's own GRPO loop trains.
 # Each optimizer step trains 8 tasks of 32 rollouts with Slime's own Qwen3.5 loss.
 # One Linux node with 8 GPUs of 80 GB (H100): 4 for the Megatron actor (TP2 with sequence parallelism, CP2), 3 for Slime's

@@ -40,7 +40,7 @@ while ! curl -sf "$service_url/healthz" > /dev/null; do
     fi
     sleep 5
 done
-# The task's scenario runs the tttd recipe of GUIDANCE_RECIPE, with the token of the stack file.
+# The task's scenario runs the TTT-Discover recipe of GUIDANCE_RECIPE, with the token of the stack file.
 scenario="$(python3 -c 'from harness.config import RunConfig; print(RunConfig.load().scenario)')"
 token="$(python3 -c 'from harness.config import RunConfig; print(RunConfig.load().token)')"
 python3 -m reef scenario mount "$scenario" "$GUIDANCE_RECIPE" --url "$service_url" --token "$token"

@@ -1,7 +1,7 @@
 # ACE
 
 ACE grows a playbook of short lessons in the agent's `rules.md` from its live sessions. After each reported session, a
-Reflector model tags the playbook's lessons as helpful or harmful, and a Curator model writes new ones. The recipe
+Reflector model tags the playbook's lessons as helpful or harmful, and a Curator model writes new ones. The method
 follows ACE, [Agentic Context Engineering](https://arxiv.org/abs/2510.04618) (Zhang et al.), with its own prompts;
 [ace-agent/ace](https://github.com/ace-agent/ace) is the upstream code, for reference only. The method is Reef's
 built-in harness method `ace`; this directory holds its example.
@@ -10,8 +10,9 @@ built-in harness method `ace`; this directory holds its example.
 - **You need:**
   - a Reef checkout for the example's files (`recipes/` is not in the wheel) and an OpenAI-compatible model
     endpoint, no GPU;
-  - a harness whose tree has `rules.md`: pi (the example), opencode, claude, dsh, hermes or native. The recipe
-    refuses codex and python. Reef installs its pinned pi at startup when `harness.binary` is unset.
+  - a harness whose tree has `rules.md`: pi (the example), opencode, claude, dsh, hermes or native. The method
+    refuses codex and python. The example runs no task, so Reef installs no pi: it installs its pinned pi only for
+    the task runs of a recipe that sets `evolution.evaluation.scorer`.
 
 ## Run the example
 

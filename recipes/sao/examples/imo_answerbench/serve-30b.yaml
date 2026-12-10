@@ -11,7 +11,7 @@
 # checkpoints and the Reef server reads them, so both must see that directory.
 #
 # Started by run.sh with SAO_SERVE_YAML=serve-30b.yaml SAO_DRIVER=stream.py; run.sh then mounts recipe-30b.yaml,
-# the SAO recipe, on the drivers' scenario.
+# the recipe file of the sao algorithm, on the drivers' scenario.
 
 reef:
   host: 127.0.0.1

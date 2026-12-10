@@ -1,4 +1,4 @@
-# The recipe of the Terminal-Bench search, which run.py loads with serve.yaml beside this file.
+# The recipe file of the Terminal-Bench search, which run.py loads with serve.yaml beside this file.
 # The harness evolution recipe runs Reef's built-in method meta_harness, one step for each training request
 # (training-mode: manual), and keeps a tree whose mean score is above the head tree's (compare on the mean).
 # The model that the scenario serves and its runs call.

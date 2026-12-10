@@ -5,7 +5,7 @@ This example reproduces the sequential experiment in Figure 3 of
 and Science Q&A second, and both skills are scored during both stages. A drop in the skill that is not in training
 is forgetting.
 
-- **You will:** train Qwen2.5-7B-Instruct with the [`sdft` recipe](../../README.md) on the two stages. The recorded
+- **You will:** train Qwen2.5-7B-Instruct with the [`sdft` algorithm](../../README.md) on the two stages. The recorded
   run compares it with an SFT control on the same demonstrations.
 - **You need:** eight GPUs with the GPU environment of
   [Evolve your model](../../../../docs/user-guide/evolve-your-model.rst) as the `reef` image, and `uv` on the host.

@@ -1,5 +1,5 @@
-# The tttd recipe of serve-tinker.yaml beside this file, with the reduced grid. Mount it on the task's scenario,
-# tttd-<task>, once Reef serves:
+# The TTT-Discover recipe of serve-tinker.yaml beside this file, with the reduced grid. Mount it on the task's
+# scenario, tttd-<task>, once Reef serves:
 #   reef scenario mount tttd-erdos-min-overlap recipes/tttd/examples/tttd/recipe-tinker.yaml --token reef-local
 # The model that the scenario serves and Tinker trains a LoRA of.
 model: Qwen/Qwen3-8B

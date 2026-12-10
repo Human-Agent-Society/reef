@@ -1,5 +1,5 @@
-# The tttd recipe of the Guidance-TTT stack, serve.yaml beside this file. run.sh mounts it on the task's scenario,
-# guidance-ttt-<task>, once Reef serves:
+# The TTT-Discover recipe of the Guidance-TTT stack, serve.yaml beside this file. run.sh mounts it on the task's
+# scenario, guidance-ttt-<task>, once Reef serves:
 #   reef scenario mount guidance-ttt-polyomino-packing recipes/tttd/examples/guidance_ttt/recipe.yaml --token reef-local
 # The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
 # training host.
