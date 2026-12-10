@@ -126,8 +126,8 @@ class SetResult:
 
     Values: ``set_id`` and ``record_ids`` name the set as the stage sent it (``RecordSet.set_id`` and
     ``RecordSet.record_ids``); ``result`` is its samples, or a skip.
-    Purpose: ``SampleRequests.take_results`` returns it, and ``SampleStage.advance`` holds or ends the set that waits
-    with the same ID and the same records.
+    Purpose: ``SampleRequests.deliver`` takes it and ``take_results`` returns it, and ``SampleStage.advance`` holds or
+    ends the set that waits with the same ID and the same records.
     """
 
     set_id: Hashable
@@ -138,32 +138,39 @@ class SetResult:
 class SampleRequests(ABC):
     """Where a stage gets the samples of the record sets that it forms: at once, or later.
 
-    ``send`` returns the samples of a set at once, or None when they come later. ``flush`` sends the sets that
-    ``send`` kept, and ``take_results`` returns the results that came since its last call, each one time.
+    ``send`` returns the samples of a set at once, or None when they come later. A set whose samples come later waits
+    in ``take_sent`` until the recipe hands it to control, and its result comes back through ``deliver``;
+    ``take_results`` returns the results that came since its last call, each one time. The stage touches no store or
+    queue itself.
 
-    Purpose: ``SampleStage.form`` sends each set, ``SampleStage.advance`` takes the results, and the pipeline flushes
-    at the end of each step (``TrainingPipeline.produce``). ``LocalSampleRequests`` makes the samples in the stage's
-    process. A control process without the samples service queues them for that service
-    (``reef.samples.service.QueuedSampleRequests``).
+    Purpose: ``SampleStage.form`` sends each set, and ``SampleStage.advance`` takes the results. ``LocalSampleRequests``
+    makes the samples in the stage's process. ``LaterSampleRequests`` keeps the sets: the recipe asks control for
+    their samples (``reef.control.recipe.interface.RequestSamples``), control queues them for the samples service, and
+    gives the results back (``SamplesMade``).
     """
 
     @abstractmethod
     def send(self, record_set: RecordSet) -> SampleResult | None:
-        """Ask for the samples of ``record_set``; return them, or None when ``take_results`` gives them later."""
+        """Ask for the samples of ``record_set``; return them, or None when ``deliver`` gives them later."""
 
-    def flush(self) -> None:
-        """Send the sets that ``send`` kept; the default keeps none."""
-        return
+    @abstractmethod
+    def take_sent(self) -> tuple[RecordSet, ...]:
+        """The sets that ``send`` kept since the last call, in the order of ``send``; they are not given again."""
 
+    @abstractmethod
+    def deliver(self, results: tuple[SetResult, ...]) -> None:
+        """Take the results of sets that ``send`` kept, for the next ``take_results``."""
+
+    @abstractmethod
     def take_results(self) -> tuple[SetResult, ...]:
-        """Return the results that came since the last call; the default gets none later."""
-        return ()
+        """Return the results that ``deliver`` took since the last call, in order; they are not given again."""
 
 
 class LocalSampleRequests(SampleRequests):
     """Makes the samples of each set at once, with the samples class in this process.
 
-    Values: ``samples`` is the stage's samples class.
+    Values: ``samples`` is the stage's samples class. It keeps no set, so it gets no result later: ``deliver`` raises
+    ``ValueError``.
     Purpose: the default of each ``SampleStage``.
     """
 
@@ -172,6 +179,45 @@ class LocalSampleRequests(SampleRequests):
 
     def send(self, record_set: RecordSet) -> SampleResult:
         return self.samples.make_samples(record_set)
+
+    def take_sent(self) -> tuple[RecordSet, ...]:
+        return ()
+
+    def deliver(self, results: tuple[SetResult, ...]) -> None:
+        raise ValueError("a stage that makes its samples at once gets no samples later")
+
+    def take_results(self) -> tuple[SetResult, ...]:
+        return ()
+
+
+class LaterSampleRequests(SampleRequests):
+    """Keeps each set whose samples another process makes, and holds the results that come back.
+
+    Values: ``sent`` holds the sets that ``send`` kept and ``take_sent`` has not given, in the order of ``send``;
+    ``results`` holds the results that ``deliver`` took and ``take_results`` has not given, in order.
+    Purpose: control gives one to the stage of a trainer whose record sets the samples service makes
+    (``reef.control.trainers.pipeline.TrainingPipeline.use_sample_queue``).
+    """
+
+    def __init__(self) -> None:
+        self.sent: list[RecordSet] = []
+        self.results: list[SetResult] = []
+
+    def send(self, record_set: RecordSet) -> None:
+        self.sent.append(record_set)
+
+    def take_sent(self) -> tuple[RecordSet, ...]:
+        sent = tuple(self.sent)
+        self.sent.clear()
+        return sent
+
+    def deliver(self, results: tuple[SetResult, ...]) -> None:
+        self.results.extend(results)
+
+    def take_results(self) -> tuple[SetResult, ...]:
+        results = tuple(self.results)
+        self.results.clear()
+        return results
 
 
 @dataclass(frozen=True)
@@ -210,8 +256,8 @@ class SampleStage(ABC):
     the ended records in ``terminal`` until their release.
 
     ``form`` gets the samples from ``requests``: at once in this process (``LocalSampleRequests``), or later from the
-    samples service. A set whose samples come later waits in ``waiting``, and ``advance`` holds or ends it when they
-    come. While a set waits, the stage runs background work (``background_jobs_running``).
+    samples service through control (``LaterSampleRequests``). A set whose samples come later waits in ``waiting``,
+    and ``advance`` holds or ends it when they come. While a set waits, the stage runs background work (``background_jobs_running``).
 
     Only the trainer's record selections feed a stage (``push``, ``advance``, ``job_ended``). ``push`` and ``advance`` run on
     the trainer thread and must not block on network or model calls. A stage with slow work runs it on a worker that

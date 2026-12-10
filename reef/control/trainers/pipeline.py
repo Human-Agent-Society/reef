@@ -54,7 +54,9 @@ from reef.control.recipe.interface import (
     RecipeEvent,
     RecordArrived,
     RecordsConsumed,
+    RequestSamples,
     SampleOrigin,
+    SamplesMade,
     SampleSummary,
     ServedChanged,
     SkipRecords,
@@ -71,8 +73,9 @@ from reef.core.trajectory.index import RecordLink
 from reef.core.values import JsonValue
 from reef.observability import ExperimentLogger
 from reef.samples import NoSamples, Samples, SampleStage
+from reef.samples.base import LaterSampleRequests
 from reef.samples.context import PipelineContext
-from reef.samples.service import Selection
+from reef.samples.service import QueuedSampleSets, Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.store import MAX_QUERY_LIMIT
@@ -182,6 +185,9 @@ class TrainingPipeline:
         )
         #: The reads that the pipeline answers for its recipe.
         self.queries = PipelineQueries(self)
+        #: Where control queues the record sets of the recipe's ``RequestSamples`` for the samples service
+        #: (``use_sample_queue``); None while the stage makes its samples itself.
+        self.sample_sets: QueuedSampleSets | None = None
         stage_class = type(self.recipe.samples)
         #: The name of the stage's staleness rule (``staleness_rule``); without one, the stage's class. A judgment
         #: holds for one served commit under one rule.
@@ -435,6 +441,7 @@ class TrainingPipeline:
         - ``SkipRecords``: the records end without samples; the trainer's next commit names them
           (``TrainerSamples.end_records``), so they never train after a restart.
         - ``MarkStale``: the samples carry the stale mark (``TrainerSamples.mark_stale``).
+        - ``RequestSamples``: the sets wait for the next ``produce``, which queues them (``use_sample_queue``).
         - ``LogMetrics``: the values go to the scenario's experiment logger (``PipelineContext.experiment_logger``).
 
         After new samples, the pipeline reads the store again (``read_store``).
@@ -465,6 +472,12 @@ class TrainingPipeline:
             elif isinstance(decision, MarkStale):
                 self.check_lease()
                 self.store.mark_stale(decision.sample_ids)
+            elif isinstance(decision, RequestSamples):
+                if self.sample_sets is None:
+                    raise ValueError(
+                        f"scenario {self.scenario!r}: the recipe asks for samples, and no queue takes them"
+                    )
+                self.sample_sets.keep(decision.sets)
             elif isinstance(decision, LogMetrics):
                 self.context.experiment_logger.log(dict(decision.values), namespace=decision.namespace)
         if made:
@@ -713,17 +726,29 @@ class TrainingPipeline:
         """
         self.read_store()
 
+    def use_sample_queue(self, sample_sets: QueuedSampleSets) -> None:
+        """Have the samples service make the samples of the record sets that the recipe forms from now on: the
+        stage keeps them (``LaterSampleRequests``), the recipe asks for them (``RequestSamples``), and the pipeline
+        queues them with ``sample_sets``. Call it before the pipeline gives a record."""
+        self.sample_sets = sample_sets
+        self.recipe.stage.use_requests(LaterSampleRequests())
+
     def produce(self) -> bool:
-        """Give the recipe the time (``TimePassed``): the stage takes in background work and the samples that came,
-        forms the sets that are due, and the pipeline stores what it made. Then the stage's requests send the sets
-        whose samples come later (``SampleRequests.flush``). Return whether the trainer received new input since the last call:
-        a sample stored here or by ``push``, or a training request that the pipeline read.
+        """Give the recipe the samples that the samples service made since the last call (``SamplesMade``), then the
+        time (``TimePassed``): the stage takes in background work and the samples that came, forms the sets that are
+        due, and the pipeline stores what it made. Then the pipeline queues the sets that the recipe asked for in this
+        step together (``QueuedSampleSets.flush``). Return whether the trainer received new input since the last
+        call: a sample stored here or by ``push``, or a training request that the pipeline read.
 
         The trainer's record selection calls it (``Trainer.produce_samples``); ``advance`` only reads the sample store.
         """
+        if self.sample_sets is not None:
+            made = self.sample_sets.take_results()
+            if made:
+                self.give(SamplesMade(tuple(sent for sent, _ in made), tuple(result for _, result in made)))
         self.give(TimePassed(time.time()))
-        # The sets that the step formed go to the samples service together.
-        self.stage.requests.flush()
+        if self.sample_sets is not None:
+            self.sample_sets.flush()
         stored, self.received_input = self.received_input, False
         return stored
 

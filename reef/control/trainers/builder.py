@@ -22,7 +22,7 @@ from reef.core.job_data import SampleKind
 from reef.core.reports import Report
 from reef.observability import ExperimentLogger
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
-from reef.samples.service import QueuedGenerations, QueuedSampleRequests
+from reef.samples.service import QueuedGenerations, QueuedSampleSets
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import ComponentTaskStorage, TaskStorage
@@ -45,7 +45,7 @@ class TrainerSpec:
     Live objects from their holder: ``job_component`` runs the trainer's jobs; None is a trainer that only reads
     records. ``data_store`` keeps the data directory of each job; None keeps them in a temporary directory
     (``JobLoop``). ``sample_queue`` is the queue to which the trainer's stage sends its record sets, whose samples
-    the samples service makes (``QueuedSampleRequests``); None makes them in this process. ``samples_in_process`` is
+    the samples service makes (``QueuedSampleSets``); None makes them in this process. ``samples_in_process`` is
     whether the process also runs the samples service (``send_samples``).
 
     Purpose: the scenario factory reads one from a recipe (``reef.control.scenario.factory.read_trainer_specs``), and
@@ -229,8 +229,9 @@ def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: 
     """Have the stage of ``trainer``, the trainer ``trainer_key`` of ``component`` in ``scenario``, send its work to
     the samples service through ``spec.sample_queue``. Without a queue, the stage does all of it itself.
 
-    - Its record sets (``QueuedSampleRequests``): in a process that runs the samples service, only when its class
-      calls a model (``Samples.model_call_concurrency``); the stage makes the other samples itself.
+    - Its record sets (``TrainingPipeline.use_sample_queue``): the recipe asks for their samples, and the pipeline
+      queues them (``QueuedSampleSets``). In a process that runs the samples service, only when its class calls a
+      model (``Samples.model_call_concurrency``); the stage makes the other samples itself.
     - The jobs of a generated-task stage's rounds (``QueuedGenerations``), always, so the stage owns no thread.
     """
     pipeline = trainer.pipeline
@@ -239,8 +240,8 @@ def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: 
         return
     samples_config = spec.stages.with_max_artifact_lag(spec.stages.max_artifact_lag).samples.config
     if not spec.samples_in_process or pipeline.samples.model_call_concurrency > 0:
-        pipeline.stage.use_requests(
-            QueuedSampleRequests(
+        pipeline.use_sample_queue(
+            QueuedSampleSets(
                 queue,
                 scenario,
                 component=component,

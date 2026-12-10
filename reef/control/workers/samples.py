@@ -2,7 +2,7 @@
 
 ``LocalSampleProducers`` runs the step of a trainer with control's loaded scenario: the trainer's stage reads the new
 records, forms record sets, and takes in their samples, which the samples service makes when it runs in another
-process (``reef.samples.service.QueuedSampleRequests``). Then it wakes the trainer's worker, which builds the next job
+process (``reef.samples.service.QueuedSampleSets``). Then it wakes the trainer's worker, which builds the next job
 from the sample store.
 """
 

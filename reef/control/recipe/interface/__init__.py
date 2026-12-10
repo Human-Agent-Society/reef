@@ -6,9 +6,11 @@ acts on it. Every event and decision has a JSON form, so a recipe in its own pro
 recipe in control's process.
 
 - ``events``: ``RecipeEvent`` and its kinds: a record, time, the served artifacts, a job's end, a made or evaluated
-  artifact, a training request, the records that a commit consumed, a free job slot, a finished call.
+  artifact, a training request, the records that a commit consumed, a free job slot, the samples that the samples
+  service made, a finished call.
 - ``decisions``: ``RecipeDecision`` and its kinds: samples of record sets, a named sample, skipped records, stale
-  samples, a job, an activation, a model call, a generation round, the recipe's state, metrics.
+  samples, a request for the samples service, a job, an activation, a model call, a generation round, the recipe's
+  state, metrics.
 - ``plan``: ``JobPlan``, the samples of a job by ID, with their groups and patches. Control writes the job's data.
 - ``algorithm``: ``RecipeAlgorithm``, the recipe's side, and ``ControlQueries``, the reads that control answers.
 """
@@ -25,6 +27,7 @@ from reef.control.recipe.interface.decisions import (
     MarkStale,
     PutState,
     RecipeDecision,
+    RequestSamples,
     SampleSet,
     SkipRecords,
     StartJob,
@@ -39,6 +42,7 @@ from reef.control.recipe.interface.events import (
     RecipeEvent,
     RecordArrived,
     RecordsConsumed,
+    SamplesMade,
     ServedChanged,
     TimePassed,
     TrainingRequested,
@@ -69,10 +73,12 @@ __all__ = [
     "RecipeEvent",
     "RecordArrived",
     "RecordsConsumed",
+    "RequestSamples",
     "SampleOrigin",
     "SamplePatch",
     "SampleSet",
     "SampleSummary",
+    "SamplesMade",
     "ServedChanged",
     "SkipRecords",
     "StartJob",

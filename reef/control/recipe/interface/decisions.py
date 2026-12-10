@@ -15,6 +15,7 @@ from typing import Any, ClassVar
 from reef.control.recipe.interface.plan import JobPlan
 from reef.core.job_data import Sample, sample_from_dict, sample_to_dict
 from reef.core.values import JsonValue
+from reef.samples.service.making import SetToMake
 
 
 def check_ids(ids: tuple[str, ...], name: str) -> None:
@@ -221,6 +222,25 @@ class CallModel(RecipeDecision):
 
 
 @dataclass(frozen=True)
+class RequestSamples(RecipeDecision):
+    """Ask the samples service for the samples of the record sets ``sets``; the results arrive as ``SamplesMade``.
+
+    Values: ``sets`` is a non-empty tuple of ``SetToMake`` with distinct set IDs. Control queues them as
+    ``make_samples`` items, with the trainer's samples class and its config, and gives each set's result back. A set
+    of an item that the queue lost is queued again; a set of an item that failed comes back ``skipped``.
+    """
+
+    kind: ClassVar[str] = "request_samples"
+    sets: tuple[SetToMake, ...]
+
+    def __post_init__(self) -> None:
+        check_ids(tuple(record_set.set_id for record_set in self.sets), "the IDs of sets")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"sets": [record_set.to_json() for record_set in self.sets]}
+
+
+@dataclass(frozen=True)
 class GenerateTasks(RecipeDecision):
     """Ask the deployment's task generator for one round; the result arrives as ``CallFinished(call_id)``.
 
@@ -296,6 +316,8 @@ def decision_from_json(value: Mapping[str, Any]) -> RecipeDecision:
         return KeepInactive(value["artifact_id"])
     if kind == CallModel.kind:
         return CallModel(value["call_id"], value["model"], dict(value["request"]))
+    if kind == RequestSamples.kind:
+        return RequestSamples(tuple(SetToMake.from_json(entry) for entry in value["sets"]))
     if kind == GenerateTasks.kind:
         return GenerateTasks(value["call_id"], dict(value["request"]))
     if kind == PutState.kind:
