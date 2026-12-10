@@ -56,6 +56,7 @@ s3 = ["boto3"]
 # idempotency key of a sandbox create call, which the environment sends.
 e2b = ["harbor[e2b]>=0.25,<0.26", "e2b>=2.61", "connectrpc>=0.11.1,<0.14"]
 modal = ["harbor[modal]", "modal>=1.6"]
+floo = ["floo-sandbox>=0.2"]
 # Provider-neutral experiment tracking. Non-Slime training backends can opt in
 # without installing the Slime/GPU dependency stack.
 wandb = [

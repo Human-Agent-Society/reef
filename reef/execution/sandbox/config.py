@@ -12,13 +12,18 @@ from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError, resolve_plugin_class
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.e2b.executor import E2BExecutor
+from reef.execution.sandbox.floo.executor import FlooExecutor
 from reef.execution.sandbox.modal.executor import ModalExecutor
 from reef.execution.sandbox.process import LocalExecutor, ProgramExecutor, SandboxExecutor, SandboxUnavailableError
 from reef.execution.sandbox.remote import RemoteExecutor, deployment_owner
 from reef.execution.sandbox.seatbelt import SeatbeltExecutor
 
 #: The cloud sandbox providers, by the name a deployment selects.
-REMOTE_EXECUTORS: Mapping[str, type[RemoteExecutor]] = {"e2b": E2BExecutor, "modal": ModalExecutor}
+REMOTE_EXECUTORS: Mapping[str, type[RemoteExecutor]] = {
+    "e2b": E2BExecutor,
+    "floo": FlooExecutor,
+    "modal": ModalExecutor,
+}
 
 
 def host_sandbox() -> type[SandboxExecutor]:
@@ -84,7 +89,7 @@ def build_executor(
     """Build the run sandbox that ``sandbox``, the deployment's ``sandbox.harness-runs``, selects.
 
     ``provider`` is ``none`` (default: on the Reef host, without isolation), ``host`` (the host's sandbox,
-    ``host_sandbox``: bubblewrap on Linux, Seatbelt on macOS), or a cloud sandbox: ``e2b``, ``modal``, or the
+    ``host_sandbox``: bubblewrap on Linux, Seatbelt on macOS), or a cloud sandbox: ``e2b``, ``floo``, ``modal``, or the
     ``package.module:ClassName`` reference of another ``RemoteExecutor`` subclass (``remote_executor_class``). The
     provider reads its options, the other keys of ``sandbox``, with its ``from_config``. Raise ``PluginConfigError``
     for a reference that names no usable class, and ``ReefError`` for another unknown provider. The executor is
