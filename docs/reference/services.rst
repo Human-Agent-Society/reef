@@ -285,7 +285,7 @@ Hold the inference runtime: only the inference worker that holds this item start
 ``samples``
 ~~~~~~~~~~~
 
-The record selections of each trainer, one at a time per trainer; each turns new records into samples.
+The record selections of each trainer, one at a time per trainer, each of which turns new records into samples; and the samples of record sets that control formed.
 
 - **Added by:** `control`_, `samples`_
 - **Run by:** `samples`_
@@ -320,6 +320,35 @@ Make samples of the records that one trainer has not used yet, and store them as
        the seconds, finite and from 0, until a set that waits for time alone is due, such as a trajectory at the end of its idle time; null when no set waits for time.
    ``record_sequences`` : list of integer or null
        ``[first, last]``, the first and last data sequence of the scenario's own records that the attempt read, with ``1 <= first <= last``; null when it read none of them.
+
+``make_samples`` items
+^^^^^^^^^^^^^^^^^^^^^^
+
+Make the samples of record sets that control formed, with the samples class that the item names.
+
+**Payload**
+
+.. container:: config
+
+   ``component`` : string
+       the non-empty name of the trainer's component.
+   ``trainer`` : string
+       the trainer's key in its scenario: empty for a scenario with one trainer, else ``component``. The samples class reads the task stores and the samples of that trainer.
+   ``samples`` : string
+       the samples class, as ``package.module:ClassName``.
+   ``samples_config`` : object
+       the config that the class parses in ``Samples.from_config``.
+   ``report_type`` : string or null
+       the recipe's report type, as ``package.module:ClassName``; null for a recipe without one.
+   ``sets`` : list of object
+       one or more ``SetToMake`` with distinct set IDs.
+
+**Result**
+
+.. container:: config
+
+   ``sets`` : list of object
+       one ``MadeSet`` for each set of the item's ``SampleWork``, in the same order.
 
 Metadata keys:
 

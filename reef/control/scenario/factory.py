@@ -395,6 +395,11 @@ class RecipeLoader(ABC):
         trains nothing."""
         return Recipe()
 
+    def stage_environ(self) -> Mapping[str, str]:
+        """The environment that the stage classes of a mounted recipe read when they are built
+        (``Samples.from_config``): the samples service builds a samples class with it. The default is empty."""
+        return {}
+
 
 @dataclass(frozen=True)
 class FixedRecipe(RecipeLoader):
