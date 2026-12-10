@@ -61,22 +61,26 @@ LOOP_CARDS = [
 ]
 # The arrow from step 6 to step 8 is the default: the rule ``always`` asks for no evaluation.
 REEF_LOOP_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (8, 10), (10, 11), (11, 2)]
-# The classes of a recipe at the steps of the loop: the cards of "Write a recipe". The evaluation class decides
-# at step 7 whether the version of step 6 serves.
+# The parts of a recipe at the steps of the loop: the cards of "Write a recipe". Steps 2, 3 and 8 are classes that
+# the recipe names; step 5 is a built-in algorithm of the training backend, which the recipe names by its name. At
+# step 7 the evaluation service scores the version, only when the evaluation class reads scores. At step 8 control
+# asks the evaluation class whether the version serves.
 RECIPE_CARDS = [
     (0, 0, None, "Calls the model", ["through Reef"]),
     (0, 1, None, "Reports the run", ["the fields of the", "report type"]),
-    (0, 7, None, "Calls again", ["gets the", "new version"]),
+    (0, 8, None, "Calls again", ["gets the", "new version"]),
     (1, 0, 1, "Stores the call", ["nothing to write"]),
     (2, 1, 2, "report", ["`Report", "a report's fields"]),
     (3, 2, 3, "samples", ["`make_sample", "a report's sample"]),
     (2, 3, 4, "jobs, of samples", ["`Jobs", "a job's samples"]),
-    (4, 4, 5, "algorithm", ["`prepare_job", "or run (harness)"]),
+    (4, 4, 5, "algorithm", ["`objective: sft", "a backend built-in"]),
     (2, 5, 6, "Commits it", ["as a new version:", "nothing to write"]),
-    (5, 6, 7, "evaluation", ["`accepts", "whether it serves"]),
-    (1, 7, 8, "Serves it", ["nothing to write"]),
+    (5, 6, 7, "Scores it on tasks", ["if needed:", "nothing to write"]),
+    (2, 7, 8, "evaluation", ["`accepts", "whether it serves"]),
+    (1, 8, 9, "Serves it", ["nothing to write"]),
 ]
-RECIPE_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (10, 2)]
+# The arrow from step 6 to step 8 is the default: AlwaysActivate reads no scores, so nothing runs at step 7.
+RECIPE_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (8, 10), (10, 11), (11, 2)]
 # SDFT's ideas at the steps of the loop: the cards of "Example: SDFT".
 SDFT_CARDS = [
     (0, 0, None, "Calls the model", ["through Reef"]),
@@ -170,7 +174,7 @@ REEF_LOOP_LAYOUT = LoopLayout(
 RECIPE_LAYOUT = LoopLayout(
     tuple(HARNESS_LANES),
     tuple(RECIPE_ARROWS),
-    rows=8,
+    rows=9,
     lane_pitch=HARNESS_LANE_PITCH,
     card_width=HARNESS_CARD_WIDTH,
 )
@@ -325,12 +329,13 @@ def recipe_by_service(theme: str, fonts) -> str:
         "the call: nothing to write. Control checks each report with the class report, a Report: what a "
         "report holds. The samples service calls make_sample of the class samples: the sample of a report. "
         "Control makes a job from the samples that wait with the jobs class of the samples, Jobs: by default the "
-        "samples as they come. The training service runs the algorithm, a built-in of the training backend that the "
-        "recipe names: prepare_job and then its loss for a weight recipe, run for a harness recipe. Control commits a version: nothing to "
-        "write. Reef calls accepts of the class evaluation, which decides whether the version serves. Inference "
-        "serves it: nothing to write.",
+        "samples as they come. The training service trains the job with the algorithm that the recipe names, such "
+        "as objective sft: a built-in of the training backend, not a class of the recipe. Control commits a "
+        "version: nothing to write. If the evaluation class reads scores, the evaluation service scores the "
+        "version on tasks: nothing to write. Control calls accepts of the class evaluation, which decides whether "
+        "the version serves. Inference serves it: nothing to write.",
         "The four parts of a recipe",
-        "A recipe names one part at each of the steps 2, 3, 5 and 7; at step 4 a jobs class may arrange the job.",
+        "Steps 2, 3 and 8 are classes that the recipe names. Step 5 is a built-in algorithm, named by its name.",
         RECIPE_LAYOUT,
     )
 
