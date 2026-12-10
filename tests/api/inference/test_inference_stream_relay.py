@@ -278,7 +278,7 @@ def test_stream_setup_failure_closes_the_provider_and_records_once(
         monkeypatch.setattr(stream, "close", close)
         monkeypatch.setattr(web, "StreamResponse", fail_response)
         with pytest.raises(type(failure)) as raised:
-            await replica.relay_stream(request, request.path, parsed, {}, served, record=True)
+            await replica.relay_stream(request, request.path, parsed, {}, served, record=True, serving_config={})
         assert raised.value is failure
         assert close_count == 1
         [recorded] = recorded_responses(storage)
