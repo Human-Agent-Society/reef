@@ -1,7 +1,7 @@
 # OpenClaw-RL on reef — next-state binary reward, changes model weights.
 # OpenClawRL Compose owns PRM and user-simulation services independently.
 # Reef trains with Slime in the Reef server on a local Ray runtime.
-# The whole method is the cookbook `openclawrl` recipe: its judging stage
+# The whole method is the cookbook's OpenClaw-RL recipe: its judging stage
 # finds each turn's next turn from the harness's conversation-unique
 # x-reef-tag-session value (or x-reef-parent), with the message content as a fallback, and judges next
 # states through the independently deployed PRM endpoint. Clients use reef as their inference

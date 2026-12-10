@@ -118,7 +118,7 @@ def inference_tags(record: AgentRecord) -> Mapping[str, object]:
 class SourceSessionGrouping(ReportGrouping):
     """No report trains; a source session carries ``source_tag``.
 
-    The generated-task recipe trains on its rollouts, which are not records. A report is either a
+    A recipe that trains on generated tasks trains on their rollouts, which are not records. A report is either a
     source session for the rounds, whose inference records all carry ``source_tag``, or released.
     """
 

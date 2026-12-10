@@ -271,6 +271,8 @@ Reads the binding of one serving row, for one exact chat call. It reserves nothi
 
 .. container:: errors
 
+   400
+       An empty ``model``, or one of more than 256 characters.
    404
        No row of that name.
    503

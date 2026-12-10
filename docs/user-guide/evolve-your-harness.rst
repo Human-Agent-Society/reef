@@ -128,8 +128,9 @@ The algorithm
 -------------
 
 The training service calls ``GEPA.run(job)`` once for each job (`algorithm.py <../../reef/train/harness_backend/methods/gepa/algorithm.py>`__).
-``GEPA`` is a ``HarnessAlgorithm``. It gets a workspace and returns nothing: the tree that it leaves in the workspace
-is the job's result. The search continues from job to job, so GEPA keeps it in the method's state:
+``GEPA`` is a ``HarnessAlgorithm``. It gets the job, a workspace and the services, and returns nothing: the tree that
+it leaves in the workspace is the job's result. The search continues from job to job, so GEPA keeps it in the
+method's state:
 
 - ``harness/`` holds the served tree. GEPA writes the child here when it accepts one.
 - ``material/`` holds the job's traces: the minibatch of the served tree.

@@ -1,8 +1,8 @@
 Recipe classes
 ==============
 
-A recipe names four classes, ``report``, ``samples``, ``algorithm`` and ``evaluation``, and the ``jobs`` class that
-belongs to the samples and has a default. This page gives the full contract of each base class: its methods, the rules that a subclass follows, the types that it reads and returns,
+A recipe names three classes, ``report``, ``samples`` and ``evaluation``, its ``algorithm``, which is a built-in
+name of the training backend or a class, and the ``jobs`` class that belongs to the samples and has a default. This page gives the full contract of each base class: its methods, the rules that a subclass follows, the types that it reads and returns,
 and the classes that Reef has. To learn how the classes fit together, read
 `Write a recipe <../../developer-guide/write-a-recipe.rst>`__ first.
 
@@ -56,7 +56,13 @@ Control answers 400 for a body that does not parse, and the message names the fi
 checks of Reef, with or without a report class: its ``score`` is a finite number, and its ``references`` name stored
 calls.
 
-**Classes that Reef has.** ``ScoredRolloutReport``: a required ``score``.
+**Classes that Reef has** (`reef/core/reports/ <../../../reef/core/reports/__init__.py>`__):
+
+- ``ScoredRolloutReport``: a required ``score``.
+- ``TeacherContextReport``: an optional ``teacher_context``, the text that a distillation teacher reads beyond the
+  student's request, and an optional ``score``.
+- ``GridRolloutReport``: the fields of ``TeacherContextReport``, and the required ``step``, ``group`` and
+  ``rollout`` of the rollout in its sampling grid, each at least 0.
 
 Samples
 -------
@@ -256,11 +262,11 @@ The loss depends on the backend:
      - ``TinkerAlgorithm``
      - ``loss_fn`` names a loss of Tinker, and ``inputs(rows, ...)`` gives the values that it reads
 
-The attribute ``algorithm`` takes the name of a class that Reef has, one class, or one class for each backend. The
-deployment's ``training.backend`` selects the class that runs, and Reef refuses to mount a recipe that has no class
-for it, or that names a class that the backend does not have (400). Each job names its class as ``package.module:Class``, so the class must be importable where the
-backend runs. ``recipe.algorithm`` of the recipe file sets its options, which each job carries as
-``algorithm_options``.
+The attribute ``algorithm`` takes the name of a built-in algorithm, one class, or one class for each backend. The
+deployment's ``training.backend`` selects the class that runs. Reef refuses to mount a recipe that has no class for
+that backend, or that names a built-in algorithm that the backend does not have (400). A job names a built-in
+algorithm by its name, and a class as ``package.module:Class``, so the class must be importable where the backend
+runs. ``recipe.algorithm`` of the recipe file sets its options, which each job carries as ``algorithm_options``.
 
 **Classes that Reef has.**
 
@@ -301,7 +307,8 @@ Harness algorithm
   ``evolution.evaluation`` section, and raises ``PluginConfigError`` for a recipe that the method cannot run. The
   default refuses nothing.
 - ``job_samples`` is the number of runs that one job of the method reads, or None for any number. The harness recipe
-  gives it to a ``TraceJobData`` job stage, and refuses a ``recipe.jobs.job-samples`` of another size.
+  gives it to a ``TraceJobData`` job stage, and refuses a ``recipe.jobs.job-samples`` or ``recipe.jobs.buffer-size``
+  of another size.
 - Reef's built-in methods are ``ace``, ``gepa``, ``meta_harness``, ``reasoning_bank`` and ``reefine``
   (`reef/train/harness_backend/methods/ <../../../reef/train/harness_backend/methods/__init__.py>`__). A recipe names
   one by its name in ``evolution.method``, and any other method by its ``package.module:ClassName``.

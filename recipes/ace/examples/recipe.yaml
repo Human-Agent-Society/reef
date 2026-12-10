@@ -1,5 +1,5 @@
-# The ACE recipe of serve.yaml beside this file. Once Reef serves, mount it on a scenario from the repository root
-# (the seed path is relative to it):
+# The recipe file of the ACE example, for serve.yaml beside this file. Once Reef serves, mount it on a scenario from
+# the repository root (the seed path is relative to it):
 #   reef scenario mount ace recipes/ace/examples/recipe.yaml
 # The model that the scenario serves and its runs call.
 model: ${ACE_MODEL:?}

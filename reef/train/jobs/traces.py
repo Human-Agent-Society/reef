@@ -40,8 +40,8 @@ class TraceJobData(DistillJobData):
     """Put trace samples into job data unmodified; the backends consume them without more processing.
 
     Values: as ``DistillJobData``, except that ``job_samples`` defaults to 1,
-    so each trace starts a step unless the deployment sets
-    ``recipe.jobs.job_samples``.
+    so each trace starts a step unless the recipe file sets
+    ``recipe.jobs.job-samples``.
     In ``manual`` a queued request takes the samples that it names,
     possibly none, so the method reads the request beside them.
 

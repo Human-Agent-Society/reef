@@ -1,5 +1,5 @@
 # AutoEnvScaling on Tinker from seed tasks: the served model trains on TMax-15K seed tasks, and Claude Code writes a
-# harder or simpler variant of each seed the model solves too often or too rarely. The generated-task recipe trains them.
+# harder or simpler variant of each seed the model solves too often or too rarely. The generated-task method trains them.
 # Supply TINKER_API_KEY, E2B_API_KEY and CLAUDE_CODE_OAUTH_TOKEN (made with `claude setup-token`) through the shell.
 # REEF_AUTOENVSCALING_STATE_DIR is where this deployment keeps its state; REEF_AUTOENVSCALING_SEEDS_PATH is the seed
 # directory that `python -m recipes.beta.autoenvscaling.tmax` wrote. Start it, then mount the recipe file beside it:

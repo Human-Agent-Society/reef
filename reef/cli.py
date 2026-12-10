@@ -23,10 +23,9 @@ def _help_text():
     return """\
 usage: reef <command> [options]
 
-  serve     Start inference, connect a provider, or run a configured stack
+  serve     Start inference, connect a provider, or run a configured stack (-c CONFIG)
   scenario  Mount a recipe file on a scenario of a running Reef
 
-  -c CONFIG   Optional config file; omitted means configuration-free startup
   --version   Print the installed reef version
 
 Examples:

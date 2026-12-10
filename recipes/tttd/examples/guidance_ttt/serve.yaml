@@ -1,9 +1,9 @@
-# Qwen3-8B LoRA stack (tttd recipe) for summary-only Guidance-TTT on four GPUs:
+# Qwen3-8B LoRA stack (TTT-Discover recipe) for summary-only Guidance-TTT on four GPUs:
 # two for the actor (tensor parallel 2) and two for two single-GPU engines.
 # The cardinalities and sequence limits below are deployment inputs, not
 # algorithm constants; harness/config.py reads the same values so a
-# qualification and a full run cannot silently disagree. run.sh starts it, and then mounts recipe.yaml, the tttd
-# recipe and its step grid, on the task's scenario (reef scenario mount guidance-ttt-<task> recipe.yaml).
+# qualification and a full run cannot silently disagree. run.sh starts it, and then mounts recipe.yaml, the
+# TTT-Discover recipe and its step grid, on the task's scenario (reef scenario mount guidance-ttt-<task> recipe.yaml).
 
 reef:
   host: 127.0.0.1

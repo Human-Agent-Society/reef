@@ -1,4 +1,4 @@
-# The generated-task recipe of serve-tinker.yaml beside this file, with AutoEnvScaling as its task generator. Once
+# The recipe file of serve-tinker.yaml beside this file: generated tasks, with AutoEnvScaling as task generator. Once
 # Reef serves, mount it on the scenario that trains (REEF_AUTOENVSCALING_SEEDS_PATH comes from the shell):
 #   reef scenario mount autoenvscaling recipes/beta/autoenvscaling/examples/tmax_seeds/recipe-tinker.yaml
 # The model that the scenario serves and Tinker trains a LoRA of.

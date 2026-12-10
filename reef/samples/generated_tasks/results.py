@@ -1,4 +1,4 @@
-"""The generated-task recipe's feedback state: each train task's first rollout, and the generations delivered.
+"""The feedback state of generated tasks: each train task's first rollout, and the generations delivered.
 
 For a task store, let ``train(g)`` be the names of the train tasks that generation ``g`` published, and
 ``complete(g)`` say that every candidate of ``g`` has an outcome. Published names are unique, so a train task

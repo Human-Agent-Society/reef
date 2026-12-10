@@ -30,7 +30,7 @@ This uses a local Ollama endpoint; change the endpoint and key for your provider
 throughout the example.
 
 - It listens on `127.0.0.1:8901` and stores state under `~/.reef/reefine/`, outside the checkout.
-- At startup it installs the pinned pi under `~/.local/share/reef-harness/pi`.
+- At the first request it installs the pinned pi under `~/.local/share/reef-harness/pi`.
 - It requires no token unless `REEF_TOKEN` is set. If you use a token, export it in both terminals and add
   `-H "Authorization: Bearer $REEF_TOKEN"` to each `curl` command below.
 

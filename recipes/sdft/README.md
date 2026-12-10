@@ -47,7 +47,7 @@ SDFT has no recipe class. The recipe file names Reef's `WeightTrainingRecipe` wi
 
 - You have demonstrations, and the model must learn a new skill and forget less of the old ones.
 
-Use another recipe for other feedback:
+Use another algorithm for other feedback:
 
 - To train directly on the demonstration tokens: [SFT](../../docs/user-guide/recipes/sft.rst).
 - To learn from scored attempts without demonstrations: [SDPO](../sdpo/README.md).

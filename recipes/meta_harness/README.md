@@ -2,7 +2,7 @@
 
 Meta-Harness searches over complete harness trees, code included, for a fixed model. In each job a proposer model
 reads the whole search so far and writes one new tree; Reef publishes it when its mean score on fixed evaluation tasks
-beats the served tree's. The recipe follows [Meta-Harness](https://github.com/stanford-iris-lab/meta-harness)
+beats the served tree's. The method follows [Meta-Harness](https://github.com/stanford-iris-lab/meta-harness)
 (Lee et al., [arXiv:2603.28052](https://arxiv.org/abs/2603.28052)). The method is Reef's built-in harness method
 `meta_harness`; this directory holds its example and its results.
 
@@ -77,8 +77,8 @@ Recipe file ([`recipe.yaml`](examples/terminal_bench/recipe.yaml),
 Deployment file ([`serve.yaml`](examples/terminal_bench/serve.yaml),
 [the deployment file](../../docs/reference/configuration.rst)):
 
-- `harness.models.proposer`: the proposer. The method refuses the served model, and the recipe refuses a deployment
-  that does not declare the proposer.
+- `harness.models.proposer`: the proposer. The method refuses the served model, and a job fails when the
+  deployment does not declare the proposer.
 - `harness.adapter: terminus` and `sandbox.harness-runs.provider: host`: evolve Terminus 2 code, with `components: [extension]`
   in the recipe file, as the example does.
 

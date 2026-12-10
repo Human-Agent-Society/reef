@@ -1,5 +1,5 @@
-# The SAO recipe file of the CEO-Bench stack, serve.yaml beside this file. run.sh mounts it on the rollout's scenario
-# (REEF_SCENARIO, ceobench-sao by default) once the stack is healthy:
+# The recipe file of the CEO-Bench stack, serve.yaml beside this file, with the sao algorithm. run.sh mounts it on
+# the rollout's scenario (REEF_SCENARIO, ceobench-sao by default) once the stack is healthy:
 #   docker exec reef-ceobench reef scenario mount ceobench-sao \
 #     /workspace/Reef/recipes/sao/examples/ceobench/recipe.yaml --url http://127.0.0.1:28900
 # The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
@@ -37,7 +37,7 @@ recipe:
         critic-lr: "5e-5"
         # Two commits of critic-only training, not the paper's ten: the value
         # model starts from --critic-init in serve.yaml (an earlier rollout's
-        # critic, see run.sh) and ten warm-up commits would spend the growth
+        # critic, see the README) and ten warm-up commits would spend the growth
         # weeks of a single-rollout run on the critic alone.
         num-critic-only-steps: "2"
         gamma: "1.0"

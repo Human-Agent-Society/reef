@@ -1,5 +1,5 @@
-# The ReasoningBank recipe of serve.yaml beside this file. Once Reef serves, mount it on the scenario of the pi
-# clients:
+# The recipe file of the ReasoningBank example, for serve.yaml beside this file. Once Reef serves, mount it on the
+# scenario of the pi clients:
 #
 #   reef scenario mount reasoning-bank recipes/reasoning_bank/examples/recipe.yaml
 #

@@ -177,19 +177,20 @@ scenario serves.
 You need three things:
 
 - A deployment with a ``harness`` section, whose ``harness.adapter`` names the agent (the default is ``pi``). The
-  ``--model`` server of `How a client talks to Reef`_ has none, so ``connect`` answers that the scenario serves no
+  ``--provider`` server of `How a client talks to Reef`_ has none, so ``connect`` answers that the scenario serves no
   files.
 - A scenario that mounts a harness recipe. The model behind Reef must answer the agent's API (`The adapters`_).
 - A machine with Linux or macOS, Python 3.10 or later, and Node.js: ``connect`` installs a missing agent with npm.
 
 The ReasoningBank example has both files (`Evolve a harness: ReasoningBank <evolve-your-harness-memory.rst>`__).
-Its deployment file expects ``qwen3-8b`` at ``http://127.0.0.1:8000``; ``--model`` puts Reef in front of OpenAI
-instead. In the first terminal, from the checkout root, with the environment active:
+Its deployment file expects a model server at ``http://127.0.0.1:8000``, and its recipe file names the model
+``qwen3-8b``. ``--provider openai`` and ``mount --model`` put Reef in front of OpenAI instead. In the first terminal,
+from the checkout root, with the environment active:
 
 .. code:: bash
 
    export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
-   reef serve -c recipes/reasoning_bank/examples/serve.yaml --model openai/gpt-4o-mini
+   reef serve -c recipes/reasoning_bank/examples/serve.yaml --provider openai
 
 In a second terminal, from the checkout root, with the environment active, mount the recipe on ``demo`` and connect
 pi:
@@ -197,7 +198,7 @@ pi:
 .. code:: bash
 
    export REEF_URL=http://127.0.0.1:8900 REEF_TOKEN=reef-local
-   reef scenario mount demo recipes/reasoning_bank/examples/recipe.yaml --url "$REEF_URL"
+   reef scenario mount demo recipes/reasoning_bank/examples/recipe.yaml --model gpt-4o-mini --url "$REEF_URL"
    reef-client harness connect demo --reef "$REEF_URL"
    # Done. Open a new terminal and run pi.
 

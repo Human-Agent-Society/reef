@@ -29,8 +29,8 @@ pip install -e .     # the example's harness and its dependencies, such as reef-
 ./run.sh
 ```
 
-`run.sh` keeps its state and logs in `./work`. Each example's README says what it needs (GPUs, a model key,
-Docker) and what it prints. A few drivers, such as GEPA's and Meta-Harness's, run the Reef server inside `run.py`.
+Most `run.sh` scripts keep their state and logs in `./work`. Each example's README says what it needs (GPUs, a model
+key, Docker) and what it prints. A few drivers, such as GEPA's and Meta-Harness's, run the Reef server inside `run.py`.
 
 To run the two files by hand:
 

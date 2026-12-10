@@ -1,4 +1,4 @@
-# The generated-task recipe of serve.yaml beside this file, with AutoEnvScaling as its task generator. Once Reef
+# The recipe file of serve.yaml beside this file: generated tasks, with AutoEnvScaling as the task generator. Once Reef
 # serves, mount it on the scenario that trains (REEF_AUTOENVSCALING_SEEDS_PATH comes from the shell):
 #   reef scenario mount autoenvscaling recipes/beta/autoenvscaling/examples/tmax_seeds/recipe.yaml
 # The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the

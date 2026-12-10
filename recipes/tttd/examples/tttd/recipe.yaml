@@ -1,5 +1,5 @@
-# The tttd recipe of serve.yaml beside this file. run.sh mounts it on the task's scenario, tttd-<task>, once Reef
-# serves:
+# The TTT-Discover recipe of serve.yaml beside this file. run.sh mounts it on the task's scenario, tttd-<task>, once
+# Reef serves:
 #   reef scenario mount tttd-erdos-min-overlap recipes/tttd/examples/tttd/recipe.yaml --token reef-local
 # The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
 # training host (the directory that run.sh downloads; mount this file from this directory).

@@ -1,4 +1,4 @@
-"""Generated tasks: the samples class of the generated-task recipe, which trains on the tasks that a generator makes.
+"""Generated tasks: the samples class of a recipe that trains on the tasks that a generator makes.
 
 A recipe file mounts the method: ``GeneratedTaskSamples`` and the jobs class
 ``reef.train.jobs.generated_tasks.GeneratedTaskJobData`` in its pipeline. This package is the part that the samples

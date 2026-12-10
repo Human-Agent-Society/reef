@@ -25,9 +25,11 @@ good the run was. Control receives the report and puts the next piece of work in
 evaluation services each take work from their queue, do it, and give the result back to control. Control and these
 services are four of the seven services of a deployment (`Services <../reference/services.rst>`__).
 
-A recipe names four classes, one for each step of this loop. You usually write two of them, the report and the
-samples, and name a class that Reef has for the other two. One more class, ``jobs``, belongs to the samples: it builds
-the data of one job, and its default takes the samples as they come.
+A recipe names four parts, one for each step of this loop: the report, the samples, the algorithm and the
+evaluation. You usually write two of them, the report and the samples. The algorithm is usually a built-in of the
+training backend, which the recipe names by its name, such as ``sft``, and the evaluation is a class that Reef has.
+One more class, ``jobs``, belongs to the samples: it builds the data of one job, and its default takes the samples as
+they come.
 
 .. code:: text
 
@@ -620,6 +622,23 @@ backend cannot run. After a mount, the command prints the recipe that the scenar
      "scenario": "demo",
      "recipe": {
        "implementation": "recipes.minimal.recipe:MinimalRecipe",
+       "config": {
+         "job-parameters": {
+           "options": {
+             "num-rollout": 100000000,
+             "rollout-batch-size": 4,
+             "global-batch-size": 4,
+             "n-samples-per-prompt": 1,
+             "rollout-max-response-len": 256,
+             "optimizer": "adam",
+             "lr": "1e-5",
+             "lr-decay-style": "constant",
+             "weight-decay": 0.0,
+             "clip-grad": 1.0,
+             "disable-compute-advantages-and-returns": true
+           }
+         }
+       },
        "samples": {
          "min-score": 1.0
        },

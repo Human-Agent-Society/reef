@@ -1,9 +1,9 @@
 The deployment file
 ===================
 
-The deployment file, such as ``serve.yaml``, sets what Reef runs: the server, the model, the training backend, the
-harness, storage and the processes. This page shows a minimal file, lists its sections, and explains how Reef reads
-its values. The `settings reference <configuration-settings.rst>`__ lists every key, with its type and default.
+The deployment file, such as ``serve.yaml``, sets what Reef runs: the server, the serving engines or the provider,
+the training backend, the harness, storage and the processes. This page shows a minimal file, lists its sections,
+and explains how Reef reads its values. The `settings reference <configuration-settings.rst>`__ lists every key, with its type and default.
 
 A minimal file
 --------------
@@ -65,7 +65,7 @@ A deployment file can have these sections:
    * - ``inference``
      - The serving engine or the upstream provider, and the serving runtime.
    * - ``teacher``
-     - The teacher engine of a distillation recipe.
+     - The teacher engine of a distillation algorithm, such as ``opd``.
    * - ``training``
      - The training backend and its native options.
    * - ``storage``
@@ -141,7 +141,8 @@ Reef takes each value from the first source that sets it:
 
 The environment fallbacks apply only when Reef starts without a file (no ``-c``). Then Reef reads
 ``REEF_UPSTREAM_URL``, ``REEF_UPSTREAM_API_KEY`` and ``REEF_TOKEN``. With a file, name each
-variable in the file with ``${VAR}``.
+variable in the file with ``${VAR}``. ``observability.tracing.authorization`` is the exception: it reads
+``REEF_TRACING_AUTHORIZATION`` also with a file.
 
 One flag is the exception: ``--provider openai`` always reads ``REEF_UPSTREAM_API_KEY``, also with a file. It
 fails when the variable is empty, unless ``--inference.upstream-api-key`` gives the key.
@@ -159,16 +160,22 @@ Check a file before you start
 -----------------------------
 
 ``reef serve -c serve.yaml --print-config`` prints each resolved value and its source, and exits without starting
-processes:
+processes. Output (shortened):
 
 .. code:: text
 
+   config: /home/me/serve.yaml
    resolved settings:
+     reef.host = 127.0.0.1  (default)
      reef.port = 8900  (default)
-     reef.token = ****  (file)
+     ...
+     training.backend = null  (default)
+     ...
      inference.upstream-url = https://api.openai.com  (file)
      inference.upstream-api-key = ****  (file)
-     training.backend = null  (default)
+     ...
+     reef.token = ****  (file)
+     ...
 
 Reef masks secret fields in ``--print-config``. Credentials embedded in ordinary URLs can still appear.
 

@@ -2,8 +2,8 @@
 #
 # SAO (Single-Rollout Asynchronous Optimization, arXiv:2607.07508) samples one
 # rollout per prompt with no comparison group, and trains on the global batch
-# size of them per optimizer step (the paper: 128). This smoke config sets
-# global_batch_size 1 and recipe.yaml's job-samples to match, so Reef submits a training job
+# size of them per optimizer step (the paper: 128). This smoke's recipe.yaml sets
+# global-batch-size 1 and job-samples to match, so Reef submits a training job
 # as soon as one rollout is scored. That is a different estimator from the
 # paper's, and it is only here so the loop is visible end to end on two GPUs. The value model
 # computes advantages in-backend via skip-observation GAE, so reef ships no
@@ -17,11 +17,11 @@
 # the model family means updating the model-specific flags in training.options
 # (--padded-vocab-size, --add-qkv-bias, --normalization, ...) to match: Reef
 # derives only size and topology flags from the HF config, and e.g. Qwen3
-# models have no QKV bias, so pointing model_path at one while these flags
+# models have no QKV bias, so pointing recipe.yaml's model at one while these flags
 # stay fails the HF-to-Megatron load.
 #
-# Started by run.sh; state under ./work. run.sh then mounts recipe.yaml, the SAO recipe, on the drivers' scenario
-# (reef scenario mount sao-smoke recipe.yaml).
+# Started by run.sh; state under ./work. run.sh then mounts recipe.yaml, the recipe file of the sao algorithm, on the
+# drivers' scenario (reef scenario mount sao-smoke recipe.yaml).
 
 reef:
   host: 127.0.0.1
@@ -48,7 +48,7 @@ training:
     # filesystem before the stack boots (the critic doubles the training state).
     checkpoint_dir: work/checkpoints
   # SAO algorithm as slime flags: --use-critic creates the value-model group;
-  # the algorithm spec sets --custom-advantage-function-path (skip-observation
+  # the sao algorithm sets --custom-advantage-function-path (skip-observation
   # GAE) and --custom-pg-loss-function-path (hard-masked DIS calibration)
   # automatically. --eps-clip / --eps-clip-high in recipe.yaml are the mask's bounds.
   # Reef derives architecture flags from the HF config.

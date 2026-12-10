@@ -100,7 +100,7 @@ Reads new records and turns them into training samples with the recipe's samples
   - scenario storage: reads records
   - data store: writes samples
 
-- **What a recipe adds:** The class that makes the samples (``Recipe.samples``), and the task generator of a generated-task recipe.
+- **What a recipe adds:** The class that makes the samples (``Recipe.samples``), and the task generator of a recipe that trains on generated tasks.
 - **Control lease:** No control lease.
 - **Scaling:** Any number of replicas. Each trainer of a scenario has one selection at a time.
 
@@ -170,7 +170,7 @@ Answers the harness client: it gives the current harness tree and queues the tre
 
   - scenario storage and artifact repository: reads commits and artifacts
 
-- **What a recipe adds:** The harness adapter of the harness recipe. The service refuses a recipe without a harness.
+- **What a recipe adds:** Whether the scenario's recipe trains a harness: the service answers a scenario whose recipe trains none with 404. The deployment's ``harness`` section selects the adapter.
 - **Control lease:** No control lease. An import waits up to 30 seconds for control to commit it.
 - **Scaling:** Any number of replicas.
 

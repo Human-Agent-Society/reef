@@ -53,11 +53,11 @@ Recipes
    * - `Continual environments <../../recipes/beta/continual_envs/README.md>`__ (beta)
      - Generates tasks from the failed sessions of live traffic, and trains on their verifier scores.
      - ``slime_dataset``
-     - ``training.backend`` (Slime or Tinker), and ``generator``
+     - ``training.backend``: Slime, and ``generator``
    * - `SPADE <../../recipes/beta/spade/README.md>`__ (beta)
      - The same policy writes tasks and learns in them, on their verifier scores.
      - A Tinker algorithm of your own
-     - ``training.backend`` (Slime or Tinker), and ``generator``
+     - ``training.backend``: Tinker, and ``generator``
 
 Beta recipes have no complete learning results yet.
 
@@ -153,7 +153,8 @@ Copy the recipe file, ``recipe.yaml``, of the recipe's example, and mount it on 
    reef scenario mount SCENARIO recipe.yaml
 
 Reef refuses with 400 a recipe that trains a part that the deployment file does not declare: weights need
-``training.backend``, and a harness needs a ``harness`` section. Each scenario mounts its own recipe, so the
+``training.backend``, and a harness needs a ``harness`` section. Reef also refuses an algorithm name that the
+training backend does not have, such as ``openclawrl`` on Tinker. Each scenario mounts its own recipe, so the
 scenarios of one deployment can use different recipes. `Use Reef <use-reef.rst>`__ runs one from start to finish,
 and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ gives every key.
 

@@ -28,8 +28,9 @@ you should see, and says where to read more.
 Before you start, you need one of these:
 
 - Two GPUs, as on this page: one serves the model, the other trains it. Set up the
-  `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__, with
-  ``Qwen/Qwen2.5-1.5B-Instruct`` in ``~/models``, and run every command of this page in its shell.
+  `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__, and run every
+  command of this page in its shell. Reef downloads the recipe file's model, ``Qwen/Qwen2.5-1.5B-Instruct``, from
+  Hugging Face.
 - A Tinker API key, on a host without GPUs, and `Reef from a checkout
   <../getting-started/installation.rst#install-reef-on-a-laptop>`__. Step 1 gives the commands that differ.
 
@@ -39,9 +40,10 @@ To improve an agent's harness (its rules and skills) instead of its weights, you
 1. Start Reef and mount the recipe
 ----------------------------------
 
-Reef reads two files. The deployment file says what Reef runs: the model, the training backend and the storage. Reef
-reads it once, at start. The recipe file says how one workload learns. You mount it on a scenario, and you can change
-it while Reef runs. A scenario is one workload, with its own records, samples and versions.
+Reef reads two files. The deployment file says what Reef runs: the inference engines, the training backend and the
+storage. Reef reads it once, at start. The recipe file names the model of one workload, and says how the workload
+learns. You mount it on a scenario, and you can change it while Reef runs. A scenario is one workload, with its own
+records, samples and versions.
 
 In the first terminal, start Reef with the deployment file of the example:
 
@@ -268,7 +270,7 @@ the header ``x-reef-scenario`` to your scenario. Send one report for each run, w
 Your model
 ~~~~~~~~~~
 
-With Slime, the recipe file names the model; with Tinker, the deployment file does. Change these lines:
+The recipe file names the model, with both backends. Change these lines:
 
 .. list-table::
    :header-rows: 1
@@ -287,41 +289,44 @@ With Slime, the recipe file names the model; with Tinker, the deployment file do
      - ``model`` of ``recipe.yaml``
      - A model that Tinker offers, such as ``Qwen/Qwen3-8B``
 
-Then check the file. This prints each setting with its source, and starts nothing:
+Then check the deployment file. This prints each setting with its source, and starts nothing:
 
 .. code:: bash
 
    reef serve -c recipes/minimal/examples/slime/serve.yaml --print-config
 
-``Qwen3-4B`` in `OpenClaw-RL's file <../../recipes/openclawrl/examples/openclawrl/serve.yaml>`__ and ``Qwen3-30B`` in
-`SAO's <../../recipes/sao/examples/imo_answerbench/serve-30b.yaml>`__ are larger examples. The
-`settings reference <../reference/configuration-settings.rst>`__ lists every key.
+``Qwen3-4B`` in `OpenClaw-RL's recipe file <../../recipes/openclawrl/examples/openclawrl/recipe.yaml>`__ and
+``Qwen3-30B`` in `SAO's <../../recipes/sao/examples/imo_answerbench/recipe-30b.yaml>`__ are larger examples. The
+deployment file beside each one sets its GPUs. The `settings reference <../reference/configuration-settings.rst>`__
+lists every key.
 
 Your recipe
 ~~~~~~~~~~~
 
-Pick the recipe that fits the feedback you have, start from its example ``recipe.yaml``, and mount it with
-``reef scenario mount demo recipe.yaml``. A running job finishes, and the next job uses the new recipe.
+Pick the recipe or the training algorithm that fits the feedback you have, start from the ``recipe.yaml`` of its
+example, and mount it with ``reef scenario mount demo recipe.yaml``. A running job finishes, and the next job uses the
+new recipe.
 
 .. list-table::
    :header-rows: 1
 
    * - You have
-     - Recipe
+     - Example
      - The report of one run
    * - A check that passes or fails a run
-     - ``minimal``
+     - The recipe ``minimal``
      - ``{"score": 1.0}``
    * - A reward for each run
-     - `SAO <../../recipes/sao/README.md>`__
+     - The ``sao`` algorithm (`SAO <../../recipes/sao/README.md>`__)
      - ``{"score": 0.7}``
    * - A demonstration of a good answer
-     - `SDFT <../../recipes/sdft/README.md>`__
+     - The ``sdft`` algorithm (`SDFT <../../recipes/sdft/README.md>`__)
      - ``{"metadata": {"teacher_context": "<the demonstration>"}}``
 
 A weight recipe needs ``training.backend`` in the deployment file, and a harness recipe needs a ``harness`` section.
-`Recipes <recipes.rst>`__ lists every recipe and the feedback that it needs. To write your own, see
-`Write a recipe <../developer-guide/write-a-recipe.rst>`__.
+`Recipes <recipes.rst>`__ lists every recipe and algorithm, and the feedback that each needs. To write your own, see
+`Write a recipe <../developer-guide/write-a-recipe.rst>`__ and
+`Write an algorithm <../developer-guide/write-an-algorithm.rst>`__.
 
 Common tasks
 ------------
@@ -345,8 +350,8 @@ Common tasks
    * - Go back to an earlier version
      - `Set what the scenario serves <operate.rst#set-what-a-scenario-serves>`__, as in step 5
    * - Run a second workload
-     - ``reef scenario mount <scenario> recipe.yaml``. On Slime, read the
-       `limit of the scenario <../getting-started/concepts.rst#the-five-ideas>`__ first
+     - ``reef scenario mount <scenario> recipe.yaml``. On Slime, the scenarios take turns on the training GPUs
+       (`The five ideas <../getting-started/concepts.rst#the-five-ideas>`__, idea 2)
    * - Keep the records in PostgreSQL
      - `Keep the state <production.rst#keep-the-state>`__
    * - Run the services on several hosts
@@ -355,8 +360,8 @@ Common tasks
 Where to go next
 ----------------
 
-- `Write a recipe <../developer-guide/write-a-recipe.rst>`__: your own training method, one class for each step.
-- `Evolve a model <evolve-your-model.rst>`__ and `Evolve a harness <evolve-your-harness.rst>`__: one recipe of each
+- `Write a recipe <../developer-guide/write-a-recipe.rst>`__: your own recipe, one class for each step.
+- `Evolve a model <evolve-your-model.rst>`__ and `Evolve a harness <evolve-your-harness.rst>`__: one example of each
   kind, in full.
 - `Run Reef in production <production.rst>`__: your GPUs or Tinker, PostgreSQL, and sandboxes.
 - `Services <../reference/services.rst>`__: what each of Reef's seven services does.

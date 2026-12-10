@@ -2,8 +2,8 @@
 
 This example plays [CEO-Bench](https://ceobench.com) ([paper](https://arxiv.org/abs/2606.18543),
 [code](https://github.com/zlab-princeton/ceobench-src)) through Reef and trains the model with the
-[`sao` recipe](../../README.md) while it plays. This is test-time training: the policy adapts inside the rollout that
-is scored. Compare that rollout's final cash with the same seed played by the untrained model.
+[`sao` algorithm](../../README.md) while it plays. This is test-time training: the policy adapts inside the rollout
+that is scored. Compare that rollout's final cash with the same seed played by the untrained model.
 
 CEO-Bench simulates an AI startup for 500 days, from $1M in cash. The agent has 34 tools and a 19-table database. It
 sells into a simulated market with hidden preferences, competitor pressure, and delayed consequences. The main metric
@@ -174,8 +174,8 @@ score_N    = clip(credit_N, +-C) / max(median |credit| so far, F), capped at +-3
   Turns that only read are recorded but do not train. Turns over `CEOBENCH_TRAIN_MAX_TOKENS` (24k, the trainer's
   window) do not train either.
 
-The game is paced to the trainer through `CEOBENCH_PACE_BATCH`, which is the recipe's `recipe.jobs.job-samples` of 8
-(`recipe.yaml`). Before each model call, the harness reports the weeks whose credit window has closed. Then it waits
+The game is paced to the trainer through `CEOBENCH_PACE_BATCH`, which is `recipe.jobs.job-samples` of
+`recipe.yaml`, 8. Before each model call, the harness reports the weeks whose credit window has closed. Then it waits
 until every filled job has committed a snapshot. So a policy trained on every week reported so far plays each week.
 
 - A wait longer than `CEOBENCH_PACE_TIMEOUT_S` (20 minutes) is forgiven.
@@ -313,6 +313,7 @@ harness/               the benchmark's bash agent (imports reef_client, not reef
   tools.py               its six tools, run in the agent's workspace inside the task container
   harbor_agent.py        plays one trial with the agent served by Reef and its weeks credited
   report.py              the reward, from weeks and valuation to scaled scores, posting, and the pacer
+  values.py              the JSON value type that the harness modules share
 serve.yaml             Reef + Ray + Slime/Megatron + SGLang, Qwen3.6-27B through LoRA, critic on the actor GPUs
 recipe.yaml            the recipe file of the sao algorithm, which run.sh mounts on the rollout's scenario
 docker-compose.yaml    the stack in the reef image with host networking and six GPUs

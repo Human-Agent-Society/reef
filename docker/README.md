@@ -2,9 +2,9 @@
 
 The Reef image bundles the full runtime (Slime, SGLang, Ray, Megatron)
 so that a deployment runs entirely inside one image as plain processes. There
-is no docker-compose layer: `reef serve -c <config>` reads the YAML's
-`services` list and starts each declared process directly, with PID/log files
-under `/tmp/reef-stack`.
+is no docker-compose layer: `reef serve -c <config>` derives the processes from
+the deployment file and starts each one directly, with PID and log files in
+`reef.run-dir` (`.reef/run` by default).
 
 ## Build
 
@@ -15,8 +15,8 @@ docker build -f docker/Dockerfile.reef -t reef .
 The image inherits the GPU training stack and installs Reef's exact runtime
 pin from `pyproject.toml`, together with SGLang, Ray, and the training
 dependencies. Having the runtime in the image does not start it: `reef serve`
-starts only the `services` that your config lists and the ones that its
-training backend needs.
+starts only the processes that your deployment file's components and its
+training backend need.
 
 Reef's serving engines run the base image's SGLang, so LoRA training
 (`--megatron-lora-rank`) works on any weight-training recipe without a
@@ -42,8 +42,8 @@ bit-identical to the engine's only when all of these are true:
 * SGLang is the base image's. With another `SLIME_IMAGE_TAG`, check the
   features again.
 
-The change was tested with transformers 5.12.1 and 5.13.0. The image
-installs 5.12.1. The build fails if the image has a version outside 5.12 and
+The change was tested with transformers 5.12.1 and 5.13.0. The image has
+5.12.1, from the base image. The build fails if the image has a version outside 5.12 and
 5.13, because the change then does nothing.
 
 The build also applies `docker/patch/slime_thd_cp1_indices.patch`. Without it,
@@ -53,7 +53,7 @@ odd length.
 THUDM/slime#2376 fixes the call site. This patch is a helper-side variant
 with the same result.
 
-The image also replaces the base's FlashInfer with 0.7.0. Earlier snapshots
+The image also replaces the base's FlashInfer with 0.7.2.post1. Snapshots before 0.7.0
 can compute wrong attention in SGLang's default `flashinfer` backend (upstream
 FlashInfer issue #2896), so rollout log-probs drift from the trained policy.
 If you serve from another environment with FlashInfer older than 0.7.0, set
@@ -88,8 +88,9 @@ docker build -f docker/Dockerfile.reef --target tttd \
 | `recipes/basic/external-provider.yaml` | Reef proxying to an HTTP provider | no | no |
 | `recipes/<method>/examples/<example>/serve.yaml` | Ray + inference component + Reef with Slime training | 2+ | yes |
 
-A config names components (inference, training, recipe), not processes. `reef serve` derives the
-processes from them and starts each one after the processes it depends on are ready. See
+A deployment file names components (inference, training), not processes; each scenario mounts
+its recipe. `reef serve` derives the processes from the components and starts each one after
+the processes it depends on are ready. See
 [Evolve your model](https://reefinfra.ai/docs/user-guide/evolve-your-model/) for the training
 flow and data contract.
 
@@ -114,7 +115,8 @@ reef serve -c recipes/basic/external-provider.yaml
 
 ## Persistence and cleanup
 
-Agent records and exported checkpoints persist under `reef.state_dir`
-(`/var/lib/reef` by default). Stop the processes (`kill` the PIDs in
+Agent records persist under `storage.agent-record-dir` (`.reef/agent-record` by
+default), and published versions under `storage.artifact-repository`
+(`.reef/artifacts.git`). Stop the processes (`kill` the PIDs in
 `reef.run-dir`) but keep state; to also delete recorded agent records,
-remove that directory.
+remove the agent record directory.

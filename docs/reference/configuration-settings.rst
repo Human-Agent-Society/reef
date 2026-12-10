@@ -1037,7 +1037,7 @@ The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:Harnes
    ``recipe.config.evolution.evaluation.max-collected-per-client`` : integer : 5
        The most prompts collection adds per tagged client (the x-reef-tag-client tag, else the session tag); 0 sets no per-client limit. Untagged traffic has no per-client limit.
 
-**recipe.config.evolution.method.config.** With ``method.module: reef.train.harness_backend.agent:AgentMethod``.
+**recipe.config.evolution.method.config.** With ``method.module: reef.train.harness_backend.agent.method:AgentMethod``.
 
 .. container:: config
 
