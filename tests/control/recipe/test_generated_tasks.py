@@ -779,7 +779,7 @@ def test_a_processor_configuration_that_cannot_train_is_refused(config: dict[str
         processor(**config)
 
 
-def test_rounds_need_a_description_the_generator_and_task_storage() -> None:
+def test_rounds_need_a_description_the_generator_and_task_storage(tmp_path: Path) -> None:
     def built(**config: object) -> GeneratedTaskSamples:
         context = PipelineContext("tasks")
         sample_settings, _ = stage_settings({"rounds": 1, **config})
@@ -793,6 +793,12 @@ def test_rounds_need_a_description_the_generator_and_task_storage() -> None:
         built(description="x", generator_url="${endpoints.generator}")
     with pytest.raises(ValueError, match="task storage"):
         built(description="x", generator_url="http://g:8910")
+    # The samples service builds the class with the task storage alone; only the stage needs the samples.
+    context = PipelineContext("tasks", task_storage=task_storage(tmp_path))
+    sample_settings, _ = stage_settings({"rounds": 1, "description": "x", "generator_url": "http://g:8910"})
+    samples = GeneratedTaskSamples(context, sample_settings, task_generator=ScriptedGenerator())
+    with pytest.raises(ValueError, match="samples of a scenario session"):
+        samples.make_stage(context)
 
 
 # ---------------------------------------------------------------------------- replay from the trainer's records

@@ -485,8 +485,9 @@ class GeneratedTaskSamples(ReportSamples):
     ``TaskGenerator`` or None, ``generator_client`` the generator process that it calls or None, and ``generations``
     runs the stage's generation jobs, or is None: then the stage runs them at once (``LocalGenerations``) when rounds
     run, until control gives it the samples queue (``GeneratedTaskStage.use_generations``). The constructor refuses
-    rounds without a task generator, without the generator's address, or without the task storage and the samples of
-    a scenario session (``ValueError``).
+    rounds without a task generator, without the generator's address, or without the task storage of a scenario
+    session (``ValueError``). Its stage also needs the samples of the session; the samples service, which only runs
+    the jobs, needs none.
 
     Purpose: control builds it for the trainer's stage, and the samples service builds it again from the same config
     for each ``generate_tasks`` item and runs the job with its ``generation_runner``.
@@ -521,8 +522,8 @@ class GeneratedTaskSamples(ReportSamples):
                         "when the deployment has a generator section"
                     )
                 generator_client = HttpGenerator(generator_url)
-            if context.task_storage is None or context.samples is None:
-                raise ValueError("rounds need the task storage and the samples of a scenario session")
+            if context.task_storage is None:
+                raise ValueError("rounds need the task storage of a scenario session")
         self.task_generator = task_generator
         self.generator_client = generator_client
         self.generations = generations
@@ -589,7 +590,8 @@ class GeneratedTaskStage(ReportStage):
     jobs, which are not records, so the stage makes no sample from records. A terminal report owns its sources.
 
     **Rounds.** The round limit is ``rounds``. It counts the rounds that finished a generation and the rounds whose
-    generation ran out of attempts; a round of sessions that a complete generation already used does not count. A
+    generation ran out of attempts; a round of sessions that a complete generation already used does not count, nor
+    a round whose job did not run (``Failed``), such as a ``generate_tasks`` item that the samples service failed. A
     start reads the next round number and the complete generations from the task store. A restart counts complete
     generations only, so a generation that ran out of attempts gets new attempts after a restart. A round is due
     when no round is running, the limit is not reached, the stage's ``TaskTraining`` has room for more train tasks
@@ -684,6 +686,8 @@ class GeneratedTaskStage(ReportStage):
         self.source_calls: dict[str, bool] = {}
         self.waiting_sources: list[SourceSession] = []
         self.rounds = settings.rounds
+        if self.rounds > 0 and context.samples is None:
+            raise ValueError("rounds need the samples of a scenario session: the stage stores their tasks there")
         task_generator = samples.task_generator
         self.task_generator = task_generator
         self.generator_client = samples.generator_client
@@ -970,7 +974,8 @@ class GeneratedTaskStage(ReportStage):
             if isinstance(outcome, Failed):
                 self.last_error = f"{outcome.receipt} did not finish; see the service log"
                 logger.error("generated-task %s failed on scenario %r", outcome.receipt, self.scenario)
-                finished.append(RoundResult(retry=True))
+                # The job did not run, so no attempt of the generation failed: the round does not count.
+                finished.append(RoundResult(counts=False, retry=True))
                 continue
             if not isinstance(outcome, GenerationOutcome):
                 raise TypeError("the generation jobs must hand back a GenerationOutcome")
