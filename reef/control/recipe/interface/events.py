@@ -17,6 +17,7 @@ from reef.core.evaluation import PolicyEvaluation
 from reef.core.job_data import JobOutcome
 from reef.core.records_types import AgentRecord
 from reef.core.training_request import TrainingRequest
+from reef.core.trajectory.index import RecordLink
 from reef.samples.staleness import ServedArtifacts
 
 
@@ -45,15 +46,20 @@ class RecordArrived(RecipeEvent):
     """A record of the scenario: a model call, a report, the end of a trajectory, or an uploaded trajectory.
 
     Values: ``record`` is the ``AgentRecord``. ``replay`` is true when control gives again a retained record that no
-    job consumed, after a start, a reload or a new recipe; a recipe rebuilds its state from such records.
+    job consumed, after a start, a reload or a new recipe; a recipe rebuilds its state from such records. ``link`` is
+    the record's place in its trajectory tree, which the store made when it wrote the record
+    (``DataStore.record_links``), or None for a record that the store did not link, such as one that a test gives: a
+    recipe then links the record by its content (``TrajectoryIndex.add``).
     """
 
     kind: ClassVar[str] = "record"
     record: AgentRecord
     replay: bool = False
+    link: RecordLink | None = None
 
     def fields_json(self) -> dict[str, Any]:
-        return {"record": self.record.to_json(), "replay": self.replay}
+        link = None if self.link is None else {"parent": self.link.parent, "entry_count": self.link.entry_count}
+        return {"record": self.record.to_json(), "replay": self.replay, "link": link}
 
 
 @dataclass(frozen=True)
@@ -224,7 +230,12 @@ def event_from_json(value: Mapping[str, Any]) -> RecipeEvent:
     """
     kind = value["kind"]
     if kind == RecordArrived.kind:
-        return RecordArrived(AgentRecord.from_json(value["record"]), value["replay"])
+        link = value["link"]
+        return RecordArrived(
+            AgentRecord.from_json(value["record"]),
+            value["replay"],
+            None if link is None else RecordLink(link["parent"], link["entry_count"]),
+        )
     if kind == TimePassed.kind:
         return TimePassed(value["now"])
     if kind == ServedChanged.kind:

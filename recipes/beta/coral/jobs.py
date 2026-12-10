@@ -43,16 +43,16 @@ class CoralJobData(Jobs):
         groups: dict[str, list[TrajectorySample]] = {}
         for sample in trajectories(data):
             groups.setdefault(coral_group_id(sample), []).append(sample)
-        # 2. Log each group's rewards.
+        # 2. Log each group's rewards. A metric is a number, so the group's parent goes to the log line.
         for parent, group in groups.items():
             rewards = tuple(trajectory_reward(sample) for sample in group)
+            logger.info("CORAL group %s: %d siblings, rewards %s", parent, len(group), rewards)
             if all(reward == rewards[0] for reward in rewards[1:]):
                 # Constant-reward group: keep it for a well-defined zero-gradient
                 # step rather than starving the barrier (mirrors TTTD's fallback).
                 logger.info("CORAL group %s has constant reward %s", parent, rewards[0])
-            self.experiment_logger.log(
+            self.log_metrics(
                 {
-                    "parent": parent,
                     "siblings": len(group),
                     "reward_min": min(rewards),
                     "reward_max": max(rewards),

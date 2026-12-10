@@ -116,6 +116,13 @@ class MemoryControl(ControlQueries):
         named = set(sample_ids)
         return tuple(self.summary(sample_id) for sample_id in self.entries if sample_id in named)
 
+    def imported_tasks(self, split: str) -> tuple[SampleSummary, ...]:
+        return tuple(
+            self.summary(sample_id)
+            for sample_id, entry in self.entries.items()
+            if entry.origin == "imported" and split == "train"
+        )
+
     def untrained_samples(self, limit: int, after: str | None = None) -> tuple[SampleSummary, ...]:
         untrained = [sample_id for sample_id, entry in self.entries.items() if not entry.trained and not entry.stale]
         start = 0 if after is None else untrained.index(after) + 1

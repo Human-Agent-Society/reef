@@ -329,7 +329,7 @@ def test_the_dataset_stage_makes_a_requests_job_with_its_parameters() -> None:
     request = TrainingRequest("train", "s", "r", id="r1", parameters={"dataset": {"path": "/d"}})
     data = JobData("scenario:request:r1", (), request=request)
     assert stage.make_job_data((), "scenario:request:r1").samples == ()
-    assert stage.job_parameters(data) == {"objective": OBJECTIVE, "save_interval": 4, "dataset": {"path": "/d"}}
+    assert stage.job_parameters(data, ()) == {"objective": OBJECTIVE, "save_interval": 4, "dataset": {"path": "/d"}}
 
 
 @pytest.mark.unit

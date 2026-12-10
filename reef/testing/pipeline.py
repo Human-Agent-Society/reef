@@ -34,7 +34,7 @@ class OfflineJob:
     """The data and the parameters of one training job, as control submits the job to the training service.
 
     Values: ``data`` is the job data that the recipe's jobs class made from the waiting samples.
-    ``parameters`` are the job's parameters (``Jobs.job_parameters(data)``), such as its ``objective``.
+    ``parameters`` are the job's parameters (``Jobs.job_parameters``), such as its ``objective``.
     Purpose: ``OfflinePipeline.next_job`` makes it, and ``OfflinePipeline.prepare`` reads it.
     """
 
@@ -210,7 +210,8 @@ class OfflinePipeline:
         if not self.pipeline.ready(job_samples):
             return None
         data = self.pipeline.build_job_data(job_samples)
-        job = OfflineJob(data, dict(self.pipeline.jobs.job_parameters(data)))
+        evaluation_tasks = self.pipeline.recipe.evaluation_tasks(self.pipeline.queries)
+        job = OfflineJob(data, dict(self.pipeline.jobs.job_parameters(data, evaluation_tasks)))
         self.pipeline.acknowledge(data.data_id)
         return job
 

@@ -92,6 +92,11 @@ class ControlQueries(ABC):
         that control stored them, without the IDs that name no stored sample."""
 
     @abstractmethod
+    def imported_tasks(self, split: Literal["train", "eval"]) -> tuple[SampleSummary, ...]:
+        """The summaries of the tasks of ``split`` that the scenario imported, whether or not they trained: each one
+        once, in the order that control stored them. A recipe reads the content with ``samples``."""
+
+    @abstractmethod
     def running_job_ids(self) -> tuple[str, ...]:
         """The IDs of the scenario's jobs that have not ended."""
 

@@ -51,7 +51,7 @@ class DatasetJobData(Jobs):
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
         return JobData(data_id, ())
 
-    def job_parameters(self, data: JobData) -> Mapping[str, Any]:
+    def job_parameters(self, data: JobData, evaluation_tasks: tuple[str, ...]) -> Mapping[str, Any]:
         """The recipe's parameters, which every kind shares, with the request's ``parameters`` merged in."""
         defaults = self.context.job_parameters.get("trajectory") or {}
         overrides = {} if data.request is None else data.request.parameters

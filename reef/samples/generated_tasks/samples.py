@@ -47,6 +47,7 @@ from reef.core import AgentRecord, RequestType
 from reef.core.config import config_option
 from reef.core.job_data import JobOutcome, TaskSample
 from reef.core.plugins import PluginConfigError, PluginSettings
+from reef.core.trajectory.index import RecordLink
 from reef.execution.jobs import Failed
 from reef.samples import ReportContext, ReportGrouping, ReportSamples, ReportStage, SampleStage
 from reef.samples.context import PipelineContext
@@ -746,7 +747,7 @@ class GeneratedTaskStage(ReportStage):
         if self.rounds > 0:
             self.generations = generations
 
-    def push(self, record: AgentRecord) -> None:
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         super().push(record)
         if record.request_type is not RequestType.INFERENCE:
             return

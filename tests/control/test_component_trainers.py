@@ -112,7 +112,7 @@ class _HeldJobData(ThresholdJobData):
     evaluating = threading.Event()
     release = threading.Event()
 
-    def job_parameters(self, data: JobData) -> Mapping[str, Any]:
+    def job_parameters(self, data: JobData, evaluation_tasks: tuple[str, ...]) -> Mapping[str, Any]:
         held = type(self)
         held.attempts += 1
         if held.blocks:
@@ -120,7 +120,7 @@ class _HeldJobData(ThresholdJobData):
             assert held.release.wait(30)
         if held.fails:
             raise RuntimeError("proposer away")
-        return super().job_parameters(data)
+        return super().job_parameters(data, evaluation_tasks)
 
 
 @pytest.fixture

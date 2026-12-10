@@ -10,6 +10,7 @@ from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
+from reef.core.trajectory.index import RecordLink
 from reef.evaluation import UpdateCandidate
 from reef.train import JobData, PipelineContext, PreparedHarnessJob, TrainingCommit
 from reef.train.component import SavedCheckpoint, TrainingComponent, TrainingJob
@@ -27,7 +28,7 @@ class ExamplePipeline(TrainingPipeline):
         self.items: list[AgentRecord] = []
         self.pending: JobData | None = None
 
-    def push(self, item: AgentRecord) -> None:
+    def push(self, item: AgentRecord, link: RecordLink | None = None) -> None:
         self.events.append(f"push:{item.agent_record_id}")
         self.items.append(item)
 

@@ -229,7 +229,7 @@ def test_a_training_request_trains_the_samples_that_it_names_as_the_pipeline_doe
     assert len(control.jobs) == 1
     job_data, parameters = control.jobs[0]
     assert (job_data.data_id, job_data.samples) == (data.data_id, rows)
-    assert parameters == dict(reference.pipeline.jobs.job_parameters(data))
+    assert parameters == dict(reference.pipeline.jobs.job_parameters(data, ()))
 
 
 @pytest.mark.unit

@@ -539,12 +539,11 @@ class Trainer:
             return
         reader = self._pipeline.context.records
         if reader is None:
-            self._pipeline.push(item)
+            self._pipeline.push(item, link)
         else:
-            # The record comes from the trainer's stores, so a stage can read it again (``RecordReader.gives``), and
-            # it comes with the link that the store made for it.
-            with reader.giving(item, link):
-                self._pipeline.push(item)
+            # The record comes from the trainer's stores, so a stage can read it again (``RecordReader.gives``).
+            with reader.giving(item):
+                self._pipeline.push(item, link)
 
     def produce_samples(
         self, selection: Selection | None = None, served: ServedArtifacts | None = None

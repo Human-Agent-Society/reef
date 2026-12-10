@@ -129,7 +129,7 @@ def test_a_single_method_recipe_trains_every_job_with_its_default_objective() ->
     assert recipe.parameters_by_kind("slime") == {"trajectory": sft, "task": sft}
     trainer = recipe_trainer(recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
     stage = trainer.pipeline.jobs
-    assert stage.job_parameters(batch("b")) == stage.job_parameters(task("t")) == sft
+    assert stage.job_parameters(batch("b"), ()) == stage.job_parameters(task("t"), ()) == sft
     assert stage.experiment_config() == {"job_parameters": {"trajectory": sft, "task": sft}}
 
 
@@ -154,13 +154,13 @@ def test_a_recipe_method_for_each_kind_reaches_the_component_through_the_default
     )
     loop, stage = trainer.job_loop, trainer.pipeline.jobs
     assert loop is not None
-    loop.submit(JobLoopState(component.base_start), batch("first"), stage.job_parameters(batch("first")))
+    loop.submit(JobLoopState(component.base_start), batch("first"), stage.job_parameters(batch("first"), ()))
     finished = JobLoopState(component.base_start, finished_jobs=1, last_job=JobOutcome("j", "stub", "finished"))
     (tmp_path / "second").mkdir()
     task_files = loop.data_store.task_files
     digest = task_files.write("scenario", tmp_path / "second")
     second = JobData("second", (TaskSample(task_files.path("scenario", digest), files=TaskFiles("scenario", digest)),))
-    loop.submit(finished, second, stage.job_parameters(second))
+    loop.submit(finished, second, stage.job_parameters(second, ()))
     assert [job.parameters for job in component.submitted] == [
         {"objective": "sft", "learning_rate_schedule": SFT.to_dict()},
         {"objective": "rl-objective", "learning_rate_schedule": RL.to_dict()},

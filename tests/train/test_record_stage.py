@@ -26,6 +26,7 @@ from reef.core import AgentRecord, RequestType
 from reef.core.job_data import JobOutcome, WrittenSamples
 from reef.core.tasks import write_harbor_task
 from reef.core.training_request import TrainingRequest
+from reef.core.trajectory.index import RecordLink
 from reef.samples import (
     GroupDecision,
     NoSamples,
@@ -76,7 +77,7 @@ class RecordingStage(EachRecordStage):
         self.pending = False
         self.closed = False
 
-    def push(self, record: AgentRecord) -> None:
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         if record.agent_record_id.startswith("drop"):
             self.ended.add(record.agent_record_id)
             return
@@ -144,7 +145,7 @@ class LaterStage(SampleStage):
         super().__init__(samples)
         self.waiting: dict[str, AgentRecord] = {}
 
-    def push(self, record: AgentRecord) -> None:
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         if record.request_type is not RequestType.INFERENCE:
             self.terminal.add(record.agent_record_id)
             return
@@ -177,7 +178,7 @@ class DroppingThresholdSamples(ThresholdSamples):
 
 
 class DroppingStage(ReportStage):
-    def push(self, record: AgentRecord) -> None:
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         if record.agent_record_id.startswith("drop"):
             self.end_report(record)
             return
@@ -1006,7 +1007,7 @@ def test_a_batching_stage_writes_a_requests_job_data_in_batches_and_holds_one(
     assert data.written_samples == WrittenSamples("trajectory", len(names))
     assert (data.sample_count, data.sample_kind) == (len(names), "trajectory")
     # The job's parameters come from the kind of the written samples, which the data no longer holds.
-    assert processor.jobs.job_parameters(data) == {"rollout": {}}
+    assert processor.jobs.job_parameters(data, ()) == {"rollout": {}}
 
     directory = processor.pending_directory
     assert directory is not None and (directory.sample_count, directory.kind) == (len(names), "trajectory")
@@ -1113,7 +1114,7 @@ def test_imported_train_tasks_are_buffer_samples_of_a_stage_that_trains_them(tmp
     manual.set_training_mode("manual")
     manual.queue_requests([training_request("task-a")])
     data = manual.build_job_data(1)
-    assert manual.jobs.job_parameters(data) == {"rollout": {}}
+    assert manual.jobs.job_parameters(data, ()) == {"rollout": {}}
     with pytest.raises(ValueError, match="cannot train the samples"):
         manual.check_request(training_request("held"))
 

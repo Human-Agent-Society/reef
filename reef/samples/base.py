@@ -18,6 +18,7 @@ from reef.core.errors import inference_incomplete
 from reef.core.job_data import JobOutcome, Sample, TrajectorySample
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
+from reef.core.trajectory.index import RecordLink
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet, RecordSetUnit, SingleSetUnit
 
@@ -239,8 +240,10 @@ class SampleStage(ABC):
         self.waiting: dict[Hashable, RecordSet] = {}
 
     @abstractmethod
-    def push(self, record: AgentRecord) -> None:
-        """Read one record. The stage must not block on network or model calls."""
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
+        """Read one record, with the link that its store made for it (``DataStore.record_links``), or None for a
+        record that no store linked: a stage that links calls into trajectories then links it by its content
+        (``TrajectoryIndex.add``). The stage must not block on network or model calls."""
 
     def use_requests(self, requests: SampleRequests) -> None:
         """Get the samples of the sets that the stage forms from now on from ``requests``. Call it before the stage
@@ -410,5 +413,5 @@ class NoSamples(Samples):
 class NoStage(SampleStage):
     """The stage of ``NoSamples``: it reads each record and keeps nothing."""
 
-    def push(self, record: AgentRecord) -> None:
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         return

@@ -66,6 +66,7 @@ from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, harness_models, harness_served_model
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core.activation import MadeArtifact
 from reef.core.errors import ConfigError
@@ -567,17 +568,14 @@ def test_each_step_evaluates_on_the_eval_split_of_the_imported_tasks_as_the_step
 
         backend = build_harness_backend(built, live, "s")
         batch = JobData("s:1", (recorded_trajectory("a1", {"messages": []}, 0.0),))
-        # The harness stage names the eval split as the trainer reads it when it makes the job's parameters, and the
-        # step evaluates on it.
-        stage = TraceJobData(
-            PipelineContext("s", samples=samples.for_trainer(""), job_parameters={"trajectory": {}}),
-            None,
-            None,
-            evaluation_split=True,
-        )
+        # Control reads the eval split when the recipe makes the job's parameters, the harness stage names it, and
+        # the step evaluates on it.
+        context = PipelineContext("s", samples=samples.for_trainer(""), job_parameters={"trajectory": {}})
+        stage = TraceJobData(context, None, None, evaluation_split=True)
+        pipeline = TrainingPipeline(context, jobs=stage)
 
         def evaluation_tasks() -> list[str]:
-            tasks = stage.job_parameters(batch)["evaluation_tasks"]
+            tasks = pipeline.recipe.job_parameters(batch, pipeline.queries)["evaluation_tasks"]
             prepared = backend.prepare_job(
                 batch, HarnessState().to_json(), 0, head=head_of(backend), seed_tasks=tuple(tasks)
             )
