@@ -8,6 +8,7 @@ from collections.abc import Mapping
 
 from reef.core.job_data import TrajectorySample
 from reef.core.records_types import AgentRecord, RequestType
+from reef.core.trajectory.index import RecordLink
 from reef.execution.jobs import SupportsReceipt
 from reef.samples import Samples, SampleStage, SingleRecordSet, TrajectorySamples
 from reef.samples.context import PipelineContext
@@ -25,7 +26,7 @@ class EachRecordSamples(Samples, ABC):
 class EachRecordStage(SampleStage):
     """Form each inference record as one set, in arrival order, and end every other record untouched."""
 
-    def push(self, record: AgentRecord) -> None:
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         if record.request_type is not RequestType.INFERENCE:
             self.terminal.add(record.agent_record_id)
             return

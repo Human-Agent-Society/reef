@@ -36,23 +36,15 @@ class RecordReader(ABC):
 
     def __init__(self) -> None:
         self.given: AgentRecord | None = None
-        #: The link that the store made for ``given`` when it wrote it, or None.
-        self.given_link: RecordLink | None = None
 
     @contextmanager
-    def giving(self, record: AgentRecord, link: RecordLink | None = None) -> Iterator[None]:
-        """Mark ``record``, which the trainer read from its stores, as ``given`` until the block ends, with the link
-        that its store made for it (``DataStore.record_links``), when it has one."""
-        self.given, self.given_link = record, link
+    def giving(self, record: AgentRecord) -> Iterator[None]:
+        """Mark ``record``, which the trainer read from its stores, as ``given`` until the block ends."""
+        self.given = record
         try:
             yield
         finally:
-            self.given, self.given_link = None, None
-
-    def link_of(self, record: AgentRecord) -> RecordLink | None:
-        """The store's link of ``record`` when the trainer gives it now with one, else None: a stage then links the
-        record by its content (``TrajectoryIndex.add``)."""
-        return self.given_link if self.gives(record) else None
+            self.given = None
 
     def links(self, records: Sequence[AgentRecord]) -> dict[str, RecordLink]:
         """The store's link of each record of ``records`` that its store linked, by record ID, read together. The
@@ -83,8 +75,8 @@ class PipelineContext:
 
     scenario: str
     report_type: type[Report] | None = None
-    #: The scenario's experiment logger. A stage logs finite numeric metrics under its method's namespace
-    #: (``ExperimentLogger.log``); the logger does nothing when tracking is off.
+    #: The scenario's experiment logger, which control writes to: a jobs class asks for its metrics with
+    #: ``Jobs.log_metrics``, and control logs them (``LogMetrics``). The logger does nothing when tracking is off.
     experiment_logger: ExperimentLogger = field(default_factory=NullExperimentLogger)
     training_mode: str = "auto"
     #: The contract the scenario's ingress admits, when it is wider than ``report_type``: a report it

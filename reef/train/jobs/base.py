@@ -23,7 +23,6 @@ from reef.core.job_data import JobData, Sample
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError, PluginSettings
 from reef.core.records_types import RequestType
 from reef.core.values import deep_merge
-from reef.observability import ExperimentLogger
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
 
@@ -120,6 +119,9 @@ class Jobs(ABC, Plugin):
     #: With True, the pipeline builds a request's job data in batches and holds one batch, so its memory does not
     #: grow with the number of samples that the request names (``TrainingPipeline.build_job_data``).
     builds_job_data_in_batches: bool = False
+    #: Whether ``job_parameters`` reads the paths of the scenario's imported ``eval`` tasks: control then reads them
+    #: for each job and passes them (``evaluation_tasks``); another class gets none.
+    reads_evaluation_tasks: bool = False
     #: The settings dataclass of the stage's config (``recipe.jobs`` of a deployment file).
     settings_type: ClassVar[type[JobsSettings]] = JobsSettings
 
@@ -138,6 +140,9 @@ class Jobs(ABC, Plugin):
         self.scenario = context.scenario
         #: The stage's config, parsed by ``settings_type``; ``from_config`` sets it.
         self.settings: JobsSettings = JobsSettings()
+        #: The metrics that ``log_metrics`` took and ``take_metrics`` has not given yet: pairs of a namespace and
+        #: the values by name.
+        self.pending_metrics: list[tuple[str, dict[str, float]]] = []
         stage = type(self).__name__
         #: The fewest samples one job trains; None when the stage sets no job size (a trainer that trains nothing).
         self.job_samples = job_samples
@@ -187,10 +192,17 @@ class Jobs(ABC, Plugin):
         stage.settings = settings
         return stage
 
-    @property
-    def experiment_logger(self) -> ExperimentLogger:
-        """The scenario logger shared by its recipe, pipeline, and backend."""
-        return self.context.experiment_logger
+    def log_metrics(self, values: Mapping[str, float], *, namespace: str) -> None:
+        """Ask control to log the finite numbers ``values``, by name, to experiment tracking under the non-empty
+        ``namespace``. The class writes to no tracker itself: control logs the values after the event during which
+        the class made them (``take_metrics``, ``reef.control.recipe.interface.LogMetrics``)."""
+        self.pending_metrics.append((namespace, dict(values)))
+
+    def take_metrics(self) -> tuple[tuple[str, dict[str, float]], ...]:
+        """The metrics that ``log_metrics`` took since the last call, in order; they are not given again."""
+        metrics = tuple(self.pending_metrics)
+        self.pending_metrics.clear()
+        return metrics
 
     @abstractmethod
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
@@ -207,7 +219,7 @@ class Jobs(ABC, Plugin):
         or none for a stage that ``reads_requests``.
         """
 
-    def job_parameters(self, data: JobData) -> Mapping[str, Any]:
+    def job_parameters(self, data: JobData, evaluation_tasks: tuple[str, ...]) -> Mapping[str, Any]:
         """The parameters of the training job that trains ``data``: ``context.job_parameters`` of its samples' kind,
         with its request's ``parameters`` merged in (``deep_merge``): nested objects merge key by key, and every
         other value of the request wins.
@@ -216,8 +228,10 @@ class Jobs(ABC, Plugin):
         another algorithm does not get them: its job holds only the ``algorithm_options`` that the request gives.
 
         Together with ``make_job_data``, this is the stage's function from the selected samples to the job: the
-        data, and the parameters that the job loop submits with it. The result depends only on ``data``, which
-        holds the request, since a resubmission after a restart must name the same job. The training
+        data, and the parameters that the job loop submits with it. ``evaluation_tasks`` holds the task path of
+        each imported ``eval`` task of the scenario, in store order, for a class that ``reads_evaluation_tasks``, and
+        is empty for another class. The result depends only on ``data``, which holds the request, and on
+        ``evaluation_tasks``, since a resubmission after a restart must name the same job. The training
         component checks the result. Raise ``ValueError`` for data with both trajectories and tasks, and for a
         kind that the recipe gives no parameters when no request gives any. Data with no sample has no
         parameters: a harness step trains such data, and a harness step takes none.

@@ -269,7 +269,7 @@ def test_a_harness_jobs_class_holds_the_settings_that_it_parsed() -> None:
         environ={},
     )
     assert stage.settings == TraceJobDataSettings(job_samples=3, evaluation_split=True)
-    assert (stage.job_samples, stage.evaluation_split) == (3, True)
+    assert (stage.job_samples, stage.reads_evaluation_tasks) == (3, True)
 
 
 @pytest.mark.unit

@@ -28,6 +28,7 @@ from reef.control.recipe.interface import (
     JobPlanEntry,
     JobSlotFree,
     KeepInactive,
+    LogMetrics,
     MakeNamedSample,
     MakeSamples,
     MarkStale,
@@ -82,7 +83,7 @@ class ClassicRecipe(RecipeAlgorithm):
 
     Operations (``handle``):
 
-    - a record goes to the stage (``SampleStage.push``), and time to its ``advance``, on the monotonic clock that the
+    - a record goes to the stage with its link (``SampleStage.push``), and time to its ``advance``, on the monotonic clock that the
       stages keep (``SampleStage.next_due``); a job's end to its ``job_ended``; the stage releases a record that it
       ended once a commit consumed it (``RecordsConsumed``);
     - after each event, each unit that the stage made ready becomes ``MakeSamples``, each sample that it made from no
@@ -90,7 +91,11 @@ class ClassicRecipe(RecipeAlgorithm):
     - new served artifacts make the recipe judge its untrained samples against ``max_artifact_lag``
       (``lags_behind``): ``MarkStale``;
     - a free job slot, in ``auto`` mode, gives ``StartJob`` of the next automatic job (``automatic_entries``) when it
-      holds at least ``sample_count`` samples; a training request gives ``StartJob`` of the samples that it names;
+      holds at least ``sample_count`` samples; a training request gives ``StartJob`` of the samples that it names.
+      A jobs class that ``reads_evaluation_tasks`` gets the scenario's imported ``eval`` tasks, which the recipe reads
+      through ``ControlQueries.imported_tasks``;
+    - the metrics that the jobs class logged while the recipe handled the event (``Jobs.log_metrics``) become
+      ``LogMetrics``, after the other decisions;
     - a made or evaluated artifact asks the rule: ``Activate`` or ``KeepInactive``.
 
     Purpose: control runs every recipe written before the interface through it (``reef.control.trainers``).
@@ -132,7 +137,7 @@ class ClassicRecipe(RecipeAlgorithm):
             return (self.activation(event),)
         decisions: list[RecipeDecision] = []
         if isinstance(event, RecordArrived):
-            self.stage.push(event.record)
+            self.stage.push(event.record, event.link)
         elif isinstance(event, TimePassed):
             self.stage.advance(time.monotonic())
         elif isinstance(event, JobEnded):
@@ -151,6 +156,7 @@ class ClassicRecipe(RecipeAlgorithm):
             decisions.append(self.request_job(event.request, control))
         elif isinstance(event, JobSlotFree):
             decisions.extend(self.automatic_job(event, control))
+        decisions.extend(LogMetrics(namespace, values) for namespace, values in self.jobs.take_metrics())
         return tuple(decisions)
 
     def activation(self, event: ArtifactMade | ArtifactEvaluated) -> RecipeDecision:
@@ -283,7 +289,7 @@ class ClassicRecipe(RecipeAlgorithm):
         written = WrittenSamples(None, 0) if not plan_entries else WrittenSamples(kinds.pop(), len(plan_entries))
         data = JobData(data_id, (), request=request, written_samples=written)
         plan = JobPlan(tuple(plan_entries), tuple(left_out))
-        return StartJob(plan, self.job_parameters(data), request.id)
+        return StartJob(plan, self.job_parameters(data, control), request.id)
 
     def job(
         self,
@@ -319,12 +325,23 @@ class ClassicRecipe(RecipeAlgorithm):
         plan_entries = tuple(plan_entry(sample, stored, groups) for sample in data.samples)
         kept = {entry.sample_id for entry in plan_entries}
         plan = JobPlan(plan_entries, tuple(sample_id for sample_id in sample_ids if sample_id not in kept))
-        return StartJob(plan, self.job_parameters(data), None if request is None else request.id)
+        return StartJob(plan, self.job_parameters(data, control), None if request is None else request.id)
 
-    def job_parameters(self, data: JobData) -> dict[str, Any]:
+    def job_parameters(self, data: JobData, control: ControlQueries) -> dict[str, Any]:
         """The parameters of the job of ``data`` (``Jobs.job_parameters``); none for a recipe whose context gives no
         job parameters at all, such as the pipeline of a trainer that submits no job."""
-        return dict(self.jobs.job_parameters(data)) if self.context.job_parameters else {}
+        if not self.context.job_parameters:
+            return {}
+        return dict(self.jobs.job_parameters(data, self.evaluation_tasks(control)))
+
+    def evaluation_tasks(self, control: ControlQueries) -> tuple[str, ...]:
+        """The task path of each imported ``eval`` task of the scenario, each once, in store order, for a jobs class
+        that ``reads_evaluation_tasks``; none for another class."""
+        if not self.jobs.reads_evaluation_tasks:
+            return ()
+        summaries = control.imported_tasks("eval")
+        tasks = control.samples(tuple(summary.sample_id for summary in summaries))
+        return tuple(dict.fromkeys(str(task.task_path) for task in tasks if isinstance(task, TaskSample)))
 
     def close(self) -> None:
         """Close the jobs class and the stage; safe to call more than once. After it returns, no background worker of

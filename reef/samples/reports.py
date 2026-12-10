@@ -25,7 +25,7 @@ from reef.core.plugins import NoSettings, PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import Report, ReportValidationError, validate_report_payload
 from reef.core.trajectory.atif import make_trajectory
-from reef.core.trajectory.index import TrajectoryIndex, declared_parent
+from reef.core.trajectory.index import RecordLink, TrajectoryIndex, declared_parent
 from reef.samples.base import SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet, RecordSetUnit
@@ -380,8 +380,6 @@ class ReportStage(SampleStage):
     def __init__(self, samples: ReportSamples, context: PipelineContext) -> None:
         super().__init__(samples)
         self.scenario = context.scenario
-        #: The reader of the records that the trainer gives from its stores, with their links; None without stores.
-        self.records = context.records
         self.report_type = context.report_type
         self.admitted_report_type = context.admitted_report_type
         self.grouping = samples.grouping
@@ -402,7 +400,7 @@ class ReportStage(SampleStage):
 
     # ------------------------------------------------------------- formation
 
-    def push(self, record: AgentRecord) -> None:
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         if record.scenario != self.scenario:
             raise ReportValidationError("records must belong to the pipeline's scenario")
         if record.request_type is RequestType.INFERENCE:
@@ -410,7 +408,7 @@ class ReportStage(SampleStage):
             # The store linked the record when it wrote it; a record that the trainer does not give is linked by content.
             self.trajectories.add(
                 record,
-                link=None if self.records is None else self.records.link_of(record),
+                link=link,
                 named_parent=declared_parent(record.payload),
             )
             return

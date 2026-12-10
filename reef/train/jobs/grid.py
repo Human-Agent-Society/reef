@@ -179,7 +179,7 @@ class SiblingDemonstrationJobData(Jobs):
             solutions_used += solution is not None
             feedback_used += feedback is not None
         # The metrics keep the names that the sdpo algorithm's runs log (sdpo/solution_fraction and the others).
-        self.experiment_logger.log(
+        self.log_metrics(
             {
                 "step": samples[0].metadata["grid"]["step"],
                 "samples": len(samples),

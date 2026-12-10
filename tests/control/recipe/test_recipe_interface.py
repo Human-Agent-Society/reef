@@ -43,6 +43,7 @@ from reef.core.evaluation import PolicyEvaluation, PolicyHarness, PolicyModel, R
 from reef.core.job_data import JobOutcome
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
+from reef.core.trajectory.index import RecordLink
 from reef.samples.staleness import ServedArtifacts
 
 RECORD = AgentRecord.create(
@@ -69,6 +70,8 @@ PLAN = JobPlan(
 EVENTS = [
     RecordArrived(RECORD),
     RecordArrived(RECORD, replay=True),
+    RecordArrived(RECORD, link=RecordLink("call-0", 3)),
+    RecordArrived(RECORD, link=RecordLink(None, 0)),
     TimePassed(100.0),
     ServedChanged(ServedArtifacts(("artifact-1", "artifact-2"), frozenset({"artifact-3"}), 4)),
     JobEnded("job-1", JobOutcome("job-1", "slime", "finished", {"loss": 0.5})),

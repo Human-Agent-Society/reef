@@ -38,7 +38,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from itertools import batched
-from typing import Any
+from typing import Any, Literal
 
 from reef.control.recipe.classic import REQUEST_BATCH_SAMPLES, ClassicRecipe
 from reef.control.recipe.interface import (
@@ -46,6 +46,7 @@ from reef.control.recipe.interface import (
     JobEnded,
     JobPlan,
     JobSlotFree,
+    LogMetrics,
     MakeNamedSample,
     MakeSamples,
     MarkStale,
@@ -66,6 +67,7 @@ from reef.core.job_data import JobOutcome, SampleKind, WrittenSamples
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import Report
 from reef.core.training_request import TrainingRequest
+from reef.core.trajectory.index import RecordLink
 from reef.core.values import JsonValue
 from reef.observability import ExperimentLogger
 from reef.samples import NoSamples, Samples, SampleStage
@@ -423,7 +425,7 @@ class TrainingPipeline:
         return decisions
 
     def carry_out(self, decisions: Sequence[RecipeDecision]) -> None:
-        """Carry out the recipe's decisions about samples and records, in order; ``StartJob`` is the caller's.
+        """Carry out the recipe's decisions about samples, records and metrics, in order; ``StartJob`` is the caller's.
 
         - ``MakeSamples``: sample ``i`` of record set ``s`` gets the ID ``<trainer>:<s>:<i>``, or ``<s>:<i>`` for
           the only trainer of a scenario. The samples of more than one sample share the group ``<trainer>:<first
@@ -433,6 +435,7 @@ class TrainingPipeline:
         - ``SkipRecords``: the records end without samples; the trainer's next commit names them
           (``TrainerSamples.end_records``), so they never train after a restart.
         - ``MarkStale``: the samples carry the stale mark (``TrainerSamples.mark_stale``).
+        - ``LogMetrics``: the values go to the scenario's experiment logger (``PipelineContext.experiment_logger``).
 
         After new samples, the pipeline reads the store again (``read_store``).
         """
@@ -462,6 +465,8 @@ class TrainingPipeline:
             elif isinstance(decision, MarkStale):
                 self.check_lease()
                 self.store.mark_stale(decision.sample_ids)
+            elif isinstance(decision, LogMetrics):
+                self.context.experiment_logger.log(dict(decision.values), namespace=decision.namespace)
         if made:
             self.read_store()
         self.received_input = self.received_input or stored
@@ -472,9 +477,10 @@ class TrainingPipeline:
         trainer of a scenario (key ``""``)."""
         return f"{self.store.trainer}:" if self.store.trainer else ""
 
-    def push(self, item: AgentRecord) -> None:
-        """Give the recipe one record (``RecordArrived``)."""
-        self.give(RecordArrived(item))
+    def push(self, item: AgentRecord, link: RecordLink | None = None) -> None:
+        """Give the recipe one record (``RecordArrived``), with the link that its store made for it, or None for a
+        record that no store linked."""
+        self.give(RecordArrived(item, link=link))
 
     def job_ended(self, outcome: JobOutcome) -> None:
         """Give the recipe the outcome of a job whose end the trainer committed (``JobEnded``)."""
@@ -1055,6 +1061,15 @@ class PipelineQueries(ControlQueries):
             self.summary(entry.sample_id, entry.kind, entry.group, entry.component, entry.split)
             for entry in self.pipeline.store.listed(sample_ids)
         )
+
+    def imported_tasks(self, split: Literal["train", "eval"]) -> tuple[SampleSummary, ...]:
+        # A scenario can use one item more than once (RFC #1420): the recipe reads each task once.
+        tasks = {
+            entry.sample_id: self.summary(entry.sample_id, entry.kind, entry.group, entry.component, entry.split)
+            for entry in self.pipeline.store.store.listed_imported_tasks()
+            if entry.split == split
+        }
+        return tuple(tasks.values())
 
     def running_job_ids(self) -> tuple[str, ...]:
         pending = self.pipeline.pending

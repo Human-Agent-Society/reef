@@ -60,11 +60,11 @@ class _BlockingJobData(ThresholdJobData):
     started = Event()
     resume = Event()
 
-    def job_parameters(self, data: JobData) -> Mapping[str, Any]:
+    def job_parameters(self, data: JobData, evaluation_tasks: tuple[str, ...]) -> Mapping[str, Any]:
         if type(self).block:
             type(self).started.set()
             assert type(self).resume.wait(10), "test did not release the cycle"
-        return super().job_parameters(data)
+        return super().job_parameters(data, evaluation_tasks)
 
 
 @dataclass(frozen=True)

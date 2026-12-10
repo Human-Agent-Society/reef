@@ -31,7 +31,7 @@ from reef.core.job_data import TrajectorySample
 from reef.core.plugins import PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory.atif import make_trajectory
-from reef.core.trajectory.index import TrajectoryIndex, declared_parent
+from reef.core.trajectory.index import RecordLink, TrajectoryIndex, declared_parent
 from reef.samples.base import SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet
@@ -168,8 +168,6 @@ class TrajectoryStage(SampleStage):
     def __init__(self, samples: TrajectorySamples, context: PipelineContext) -> None:
         super().__init__(samples)
         self.scenario = context.scenario
-        #: The reader of the records that the trainer gives from its stores, with their links; None without stores.
-        self.records = context.records
         #: The inference records, by ID, until their release.
         self.inferences: dict[str, AgentRecord] = {}
         #: The monotonic time of the call of each inference record that no run holds yet.
@@ -180,7 +178,7 @@ class TrajectoryStage(SampleStage):
         #: The first call that follows each call by the class's ``follows``, by the ID of the call it follows.
         self.followers: dict[str, str] = {}
 
-    def push(self, record: AgentRecord) -> None:
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         if record.scenario != self.scenario:
             raise ValueError("records must belong to the pipeline's scenario")
         if record.request_type is not RequestType.INFERENCE or not self.samples.admits(record):
@@ -194,7 +192,7 @@ class TrajectoryStage(SampleStage):
         # The store linked the record when it wrote it; a record that the trainer does not give is linked by content.
         self.trajectories.add(
             record,
-            link=None if self.records is None else self.records.link_of(record),
+            link=link,
             named_parent=declared_parent(record.payload),
         )
         # A run whose end condition waits no time ends as the record arrives: at the call that the record continues
