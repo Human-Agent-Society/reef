@@ -130,9 +130,11 @@ class TrainingPipeline:
     The trainer-facing methods (``push``, ``ready``, ``build_job_data``, and
     the others) run under the trainer's lock, whichever thread calls them (the
     trainer's worker, the worker's ``background_jobs_running``), and must not block on network or model
-    latency. Stages that call models run that work on a
-    background worker and release it in ``close``, which the owning scenario
-    calls when it drops the pipeline. State that lives only in memory is
+    latency. The samples service does the work that calls models: a judge in
+    ``make_samples``, and the rounds of a generated-task stage
+    (``reef.control.trainers.builder.send_samples``). A stage releases what it
+    holds in ``close``, which the owning scenario calls when it drops the
+    pipeline. State that lives only in memory is
     rebuilt after a restart: the trainer replays the records that no committed
     job data consumed.
     """

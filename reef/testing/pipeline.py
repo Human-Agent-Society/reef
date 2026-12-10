@@ -56,8 +56,8 @@ class OfflinePipeline:
     (``prepare``). Nothing here starts a process, opens a store or calls a model.
 
     ``report`` checks a report as control does before it stores one, and raises ``ReportValidationError`` where
-    control returns 400. A stage that does background work, such as a model judge, needs its worker: this class does
-    not run one.
+    control returns 400. The pipeline makes each sample at once, also a judged one, and runs the rounds of a
+    generated-task stage at once.
     """
 
     def __init__(self, recipe: Recipe, *, backend: str | None = None, scenario: str = "test") -> None:

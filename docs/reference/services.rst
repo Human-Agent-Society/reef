@@ -27,7 +27,7 @@ This page is generated from ``reef/api/contracts.py`` (``python .github/scripts/
      - `serving`_, `inference-owner`_
      - `serving`_, `inference-owner`_
    * - `samples`_
-     - Makes the samples of the record sets that control formed, with the samples class that control names. It keeps nothing between items. In a process that also runs control, control makes the samples itself and queues none.
+     - Makes the samples of the record sets that control formed, with the samples class that control names, and runs the task generation rounds of a generated-task trainer. It keeps nothing between items. In a process that also runs control, control makes the samples of a class that calls no model itself.
      - `samples`_
      - `samples`_
    * - `training`_
@@ -65,7 +65,7 @@ Owns the scenarios: it accepts records and reports, runs the trainers, commits n
   - artifact repository: commits and activation
   - coordination store: served models, the control lease and the work queues
 
-- **What a recipe adds:** The report type (``Recipe.report``), the samples class's choices of which records form a set (``Recipe.samples``), the task generator of a recipe that trains on generated tasks, and the class that makes the data of a job (``Recipe.jobs``). The scenario's activation rule, from its recipe, decides whether a new version serves.
+- **What a recipe adds:** The report type (``Recipe.report``), the samples class's choices of which records form a set (``Recipe.samples``), when a generated-task recipe runs a task generation round, and the class that makes the data of a job (``Recipe.jobs``). The scenario's activation rule, from its recipe, decides whether a new version serves.
 - **Control lease:** Needs the control lease. Standbys wait for it; an instance that loses it stops.
 - **Scaling:** One active instance and any number of standbys. A standby takes over within 10 seconds after a normal stop, and after a crash when the 30-second control lease runs out.
 
@@ -90,7 +90,7 @@ Starts the engines for the versions that each scenario serves, answers model req
 samples
 ~~~~~~~
 
-Makes the samples of the record sets that control formed, with the samples class that control names. It keeps nothing between items. In a process that also runs control, control makes the samples itself and queues none.
+Makes the samples of the record sets that control formed, with the samples class that control names, and runs the task generation rounds of a generated-task trainer. It keeps nothing between items. In a process that also runs control, control makes the samples of a class that calls no model itself.
 
 - **HTTP:** None besides ``GET /healthz``.
 - **Takes work from:** `samples`_
@@ -98,11 +98,12 @@ Makes the samples of the record sets that control formed, with the samples class
 - **Stores:**
 
   - scenario storage: reads the records and the task stores of each item's scenario
+  - task store: a round writes the candidates and publishes the tasks that it generated
   - data store: reads the records that a scenario uses from other scenarios
 
-- **What a recipe adds:** The samples class (``Recipe.samples``): its ``make_samples``. The class must be importable in the process.
+- **What a recipe adds:** The samples class (``Recipe.samples``): its ``make_samples``, a judge that it calls there, and the task generator of a generated-task recipe. The class and the generator must be importable in the process.
 - **Control lease:** No control lease.
-- **Scaling:** Any number of replicas. They share the ``make_samples`` items.
+- **Scaling:** Any number of replicas. They share the ``make_samples`` and ``generate_tasks`` items; the ``generate_tasks`` items of one trainer run one at a time.
 
 training
 ~~~~~~~~
@@ -285,7 +286,7 @@ Hold the inference runtime: only the inference worker that holds this item start
 ``samples``
 ~~~~~~~~~~~
 
-The record selections of each trainer, one at a time per trainer, each of which turns new records into samples; and the samples of record sets that control formed.
+The record selections of each trainer, one at a time per trainer, each of which turns new records into samples; the samples of record sets that control formed; and the jobs of a trainer's task generation rounds, one at a time per trainer.
 
 - **Added by:** `control`_, `samples`_
 - **Run by:** `control`_, `samples`_
@@ -349,6 +350,41 @@ Make the samples of record sets that control formed, with the samples class that
 
    ``sets`` : list of object
        one ``MadeSet`` for each set of the item's ``SampleWork``, in the same order.
+
+``generate_tasks`` items
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+Run one job of a trainer's task generation rounds: a generation, or a delivery of results to the generator.
+
+**Payload**
+
+.. container:: config
+
+   ``component`` : string
+       the non-empty name of the trainer's component.
+   ``trainer`` : string
+       the trainer's key in its scenario: empty for a scenario with one trainer, else ``component``. The job uses the trainer's task store.
+   ``samples`` : string
+       the samples class, a ``GeneratedTaskSamples``, as ``package.module:ClassName``.
+   ``samples_config`` : object
+       the config that the class parses in ``Samples.from_config``.
+   ``report_type`` : string or null
+       the recipe's report type, as ``package.module:ClassName``; null for a recipe without one.
+   ``generation`` : integer or null
+       the non-negative number of the generation to run; null for a job that only sends the generator the results that it has not received.
+   ``source_record_ids`` : list of string
+       the distinct IDs of the round's source records, in the order that the generator gets them; empty for a delivery, and for a generation without sources.
+
+**Result**
+
+.. container:: config
+
+   ``generation`` : integer or null
+       the generation of the item's ``TaskWork``; null for a delivery.
+   ``is_complete`` : boolean
+       whether the generation is complete in the task store; true for a delivery.
+   ``error`` : string
+       empty, or the failure: of the generation's last attempt for an incomplete generation, why a complete generation ended after its failed attempts, or a delivery to the generator that failed.
 
 Metadata keys:
 

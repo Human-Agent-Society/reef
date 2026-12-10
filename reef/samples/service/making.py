@@ -315,20 +315,11 @@ class SampleMaker:
             else import_plugin_class(work.report_type, Report, setting="make_samples report_type")
         )
         with self.sources.opened(scenario) as stores:
-            reader = None if stores.samples is None else TrainerRecords(stores.records, stores.samples)
-            context = PipelineContext(
-                scenario=scenario,
-                report_type=report_type,
-                task_storage=stores.tasks if not work.trainer else ComponentTaskStorage(stores.tasks, work.trainer),
-                samples=None if stores.samples is None else stores.samples.for_trainer(work.trainer),
-                records=reader,
-            )
+            context = trainer_context(scenario, stores, work.trainer, report_type)
             samples = samples_class.from_config(work.samples_config, context=context, environ=self.environ)
             record_ids = [record_id for record_set in work.sets for record_id in record_set.record_ids]
             record_ids += [record_set.next_record_id for record_set in work.sets if record_set.next_record_id]
-            records = (
-                stores.records.read_many(scenario, record_ids) if reader is None else reader.read_many(record_ids)
-            )
+            records = read_records(stores, context, record_ids)
             if samples.model_call_concurrency <= 0:
                 return MadeSamples(
                     tuple(made_set(samples, record_set, records, report_type) for record_set in work.sets)
@@ -338,6 +329,31 @@ class SampleMaker:
             ) as threads:
                 made = threads.map(lambda record_set: made_set(samples, record_set, records, report_type), work.sets)
                 return MadeSamples(tuple(made))
+
+
+def trainer_context(
+    scenario: str, stores: ScenarioStores, trainer: str, report_type: type[Report] | None
+) -> PipelineContext:
+    """The context in which the samples service builds the samples class of the trainer ``trainer`` of ``scenario``
+    (empty for a scenario with one trainer): the trainer's task stores and samples, and a reader of its records
+    (``TrainerRecords``) when the scenario has a sample store."""
+    return PipelineContext(
+        scenario=scenario,
+        report_type=report_type,
+        task_storage=stores.tasks if not trainer else ComponentTaskStorage(stores.tasks, trainer),
+        samples=None if stores.samples is None else stores.samples.for_trainer(trainer),
+        records=None if stores.samples is None else TrainerRecords(stores.records, stores.samples),
+    )
+
+
+def read_records(
+    stores: ScenarioStores, context: PipelineContext, record_ids: Sequence[str]
+) -> Mapping[str, AgentRecord]:
+    """The records of ``record_ids`` that the trainer of ``context`` reads, by ID: from ``context.records``, else from
+    the scenario's record store. A record that neither holds is left out."""
+    if context.records is None:
+        return stores.records.read_many(context.scenario, list(record_ids))
+    return context.records.read_many(list(record_ids))
 
 
 def made_set(
@@ -531,5 +547,7 @@ __all__ = [
     "StoredSampleSources",
     "built_set",
     "made_set",
+    "read_records",
     "set_to_make",
+    "trainer_context",
 ]

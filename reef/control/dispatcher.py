@@ -49,7 +49,7 @@ from reef.core.trajectory.atif import has_image_content
 from reef.core.values import deep_merge
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.observability import ExperimentTracker, NullExperimentTracker
-from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, request_selection
+from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration, request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination, instance_id
@@ -85,6 +85,9 @@ from reef.train.service.worker import (
 from reef.train.training_requests import RequestCancel, TrainingRequestQueue
 
 logger = logging.getLogger(__name__)
+
+#: The generation rounds that one samples service process runs at once, each of another trainer.
+GENERATION_SLOTS = 8
 
 
 @dataclass
@@ -362,19 +365,28 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         if self.services.runs_control or self.services.runs_samples:
             # Control runs the record selections with its loaded scenarios and wakes their trainers. The samples
             # service makes the samples of the record sets that control queued.
+            stage_environ = {} if recipes is None else recipes.stage_environ()
             self.workers.add(
                 SamplesWorker(
                     self.queue,
                     LocalSampleProducers(self.registry, self.local_workers) if self.services.runs_control else None,
                     worker_id=instance_id("samples"),
                     maker=(
-                        SampleMaker(
-                            StoredSampleSources(self.record_storage),
-                            {} if recipes is None else recipes.stage_environ(),
-                        )
+                        SampleMaker(StoredSampleSources(self.record_storage), stage_environ)
                         if self.services.runs_samples
                         else None
                     ),
+                )
+            )
+        if self.services.runs_samples:
+            # The rounds of the generated-task stages run on a worker of their own: a round can take minutes.
+            self.workers.add(
+                SamplesWorker(
+                    self.queue,
+                    None,
+                    worker_id=instance_id("task-generation"),
+                    generation=TaskGeneration(StoredSampleSources(self.record_storage), stage_environ),
+                    slots=GENERATION_SLOTS,
                 )
             )
         #: What each scenario serves, and the changes to it.

@@ -2,10 +2,20 @@
 
 ``worker`` holds the queue protocol (``request_selection``), the ``SampleProducers`` contract and the
 ``SamplesWorker``. ``making`` holds the ``make_samples`` items: the samples of record sets that control formed, which
-control queues (``QueuedSampleRequests``) and the samples service makes (``SampleMaker``). ``records`` reads a trainer's records again by ID (``TrainerRecords``). The service runs the
-samples classes (``reef.samples``).
+control queues (``QueuedSampleRequests``) and the samples service makes (``SampleMaker``). ``generating`` holds the
+``generate_tasks`` items: the jobs of a generated-task stage's rounds, which control queues (``QueuedGenerations``)
+and the samples service runs (``TaskGeneration``). ``records`` reads a trainer's records again by ID
+(``TrainerRecords``). The service runs the samples classes (``reef.samples``).
 """
 
+from reef.samples.service.generating import (
+    GENERATE_TASKS_KIND,
+    GENERATE_TASKS_KIND_CONTRACT,
+    GeneratedTasks,
+    QueuedGenerations,
+    TaskGeneration,
+    TaskWork,
+)
 from reef.samples.service.making import (
     MAKE_SAMPLES_KIND,
     MAKE_SAMPLES_KIND_CONTRACT,
@@ -48,6 +58,8 @@ from reef.samples.service.worker import (
 __all__ = [
     "BACKGROUND_POLL_METADATA_KEY",
     "BACKGROUND_POLL_SECONDS",
+    "GENERATE_TASKS_KIND",
+    "GENERATE_TASKS_KIND_CONTRACT",
     "MAKE_SAMPLES_KIND",
     "MAKE_SAMPLES_KIND_CONTRACT",
     "MAX_BACKGROUND_POLL_SECONDS",
@@ -58,10 +70,12 @@ __all__ = [
     "SAMPLES_QUEUE",
     "TRIGGERS",
     "TRIGGER_METADATA_PREFIX",
+    "GeneratedTasks",
     "ItemSelection",
     "MadeSamples",
     "MadeSet",
     "ProducedSamples",
+    "QueuedGenerations",
     "QueuedSampleRequests",
     "RecordSelection",
     "SampleMaker",
@@ -75,6 +89,8 @@ __all__ = [
     "SelectionRequest",
     "SetToMake",
     "StoredSampleSources",
+    "TaskGeneration",
+    "TaskWork",
     "background_poll_seconds",
     "request_selection",
     "running_progress",
