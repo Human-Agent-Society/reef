@@ -47,6 +47,7 @@ from reef.samples.generated_tasks.generation import (
     GenerationJob,
     GenerationOutcome,
     GenerationRequests,
+    generation_receipt,
 )
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples
 from reef.samples.generated_tasks.training import TASK_STORE_NAME, published_train_tasks, readable_task_item
@@ -209,7 +210,7 @@ class TaskGeneration:
                 return GeneratedTasks(None, True, delivered.error)
             records = read_records(stores, context, work.source_record_ids)
             job = GenerationJob(
-                receipt=f"generation-{work.generation:05d}",
+                receipt=generation_receipt(work.generation),
                 generation=work.generation,
                 source_records=tuple(
                     records[record_id] for record_id in work.source_record_ids if record_id in records

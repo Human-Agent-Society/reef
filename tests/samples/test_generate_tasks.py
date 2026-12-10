@@ -14,9 +14,23 @@ from tests.control.recipe.support import CommittingPipeline, handed_out_names, j
 from tests.support.samples import data_storage, sample_store
 from tests.support.task_service_stubs import task_for
 
+from reef.core import AgentRecord, RequestType
+from reef.core.job_data import TaskSample
 from reef.core.messages import MessageError
 from reef.core.tasks import HarborTask
 from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.generation import (
+    DELIVERY_RECEIPT,
+    DeliveryJob,
+    DeliveryOutcome,
+    GenerationJob,
+    GenerationOutcome,
+    generation_receipt,
+    job_from_json,
+    job_to_json,
+    outcome_from_json,
+    outcome_to_json,
+)
 from reef.samples.generated_tasks.generator import (
     GeneratedTaskResult,
     GeneratorState,
@@ -110,7 +124,7 @@ def queued_rounds(
     stage = pipeline.stage
     assert isinstance(stage, GeneratedTaskStage)
     queue = memory_coordination().work_queue
-    stage.use_generations(
+    pipeline.use_generations(
         QueuedGenerations(
             queue,
             "tasks",
@@ -204,3 +218,16 @@ def test_the_messages_read_back_what_they_wrote() -> None:
     assert TaskWork.from_json(work.to_json()) == work
     result = GeneratedTasks(3, False, "the generator timed out")
     assert GeneratedTasks.from_json(result.to_json()) == result
+
+
+def test_a_job_and_its_outcome_read_back_from_the_json_that_control_and_the_recipe_exchange() -> None:
+    record = AgentRecord.create(scenario="tasks", request_type=RequestType.REPORT, payload={"score": 1.0})
+    task = TaskSample(Path("/tasks/harbor-00002-000"), metadata={"task": {"name": "harbor-00002-000"}})
+    generation = GenerationJob(receipt=generation_receipt(2), generation=2, source_records=(record,))
+    delivery = DeliveryJob(receipt=DELIVERY_RECEIPT)
+    assert [job_from_json(job_to_json(job)) for job in (generation, delivery)] == [generation, delivery]
+    outcomes = (
+        GenerationOutcome(receipt=generation.receipt, generation=2, tasks=(task,), is_complete=True, error=""),
+        DeliveryOutcome(receipt=DELIVERY_RECEIPT, error="the generator is down"),
+    )
+    assert tuple(outcome_from_json(outcome.receipt, outcome_to_json(outcome)) for outcome in outcomes) == outcomes

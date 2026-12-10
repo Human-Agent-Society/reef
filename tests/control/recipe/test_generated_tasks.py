@@ -236,6 +236,18 @@ class DeferredGenerations(InlineGenerations):
             self.outcomes.append(asyncio.run(self.runner.run(job)))
 
 
+def advance_stage(p: TrainingPipeline, now: float) -> None:
+    """Advance the stage of ``p`` to the monotonic time ``now`` as control drives it: the stage first takes how the
+    jobs before ended, then control runs the jobs that the stage submits (``TrainingPipeline.task_generations``)."""
+    stage = p.stage
+    assert isinstance(stage, GeneratedTaskStage)
+    generations = p.task_generations()
+    stage.generations_ended(tuple(generations.poll()))
+    stage.advance(now)
+    for job in stage.take_generation_jobs():
+        generations.submit(job)
+
+
 def task_storage(tmp_path: Path, scenario: str = "tasks") -> TaskStorage:
     """The task stores of a scenario session in a SQLite storage under ``tmp_path``."""
     return scenario_session(tmp_path, scenario)[0].tasks
@@ -453,13 +465,14 @@ def test_results_that_the_generator_did_not_take_are_sent_again_by_a_later_job(t
     assert asyncio.run(p.stage.generation_runner.deliver_results()) == "" and len(task_generator.results) == 2
 
 
-def test_a_worker_that_refuses_a_round_stops_the_rounds_with_the_reason(tmp_path: Path) -> None:
+def test_a_job_that_control_cannot_run_fails_its_round_which_does_not_count(tmp_path: Path) -> None:
     worker = InlineGenerations()
     p, _ = rounds(tmp_path, ScriptedGenerator([generated(0, 0)]), worker=worker, rounds=2)
     worker.close()
-    assert not looked(p) and not p.background_jobs_running()
-    assert generation_numbers(worker) == [0], "no round is tried after the refusal"
-    assert "no further round runs" in p.status()["task_generation"]["last_error"]
+    assert not looked(p)
+    assert set(generation_numbers(worker)) == {0}, "each round tries generation 0 again"
+    status = p.status()["task_generation"]
+    assert status["completed"] == 0 and "generation-00000 did not finish" in status["last_error"]
 
 
 def test_a_restart_hands_out_the_saved_tasks_that_did_not_train_without_generating_again(tmp_path: Path) -> None:
@@ -844,9 +857,9 @@ def replaying_trainer(
             sample_settings,
             task_generator=task_generator,
             generator_client=StandInGenerator(tmp_path / "tasks"),
-            generations=worker,
         )
         pipeline = TrainingPipeline(context, samples=generation, jobs=job_data_stage(batch_settings, context))
+        pipeline.use_generations(worker)
         worker.runner = pipeline.stage.generation_runner
         return pipeline
 
@@ -1751,12 +1764,12 @@ def test_a_round_waits_the_retry_time_before_it_tries_an_incomplete_generation_a
     p, _ = rounds(tmp_path, task_generator, generation_attempts=1, generation_retry_seconds=60)
     stage = p.stage
     assert isinstance(stage, GeneratedTaskStage)
-    stage.advance(1000.0)
-    stage.advance(1001.0)
+    advance_stage(p, 1000.0)
+    advance_stage(p, 1001.0)
     assert len(task_generator.requests) == 1 and stage.next_due() == 1061.0
-    stage.advance(1060.0)
+    advance_stage(p, 1060.0)
     assert len(task_generator.requests) == 1, "a short outage does not use up the attempts"
-    stage.advance(1061.0)
+    advance_stage(p, 1061.0)
     assert len(task_generator.requests) == 2 and stage.next_due() is None
     p.close()
 
@@ -1772,11 +1785,11 @@ def test_a_retry_wait_that_passed_is_no_longer_due(tmp_path: Path, monkeypatch: 
 
     # A collection round fails before the store saves its generation, so no generation is incomplete.
     monkeypatch.setattr(stage.task_store, "begin_generation", failing_begin_generation)
-    stage.advance(1000.0)
-    stage.advance(1600.0)
-    stage.advance(1601.0)
+    advance_stage(p, 1000.0)
+    advance_stage(p, 1600.0)
+    advance_stage(p, 1601.0)
     assert stage.next_due() == 1661.0
-    stage.advance(1700.0)
+    advance_stage(p, 1700.0)
     # No round is due until the next collection, so the samples worker has no time to come back for.
     assert stage.next_due() is None
     p.close()

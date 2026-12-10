@@ -42,7 +42,9 @@ from typing import Any, Literal
 
 from reef.control.recipe.classic import REQUEST_BATCH_SAMPLES, ClassicRecipe
 from reef.control.recipe.interface import (
+    CallFinished,
     ControlQueries,
+    GenerateTasks,
     JobEnded,
     JobPlan,
     JobSlotFree,
@@ -71,10 +73,19 @@ from reef.core.reports import Report
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.core.values import JsonValue
+from reef.execution.jobs import Failed
 from reef.observability import ExperimentLogger
 from reef.samples import NoSamples, Samples, SampleStage
 from reef.samples.base import LaterSampleRequests
 from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.generation import (
+    GenerationRequests,
+    LocalGenerations,
+    job_from_json,
+    outcome_to_json,
+)
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples.generated_tasks.training import TASK_STORE_NAME
 from reef.samples.service import QueuedSampleSets, Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.job_data import JobDataRef
@@ -188,6 +199,11 @@ class TrainingPipeline:
         #: Where control queues the record sets of the recipe's ``RequestSamples`` for the samples service
         #: (``use_sample_queue``); None while the stage makes its samples itself.
         self.sample_sets: QueuedSampleSets | None = None
+        #: Runs the generation and delivery jobs of the recipe's ``GenerateTasks`` (``use_generations``); None until
+        #: the first such job, which then runs in this process (``LocalGenerations``).
+        self.generations: GenerationRequests | None = None
+        #: The jobs that ``generations`` refused, because it was closed; ``produce`` gives them back as failed.
+        self.refused_jobs: list[str] = []
         stage_class = type(self.recipe.samples)
         #: The name of the stage's staleness rule (``staleness_rule``); without one, the stage's class. A judgment
         #: holds for one served commit under one rule.
@@ -442,6 +458,7 @@ class TrainingPipeline:
           (``TrainerSamples.end_records``), so they never train after a restart.
         - ``MarkStale``: the samples carry the stale mark (``TrainerSamples.mark_stale``).
         - ``RequestSamples``: the sets wait for the next ``produce``, which queues them (``use_sample_queue``).
+        - ``GenerateTasks``: the job runs (``task_generations``); ``produce`` gives back how it ended.
         - ``LogMetrics``: the values go to the scenario's experiment logger (``PipelineContext.experiment_logger``).
 
         After new samples, the pipeline reads the store again (``read_store``).
@@ -478,6 +495,9 @@ class TrainingPipeline:
                         f"scenario {self.scenario!r}: the recipe asks for samples, and no queue takes them"
                     )
                 self.sample_sets.keep(decision.sets)
+            elif isinstance(decision, GenerateTasks):
+                if not self.task_generations().submit(job_from_json(decision.request)):
+                    self.refused_jobs.append(decision.call_id)
             elif isinstance(decision, LogMetrics):
                 self.context.experiment_logger.log(dict(decision.values), namespace=decision.namespace)
         if made:
@@ -733,9 +753,30 @@ class TrainingPipeline:
         self.sample_sets = sample_sets
         self.recipe.stage.use_requests(LaterSampleRequests())
 
+    def use_generations(self, generations: GenerationRequests) -> None:
+        """Run the generation and delivery jobs that the recipe asks for (``GenerateTasks``) with ``generations``,
+        such as ``reef.samples.service.QueuedGenerations``. Call it before the pipeline gives a record."""
+        self.generations = generations
+
+    def task_generations(self) -> GenerationRequests:
+        """The ``generations`` that run the recipe's jobs. Without one, the jobs run in this process with a runner of
+        the recipe's generated-task samples class on the scenario's task store (``LocalGenerations``). Raise
+        ``ValueError`` for a recipe without that class, or a pipeline without the task storage of a scenario
+        session."""
+        if self.generations is None:
+            samples = self.samples
+            if not isinstance(samples, GeneratedTaskSamples) or self.context.task_storage is None:
+                raise ValueError(
+                    f"scenario {self.scenario!r}: only a generated-task samples class with the task storage of a "
+                    "scenario session runs task generation jobs"
+                )
+            task_store = self.context.task_storage.open(TASK_STORE_NAME)
+            self.generations = LocalGenerations(samples.generation_runner(self.scenario, task_store))
+        return self.generations
+
     def produce(self) -> bool:
-        """Give the recipe the samples that the samples service made since the last call (``SamplesMade``), then the
-        time (``TimePassed``): the stage takes in background work and the samples that came, forms the sets that are
+        """Give the recipe the samples that the samples service made since the last call (``SamplesMade``), and how
+        each generation job that ended since the last call ended (``CallFinished``), then the time (``TimePassed``): the stage takes in background work and the samples that came, forms the sets that are
         due, and the pipeline stores what it made. Then the pipeline queues the sets that the recipe asked for in this
         step together (``QueuedSampleSets.flush``). Return whether the trainer received new input since the last
         call: a sample stored here or by ``push``, or a training request that the pipeline read.
@@ -746,6 +787,15 @@ class TrainingPipeline:
             made = self.sample_sets.take_results()
             if made:
                 self.give(SamplesMade(tuple(sent for sent, _ in made), tuple(result for _, result in made)))
+        ended = [] if self.generations is None else self.generations.poll()
+        refused, self.refused_jobs = self.refused_jobs, []
+        for outcome in [*ended, *(Failed(receipt) for receipt in refused)]:
+            if isinstance(outcome, Failed):
+                self.give(
+                    CallFinished(outcome.receipt, error=f"{outcome.receipt} did not finish; see the service log")
+                )
+            else:
+                self.give(CallFinished(outcome.receipt, result=outcome_to_json(outcome)))
         self.give(TimePassed(time.time()))
         if self.sample_sets is not None:
             self.sample_sets.flush()
@@ -986,8 +1036,11 @@ class TrainingPipeline:
         """Close the recipe: its jobs class and its stage; safe to call more than once.
 
         After ``close`` returns, no background worker of a stage may touch shared state or deliver further results.
+        The generation jobs take no new job.
         """
         self.recipe.close()
+        if self.generations is not None:
+            self.generations.close()
 
 
 class PipelineQueries(ControlQueries):
