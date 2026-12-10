@@ -18,7 +18,7 @@ How Reef runs a recipe
 ----------------------
 
 .. figure:: ../assets/recipe-by-service-light.svg
-   :alt: The classes of a recipe at their steps of the loop. Control parses each report with the class report. The samples service calls make_sample of the class samples. A jobs class may arrange the samples of a job. The training service calls the class algorithm. Control calls accepts of the class evaluation, which decides whether the new version serves.
+   :alt: The parts of a recipe at their steps of the loop. Control parses each report with the class report. The samples service calls make_sample of the class samples. A jobs class may arrange the samples of a job. The training service trains the job with the algorithm that the recipe names, such as objective sft: a built-in of the training backend. If the evaluation class reads scores, the evaluation service scores the new version on tasks. Control calls accepts of the class evaluation, which decides whether the new version serves.
 
 Your harness calls the model through Reef, and Reef stores each call. When a run ends, your harness reports how
 good the run was. Control receives the report and puts the next piece of work in a queue. The samples, training and
@@ -31,6 +31,11 @@ training backend, which the recipe names by its name, such as ``sft``, and the e
 One more class, ``jobs``, belongs to the samples: it builds the data of one job, and its default takes the samples as
 they come.
 
+Control mounts the recipe on the scenario and stores it. The samples service loads the scenario's stored recipe to
+make its samples. The training service does not load the recipe: each job gives it only the algorithm's name. The
+evaluation service does not load the recipe either. When the evaluation class reads scores, control queues an
+evaluation of the new version, the evaluation service runs the tasks and scores them, and control then asks the class.
+
 .. code:: text
 
    # control, for each POST /reef/report
@@ -42,9 +47,16 @@ they come.
    # control, when enough samples wait
    data = recipe.jobs.make_job_data(samples, data_id)    # the jobs: one job of the samples; the default takes them as they come
 
+   # control, for each job
+   start_job(data, objective=recipe.algorithm)           # the algorithm: only its name, such as "sft"
+
    # training service, for each job
-   signal = recipe.algorithm.prepare_job(data, state)    # the algorithm: how the job trains; state is what the job before returned
+   algorithm = backend.algorithm(job.objective)          # a built-in of the training backend
+   signal = algorithm.prepare_job(data, state)           # how the job trains; state is what the job before returned
    checkpoint = backend.train(data, signal)
+
+   # evaluation service, for each new version, only when the evaluation class reads scores
+   scores = run_and_score(tasks, version)
 
    # control, for each new version: when training publishes it, or when its evaluation finishes
    if recipe.evaluation.accepts(scores):                 # the evaluation: whether the version serves
@@ -223,7 +235,7 @@ that reads a fixed number of runs in each job, such as GEPA's minibatch, names t
 The algorithm
 -------------
 
-The training service trains each job with your algorithm. An algorithm has two parts:
+The training service trains each job with the algorithm that the recipe names. An algorithm has two parts:
 
 - ``prepare_job(data, state)`` runs once for each job, before the training. It gets all the samples of the job and
   ``state``, what ``prepare_job`` of the job before returned (empty for the first job). It returns a
