@@ -1,0 +1,184 @@
+"""``generate_tasks`` items: control's generated-task stage queues each round and each delivery of results, the
+samples service runs them with the generator that it builds from the item's config, and the stage takes in the
+published train tasks from the task store."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Self
+
+import pytest
+from tests.control.recipe.support import CommittingPipeline, handed_out_names, job_data_stage, train_job
+from tests.support.samples import data_storage, sample_store
+from tests.support.task_service_stubs import task_for
+
+from reef.core.messages import MessageError
+from reef.core.tasks import HarborTask
+from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.generator import (
+    GeneratedTaskResult,
+    GeneratorState,
+    TaskGenerator,
+    TaskValidationResult,
+)
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
+from reef.samples.generator.inputs import TaskGenerationRequest
+from reef.samples.service import (
+    GENERATE_TASKS_KIND,
+    GENERATE_TASKS_KIND_CONTRACT,
+    RECORD_SELECTION_KIND,
+    SAMPLES_QUEUE,
+    GeneratedTasks,
+    QueuedGenerations,
+    SamplesWorker,
+    StoredSampleSources,
+    TaskGeneration,
+    TaskWork,
+    selection_triggers,
+)
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.train.jobs import JobsSettings
+
+pytestmark = pytest.mark.unit
+
+
+class CountedGenerator(TaskGenerator):
+    """Makes ``count`` valid tasks of each generation, and notes each generation whose results it took."""
+
+    delivered: list[int] = []
+
+    def __init__(self, count: int) -> None:
+        self.count = count
+
+    @classmethod
+    def from_config(
+        cls, config: Mapping[str, Any], *, scenario: str, environ: Mapping[str, str], state: GeneratorState
+    ) -> Self:
+        return cls(int(config.get("count", 1)))
+
+    async def generate(self, request: TaskGenerationRequest) -> tuple[HarborTask, ...]:
+        number = request.generation
+        return tuple(
+            task_for(f"harbor-{number:05d}-{index:03d}", f"designer-{index}", 9000 + 10 * number + index)
+            for index in range(self.count)
+        )
+
+    async def validate(self, task: HarborTask) -> TaskValidationResult:
+        return TaskValidationResult(())
+
+    async def record_results(self, results: tuple[GeneratedTaskResult, ...], *, generation: int) -> None:
+        CountedGenerator.delivered.append(generation)
+
+
+CONFIG = {
+    "rounds": 1,
+    "description": "shell tasks",
+    "generator_url": "http://127.0.0.1:1",
+    "generator": {"module": f"{__name__}:CountedGenerator", "config": {"count": 2}},
+}
+
+
+def queued_rounds(tmp_path: Path, config: Mapping[str, Any] = CONFIG) -> tuple:
+    """A generated-task pipeline of scenario ``tasks`` whose stage queues its jobs, the queue, and a samples worker
+    that runs them on the same storage."""
+    storage = data_storage(tmp_path / "records")
+    session = storage.open("tasks")
+    samples = sample_store(storage, "tasks", session)
+    context = PipelineContext("tasks", task_storage=session.tasks, samples=samples.for_trainer(""))
+    generated = GeneratedTaskSamples.from_config(CONFIG, context=context, environ={})
+    pipeline = CommittingPipeline(
+        context, session, samples=generated, jobs=job_data_stage(JobsSettings(buffer_size=2), context)
+    )
+    stage = pipeline.stage
+    assert isinstance(stage, GeneratedTaskStage)
+    queue = memory_coordination().work_queue
+    stage.use_generations(
+        QueuedGenerations(
+            queue,
+            "tasks",
+            component="weights",
+            trainer="",
+            samples=generated,
+            samples_config=config,
+            report_type=None,
+            task_store=stage.task_store,
+        )
+    )
+    worker = SamplesWorker(
+        queue, None, worker_id="task-generation", generation=TaskGeneration(StoredSampleSources(storage), {})
+    )
+    return pipeline, queue, worker
+
+
+def generate_items(queue) -> list:
+    return list(queue.items(SAMPLES_QUEUE, scenario="tasks", kind=GENERATE_TASKS_KIND))
+
+
+def test_a_round_runs_in_the_samples_service_and_its_tasks_train_from_the_task_store(tmp_path: Path) -> None:
+    CountedGenerator.delivered.clear()
+    pipeline, queue, worker = queued_rounds(tmp_path)
+
+    pipeline.ready(1)
+    (item,) = generate_items(queue)
+    work = GENERATE_TASKS_KIND_CONTRACT.payload_of(item)
+    assert (work.generation, item.serial_key) == (0, "generate_tasks:tasks:weights")
+    # A delivery that the stage asks for while the round runs waits for it.
+    pipeline.stage.deliver_later()
+    assert len(generate_items(queue)) == 1
+    assert not pipeline.ready(1), "the stage made nothing itself"
+
+    assert worker.run_once() is True
+    (selection,) = queue.items(SAMPLES_QUEUE, scenario="tasks", kind=RECORD_SELECTION_KIND)
+    assert [trigger["name"] for trigger in selection_triggers(selection)] == ["made"]
+    pipeline.ready(1)
+
+    assert sorted(handed_out_names(pipeline)) == ["harbor-00000-000", "harbor-00000-001"]
+    # The job's end saves the results and asks for a delivery, which the next item makes.
+    train_job(pipeline)
+    pipeline.ready(1)
+    delivery = [item for item in generate_items(queue) if not item.final]
+    assert [GENERATE_TASKS_KIND_CONTRACT.payload_of(item).generation for item in delivery] == [None]
+    assert worker.run_once() is True
+    assert CountedGenerator.delivered == [0]
+    pipeline.close()
+
+
+def test_a_round_whose_item_fails_for_good_is_tried_again(tmp_path: Path) -> None:
+    # The samples service builds the class from a config that it refuses: the item fails for good.
+    pipeline, queue, worker = queued_rounds(tmp_path, {**CONFIG, "unknown": 1})
+    pipeline.ready(1)
+    assert worker.run_once() is True
+    (item,) = generate_items(queue)
+    assert item.state == "failed"
+
+    pipeline.ready(1)
+
+    stage = pipeline.stage
+    assert isinstance(stage, GeneratedTaskStage)
+    assert stage.running_round is None and "did not finish" in stage.last_error
+    assert handed_out_names(pipeline) == []
+    pipeline.close()
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: TaskWork("weights", "harness", "m:C", {}, None, 0),
+        lambda: TaskWork("weights", "", "m:C", {}, None, -1),
+        lambda: TaskWork("weights", "", "m:C", {}, None, None, ("r1",)),
+        lambda: TaskWork("weights", "", "m:C", {}, None, 0, ("r1", "r1")),
+        lambda: GeneratedTasks(None, False, "lost"),
+        lambda: GeneratedTasks(0, False, ""),
+    ],
+)
+def test_the_messages_refuse_values_outside_their_definition(build) -> None:
+    with pytest.raises(MessageError):
+        build()
+
+
+def test_the_messages_read_back_what_they_wrote() -> None:
+    work = TaskWork("weights", "weights", "m:C", {"rounds": 1}, "m:R", 3, ("i1", "r1"))
+    assert TaskWork.from_json(work.to_json()) == work
+    result = GeneratedTasks(3, False, "the generator timed out")
+    assert GeneratedTasks.from_json(result.to_json()) == result

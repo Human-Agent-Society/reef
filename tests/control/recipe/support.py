@@ -1,5 +1,5 @@
-"""Shared pieces of the generated-task tests: a scripted generator, an inline worker, and a pipeline that commits each
-job's submission, with the helpers that build and train it."""
+"""Shared pieces of the generated-task tests: a scripted generator, inline generation jobs, and a pipeline that commits
+each job's submission, with the helpers that build and train it."""
 
 from __future__ import annotations
 
@@ -16,8 +16,16 @@ from reef.artifact import SnapshotRef
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.job_data import JobOutcome
 from reef.core.tasks import HarborTask
-from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, SupportsReceipt
+from reef.execution.jobs import Failed
 from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.generation import (
+    DeliveryJob,
+    DeliveryOutcome,
+    GenerationJob,
+    GenerationOutcome,
+    GenerationRequests,
+    GenerationRunner,
+)
 from reef.samples.generated_tasks.generator import (
     GeneratedTaskResult,
     GeneratorState,
@@ -92,38 +100,32 @@ def generated(round_number: int, *indices: int) -> tuple[HarborTask, ...]:
     )
 
 
-class Unbound(BackgroundJobRunner):
-    """The runner of a test worker that runs rounds itself. The real worker thread never calls it."""
-
-    async def run(self, job: SupportsReceipt) -> SupportsReceipt:
-        raise RuntimeError("no processor bound")
-
-
-class InlineWorker(BackgroundJobWorker):
-    """Runs each round the moment it is submitted, on this thread, so a test reads the outcome right away."""
+class InlineGenerations(GenerationRequests):
+    """Runs each generation and delivery job the moment it is submitted, on this thread, with the stage's runner
+    (``runner``, bound once the stage exists), so a test reads the outcome right away. A job that raises ends as
+    ``Failed``; after ``close``, or before a runner is bound, it takes no job."""
 
     def __init__(self) -> None:
-        super().__init__(Unbound(), thread_name="test-rounds", concurrency=1)
-        self.generation: BackgroundJobRunner | None = None
-        self.submitted: list[SupportsReceipt] = []
-        self.outcomes: list[SupportsReceipt] = []
+        self.runner: GenerationRunner | None = None
+        self.submitted: list[GenerationJob | DeliveryJob] = []
+        self.outcomes: list[GenerationOutcome | DeliveryOutcome | Failed] = []
 
-    def submit(self, job: SupportsReceipt) -> bool:
+    def submit(self, job: GenerationJob | DeliveryJob) -> bool:
         self.submitted.append(job)
-        if self.generation is None:
+        if self.runner is None:
             return False
         try:
-            self.outcomes.append(asyncio.run(self.generation.run(job)))
+            self.outcomes.append(asyncio.run(self.runner.run(job)))
         except Exception:
             self.outcomes.append(Failed(job.receipt))
         return True
 
-    def poll(self) -> list[SupportsReceipt]:
+    def poll(self) -> list[GenerationOutcome | DeliveryOutcome | Failed]:
         outcomes, self.outcomes = self.outcomes, []
         return outcomes
 
     def close(self) -> None:
-        self.generation = None
+        self.runner = None
 
 
 class CommittingPipeline(TrainingPipeline):
@@ -184,12 +186,12 @@ def rounds(
     task_generator: ScriptedGenerator,
     service: StandInGenerator | None = None,
     *,
-    worker: InlineWorker | None = None,
+    worker: InlineGenerations | None = None,
     **config: object,
 ) -> tuple[TrainingPipeline, StandInGenerator]:
     """A generated-task pipeline; ``worker`` runs the generation and delivery jobs, inline by default."""
     service = service if service is not None else StandInGenerator(tmp_path / "tasks")
-    worker = worker if worker is not None else InlineWorker()
+    worker = worker if worker is not None else InlineGenerations()
     session, samples = scenario_session(tmp_path)
     context = PipelineContext(
         "tasks",
@@ -201,7 +203,7 @@ def rounds(
         {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, "generation_retry_seconds": 0, **config}
     )
     generation = GeneratedTaskSamples(
-        context, sample_settings, task_generator=task_generator, generator_client=service, worker=worker
+        context, sample_settings, task_generator=task_generator, generator_client=service, generations=worker
     )
     built = CommittingPipeline(
         context,
@@ -209,7 +211,7 @@ def rounds(
         samples=generation,
         jobs=job_data_stage(batch_settings, context),
     )
-    worker.generation = built.stage
+    worker.runner = built.stage.generation_runner
     return built, service
 
 

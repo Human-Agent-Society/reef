@@ -4,13 +4,15 @@ Control does not make samples on the training path. When a scenario accepts reco
 adds a ``record_selection`` item for each trainer that trains to the ``samples`` queue. A ``SamplesWorker`` in the
 control process takes the item and has a ``SampleProducers`` run the trainer's step: the trainer's stage reads the new
 records and forms record sets, and the samples become data items that the scenario uses. Control's trainer reads
-them and builds jobs from them. Slow stages (judges, generated tasks and their rollouts) never hold the training
-path.
+them and builds jobs from them. Slow work (judges, task generation, and the rollouts of generated tasks) never holds
+the training path.
 
 The samples of the record sets come from the samples service. Control queues them as ``make_samples`` items
-(``reef.samples.service.making``), and a ``SamplesWorker`` given a ``SampleMaker`` makes them. When an item ends, that
-worker asks for the next selection of its trainer (trigger ``made``), which takes in the samples. A process that runs
-control and the samples service makes the samples in its selections and queues no ``make_samples`` item.
+(``reef.samples.service.making``), and a ``SamplesWorker`` given a ``SampleMaker`` makes them. A process that runs
+control and the samples service makes the samples of a class that calls no model in its selections. The generation
+rounds of a generated-task stage are ``generate_tasks`` items (``reef.samples.service.generating``), which a
+``SamplesWorker`` given a ``TaskGeneration`` runs. When an item of either kind ends, that worker asks for the next
+selection of its trainer (trigger ``made``), which takes in the result.
 
 A ``record_selection`` item:
 
@@ -60,6 +62,7 @@ from reef.core.messages import (
 )
 from reef.execution.jobs import JOB_LISTENER, JobListener
 from reef.execution.workers import QueueWorker
+from reef.samples.service.generating import GENERATE_TASKS_KIND, GENERATE_TASKS_KIND_CONTRACT, TaskGeneration
 from reef.samples.service.making import MAKE_SAMPLES_KIND, MAKE_SAMPLES_KIND_CONTRACT, SAMPLES_QUEUE, SampleMaker
 from reef.storage.coordination.contracts import QueueContract, WorkKind
 from reef.storage.coordination.work_queue import HELD_STATES, JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
@@ -72,8 +75,8 @@ BACKGROUND_POLL_SECONDS = 1.0
 #: The longest wait, in seconds, between two fallback looks at background work that changed nothing.
 MAX_BACKGROUND_POLL_SECONDS = 300.0
 #: The sources that request a selection: accepted records, a data sync, a commit, a scenario reload, background
-#: work that still runs, a set that waits for time, the samples service's end of a ``make_samples`` item, and the
-#: delete of the scenario, after which the selection makes nothing.
+#: work that still runs, a set that waits for time, the samples service's end of a ``make_samples`` or
+#: ``generate_tasks`` item, and the delete of the scenario, after which the selection makes nothing.
 TRIGGERS = ("records", "data", "commit", "reload", "background", "due", "made", "delete")
 #: The shortest time, in seconds, between two progress writes of one selection.
 PROGRESS_INTERVAL_SECONDS = 1.0
@@ -350,14 +353,15 @@ RECORD_SELECTION_KIND_CONTRACT = WorkKind(
 )
 
 #: The samples queue: control and the samples service ask for selections, which control runs; control asks for the
-#: samples of record sets, which the samples service makes.
+#: samples of record sets and for the jobs of generation rounds, which the samples service runs.
 SAMPLES_CONTRACT = QueueContract(
     SAMPLES_QUEUE,
     "The record selections of each trainer, one at a time per trainer, each of which turns new records into "
-    "samples; and the samples of record sets that control formed.",
+    "samples; the samples of record sets that control formed; and the jobs of a trainer's task generation rounds, "
+    "one at a time per trainer.",
     producers=("control", "samples"),
     consumers=("control", "samples"),
-    kinds=(RECORD_SELECTION_KIND_CONTRACT, MAKE_SAMPLES_KIND_CONTRACT),
+    kinds=(RECORD_SELECTION_KIND_CONTRACT, MAKE_SAMPLES_KIND_CONTRACT, GENERATE_TASKS_KIND_CONTRACT),
     metadata={
         f"{TRIGGER_METADATA_PREFIX}<name>": "A number: when the trigger <name> (one of TRIGGERS) first asked for the "
         "selection, in seconds since the epoch. The sample processing pages list them, and the samples service "
@@ -402,15 +406,17 @@ class SelectionRequest(JobListener):
 class SamplesWorker(QueueWorker):
     """One worker of the samples queue.
 
-    Values: as ``QueueWorker``, on the items of the samples queue. ``producers`` runs the record selections, and
-    ``maker`` makes the samples of ``make_samples`` items; a worker takes the kinds of the ones that it has, at least
-    one. A selection that names no component fails for good.
+    Values: as ``QueueWorker``, on the items of the samples queue. ``producers`` runs the record selections,
+    ``maker`` makes the samples of ``make_samples`` items, and ``generation`` runs ``generate_tasks`` items; a worker
+    takes the kinds of the ones that it has, at least one. A selection that names no component fails for good.
 
-    Purpose: control starts one with ``producers``, the samples service one with ``maker``, and a process that runs
-    both one with both (``start``, ``stop``). A selection that left work in the background asks for the next selection
-    after the backoff wait (``background_poll_seconds``). A selection that left only a set that waits for time asks
-    for the next selection after ``due_in_seconds``. A ``make_samples`` item that finished, or failed for good, asks
-    for the next selection of its trainer at once.
+    Purpose: control starts one with ``producers``, and the samples service one with ``maker``, in one worker when a
+    process runs both; the samples service starts another with ``generation`` and several ``slots``, so a long round
+    never holds back a selection or a ``make_samples`` item (``start``, ``stop``). A selection that left work in
+    the background asks for the next selection after the backoff wait (``background_poll_seconds``). A selection
+    that left only a set that waits for time asks for the next selection after ``due_in_seconds``. A
+    ``make_samples`` or ``generate_tasks`` item that finished, or failed for good, asks for the next selection of
+    its trainer at once.
     """
 
     keeps_log = True
@@ -423,23 +429,34 @@ class SamplesWorker(QueueWorker):
         worker_id: str,
         poll_seconds: float = 0.2,
         maker: SampleMaker | None = None,
+        generation: TaskGeneration | None = None,
+        slots: int = 1,
     ) -> None:
         kinds = [
             kind
-            for kind, runner in ((RECORD_SELECTION_KIND, producers), (MAKE_SAMPLES_KIND, maker))
+            for kind, runner in (
+                (RECORD_SELECTION_KIND, producers),
+                (MAKE_SAMPLES_KIND, maker),
+                (GENERATE_TASKS_KIND, generation),
+            )
             if runner is not None
         ]
         if not kinds:
-            raise ValueError("a samples worker has producers, a maker, or both")
-        super().__init__(queue, SAMPLES_QUEUE, kinds, worker_id=worker_id, poll_seconds=poll_seconds)
+            raise ValueError("a samples worker has producers, a maker, a task generation, or more of them")
+        super().__init__(queue, SAMPLES_QUEUE, kinds, worker_id=worker_id, poll_seconds=poll_seconds, slots=slots)
         self.producers = producers
         self.maker = maker
+        self.generation = generation
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
         if item.kind == MAKE_SAMPLES_KIND:
             if self.maker is None:
                 raise TypeError("this samples worker has no SampleMaker for make_samples items")
             return self.maker.make(item.scenario, MAKE_SAMPLES_KIND_CONTRACT.payload_of(item)).to_json()
+        if item.kind == GENERATE_TASKS_KIND:
+            if self.generation is None:
+                raise TypeError("this samples worker has no TaskGeneration for generate_tasks items")
+            return self.generation.run(item.scenario, GENERATE_TASKS_KIND_CONTRACT.payload_of(item)).to_json()
         if self.producers is None:
             raise TypeError("this samples worker has no SampleProducers for record selections")
         component = RECORD_SELECTION_KIND_CONTRACT.payload_of(item).component
@@ -452,19 +469,17 @@ class SamplesWorker(QueueWorker):
 
     def fail(self, item: WorkItem, error: str, *, retryable: bool) -> None:
         super().fail(item, error, retryable=retryable)
-        if item.kind != MAKE_SAMPLES_KIND:
+        if item.kind not in (MAKE_SAMPLES_KIND, GENERATE_TASKS_KIND):
             return
         stored = self.queue.read(SAMPLES_QUEUE, item.id)
         if stored is not None and stored.state == "failed":
-            # The trainer's next selection ends the sets of the item that failed for good.
-            component = MAKE_SAMPLES_KIND_CONTRACT.payload_of(item).component
-            request_selection(self.queue, item.scenario, component, trigger="made")
+            # The trainer's next selection ends the sets, or the round, of the item that failed for good.
+            request_selection(self.queue, item.scenario, service_item_component(item), trigger="made")
 
     def item_finished(self, item: WorkItem, result: Mapping[str, JsonValue]) -> None:
-        if item.kind == MAKE_SAMPLES_KIND:
-            # The trainer's next selection takes in the samples.
-            component = MAKE_SAMPLES_KIND_CONTRACT.payload_of(item).component
-            request_selection(self.queue, item.scenario, component, trigger="made")
+        if item.kind in (MAKE_SAMPLES_KIND, GENERATE_TASKS_KIND):
+            # The trainer's next selection takes in the samples, or the end of the round.
+            request_selection(self.queue, item.scenario, service_item_component(item), trigger="made")
             return
         # The next selection is a new item: the finished one keeps its ID until it ends, and an add of the same ID
         # changes nothing.
@@ -484,6 +499,13 @@ class SamplesWorker(QueueWorker):
                 trigger="due",
                 available_at=time.time() + produced.due_in_seconds,
             )
+
+
+def service_item_component(item: WorkItem) -> str:
+    """The component of the trainer that ``item``, a ``make_samples`` or ``generate_tasks`` item, works for."""
+    if item.kind == GENERATE_TASKS_KIND:
+        return GENERATE_TASKS_KIND_CONTRACT.payload_of(item).component
+    return MAKE_SAMPLES_KIND_CONTRACT.payload_of(item).component
 
 
 def background_poll_seconds(item: WorkItem, *, changed: bool) -> float:

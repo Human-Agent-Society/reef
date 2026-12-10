@@ -99,7 +99,7 @@ SERVICES: tuple[ServiceContract, ...] = (
         ),
         recipe=(
             "The report type (``Recipe.report``), the samples class's choices of which records form a set "
-            "(``Recipe.samples``), the task generator of a recipe that trains on generated tasks, and the class "
+            "(``Recipe.samples``), when a generated-task recipe runs a task generation round, and the class "
             "that makes the data of a job (``Recipe.jobs``). The scenario's activation rule, from its recipe, "
             "decides whether a new version serves."
         ),
@@ -134,21 +134,25 @@ SERVICES: tuple[ServiceContract, ...] = (
     ServiceContract(
         name="samples",
         summary=(
-            "Makes the samples of the record sets that control formed, with the samples class that control names. "
-            "It keeps nothing between items. In a process that also runs control, control makes the samples "
-            "itself and queues none."
+            "Makes the samples of the record sets that control formed, with the samples class that control names, "
+            "and runs the task generation rounds of a generated-task trainer. It keeps nothing between items. In a "
+            "process that also runs control, control makes the samples of a class that calls no model itself."
         ),
         http="None besides ``GET /healthz``.",
         stores=(
             "scenario storage: reads the records and the task stores of each item's scenario",
+            "task store: a round writes the candidates and publishes the tasks that it generated",
             "data store: reads the records that a scenario uses from other scenarios",
         ),
         recipe=(
-            "The samples class (``Recipe.samples``): its ``make_samples``. The class must be importable in the "
-            "process."
+            "The samples class (``Recipe.samples``): its ``make_samples``, a judge that it calls there, and the task "
+            "generator of a generated-task recipe. The class and the generator must be importable in the process."
         ),
         lease="No control lease.",
-        scaling="Any number of replicas. They share the ``make_samples`` items.",
+        scaling=(
+            "Any number of replicas. They share the ``make_samples`` and ``generate_tasks`` items; the "
+            "``generate_tasks`` items of one trainer run one at a time."
+        ),
     ),
     ServiceContract(
         name="training",

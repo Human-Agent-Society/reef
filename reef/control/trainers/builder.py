@@ -21,7 +21,8 @@ from reef.core.components import RECORDS_COMPONENT
 from reef.core.job_data import SampleKind
 from reef.core.reports import Report
 from reef.observability import ExperimentLogger
-from reef.samples.service import QueuedSampleRequests
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
+from reef.samples.service import QueuedGenerations, QueuedSampleRequests
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import ComponentTaskStorage, TaskStorage
@@ -225,20 +226,41 @@ def build_trainers(
 
 
 def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: str, trainer_key: str) -> None:
-    """Have the stage of ``trainer``, the trainer ``trainer_key`` of ``component`` in ``scenario``, send its record
-    sets to ``spec.sample_queue`` (``QueuedSampleRequests``). The stage makes the samples itself without a queue, and
-    in a process that runs the samples service when its class calls no model (``Samples.model_call_concurrency``)."""
+    """Have the stage of ``trainer``, the trainer ``trainer_key`` of ``component`` in ``scenario``, send its work to
+    the samples service through ``spec.sample_queue``. Without a queue, the stage does all of it itself.
+
+    - Its record sets (``QueuedSampleRequests``): in a process that runs the samples service, only when its class
+      calls a model (``Samples.model_call_concurrency``); the stage makes the other samples itself.
+    - The jobs of a generated-task stage's rounds (``QueuedGenerations``), always, so the stage owns no thread.
+    """
     pipeline = trainer.pipeline
-    if spec.sample_queue is None or (spec.samples_in_process and pipeline.samples.model_call_concurrency <= 0):
+    queue = spec.sample_queue
+    if queue is None:
         return
-    pipeline.stage.use_requests(
-        QueuedSampleRequests(
-            spec.sample_queue,
-            scenario,
-            component=component,
-            trainer=trainer_key,
-            samples=pipeline.samples,
-            samples_config=spec.stages.with_max_artifact_lag(spec.stages.max_artifact_lag).samples.config,
-            report_type=spec.report_type,
+    samples_config = spec.stages.with_max_artifact_lag(spec.stages.max_artifact_lag).samples.config
+    if not spec.samples_in_process or pipeline.samples.model_call_concurrency > 0:
+        pipeline.stage.use_requests(
+            QueuedSampleRequests(
+                queue,
+                scenario,
+                component=component,
+                trainer=trainer_key,
+                samples=pipeline.samples,
+                samples_config=samples_config,
+                report_type=spec.report_type,
+            )
         )
-    )
+    stage = pipeline.stage
+    if isinstance(stage, GeneratedTaskStage) and isinstance(pipeline.samples, GeneratedTaskSamples):
+        stage.use_generations(
+            QueuedGenerations(
+                queue,
+                scenario,
+                component=component,
+                trainer=trainer_key,
+                samples=pipeline.samples,
+                samples_config=samples_config,
+                report_type=spec.report_type,
+                task_store=stage.task_store,
+            )
+        )
