@@ -44,7 +44,8 @@ from reef.core.reports import ReportValidationError
 from reef.core.trajectory.atif import call_summary, source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.samples.scored_rollout import ScoredRolloutSamples
-from reef.samples.service import ProducedSamples
+from reef.samples.service import ProducedSamples, QueuedSampleRequests
+from reef.samples.trajectories import TrajectorySamples
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
@@ -107,6 +108,34 @@ def test_one_trainer_spec_is_bound_to_the_component_it_trains_or_to_the_records(
     (harness,) = build(components("weights", "harness"))
     assert harness.component == "harness"
     harness.trainer.close()
+
+
+class ModelCallingSamples(TrajectorySamples):
+    """Runs whose samples call a model, so the samples service makes two of them at once."""
+
+    model_call_concurrency = 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("samples_class", "samples_in_process", "queued"),
+    [(TrajectorySamples, False, True), (TrajectorySamples, True, False), (ModelCallingSamples, True, True)],
+)
+def test_a_trainer_sends_its_sets_to_the_samples_service_unless_its_process_makes_them_without_a_model(
+    samples_class: type[TrajectorySamples], samples_in_process: bool, queued: bool
+) -> None:
+    stages = PipelineSettings.from_setting(None, spec=PipelineSpec(samples=samples_class), environ={})
+    spec = TrainerSpec(
+        name="recipe",
+        stages=stages,
+        sample_queue=memory_coordination().work_queue,
+        samples_in_process=samples_in_process,
+    )
+    (records,) = build_trainers(
+        spec, "math", memory_records("math"), components=ScenarioComponents({}), algorithm_states={}
+    )
+    assert isinstance(records.trainer.pipeline.stage.requests, QueuedSampleRequests) is queued
+    records.trainer.close()
 
 
 def finish(trainer: Trainer) -> None:

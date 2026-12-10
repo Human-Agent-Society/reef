@@ -24,7 +24,6 @@ from tests.support.component_trainers import (
     MAX_ARTIFACT_LAG,
     WEIGHTS,
     JudgedAtOnce,
-    Judgment,
     TextHarnessRecipe,
     WeightsRecipe,
     _dispatcher,
@@ -60,8 +59,8 @@ from reef.train.types import JobData, Sample
 
 class _SessionSamples(JudgedTurns):
     """OpenClawRL's tagged path, with one-token stub samples: the next turn of a session completes the one before it,
-    and the worker judges it at the next poll; a turn equal to its session's last request is a client retry and ends
-    untrained, as do reports. A turn marked declined is unusable."""
+    and the judge judges it as its sample is made; a turn equal to its session's last request is a client retry and
+    ends untrained, as do reports. A turn marked declined is unusable."""
 
     def __init__(self) -> None:
         super().__init__(JudgedAtOnce())
@@ -86,9 +85,6 @@ class _SessionSamples(JudgedTurns):
 
     def tracks(self, record: AgentRecord) -> bool:
         return record.agent_record_id not in self.retries
-
-    def job(self, receipt: str) -> SupportsReceipt:
-        return Judgment(receipt)
 
     def make_sample(self, record: AgentRecord, judgment: SupportsReceipt) -> Any:
         if record.payload.get("declined"):

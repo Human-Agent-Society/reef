@@ -45,10 +45,10 @@ class OpenClawRLJobData(Jobs):
 
     Values: the fields of ``Jobs``; ``settings`` is an ``OpenClawRLJobSettings``. ``record_path`` is the
     path of the PRM record file, or None without one. ``openclawrl_judging`` is the judging of the scenario's
-    ``OpenClawRLSamples``.
+    ``OpenClawRLSamples``, whose correlation counters control keeps.
     Purpose: ``OpenClawRLRecipe.jobs`` names it. The stage has a constructor and a ``from_config`` of its own
-    because it reads a live object: the PRM record file reports what the judging of the samples stage saw, so the
-    stage needs the scenario's ``OpenClawRLSamples``.
+    because it reads a live object: the PRM record file reports how the samples stage bound the turns, so the stage
+    needs the scenario's ``OpenClawRLSamples``.
     """
 
     settings_type: ClassVar[type[OpenClawRLJobSettings]] = OpenClawRLJobSettings
@@ -95,23 +95,24 @@ class OpenClawRLJobData(Jobs):
     def write_record_line(self, samples: tuple[TrajectorySample, ...], data_id: str) -> None:
         """Append this job's judged population to the PRM record file.
 
-        One line per job: what the judges returned since the previous one,
-        the reward mix that reached the trainer, and how correlation is doing
-        overall. A job mean alone cannot distinguish "the judges disagree"
+        One line per job: what the judges saw of the job's turns, from each
+        sample's ``judged`` (a declined turn has no sample, so it is not
+        counted), the reward mix that reached the trainer, and how
+        correlation is doing overall. A job mean alone cannot distinguish "the judges disagree"
         from "the judges never ran", and neither can it show which next
         states are being judged.
         """
+        judged = collections.Counter(key for sample in samples for key in sample.metadata.get("judged", ()))
         record = {
             "data_id": data_id,
             "scenario": self.scenario,
             "samples": len(samples),
             "rewards": dict(sorted(collections.Counter(f"{trajectory_reward(s):+.0f}" for s in samples).items())),
-            "judged": dict(sorted(self.openclawrl_judging.judged.items())),
+            "judged": dict(sorted(judged.items())),
             # Cumulative, unlike the per-job counters above: these answer
             # "is correlation working" for the run as a whole.
             "correlation": asdict(self.openclawrl_judging.stats),
         }
-        self.openclawrl_judging.judged.clear()
         if self.record_path is None:
             return
         try:

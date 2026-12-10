@@ -44,7 +44,8 @@ class TrainerSpec:
     Live objects from their holder: ``job_component`` runs the trainer's jobs; None is a trainer that only reads
     records. ``data_store`` keeps the data directory of each job; None keeps them in a temporary directory
     (``JobLoop``). ``sample_queue`` is the queue to which the trainer's stage sends its record sets, whose samples
-    the samples service makes (``QueuedSampleRequests``); None makes them in this process.
+    the samples service makes (``QueuedSampleRequests``); None makes them in this process. ``samples_in_process`` is
+    whether the process also runs the samples service (``send_samples``).
 
     Purpose: the scenario factory reads one from a recipe (``reef.control.scenario.factory.read_trainer_specs``), and
     ``build_trainer`` builds the trainer.
@@ -59,6 +60,7 @@ class TrainerSpec:
     job_component: TrainingComponent | None = None
     data_store: DataStore | None = None
     sample_queue: WorkQueue | None = None
+    samples_in_process: bool = False
 
     def __post_init__(self) -> None:
         if self.training_mode not in ("auto", "manual"):
@@ -224,10 +226,11 @@ def build_trainers(
 
 def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: str, trainer_key: str) -> None:
     """Have the stage of ``trainer``, the trainer ``trainer_key`` of ``component`` in ``scenario``, send its record
-    sets to ``spec.sample_queue`` (``QueuedSampleRequests``); without a queue, the stage makes the samples itself."""
-    if spec.sample_queue is None:
-        return
+    sets to ``spec.sample_queue`` (``QueuedSampleRequests``). The stage makes the samples itself without a queue, and
+    in a process that runs the samples service when its class calls no model (``Samples.model_call_concurrency``)."""
     pipeline = trainer.pipeline
+    if spec.sample_queue is None or (spec.samples_in_process and pipeline.samples.model_call_concurrency <= 0):
+        return
     pipeline.stage.use_requests(
         QueuedSampleRequests(
             spec.sample_queue,

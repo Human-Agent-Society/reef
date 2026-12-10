@@ -7,6 +7,7 @@ import time
 from dataclasses import replace
 
 import pytest
+from tests.recipes.openclawrl.support import ScriptedJudge, scripted_samples
 from tests.support.chat_templates import CharTemplate
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT, job_sized_stages, live_objects
@@ -28,7 +29,6 @@ from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
-from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, SupportsReceipt
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
@@ -37,29 +37,6 @@ from reef.train.types import JobData
 
 #: The reference of the OpenClaw-RL algorithm on Slime: each job's objective, and the workers' loss family.
 OPENCLAWRL = "openclawrl"
-
-
-class FakeWorker:
-    """Duck-typed BackgroundJobWorker: captures jobs, replays scripted judgments."""
-
-    def __init__(self) -> None:
-        self.jobs = []
-        self.closed = False
-        self._verdicts = []
-
-    def submit(self, job) -> bool:
-        self.jobs.append(job)
-        return True
-
-    def poll(self):
-        judgments, self._verdicts = self._verdicts, []
-        return judgments
-
-    def close(self) -> None:
-        self.closed = True
-
-    def push(self, judgment) -> None:
-        self._verdicts.append(judgment)
 
 
 def _turn(
@@ -90,10 +67,12 @@ def _successor(prior_messages, next_state: str):
     return [*prior_messages, {"role": "assistant", "content": "a"}, {"role": "user", "content": next_state}]
 
 
-def _processor(*, worker=None, ttl_s: float = 900.0, clients=None, **judging):
+def _processor(*, judge: ScriptedJudge | None = None, ttl_s: float = 900.0, clients=None, **judging):
+    """The pipeline of the method, which makes each sample at once. ``judge`` answers step 2 in place of the PRM;
+    without it and without ``clients``, nothing is judged."""
     context = PipelineContext("s")
     settings = OpenClawRLJudgingSettings(session_ttl_s=ttl_s, **judging)
-    stage = OpenClawRLSamples(settings, worker=worker, clients=clients)
+    stage = OpenClawRLSamples(settings, clients=clients) if judge is None else scripted_samples(judge, settings)
     return TrainingPipeline(
         context,
         samples=stage,
@@ -110,19 +89,16 @@ ANCHOR = ({"hint": "", "messages": None},)
 
 @pytest.mark.unit
 def test_next_state_binds_by_trace_matching_and_verdicts_batch() -> None:
-    worker = FakeWorker()
-    processor = _processor(worker=worker)
+    judge = ScriptedJudge()
+    processor = _processor(judge=judge)
+    judge.answer(TurnJudgment("t1", score=1.0, teacher_cands=ANCHOR))
     processor.push(_turn("t1", Q1))
-    assert not worker.jobs  # no successor yet
+    assert not judge.jobs  # no successor yet
     processor.push(_turn("t2", _successor(Q1, "Great, that works!")))
 
-    assert [job.receipt for job in worker.jobs] == ["t1"]
-    assert worker.jobs[0].next_state_text == "Great, that works!"
-    assert worker.jobs[0].next_state_role == "user"
-    processor.produce()
-    assert not processor.ready(1)
-
-    worker.push(TurnJudgment("t1", score=1.0, teacher_cands=ANCHOR))
+    assert [job.receipt for job in judge.jobs] == ["t1"]
+    assert judge.jobs[0].next_state_text == "Great, that works!"
+    assert judge.jobs[0].next_state_role == "user"
     processor.produce()
     assert processor.ready(1)
     batch = processor.build_job_data(1)
@@ -139,21 +115,21 @@ def test_next_state_binds_by_trace_matching_and_verdicts_batch() -> None:
 
 @pytest.mark.unit
 def test_interleaved_sessions_with_distinct_prefixes_stay_separate() -> None:
-    worker = FakeWorker()
-    processor = _processor(worker=worker)
+    judge = ScriptedJudge()
+    processor = _processor(judge=judge)
     processor.push(_turn("a1", Q1))
     processor.push(_turn("b1", Q2))
     processor.push(_turn("b2", _successor(Q2, "that crashes")))
     processor.push(_turn("a2", _successor(Q1, "works great")))
 
-    bound = {job.receipt: job.next_state_text for job in worker.jobs}
+    bound = {job.receipt: job.next_state_text for job in judge.jobs}
     assert bound == {"b1": "that crashes", "a1": "works great"}
 
 
 @pytest.mark.unit
 def test_side_calls_are_terminal_and_an_untagged_retry_takes_the_turns_place() -> None:
-    worker = FakeWorker()
-    processor = _processor(worker=worker)
+    judge = ScriptedJudge()
+    processor = _processor(judge=judge)
     side = AgentRecord.create(
         scenario="s",
         request_type=RequestType.INFERENCE,
@@ -168,17 +144,16 @@ def test_side_calls_are_terminal_and_an_untagged_retry_takes_the_turns_place() -
     processor.push(_turn("t1-retry", Q1))  # identical request: retried logical turn
 
     assert "side" in processor.stage.releasable_record_ids()
-    assert not worker.jobs, "a retry is no next state"
+    assert not judge.jobs, "a retry is no next state"
     # Without a tag, the retry takes the turn's place: the next turn resends the newest answer, so the retry is judged,
     # and the turn that it replaced never trains twice.
     processor.push(_turn("t2", _successor(Q1, "thanks")))
-    assert [job.receipt for job in worker.jobs] == ["t1-retry"]
+    assert [job.receipt for job in judge.jobs] == ["t1-retry"]
 
 
 @pytest.mark.unit
 def test_session_ttl_flushes_the_final_turn_terminal() -> None:
-    worker = FakeWorker()
-    processor = _processor(worker=worker, ttl_s=1e-6)
+    processor = _processor(judge=ScriptedJudge(), ttl_s=1e-6)
     processor.push(_turn("t1", Q1))
     time.sleep(0.001)
     processor.produce()
@@ -190,19 +165,19 @@ def test_session_ttl_flushes_the_final_turn_terminal() -> None:
 
 @pytest.mark.unit
 def test_untrainable_verdicts_are_terminal() -> None:
-    worker = FakeWorker()
-    processor = _processor(worker=worker)
+    judge = ScriptedJudge()
+    processor = _processor(judge=judge)
+    judge.answer(TurnJudgment("declined"))  # judge declined: no RL, no directive
     processor.push(_turn("declined", Q1))
     processor.push(_turn("cont1", _successor(Q1, "meh")))
-    worker.push(TurnJudgment("declined"))  # judge declined: no RL, no directive
     processor.produce()
     assert not processor.ready(1)
     assert "declined" in processor.stage.releasable_record_ids()
 
     # A scored judgment without a teacher candidate: candidate construction failed, so the turn never trains.
+    judge.answer(TurnJudgment("no-candidates", score=-1.0))
     processor.push(_turn("no-candidates", Q2))
     processor.push(_turn("cont2", _successor(Q2, "ok")))
-    worker.push(TurnJudgment("no-candidates", score=-1.0))
     processor.produce()
     assert not processor.ready(1)
     assert "no-candidates" in processor.stage.releasable_record_ids()
@@ -210,16 +185,16 @@ def test_untrainable_verdicts_are_terminal() -> None:
 
 @pytest.mark.unit
 def test_candidates_behind_the_served_artifact_leave_the_buffer() -> None:
-    worker = FakeWorker()
-    processor = _processor(worker=worker)
+    judge = ScriptedJudge()
+    processor = _processor(judge=judge)
+    judge.answer(TurnJudgment("old", score=1.0, teacher_cands=ANCHOR))
+    judge.answer(TurnJudgment("new", score=1.0, teacher_cands=ANCHOR))
     processor.push(_turn("old", Q1, artifact_id="v1"))
     processor.push(_turn("cont1", _successor(Q1, "ok")))
     processor.push(_turn("new", Q2, artifact_id="v2"))
     processor.push(_turn("cont2", _successor(Q2, "ok")))
-    worker.push(TurnJudgment("old", score=1.0, teacher_cands=ANCHOR))
-    worker.push(TurnJudgment("new", score=1.0, teacher_cands=ANCHOR))
     processor.produce()
-    # The samples service judges the stored candidates against the served artifacts, and marks the old one stale.
+    # Control judges the stored candidates against the served artifacts, and marks the old one stale.
     processor.mark_stale(ServedArtifacts(("v1", "v2")))
     assert not processor.ready(2)  # the stale candidate is not in the buffer, 1 < 2
     assert {"old", "new"} <= processor.stage.releasable_record_ids()
@@ -228,7 +203,7 @@ def test_candidates_behind_the_served_artifact_leave_the_buffer() -> None:
 
 @pytest.mark.unit
 def test_correlate_only_mode_never_trains_and_releases_everything() -> None:
-    processor = _processor(worker=None)  # no prm_url, no injected worker
+    processor = _processor()  # no prm_url, no scripted judge
     processor.push(_turn("t1", Q1))
     processor.push(_turn("t2", _successor(Q1, "ok")))
     processor.produce()
@@ -237,22 +212,22 @@ def test_correlate_only_mode_never_trains_and_releases_everything() -> None:
 
 
 @pytest.mark.unit
-def test_background_jobs_running_and_close_propagation() -> None:
-    worker = FakeWorker()
-    processor = _processor(worker=worker)
-    assert not processor.background_jobs_running()
+def test_a_judged_turn_leaves_no_background_work() -> None:
+    """The class judges a turn as it makes the sample, so control's trainer has no judgment of its own to wait for."""
+    judge = ScriptedJudge()
+    processor = _processor(judge=judge)
     processor.push(_turn("t1", Q1))
     assert not processor.background_jobs_running()  # an idle tracked turn does not keep the training thread polling
     processor.push(_turn("t2", _successor(Q1, "ok")))
-    assert processor.background_jobs_running()  # the judgment of t1 runs
+    assert [job.receipt for job in judge.jobs] == ["t1"]
+    assert not processor.background_jobs_running()
     processor.close()
-    assert worker.closed
 
 
 @pytest.mark.unit
 def test_a_tool_result_is_the_next_state_whatever_the_reply_calls_its_tool_call() -> None:
-    worker = FakeWorker()
-    processor = _processor(worker=worker)
+    judge = ScriptedJudge()
+    processor = _processor(judge=judge)
     processor.push(_turn("t1", [{"role": "user", "content": "q"}]))
     successor = [
         {"role": "user", "content": "q"},
@@ -265,32 +240,26 @@ def test_a_tool_result_is_the_next_state_whatever_the_reply_calls_its_tool_call(
     ]
     processor.push(_turn("t2", successor))
     # The request of t2 extends t1's: the tool result is t1's next state, and the judge decides what it means.
-    assert [(job.receipt, job.next_state_role) for job in worker.jobs] == [("t1", "tool")]
+    assert [(job.receipt, job.next_state_role) for job in judge.jobs] == [("t1", "tool")]
 
 
 @pytest.mark.unit
-def test_scoring_worker_threads_the_combine_dispatch() -> None:
-    """End to end through a real worker thread with scripted judge/teacher."""
+def test_the_judge_runs_the_combine_dispatch() -> None:
+    """End to end through the class's own judge, with a scripted PRM."""
 
-    class ScriptedJudge:
+    class ScriptedPRM:
         async def evaluate(self, response_text, next_state, role):
             return 1.0
 
         async def evaluate_hint_votes(self, response_text, next_state, role):
             return []  # no hints accepted → RL-only → un-enhanced anchor
 
-    # clients (not a scripted worker): the REAL worker thread runs the
-    # processor's own judge against the scripted PRM judge, without a renderer.
-    processor = _processor(clients=(ScriptedJudge(), None))
+    # clients (not a scripted judge): the class's own judge runs against the scripted PRM, without a renderer.
+    processor = _processor(clients=(ScriptedPRM(), None))
     processor.push(_turn("t1", Q1))
     processor.push(_turn("t2", _successor(Q1, "Great, that works!")))
-
-    deadline = time.monotonic() + 10.0
     processor.produce()
-    while not processor.ready(1) and time.monotonic() < deadline:
-        time.sleep(0.01)
-        processor.produce()
-    assert processor.ready(1), "worker judgment never landed"
+    assert processor.ready(1), "the judgment made no sample"
     batch = processor.build_job_data(1)
     sample = batch.samples[0]
     assert trajectory_reward(sample) == 1.0
@@ -299,6 +268,7 @@ def test_scoring_worker_threads_the_combine_dispatch() -> None:
     assert sample.metadata["teacher_candidates"] == [
         {"hint": "", "messages": None, "tools": tools, "max_prompt_tokens": 0, "max_tokens": 0}
     ]
+    assert sample.metadata["judged"] == ["next_state:user", "eval:+1", "hint_declined", "anchor_only"]
     # The training component renders the sample, and the anchor becomes the student's tokens verbatim.
     rendered, left_out = rendered_job_data(batch, CharTemplate())
     assert left_out == ()
@@ -388,7 +358,7 @@ def test_the_pipeline_section_configures_the_stages() -> None:
         assert judging.prm.timeout_s == 3600.0
         assert judging.max_hint_candidates == 2
         assert judging.tags.ttl_s == 60.0 and judging.tags.max_sessions == 16
-        assert isinstance(built.samples.worker, BackgroundJobWorker), "a PRM judge starts the judging worker"
+        assert built.samples.model_call_concurrency == 2, "the samples service judges prm_concurrency turns at once"
         assert (built.jobs.job_samples, built.buffer_size) == (2, 8)
         assert built.jobs.openclawrl_judging is judging, "the job data reports what the sample stage judged"
         assert str(built.jobs.record_path) == "/tmp/prm-records.jsonl"
@@ -402,7 +372,7 @@ def test_the_default_stages_are_correlate_only_and_buffer_one_job() -> None:
         openclawrl_recipe({"jobs": {"config": {"job_samples": 16}}}).stages(), PipelineContext("s")
     )
     assert isinstance(built.samples, OpenClawRLSamples)
-    assert built.samples.openclawrl_judging.prm is None and built.samples.worker is None
+    assert built.samples.openclawrl_judging.prm is None and built.samples.model_call_concurrency == 0
     assert built.buffer_size == 16
     assert isinstance(built.jobs, OpenClawRLJobData) and built.jobs.record_path is None
     built.close()
@@ -451,18 +421,18 @@ def test_the_batches_need_the_openclawrl_sample_stage() -> None:
 
 @pytest.mark.unit
 def test_echo_only_extension_never_binds_a_turn_to_its_own_reply() -> None:
-    worker = FakeWorker()
-    processor = _processor(worker=worker)
+    judge = ScriptedJudge()
+    processor = _processor(judge=judge)
     processor.push(_turn("t1", Q1))
     # Continue/prefill shape: the successor carries ONLY the assistant echo.
     processor.push(_turn("t2", [*Q1, {"role": "assistant", "content": "the answer is"}]))
-    assert not worker.jobs
+    assert not judge.jobs
 
 
 @pytest.mark.unit
 def test_sequential_sessions_with_identical_openers_stay_separate() -> None:
-    worker = FakeWorker()
-    processor = _processor(worker=worker)
+    judge = ScriptedJudge()
+    processor = _processor(judge=judge)
     processor.push(_turn("a1", Q1))
     processor.push(_turn("a2", _successor(Q1, "session A feedback")))
     # Session B re-opens with the canonically identical first request. A has
@@ -470,49 +440,16 @@ def test_sequential_sessions_with_identical_openers_stay_separate() -> None:
     # a retry — and B's successor binds B's opener, never A's tail.
     processor.push(_turn("b1", Q1))
     processor.push(_turn("b2", _successor(Q1, "session B feedback")))
-    bound = {job.receipt: job.next_state_text for job in worker.jobs}
+    bound = {job.receipt: job.next_state_text for job in judge.jobs}
     assert bound == {"a1": "session A feedback", "b1": "session B feedback"}
 
 
 @pytest.mark.unit
 def test_reports_are_terminal_on_sight() -> None:
-    processor = _processor(worker=FakeWorker())
+    processor = _processor(judge=ScriptedJudge())
     processor.push(AgentRecord.create(scenario="s", request_type=RequestType.REPORT, payload={}, agent_record_id="r1"))
     releasable = processor.stage.releasable_record_ids()
     assert "r1" in set(releasable)
-
-
-@pytest.mark.unit
-def test_rejected_submission_retires_the_turn() -> None:
-    class RefusingWorker(FakeWorker):
-        def submit(self, job) -> bool:
-            return False
-
-    processor = _processor(worker=RefusingWorker())
-    processor.push(_turn("t1", Q1))
-    processor.push(_turn("t2", _successor(Q1, "ok")))
-    assert "t1" in processor.stage.releasable_record_ids()
-
-
-@pytest.mark.unit
-def test_broken_worker_rejects_submissions() -> None:
-    class NeverRuns(BackgroundJobRunner):
-        async def run(self, job: SupportsReceipt) -> SupportsReceipt:
-            raise AssertionError("a broken worker runs no job")
-
-    worker = BackgroundJobWorker(NeverRuns(), thread_name="test-jobs")  # The worker is broken before it gets a job.
-    worker.broken = True
-    from recipes.openclawrl.turns import TurnJob
-
-    job = TurnJob(
-        receipt="t1",
-        request_messages=(),
-        request_tools=None,
-        response_message={},
-        next_state_text="",
-        next_state_role="user",
-    )
-    assert worker.submit(job) is False
 
 
 @pytest.mark.unit
@@ -539,11 +476,11 @@ def test_session_tag_binds_across_a_client_that_restarts_its_transcript() -> Non
     ]
 
     def jobs(session: str | None) -> list:
-        worker = FakeWorker()
-        processor = _processor(worker=worker)
+        judge = ScriptedJudge()
+        processor = _processor(judge=judge)
         for receipt, messages in calls:
             processor.push(_turn(receipt, messages, session=session))
-        return worker.jobs
+        return judge.jobs
 
     # Without a tag, only the intra-turn tool step extends its predecessor. The student reply is invisible to the
     # content — which is the whole reason the tag exists.
@@ -557,21 +494,22 @@ def test_session_tag_binds_across_a_client_that_restarts_its_transcript() -> Non
 @pytest.mark.unit
 def test_x_reef_parent_binds_across_a_client_that_restarts_its_transcript() -> None:
     """A client that names the turn before (``x-reef-parent``) binds it without a tag, also across a restart."""
-    worker = FakeWorker()
-    processor = _processor(worker=worker)
+    judge = ScriptedJudge()
+    processor = _processor(judge=judge)
     processor.push(_turn("c1", [{"role": "user", "content": "solve homework/0.txt"}]))
     restart = _turn("c2", [{"role": "user", "content": "too AI-written, redo it naturally"}])
     processor.push(replace(restart, payload={**restart.payload, "metadata": {"parent": "c1"}}))
-    assert [(job.receipt, job.next_state_text) for job in worker.jobs] == [("c1", "too AI-written, redo it naturally")]
+    assert [(job.receipt, job.next_state_text) for job in judge.jobs] == [("c1", "too AI-written, redo it naturally")]
 
 
 @pytest.mark.unit
 def test_the_prm_record_file_reports_the_judged_population(tmp_path) -> None:
     """A batch mean cannot tell "the judges disagree" from "they never ran"."""
     record = tmp_path / "prm-records.jsonl"
-    worker = FakeWorker()
+    judge = ScriptedJudge()
+    judge.answer(TurnJudgment("t1", score=1.0, teacher_cands=ANCHOR, judged=("eval:+1", "hint_declined")))
     context = PipelineContext("s")
-    stage = OpenClawRLSamples(OpenClawRLJudgingSettings(), worker=worker)
+    stage = scripted_samples(judge)
     processor = TrainingPipeline(
         context,
         samples=stage,
@@ -579,7 +517,6 @@ def test_the_prm_record_file_reports_the_judged_population(tmp_path) -> None:
     )
     processor.push(_turn("t1", Q1))
     processor.push(_turn("t2", _successor(Q1, "that works")))
-    worker.push(TurnJudgment("t1", score=1.0, teacher_cands=ANCHOR))
     processor.produce()
     assert processor.ready(1)
     processor.build_job_data(1)
@@ -588,6 +525,9 @@ def test_the_prm_record_file_reports_the_judged_population(tmp_path) -> None:
     assert line["data_id"] == "s:data:1"
     assert line["samples"] == 1
     assert line["rewards"] == {"+1": 1}
+    # What the judge saw of the job's turns, from each sample.
+    assert line["judged"] == {"eval:+1": 1, "hint_declined": 1}
+    assert line["correlation"]["bound"] == 1
 
 
 @pytest.mark.unit
@@ -599,54 +539,54 @@ def test_every_main_turn_is_judged_whatever_its_next_state_is() -> None:
     LLM call is one training datum, so a turn that iterates the tool loop N
     times contributes N samples, not one.
     """
-    worker = FakeWorker()
-    processor = _processor(worker=worker)
+    judge = ScriptedJudge()
+    processor = _processor(judge=judge)
     tool_step = [*Q1, {"role": "assistant", "content": ""}, {"role": "tool", "content": "file contents"}]
     processor.push(_turn("t1", Q1))
     processor.push(_turn("t2", tool_step))
-    assert [(job.receipt, job.next_state_role) for job in worker.jobs] == [("t1", "tool")]
+    assert [(job.receipt, job.next_state_role) for job in judge.jobs] == [("t1", "tool")]
     processor.push(_turn("t3", _successor(tool_step, "too AI-written, redo it")))
-    assert [(job.receipt, job.next_state_role) for job in worker.jobs] == [("t1", "tool"), ("t2", "user")]
-    assert worker.jobs[1].next_state_text == "too AI-written, redo it"
+    assert [(job.receipt, job.next_state_role) for job in judge.jobs] == [("t1", "tool"), ("t2", "user")]
+    assert judge.jobs[1].next_state_text == "too AI-written, redo it"
 
 
 @pytest.mark.unit
 def test_session_tag_treats_a_repeated_request_as_a_retry() -> None:
     """In a tagged session the first turn keeps its slot: the retry ends at once, untrained, and the next turn is the
     first turn's next state."""
-    worker = FakeWorker()
-    processor = _processor(worker=worker)
+    judge = ScriptedJudge()
+    processor = _processor(judge=judge)
     messages = [{"role": "user", "content": "same"}]
     processor.push(_turn("first", messages, session="hw-1"))
     processor.push(_turn("second", messages, session="hw-1"))
-    assert not worker.jobs
+    assert not judge.jobs
     assert "second" in processor.stage.releasable_record_ids()
     processor.push(_turn("third", _successor(messages, "next"), session="hw-1"))
-    assert [job.receipt for job in worker.jobs] == ["first"]
+    assert [job.receipt for job in judge.jobs] == ["first"]
 
 
 @pytest.mark.unit
 def test_a_turn_binds_the_turn_whose_whole_conversation_it_continues() -> None:
     """Two conversations open alike, and the later turn continues the longer one: it binds that conversation's newest
     turn, the longest prefix of its request, not the other conversation's opener."""
-    worker = FakeWorker()
-    processor = _processor(worker=worker)
+    judge = ScriptedJudge()
+    processor = _processor(judge=judge)
     processor.push(_turn("a1", Q1))
     processor.push(_turn("a2", _successor(Q1, "reply")))  # conversation A: [u, a, u]
     processor.push(_turn("b1", Q1))  # conversation B opens alike
     processor.push(_turn("c1", _successor(_successor(Q1, "reply"), "and then")))
-    assert [(job.receipt, job.next_state_text) for job in worker.jobs] == [("a1", "reply"), ("a2", "and then")]
+    assert [(job.receipt, job.next_state_text) for job in judge.jobs] == [("a1", "reply"), ("a2", "and then")]
 
 
 @pytest.mark.unit
 def test_a_retry_is_never_judged_as_a_next_state() -> None:
     """A request identical to a turn's request is a retry, not the turn's next state, or a retry would train twice."""
-    worker = FakeWorker()
-    processor = _processor(worker=worker)
+    judge = ScriptedJudge()
+    processor = _processor(judge=judge)
     processor.push(_turn("a1", Q1))
     processor.push(_turn("a2", _successor(Q1, "reply")))
     processor.push(_turn("a2-retry", _successor(Q1, "reply")))
-    assert [job.receipt for job in worker.jobs] == ["a1"]
+    assert [job.receipt for job in judge.jobs] == ["a1"]
 
 
 @pytest.mark.unit
@@ -663,7 +603,7 @@ def test_the_session_tag_table_is_capped_at_max_sessions() -> None:
 def test_sessions_that_never_bind_are_counted_apart_from_ordinary_final_turns() -> None:
     """A conversation's last turn is unbound by nature; a turn that bound nothing at all is the signature of
     correlation failing."""
-    processor = _processor(worker=FakeWorker())
+    processor = _processor(judge=ScriptedJudge())
     processor.push(_turn("t1", Q1))
     processor.push(_turn("t2", _successor(Q1, "ok")))  # binds t1
     processor.push(_turn("lonely", Q2))  # never gets a successor
@@ -682,7 +622,7 @@ def test_traffic_without_a_session_tag_says_so_instead_of_training_on_nothing(ca
     line the only symptom is a training set that never fills, diagnosable
     solely by reading the processor.
     """
-    processor = _processor(worker=FakeWorker())
+    processor = _processor(judge=ScriptedJudge())
     with caplog.at_level("WARNING"):
         for i in range(9):  # Hermes shape: each turn restarts the transcript
             processor.push(_turn(f"t{i}", [{"role": "user", "content": f"homework {i}"}]))
@@ -695,7 +635,7 @@ def test_traffic_without_a_session_tag_says_so_instead_of_training_on_nothing(ca
 
 @pytest.mark.unit
 def test_a_tagged_run_stays_quiet(caplog) -> None:
-    processor = _processor(worker=FakeWorker())
+    processor = _processor(judge=ScriptedJudge())
     with caplog.at_level("WARNING"):
         processor.push(_turn("t1", Q1, session="hw-1"))
         processor.push(_turn("t2", Q2, session="hw-1"))

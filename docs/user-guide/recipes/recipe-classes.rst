@@ -170,8 +170,13 @@ A class can also:
 - admit only some calls as calls of a conversation (``admits``), such as an agent's main turns and not its side
   calls;
 - name the call that a call follows when its messages do not continue it (``follows``), such as by a session tag;
-- have a model judge each run on a background worker before its sample (``judge_job`` and ``worker``): the stage
-  forms the run with the judge's answer in ``TrajectorySet.judgment``.
+- name the call after a run that its sample reads (``next_state``), such as the next state that a judge reads: the
+  set carries it in ``TrajectorySet.next_call``.
+
+A class whose sample calls a model, as a judge does, sets ``model_call_concurrency`` to the number of samples that
+may call it at once. Control then sends its record sets to the samples service in every deployment, so a trainer
+never waits for the model, and the samples service makes that many samples of one item at once, each on its own
+thread. ``make_samples`` of such a class may block; it must be safe to call from several threads at once.
 
 OpenClaw-RL uses all three (`samples.py <../../../recipes/openclawrl/samples.py>`__): a turn ends when its next turn
 arrives, and a judge scores it by that next turn.

@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.recipes.openclawrl.support import ScriptedJudge, scripted_samples
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
@@ -17,7 +18,6 @@ from recipes.openclawrl.examples.openclawrl.user_sim.personas import (
     student_violations,
 )
 from recipes.openclawrl.jobs import OpenClawRLJobSettings
-from recipes.openclawrl.samples import OpenClawRLJudgingSettings, OpenClawRLSamples
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.samples.staleness import ServedArtifacts
 
@@ -77,30 +77,20 @@ def test_student_does_not_flag_inline_math_or_asterisk_multiplication() -> None:
     assert STUDENT.prefers(reply)
 
 
-class _FakeWorker:
-    def __init__(self) -> None:
-        self._verdicts = []
-
-    def submit(self, job) -> bool:
-        return True
-
-    def poll(self):
-        judgments, self._verdicts = self._verdicts, []
-        return judgments
-
-    def close(self) -> None:
-        pass
-
-    def push(self, judgment) -> None:
-        self._verdicts.append(judgment)
-
-
-def _judged_turns(processor, worker, artifact_ids: list[str], score: float = 1.0) -> None:
+def _judged_turns(processor, judge: ScriptedJudge, artifact_ids: list[str], score: float = 1.0) -> None:
     """One single-turn session per producing artifact entry, judged with ``score``."""
     from recipes.openclawrl.turns import TurnJudgment
     from reef.core.records_types import AgentRecord, RequestType
 
     for index, artifact_id in enumerate(artifact_ids):
+        judge.answer(
+            TurnJudgment(
+                f"i{index}",
+                score=score,
+                # The un-enhanced anchor: its teacher reads the student's own sequence.
+                teacher_cands=({"hint": "", "messages": None},),
+            )
+        )
         first = [{"role": "user", "content": f"q-{index}"}]
         for receipt, messages in (
             (f"i{index}", first),
@@ -120,14 +110,6 @@ def _judged_turns(processor, worker, artifact_ids: list[str], score: float = 1.0
                     agent_record_id=receipt,
                 )
             )
-        worker.push(
-            TurnJudgment(
-                f"i{index}",
-                score=score,
-                # The un-enhanced anchor: its teacher reads the student's own sequence.
-                teacher_cands=({"hint": "", "messages": None},),
-            )
-        )
 
 
 @pytest.mark.unit
@@ -135,16 +117,16 @@ def test_openclawrl_processor_drops_unfillable_stale_artifact_candidates() -> No
     from recipes.openclawrl import OpenClawRLJobData
     from reef.samples.context import PipelineContext
 
-    worker = _FakeWorker()
+    judge = ScriptedJudge()
     context = PipelineContext("s")
-    stage = OpenClawRLSamples(OpenClawRLJudgingSettings(), worker=worker)
+    stage = scripted_samples(judge)
     processor = TrainingPipeline(
         context,
         samples=stage,
         jobs=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
     )
     # Two stale leftovers from before a weight swap, then a fresh generation.
-    _judged_turns(processor, worker, ["v1", "v1", "v2", "v2", "v2"])
+    _judged_turns(processor, judge, ["v1", "v1", "v2", "v2", "v2"])
 
     processor.produce()
     processor.mark_stale(ServedArtifacts(("v1", "v2")))
@@ -159,15 +141,15 @@ def test_openclawrl_processor_keeps_single_artifact_queue_intact() -> None:
     from recipes.openclawrl import OpenClawRLJobData
     from reef.samples.context import PipelineContext
 
-    worker = _FakeWorker()
+    judge = ScriptedJudge()
     context = PipelineContext("s")
-    stage = OpenClawRLSamples(OpenClawRLJudgingSettings(), worker=worker)
+    stage = scripted_samples(judge)
     processor = TrainingPipeline(
         context,
         samples=stage,
         jobs=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
     )
-    _judged_turns(processor, worker, ["v1", "v1"])
+    _judged_turns(processor, judge, ["v1", "v1"])
     # All-one-artifact queue below batch size: nothing is dropped, not ready yet.
     processor.produce()
     assert not processor.ready(3)

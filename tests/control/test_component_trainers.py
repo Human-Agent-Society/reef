@@ -21,7 +21,6 @@ from tests.support.component_trainers import (
     WEIGHTS,
     ComponentJobs,
     JudgedAtOnce,
-    Judgment,
     WeightsJobComponent,
     WeightsRecipe,
     _append_records,
@@ -915,7 +914,7 @@ def test_a_weights_commit_that_fails_leaves_its_batch_to_the_weights_trainer_aft
 
 class _RetiringRetriesSamples(JudgedTurns):
     """A turn is judged once its successor arrives, and a retry of a turn already seen ends untrained, as OpenClaw-RL
-    retires a client's duplicate turn; one-token stub samples, each judged at the next poll."""
+    retires a client's duplicate turn; one-token stub samples, each judged as its sample is made."""
 
     def __init__(self) -> None:
         super().__init__(JudgedAtOnce())
@@ -934,9 +933,6 @@ class _RetiringRetriesSamples(JudgedTurns):
 
     def tracks(self, record: AgentRecord) -> bool:
         return record.agent_record_id not in self.retries
-
-    def job(self, receipt: str) -> SupportsReceipt:
-        return Judgment(receipt)
 
     def make_sample(self, record: AgentRecord, judgment: SupportsReceipt) -> Any:
         return policy_trajectory(

@@ -62,10 +62,15 @@ class Samples(ABC, Plugin):
     """What a recipe writes to turn records into samples: the samples of one record set.
 
     A recipe subclasses one of Reef's bases and implements its hook: ``ReportSamples.make_sample`` for a report, the
-    hooks of ``TrajectorySamples`` for a run without a report (its end condition, an optional judge, its sample), or
-    ``make_samples`` for a set of another base. Each base names
-    the stage that forms its record sets (``make_stage``); a recipe does not write a stage. ``make_samples`` runs on
-    the trainer thread and must not block on network or model calls. Raise on a broken training contract.
+    hooks of ``TrajectorySamples`` for a run without a report (its end condition, the call after the run that its
+    sample reads, its sample), or ``make_samples`` for a set of another base. Each base names the stage that forms its
+    record sets (``make_stage``); a recipe does not write a stage. Raise on a broken training contract.
+
+    ``make_samples`` runs in the samples service, or in control's record selection when one process runs both. A class
+    whose ``make_samples`` calls a model, as a judge does, sets ``model_call_concurrency``: control then always sends
+    its sets to the samples service, so the trainer's step never waits for a model, and the samples service makes up
+    to that many sets of one item at once, each on its own thread. Another class must not block on network or model
+    calls.
 
     A sample records where its data came from: the artifact that sampled it (``TrajectorySample.artifact_id``), and
     whether a model sampled it at all (``TrajectorySample.policy_sampled``). Whether it is too old to train is the
@@ -79,6 +84,10 @@ class Samples(ABC, Plugin):
     retained records does not rebuild, and no directory of its own: durable state goes in the scenario's stores
     (``PipelineContext.task_storage``).
     """
+
+    #: The sets whose samples the samples service makes at once, when ``make_samples`` calls a model; 0, the
+    #: default, when it calls none. A non-negative integer; a class that calls a model sets a positive one.
+    model_call_concurrency: int = 0
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
