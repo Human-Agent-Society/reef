@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # Exercise auto-selected student rollouts and teacher controls against an existing native OPD service.
 set -euo pipefail
-usage="Usage: [SR_IMAGE=repository@sha256:...|sha256:...] REEF_TOKEN=... $0 /path/to/deepmath.jsonl"
+usage="Usage: [SR_IMAGE=repository@sha256:...|sha256:...] REEF_TOKEN=... OPD_RUN_DIR=... $0 /path/to/deepmath.jsonl"
 if [[ ${1:-} == --help ]]; then echo "$usage"; exit 0; fi
 [[ $# == 1 && -s $1 && -f $1 ]] || { echo "$usage" >&2; exit 2; }
 : "${REEF_TOKEN:?Set REEF_TOKEN to the token of your native OPD service}"
+# The recipe file that serve-native.sh wrote; the driver mounts it on the native scenario that it creates.
+recipe_file=${OPD_RECIPE:-${OPD_RUN_DIR:+$OPD_RUN_DIR/recipe.yaml}}
+[[ -n $recipe_file && -f $recipe_file ]] ||
+    { echo "Set OPD_RUN_DIR to the directory of serve-native.sh, or OPD_RECIPE to its recipe.yaml." >&2; exit 2; }
+recipe_file=$(cd "$(dirname "$recipe_file")" && pwd)/$(basename "$recipe_file")
 # Optional: without SR_IMAGE, reef serve builds the pinned router image on its first start and reuses it afterwards.
 sr_image=${SR_IMAGE:-}
 if [[ -n $sr_image ]]; then
@@ -73,8 +78,7 @@ reef:
   run_dir: '\${OPD_ROUTING_RUN_DIR:?}/run'
   routing_manifest: '\${OPD_ROUTING_RUN_DIR:?}/manifest.yaml'
   routing_deployment: {deployment_id: '$deployment_id', sr_management_port: $sr_port}
-recipe: {implementation: recipe}
-inference: {upstream_url: 'http://127.0.0.1:$STUDENT_BRIDGE_PORT', upstream_model: student, timeout_s: 180}
+inference: {upstream_url: 'http://127.0.0.1:$STUDENT_BRIDGE_PORT', timeout_s: 180}
 storage:
   artifact_repository: '\${OPD_ROUTING_RUN_DIR:?}/artifacts.git'
   artifact_work_dir: '\${OPD_ROUTING_RUN_DIR:?}/artifact-work'
@@ -137,7 +141,8 @@ until grep -q '^\[reef-routing\].*"state": "ready"' "$run_dir/reef.log"; do
     fi
     sleep 1
 done
-env -u OPD_TEACHER_API_KEY "$python" -u "$example/run_steps.py" --train-data "$1" >"$run_dir/driver.log" 2>&1 &
+env -u OPD_TEACHER_API_KEY "$python" -u "$example/run_steps.py" --train-data "$1" --recipe "$recipe_file" \
+    >"$run_dir/driver.log" 2>&1 &
 driver_pid=$!
 if wait "$driver_pid"; then
     cat "$run_dir/driver.log"
