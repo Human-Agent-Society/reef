@@ -328,6 +328,21 @@ class TaskStorage(ABC):
         """
 
 
+class ComponentTaskStorage(TaskStorage):
+    """Opens the task stores of one component under ``<component>/<name>``, so components never share a store.
+
+    The scenario's imported tasks are not a task store: every component reads them from the scenario's sample
+    store.
+    """
+
+    def __init__(self, storage: TaskStorage, component: str) -> None:
+        self.storage = storage
+        self.component = component
+
+    def open(self, name: str) -> TaskStore:
+        return self.storage.open(f"{self.component}/{name}")
+
+
 class TaskFileStore(Plugin, ABC):
     """Keeps the directory of each saved candidate, published task and imported task, addressed by the digest of its files.
 
@@ -729,6 +744,7 @@ __all__ = [
     "MAX_TASK_FILES",
     "MAX_TASK_FILE_BYTES",
     "TASK_LIMIT_CODES",
+    "ComponentTaskStorage",
     "FilesDigest",
     "GenerationState",
     "LocalTaskFileStore",

@@ -30,15 +30,16 @@ from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
-from reef.samples.context import PipelineContext, RecordReader
+from reef.samples.context import PipelineContext
 from reef.samples.service import ProducedSamples, Selection
+from reef.samples.service.records import TrainerRecords
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.record_items import used_record, used_records, used_records_named
+from reef.storage.scenario.record_items import used_record, used_records
 from reef.storage.scenario.records import RecordStore
-from reef.storage.scenario.samples import SampleStore, TrainerSamples, memory_samples
+from reef.storage.scenario.samples import TrainerSamples, memory_samples
 from reef.train.component import JobCheckPendingError, ScenarioRoot
 from reef.train.types import JobData, PreparedCommit, TrainingCommit
 
@@ -134,44 +135,6 @@ class ComponentTrainer:
 
 
 logger = logging.getLogger(__name__)
-
-
-class TrainerRecords(RecordReader):
-    """The records that a trainer gives its pipeline from its stores, read again by ID.
-
-    Values: as ``RecordReader``. ``records`` is the record store of the scenario ``samples.scenario``. ``samples`` is
-    the scenario's sample store, whose data store holds the record items of other scenarios that the scenario uses.
-    Purpose: ``Trainer.build`` makes it for a trainer that has a sample store and gives it to the pipeline
-    (``PipelineContext.records``). ``Trainer.push_retained`` marks each record that it gives (``giving``), and
-    ``read_many`` gives records as the trainer read them.
-    """
-
-    def __init__(self, records: RecordStore, samples: SampleStore) -> None:
-        super().__init__()
-        self.records = records
-        self.samples = samples
-
-    def read_many(self, record_ids: Sequence[str]) -> dict[str, AgentRecord]:
-        """Each record of ``record_ids`` that the scenario holds now, by ID: a record of the scenario
-        (``RecordStore.read_many``), else a record item of another scenario that the scenario uses
-        (``used_records_named``)."""
-        scenario = self.samples.scenario
-        found = self.records.read_many(scenario, record_ids)
-        others = [record_id for record_id in record_ids if record_id not in found]
-        if not others:
-            return found
-        return {**found, **used_records_named(self.samples.data, self.samples.owner, scenario, others)}
-
-    def links(self, records: Sequence[AgentRecord]) -> dict[str, RecordLink]:
-        """The store's link of each record of ``records``, by record ID: a record of the scenario from its record
-        store (``RecordStore.links``), else a record item of another scenario that the scenario uses from the data
-        store, whose item ID is its record ID, as is its parent's (``DataStore.record_links``)."""
-        record_ids = [record.agent_record_id for record in records]
-        links = self.records.links(self.samples.scenario, record_ids)
-        others = [record_id for record_id in record_ids if record_id not in links]
-        if others:
-            links.update(self.samples.data.record_links(self.samples.owner, others))
-        return links
 
 
 class Trainer:

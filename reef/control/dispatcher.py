@@ -49,7 +49,7 @@ from reef.core.trajectory.atif import has_image_content
 from reef.core.values import deep_merge
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.observability import ExperimentTracker, NullExperimentTracker
-from reef.samples.service import SamplesWorker, request_selection
+from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination, instance_id
@@ -363,6 +363,10 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                     self.queue,
                     LocalSampleProducers(self.registry, self.local_workers if self.services.runs_control else None),
                     worker_id=instance_id("samples"),
+                    maker=SampleMaker(
+                        StoredSampleSources(self.record_storage),
+                        {} if recipes is None else recipes.stage_environ(),
+                    ),
                 )
             )
         #: What each scenario serves, and the changes to it.

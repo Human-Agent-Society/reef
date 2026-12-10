@@ -1,9 +1,23 @@
 """The samples service: it turns a scenario's new records into samples through the ``samples`` work queue.
 
 ``worker`` holds the queue protocol (``request_selection``), the ``SampleProducers`` contract and the
-``SamplesWorker``. The service runs the samples classes (``reef.samples``).
+``SamplesWorker``. ``making`` holds the ``make_samples`` items: the samples of record sets that control formed
+(``SampleMaker``). ``records`` reads a trainer's records again by ID (``TrainerRecords``). The service runs the
+samples classes (``reef.samples``).
 """
 
+from reef.samples.service.making import (
+    MAKE_SAMPLES_KIND,
+    MAKE_SAMPLES_KIND_CONTRACT,
+    MadeSamples,
+    MadeSet,
+    SampleMaker,
+    SampleSources,
+    SampleWork,
+    ScenarioStores,
+    SetToMake,
+    StoredSampleSources,
+)
 from reef.samples.service.worker import (
     BACKGROUND_POLL_METADATA_KEY,
     BACKGROUND_POLL_SECONDS,
@@ -33,6 +47,8 @@ from reef.samples.service.worker import (
 __all__ = [
     "BACKGROUND_POLL_METADATA_KEY",
     "BACKGROUND_POLL_SECONDS",
+    "MAKE_SAMPLES_KIND",
+    "MAKE_SAMPLES_KIND_CONTRACT",
     "MAX_BACKGROUND_POLL_SECONDS",
     "PROGRESS_METADATA_KEY",
     "RECORD_SELECTION_KIND",
@@ -42,13 +58,21 @@ __all__ = [
     "TRIGGERS",
     "TRIGGER_METADATA_PREFIX",
     "ItemSelection",
+    "MadeSamples",
+    "MadeSet",
     "ProducedSamples",
     "RecordSelection",
+    "SampleMaker",
     "SampleProducers",
+    "SampleSources",
+    "SampleWork",
     "SamplesWorker",
+    "ScenarioStores",
     "Selection",
     "SelectionProgress",
     "SelectionRequest",
+    "SetToMake",
+    "StoredSampleSources",
     "background_poll_seconds",
     "request_selection",
     "running_progress",
