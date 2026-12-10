@@ -84,8 +84,8 @@ curl http://127.0.0.1:8900/reef/scenarios/hello/records -H "$H"
 
 - **2026-11：** 我们正在将 Reef 重构为 control plane + workers 架构。重构完成前，`main` 上的部分 recipe 和示例可能会失败。如果遇到失败的 recipe，请[提交 issue](https://github.com/Human-Agent-Society/reef/issues/new/choose)。
 - **2026-11：** scenario 可以把流量分给它正在 serve 的多个 artifact [#1227](https://github.com/Human-Agent-Society/reef/pull/1227)，也可以通过 [Semantic Router](https://github.com/vllm-project/semantic-router) 分流 [#859](https://github.com/Human-Agent-Society/reef/pull/859)。新的 `python` harness adapter 可以进化一个 Python 程序 [#1242](https://github.com/Human-Agent-Society/reef/pull/1242)。
-- **2026-10：** Tinker 作为训练组件运行 [#901](https://github.com/Human-Agent-Society/reef/pull/901)。episode 和 agent 可以在 Modal Sandbox 中运行 [#942](https://github.com/Human-Agent-Society/reef/pull/942)。artifact 仓库可以放在 Hugging Face 上 [#1003](https://github.com/Human-Agent-Society/reef/pull/1003)。新增 recipe：[OPD](https://reefinfra.ai/docs/user-guide/recipes/opd/) [#683](https://github.com/Human-Agent-Society/reef/pull/683)。
-- **2026-09：** [`reef-infra` v0.1.0](https://github.com/Human-Agent-Society/reef/releases/tag/v0.1.0) 发布到 PyPI。新增 recipe：[GEPA](recipes/gepa/README.md)、[SDFT](https://reefinfra.ai/docs/user-guide/recipes/sdft/)、[SDPO](https://reefinfra.ai/docs/user-guide/recipes/sdpo/) 和 [Meta-Harness](recipes/meta_harness/README.md)。Reef 在 `/v1/responses` 提供 OpenAI Responses API [#528](https://github.com/Human-Agent-Society/reef/pull/528)。
+- **2026-10：** Tinker 作为训练组件运行 [#901](https://github.com/Human-Agent-Society/reef/pull/901)。episode 和 agent 可以在 Modal Sandbox 中运行 [#942](https://github.com/Human-Agent-Society/reef/pull/942)。artifact 仓库可以放在 Hugging Face 上 [#1003](https://github.com/Human-Agent-Society/reef/pull/1003)。新增算法：[OPD](https://reefinfra.ai/docs/user-guide/recipes/opd/) [#683](https://github.com/Human-Agent-Society/reef/pull/683)。
+- **2026-09：** [`reef-infra` v0.1.0](https://github.com/Human-Agent-Society/reef/releases/tag/v0.1.0) 发布到 PyPI。新增算法：[GEPA](recipes/gepa/README.md)、[SDFT](https://reefinfra.ai/docs/user-guide/recipes/sdft/)、[SDPO](https://reefinfra.ai/docs/user-guide/recipes/sdpo/) 和 [Meta-Harness](recipes/meta_harness/README.md)。Reef 在 `/v1/responses` 提供 OpenAI Responses API [#528](https://github.com/Human-Agent-Society/reef/pull/528)。
 - **2026-08：** Reef 开源。阅读[发布文章](https://x.com/ao_qu18465/status/2094867930081337730)。
 
 ## 🎯 何时使用 Reef
@@ -220,7 +220,7 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 
 - 权重算法需要 GPU 训练栈或 Tinker，harness 方法只需要一个模型端点。
 - recipe 和示例位于本仓库的 [`recipes/`](recipes/) cookbook 中，不随 wheel 发布。
-  [完整目录](https://reefinfra.ai/docs/user-guide/recipes/)还列出了 beta recipe。
+  [完整目录](https://reefinfra.ai/docs/user-guide/recipes/)列出了全部 recipe 和算法，包括 beta 版本。
 - 如需编写 recipe，请从 [`recipes/minimal/`](recipes/minimal/) 开始，并阅读
   [编写 recipe](docs/developer-guide/write-a-recipe.rst)。新的训练算法放在其后端中：请阅读
   [编写算法](docs/developer-guide/write-an-algorithm.rst)。
@@ -262,7 +262,7 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-  <img src="docs/assets/architecture-light.svg" alt="Reef 架构：你的 harness 通过 Reef 的推理服务调用模型，推理服务记录每次调用；harness 为每次运行发送 report。recipe 的四个类从中学习：report 类型检查每条 report，samples 类把 report 和调用变成样本和一个 job，algorithm 训练这个 job，evaluation 决定候选成为新版本，或者让当前版本继续服务。" width="1200">
+  <img src="docs/assets/architecture-light.svg" alt="Reef 架构：你的 harness 通过 Reef 的推理服务调用模型，推理服务记录每次调用；harness 为每次运行发送 report。recipe 的四个部分从中学习：report 类型检查每条 report，samples 类把 report 和调用变成样本和一个 job，algorithm（训练后端的内置算法）训练这个 job，evaluation 决定候选成为新版本，或者让当前版本继续服务。" width="1200">
 </picture>
 </div>
 
@@ -271,7 +271,7 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 请先阅读 [Reef 如何工作](docs/getting-started/concepts.rst)。然后，六篇核心指南覆盖从第一次调用到生产部署：
 
 1. [使用 Reef](docs/user-guide/use-reef.rst)：一个工作负载走完整个循环，从一次模型调用到训练出并上线的新版本。
-2. [编写 recipe](docs/developer-guide/write-a-recipe.rst)：把你自己的 recipe 定义为四个类，每个类有一个基类，基类规定要实现什么。
+2. [编写 recipe](docs/developer-guide/write-a-recipe.rst)：定义你自己的 recipe：你编写 report 和 samples 两个类，并指定它使用的 algorithm 和 evaluation。
 3. [进化模型](docs/user-guide/evolve-your-model.rst)：以 SDFT 算法为例，讲权重 recipe 文件选择的各个类。
 4. [进化 harness](docs/user-guide/evolve-your-harness.rst)：以 GEPA 方法为例，讲 harness recipe 文件选择的各个类。
 5. [接入 agent](docs/user-guide/connect-an-agent.rst)：任意 OpenAI 兼容客户端、Python 客户端，或 Claude Code、Codex、OpenCode、pi 等 coding agent。

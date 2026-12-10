@@ -4,7 +4,8 @@
 #   reef serve -c recipes/ace/examples/serve.yaml
 #   reef scenario mount ace recipes/ace/examples/recipe.yaml
 #
-# The second command mounts the ACE recipe of recipe.yaml on the scenario ace.
+# The last command mounts the recipe file recipe.yaml, which runs the method ace,
+# on the scenario ace.
 # The served pi agent is ACE's Generator: it reads the playbook in its rules.
 # Each reported session is one trace, and each trace starts one step. In the
 # step, the served model reflects on the session and writes new bullets, and

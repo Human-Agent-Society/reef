@@ -1,6 +1,6 @@
 # GEPA on AIME: validating the method
 
-This example validates the [GEPA recipe](../../README.md) against upstream [GEPA](https://github.com/gepa-ai/gepa) on
+This example validates the [GEPA method](../../README.md) against upstream [GEPA](https://github.com/gepa-ai/gepa) on
 the upstream AIME quickstart. It runs the search with Pi, then scores the seed tree and the selected tree on a sealed
 test split.
 

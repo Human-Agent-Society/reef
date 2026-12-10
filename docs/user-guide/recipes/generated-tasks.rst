@@ -113,7 +113,9 @@ configuration. Both configurations use underscore keys.
 - The default agent is Terminus 2. Its model calls must use text chat without tools.
 - Set ``sandbox`` to the sandbox provider. Set ``agent_host`` when a sandboxed agent must reach the rollout host.
 
-To write a task generator, see `Task generators <../../developer-guide/write-a-recipe.rst#where-to-go-next>`__.
+To write a task generator, subclass ``TaskGenerator``. Its contract is in `generator.py
+<../../../reef/samples/generated_tasks/generator.py>`__, and the generators of SPADE, AutoEnvScaling and continual
+environments are examples.
 
 Results and code
 ----------------

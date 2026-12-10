@@ -130,8 +130,9 @@ Reef checks the recipe when a scenario mounts it, not at startup. It answers 400
   <#the-trained-component>`__).
 - The training backend can run the recipe's algorithm: the recipe names a built-in algorithm, or a class for that
   backend. A name, in the recipe class or in ``recipe.config.job-parameters.objective``, must be a built-in algorithm
-  of the deployment's backend: on Tinker, ``objective: sdpo`` fails here. The training service checks the rest of a
-  Slime algorithm, such as its worker functions, at the first job of the algorithm.
+  of the deployment's backend: on Tinker, ``objective: sdpo`` fails here. A training backend that states no names,
+  such as one whose jobs each name their own training image, checks the name when it admits each job. The training
+  service checks the rest of a Slime algorithm, such as its worker functions, at the first job of the algorithm.
 
 For a harness recipe, the training service also checks the method, the scorer and the evaluation class of each job
 when control submits it.
@@ -227,7 +228,9 @@ Python imports only the first package named ``recipes`` that it finds. So a reci
 ``recipes/<name>/``, and a recipe outside it has its own top-level package, such as ``my_recipes.<name>``, installed
 or on ``PYTHONPATH`` (`Where the package can be <../../developer-guide/write-a-recipe.rst#where-the-package-can-be>`__).
 
-Only a class accepts ``samples``, ``jobs``, ``report`` and the ``pipeline`` and ``activation`` sections.
+With ``recipe``, ``recipe.samples`` and ``recipe.jobs`` take no keys: the record-only recipe's samples and jobs
+classes take no settings, and a mount with a key answers 400. ``report`` and the ``pipeline`` and ``activation``
+sections load as they do with a class.
 
 Algorithm options
 ~~~~~~~~~~~~~~~~~

@@ -3,9 +3,9 @@
 The stream is two Harbor tasks, ``harbor/tooluse`` then ``harbor/science``,
 run under ``harness:HarborAgent``. Each stage is a fresh Reef stack started
 from the previous stage's exported weights, the way the reference
-implementation chains its single-task runs; the stack's recipe is the
-``sdft`` recipe (``recipe.yaml``, which the stage's scenario mounts) and its
-learning-rate schedule (``serve.yaml``) spans exactly the stage's steps. The stack takes eight GPUs (four for the actor,
+implementation chains its single-task runs; the stage's scenario mounts
+``recipe.yaml``, which trains the ``sdft`` algorithm, and its learning-rate
+schedule (``recipe.yaml``'s job options) spans exactly the stage's steps. The stack takes eight GPUs (four for the actor,
 four for the rollout engines) and one host port, and the stream names it, so
 a second stream on other GPUs and another port (``CUDA_VISIBLE_DEVICES``,
 ``REEF_PORT``) runs beside it: a smoke beside the full run.
@@ -53,7 +53,7 @@ ARM = "sdft"
 #: The stack's GPUs (eight comma-separated ids) and the host port its Reef publishes.
 DEFAULT_GPUS = "0,1,2,3,4,5,6,7"
 DEFAULT_PORT = 28902
-#: serve.yaml's lr-warmup-iters; Megatron requires the decay span to be longer.
+#: recipe.yaml's lr-warmup-iters; Megatron requires the decay span to be longer.
 LR_WARMUP_STEPS = 10
 AGENT = {"name": "harness:HarborAgent", "model_name": "reef"}
 #: The stack's container name prefix, as docker-compose.yaml fixes it; the stream's name follows.
@@ -124,7 +124,7 @@ def start_stack(stream: str, model_path: str, steps: int, stage_dir: Path) -> No
 
 
 def mount_recipe(stream: str, scenario: str, model_path: str) -> None:
-    """Mount the sdft recipe on ``scenario`` of the stream's stack, creating the scenario with the stage's model
+    """Mount the recipe file on ``scenario`` of the stream's stack, creating the scenario with the stage's model
     ``model_path``, before its first call."""
     subprocess.run(
         [

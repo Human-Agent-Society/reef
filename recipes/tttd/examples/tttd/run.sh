@@ -60,7 +60,7 @@ while ! curl -sf http://127.0.0.1:8900/healthz > /dev/null; do
     sleep 5
 done
 
-# The task's scenario (harness/harbor_agent.py names it) runs the tttd recipe. The token is serve.yaml's.
+# The task's scenario (harness/harbor_agent.py names it) runs the TTT-Discover recipe. The token is serve.yaml's.
 python3 -m reef scenario mount "tttd-${TTTD_TASK//_/-}" "$PWD/recipe.yaml" --token reef-local
 
 # Run the learning loop.

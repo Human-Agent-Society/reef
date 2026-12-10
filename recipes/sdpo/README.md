@@ -52,7 +52,7 @@ SDPO has no recipe class. The recipe file names Reef's `WeightTrainingRecipe` wi
 
 - Each question gets several scored attempts, and some of them succeed.
 
-Use another recipe for other feedback:
+Use another algorithm for other feedback:
 
 - One scored attempt per prompt: [SAO](../sao/README.md).
 - Demonstrations: [SDFT](../sdft/README.md).
