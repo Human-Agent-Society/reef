@@ -377,6 +377,12 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
             memory_mb=self._effective_memory_mb,
             lifetime_seconds=self._sandbox_timeout,
             startup_seconds=min(max(math.ceil(self.task_env_config.build_timeout_sec), 1), 86400),
+            # Only deployments with a CLI that supports Compose lifecycle flags opt in.
+            task_metadata=(
+                {"environment_name": self.environment_name, "session_id": self.session_id}
+                if os.environ.get("REEF_AENV_COMPOSE_TASK_LIFECYCLE") == "1"
+                else None
+            ),
         )
         if self.prepared_image is not None:
             sandbox_id = await sandbox.start(templates)

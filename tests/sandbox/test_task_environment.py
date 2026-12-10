@@ -1300,6 +1300,37 @@ def test_on_agentenv_a_task_with_a_compose_file_runs_its_project_and_the_trial_w
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("enabled", [False, True])
+def test_compose_start_and_retry_keep_trial_metadata_out_of_project_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    from reef.execution.sandbox.agentenv.compose import ComposeSandbox
+
+    if enabled:
+        monkeypatch.setenv("REEF_AENV_COMPOSE_TASK_LIFECYCLE", "1")
+    else:
+        monkeypatch.delenv("REEF_AENV_COMPOSE_TASK_LIFECYCLE", raising=False)
+    environment = compose_environment(tmp_path, monkeypatch)
+    calls, _ = compose_stand_ins(monkeypatch, image_exists=False)
+    asyncio.run(environment.start(force_build=False))
+
+    starts = [call for call in calls if isinstance(call, ComposeSandbox)]
+    assert len(starts) == 2
+    for sandbox in starts:
+        arguments = sandbox.arguments(sandbox.interpolation({}))
+        if enabled:
+            assert arguments[arguments.index("--auto-pause") + 1] == "false"
+            assert [arguments[i + 1] for i, flag in enumerate(arguments) if flag == "--metadata"] == [
+                f"environment_name={environment.environment_name}",
+                "session_id=t__env",
+            ]
+        else:
+            assert "--auto-pause" not in arguments and "--metadata" not in arguments
+        assert sandbox.interpolation({}) == {"CPUS": "2", "MEMORY": "4096M"}
+    asyncio.run(environment.stop(delete=True))
+
+
+@pytest.mark.unit
 def test_compose_forwards_the_placement_deadline_without_restarting_the_project(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

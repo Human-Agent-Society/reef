@@ -226,6 +226,8 @@ class ComposeSandbox:
     share them. ``interpolation`` gives the variables of ``aenv compose up``'s interpolation.
     ``lifetime_seconds`` is the sandbox's lifetime once the services run, and ``startup_seconds`` the limit of the
     start: Docker's readiness, the registration of the images and the wait for the services. Both are at least 1.
+    ``task_metadata`` identifies the trial by environment name and session ID. With these fields, the sandbox
+    is deleted on timeout. None keeps the CLI defaults.
     Purpose: ``KillOnTimeoutE2BEnvironment`` makes one for a trial of a task with a Compose file and starts it.
     """
 
@@ -234,6 +236,7 @@ class ComposeSandbox:
     memory_mb: int | None
     lifetime_seconds: int
     startup_seconds: int
+    task_metadata: Mapping[str, str] | None = None
 
     def __post_init__(self) -> None:
         if self.cpu_count is not None and self.cpu_count < 1:
@@ -252,6 +255,10 @@ class ComposeSandbox:
             arguments += ["--cpu", str(self.cpu_count)]
         if self.memory_mb is not None:
             arguments += ["--memory", str(self.memory_mb)]
+        if self.task_metadata is not None:
+            arguments += ["--auto-pause", "false"]
+            for name, value in self.task_metadata.items():
+                arguments += ["--metadata", f"{name}={value}"]
         for name, value in variables.items():
             arguments += ["--env", f"{name}={value}"]
         return arguments
