@@ -13,6 +13,7 @@ the item, as a broken training contract fails a record selection.
 from __future__ import annotations
 
 import logging
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -34,14 +35,14 @@ from reef.core.messages import (
 from reef.core.plugins import import_plugin_class
 from reef.core.records_types import AgentRecord
 from reef.core.reports import Report
-from reef.samples.base import Samples
+from reef.samples.base import SampleRequests, SampleResult, Samples, SetResult
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportCandidate, ReportContext, report_score
 from reef.samples.service.records import TrainerRecords
 from reef.samples.sets import RecordSet, SingleRecordSet
 from reef.samples.trajectories import TrajectorySet
 from reef.storage.coordination.contracts import WorkKind
-from reef.storage.coordination.work_queue import JsonValue
+from reef.storage.coordination.work_queue import JsonValue, WorkQueue
 from reef.storage.data.tasks import ComponentTaskStorage, TaskStorage
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleStore
@@ -49,12 +50,16 @@ from reef.storage.scenario.store import ScenarioStorage
 
 logger = logging.getLogger(__name__)
 
+#: The queue of sample work.
+SAMPLES_QUEUE = "samples"
 #: The kind of the item that makes the samples of record sets that control formed.
 MAKE_SAMPLES_KIND = "make_samples"
 #: The kinds of record set that a ``make_samples`` item names, each built as its stage builds it.
 SET_KINDS = ("record", "report", "trajectory")
 #: What the samples service made of one record set.
 SET_STATUSES = ("ready", "skipped", "missing")
+#: The most record sets that one ``make_samples`` item holds; a step that forms more sets queues more items.
+SETS_PER_ITEM = 32
 
 
 @dataclass(frozen=True)
@@ -334,6 +339,126 @@ def built_set(record_set: SetToMake, records: Sequence[AgentRecord], report_type
     return ReportCandidate(set_id=record_set.set_id, context=context)
 
 
+def class_reference(declared: type) -> str:
+    """The ``package.module:ClassName`` of the class ``declared``, as ``import_plugin_class`` reads it."""
+    return f"{declared.__module__}:{declared.__qualname__}"
+
+
+def set_to_make(record_set: RecordSet) -> SetToMake:
+    """``record_set``, a set that a stage formed, as a ``make_samples`` item names it. Raise ``TypeError`` for a set
+    of a kind that the item cannot name."""
+    if isinstance(record_set, ReportCandidate):
+        kind = "report"
+    elif isinstance(record_set, TrajectorySet):
+        kind = "trajectory"
+    elif isinstance(record_set, SingleRecordSet):
+        kind = "record"
+    else:
+        raise TypeError(f"a make_samples item names no record set of type {type(record_set).__name__}")
+    return SetToMake(str(record_set.set_id), kind, record_set.record_ids())
+
+
+class QueuedSampleRequests(SampleRequests):
+    """Sends the record sets of one trainer to the samples service as ``make_samples`` items, and reads the results.
+
+    Values: ``queue`` holds the items. ``scenario``, ``component`` and ``trainer`` name the trainer, as
+    ``SampleWork`` does. ``samples`` is the trainer's samples class, built from ``samples_config`` for the trainer;
+    ``report_type`` is the trainer's report contract, or None. ``unsent`` holds the sets that ``send`` kept, in the
+    order of ``send``. ``sent`` holds the sets of each item that control queued and has not read, by item ID.
+
+    ``send`` keeps each set, and ``flush`` queues the kept sets, at most ``SETS_PER_ITEM`` in one item.
+    ``take_results`` reads the items that ended: a finished item gives each set's samples, or a skip for a set that is
+    ``skipped`` or ``missing``. A failed item gives a skip for each of its sets, as a failed judgment ends its run. An
+    item that the queue no longer holds sends its sets again. A run that a judge read (``TrajectorySet.judgment``) is
+    made at once with ``samples``: an item cannot name the judgment yet (RFC #1861, step 3).
+
+    Purpose: control gives one to the stage of each trainer when its process does not run the samples service
+    (``reef.control.trainers.builder.build_trainers``). The items that a restart leaves are not read: the trainer
+    reads its records again, and the stage forms the sets again and sends them again.
+    """
+
+    def __init__(
+        self,
+        queue: WorkQueue,
+        scenario: str,
+        *,
+        component: str,
+        trainer: str,
+        samples: Samples,
+        samples_config: Mapping[str, JsonValue],
+        report_type: type[Report] | None,
+    ) -> None:
+        self.queue = queue
+        self.scenario = scenario
+        self.component = component
+        self.trainer = trainer
+        self.samples = samples
+        self.samples_config = dict(samples_config)
+        self.report_type = report_type
+        self.unsent: list[RecordSet] = []
+        self.sent: dict[str, tuple[RecordSet, ...]] = {}
+
+    def send(self, record_set: RecordSet) -> SampleResult | None:
+        if isinstance(record_set, TrajectorySet) and record_set.judgment is not None:
+            return self.samples.make_samples(record_set)
+        set_to_make(record_set)
+        self.unsent.append(record_set)
+        return None
+
+    def flush(self) -> None:
+        unsent, self.unsent = self.unsent, []
+        for start in range(0, len(unsent), SETS_PER_ITEM):
+            sets = tuple(unsent[start : start + SETS_PER_ITEM])
+            work = SampleWork(
+                self.component,
+                self.trainer,
+                class_reference(type(self.samples)),
+                self.samples_config,
+                None if self.report_type is None else class_reference(self.report_type),
+                tuple(set_to_make(record_set) for record_set in sets),
+            )
+            item_id = f"{MAKE_SAMPLES_KIND}:{self.scenario}:{self.component}:{uuid.uuid4().hex}"
+            self.queue.append(
+                MAKE_SAMPLES_KIND_CONTRACT.new_work(SAMPLES_QUEUE, item_id, self.scenario, MAKE_SAMPLES_KIND, work)
+            )
+            self.sent[item_id] = sets
+
+    def take_results(self) -> tuple[SetResult, ...]:
+        if not self.sent:
+            return ()
+        items = {item.id: item for item in self.queue.read_items(SAMPLES_QUEUE, list(self.sent))}
+        results: list[SetResult] = []
+        for item_id in list(self.sent):
+            item = items.get(item_id)
+            if item is not None and not item.final:
+                continue
+            sets = self.sent.pop(item_id)
+            if item is None:
+                self.unsent.extend(sets)
+                continue
+            result = MAKE_SAMPLES_KIND_CONTRACT.result_of(item)
+            if result is None:
+                logger.error(
+                    "scenario %r: the samples service failed %s, so its %d record sets do not train: %s",
+                    self.scenario,
+                    item_id,
+                    len(sets),
+                    item.error,
+                )
+                made: dict[str, MadeSet] = {}
+            else:
+                made = {made_set.set_id: made_set for made_set in result.sets}
+            for record_set in sets:
+                made_set = made.get(str(record_set.set_id))
+                samples = (
+                    SampleResult.ready(made_set.samples)
+                    if made_set is not None and made_set.status == "ready"
+                    else SampleResult.skipped()
+                )
+                results.append(SetResult(record_set.set_id, record_set.record_ids(), samples))
+        return tuple(results)
+
+
 class StoredSampleSources(SampleSources):
     """Opens a session of each scenario from its storage, and closes it when the block ends.
 
@@ -356,10 +481,13 @@ class StoredSampleSources(SampleSources):
 __all__ = [
     "MAKE_SAMPLES_KIND",
     "MAKE_SAMPLES_KIND_CONTRACT",
+    "SAMPLES_QUEUE",
+    "SETS_PER_ITEM",
     "SET_KINDS",
     "SET_STATUSES",
     "MadeSamples",
     "MadeSet",
+    "QueuedSampleRequests",
     "SampleMaker",
     "SampleSources",
     "SampleWork",
@@ -368,4 +496,5 @@ __all__ = [
     "StoredSampleSources",
     "built_set",
     "made_set",
+    "set_to_make",
 ]

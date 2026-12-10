@@ -1,16 +1,18 @@
 """The samples service: it turns a scenario's new records into samples through the ``samples`` work queue.
 
 ``worker`` holds the queue protocol (``request_selection``), the ``SampleProducers`` contract and the
-``SamplesWorker``. ``making`` holds the ``make_samples`` items: the samples of record sets that control formed
-(``SampleMaker``). ``records`` reads a trainer's records again by ID (``TrainerRecords``). The service runs the
+``SamplesWorker``. ``making`` holds the ``make_samples`` items: the samples of record sets that control formed, which
+control queues (``QueuedSampleRequests``) and the samples service makes (``SampleMaker``). ``records`` reads a trainer's records again by ID (``TrainerRecords``). The service runs the
 samples classes (``reef.samples``).
 """
 
 from reef.samples.service.making import (
     MAKE_SAMPLES_KIND,
     MAKE_SAMPLES_KIND_CONTRACT,
+    SAMPLES_QUEUE,
     MadeSamples,
     MadeSet,
+    QueuedSampleRequests,
     SampleMaker,
     SampleSources,
     SampleWork,
@@ -26,7 +28,6 @@ from reef.samples.service.worker import (
     RECORD_SELECTION_KIND,
     RECORD_SELECTION_KIND_CONTRACT,
     SAMPLES_CONTRACT,
-    SAMPLES_QUEUE,
     TRIGGER_METADATA_PREFIX,
     TRIGGERS,
     ItemSelection,
@@ -61,6 +62,7 @@ __all__ = [
     "MadeSamples",
     "MadeSet",
     "ProducedSamples",
+    "QueuedSampleRequests",
     "RecordSelection",
     "SampleMaker",
     "SampleProducers",

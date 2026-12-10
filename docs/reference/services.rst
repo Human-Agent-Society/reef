@@ -20,7 +20,7 @@ This page is generated from ``reef/api/contracts.py`` (``python .github/scripts/
      - Adds work to
    * - `control`_
      - Owns the scenarios: it accepts records and reports, runs the trainers that turn samples into training jobs, commits new versions, decides which version serves, and queues work for the other services.
-     - `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
+     - `samples`_, `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
      - `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `scenario_deletes`_
    * - `inference`_
      - Starts the engines for the versions that each scenario serves, answers model requests, and appends a record for each request.
@@ -56,7 +56,7 @@ control
 Owns the scenarios: it accepts records and reports, runs the trainers that turn samples into training jobs, commits new versions, decides which version serves, and queues work for the other services.
 
 - **HTTP:** The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status (HTTP API reference), and the harness routes. In one process with other services, it also answers their routes.
-- **Takes work from:** `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
+- **Takes work from:** `samples`_, `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
 - **Adds work to:** `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `scenario_deletes`_
 - **Stores:**
 
@@ -288,7 +288,7 @@ Hold the inference runtime: only the inference worker that holds this item start
 The record selections of each trainer, one at a time per trainer, each of which turns new records into samples; and the samples of record sets that control formed.
 
 - **Added by:** `control`_, `samples`_
-- **Run by:** `samples`_
+- **Run by:** `control`_, `samples`_
 
 ``record_selection`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^^

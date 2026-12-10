@@ -31,8 +31,10 @@ training backend, which the recipe names by its name, such as ``sft``, and the e
 One more class, ``jobs``, belongs to the samples: it builds the data of one job, and its default takes the samples as
 they come.
 
-Control mounts the recipe on the scenario and stores it. The samples service loads the scenario's stored recipe to
-make its samples. The training service does not load the recipe: each job gives it only the algorithm's name. The
+Control mounts the recipe on the scenario and stores it. Control reads the records and groups them, and sends the
+samples service the records of each group with the samples class that the recipe names. The samples service makes
+the samples with that class, and loads no recipe. The training service does not load the recipe either: each job
+gives it only the algorithm's name. The
 evaluation service does not load the recipe either. When the evaluation class reads scores, control queues an
 evaluation of the new version, the evaluation service runs the tasks and scores them, and control then asks the class.
 

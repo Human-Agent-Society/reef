@@ -51,7 +51,8 @@ The features: samples, training, evaluation, serving and agents.
 
 - **`samples/`**: picks the records to train on and turns them into samples: the samples class that a recipe
   writes, and the stage that Reef runs around it.
-  - `service/`: the samples service.
+  - `service/`: the samples queue: control's record selections, and the samples service, which makes the samples of
+    the record sets that control sends it.
   - `generated_tasks/`: the samples class of a recipe that trains on generated tasks, with its task generator contract and
     training pool.
   - `generator/`: the generator, a process that `reef serve` starts beside the services. It writes Harbor tasks, checks them and runs them.

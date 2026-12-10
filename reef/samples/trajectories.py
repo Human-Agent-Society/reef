@@ -297,8 +297,8 @@ class TrajectoryStage(SampleStage):
         self.trajectories.forget(agent_record_ids)
 
     def background_jobs_running(self) -> bool:
-        """Whether a run's judgment runs on the class's worker."""
-        return bool(self.in_flight)
+        """Whether a run's judgment runs on the class's worker, or a run waits for its samples."""
+        return bool(self.in_flight) or super().background_jobs_running()
 
     def close(self) -> None:
         if self.samples.worker is not None:

@@ -69,7 +69,7 @@ class Samples(ABC, Plugin):
 
     A sample records where its data came from: the artifact that sampled it (``TrajectorySample.artifact_id``), and
     whether a model sampled it at all (``TrajectorySample.policy_sampled``). Whether it is too old to train is the
-    algorithm's decision (``WeightAlgorithm.max_artifact_lag``), which the samples service applies
+    algorithm's decision (``WeightAlgorithm.max_artifact_lag``), which control applies
     (``TrainingPipeline.mark_stale``).
 
     It renders an uploaded trajectory into its training sample (``uploaded_sample``).
@@ -111,6 +111,60 @@ class Samples(ABC, Plugin):
 
 
 @dataclass(frozen=True)
+class SetResult:
+    """The samples that came later for one record set that a stage formed.
+
+    Values: ``set_id`` and ``record_ids`` name the set as the stage sent it (``RecordSet.set_id`` and
+    ``RecordSet.record_ids``); ``result`` is its samples, or a skip.
+    Purpose: ``SampleRequests.take_results`` returns it, and ``SampleStage.advance`` holds or ends the set that waits
+    with the same ID and the same records.
+    """
+
+    set_id: Hashable
+    record_ids: tuple[str, ...]
+    result: SampleResult
+
+
+class SampleRequests(ABC):
+    """Where a stage gets the samples of the record sets that it forms: at once, or later.
+
+    ``send`` returns the samples of a set at once, or None when they come later. ``flush`` sends the sets that
+    ``send`` kept, and ``take_results`` returns the results that came since its last call, each one time.
+
+    Purpose: ``SampleStage.form`` sends each set, ``SampleStage.advance`` takes the results, and the pipeline flushes
+    at the end of each step (``TrainingPipeline.produce``). ``LocalSampleRequests`` makes the samples in the stage's
+    process. A control process without the samples service queues them for that service
+    (``reef.samples.service.QueuedSampleRequests``).
+    """
+
+    @abstractmethod
+    def send(self, record_set: RecordSet) -> SampleResult | None:
+        """Ask for the samples of ``record_set``; return them, or None when ``take_results`` gives them later."""
+
+    def flush(self) -> None:
+        """Send the sets that ``send`` kept; the default keeps none."""
+        return
+
+    def take_results(self) -> tuple[SetResult, ...]:
+        """Return the results that came since the last call; the default gets none later."""
+        return ()
+
+
+class LocalSampleRequests(SampleRequests):
+    """Makes the samples of each set at once, with the samples class in this process.
+
+    Values: ``samples`` is the stage's samples class.
+    Purpose: the default of each ``SampleStage``.
+    """
+
+    def __init__(self, samples: Samples) -> None:
+        self.samples = samples
+
+    def send(self, record_set: RecordSet) -> SampleResult:
+        return self.samples.make_samples(record_set)
+
+
+@dataclass(frozen=True)
 class ReadyUnit:
     """A record set unit that became ready, with the samples of each of its record sets.
 
@@ -140,12 +194,16 @@ class SampleStage(ABC):
     The stage never calls the pipeline.
 
     A record that the stage ends, for example a record that can no longer train, appears in
-    ``releasable_record_ids``. The samples service stores those IDs, and the trainer's next commit names them, so the
-    record never trains after a restart. Once that commit is durable, the samples service releases them. A restart
+    ``releasable_record_ids``. The trainer stores those IDs, and its next commit names them, so the record never
+    trains after a restart. Once that commit is durable, the trainer releases them. A restart
     before that commit reads the records again, so the stage rebuilds what it decided. The default bookkeeping keeps
     the ended records in ``terminal`` until their release.
 
-    Only the samples service feeds a stage (``push``, ``advance``, ``job_ended``). ``push`` and ``advance`` run on
+    ``form`` gets the samples from ``requests``: at once in this process (``LocalSampleRequests``), or later from the
+    samples service. A set whose samples come later waits in ``waiting``, and ``advance`` holds or ends it when they
+    come. While a set waits, the stage runs background work (``background_jobs_running``).
+
+    Only the trainer's record selections feed a stage (``push``, ``advance``, ``job_ended``). ``push`` and ``advance`` run on
     the trainer thread and must not block on network or model calls. A stage with slow work runs it on a worker that
     it owns, forms sets when the work ends, and ``close`` stops the worker. A stage can also make samples from no
     record set, such as generated tasks (``made_samples``).
@@ -166,17 +224,28 @@ class SampleStage(ABC):
         self.terminal: set[str] = set()
         #: The set ID of each record that a formed set holds, until the record's release.
         self.set_of_record: dict[str, Hashable] = {}
+        #: Where ``form`` gets the samples of each set (``use_requests``).
+        self.requests: SampleRequests = LocalSampleRequests(samples)
+        #: The formed sets whose samples come later from ``requests``, by set ID.
+        self.waiting: dict[Hashable, RecordSet] = {}
 
     @abstractmethod
     def push(self, record: AgentRecord) -> None:
         """Read one record. The stage must not block on network or model calls."""
 
-    def form(self, record_set: RecordSet) -> None:
-        """Make the samples of ``record_set``, then hold a set that has samples (``accept``) or end one that has none
-        (``reject``). Raises ``ValueError`` if a record of it is in another set.
+    def use_requests(self, requests: SampleRequests) -> None:
+        """Get the samples of the sets that the stage forms from now on from ``requests``. Call it before the stage
+        reads a record."""
+        self.requests = requests
 
-        A set with the ID of an earlier set takes its records again, as a retry does. An incomplete inference
-        rejects the whole set before sample creation. Replaying retained records applies the same check.
+    def form(self, record_set: RecordSet) -> None:
+        """Ask ``requests`` for the samples of ``record_set``, then hold a set that has samples (``accept``) or end
+        one that has none (``reject``); a set whose samples come later waits in ``waiting``. Raises ``ValueError``
+        if a record of it is in another set.
+
+        A set with the ID of an earlier set takes its records again, as a retry does. A set that waits already with
+        the same records is not asked for again. An incomplete inference rejects the whole set before sample
+        creation. Replaying retained records applies the same check.
         """
         record_ids = record_set.record_ids()
         taken = [
@@ -186,6 +255,9 @@ class SampleStage(ABC):
         ]
         if taken:
             raise ValueError(f"records {taken!r} are in another record set and cannot join {record_set.set_id!r}")
+        waiting = self.waiting.get(record_set.set_id)
+        if waiting is not None and waiting.record_ids() == record_ids:
+            return
         self.set_of_record.update(dict.fromkeys(record_ids, record_set.set_id))
         for record in record_set.records():
             if record.request_type is not RequestType.INFERENCE:
@@ -194,7 +266,16 @@ class SampleStage(ABC):
             if isinstance(response, Mapping) and inference_incomplete(response):
                 self.reject(record_set)
                 return
-        result = self.samples.make_samples(record_set)
+        result = self.requests.send(record_set)
+        if result is None:
+            self.waiting[record_set.set_id] = record_set
+        else:
+            self.set_made(record_set, result)
+
+    def set_made(self, record_set: RecordSet, result: SampleResult) -> None:
+        """Hold ``record_set`` with the samples of ``result`` (``accept``), or end it when ``result`` is a skip
+        (``reject``)."""
+        self.waiting.pop(record_set.set_id, None)
         if result.status is SampleStatus.READY:
             self.set_samples[record_set.set_id] = result.samples
             self.accept(record_set)
@@ -202,8 +283,13 @@ class SampleStage(ABC):
             self.reject(record_set)
 
     def advance(self, now: float) -> None:
-        """Take in the background work that ended by ``now``, a monotonic time, and form the sets that are due."""
-        return
+        """Take in the background work that ended by ``now``, a monotonic time, and form the sets that are due. The
+        base takes in the samples that came for the waiting sets: a result for a set that no longer waits with the
+        same records changes nothing."""
+        for made in self.requests.take_results():
+            waiting = self.waiting.get(made.set_id)
+            if waiting is not None and waiting.record_ids() == made.record_ids:
+                self.set_made(waiting, made.result)
 
     def context_changed(self, context: PipelineContext) -> None:
         """The pipeline's context changed: its training mode or admitted report type."""
@@ -227,8 +313,10 @@ class SampleStage(ABC):
         self.end_set(record_set.set_id)
 
     def end_set(self, set_id: Hashable) -> None:
-        """Forget the samples of the set ``set_id``, which ended: the pipeline stored them, or they never train."""
+        """Forget the samples of the set ``set_id``, which ended: the pipeline stored them, or they never train. A
+        set that waited for its samples waits no longer."""
         self.set_samples.pop(set_id, None)
+        self.waiting.pop(set_id, None)
 
     def consume(self, unit: RecordSetUnit) -> None:
         """End ``unit``, whose samples the pipeline stored: its records are releasable."""
@@ -249,8 +337,9 @@ class SampleStage(ABC):
             self.set_of_record.pop(record_id, None)
 
     def background_jobs_running(self) -> bool:
-        """Return True while background jobs run. A finished job can form sets without a new record."""
-        return False
+        """Return True while background jobs run, such as a set that waits for its samples. A finished job can form
+        sets without a new record."""
+        return bool(self.waiting)
 
     def next_due(self) -> float | None:
         """Return the monotonic time at which ``advance`` can form a set without a new record, such as the end of a
@@ -270,7 +359,7 @@ class SampleStage(ABC):
     def job_ended(self, outcome: JobOutcome) -> None:
         """A training job ended and the commit of its end is durable; the default does nothing.
 
-        The samples service calls it, also when control runs in another process. A stage that made tasks reads their
+        The trainer's record selection calls it. A stage that made tasks reads their
         results from ``outcome``. A trainer that starts with no running job calls it again for the last job that
         ended, before it reads a record, so a stage that starts in that process takes it as the end of the last job
         that may have trained its samples.
