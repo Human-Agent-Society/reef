@@ -4,7 +4,8 @@ Control forms the record sets of a trainer and queues one ``make_samples`` item 
 the samples class and its config, as the scenario's mounted recipe gives them, and the record IDs of each set. The
 samples service reads the records, builds each set as the stage built it, and calls the class's ``make_samples`` for
 each set (``SampleMaker``). It keeps no state of the trainer between items: control reads the result and holds or
-ends each set.
+ends each set. A class whose ``make_samples`` calls a model, as a judge does, gets its sets made on
+``Samples.model_call_concurrency`` threads at once.
 
 A ``make_samples`` item has a ``SampleWork`` payload and a ``MadeSamples`` result. A samples class that raises fails
 the item, as a broken training contract fails a record selection.
@@ -16,6 +17,7 @@ import logging
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from typing import Self
@@ -64,7 +66,7 @@ SETS_PER_ITEM = 32
 
 @dataclass(frozen=True)
 class SetToMake(Message):
-    """One record set of a ``make_samples`` item: its ID, its kind and its records.
+    """One record set of a ``make_samples`` item: its ID, its kind, its records, and the call after a run.
 
     JSON keys:
 
@@ -74,6 +76,9 @@ class SetToMake(Message):
       ``set_id``. ``report`` is a ``ReportCandidate``: the calls of the report's trajectories in reference order, then
       the report, which is named ``set_id``.
     - ``record_ids`` (list of string): the non-empty, distinct IDs of the set's records, in the order of the set.
+    - ``next_record_id`` (string or null): for a ``trajectory`` set, the ID of the call after the run that the class
+      reads (``TrajectorySet.next_call``), which is not one of ``record_ids``; null when the class reads none, and
+      for another kind. An item without the key has none.
 
     Purpose: control writes it in a ``SampleWork``; ``SampleMaker`` reads it and builds the set.
     """
@@ -81,6 +86,7 @@ class SetToMake(Message):
     set_id: str
     kind: str
     record_ids: tuple[str, ...]
+    next_record_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.set_id:
@@ -93,13 +99,25 @@ class SetToMake(Message):
             raise MessageError("a record set of kind record holds one record")
         if self.record_ids[-1] != self.set_id:
             raise MessageError("a set to make is named after its last record")
+        if self.next_record_id is not None and (self.kind != "trajectory" or self.next_record_id in self.record_ids):
+            raise MessageError("only a trajectory set names a next record, and it is not one of the set's records")
 
     def to_json(self) -> dict[str, JsonValue]:
-        return {"set_id": self.set_id, "kind": self.kind, "record_ids": list(self.record_ids)}
+        return {
+            "set_id": self.set_id,
+            "kind": self.kind,
+            "record_ids": list(self.record_ids),
+            "next_record_id": self.next_record_id,
+        }
 
     @classmethod
     def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        return cls(read_text(value, "set_id"), read_text(value, "kind"), read_texts(value, "record_ids"))
+        return cls(
+            read_text(value, "set_id"),
+            read_text(value, "kind"),
+            read_texts(value, "record_ids"),
+            read_optional_text(value, "next_record_id"),
+        )
 
 
 @dataclass(frozen=True)
@@ -287,7 +305,8 @@ class SampleMaker:
         """The samples of each set of ``work``, a ``make_samples`` item of ``scenario``, in the order of its sets.
 
         The class is built for the trainer of ``work``, with the trainer's task stores and samples. A set whose
-        records the scenario no longer holds is ``missing``. A class that raises fails the item.
+        records, or next record, the scenario no longer holds is ``missing``. A class with a positive
+        ``model_call_concurrency`` makes that many sets at once. A class that raises fails the item.
         """
         samples_class = import_plugin_class(work.samples, Samples, setting="make_samples samples")
         report_type = (
@@ -306,33 +325,49 @@ class SampleMaker:
             )
             samples = samples_class.from_config(work.samples_config, context=context, environ=self.environ)
             record_ids = [record_id for record_set in work.sets for record_id in record_set.record_ids]
+            record_ids += [record_set.next_record_id for record_set in work.sets if record_set.next_record_id]
             records = (
                 stores.records.read_many(scenario, record_ids) if reader is None else reader.read_many(record_ids)
             )
-            return MadeSamples(tuple(made_set(samples, record_set, records, report_type) for record_set in work.sets))
+            if samples.model_call_concurrency <= 0:
+                return MadeSamples(
+                    tuple(made_set(samples, record_set, records, report_type) for record_set in work.sets)
+                )
+            with ThreadPoolExecutor(
+                max_workers=samples.model_call_concurrency, thread_name_prefix="make-samples"
+            ) as threads:
+                made = threads.map(lambda record_set: made_set(samples, record_set, records, report_type), work.sets)
+                return MadeSamples(tuple(made))
 
 
 def made_set(
     samples: Samples, record_set: SetToMake, records: Mapping[str, AgentRecord], report_type: type[Report] | None
 ) -> MadeSet:
-    """What ``samples`` makes of ``record_set``, whose records ``records`` holds by ID: ``missing`` when it lacks one."""
+    """What ``samples`` makes of ``record_set``, whose records and next record ``records`` holds by ID: ``missing``
+    when it lacks one."""
     held = [records[record_id] for record_id in record_set.record_ids if record_id in records]
-    if len(held) != len(record_set.record_ids):
+    next_call = None if record_set.next_record_id is None else records.get(record_set.next_record_id)
+    if len(held) != len(record_set.record_ids) or (record_set.next_record_id is not None and next_call is None):
         logger.warning("the samples service makes no sample of set %s: a record of it is gone", record_set.set_id)
         return MadeSet(record_set.set_id, "missing")
-    result = samples.make_samples(built_set(record_set, held, report_type))
+    result = samples.make_samples(built_set(record_set, held, next_call, report_type))
     if not result.samples:
         return MadeSet(record_set.set_id, "skipped")
     return MadeSet(record_set.set_id, "ready", result.samples)
 
 
-def built_set(record_set: SetToMake, records: Sequence[AgentRecord], report_type: type[Report] | None) -> RecordSet:
-    """The record set that ``record_set`` names, of its ``records`` in order, as its stage builds it: a report's
-    payload is parsed by ``report_type`` and scored by ``report_score``."""
+def built_set(
+    record_set: SetToMake,
+    records: Sequence[AgentRecord],
+    next_call: AgentRecord | None,
+    report_type: type[Report] | None,
+) -> RecordSet:
+    """The record set that ``record_set`` names, of its ``records`` in order and the run's ``next_call``, as its stage
+    builds it: a report's payload is parsed by ``report_type`` and scored by ``report_score``."""
     if record_set.kind == "record":
         return SingleRecordSet(set_id=record_set.set_id, record=records[0])
     if record_set.kind == "trajectory":
-        return TrajectorySet(set_id=record_set.set_id, calls=tuple(records))
+        return TrajectorySet(set_id=record_set.set_id, calls=tuple(records), next_call=next_call)
     report = records[-1]
     parsed = None if report_type is None else report_type.from_dict(report.payload)
     context = ReportContext(report, report_score(report), tuple(records[:-1]), parsed)
@@ -347,15 +382,17 @@ def class_reference(declared: type) -> str:
 def set_to_make(record_set: RecordSet) -> SetToMake:
     """``record_set``, a set that a stage formed, as a ``make_samples`` item names it. Raise ``TypeError`` for a set
     of a kind that the item cannot name."""
+    next_call = None
     if isinstance(record_set, ReportCandidate):
         kind = "report"
     elif isinstance(record_set, TrajectorySet):
-        kind = "trajectory"
+        kind, next_call = "trajectory", record_set.next_call
     elif isinstance(record_set, SingleRecordSet):
         kind = "record"
     else:
         raise TypeError(f"a make_samples item names no record set of type {type(record_set).__name__}")
-    return SetToMake(str(record_set.set_id), kind, record_set.record_ids())
+    next_record_id = None if next_call is None else next_call.agent_record_id
+    return SetToMake(str(record_set.set_id), kind, record_set.record_ids(), next_record_id)
 
 
 class QueuedSampleRequests(SampleRequests):
@@ -368,13 +405,13 @@ class QueuedSampleRequests(SampleRequests):
 
     ``send`` keeps each set, and ``flush`` queues the kept sets, at most ``SETS_PER_ITEM`` in one item.
     ``take_results`` reads the items that ended: a finished item gives each set's samples, or a skip for a set that is
-    ``skipped`` or ``missing``. A failed item gives a skip for each of its sets, as a failed judgment ends its run. An
-    item that the queue no longer holds sends its sets again. A run that a judge read (``TrajectorySet.judgment``) is
-    made at once with ``samples``: an item cannot name the judgment yet (RFC #1861, step 3).
+    ``skipped`` or ``missing``. A failed item gives a skip for each of its sets. An item that the queue no longer
+    holds sends its sets again.
 
-    Purpose: control gives one to the stage of each trainer when its process does not run the samples service
-    (``reef.control.trainers.builder.build_trainers``). The items that a restart leaves are not read: the trainer
-    reads its records again, and the stage forms the sets again and sends them again.
+    Purpose: control gives one to the stage of each trainer when its process does not run the samples service, or
+    when the trainer's samples class calls a model (``reef.control.trainers.builder.send_samples``). The items that a
+    restart leaves are not read: the trainer reads its records again, and the stage forms the sets again and sends
+    them again.
     """
 
     def __init__(
@@ -399,8 +436,6 @@ class QueuedSampleRequests(SampleRequests):
         self.sent: dict[str, tuple[RecordSet, ...]] = {}
 
     def send(self, record_set: RecordSet) -> SampleResult | None:
-        if isinstance(record_set, TrajectorySet) and record_set.judgment is not None:
-            return self.samples.make_samples(record_set)
         set_to_make(record_set)
         self.unsent.append(record_set)
         return None

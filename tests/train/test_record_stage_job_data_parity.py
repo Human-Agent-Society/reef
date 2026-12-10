@@ -23,7 +23,7 @@ from typing import Any, Self
 
 import pytest
 from tests.support.record_stage import counting_jobs, inference, report
-from tests.support.record_stages import JudgedTurns
+from tests.support.record_stages import Judge, JudgedTurns
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT, job_sized_stages
 from tests.support.samples_service import make_samples
@@ -321,40 +321,25 @@ TRACE_STAGES = PipelineSpec(samples=ReportSamples, jobs=TraceJobData)
 
 
 @dataclass(frozen=True)
-class ToyJob(SupportsReceipt):
-    pass
-
-
-@dataclass(frozen=True)
 class ToyJudgment(SupportsReceipt):
     good: bool = True
 
 
-class ImmediateWorker:
-    """A worker that judges each job when the pipeline next polls."""
+class EveryRunJudge(Judge):
+    """Judges every run as it is made: a run whose ID starts with ``bad`` is not good."""
 
-    def __init__(self) -> None:
-        self.ready: list[ToyJudgment] = []
-
-    def submit(self, job: ToyJob) -> bool:
-        self.ready.append(ToyJudgment(job.receipt, good=not job.receipt.startswith("bad")))
-        return True
-
-    def poll(self) -> list[ToyJudgment]:
-        judgments, self.ready = self.ready, []
-        return judgments
-
-    def close(self) -> None:
-        return None
+    def judgment(self, set_id: str) -> SupportsReceipt | None:
+        self.asked.append(set_id)
+        return ToyJudgment(set_id, good=not set_id.startswith("bad"))
 
 
 class ToySamples(JudgedTurns):
-    """Judges the records at the next poll, as one-token stub samples: a record that ``track`` marks waits, and a record
-    whose payload names ``completes`` finishes that receipt; a judgment that is not good cannot train. The pipeline's
-    bound (``max_artifact_lag`` of the stream's samples config) judges its samples."""
+    """Judges the records as their samples are made, as one-token stub samples: a record that ``track`` marks waits,
+    and a record whose payload names ``completes`` finishes that receipt; a judgment that is not good cannot train.
+    The pipeline's bound (``max_artifact_lag`` of the stream's samples config) judges its samples."""
 
     def __init__(self) -> None:
-        super().__init__(ImmediateWorker())
+        super().__init__(EveryRunJudge())
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
@@ -366,9 +351,6 @@ class ToySamples(JudgedTurns):
 
     def completes(self, record: AgentRecord) -> str | None:
         return record.payload.get("completes")
-
-    def job(self, receipt: str) -> SupportsReceipt:
-        return ToyJob(receipt)
 
     def make_sample(self, record: AgentRecord, judgment: SupportsReceipt) -> TrajectorySample | None:
         if not isinstance(judgment, ToyJudgment) or not judgment.good:

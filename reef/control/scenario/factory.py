@@ -284,7 +284,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
     - Any other recipe only reads records.
 
     The trainer writes the data of each job to ``live.data_store``, and sends its record sets to
-    ``live.sample_queue`` when it is set.
+    ``live.sample_queue`` as ``reef.control.trainers.builder.send_samples`` says.
 
     Raise ``TypeError`` for a weight recipe whose class declares no ``jobs`` stage. Raise
     ``RecipeConfigError`` for a harness recipe or a weight recipe when ``live`` has no component for its jobs.
@@ -320,6 +320,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
         job_component=job_component,
         data_store=live.data_store,
         sample_queue=live.sample_queue,
+        samples_in_process=live.samples_in_process,
     )
 
 

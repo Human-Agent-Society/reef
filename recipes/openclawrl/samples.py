@@ -1,16 +1,18 @@
 """Samples: what recorded traffic becomes in OpenClaw-RL, one judged turn as one sample.
 
-The agent sends no report. The method reads its whole signal from the model calls that Reef records. The samples
-service gives each record to the stage of ``OpenClawRLSamples``, a ``TrajectorySamples``, in store order. The method
+The agent sends no report. The method reads its whole signal from the model calls that Reef records. Control's record
+selection gives each record to the stage of ``OpenClawRLSamples``, a ``TrajectorySamples``, in store order. The method
 is three steps, which this file holds in this order:
 
 1. ``OpenClawRLSamples.follows`` and ``run_ends_after``, for each record: each main turn is a run that ends when the
    turn after it arrives. The next request holds the turn's next state: the user's next message, or the result of a
    tool. The turn after is the one that names it in ``x-reef-parent``, else the next turn of its
-   ``x-reef-tag-session`` session (``sessions.py``), else the turn whose messages continue it.
-2. ``OpenClawRLJudging.judge``, on the stage's PRM worker (``judge_job``): the judge model reads the turn's reply and
-   its next state (``prm.py``). The judge is a process reward model (PRM) on its own SGLang server. Its votes give
-   the turn a score of +1, -1 or 0, and hindsight hints: what the next state shows would have improved the reply.
+   ``x-reef-tag-session`` session (``sessions.py``), else the turn whose messages continue it. The turn's set
+   carries its next state (``next_state``).
+2. ``OpenClawRLJudging.judge``, in the samples service, ``prm_concurrency`` turns at a time: the judge model reads the
+   turn's reply and its next state (``prm.py``). The judge is a process reward model (PRM) on its own SGLang server.
+   Its votes give the turn a score of +1, -1 or 0, and hindsight hints: what the next state shows would have improved
+   the reply.
 3. ``OpenClawRLSamples.trajectory_sample``: a judged turn becomes one trajectory sample. Its reward is the score.
    Its teacher candidates are the turn's request with one accepted hint each. The frozen teacher reads them on the
    GPU workers (``slime/teacher.py``).
@@ -54,7 +56,6 @@ from reef.core.records_types import AgentRecord
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import declared_parent
 from reef.core.trajectory.rendering import TeacherRequest, trajectory_tools
-from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, SupportsReceipt
 from reef.samples import TrajectorySamples
 from reef.samples.context import PipelineContext
 from reef.samples.trajectories import TrajectorySet
@@ -83,7 +84,9 @@ class OpenClawRLJudgingSettings(PluginSettings):
     prm_temperature: float = config_option(0.6, help="The judge sampling temperature.")
     prm_max_tokens: int = config_option(8192, help="The judge generation budget in tokens.")
     prm_timeout_s: float = config_option(120.0, help="The timeout of one judge call in seconds.")
-    prm_concurrency: int = config_option(8, help="The turns judged at the same time.")
+    prm_concurrency: int = config_option(
+        8, help="The turns that the samples service judges at the same time, each on its own thread."
+    )
     prm_max_hint_candidates: int = config_option(3, help="The hint candidates collected for each turn, at most.")
 
     def __post_init__(self) -> None:
@@ -127,12 +130,12 @@ def prm_clients(settings: OpenClawRLJudgingSettings) -> tuple[Any, Any]:
     return prm, ResponseRenderer(tokenizer_path)
 
 
-class OpenClawRLJudging(BackgroundJobRunner):
+class OpenClawRLJudging:
     """Step 2 of the method, and what correlation counts: the PRM's judgment of a turn by its next state.
 
     ``clients`` (PRM judge, renderer) overrides the configured clients for tests. ``tags`` follows the turns of tagged
-    sessions (``SessionTags``). ``judged`` counts what the judge saw since the jobs class last wrote the PRM record
-    file; ``stats`` counts correlation for the whole run.
+    sessions (``SessionTags``). ``stats`` counts correlation for the whole run, in control. ``judge`` runs in the
+    samples service, and its judgment says what the judge saw (``TurnJudgment.judged``).
     """
 
     def __init__(self, settings: OpenClawRLJudgingSettings, clients: tuple[Any, Any] | None = None) -> None:
@@ -144,8 +147,6 @@ class OpenClawRLJudging(BackgroundJobRunner):
         # that state never produces the batch that would write a line.
         self.correlation_warnings = CorrelationWarnings()
         self.counts: collections.Counter[str] = collections.Counter()
-        # What the judge actually saw, since the jobs class last wrote the PRM record file.
-        self.judged: collections.Counter[str] = collections.Counter()
 
     @property
     def stats(self) -> Stats:
@@ -163,14 +164,8 @@ class OpenClawRLJudging(BackgroundJobRunner):
         self.counts[name] += 1
         self.correlation_warnings.warn(self.stats, time.monotonic())
 
-    async def run(self, job: SupportsReceipt) -> SupportsReceipt:
-        """Run one job on the worker: the judgment of one turn."""
-        if not isinstance(job, TurnJob):
-            raise TypeError(f"OpenClaw-RL judges turn jobs, not {type(job).__name__}")
-        return await self.judge(job)
-
     async def judge(self, job: TurnJob) -> TurnJudgment:
-        """Step 2, on the judging worker: the PRM's score and hints for one turn with its next state.
+        """Step 2, in the samples service: the PRM's score and hints for one turn with its next state.
 
         Upstream combine dispatch: evaluative and directive judges per turn.
 
@@ -183,7 +178,7 @@ class OpenClawRLJudging(BackgroundJobRunner):
         │ no             │ no           │ terminal                         │
         └────────────────┴──────────────┴──────────────────────────────────┘
 
-        Runs on the judging worker's thread, never the trainer's. The
+        Runs in the samples service, never in the trainer's step. The
         un-enhanced anchor is upstream's RL-only convention
         (``teacher_tokens_candidates = [un_enhanced]``): every RL sample
         carries the frozen PRM's log-probs under the PLAIN prompt as a
@@ -226,14 +221,17 @@ class OpenClawRLJudging(BackgroundJobRunner):
             teacher_cands.append({"hint": "", "messages": None})
         # 5. The dispatch table decides.
         has_rl = eval_score in (1.0, -1.0)
-        self.judged[f"next_state:{job.next_state_role}"] += 1
-        self.judged[f"eval:{eval_score:+.0f}" if has_rl else "eval:0"] += 1
-        self.judged["hint_accepted" if candidates else "hint_declined"] += 1
-        self.judged["anchor_only" if (not candidates and teacher_cands) else "teacher_cands"] += 1
+        judged = (
+            f"next_state:{job.next_state_role}",
+            f"eval:{eval_score:+.0f}" if has_rl else "eval:0",
+            "hint_accepted" if candidates else "hint_declined",
+            "anchor_only" if (not candidates and teacher_cands) else "teacher_cands",
+        )
         if not has_rl and not teacher_cands:
-            self.judged["declined"] += 1
-            return TurnJudgment(job.receipt)
-        return TurnJudgment(job.receipt, score=eval_score if has_rl else 0.0, teacher_cands=tuple(teacher_cands))
+            return TurnJudgment(job.receipt, judged=judged)
+        return TurnJudgment(
+            job.receipt, score=eval_score if has_rl else 0.0, teacher_cands=tuple(teacher_cands), judged=judged
+        )
 
 
 class OpenClawRLSamples(TrajectorySamples):
@@ -255,12 +253,12 @@ class OpenClawRLSamples(TrajectorySamples):
     component renders the sample and its candidates, and the actor computes the student's top-K.
 
     Values: ``settings`` is the stage's ``OpenClawRLJudgingSettings``. ``openclawrl_judging`` is the judging of
-    step 2 and the correlation counters. ``worker`` runs its ``judge`` in the background, ``prm_concurrency`` turns
-    at a time, or is None: then nothing is judged. ``retries`` holds the tagged turns that retry the turn before, and
-    ``followed`` the turns that are the next state of a bound turn.
+    step 2 and the correlation counters. ``model_call_concurrency`` is ``prm_concurrency`` with a PRM judge, so the
+    samples service judges that many turns at once, and 0 without one: then nothing is judged. ``retries`` holds the
+    tagged turns that retry the turn before, and ``followed`` the turns that are the next state of a bound turn; both
+    live in control's stage.
     Purpose: ``OpenClawRLRecipe.samples`` names it. The class has a constructor of its own because it holds live
-    objects: the PRM's clients and the judging worker. Without a ``worker``, it starts one when the settings name a
-    PRM judge. ``worker`` and ``clients`` (PRM judge, renderer) replace the configured ones in tests.
+    objects: the PRM's clients. ``clients`` (PRM judge, renderer) replace the configured ones in tests.
     """
 
     settings_type: ClassVar[type[OpenClawRLJudgingSettings]] = OpenClawRLJudgingSettings
@@ -269,18 +267,13 @@ class OpenClawRLSamples(TrajectorySamples):
         self,
         settings: OpenClawRLJudgingSettings,
         *,
-        worker: BackgroundJobWorker | None = None,
         clients: tuple[Any, Any] | None = None,
     ) -> None:
         self.settings = settings
         self.trajectory_idle_seconds = settings.session_ttl_s
         #: The judging that the job data reads for the PRM record file.
         self.openclawrl_judging = OpenClawRLJudging(settings, clients)
-        if worker is None and self.openclawrl_judging.prm is not None:
-            worker = BackgroundJobWorker(
-                self.openclawrl_judging, thread_name="openclawrl-judging", concurrency=settings.prm_concurrency
-            )
-        self.worker = worker
+        self.model_call_concurrency = settings.prm_concurrency if self.openclawrl_judging.prm is not None else 0
         self.retries: set[str] = set()
         #: The turns that are the next state of a bound turn, until they end.
         self.followed: set[str] = set()
@@ -315,7 +308,7 @@ class OpenClawRLSamples(TrajectorySamples):
             return None
         return named or previous
 
-    def next_state(self, turn: AgentRecord, next_call: AgentRecord | None) -> AgentRecord | None:
+    def following_call(self, turn: AgentRecord, next_call: AgentRecord | None) -> AgentRecord | None:
         """``next_call`` when it gives ``turn`` its next state, else None: a retry repeats the turn's request, and an
         extension that only adds the turn's own reply has no next state."""
         if next_call is None or turn.agent_record_id in self.retries:
@@ -330,19 +323,19 @@ class OpenClawRLSamples(TrajectorySamples):
     def run_ends_after(self, last_call: AgentRecord, next_call: AgentRecord | None) -> float:
         """A turn ends as its next state arrives, and a tagged retry at once; one that gets no next state ends after
         ``session_ttl_s``."""
-        if last_call.agent_record_id in self.retries or self.next_state(last_call, next_call) is not None:
+        if last_call.agent_record_id in self.retries or self.following_call(last_call, next_call) is not None:
             return 0.0
         return self.settings.session_ttl_s
 
-    def judge_job(self, run: TrajectorySet, next_call: AgentRecord | None) -> SupportsReceipt | None:
-        """Step 2: the PRM's job for the turn and its next state, or None for a turn that got no next state. A turn
-        that ends unbound, and that was no turn's next state either, bound nothing at all: correlation counts it
-        apart from a conversation's ordinary last turn."""
+    def next_state(self, run: TrajectorySet, next_call: AgentRecord | None) -> AgentRecord | None:
+        """Step 1, in control as the turn ends: the call that holds the turn's next state, which the judge reads, or
+        None for a turn that got none. A turn that ends unbound, and that was no turn's next state either, bound
+        nothing at all: correlation counts it apart from a conversation's ordinary last turn."""
         turn = run.calls[-1]
         if turn.agent_record_id in self.retries:
             self.retries.discard(turn.agent_record_id)
             return None
-        following = self.next_state(turn, next_call)
+        following = self.following_call(turn, next_call)
         if following is None:
             if turn.agent_record_id not in self.followed:
                 self.openclawrl_judging.count("dropped_unbound")
@@ -351,13 +344,17 @@ class OpenClawRLSamples(TrajectorySamples):
         self.followed.discard(turn.agent_record_id)
         self.followed.add(following.agent_record_id)
         self.openclawrl_judging.count("bound")
-        return turn_job(turn, following)
+        return following
 
     def trajectory_sample(self, record_set: TrajectorySet) -> TrajectorySample | None:
-        """Step 3: the sample of one judged turn, or None for a turn that does not train."""
-        judgment = record_set.judgment
-        # 1. A turn without a judgment, or with a declined one, never trains. (Narrow on the score itself.)
-        if not isinstance(judgment, TurnJudgment) or judgment.score is None:
+        """Steps 2 and 3, in the samples service: the judgment of the turn by its next state, then the sample of the
+        judged turn, or None for a turn that does not train."""
+        # 1. A turn without a next state or a judge, or with a declined judgment, never trains.
+        turn, following = record_set.calls[-1], record_set.next_call
+        if following is None or self.openclawrl_judging.prm is None:
+            return None
+        judgment = asyncio.run(self.openclawrl_judging.judge(turn_job(turn, following)))
+        if judgment.score is None:
             return None
         # 2. Every trained sample carries at least one teacher candidate — upstream constructs one per sample by
         #    design (RL-only turns get the anchor), so a candidate-less judgment means candidate construction failed
@@ -372,7 +369,7 @@ class OpenClawRLSamples(TrajectorySamples):
             {"hint": str(candidate.get("hint", "")), **TeacherRequest(candidate.get("messages"), tools).as_json()}
             for candidate in judgment.teacher_cands
         ]
-        return sample.with_metadata(teacher_candidates=candidates)
+        return sample.with_metadata(teacher_candidates=candidates, judged=list(judgment.judged))
 
 
 __all__ = ["OpenClawRLJudging", "OpenClawRLJudgingSettings", "OpenClawRLSamples", "prm_clients"]

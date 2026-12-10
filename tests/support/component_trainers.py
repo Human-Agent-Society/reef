@@ -11,6 +11,7 @@ from typing import Any
 
 from tests.support.harness_jobs import TEST_METHOD
 from tests.support.polling import became_true
+from tests.support.record_stages import Judge
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent, job_sized_stages
 from tests.support.samples import data_storage
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
@@ -194,22 +195,12 @@ class Judgment(SupportsReceipt):
     receipt: str
 
 
-class JudgedAtOnce:
-    """A judge worker whose every judgment is ready at the next poll."""
+class JudgedAtOnce(Judge):
+    """A judge that answers every run with a ``Judgment``."""
 
-    def __init__(self) -> None:
-        self.done: list[Judgment] = []
-
-    def submit(self, job: Judgment) -> bool:
-        self.done.append(job)
-        return True
-
-    def poll(self) -> list[Judgment]:
-        done, self.done = self.done, []
-        return done
-
-    def close(self) -> None:
-        return None
+    def judgment(self, set_id: str) -> SupportsReceipt | None:
+        self.asked.append(set_id)
+        return Judgment(set_id)
 
 
 class AutoOnlyThresholdJobData(ThresholdJobData):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from tests.recipes.openclawrl.support import ScriptedJudge, scripted_samples
 from tests.support.chat_templates import CharTemplate
 from tests.support.trajectories import recorded_trajectory
 
@@ -152,25 +153,6 @@ def test_processor_attaches_teacher_candidates_that_the_component_renders() -> N
     from reef.core.records_types import AgentRecord, RequestType
     from reef.samples.context import PipelineContext
 
-    class FakeWorker:
-        def __init__(self) -> None:
-            self.jobs = []
-            self._verdicts = []
-
-        def submit(self, job) -> bool:
-            self.jobs.append(job)
-            return True
-
-        def poll(self):
-            judgments, self._verdicts = self._verdicts, []
-            return judgments
-
-        def close(self) -> None:
-            pass
-
-        def push(self, judgment) -> None:
-            self._verdicts.append(judgment)
-
     tools = [{"type": "function", "function": {"name": "noop"}}]
 
     def turn(index: int, messages: list) -> AgentRecord:
@@ -186,9 +168,13 @@ def test_processor_attaches_teacher_candidates_that_the_component_renders() -> N
             agent_record_id=f"i{index}",
         )
 
-    worker = FakeWorker()
+    enhanced = [{"role": "user", "content": "q-alpha hint"}]
+    judge = ScriptedJudge()
+    judge.answer(TurnJudgment("i0", score=1.0, teacher_cands=({"hint": "h", "messages": enhanced},)))
+    # The RL-only turn ships the un-enhanced anchor.
+    judge.answer(TurnJudgment("i1", score=1.0, teacher_cands=({"hint": "", "messages": None},)))
     context = PipelineContext("s")
-    stage = OpenClawRLSamples(OpenClawRLJudgingSettings(), worker=worker)
+    stage = scripted_samples(judge)
     processor = TrainingPipeline(
         context,
         samples=stage,
@@ -204,11 +190,6 @@ def test_processor_attaches_teacher_candidates_that_the_component_renders() -> N
                 [*first, {"role": "assistant", "content": "a"}, {"role": "user", "content": "next"}],
             )
         )
-    enhanced = [{"role": "user", "content": "q-alpha hint"}]
-    worker.push(TurnJudgment("i0", score=1.0, teacher_cands=({"hint": "h", "messages": enhanced},)))
-    # The RL-only turn ships the un-enhanced anchor.
-    worker.push(TurnJudgment("i1", score=1.0, teacher_cands=({"hint": "", "messages": None},)))
-
     processor.produce()
     batch = processor.build_job_data(2)
     by_source = {source_record_id(sample): sample for sample in batch.samples}

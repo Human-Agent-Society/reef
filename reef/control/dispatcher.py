@@ -246,11 +246,13 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                     )
                 )
         #: The live objects as the trainers see them: each component is the jobs queue's view of the backend whose
-        #: facts the process holds, and the data store is the store of the job data directories. Without the samples
-        #: service in this process, the trainers send their record sets to the samples queue.
+        #: facts the process holds, and the data store is the store of the job data directories. The trainers send
+        #: their record sets to the samples queue, unless this process runs the samples service and the class calls
+        #: no model.
         self.live = replace(
             live,
-            sample_queue=None if self.services.runs_samples else self.queue,
+            sample_queue=self.queue,
+            samples_in_process=self.services.runs_samples,
             training_component=(
                 None if live.training_facts is None else JobQueueComponent(live.training_facts, self.queue)
             ),

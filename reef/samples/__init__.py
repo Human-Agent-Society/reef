@@ -32,8 +32,8 @@ Samples classes, each with its stage:
 * ``TrajectorySamples`` (``trajectories.py``, ``TrajectoryStage``): each run that ended without a report into one ATIF
   trajectory sample. The class's end condition (``run_ends_after``) says where a run ends; by default after
   ``trajectory_idle_seconds`` without a continuing call. A class can admit only some calls (``admits``), name the call
-  that a call follows when its messages do not (``follows``), and have a model judge each run on a background worker
-  before its sample (``judge_job``). A method without reports extends it.
+  that a call follows when its messages do not (``follows``), and name the call after a run that its sample reads
+  (``next_state``), as a judge reads a run's next state. A method without reports extends it.
 * ``ReportSamples`` (``reports.py``, ``ReportStage``): one valid report and the calls of the trajectories that it scores into one
   sample, alone or in groups. A report references the last call of each trajectory; the stage expands it to the
   trajectory's calls (``reef.core.trajectory.index``). The default sample is the trajectory with the report's score;
