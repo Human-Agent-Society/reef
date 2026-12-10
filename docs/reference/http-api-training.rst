@@ -246,7 +246,9 @@ List sample processing tasks
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Lists control's sample processing tasks, newest first: each one runs the recipe's samples class.
+Lists control's sample processing tasks, newest first. Each task reads a trainer's new records, forms record sets,
+and stores the samples that the recipe's samples class made of them. When the samples service runs in another
+process, it makes the samples, and a later task of the trainer stores them. Its own work items are not tasks.
 
 **Request:** query ``state``, ``before``, ``limit`` (1 to 100, default 50) and ``changed=true``, which hides finished
 tasks that made nothing new (a page reads at most 5,000 tasks).

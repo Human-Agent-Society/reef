@@ -19,7 +19,7 @@ This page is generated from ``reef/api/contracts.py`` (``python .github/scripts/
      - Takes work from
      - Adds work to
    * - `control`_
-     - Owns the scenarios: it accepts records and reports, runs the trainers that turn samples into training jobs, commits new versions, decides which version serves, and queues work for the other services.
+     - Owns the scenarios: it accepts records and reports, runs the trainers, commits new versions, decides which version serves, and queues work for the other services. Each trainer reads the new records, groups them into record sets, and turns the samples of the sets into training jobs.
      - `samples`_, `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
      - `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `scenario_deletes`_
    * - `inference`_
@@ -27,7 +27,7 @@ This page is generated from ``reef/api/contracts.py`` (``python .github/scripts/
      - `serving`_, `inference-owner`_
      - `serving`_, `inference-owner`_
    * - `samples`_
-     - Reads new records and turns them into training samples with the recipe's samples class.
+     - Makes the samples of the record sets that control formed, with the samples class that control names. It keeps nothing between items. In a process that also runs control, control makes the samples itself and queues none.
      - `samples`_
      - `samples`_
    * - `training`_
@@ -53,7 +53,7 @@ The services
 control
 ~~~~~~~
 
-Owns the scenarios: it accepts records and reports, runs the trainers that turn samples into training jobs, commits new versions, decides which version serves, and queues work for the other services.
+Owns the scenarios: it accepts records and reports, runs the trainers, commits new versions, decides which version serves, and queues work for the other services. Each trainer reads the new records, groups them into record sets, and turns the samples of the sets into training jobs.
 
 - **HTTP:** The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status (HTTP API reference), and the harness routes. In one process with other services, it also answers their routes.
 - **Takes work from:** `samples`_, `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
@@ -65,7 +65,7 @@ Owns the scenarios: it accepts records and reports, runs the trainers that turn 
   - artifact repository: commits and activation
   - coordination store: served models, the control lease and the work queues
 
-- **What a recipe adds:** The report type (``Recipe.report``) and the class that makes the data of a job (``Recipe.jobs``). The scenario's activation rule, from its recipe, decides whether a new version serves.
+- **What a recipe adds:** The report type (``Recipe.report``), the samples class's choices of which records form a set (``Recipe.samples``), the task generator of a recipe that trains on generated tasks, and the class that makes the data of a job (``Recipe.jobs``). The scenario's activation rule, from its recipe, decides whether a new version serves.
 - **Control lease:** Needs the control lease. Standbys wait for it; an instance that loses it stops.
 - **Scaling:** One active instance and any number of standbys. A standby takes over within 10 seconds after a normal stop, and after a crash when the 30-second control lease runs out.
 
@@ -90,19 +90,19 @@ Starts the engines for the versions that each scenario serves, answers model req
 samples
 ~~~~~~~
 
-Reads new records and turns them into training samples with the recipe's samples class.
+Makes the samples of the record sets that control formed, with the samples class that control names. It keeps nothing between items. In a process that also runs control, control makes the samples itself and queues none.
 
 - **HTTP:** None besides ``GET /healthz``.
 - **Takes work from:** `samples`_
 - **Adds work to:** `samples`_
 - **Stores:**
 
-  - scenario storage: reads records
-  - data store: writes samples
+  - scenario storage: reads the records and the task stores of each item's scenario
+  - data store: reads the records that a scenario uses from other scenarios
 
-- **What a recipe adds:** The class that makes the samples (``Recipe.samples``), and the task generator of a recipe that trains on generated tasks.
+- **What a recipe adds:** The samples class (``Recipe.samples``): its ``make_samples``. The class must be importable in the process.
 - **Control lease:** No control lease.
-- **Scaling:** Any number of replicas. Each trainer of a scenario has one selection at a time.
+- **Scaling:** Any number of replicas. They share the ``make_samples`` items.
 
 training
 ~~~~~~~~
@@ -720,7 +720,7 @@ The syncs that the data service asks control for after each data write, one for 
 ``data_sync`` items
 ^^^^^^^^^^^^^^^^^^^
 
-Sync the item's scenario, when it is loaded and has the owner, with the owner's items: wake its trainers and its samples service.
+Sync the item's scenario, when it is loaded and has the owner, with the owner's items: wake its trainers, whose record selections read the new and changed items.
 
 **Payload**
 

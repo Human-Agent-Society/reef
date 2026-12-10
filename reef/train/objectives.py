@@ -70,7 +70,7 @@ class WeightAlgorithm:
     #: The rows that one optimizer step keeps together: ``"sample"`` or ``"comparison_set"``.
     rollout_unit: Literal["sample", "comparison_set"] = "sample"
     #: How many artifacts the data of a job may lag behind the served one: a non-negative int, or None for data of
-    #: any age. 0 trains only the data of the served artifact: an on-policy loss. The samples service marks the
+    #: any age. 0 trains only the data of the served artifact: an on-policy loss. Control marks the
     #: samples past the bound stale (``reef.samples.staleness.lags_behind``), and no job trains them. A recipe file
     #: sets another bound as ``recipe.algorithm.max-artifact-lag``.
     max_artifact_lag: ClassVar[int | None] = 0

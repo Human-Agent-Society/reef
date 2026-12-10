@@ -99,8 +99,8 @@ The other services take work from their queues, so you can run several copies of
      - Any number. One of them starts the engines
      - The GPUs, or the address of the engines
    * - samples
-     - Any number. Each trainer has one selection at a time
-     - The state, and the recipe's package
+     - Any number. They share the record sets that control sends, and keep nothing between them
+     - The state, and the recipe's package: it imports the samples class
    * - training
      - ``training.max-jobs`` jobs for each process
      - The training backend's credentials, write access to the checkpoints, and the recipe's package

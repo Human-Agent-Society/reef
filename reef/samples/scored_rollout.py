@@ -5,7 +5,7 @@ model calls of the rollout that it references. The sample is the rollout as one 
 as its reward. No report waits for another: the stage compares no rollouts of one prompt.
 
 A rollout can lag behind the served artifact when the weights change while it runs. The recipe's bound
-(``recipe.algorithm.max-artifact-lag``) decides how far: the samples service marks an older rollout stale, and it
+(``recipe.algorithm.max-artifact-lag``) decides how far: control marks an older rollout stale, and it
 never trains.
 
 The stage renders no tokens. The training service renders the sample with the model's chat template

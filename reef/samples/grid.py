@@ -1,7 +1,7 @@
 """Samples of a sampling grid: the reports of one step become one sample for each rollout, once the grid is complete.
 
 A client samples a grid from one policy: ``groups_per_step`` questions by ``rollouts_per_group`` attempts, and it
-reports each rollout with its coordinates (``reef.core.reports.GridRolloutReport``). The samples service gives
+reports each rollout with its coordinates (``reef.core.reports.GridRolloutReport``). Control gives
 ``GridSamples`` each stored report with the model call that it references. Two classes of this module run there:
 
 - ``GridGrouping`` holds the reports of one sampling step together until the step's grid is complete. The jobs class
