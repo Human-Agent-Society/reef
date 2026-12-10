@@ -37,8 +37,10 @@ from reef.control.recipe.interface import (
     RecipeEvent,
     RecordArrived,
     RecordsConsumed,
+    RequestSamples,
     SamplePatch,
     SampleSet,
+    SamplesMade,
     SampleSummary,
     ServedChanged,
     SkipRecords,
@@ -50,7 +52,9 @@ from reef.core.activation import ActivationRule
 from reef.core.job_data import SAMPLE_KINDS, JobData, Sample, TaskSample, TrajectorySample, WrittenSamples
 from reef.core.training_request import TrainingRequest
 from reef.samples import Samples
+from reef.samples.base import SampleResult, SetResult
 from reef.samples.context import PipelineContext
+from reef.samples.service.making import set_to_make
 from reef.samples.staleness import ServedArtifacts, lags_behind
 from reef.train.jobs import Jobs
 
@@ -86,8 +90,11 @@ class ClassicRecipe(RecipeAlgorithm):
     - a record goes to the stage with its link (``SampleStage.push``), and time to its ``advance``, on the monotonic clock that the
       stages keep (``SampleStage.next_due``); a job's end to its ``job_ended``; the stage releases a record that it
       ended once a commit consumed it (``RecordsConsumed``);
+    - the samples that the samples service made (``SamplesMade``) go to the stage's requests
+      (``SampleRequests.deliver``), and the stage takes them in (``advance``);
     - after each event, each unit that the stage made ready becomes ``MakeSamples``, each sample that it made from no
-      set ``MakeNamedSample``, and the records that it ended ``SkipRecords``;
+      set ``MakeNamedSample``, and the records that it ended ``SkipRecords``. The sets whose samples the stage asks
+      the samples service for (``SampleRequests.take_sent``) become ``RequestSamples``;
     - new served artifacts make the recipe judge its untrained samples against ``max_artifact_lag``
       (``lags_behind``): ``MarkStale``;
     - a free job slot, in ``auto`` mode, gives ``StartJob`` of the next automatic job (``automatic_entries``) when it
@@ -140,6 +147,18 @@ class ClassicRecipe(RecipeAlgorithm):
             self.stage.push(event.record, event.link)
         elif isinstance(event, TimePassed):
             self.stage.advance(time.monotonic())
+        elif isinstance(event, SamplesMade):
+            self.stage.requests.deliver(
+                tuple(
+                    SetResult(
+                        sent.set_id,
+                        sent.record_ids,
+                        SampleResult.ready(made.samples) if made.status == "ready" else SampleResult.skipped(),
+                    )
+                    for sent, made in zip(event.sets, event.made, strict=True)
+                )
+            )
+            self.stage.advance(time.monotonic())
         elif isinstance(event, JobEnded):
             self.stage.job_ended(event.outcome)
         elif isinstance(event, ServedChanged):
@@ -152,6 +171,9 @@ class ClassicRecipe(RecipeAlgorithm):
                 self.stage.release_records(frozenset(consumed))
                 self.skipped -= consumed
         decisions.extend(self.made_samples())
+        sent = self.stage.requests.take_sent()
+        if sent:
+            decisions.append(RequestSamples(tuple(set_to_make(record_set) for record_set in sent)))
         if isinstance(event, TrainingRequested):
             decisions.append(self.request_job(event.request, control))
         elif isinstance(event, JobSlotFree):

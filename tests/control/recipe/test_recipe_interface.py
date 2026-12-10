@@ -27,8 +27,10 @@ from reef.control.recipe.interface import (
     PutState,
     RecordArrived,
     RecordsConsumed,
+    RequestSamples,
     SamplePatch,
     SampleSet,
+    SamplesMade,
     SampleSummary,
     ServedChanged,
     SkipRecords,
@@ -44,6 +46,7 @@ from reef.core.job_data import JobOutcome
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
+from reef.samples.service.making import MadeSet, SetToMake
 from reef.samples.staleness import ServedArtifacts
 
 RECORD = AgentRecord.create(
@@ -81,6 +84,10 @@ EVENTS = [
     RecordsConsumed(("report-3", "call-4")),
     JobSlotFree("scenario:data:3", 8),
     JobSlotFree("scenario:data:4", None),
+    SamplesMade(
+        (SetToMake("report-1", "report", ("call-1", "report-1")), SetToMake("call-2", "record", ("call-2",))),
+        (MadeSet("report-1", "ready", (recorded_trajectory("call-1", {}, 1.0),)), MadeSet("call-2", "missing")),
+    ),
     CallFinished("call-9", result={"choices": []}),
     CallFinished("call-9", error="the model refused the request"),
 ]
@@ -94,6 +101,7 @@ DECISIONS = [
     Activate("artifact-2"),
     KeepInactive("artifact-2"),
     CallModel("call-9", "judge", {"messages": [{"role": "user", "content": "rate it"}]}),
+    RequestSamples((SetToMake("call-3", "trajectory", ("call-2", "call-3"), "call-4"),)),
     GenerateTasks("call-10", {"round": 1}),
     PutState("rounds", {"done": 3}),
     LogMetrics("coral", {"reward_min": 0.0, "siblings": 4}),
@@ -142,6 +150,9 @@ def test_a_job_plan_names_each_sample_once_and_a_patch_replaces_a_trajectory_alo
         (lambda: CallFinished("call-1", result={}, error="no"), "a result or an error"),
         (lambda: LogMetrics("coral", {"x": float("nan")}), "finite number"),
         (lambda: TimePassed(float("inf")), "finite number of seconds"),
+        (lambda: RequestSamples(()), "the IDs of sets is a non-empty tuple"),
+        (lambda: SamplesMade((SetToMake("a", "record", ("a",)),), ()), "each with what the service made"),
+        (lambda: SamplesMade((SetToMake("a", "record", ("a",)),), (MadeSet("b", "missing"),)), "names the set's ID"),
     ],
 )
 def test_a_value_refuses_what_its_definition_excludes(build, message):

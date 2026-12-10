@@ -18,6 +18,7 @@ from reef.core.job_data import JobOutcome
 from reef.core.records_types import AgentRecord
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
+from reef.samples.service.making import MadeSet, SetToMake
 from reef.samples.staleness import ServedArtifacts
 
 
@@ -223,6 +224,30 @@ class CallFinished(RecipeEvent):
         }
 
 
+@dataclass(frozen=True)
+class SamplesMade(RecipeEvent):
+    """The samples service made the samples of record sets that the recipe asked for (``RequestSamples``).
+
+    Values: ``sets`` is a non-empty tuple of the ``SetToMake`` that the recipe sent, and ``made`` holds what the
+    service made of each, in the same order: ``made[i].set_id == sets[i].set_id``. A ``made`` that is not ``ready``
+    holds no samples: the set cannot train (``skipped``), or the scenario no longer holds a record of it
+    (``missing``).
+    """
+
+    kind: ClassVar[str] = "samples_made"
+    sets: tuple[SetToMake, ...]
+    made: tuple[MadeSet, ...]
+
+    def __post_init__(self) -> None:
+        if not self.sets or len(self.sets) != len(self.made):
+            raise ValueError("samples made name one or more sets, each with what the service made of it")
+        if any(sent.set_id != made.set_id for sent, made in zip(self.sets, self.made, strict=True)):
+            raise ValueError("what the service made of a set names the set's ID")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"sets": [sent.to_json() for sent in self.sets], "made": [made.to_json() for made in self.made]}
+
+
 def event_from_json(value: Mapping[str, Any]) -> RecipeEvent:
     """The event that ``RecipeEvent.to_json`` wrote as ``value``.
 
@@ -252,6 +277,11 @@ def event_from_json(value: Mapping[str, Any]) -> RecipeEvent:
         return RecordsConsumed(tuple(value["record_ids"]))
     if kind == JobSlotFree.kind:
         return JobSlotFree(value["data_id"], value["sample_count"])
+    if kind == SamplesMade.kind:
+        return SamplesMade(
+            tuple(SetToMake.from_json(entry) for entry in value["sets"]),
+            tuple(MadeSet.from_json(entry) for entry in value["made"]),
+        )
     if kind == CallFinished.kind:
         return CallFinished(value["call_id"], value["result"], value["error"])
     raise ValueError(f"unknown recipe event kind {kind!r}")

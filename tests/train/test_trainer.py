@@ -44,7 +44,7 @@ from reef.core.reports import ReportValidationError
 from reef.core.trajectory.atif import call_summary, source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.samples.scored_rollout import ScoredRolloutSamples
-from reef.samples.service import ProducedSamples, QueuedSampleRequests
+from reef.samples.service import ProducedSamples
 from reef.samples.trajectories import TrajectorySamples
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
@@ -134,7 +134,7 @@ def test_a_trainer_sends_its_sets_to_the_samples_service_unless_its_process_make
     (records,) = build_trainers(
         spec, "math", memory_records("math"), components=ScenarioComponents({}), algorithm_states={}
     )
-    assert isinstance(records.trainer.pipeline.stage.requests, QueuedSampleRequests) is queued
+    assert (records.trainer.pipeline.sample_sets is not None) is queued
     records.trainer.close()
 
 

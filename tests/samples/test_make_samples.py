@@ -9,15 +9,25 @@ from dataclasses import replace
 
 import pytest
 from tests.support.conversations import conversation
+from tests.support.interface_control import MemoryControl
 
 from recipes.minimal.report import RunReport
 from recipes.minimal.samples import PassedRuns
 from reef.config.layout import class_reference
+from reef.control.recipe.classic import ClassicRecipe
+from reef.control.recipe.interface import (
+    MakeSamples,
+    RecordArrived,
+    RequestSamples,
+    SamplesMade,
+    SkipRecords,
+    TimePassed,
+)
 from reef.core import AgentRecord, RequestType
 from reef.core.messages import MessageError
 from reef.core.trajectory.atif import make_trajectory
 from reef.samples import ReportSamples
-from reef.samples.base import ReadyUnit, Samples
+from reef.samples.base import LaterSampleRequests, ReadyUnit, Samples
 from reef.samples.service import (
     MAKE_SAMPLES_KIND,
     MAKE_SAMPLES_KIND_CONTRACT,
@@ -25,7 +35,7 @@ from reef.samples.service import (
     SAMPLES_QUEUE,
     MadeSamples,
     MadeSet,
-    QueuedSampleRequests,
+    QueuedSampleSets,
     SampleMaker,
     SamplesWorker,
     SampleWork,
@@ -39,6 +49,7 @@ from reef.samples.trajectories import TrajectorySamples, TrajectorySet
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import PipelineContext
+from reef.train.jobs import NoJobData
 
 
 def call(record_id: str) -> AgentRecord:
@@ -192,24 +203,55 @@ def test_sample_work_reads_back_what_it_wrote():
     assert SampleWork.from_json(work.to_json()) == work
 
 
-def queued_stage(samples: Samples, scenario_storage, config: dict, report_type) -> tuple:
-    """The stage of ``samples``, which sends its sets to a queue, and a samples worker that makes them."""
-    queue = memory_coordination().work_queue
-    requests = QueuedSampleRequests(
-        queue,
-        "math",
-        component="weights",
-        trainer="",
-        samples=samples,
-        samples_config=config,
-        report_type=report_type,
-    )
-    stage = samples.make_stage(PipelineContext("math"))
-    stage.use_requests(requests)
-    worker = SamplesWorker(
-        queue, None, worker_id="samples-1", maker=SampleMaker(StoredSampleSources(scenario_storage), {})
-    )
-    return stage, requests, worker, queue
+class QueuedRecipe:
+    """The classic recipe of ``samples``, whose stage asks the samples service for the samples of its sets, run as
+    control runs it: its ``RequestSamples`` go to a ``QueuedSampleSets``, a samples worker makes them, and the results
+    come back to the recipe as ``SamplesMade``. ``decisions`` holds the recipe's other decisions, in order."""
+
+    def __init__(self, samples: Samples, scenario_storage, config: dict, report_type) -> None:
+        self.queue = memory_coordination().work_queue
+        self.sample_sets = QueuedSampleSets(
+            self.queue,
+            "math",
+            component="weights",
+            trainer="",
+            samples=samples,
+            samples_config=config,
+            report_type=report_type,
+        )
+        context = PipelineContext("math")
+        self.recipe = ClassicRecipe(samples, NoJobData(context), context)
+        self.recipe.stage.use_requests(LaterSampleRequests())
+        self.control = MemoryControl(self.recipe)
+        self.worker = SamplesWorker(
+            self.queue, None, worker_id="samples-1", maker=SampleMaker(StoredSampleSources(scenario_storage), {})
+        )
+        self.decisions: list = []
+
+    @property
+    def stage(self):
+        return self.recipe.stage
+
+    def give(self, event) -> None:
+        for decision in self.recipe.handle(event, self.control):
+            if isinstance(decision, RequestSamples):
+                self.sample_sets.keep(decision.sets)
+            else:
+                self.decisions.append(decision)
+
+    def take_in(self) -> None:
+        """Give the recipe the samples that the service made, as control's ``produce`` does."""
+        made = self.sample_sets.take_results()
+        if made:
+            self.give(SamplesMade(tuple(sent for sent, _ in made), tuple(result for _, result in made)))
+
+    def made(self) -> list[tuple[str, tuple]]:
+        return [
+            (sample_set.set_id, sample_set.samples)
+            for decision in self.decisions
+            if isinstance(decision, MakeSamples)
+            for sample_set in decision.sets
+        ]
 
 
 @pytest.mark.unit
@@ -230,28 +272,28 @@ def test_a_stage_that_sends_its_sets_takes_in_the_samples_that_the_service_made(
         for unit in stage_units(samples_class.from_config(config, context=context, environ={}), records)
         for set_id, samples in unit.samples
     ]
-    stage, requests, worker, queue = queued_stage(
+    queued = QueuedRecipe(
         samples_class.from_config(config, context=context, environ={}), scenario_storage, config, report_type
     )
     for record in records:
-        stage.push(record)
-    stage.advance(1e12)
+        queued.give(RecordArrived(record))
+    queued.give(TimePassed(1e12))
     # A set that is formed again while it waits is not sent again.
-    stage.push(records[1])
-    requests.flush()
+    queued.give(RecordArrived(records[1]))
+    queued.sample_sets.flush()
 
-    assert stage.take_ready_units() == ()
-    assert stage.background_jobs_running()
-    (item,) = queue.items(SAMPLES_QUEUE, scenario="math")
+    assert queued.made() == []
+    assert queued.stage.background_jobs_running()
+    (item,) = queued.queue.items(SAMPLES_QUEUE, scenario="math")
     assert len(MAKE_SAMPLES_KIND_CONTRACT.payload_of(item).sets) == len(expected)
-    assert worker.run_once() is True
-    (selection,) = queue.items(SAMPLES_QUEUE, scenario="math", kind=RECORD_SELECTION_KIND)
+    assert queued.worker.run_once() is True
+    (selection,) = queued.queue.items(SAMPLES_QUEUE, scenario="math", kind=RECORD_SELECTION_KIND)
     assert [trigger["name"] for trigger in selection_triggers(selection)] == ["made"]
 
-    stage.advance(1e12)
+    queued.take_in()
 
-    assert [(set_id, samples) for unit in stage.take_ready_units() for set_id, samples in unit.samples] == expected
-    assert not stage.background_jobs_running()
+    assert queued.made() == [(str(set_id), samples) for set_id, samples in expected]
+    assert not queued.stage.background_jobs_running()
 
 
 @pytest.mark.unit
@@ -262,22 +304,28 @@ def test_the_sets_of_an_item_that_failed_for_good_end_without_samples(storage):
         session.records.append(record)
     samples = ReportSamples.from_config({}, context=PipelineContext("math"), environ={})
     # The service builds the class from a config that it refuses: the item fails for good.
-    stage, requests, worker, queue = queued_stage(samples, scenario_storage, {"unknown": 1}, None)
+    queued = QueuedRecipe(samples, scenario_storage, {"unknown": 1}, None)
     for record in records:
-        stage.push(record)
-    requests.flush()
+        queued.give(RecordArrived(record))
+    queued.sample_sets.flush()
 
-    assert worker.run_once() is True
-    (item,) = queue.items(SAMPLES_QUEUE, scenario="math", kind=MAKE_SAMPLES_KIND)
+    assert queued.worker.run_once() is True
+    (item,) = queued.queue.items(SAMPLES_QUEUE, scenario="math", kind=MAKE_SAMPLES_KIND)
     assert item.state == "failed"
-    (selection,) = queue.items(SAMPLES_QUEUE, scenario="math", kind=RECORD_SELECTION_KIND)
+    (selection,) = queued.queue.items(SAMPLES_QUEUE, scenario="math", kind=RECORD_SELECTION_KIND)
     assert [trigger["name"] for trigger in selection_triggers(selection)] == ["made"]
 
-    stage.advance(1e12)
+    queued.take_in()
 
-    assert stage.take_ready_units() == ()
-    assert not stage.background_jobs_running()
-    assert {"i1", "r1"} <= stage.releasable_record_ids()
+    assert queued.made() == []
+    assert not queued.stage.background_jobs_running()
+    skipped = {
+        record_id
+        for decision in queued.decisions
+        if isinstance(decision, SkipRecords)
+        for record_id in decision.record_ids
+    }
+    assert {"i1", "r1"} <= skipped
 
 
 class NextStateSamples(TrajectorySamples):
@@ -316,17 +364,17 @@ def test_the_service_makes_the_sets_of_a_class_that_calls_a_model_at_once_with_t
         session.records.append(record)
     NextStateSamples.made_together.reset()
     samples = NextStateSamples.from_config({}, context=PipelineContext("math"), environ={})
-    stage, requests, worker, queue = queued_stage(samples, scenario_storage, {}, None)
+    queued = QueuedRecipe(samples, scenario_storage, {}, None)
     for record in records:
-        stage.push(record)
-    requests.flush()
+        queued.give(RecordArrived(record))
+    queued.sample_sets.flush()
 
-    (item,) = queue.items(SAMPLES_QUEUE, scenario="math")
+    (item,) = queued.queue.items(SAMPLES_QUEUE, scenario="math")
     sent = {made.set_id: made.next_record_id for made in MAKE_SAMPLES_KIND_CONTRACT.payload_of(item).sets}
     assert sent == {"a1": "a2", "b1": "b2"}
     # The two samples are made at the same time, or neither passes the barrier.
-    assert worker.run_once() is True
-    stage.advance(1e12)
+    assert queued.worker.run_once() is True
+    queued.take_in()
 
-    made = {set_id: samples for unit in stage.take_ready_units() for set_id, samples in unit.samples}
+    made = dict(queued.made())
     assert {set_id: sample.metadata["next_state"] for set_id, (sample,) in made.items()} == {"a1": "a2", "b1": "b2"}

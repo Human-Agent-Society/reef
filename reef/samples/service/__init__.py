@@ -2,7 +2,7 @@
 
 ``worker`` holds the queue protocol (``request_selection``), the ``SampleProducers`` contract and the
 ``SamplesWorker``. ``making`` holds the ``make_samples`` items: the samples of record sets that control formed, which
-control queues (``QueuedSampleRequests``) and the samples service makes (``SampleMaker``). ``generating`` holds the
+control queues (``QueuedSampleSets``) and the samples service makes (``SampleMaker``). ``generating`` holds the
 ``generate_tasks`` items: the jobs of a generated-task stage's rounds, which control queues (``QueuedGenerations``)
 and the samples service runs (``TaskGeneration``). ``records`` reads a trainer's records again by ID
 (``TrainerRecords``). The service runs the samples classes (``reef.samples``).
@@ -22,7 +22,7 @@ from reef.samples.service.making import (
     SAMPLES_QUEUE,
     MadeSamples,
     MadeSet,
-    QueuedSampleRequests,
+    QueuedSampleSets,
     SampleMaker,
     SampleSources,
     SampleWork,
@@ -76,7 +76,7 @@ __all__ = [
     "MadeSet",
     "ProducedSamples",
     "QueuedGenerations",
-    "QueuedSampleRequests",
+    "QueuedSampleSets",
     "RecordSelection",
     "SampleMaker",
     "SampleProducers",

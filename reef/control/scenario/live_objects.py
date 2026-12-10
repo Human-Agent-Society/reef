@@ -84,7 +84,7 @@ class LiveObjects:
     - ``harness_models`` are the models of the harness runs (``harness_models``): the runtime as the model under
       test and the deployment's named models, or ``None`` when the deployment evolves no harness.
     - ``sample_queue`` is the work queue to which the trainers send the record sets whose samples the samples
-      service makes (``reef.samples.service.QueuedSampleRequests``), or ``None`` when the trainers make all samples
+      service makes (``reef.samples.service.QueuedSampleSets``), or ``None`` when the trainers make all samples
       in this process. Only the value that the dispatcher gives its scenarios has it.
     - ``samples_in_process`` is whether this process also runs the samples service. Its trainers then make the
       samples of a class that calls no model themselves, and send only the sets of a class that calls one

@@ -37,7 +37,7 @@ from reef.core.messages import (
 from reef.core.plugins import import_plugin_class
 from reef.core.records_types import AgentRecord
 from reef.core.reports import Report
-from reef.samples.base import SampleRequests, SampleResult, Samples, SetResult
+from reef.samples.base import Samples
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportCandidate, ReportContext, report_score
 from reef.samples.service.records import TrainerRecords
@@ -411,23 +411,24 @@ def set_to_make(record_set: RecordSet) -> SetToMake:
     return SetToMake(str(record_set.set_id), kind, record_set.record_ids(), next_record_id)
 
 
-class QueuedSampleRequests(SampleRequests):
+class QueuedSampleSets:
     """Sends the record sets of one trainer to the samples service as ``make_samples`` items, and reads the results.
 
     Values: ``queue`` holds the items. ``scenario``, ``component`` and ``trainer`` name the trainer, as
     ``SampleWork`` does. ``samples`` is the trainer's samples class, built from ``samples_config`` for the trainer;
-    ``report_type`` is the trainer's report contract, or None. ``unsent`` holds the sets that ``send`` kept, in the
-    order of ``send``. ``sent`` holds the sets of each item that control queued and has not read, by item ID.
+    ``report_type`` is the trainer's report contract, or None. ``unsent`` holds the sets that ``keep`` took, in the
+    order of ``keep``. ``sent`` holds the sets of each item that control queued and has not read, by item ID.
 
-    ``send`` keeps each set, and ``flush`` queues the kept sets, at most ``SETS_PER_ITEM`` in one item.
-    ``take_results`` reads the items that ended: a finished item gives each set's samples, or a skip for a set that is
-    ``skipped`` or ``missing``. A failed item gives a skip for each of its sets. An item that the queue no longer
-    holds sends its sets again.
+    ``keep`` takes sets, and ``flush`` queues the kept sets, at most ``SETS_PER_ITEM`` in one item.
+    ``take_results`` reads the items that ended and returns each set with what the service made of it: a finished
+    item gives each set's ``MadeSet``, and a failed item a ``skipped`` one for each of its sets. An item that the
+    queue no longer holds sends its sets again.
 
-    Purpose: control gives one to the stage of each trainer when its process does not run the samples service, or
-    when the trainer's samples class calls a model (``reef.control.trainers.builder.send_samples``). The items that a
-    restart leaves are not read: the trainer reads its records again, and the stage forms the sets again and sends
-    them again.
+    Purpose: control's training pipeline holds one when its process does not run the samples service, or when the
+    trainer's samples class calls a model (``reef.control.trainers.builder.send_samples``). It queues the sets of the
+    recipe's ``RequestSamples`` decisions and gives the results back as ``SamplesMade`` events. The items that a
+    restart leaves are not read: the trainer reads its records again, and the stage forms the sets again and asks
+    again.
     """
 
     def __init__(
@@ -448,15 +449,15 @@ class QueuedSampleRequests(SampleRequests):
         self.samples = samples
         self.samples_config = dict(samples_config)
         self.report_type = report_type
-        self.unsent: list[RecordSet] = []
-        self.sent: dict[str, tuple[RecordSet, ...]] = {}
+        self.unsent: list[SetToMake] = []
+        self.sent: dict[str, tuple[SetToMake, ...]] = {}
 
-    def send(self, record_set: RecordSet) -> SampleResult | None:
-        set_to_make(record_set)
-        self.unsent.append(record_set)
-        return None
+    def keep(self, sets: tuple[SetToMake, ...]) -> None:
+        """Keep ``sets`` for the next ``flush``."""
+        self.unsent.extend(sets)
 
     def flush(self) -> None:
+        """Queue the kept sets, at most ``SETS_PER_ITEM`` in one item."""
         unsent, self.unsent = self.unsent, []
         for start in range(0, len(unsent), SETS_PER_ITEM):
             sets = tuple(unsent[start : start + SETS_PER_ITEM])
@@ -466,7 +467,7 @@ class QueuedSampleRequests(SampleRequests):
                 class_reference(type(self.samples)),
                 self.samples_config,
                 None if self.report_type is None else class_reference(self.report_type),
-                tuple(set_to_make(record_set) for record_set in sets),
+                sets,
             )
             item_id = f"{MAKE_SAMPLES_KIND}:{self.scenario}:{self.component}:{uuid.uuid4().hex}"
             self.queue.append(
@@ -474,11 +475,12 @@ class QueuedSampleRequests(SampleRequests):
             )
             self.sent[item_id] = sets
 
-    def take_results(self) -> tuple[SetResult, ...]:
+    def take_results(self) -> tuple[tuple[SetToMake, MadeSet], ...]:
+        """Each set of the items that ended since the last call, with what the service made of it, in item order."""
         if not self.sent:
             return ()
         items = {item.id: item for item in self.queue.read_items(SAMPLES_QUEUE, list(self.sent))}
-        results: list[SetResult] = []
+        results: list[tuple[SetToMake, MadeSet]] = []
         for item_id in list(self.sent):
             item = items.get(item_id)
             if item is not None and not item.final:
@@ -499,14 +501,7 @@ class QueuedSampleRequests(SampleRequests):
                 made: dict[str, MadeSet] = {}
             else:
                 made = {made_set.set_id: made_set for made_set in result.sets}
-            for record_set in sets:
-                made_set = made.get(str(record_set.set_id))
-                samples = (
-                    SampleResult.ready(made_set.samples)
-                    if made_set is not None and made_set.status == "ready"
-                    else SampleResult.skipped()
-                )
-                results.append(SetResult(record_set.set_id, record_set.record_ids(), samples))
+            results.extend((sent, made.get(sent.set_id) or MadeSet(sent.set_id, "skipped")) for sent in sets)
         return tuple(results)
 
 
@@ -538,7 +533,7 @@ __all__ = [
     "SET_STATUSES",
     "MadeSamples",
     "MadeSet",
-    "QueuedSampleRequests",
+    "QueuedSampleSets",
     "SampleMaker",
     "SampleSources",
     "SampleWork",
