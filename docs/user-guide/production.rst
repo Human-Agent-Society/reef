@@ -146,8 +146,8 @@ A service that stops loses no work: its work waits in the queues until a process
        `the startup status <../reference/http-api-inference.rst#get-reef-scenarios-scenario-inference-status>`__
        before you send traffic. Restart inference after a reset of the coordination store
    * - samples
-     - Record selections wait in the samples queue, so no new sample and no new job
-     - The process loads each scenario on demand and takes the waiting selections
+     - The records that control sent wait in the samples queue, so no new sample and no new job
+     - The process takes the waiting items. It keeps nothing between items, so more replicas share the queue
    * - training
      - Jobs wait and use no samples. Tinker and Spindle imports return 503 after 60 seconds
      - The next worker continues each job from its checkpoints

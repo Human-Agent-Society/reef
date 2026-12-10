@@ -24,7 +24,12 @@ from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.errors import ReefError
 from reef.core.messages import EmptyMessage, Message, MessageError, read_bool, read_texts
 from reef.execution.workers import ServiceWorker
-from reef.samples.service import RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE, request_selection
+from reef.samples.service import (
+    RECORD_SELECTION_KIND,
+    RECORD_SELECTION_KIND_CONTRACT,
+    SAMPLES_QUEUE,
+    request_selection,
+)
 from reef.storage.coordination.contracts import QueueContract, WorkKind
 from reef.storage.coordination.work_queue import JsonValue, LeaseExtender, WorkLeaseLostError, WorkQueue
 from reef.train.component import TrainingComponent
@@ -261,10 +266,10 @@ class DeletedScenarioCleanup:
         - Each training service is asked to move aside what its component keeps for the scenario
           (``JobQueueComponent.archive_scenario``, item ``archive_item_id``). An archive item that failed is queued
           again, once in each call.
-        - The samples service is asked, by a ``delete`` selection of each trainer that had a selection, to drop its
-          instance and its backend of the scenario (``LocalSampleProducers``). The selection runs after any
-          selection of the trainer that runs now, so once every selection of the scenario has ended, no selection
-          writes samples any more (``UndeletedSelection``). The cleanup waits for that.
+        - A ``delete`` selection is queued for each trainer that had a selection. It runs after any selection of the
+          trainer that runs now, so once every selection of the scenario has ended, no selection writes samples any
+          more (``UndeletedSelection``). The cleanup waits for that, and for the ``make_samples`` items of the
+          scenario, which read its stores.
         - The storage archives the scenario's records, commits, tasks, samples and settings
           (``ScenarioStorage.archive``).
         - The cleanup waits for every archive item to finish.
@@ -290,7 +295,11 @@ class DeletedScenarioCleanup:
                 archive = self.queue.read(CHECKS_QUEUE, item_id)
                 if archive is not None and archive.state == "failed":
                     self.queue.retry(CHECKS_QUEUE, item_id)
-            selections = self.queue.items(SAMPLES_QUEUE, scenario=scenario)
+            selections = [
+                item
+                for item in self.queue.items(SAMPLES_QUEUE, scenario=scenario)
+                if item.kind == RECORD_SELECTION_KIND
+            ]
             components = {RECORD_SELECTION_KIND_CONTRACT.payload_of(selection).component for selection in selections}
             for component_name in sorted(components):
                 request_selection(self.queue, scenario, component_name, trigger="delete")

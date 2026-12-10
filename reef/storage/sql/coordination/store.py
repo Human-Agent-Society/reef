@@ -1634,26 +1634,25 @@ class SQLWorkQueue(WorkQueue):
         state: str | None = None,
         before_sequence: int | None = None,
         limit: int = 50,
+        kind: str | None = None,
     ) -> tuple[WorkItem, ...]:
         check_page(state, before_sequence, limit)
         conditions = [self.table.c.queue == queue, self.table.c.scenario == scenario]
         if state is not None:
             conditions.append(self.table.c.state == state)
+        if kind is not None:
+            conditions.append(self.table.c.kind == kind)
         if before_sequence is not None:
             conditions.append(self.table.c.created_sequence < before_sequence)
         query = select(self.table).where(*conditions).order_by(self.table.c.created_sequence.desc()).limit(limit)
         with self.database.read() as connection:
             return tuple(item_from_row(row) for row in connection.execute(query).mappings().all())
 
-    def counts(self, queue: str, *, scenario: str) -> Mapping[str, int]:
-        query = (
-            select(self.table.c.state, func.count())
-            .where(
-                self.table.c.queue == queue,
-                self.table.c.scenario == scenario,
-            )
-            .group_by(self.table.c.state)
-        )
+    def counts(self, queue: str, *, scenario: str, kind: str | None = None) -> Mapping[str, int]:
+        conditions = [self.table.c.queue == queue, self.table.c.scenario == scenario]
+        if kind is not None:
+            conditions.append(self.table.c.kind == kind)
+        query = select(self.table.c.state, func.count()).where(*conditions).group_by(self.table.c.state)
         counts: dict[str, int] = dict.fromkeys(WORK_STATES, 0)
         with self.database.read() as connection:
             counts.update(connection.execute(query).tuples().all())

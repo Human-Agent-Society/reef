@@ -143,13 +143,13 @@ A method that learns from the recorded traffic alone subclasses ``TrajectorySamp
        def run_ends_after(self, last_call: AgentRecord, next_call: AgentRecord | None) -> float | None
        def trajectory_sample(self, run: TrajectorySet) -> TrajectorySample | None
 
-- The samples service links the calls into conversations, and cuts each conversation into runs. A run is the calls
+- Control links the calls into conversations, and cuts each conversation into runs. A run is the calls
   after the last cut, up to the call where it ends. A later call of the conversation starts the next run.
 - ``run_ends_after`` is the end condition: the seconds after ``last_call`` at which a run ends there, or None when
   none ends there. ``next_call`` is the first later call that continued or retried ``last_call``. The default ends a
   run when nothing continued its last call for ``recipe.samples.trajectory-idle-seconds`` (300).
-- A run whose end condition returns ``0`` ends as its call arrives. Any other run ends when the samples service next
-  looks after its end time.
+- A run whose end condition returns ``0`` ends as its call arrives. Any other run ends when control next looks after its
+  end time.
 - ``trajectory_sample`` makes the run's sample, or returns None for a run that trains nothing. The default is the
   run's calls as one trajectory, without a reward.
 
@@ -225,7 +225,7 @@ its data may be:
 - ``max_artifact_lag`` is how many artifacts a sample may lag behind the served one. ``0``, the default, trains only
   the data of the served artifact: an on-policy loss. ``None`` trains data of any age.
 - ``recipe.algorithm.max-artifact-lag`` of the recipe file sets another bound.
-- The samples service applies the bound when it stores a sample and when the served artifact changes. It marks the
+- Control applies the bound when it stores a sample and when the served artifact changes. It marks the
   older samples stale, and no automatic job takes them.
 - A sample whose training turns no model sampled, such as an SFT demonstration, and a ``TaskSample`` never go stale.
   A recipe that trains no weights, such as a harness recipe, judges no sample stale.

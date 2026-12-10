@@ -28,6 +28,7 @@ from reef.core.model_metadata import ModelMetadata
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding
 from reef.inference.interfaces import InferenceRuntime
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
 from reef.train.component import (
     ScenarioRoot,
@@ -82,6 +83,10 @@ class LiveObjects:
       runtime's own endpoint.
     - ``harness_models`` are the models of the harness runs (``harness_models``): the runtime as the model under
       test and the deployment's named models, or ``None`` when the deployment evolves no harness.
+    - ``sample_queue`` is the work queue to which the trainers send the record sets whose samples the samples
+      service makes (``reef.samples.service.QueuedSampleRequests``), or ``None`` when the trainers make the samples
+      in this process. Only the value that the dispatcher gives the scenarios of a process that does not run the
+      samples service has it.
 
     A value with a component has the facts of the same backend: the two have the same name. The facts write the
     default start of a new scenario and check a root and an import (``default_start``, ``check_root_start``,
@@ -102,6 +107,7 @@ class LiveObjects:
     data_store: DataStore | None = None
     served_endpoint: ServedEndpoint | None = None
     harness_models: HarnessModels | None = None
+    sample_queue: WorkQueue | None = None
 
     def __post_init__(self) -> None:
         if self.runtime is not None and not isinstance(self.runtime, InferenceRuntime):
@@ -129,6 +135,8 @@ class LiveObjects:
             raise TypeError(f"served_endpoint must be a ServedEndpoint, got {type(self.served_endpoint).__name__}")
         if self.harness_models is not None and not isinstance(self.harness_models, HarnessModels):
             raise TypeError(f"harness_models must be HarnessModels, got {type(self.harness_models).__name__}")
+        if self.sample_queue is not None and not isinstance(self.sample_queue, WorkQueue):
+            raise TypeError(f"sample_queue must be a WorkQueue, got {type(self.sample_queue).__name__}")
         if (
             self.training_component is not None
             and self.harness_component is not None

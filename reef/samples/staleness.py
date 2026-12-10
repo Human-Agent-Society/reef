@@ -1,4 +1,4 @@
-"""What the samples service judges samples against: the artifacts that a scenario served, and how far data lags."""
+"""What control's trainers judge samples against: the artifacts that a scenario served, and how far data lags."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ class ServedArtifacts:
     any. A commit number never recurs, so it names one point of the served history. All are empty or 0 for a scenario
     that serves no artifact of its own. The constructor refuses equal neighbors and a negative or non-int
     ``commit_number``.
-    Purpose: ``Scenario.served_artifacts`` makes it. The samples service judges the samples against it
+    Purpose: ``Scenario.served_artifacts`` makes it. Each trainer's record selection judges the samples against it
     (``lags_behind``) and stores ``commit_number`` when its judgment is done; control waits for that before an
     automatic job.
     """

@@ -21,6 +21,8 @@ from reef.core.components import RECORDS_COMPONENT
 from reef.core.job_data import SampleKind
 from reef.core.reports import Report
 from reef.observability import ExperimentLogger
+from reef.samples.service import QueuedSampleRequests
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import ComponentTaskStorage, TaskStorage
 from reef.storage.scenario.records import RecordStore
@@ -41,7 +43,8 @@ class TrainerSpec:
 
     Live objects from their holder: ``job_component`` runs the trainer's jobs; None is a trainer that only reads
     records. ``data_store`` keeps the data directory of each job; None keeps them in a temporary directory
-    (``JobLoop``).
+    (``JobLoop``). ``sample_queue`` is the queue to which the trainer's stage sends its record sets, whose samples
+    the samples service makes (``QueuedSampleRequests``); None makes them in this process.
 
     Purpose: the scenario factory reads one from a recipe (``reef.control.scenario.factory.read_trainer_specs``), and
     ``build_trainer`` builds the trainer.
@@ -55,6 +58,7 @@ class TrainerSpec:
     component: str | None = None
     job_component: TrainingComponent | None = None
     data_store: DataStore | None = None
+    sample_queue: WorkQueue | None = None
 
     def __post_init__(self) -> None:
         if self.training_mode not in ("auto", "manual"):
@@ -163,6 +167,8 @@ def build_trainers(
     - One ``TrainerSpec`` gives one trainer. It is bound to the scenario's only component, or to ``records`` when
       the scenario serves none, and it reads the samples as the trainer ``""``.
 
+    A spec with a ``sample_queue`` has its trainer's stage send its record sets there (``send_samples``).
+
     ``components`` is what the scenario serves. ``algorithm_states`` holds each trainer's recovered state under its
     component name; a trainer with none is new. ``records`` is the scenario's records, ``task_storage`` opens the
     generated task stores of its session, and ``samples`` is the samples that it trains on. ``artifacts`` reads the
@@ -192,6 +198,7 @@ def build_trainers(
             )
             # Ingress admits what any component accepts; each trainer then releases the reports shaped for another.
             trainer.admit_reports_of(specs.report_type)
+            send_samples(spec, trainer, scenario, component, component)
             trainers.append(ComponentTrainer(component, trainer))
         return tuple(trainers)
     component = trainer_component(specs.component, components)
@@ -211,4 +218,24 @@ def build_trainers(
         ),
         model=model,
     )
+    send_samples(specs, trainer, scenario, component, "")
     return (ComponentTrainer(component, trainer),)
+
+
+def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: str, trainer_key: str) -> None:
+    """Have the stage of ``trainer``, the trainer ``trainer_key`` of ``component`` in ``scenario``, send its record
+    sets to ``spec.sample_queue`` (``QueuedSampleRequests``); without a queue, the stage makes the samples itself."""
+    if spec.sample_queue is None:
+        return
+    pipeline = trainer.pipeline
+    pipeline.stage.use_requests(
+        QueuedSampleRequests(
+            spec.sample_queue,
+            scenario,
+            component=component,
+            trainer=trainer_key,
+            samples=pipeline.samples,
+            samples_config=spec.stages.with_max_artifact_lag(spec.stages.max_artifact_lag).samples.config,
+            report_type=spec.report_type,
+        )
+    )

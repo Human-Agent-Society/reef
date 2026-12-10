@@ -246,9 +246,11 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                     )
                 )
         #: The live objects as the trainers see them: each component is the jobs queue's view of the backend whose
-        #: facts the process holds, and the data store is the store of the job data directories.
+        #: facts the process holds, and the data store is the store of the job data directories. Without the samples
+        #: service in this process, the trainers send their record sets to the samples queue.
         self.live = replace(
             live,
+            sample_queue=None if self.services.runs_samples else self.queue,
             training_component=(
                 None if live.training_facts is None else JobQueueComponent(live.training_facts, self.queue)
             ),
@@ -355,17 +357,21 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                     local_artifact_dir=local_artifact_dir,
                 )
             )
-        if self.services.runs_samples:
-            # The samples service makes the samples of the record selections. With control in this process, it uses
-            # control's loaded scenarios and wakes their trainers; else it loads each scenario on demand.
+        if self.services.runs_control or self.services.runs_samples:
+            # Control runs the record selections with its loaded scenarios and wakes their trainers. The samples
+            # service makes the samples of the record sets that control queued.
             self.workers.add(
                 SamplesWorker(
                     self.queue,
-                    LocalSampleProducers(self.registry, self.local_workers if self.services.runs_control else None),
+                    LocalSampleProducers(self.registry, self.local_workers) if self.services.runs_control else None,
                     worker_id=instance_id("samples"),
-                    maker=SampleMaker(
-                        StoredSampleSources(self.record_storage),
-                        {} if recipes is None else recipes.stage_environ(),
+                    maker=(
+                        SampleMaker(
+                            StoredSampleSources(self.record_storage),
+                            {} if recipes is None else recipes.stage_environ(),
+                        )
+                        if self.services.runs_samples
+                        else None
                     ),
                 )
             )

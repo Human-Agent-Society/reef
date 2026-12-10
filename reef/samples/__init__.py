@@ -14,15 +14,15 @@ Entry point: ``Samples`` in ``base.py``.
   the one the deployment's ``pipeline.samples`` names, built with ``from_config``. A recipe writes only that class.
 * Each base of ``Samples`` names its stage (``Samples.make_stage``), a ``SampleStage`` that Reef runs: the pipeline
   pushes every record to it (``push``). The stage collects the records that train together into ``RecordSet``
-  values and forms each one (``form``). No record is in two record sets. ``form`` asks the samples class for the
-  set's samples (``Samples.make_samples``) and holds them in a ``RecordSetUnit``, the record sets that train
-  together, until the unit is ready. The pipeline takes the ready units with their samples (``take_ready_units``),
+  values and forms each one (``form``). No record is in two record sets. ``form`` asks for the set's samples
+  (``Samples.make_samples``) through the stage's ``SampleRequests``: in this process, or later from the samples
+  service. It holds them in a ``RecordSetUnit``, the record sets that train together, until the unit is ready. The pipeline takes the ready units with their samples (``take_ready_units``),
   stores the samples, and the stage ends the unit (``consume``). The stage never calls the pipeline.
 * Before sample creation, ``form`` rejects any set containing an incomplete inference
   (``reef.core.errors.inference_incomplete``): an engine abort, or a stream whose delivery did not complete. This
   includes report references. Replay applies the same check; stored response data stays unchanged.
 * A sample records where its data came from (``TrajectorySample.artifact_id``, ``policy_sampled``). How old a sample
-  may be is the recipe's algorithm's decision (``WeightAlgorithm.max_artifact_lag``): the samples service compares
+  may be is the recipe's algorithm's decision (``WeightAlgorithm.max_artifact_lag``): control's trainer compares
   each stored sample with the artifacts that the scenario served (``staleness.lags_behind``) and marks the stale
   ones; control's automatic jobs leave them out. A recipe that trains no weights judges no sample stale.
 

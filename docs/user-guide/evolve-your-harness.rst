@@ -93,7 +93,7 @@ The samples
 After control stores a report, the samples service makes one trace of it with ``ReportSamples``
 (`reports.py <../../reef/samples/reports.py>`__), the same class that a weight recipe starts from. A trace is the
 calls that the report references, as Reef served them, with the reported score and the task that the report names. A
-trace never goes stale: a harness recipe trains no weights, so the samples service judges none of its samples. In the job, GEPA reads each trace as a ``Trace``
+trace never goes stale: a harness recipe trains no weights, so control judges none of its samples stale. In the job, GEPA reads each trace as a ``Trace``
 (``workspace.traces()``, `workspace.py <../../reef/train/harness_backend/workspace.py>`__):
 
 - ``task`` is the last user prompt of the run, and ``reply`` the final assistant text.

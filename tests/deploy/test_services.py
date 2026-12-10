@@ -58,7 +58,6 @@ from reef.control.scenario.live_objects import (
 )
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.workers.data_sync import DataSyncWorker
-from reef.control.workers.samples import LocalSampleProducers
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.store_changes import StoreChanges, StoreChangesWatcher
@@ -71,9 +70,8 @@ from reef.deploy.orchestrator import resolve_deployment_config
 from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
 from reef.inference.engine_groups import AdapterGroupsRuntime
-from reef.samples.service import RECORD_SELECTION_KIND, SAMPLES_QUEUE, SamplesWorker, Selection, request_selection
+from reef.samples.service import RECORD_SELECTION_KIND, SAMPLES_QUEUE, SamplesWorker, request_selection
 from reef.storage.coordination.work_queue import NewWork
-from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.coordination.store import memory_coordination, open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobCheckPendingError, SnapshotStart, TrainingArtifactLayout, TrainingJob
@@ -120,7 +118,8 @@ def test_a_process_runs_the_workers_of_its_own_services_only(tmp_path: Path) -> 
         EvaluationRolloutWorker,
         TaskTemplateWorker,
     }
-    assert worker_types(tmp_path / "control", frozenset({"control"})) == control
+    # Control runs the record selections; the samples service makes the samples of the sets that they form.
+    assert worker_types(tmp_path / "control", frozenset({"control"})) == control | {SamplesWorker}
     # A process without control drops what it keeps of each deleted scenario.
     assert worker_types(tmp_path / "samples", frozenset({"samples"})) == {SamplesWorker, DeletedScenarioFollower}
     assert worker_types(tmp_path / "data", frozenset({"data"})) == {DataWorker, DeletedScenarioFollower}
@@ -332,37 +331,6 @@ def test_failed_assembly_stops_workers_before_closing_their_stores(
         for dispatcher in dispatchers:
             with suppress(Exception):
                 dispatcher.close()
-
-
-class Quiet(Selection):
-    """A selection that drops its progress."""
-
-    def progress(self, records_read: int, samples_created: int) -> None:
-        return
-
-
-@pytest.mark.unit
-def test_the_samples_service_of_another_process_loads_the_scenario_and_leaves_the_jobs_to_control() -> None:
-    made: list[str] = []
-    trainer = SimpleNamespace(trains=True)
-    current = SimpleNamespace(
-        trainers=(SimpleNamespace(component="weights", trainer=trainer),),
-        produce_samples=lambda component, selection: made.append(component) or False,
-        samples_config={},
-        recipe_setting=None,
-    )
-    loads: list[tuple[str, object]] = []
-
-    class Registry:
-        def get_or_create(self, scenario: str, *, allow_implicit_creation: bool) -> SimpleNamespace:
-            loads.append((scenario, allow_implicit_creation))
-            return current
-
-        def stored_settings(self, scenario: str) -> ScenarioSettings:
-            return ScenarioSettings()
-
-    assert LocalSampleProducers(Registry(), None).produce("math", "weights", Quiet("t")) is False
-    assert made == ["weights"] and loads == [("math", False)]
 
 
 class Changes(StoreChanges):
