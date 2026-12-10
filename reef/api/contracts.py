@@ -82,8 +82,9 @@ SERVICES: tuple[ServiceContract, ...] = (
     ServiceContract(
         name="control",
         summary=(
-            "Owns the scenarios: it accepts records and reports, runs the trainers that turn samples into training "
-            "jobs, commits new versions, decides which version serves, and queues work for the other services."
+            "Owns the scenarios: it accepts records and reports, runs the trainers, commits new versions, decides "
+            "which version serves, and queues work for the other services. Each trainer reads the new records, "
+            "groups them into record sets, and turns the samples of the sets into training jobs."
         ),
         http=(
             "The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status "
@@ -97,8 +98,10 @@ SERVICES: tuple[ServiceContract, ...] = (
             "coordination store: served models, the control lease and the work queues",
         ),
         recipe=(
-            "The report type (``Recipe.report``) and the class that makes the data of a job (``Recipe.jobs``). "
-            "The scenario's activation rule, from its recipe, decides whether a new version serves."
+            "The report type (``Recipe.report``), the samples class's choices of which records form a set "
+            "(``Recipe.samples``), the task generator of a recipe that trains on generated tasks, and the class "
+            "that makes the data of a job (``Recipe.jobs``). The scenario's activation rule, from its recipe, "
+            "decides whether a new version serves."
         ),
         lease="Needs the control lease. Standbys wait for it; an instance that loses it stops.",
         scaling=(
@@ -130,15 +133,22 @@ SERVICES: tuple[ServiceContract, ...] = (
     ),
     ServiceContract(
         name="samples",
-        summary="Reads new records and turns them into training samples with the recipe's samples class.",
+        summary=(
+            "Makes the samples of the record sets that control formed, with the samples class that control names. "
+            "It keeps nothing between items. In a process that also runs control, control makes the samples "
+            "itself and queues none."
+        ),
         http="None besides ``GET /healthz``.",
-        stores=("scenario storage: reads records", "data store: writes samples"),
+        stores=(
+            "scenario storage: reads the records and the task stores of each item's scenario",
+            "data store: reads the records that a scenario uses from other scenarios",
+        ),
         recipe=(
-            "The class that makes the samples (``Recipe.samples``), and the task generator of a recipe that trains "
-            "on generated tasks."
+            "The samples class (``Recipe.samples``): its ``make_samples``. The class must be importable in the "
+            "process."
         ),
         lease="No control lease.",
-        scaling="Any number of replicas. Each trainer of a scenario has one selection at a time.",
+        scaling="Any number of replicas. They share the ``make_samples`` items.",
     ),
     ServiceContract(
         name="training",

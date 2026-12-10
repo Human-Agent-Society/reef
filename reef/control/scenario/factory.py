@@ -399,7 +399,8 @@ class RecipeLoader(ABC):
 
     def stage_environ(self) -> Mapping[str, str]:
         """The environment that the stage classes of a mounted recipe read when they are built
-        (``Samples.from_config``): the samples service builds a samples class with it. The default is empty."""
+        (``Samples.from_config``): control and the samples service build the samples class with it. The default is
+        empty."""
         return {}
 
 
