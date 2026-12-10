@@ -628,7 +628,7 @@ The generator process, which writes, checks and runs Harbor tasks.
        The token for designer-url.
 
    ``generator.designer-model`` : string : unset
-       The served model the designer asks for; the deployment's by default.
+       The model the designer asks for; by default the model that the proposal names, else the scenario's.
 
    ``generator.designer-timeout-s`` : number : 1800
        Seconds one designer call may take; inference.timeout-s must allow it too.

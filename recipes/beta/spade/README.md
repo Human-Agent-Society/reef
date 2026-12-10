@@ -83,7 +83,8 @@ generator's keys in `recipe.samples.generator.config`:
 - `grounding_path` (none): a text file added to the Designer's prompt.
 - `hint_plays` (2): the rollouts of each task with its hint; 0 turns the hint arm off.
 - `designer_report` (true): report each proposal's regret against the Designer's call.
-- `served_model` (the generator's default model): the model that the Designer and the hint plays ask for.
+- `served_model` (the scenario's model): a model that Reef serves for the scenario, which the Designer and the hint
+  plays ask for.
 
 The recipe file also sets:
 
