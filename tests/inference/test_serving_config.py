@@ -13,11 +13,12 @@ from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingCompon
 from reef.api.app import create_app
 from reef.api.inference.service import build_inference_app
 from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.workers.serving import ServingWorker
 from reef.core.values import JsonValue
-from reef.inference.interfaces import FixedEngineClients, InferenceHandler
+from reef.inference.interfaces import FixedEngineClients, InferenceArtifact, InferenceHandler
 from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, ServeArtifactRequest
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -247,3 +248,14 @@ def test_an_evaluation_serves_an_artifact_with_the_config_of_the_newest_request_
     finally:
         worker.stop()
         control.close()
+
+
+@pytest.mark.unit
+def test_an_inference_artifact_carries_a_serving_config_that_is_empty_unless_a_call_names_one(tmp_path) -> None:
+    """A call without a scenario override, such as one of ``ArtifactEndpoint``, gives its handler an empty mapping."""
+    assert InferenceArtifact("artifact-1").serving_config == {}
+    assert InferenceArtifact.from_artifact(Artifact.local(tmp_path)).serving_config == {}
+    assert InferenceArtifact("artifact-1", serving_config={"temperature": 0.6}).serving_config == {"temperature": 0.6}
+    for value in (None, ["temperature"], {1: 0.6}):
+        with pytest.raises(TypeError, match="serving_config"):
+            InferenceArtifact("artifact-1", serving_config=value)
