@@ -123,7 +123,7 @@ generator's keys in `recipe.samples.generator.config`. A mode `off` may be a bar
 - `contamination` (`off`), `contamination_tasks_path`, `contamination_ngram` (13): the n-gram check against the
   instructions of reference tasks.
 - `calibration` (`off`, `measure` or `refuse`), `calibration_rollouts` (4), `calibration_max_rollouts` (8),
-  `calibration_margin` (0.15), `calibration_min_std` (0.1), `calibration_model` (the generator's model): the
+  `calibration_margin` (0.15), `calibration_min_std` (0.1), `calibration_model` (the scenario's model): the
   solver's rollouts in `validate`.
 - `adaptive` (false), `variant_share` (0.5): vary tasks outside the band, in at most this share of the slots.
 

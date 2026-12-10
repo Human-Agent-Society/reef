@@ -18,14 +18,19 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import yaml
 from aiohttp.test_utils import TestServer
 from reef_client.client import ReefClientError
 from tests.support.task_service_stubs import generator_state
 
 from recipes.beta.spade import SpadeTaskGenerator
+from reef.config.parsing import service_config_from_mapping
 from reef.core import AgentRecord, RequestType
+from reef.core.served_models import ACTIVE
 from reef.core.tasks import HarborTask, read_harbor_task
 from reef.deploy.generator import GeneratorSettings
+from reef.deploy.generator_process import generator_server
+from reef.deploy.orchestrator import resolve_deployment_config
 from reef.execution.sandbox.task_environment import (
     HARBOR_E2B_ENVIRONMENT,
     HARBOR_E2B_NAMES,
@@ -197,7 +202,6 @@ def service(
         designer=designer,  # type: ignore[arg-type]
         checks=checks,  # type: ignore[arg-type]
         rollouts=rollouts,  # type: ignore[arg-type]
-        default_model=parts.get("default_model", "served"),  # type: ignore[arg-type]
         designer_model=parts.get("designer_model"),  # type: ignore[arg-type]
         probes=parts.get("probes"),  # type: ignore[arg-type]
         jobs=parts.get("jobs"),  # type: ignore[arg-type]
@@ -257,17 +261,51 @@ def test_a_reply_that_is_no_task_is_a_refusal_with_the_record_id(tmp_path: Path)
     assert proposed.refusal.startswith("reply refused: the reply holds no ```json block")
 
 
-def test_a_proposal_without_a_model_uses_the_generators_default_and_none_is_refused(tmp_path: Path) -> None:
+def test_a_proposal_without_a_model_asks_for_the_active_model_and_a_blank_model_is_refused(tmp_path: Path) -> None:
     built, designer, _, _ = service(tmp_path)
 
     async def body(generator: HttpGenerator) -> object:
         return await generator.propose(request(), scenario="spade", generation=0, index=0, tags={})
 
+    async def blank(generator: HttpGenerator) -> object:
+        return await generator.propose(request(), scenario="spade", generation=0, index=1, tags={}, model="")
+
     run_with(built, body)
-    assert designer.calls[0]["model"] == "served"
-    built, _, _, _ = service(tmp_path, default_model=None)
-    with pytest.raises(GeneratorError, match=r"refused \(400\).*model must name the served model"):
-        run_with(built, body)
+    assert designer.calls[0]["model"] == ACTIVE
+    with pytest.raises(GeneratorError, match=r"refused \(400\).*model must name a model that the scenario serves"):
+        run_with(built, blank)
+
+
+def test_the_spade_example_asks_for_the_model_of_its_scenario(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The SPADE example names its model in the recipe file, so its deployment names none and sets no served_model."""
+    monkeypatch.setenv("REEF_TOKEN", "t")
+    monkeypatch.setenv("TINKER_API_KEY", "tinker-test")
+    monkeypatch.setenv("REEF_SPADE_STATE_DIR", str(tmp_path))
+    example = Path(__file__).parents[2] / "recipes/beta/spade/examples/tinker"
+    resolved, _ = resolve_deployment_config(
+        yaml.safe_load((example / "serve.yaml").read_text()), None, example / "serve.yaml"
+    )
+    settings = service_config_from_mapping(resolved)
+    assert settings.generator_settings is not None and settings.model_path is None
+    built = generator_server(settings, GeneratorSettings.from_config(settings.generator_settings, setting="generator"))
+    designer, rollouts = StandInDesigner(), StandInRollouts()
+    built.designer, built.rollouts = designer, rollouts
+    recipe = yaml.safe_load((example / "recipe.yaml").read_text())
+    config = recipe["recipe"]["samples"]["generator"]["config"]
+    assert "served_model" not in config
+
+    async def body(generator: HttpGenerator) -> object:
+        task_generator = SpadeTaskGenerator.from_config(
+            {**config, "generator_url": generator.url, "count": 1},
+            scenario="spade",
+            environ={},
+            state=generator_state(tmp_path / "state", "spade"),
+        )
+        (task,) = await task_generator.generate(TaskGenerationRequest((), recipe["recipe"]["samples"]["description"]))
+        return await task_generator.hint_rewards(task, generation=0)
+
+    assert run_with(built, body) == (0.5, 0.5)
+    assert designer.calls[0]["model"] == ACTIVE and rollouts.calls[0]["model"] == ACTIVE
 
 
 def test_a_generator_with_a_designer_model_asks_the_designer_for_it_whatever_the_body_says(tmp_path: Path) -> None:
@@ -291,8 +329,8 @@ def test_a_generator_with_a_designer_model_asks_the_designer_for_it_whatever_the
     run_with(built, body)
     assert [call["model"] for call in designer.calls] == ["strong", "strong"]
     assert (
-        rollouts.calls[0]["model"] == "served"
-    ), "the designer model is the Designer's alone; rollouts keep the served one"
+        rollouts.calls[0]["model"] == ACTIVE
+    ), "the designer model is the Designer's alone; rollouts keep the scenario's model"
     built, designer, _, _ = service(tmp_path / "without")
 
     async def body_without(generator: HttpGenerator) -> object:
@@ -571,7 +609,7 @@ def test_a_rollout_job_runs_the_arm_with_its_files_and_comes_back_as_rollouts(tm
     assert len(rollouts.calls) == 1, "a rollout request with labels that cannot ride as tags never runs"
     call = rollouts.calls[0]
     assert call["task"] == "harbor-00001-000-inspection" and call["arm"] == "hint" and call["count"] == 2
-    assert call["model"] == "served" and call["scenario"] == "spade" and call["tags"] == {"generation": "1"}
+    assert call["model"] == ACTIVE and call["scenario"] == "spade" and call["tags"] == {"generation": "1"}
     assert call["extra"] == [tmp_path / "tasks" / "harbor-00001-000-inspection" / "solution" / "hint.txt"]
 
 
