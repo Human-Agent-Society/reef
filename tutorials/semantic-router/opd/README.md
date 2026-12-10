@@ -5,11 +5,16 @@ next request with the updated weights? This example checks that loop over two
 on-policy distillation (OPD) updates. It uses a separate frozen teacher for scoring
 and for two short chat requests.
 
-The scenarios of the routed Reef server mount no recipe: they keep their records and train nothing. For each student request,
-the example adapter calls the native Reef server of the [OPD math example](../../../recipes/opd/examples/math/README.md)
-and includes its receipt in the response. The driver checks the routing record and
-reports the **native student receipt** for training. A teacher chat goes directly
-to the teacher's serving endpoint and produces no student training sample.
+Two Reef servers take part:
+
+- The **native** Reef server runs the deployment of the [OPD math example](../../../recipes/opd/examples/math/README.md)
+  with smaller models and budgets. Its scenario mounts the example's `opd` recipe file, so it trains the student.
+- The **routed** Reef server runs the Semantic Router. Its scenarios mount no recipe: they keep their records and
+  train nothing.
+
+For each student request, the example adapter calls the native scenario and includes its receipt in the response.
+The driver checks the routing record and reports the **native student receipt** for training. A teacher chat goes
+directly to the teacher's serving endpoint and produces no student training sample.
 
 ## Run
 
@@ -22,8 +27,8 @@ and two for the student trainer. The native Reef server and routing frontend mus
 able to reach each other on loopback.
 
 From the repository root, prepare the model directories, four DeepMath prompts,
-and a fresh directory for native checkpoints. Set `REEF_TOKEN` to the same private
-value in both shells.
+and a fresh directory for the native run. Set `OPD_RUN_DIR` and `REEF_TOKEN` to the
+same values in both shells.
 
 ```bash
 export OPD_MODEL_PATH=/work/models/Qwen3-0.6B
@@ -37,13 +42,22 @@ python recipes/opd/examples/math/prepare.py --tokenizer "$OPD_MODEL_PATH" --prom
 bash tutorials/semantic-router/opd/serve-native.sh
 ```
 
+`serve-native.sh` writes two files into `$OPD_RUN_DIR` and serves the first:
+
+- `serve.yaml`, the example's deployment file with smaller engines, sequences and checkpoints;
+- `recipe.yaml`, the example's recipe file with the student as its `model`, four samples per optimizer step,
+  256-token responses and a 2048-token teacher budget.
+
 Keep the native Reef server running. In a second shell on the same host, activate the
-Reef environment, export the same `REEF_TOKEN`, and wait for
+Reef environment, export the same `OPD_RUN_DIR` and `REEF_TOKEN`, and wait for
 `curl -fsS http://127.0.0.1:8900/healthz` to succeed, then run:
 
 ```bash
 bash tutorials/semantic-router/opd/run.sh /work/opd-routing-data/deepmath.jsonl
 ```
+
+The driver creates the native scenario by mounting `$OPD_RUN_DIR/recipe.yaml` on it, as
+`reef scenario mount` does, and then sends the student requests through the routed server.
 
 To use an image you already have instead of the built one, set `SR_IMAGE` to its
 repository digest (`repository@sha256:...`) or local image ID (`sha256:...`).

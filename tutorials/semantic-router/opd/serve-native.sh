@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Start the OPD math recipe with a four-sample batch and the tiny Qwen3 models.
+# Serve the OPD math example's deployment with the tiny Qwen3 models, and write the recipe file of a
+# four-sample batch, which the driver of run.sh mounts on the native scenario.
 set -euo pipefail
 usage="Usage: $0 [--config-only] (set OPD_MODEL_PATH, OPD_TEACHER_PATH, OPD_RUN_DIR and REEF_TOKEN)"
 if [[ ${1:-} == --help ]]; then echo "$usage"; exit 0; fi
@@ -17,31 +18,56 @@ mkdir -m 700 -- "$OPD_RUN_DIR"
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 cd "$repo"
 python=${REEF_PYTHON:-python3}
-"$python" - "$OPD_RUN_DIR/serve.yaml" <<'PY'
+"$python" - "$OPD_RUN_DIR/serve.yaml" "$OPD_RUN_DIR/recipe.yaml" <<'PY'
 import os
 import sys
 from pathlib import Path
 
 import yaml
 
-config = yaml.safe_load(Path("recipes/opd/examples/math/serve.yaml").read_text())
+example = Path("recipes/opd/examples/math")
+
+
+def override(section: dict, values: dict) -> None:
+    """Change only keys that the example's recipe file sets, so a renamed key fails here, not in a training job."""
+    missing = sorted(set(values) - set(section))
+    if missing:
+        raise SystemExit(f"{example}/recipe.yaml no longer sets {', '.join(missing)}")
+    section.update(values)
+
+
+# The deployment: the example's serve.yaml with smaller engines and checkpoints. It holds no recipe.
+config = yaml.safe_load((example / "serve.yaml").read_text())
 config["reef"]["host"] = os.environ.get("OPD_BIND_HOST", "127.0.0.1")
 inference = config["inference"]
 inference["options"].update({"context-length": 2048, "attention-backend": "triton"})
 inference["handler-config"]["sampling_defaults"]["max_new_tokens"] = 256
 config["teacher"]["options"].update({"context-length": 2048, "attention-backend": "flashinfer", "max-running-requests": 4})
-config["recipe"]["samples"]["max-teacher-tokens"] = 2048
 training = config["training"]
 training["ray-address"] = os.environ.get("OPD_RAY_ADDRESS", training["ray-address"])
 training["config"]["global_batch_size"] = 4
 training["config"]["checkpoint_retention"].update({"max_storage": "16GB", "min_free_space": "10GB"})
-training["options"].update({"seq-length": 2048, "rollout-max-response-len": 256, "rollout-max-context-len": 2048,
-                            "max-tokens-per-gpu": 2048, "log-probs-chunk-size": "512"})
+training["options"].update({"seq-length": 2048, "max-tokens-per-gpu": 2048, "log-probs-chunk-size": "512"})
 config["storage"]["task-file-dir"] = "${OPD_RUN_DIR:?}/task-files"
 with open(sys.argv[1], "x") as output:
     yaml.safe_dump(config, output, sort_keys=False)
+
+# The recipe file that the driver mounts on the native scenario: the example's opd recipe with one optimizer step of
+# four 256-token samples, and the student as the scenario's model.
+recipe_file = yaml.safe_load((example / "recipe.yaml").read_text())
+recipe_file["model"] = os.environ["OPD_MODEL_PATH"]
+recipe = recipe_file["recipe"]
+override(recipe["samples"], {"max-teacher-tokens": 2048})
+override(recipe["jobs"], {"job-samples": 4})
+override(
+    recipe["config"]["job-parameters"]["options"],
+    {"rollout-batch-size": 4, "global-batch-size": 4,
+     "rollout-max-response-len": 256, "rollout-max-context-len": 2048},
+)
+with open(sys.argv[2], "x") as output:
+    yaml.safe_dump(recipe_file, output, sort_keys=False)
 PY
-echo "Native OPD configuration: $OPD_RUN_DIR/serve.yaml"
+echo "Native OPD deployment: $OPD_RUN_DIR/serve.yaml; its recipe file: $OPD_RUN_DIR/recipe.yaml"
 if [[ ${1:-} == --config-only ]]; then exit 0; fi
 export PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}"
 exec "$python" -m reef serve -c "$OPD_RUN_DIR/serve.yaml"
