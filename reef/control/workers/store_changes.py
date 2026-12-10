@@ -1,9 +1,9 @@
 """Control's watcher of the shared store: records, samples, job progress and requests that other processes add.
 
-In the split layout, the inference service appends records, the samples service stores samples and the training
-service runs jobs in other processes. Control learns of all three from the store alone: each round,
+In the split layout, the inference service appends records, the samples service makes samples and the training
+service runs jobs in other processes. Control learns of them from the store alone: each round,
 ``StoreChangesWatcher`` reads the newest record sequence of each loaded scenario and the changed items of the
-samples, jobs and training request queues. New records make control ask the samples service for a selection; a finished
+samples, jobs and training request queues. New records make control queue a record selection; a finished
 selection, or a new training request, wakes the scenario's local workers, which build the next job from the
 sample store; a job that saved a checkpoint or ended wakes them too, so they commit it without waiting for their
 next poll. In the one-process layout the same events also arrive in process; a second request or wake changes
@@ -40,7 +40,7 @@ class StoreChanges(ABC):
 
     @abstractmethod
     def samples_added(self, scenario: str) -> None:
-        """The samples service finished a selection of ``scenario``."""
+        """A record selection of ``scenario`` finished and stored samples."""
 
     @abstractmethod
     def job_changed(self, scenario: str) -> None:

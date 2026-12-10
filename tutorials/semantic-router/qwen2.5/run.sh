@@ -168,10 +168,8 @@ reef:
   routing_deployment:
     deployment_id: $deployment_id
     sr_management_port: $sr_port
-recipe: {implementation: recipe}
 inference:
   upstream_url: http://127.0.0.1:$student_port
-  upstream_model: $student_model
   timeout_s: 120
 storage:
   artifact_repository: '\${QWEN_RUN_DIR:?}/artifacts.git'

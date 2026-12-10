@@ -353,11 +353,14 @@ class TrainingBackendFacts(ABC):
     ``name``, ``artifact_format``, ``shares_scenarios`` and ``concurrent_jobs`` equal the component's,
     ``parameters_schema(kind)`` equals ``component.parameters_schema(kind)``, ``check_root_start(root)`` raises
     exactly when ``component.root_start(root)`` raises, and ``check_import_start(artifact_dir)`` exactly when
-    ``component.import_start(artifact_dir)`` raises, each with the same message. The component holds a value and
-    answers these members from it, so the two cannot differ. Only the facts state the default start: the
-    component has no ``default_start`` and no ``default_start_inputs``. ``default_start().inputs`` equals
-    ``default_start_inputs``, and ``component.root_start`` accepts a root that holds ``default_start()``: the
-    component starts training from the files that the facts write.
+    ``component.import_start(artifact_dir)`` raises, each with the same message. ``builtin_algorithms``, when it is
+    not None, holds exactly the names, without ``:``, that the component resolves as a job's ``objective``
+    (``reef.train.objectives.resolve_algorithm``). The component holds a value and answers these members from it,
+    and the facts read the built-in names from the table that the component resolves them with, so the two cannot
+    differ. Only the facts state the default start: the component has no ``default_start`` and no
+    ``default_start_inputs``. ``default_start().inputs`` equals ``default_start_inputs``, and
+    ``component.root_start`` accepts a root that holds ``default_start()``: the component starts training from the
+    files that the facts write.
 
     A member reads at most the settings, the files that a caller hands it (``check_root_start`` reads the root
     snapshot's files), and local paths that the settings name. ``check_root_start`` and ``check_import_start``
@@ -465,9 +468,25 @@ class TrainingBackendFacts(ABC):
 
         Purpose: a weight recipe names the class of its algorithm for each backend. Control gives each job the
         reference of the class of this key as its ``objective`` (``WeightTrainingRecipe.parameters_by_kind``), and
-        refuses a recipe that has no such class (``reef.control.scenario.live_objects.check_recipe_objects``).
+        refuses a recipe that has no such class (``reef.control.scenario.live_objects.check_recipe_objects``). A
+        recipe that names its algorithm by a name needs it in ``builtin_algorithms``.
         """
         return None
+
+    @property
+    @abstractmethod
+    def builtin_algorithms(self) -> frozenset[str] | None:
+        """The names of the backend's built-in algorithms: each name, without ``:``, that a job's ``objective`` can
+        give; or None for a backend whose names depend on each job and that checks a job's ``objective`` only when it
+        admits the job, such as a backend whose jobs each name their own training image. A job names any other
+        algorithm by the ``package.module:Name`` reference of its class, which the backend imports when it checks
+        the job. A backend that runs no weight algorithm states an empty set.
+
+        Purpose: control refuses a recipe whose jobs name another algorithm by a name when it mounts the recipe
+        (``reef.control.scenario.live_objects.check_recipe_objects``), so the error comes before any job uses data.
+        With None, control checks no name at mount. Every backend states its names, or None: a default would refuse
+        every name, such as ``sft``, of a backend that forgot to state them.
+        """
 
     @property
     @abstractmethod

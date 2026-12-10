@@ -140,6 +140,14 @@ reef = [
     "harness/adapters/codex/default_instructions.md",
     "harness/adapters/codex/bundled_models.json",
     "train/harness_backend/agent/protocol.md",
+    # The prompts and the files of the built-in harness methods, which each method reads beside its modules.
+    "train/harness_backend/methods/*/*.md",
+    "train/harness_backend/methods/*/prompts/*.md",
+    "train/harness_backend/methods/reefine/*.mjs",
+    "train/harness_backend/methods/reefine/*.ts",
+    "train/harness_backend/methods/reefine/prompts/*.yaml",
+    "train/harness_backend/methods/reefine/harness_facts/*.md",
+    "train/harness_backend/methods/reefine/harness_facts/*.yaml",
 ]
 
 [tool.isort]
@@ -203,8 +211,8 @@ extend-immutable-calls = ["reef.control.recipe.config_fields.section_field", "re
 # Test code: perf lint and strict class/branch shape rules add churn, not safety.
 "tests/**/*.py" = ["N806", "PERF", "RUF012", "SIM108"]
 # The Top-K objective follows the mathematical notation used in its derivation.
-"recipes/openclawrl/slime/distillation.py" = ["N802", "N803", "N806"]
-"recipes/openclawrl/slime/vocab_parallel.py" = ["N802", "N803", "N806"]
+"reef/train/slime_backend/objectives/openclawrl/distillation.py" = ["N802", "N803", "N806"]
+"reef/train/slime_backend/objectives/openclawrl/vocab_parallel.py" = ["N802", "N803", "N806"]
 
 [tool.mypy]
 # Reef's training adapters are checked with the rest of the package; the

@@ -51,8 +51,9 @@ The features: samples, training, evaluation, serving and agents.
 
 - **`samples/`**: picks the records to train on and turns them into samples: the samples class that a recipe
   writes, and the stage that Reef runs around it.
-  - `service/`: the samples service.
-  - `generated_tasks/`: the samples class of the generated-task recipe, with its task generator contract and
+  - `service/`: the samples queue: control's record selections, and the samples service, which makes the samples of
+    the record sets that control sends it.
+  - `generated_tasks/`: the samples class of a recipe that trains on generated tasks, with its task generator contract and
     training pool.
   - `generator/`: the generator, a process that `reef serve` starts beside the services. It writes Harbor tasks, checks them and runs them.
 - **`train/`**: runs training. It sends the data of each job to a backend.
@@ -61,7 +62,7 @@ The features: samples, training, evaluation, serving and agents.
   - `slime_backend/`: trains weights with Slime.
   - `tinker_backend/`: trains LoRA weights on Tinker.
   - `spindle_backend/`: trains all the weights on Spindle, with Tinker's job loop.
-  - `harness_backend/`: evolves a harness.
+  - `harness_backend/`: evolves a harness, with the built-in methods that make each new tree (GEPA, ACE and others).
   - `types/`: data types for the result and the commit of a job.
 - **`evaluation/`**: scores candidate versions and decides which version serves.
   - `service/`: the evaluation service.
@@ -103,8 +104,8 @@ Shared building blocks that the layers above use.
 ## Other files and folders
 
 - `reef/cli.py` is the `reef` command. `reef/__init__.py` exports the public names.
-- `recipes/` holds the training methods, and `tutorials/` holds runnable examples. Both are separate from the `reef`
-  package.
+- `recipes/` holds the recipes and the examples of the built-in training algorithms, and `tutorials/` holds runnable
+  examples. Both are separate from the `reef` package. The training algorithms are in `train/`.
 - `tests/` holds the tests ([`tests/AGENTS.md`](../tests/AGENTS.md) lists the suites), `docs/` the documentation, and
   `docker/` the container images.
 

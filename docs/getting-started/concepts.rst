@@ -20,8 +20,9 @@ names its scenario in the header ``x-reef-scenario``. Scenarios that train weigh
 and each one serves its versions on engines of its own.
 
 **3. The recipe.** A recipe is how a scenario learns: which feedback to use, how to turn it into training data, which
-algorithm trains, and when a new version serves. You write it in the **recipe file**, ``recipe.yaml``, with the model
-that the scenario starts from.
+algorithm trains, and when a new version serves. The training algorithm itself, such as a loss or a harness evolution
+method, belongs to the training backend: the recipe names it. You write the recipe in the **recipe file**,
+``recipe.yaml``, with the model that the scenario starts from.
 
 A scenario *mounts* a recipe file while Reef runs, with ``reef scenario mount``. You can mount another recipe at any
 time. A scenario that mounts no recipe keeps its records and trains nothing.
@@ -62,12 +63,16 @@ scenario does with its feedback. A few choices change per scenario through the H
      - Deployment file: ``harness`` (`The harness section <../reference/configuration-harness.rst>`__)
    * - The address, the tokens, the storage
      - Deployment file: ``reef``, ``storage`` (`The deployment file <../reference/configuration.rst>`__)
-   * - The training method of a scenario
+   * - The recipe of a scenario
      - Recipe file: ``recipe.implementation`` (`The recipe file <../user-guide/recipes/recipe-file.rst>`__)
    * - Which reports train, and how many make one job
      - Recipe file: ``recipe.samples``, ``recipe.jobs``
+   * - The training algorithm
+     - Recipe file: ``recipe.config.job-parameters.objective`` for weights, ``recipe.config.evolution.method`` for a
+       harness, or the recipe class (`Recipes <../user-guide/recipes.rst>`__)
    * - The options of the training algorithm
-     - Recipe file: ``recipe.algorithm``
+     - Recipe file: ``recipe.algorithm``; ``algorithm_options`` beside ``objective``; or, for a harness method,
+       ``recipe.config.evolution.method.config``
    * - When a new version serves
      - Recipe file: ``activation``; or per scenario, ``activation`` in
        `POST .../update <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__

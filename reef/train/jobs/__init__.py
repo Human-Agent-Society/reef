@@ -19,8 +19,10 @@ Entry point: ``Jobs`` in ``base.py``. A recipe that arranges the samples of a jo
 and names the class in its attribute ``jobs``; every other recipe keeps the default of its base class.
 
 * ``NoJobData`` (``base.py``): the no-update default; it never makes job data.
-* ``DistillJobData`` (``distill.py``): samples as they come; the distilling
-  recipes use it.
+* ``DistillJobData`` (``distill.py``): samples as they come; the distillation
+  samples classes use it.
+* ``SiblingDemonstrationJobData`` (``grid.py``): one complete sampling grid of ``reef.samples.grid`` as one job,
+  with a correct sibling's reply as each teacher's demonstration.
 * ``TraceJobData`` (``traces.py``): harness evolution's trace samples as they
   come, in every training mode, and ``TrainTaskJobData``: offline harness
   evolution, which also trains the scenario's imported train tasks.

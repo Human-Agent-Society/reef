@@ -41,10 +41,10 @@ from reef.storage.data.tasks import LocalTaskFileStore, SplitName, TaskFileStore
 CONSUMED_SAMPLE_PREFIX = "sample:"
 #: The prefix of a record ID in a ``TrainingState`` that a stage ended and no commit named when it was stored.
 ENDED_RECORD_PREFIX = "ended:"
-#: The prefix of the ``TrainingState`` key under which the samples service stores the served states that it judged
+#: The prefix of the ``TrainingState`` key under which a trainer stores the served states that it judged
 #: a trainer's samples against (``TrainerSamples.write_judged``).
 JUDGED_KEY_PREFIX = "judged:"
-#: The metadata key with which the samples service marks a sample that a stage made as stale.
+#: The metadata key with which a trainer marks a sample that a stage made as stale.
 STALE_KEY = "stale"
 
 
@@ -79,7 +79,7 @@ class StoredSample:
     ``""`` for the only trainer of a scenario) to the positive number of its committed jobs that listed
     ``consumed_sample_id(sample_id)``. ``component`` is the trainer whose stage made the item, or None for an upload
     or an imported task. ``group`` is None or the name that the samples of one stage unit share, so that they train
-    together. ``stale`` is True when ``component`` is not None and the samples service marked the item stale
+    together. ``stale`` is True when ``component`` is not None and its trainer marked the item stale
     (``TrainerSamples.mark_stale``); else False.
 
     Purpose: ``SampleStore`` makes it. A trainer's pipeline reads it, and the listings and evaluations too.
@@ -133,7 +133,7 @@ class TrainingState(ABC):
 
     Values: the train count of each sample ID and trainer, a positive int, and the IDs of the records that each
     trainer's stages consumed. Under the key ``judged:<trainer>`` (``JUDGED_KEY_PREFIX``) in place of a trainer, the
-    consumed IDs are ``<commit number> <rule>``: the served histories at which the samples service judged that
+    consumed IDs are ``<commit number> <rule>``: the served histories at which control judged that
     trainer's samples, and the staleness rule of each judgment. The train count of a sample and a trainer is the number of that trainer's commits that
     list the sample (``consumed_sample_id``), so only a commit changes it. A train count stays when its item leaves
     the scenario, so an item that comes back keeps it.
@@ -261,6 +261,16 @@ class SampleStore:
                 uses.append(ItemUse(item.sequence, item, split))
         uses.sort(key=lambda use: use.sequence)
         return tuple(stored for batch in batched(uses, MAX_QUERY_LIMIT) for stored in self.stored(batch))
+
+    def task_item(self, task_name: str) -> StoredItem | None:
+        """The task item ``task_name`` without its content, when the scenario uses it; else None.
+
+        Unlike ``read``, it gives no task directory. A task file store can wait before it gives a directory
+        (``TaskFileStore.path``), so a caller that holds a lock reads the item here and the directory after the lock.
+        """
+        splits = self.data.item_splits(self.owner, self.scenario, (task_name,))
+        items = self.data.read_many(self.owner, list(splits), content=False)
+        return next((item for item in items if item.kind == "task"), None)
 
     def listed(self, sample_ids: Sequence[str]) -> tuple[ListedSample, ...]:
         """The samples of ``sample_ids`` that the scenario uses, without their content, one for each item, in the
@@ -510,7 +520,7 @@ class TrainerSamples:
             self.store.data.update(self.store.owner, list(batch), {STALE_KEY: True})
 
     def judged_commit(self, rule: str) -> int:
-        """The newest ``ServedArtifacts.commit_number`` at which the samples service judged the samples of
+        """The newest ``ServedArtifacts.commit_number`` at which control judged the samples of
         ``trainer`` under the staleness rule ``rule``, or -1 before the first such judgment. The training state keeps
         rows only, ``<commit number> <rule>``: one for each judgment, and the largest commit number of ``rule``
         counts, so a row written twice or out of order changes nothing."""
@@ -521,7 +531,7 @@ class TrainerSamples:
         )
 
     def write_judged(self, commit_number: int, rule: str) -> None:
-        """Store that the samples service judged the samples of ``trainer`` at the served history of
+        """Store that control judged the samples of ``trainer`` at the served history of
         ``commit_number`` under the staleness rule ``rule``, a string without spaces."""
         if " " in rule:
             raise ValueError("a staleness rule has no spaces")

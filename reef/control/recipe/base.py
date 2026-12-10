@@ -234,7 +234,7 @@ class WeightTrainingRecipe(Recipe):
     of another kind trains only for a request that gives its parameters.
 
     ``algorithm_options`` are the options of the recipe's :attr:`algorithm`, from the ``algorithm`` section of the
-    config (the deployment's ``recipe.algorithm``): a mapping from a non-empty option name to a string, a number or a
+    config (``recipe.algorithm`` of the recipe file): a mapping from a non-empty option name to a string, a number or a
     boolean. :meth:`parameters_by_kind` puts them in the parameters of each job that trains that algorithm, as
     ``algorithm_options``, and the job's training component applies them. A recipe without an algorithm takes no
     options.
@@ -277,7 +277,8 @@ class WeightTrainingRecipe(Recipe):
     its ``prepare_job`` decides whether the job trains, and gives the advantages and the algorithm's state; at each
     optimizer step, the class gives the loss and what the loss needs. None gives a job no default algorithm.
     A job names a built-in algorithm by its name, and a class by the reference of the class for the deployment's
-    backend (``reef.train.objectives.job_objective``); the backend imports that class."""
+    backend (``reef.train.objectives.job_objective``); the backend imports that class. A mount refuses a name that
+    the backend does not have (``TrainingBackendFacts.builtin_algorithms``)."""
 
     evaluation: ClassVar[type[Evaluation]] = AlwaysActivate
     """Evaluation: the class that decides whether a version that training made serves, an ``Evaluation`` class.
@@ -333,7 +334,7 @@ class WeightTrainingRecipe(Recipe):
         if set(options) - {MAX_ARTIFACT_LAG_OPTION} and type(self).algorithm is None:
             raise RecipeConfigError(
                 f"{type(self).__name__} names no algorithm, so recipe.algorithm has no algorithm to configure: "
-                "remove recipe.algorithm, or give the options in each request's algorithm_options"
+                "name the algorithm in job-parameters.objective and its options in job-parameters.algorithm_options"
             )
         self.activation_rule()
 

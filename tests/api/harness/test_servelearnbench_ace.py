@@ -22,16 +22,17 @@ from tests.support.harness_service import harness_repository
 from tests.support.samples import data_storage
 from tests.support.samples_service import make_samples
 
-from recipes.ace import ACE, ACERecipe, ACESettings
 from reef.api.app import create_app
 from reef.api.assembly.server import DeploymentRecipes
 from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import build_recipe, load_recipe_config
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.values import JsonValue
 from reef.harness.capture import CaptureProxy
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler, InferenceStream
 from reef.storage.sql.coordination.store import memory_coordination
+from reef.train.harness_backend.methods.ace import ACE, ACESettings
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 pytest.importorskip("servelearnbench")
@@ -130,7 +131,8 @@ def test_serving_learns_once_and_test_stays_in_its_own_scenario(
     # The recipe that run.py mounts: ACE from an empty seed, trained on request.
     config = load_recipe_config(Path(__file__).parents[3] / "recipes/ace/examples/servelearnbench/recipe.yaml")
     recipe = build_recipe(config["implementation"], {}, config=config)
-    assert isinstance(recipe, ACERecipe) and recipe.training_mode == "manual" and not recipe.seed.files
+    assert isinstance(recipe, HarnessEvolutionRecipe) and recipe.training_mode == "manual" and not recipe.seed.files
+    assert recipe.method_reference().plugin_class is ACE and recipe.evaluation_settings.policy == "none"
     live = with_harness_component(
         recipe,
         ACE(ACESettings(model="reflection")),

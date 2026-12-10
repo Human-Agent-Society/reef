@@ -3,10 +3,15 @@
 model: ${REEF_MODEL:?}
 
 recipe:
-  implementation: recipes.ace.recipe:ACERecipe
+  implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
   config:
     # run.py requests one training step for each serving episode.
     training_mode: manual
     evolution:
       # No seed: the comparison starts from empty rules.
       max_model_calls_per_step: 2
+      method:
+        module: ace
+      # Publish each valid update without evaluating additional tasks.
+      evaluation:
+        policy: none

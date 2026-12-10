@@ -104,9 +104,17 @@ model.
 .. code:: json
 
    {
-     "implementation": "recipes.sao.recipe:SAORecipe",
+     "implementation": "reef.control.recipe:WeightTrainingRecipe",
+     "report": "reef.core.reports:ScoredRolloutReport",
+     "config": {
+       "job-parameters": {
+         "objective": "sao",
+         "algorithm_options": {"length-adaptive-lambda": true, "lambda-alpha": "1.5"}
+       }
+     },
      "jobs": {"job-samples": 128},
-     "algorithm": {"max-artifact-lag": 18, "length-adaptive-lambda": true, "lambda-alpha": "1.5"}
+     "algorithm": {"max-artifact-lag": 18},
+     "pipeline": {"samples": {"module": "reef.samples.scored_rollout:ScoredRolloutSamples"}}
    }
 
 What Reef checks
@@ -121,8 +129,10 @@ Reef checks the recipe when a scenario mounts it, not at startup. It answers 400
 - The deployment declares each component that the recipe trains (`The trained component
   <#the-trained-component>`__).
 - The training backend can run the recipe's algorithm: the recipe names a built-in algorithm, or a class for that
-  backend. The training service checks the rest of a Slime algorithm, such as its worker functions, at the first job
-  of the algorithm.
+  backend. A name, in the recipe class or in ``recipe.config.job-parameters.objective``, must be a built-in algorithm
+  of the deployment's backend: on Tinker, ``objective: sdpo`` fails here. A training backend that states no names,
+  such as one whose jobs each name their own training image, checks the name when it admits each job. The training
+  service checks the rest of a Slime algorithm, such as its worker functions, at the first job of the algorithm.
 
 For a harness recipe, the training service also checks the method, the scorer and the evaluation class of each job
 when control submits it.
@@ -175,18 +185,25 @@ fields fail validation.
      - The report type, a ``package.module:ClassName`` of a ``Report`` class. Omit it to keep the recipe's own.
      - The recipe class's ``report``.
 
-This recipe file (``recipe.yaml``) trains with SDFT:
+This recipe file (``recipe.yaml``) trains with SDFT, Slime's built-in ``sdft`` algorithm:
 
 .. code:: yaml
 
    recipe:
-     implementation: recipes.sdft.recipe:SDFTRecipe
+     implementation: reef.control.recipe:WeightTrainingRecipe
+     report: reef.core.reports:TeacherContextReport
+     config:
+       job-parameters:
+         objective: sdft
+         algorithm_options:
+           divergence: forward
      samples:
        max-teacher-tokens: 8192
      jobs:
        job-samples: 4
-     algorithm:
-       divergence: forward
+   pipeline:
+     samples:
+       module: reef.samples.distill:DemonstrationSamples
 
 Each key names the recipe's attribute that it configures (`Write a recipe <../../developer-guide/write-a-recipe.rst>`__).
 To send backend parameters with every job, such as ``save_interval``, set ``recipe.config.job-parameters``
@@ -211,7 +228,9 @@ Python imports only the first package named ``recipes`` that it finds. So a reci
 ``recipes/<name>/``, and a recipe outside it has its own top-level package, such as ``my_recipes.<name>``, installed
 or on ``PYTHONPATH`` (`Where the package can be <../../developer-guide/write-a-recipe.rst#where-the-package-can-be>`__).
 
-Only a class accepts ``samples``, ``jobs``, ``report`` and the ``pipeline`` and ``activation`` sections.
+With ``recipe``, ``recipe.samples`` and ``recipe.jobs`` take no keys: the record-only recipe's samples and jobs
+classes take no settings, and a mount with a key answers 400. ``report`` and the ``pipeline`` and ``activation``
+sections load as they do with a class.
 
 Algorithm options
 ~~~~~~~~~~~~~~~~~
@@ -221,12 +240,15 @@ The ``algorithm`` options belong to the recipe's `algorithm <../../developer-gui
 - The recipe puts them in the parameters of each job that trains its algorithm, as ``algorithm_options``.
 - A training request that names another objective does not get them. The request can give its own
   ``algorithm_options``.
-- A recipe that names no algorithm refuses ``algorithm`` options, except ``max-artifact-lag``.
+- A recipe that names no algorithm refuses ``algorithm`` options, except ``max-artifact-lag``. A recipe file that
+  names a built-in algorithm, such as ``sdft``, with ``WeightTrainingRecipe`` gives its options in
+  ``recipe.config.job-parameters``, as ``algorithm_options`` beside ``objective``.
 
 ``max-artifact-lag`` is the one option that control reads itself, and jobs do not carry it. It says how many
 artifacts a sample may lag behind the served one and still train. ``0`` trains only the data of the served artifact.
 Without it, the algorithm class's ``max_artifact_lag`` applies: ``0`` unless the class says otherwise
-(`Recipe classes <recipe-classes.rst#algorithm>`__). A sample whose training turns no model sampled, such as an SFT
+(`Recipe classes <recipe-classes.rst#algorithm>`__). A recipe that names no algorithm class, such as a recipe file
+with a built-in ``objective``, gets ``0``. A sample whose training turns no model sampled, such as an SFT
 demonstration, and a task never go stale. A recipe that trains no weights judges no sample stale. Reef also reads the
 older key ``recipe.samples.max-artifact-lag``.
 
@@ -235,7 +257,7 @@ workers as the flag ``--<algorithm>-<name>`` of
 the job's algorithm, here ``--sdft-divergence``. Reef also sets Slime's ``loss-type`` to that algorithm's, unless the
 job's ``options`` set it.
 
-Set a flag in one place only. A job whose flag is both in ``recipe.algorithm`` and in the deployment file's
+Set a flag in one place only. A job whose flag is both in its ``algorithm_options`` and in the deployment file's
 ``training.options`` fails its check. The Tinker and `Spindle <../production.rst#train-all-parameters-on-spindle>`__
 backends refuse a job with ``algorithm_options``.
 
@@ -278,16 +300,24 @@ This recipe file (``recipe.yaml``) evolves a harness with GEPA. The `recipe file
 .. code:: yaml
 
    recipe:
-     implementation: recipes.gepa.recipe:GEPARecipe
+     implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
      config:
        evolution:
          seed: seed
+         method:
+           module: gepa
+           config: {minibatch_size: 3}
          evaluation:
            tasks: []
            scorer: harness.aime:AIMEAnswerScorer
+           policy: compare
+           statistic: mean
 
 Set a seed directory, a method and one evaluation task source: ``tasks``, ``task-manifest`` with ``tasks-root``,
-or ``imported-tasks``.
+or ``imported-tasks``. ``evolution.method.module`` names a built-in method by its name (``ace``, ``gepa``,
+``meta_harness``, ``reasoning_bank`` or ``reefine``), or any ``HarnessAlgorithm`` by its
+``package.module:ClassName``. The method checks the recipe file when it loads: GEPA, for example, refuses another
+policy than ``compare`` on the ``mean``.
 
 - A relative ``seed`` resolves against the working directory of the Reef process.
 - A seed change applies only to new scenarios.

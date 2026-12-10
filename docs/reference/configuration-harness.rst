@@ -80,12 +80,13 @@ The deployment file's ``sandbox`` section sets where a harness deployment runs p
 
 - ``none`` runs the program on the Reef host without isolation.
 - ``host`` is the host's sandbox: bubblewrap on Linux, Seatbelt on macOS.
-- Without ``sandbox.harness-agent``, the coding agent runs in the host's sandbox where the host has one, and the
-  method answers in text where it has none.
+- Without ``sandbox.harness-agent``, the coding agent runs in the host's sandbox where the host has one. Where the
+  host has none, the agent is off: the ``reefine`` method then answers in text, and a job of another method that
+  needs the agent fails its check.
 
 Limits:
 
-- ``env_from`` passes specific host variables that are not empty.
+- ``env_from`` passes the host variables that it names. Each one must be set and not empty.
 - On the host sandbox, any ``egress_hosts`` entry opens the whole network.
 - E2B and Modal allow outbound internet, and refuse a nonempty ``egress_hosts`` or ``limits``.
 

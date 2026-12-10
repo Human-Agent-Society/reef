@@ -218,6 +218,8 @@ def test_the_facts_need_no_training_framework() -> None:
         "facts = training_backend_facts(config, model_path='', environ={}); "
         "assert facts.artifact_format.adapter_rank == 8, facts; "
         "assert facts.model_start('org/coder').inputs['model'] == 'org/coder', facts; "
-        "assert facts.parameters_schema('trajectory')"
+        "assert facts.parameters_schema('trajectory'); "
+        "assert {'sft', 'sdpo', 'openclawrl'} <= facts.builtin_algorithms and 'importance_sampling' not in "
+        "facts.builtin_algorithms"
     )
     subprocess.run([sys.executable, "-c", code], check=True, text=True, capture_output=True)

@@ -203,7 +203,7 @@ deployment file, ``serve.yaml``, sets the address and the tokens
      - The client's host
      - ``pip install reef-client``; it has no dependency
      - The token, as ``ReefClient(url, token=...)``
-     - Reef pins version 0.4.4 or later
+     - Reef pins version 0.5.0 or later
      - Fake: `test_reef_client.py <../../tests/reef_client/test_reef_client.py>`__ calls a stand-in HTTP server
    * - ``reef-client harness connect``
      - A person's machine, with Claude Code, Codex, OpenCode or pi
@@ -280,13 +280,24 @@ of the serving itself.
      - The inference service publishes the route of a version
      - ``ServedArtifact(artifact_id, url, model_name)``, or ``None`` when the runtime does not serve the
        weights of this version now
-   * - ``InferenceRuntime.endpoint_model_name(scenario)``
+   * - ``InferenceRuntime.endpoint_model_name(scenario, model=None)``
      - For versions without weights, such as a harness tree
-     - The inference service routes a version that has no weight component
+     - The inference service routes a version that has no weight component. ``model`` is the model that the
+       scenario names, or ``None`` for the runtime's configured model.
      - The model name at ``base_url``. The default, ``None``, refuses such versions.
-   * - ``open``, ``adopt``, ``handler_for``, ``stop_serving``, ``shutdown``
+   * - ``serving_config(override)``, ``apply_serving_config(scenario, override)``
      - No
-     - The engine owner starts, takes over after a restart, and stops
+     - A scenario sets its own serving fields: control checks them, and the inference service applies them before
+       each activation
+     - The fields that a scenario may set, with their values. The default has the handler's fields only, and
+       applies no engine field.
+   * - ``serving_slots``
+     - No
+     - The inference service starts its serving worker
+     - How many serving works run at once. The default is 1; with more, the runtime locks what they share.
+   * - ``open``, ``adopt``, ``handler_for``, ``stop_serving``, ``release_unreferenced_artifacts``, ``shutdown``
+     - No
+     - The engine owner starts, takes over after a restart, releases what no route uses, and stops
      - See the docstring of each in ``interfaces.py``
 
 **Setting.** The ``inference`` section of the deployment file, ``serve.yaml``, selects the runtime
@@ -311,7 +322,8 @@ of the serving itself.
      - ``sglang``, ``vllm``, ``none``
      - ``sglang``
    * - ``inference.remote``
-     - ``url`` and the names of two token variables: the engines run on another host
+     - ``components``, each with its ``url``, and the names of two token variables: the engines run on other
+       hosts
      - Unset: the engines run on this host
    * - ``inference.upstream-url``, ``inference.upstream-api``, ``inference.upstream-api-key``
      - An HTTP provider, for a recipe that trains no weights. ``upstream-api`` is ``openai``, ``responses`` or
@@ -401,7 +413,8 @@ The deployment file names the factory by its reference
 
 - Reef has no serving runtime for Modal, and none for another hosted GPU service. A deployment serves on its own GPU
   hosts, on Tinker's sampler, on Spindle, or on an upstream provider.
-- ``inference.backend`` takes ``sglang`` and ``vllm`` only. Another engine needs a ``RuntimeFactory``.
+- Reef's engines serve versions on ``sglang`` and ``vllm`` only: a deployment that serves with ``engines`` refuses
+  another ``inference.backend``. Another engine needs a ``RuntimeFactory``.
 - No test of CI loads weights into a real engine. The checks with real engines are opt-in.
 - Serving the adapters of Tinker on SGLang (``training.backend: tinker`` with ``inference.backend: sglang``) is
   tested with a stand-in engine only.
@@ -448,6 +461,11 @@ process: the subclass names only its factory.
      - No
      - Reef selects the serving of a deployment that names none
      - ``engines`` or ``trainer``; the config of the backend's own serving runtime; how engines get weights
+   * - ``requires_local_model``, ``supports_teacher_engine``, ``http_environment(settings)``
+     - No
+     - ``reef serve`` reads the deployment file and starts the Reef server
+     - Whether the host needs the model on disk (default ``True``); whether the backend runs the ``teacher``
+       engine (default ``False``); the variables of the Reef server process (default none)
    * - ``TrainingComponentFactory.__call__(config, model_path, environ)``
      - Yes
      - The training service starts
@@ -456,6 +474,17 @@ process: the subclass names only its factory.
      - Yes
      - Any service needs the backend's name, artifact format or start rules
      - A ``TrainingBackendFacts``. It builds no component and makes no network call.
+   * - ``TrainingBackendFacts.name``, ``artifact_format``, ``shares_scenarios``, ``concurrent_jobs``,
+       ``parameters_schema(kind)``
+     - Yes
+     - Control and inference read what the backend is, without its component
+     - The same values as the component's members of the same names
+   * - ``TrainingBackendFacts.default_start_inputs``, ``default_start()``, ``start_files``,
+       ``check_root_start(root)``, ``check_import_start(artifact_dir)``
+     - Yes
+     - Control makes the root version of a new scenario, and checks a start before a job trains from it
+     - The files and the inputs of a new scenario's start; the files that the checks read. A check raises
+       exactly when the component's ``root_start`` or ``import_start`` would raise
    * - ``TrainingComponent.name``, ``artifact_format``
      - Yes
      - Reef reads what the backend is and what its checkpoints hold
@@ -464,6 +493,11 @@ process: the subclass names only its factory.
      - Yes
      - The training service runs a job, polls it, and stops it
      - ``status`` returns a ``JobStatus`` with the state and the saved checkpoints
+   * - ``TrainingComponent.shares_scenarios``, ``concurrent_jobs``, ``parameters_schema(kind)``,
+       ``job_defaults(kind)``
+     - No
+     - The training service places and submits jobs
+     - The same values as the facts' members. The defaults are ``False``, ``False``, ``None`` and no defaults
    * - ``TrainingComponent.run_scope``
      - No
      - Another worker takes a job that this worker lost, and this worker decides whether to cancel its local run
@@ -486,6 +520,13 @@ process: the subclass names only its factory.
        ``tinker`` for Tinker and Spindle. A job names the recipe's class of that key by its
        ``package.module:Class`` reference, and the backend imports it. Reef refuses a recipe that has no class of
        that key. The default, ``None``, is a backend that runs only its built-in algorithms
+   * - ``TrainingBackendFacts.builtin_algorithms``
+     - Yes
+     - Reef mounts a weight recipe
+     - The names that a job's ``objective`` can give, such as ``sft`` and ``tttd``: the names of the table that
+       the component resolves an objective with. Reef refuses a recipe whose jobs name another algorithm by a
+       name. ``None`` for a backend whose names depend on each job, which checks a job's objective when it admits
+       the job; Reef then checks no name at mount
    * - ``TrainingBackendFacts.job_defaults(kind)``
      - No
      - Before each job of that kind is submitted
@@ -524,16 +565,16 @@ the two hosted backends.
      - The `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__,
        with ``reef-infra[slime]``
      - None
-     - One scenario for each deployment, and one job at a time. Trains all parameters or LoRA.
+     - One job at a time: the scenarios take turns on the training GPUs. Trains all parameters or LoRA.
      - Fake: `tests/slime_backend/ <../../tests/slime_backend>`__ replaces the GPU workers. Real runs on GPUs
-       are in the results of the recipes, such as `SAO <../../recipes/sao/README.md>`__ and
+       are in the results of the examples, such as `SAO <../../recipes/sao/README.md>`__ and
        `TTT-Discover <../../recipes/tttd/README.md>`__.
    * - ``tinker``
      - The Tinker service. The Reef host needs no GPU.
      - ``reef-infra[tinker]``
      - ``TINKER_API_KEY``
-     - LoRA only. A recipe trains on it when its algorithm has a Tinker class: the built-in ``sft``, and
-       TTT-Discover. Refuses a job with ``algorithm_options``, so a recipe file for it sets no
+     - LoRA only. A recipe trains on it when its algorithm has a Tinker class: the built-in ``sft`` and
+       ``tttd`` (TTT-Discover). Refuses a job with ``algorithm_options``, so a recipe file for it sets no
        ``recipe.algorithm``.
      - Fake: `tests/tinker_backend/ <../../tests/tinker_backend>`__ replaces the Tinker SDK. Real, opt-in:
        `tutorials/tinker/smoke.py <../../tutorials/tinker/smoke.py>`__ trains one step, and costs Tinker credits.
@@ -541,8 +582,8 @@ the two hosted backends.
      - A Spindle service that you deploy on Modal
      - ``reef-infra[tinker]`` and ``reef-infra[modal]``
      - The Spindle key in ``TINKER_API_KEY``, ``MODAL_TOKEN_ID``, ``MODAL_TOKEN_SECRET``, ``HF_TOKEN``
-     - All parameters. One engine and one scenario for each base model. Each job pays for the GPU startup and
-       the export. Refuses a job with ``algorithm_options``, as Tinker does.
+     - All parameters of one base model, ``training.options.base``, which the scenarios share. Each job pays for
+       the GPU startup and the export. Refuses a job with ``algorithm_options``, as Tinker does.
      - Fake: `test_spindle_full.py <../../tests/spindle_backend/test_spindle_full.py>`__ replaces the SDK, Modal
        and the Hugging Face Hub
 
@@ -600,8 +641,9 @@ fields of the dataclass that the factory's ``config_type`` returns, with a hyphe
 - No test of CI trains on a GPU or calls the Tinker service. The TTT-Discover recipe states that its Tinker backend
   has no measured results.
 - An algorithm with its own loss needs one class for each backend
-  (`Recipe classes <../user-guide/recipes/recipe-classes.rst#algorithm>`__). The built-in ``sft`` algorithm has a class for
-  Slime and a class for Tinker only.
+  (`Recipe classes <../user-guide/recipes/recipe-classes.rst#algorithm>`__). The built-in ``sft`` and ``tttd``
+  algorithms have a class for Slime and a class for Tinker. ``slime_dataset``, ``sao``, ``sdft``, ``opd``, ``sdpo``
+  and ``openclawrl`` have a class for Slime only.
 
 Activation rule
 ---------------
@@ -665,9 +707,8 @@ instead (`Write a recipe <write-a-recipe.rst#the-evaluation>`__). This block is 
      config:
        review_kinds: [extension]
 
-The section needs a ``recipe.implementation`` that is a class reference. One scenario can replace the rule for itself
-with a built-in rule. A client cannot name a class, because a client must not choose the code that the service
-imports:
+One scenario can replace the rule for itself with a built-in rule. A client cannot name a class, because a client
+must not choose the code that the service imports:
 
 .. code:: bash
 
@@ -703,8 +744,9 @@ imports:
      - Control, after the evaluation service scored the version
      - None
      - Those of the `sandbox <#sandbox>`__ of the evaluation
-     - Needs ``config.min_mean_score``, and the scenario setting ``artifact_evaluation``. Without that
-       setting no new version serves, and Reef logs a warning.
+     - Needs ``config.min_mean_score``, and the scenario setting ``artifact_evaluation``. A scenario update that
+       selects the rule without that setting is refused. A scenario whose recipe file selects it without that
+       setting serves no new version, and Reef logs a warning when the scenario loads.
      - Fake: `test_artifact_evaluations.py <../../tests/api/test_artifact_evaluations.py>`__ runs the
        evaluations with a stand-in for the sandbox
 
@@ -1110,8 +1152,8 @@ changes the harness code.
        defaults: {}
 
 A deployment names an adapter by its name only. A package registers the name with an entry point of the group
-``reef.harness_adapters``, which names a function that returns the descriptor. The Terminal-Bench example of the
-Meta-Harness recipe registers its adapter ``terminus`` this way
+``reef.harness_adapters``, which names a function that returns the descriptor. The package of the Terminal-Bench
+example of the ``meta_harness`` method registers its adapter ``terminus`` this way
 (`reef_terminus <../../recipes/meta_harness/examples/terminal_bench/reef_terminus/__init__.py>`__):
 
 .. code:: python

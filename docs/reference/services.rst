@@ -19,15 +19,15 @@ This page is generated from ``reef/api/contracts.py`` (``python .github/scripts/
      - Takes work from
      - Adds work to
    * - `control`_
-     - Owns the scenarios: it accepts records and reports, runs the trainers that turn samples into training jobs, commits new versions, decides which version serves, and queues work for the other services.
-     - `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
+     - Owns the scenarios: it accepts records and reports, runs the trainers, commits new versions, decides which version serves, and queues work for the other services. Each trainer reads the new records, groups them into record sets, and turns the samples of the sets into training jobs.
+     - `samples`_, `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
      - `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `scenario_deletes`_
    * - `inference`_
      - Starts the engines for the versions that each scenario serves, answers model requests, and appends a record for each request.
      - `serving`_, `inference-owner`_
      - `serving`_, `inference-owner`_
    * - `samples`_
-     - Reads new records and turns them into training samples with the recipe's samples class.
+     - Makes the samples of the record sets that control formed, with the samples class that control names, and runs the task generation rounds of a generated-task trainer. It keeps nothing between items. In a process that also runs control, control makes the samples of a class that calls no model itself.
      - `samples`_
      - `samples`_
    * - `training`_
@@ -53,10 +53,10 @@ The services
 control
 ~~~~~~~
 
-Owns the scenarios: it accepts records and reports, runs the trainers that turn samples into training jobs, commits new versions, decides which version serves, and queues work for the other services.
+Owns the scenarios: it accepts records and reports, runs the trainers, commits new versions, decides which version serves, and queues work for the other services. Each trainer reads the new records, groups them into record sets, and turns the samples of the sets into training jobs.
 
 - **HTTP:** The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status (HTTP API reference), and the harness routes. In one process with other services, it also answers their routes.
-- **Takes work from:** `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
+- **Takes work from:** `samples`_, `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
 - **Adds work to:** `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `scenario_deletes`_
 - **Stores:**
 
@@ -65,7 +65,7 @@ Owns the scenarios: it accepts records and reports, runs the trainers that turn 
   - artifact repository: commits and activation
   - coordination store: served models, the control lease and the work queues
 
-- **What a recipe adds:** The report type (``Recipe.report``) and the class that makes the data of a job (``Recipe.jobs``). The scenario's activation rule, from its recipe, decides whether a new version serves.
+- **What a recipe adds:** The report type (``Recipe.report``), the samples class's choices of which records form a set (``Recipe.samples``), when a generated-task recipe runs a task generation round, and the class that makes the data of a job (``Recipe.jobs``). The scenario's activation rule, from its recipe, decides whether a new version serves.
 - **Control lease:** Needs the control lease. Standbys wait for it; an instance that loses it stops.
 - **Scaling:** One active instance and any number of standbys. A standby takes over within 10 seconds after a normal stop, and after a crash when the 30-second control lease runs out.
 
@@ -90,19 +90,20 @@ Starts the engines for the versions that each scenario serves, answers model req
 samples
 ~~~~~~~
 
-Reads new records and turns them into training samples with the recipe's samples class.
+Makes the samples of the record sets that control formed, with the samples class that control names, and runs the task generation rounds of a generated-task trainer. It keeps nothing between items. In a process that also runs control, control makes the samples of a class that calls no model itself.
 
 - **HTTP:** None besides ``GET /healthz``.
 - **Takes work from:** `samples`_
 - **Adds work to:** `samples`_
 - **Stores:**
 
-  - scenario storage: reads records
-  - data store: writes samples
+  - scenario storage: reads the records and the task stores of each item's scenario
+  - task store: a round writes the candidates and publishes the tasks that it generated
+  - data store: reads the records that a scenario uses from other scenarios
 
-- **What a recipe adds:** The class that makes the samples (``Recipe.samples``), and the task generator of a generated-task recipe.
+- **What a recipe adds:** The samples class (``Recipe.samples``): its ``make_samples``, a judge that it calls there, and the task generator of a generated-task recipe. The class and the generator must be importable in the process.
 - **Control lease:** No control lease.
-- **Scaling:** Any number of replicas. Each trainer of a scenario has one selection at a time.
+- **Scaling:** Any number of replicas. They share the ``make_samples`` and ``generate_tasks`` items; the ``generate_tasks`` items of one trainer run one at a time.
 
 training
 ~~~~~~~~
@@ -170,7 +171,7 @@ Answers the harness client: it gives the current harness tree and queues the tre
 
   - scenario storage and artifact repository: reads commits and artifacts
 
-- **What a recipe adds:** The harness adapter of the harness recipe. The service refuses a recipe without a harness.
+- **What a recipe adds:** Whether the scenario's recipe trains a harness: the service answers a scenario whose recipe trains none with 404. The deployment's ``harness`` section selects the adapter.
 - **Control lease:** No control lease. An import waits up to 30 seconds for control to commit it.
 - **Scaling:** Any number of replicas.
 
@@ -285,10 +286,10 @@ Hold the inference runtime: only the inference worker that holds this item start
 ``samples``
 ~~~~~~~~~~~
 
-The record selections of each trainer, one at a time per trainer; each turns new records into samples.
+The record selections of each trainer, one at a time per trainer, each of which turns new records into samples; the samples of record sets that control formed; and the jobs of a trainer's task generation rounds, one at a time per trainer.
 
 - **Added by:** `control`_, `samples`_
-- **Run by:** `samples`_
+- **Run by:** `control`_, `samples`_
 
 ``record_selection`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -320,6 +321,70 @@ Make samples of the records that one trainer has not used yet, and store them as
        the seconds, finite and from 0, until a set that waits for time alone is due, such as a trajectory at the end of its idle time; null when no set waits for time.
    ``record_sequences`` : list of integer or null
        ``[first, last]``, the first and last data sequence of the scenario's own records that the attempt read, with ``1 <= first <= last``; null when it read none of them.
+
+``make_samples`` items
+^^^^^^^^^^^^^^^^^^^^^^
+
+Make the samples of record sets that control formed, with the samples class that the item names.
+
+**Payload**
+
+.. container:: config
+
+   ``component`` : string
+       the non-empty name of the trainer's component.
+   ``trainer`` : string
+       the trainer's key in its scenario: empty for a scenario with one trainer, else ``component``. The samples class reads the task stores and the samples of that trainer.
+   ``samples`` : string
+       the samples class, as ``package.module:ClassName``.
+   ``samples_config`` : object
+       the config that the class parses in ``Samples.from_config``.
+   ``report_type`` : string or null
+       the recipe's report type, as ``package.module:ClassName``; null for a recipe without one.
+   ``sets`` : list of object
+       one or more ``SetToMake`` with distinct set IDs.
+
+**Result**
+
+.. container:: config
+
+   ``sets`` : list of object
+       one ``MadeSet`` for each set of the item's ``SampleWork``, in the same order.
+
+``generate_tasks`` items
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+Run one job of a trainer's task generation rounds: a generation, or a delivery of results to the generator.
+
+**Payload**
+
+.. container:: config
+
+   ``component`` : string
+       the non-empty name of the trainer's component.
+   ``trainer`` : string
+       the trainer's key in its scenario: empty for a scenario with one trainer, else ``component``. The job uses the trainer's task store.
+   ``samples`` : string
+       the samples class, a ``GeneratedTaskSamples``, as ``package.module:ClassName``.
+   ``samples_config`` : object
+       the config that the class parses in ``Samples.from_config``.
+   ``report_type`` : string or null
+       the recipe's report type, as ``package.module:ClassName``; null for a recipe without one.
+   ``generation`` : integer or null
+       the non-negative number of the generation to run; null for a job that only sends the generator the results that it has not received.
+   ``source_record_ids`` : list of string
+       the distinct IDs of the round's source records, in the order that the generator gets them; empty for a delivery, and for a generation without sources.
+
+**Result**
+
+.. container:: config
+
+   ``generation`` : integer or null
+       the generation of the item's ``TaskWork``; null for a delivery.
+   ``is_complete`` : boolean
+       whether the generation is complete in the task store; true for a delivery.
+   ``error`` : string
+       empty, or the failure: of the generation's last attempt for an incomplete generation, why a complete generation ended after its failed attempts, or a delivery to the generator that failed.
 
 Metadata keys:
 
@@ -540,7 +605,7 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
    ``trial_exception`` : string or null
        the class name of the error that ended the trial, as Harbor recorded it, such as ``AgentTimeoutError`` for a scored rollout whose agent ran out of the task's time; null for a trial with no error and for a trial with no result file. Missing reads as null.
    ``truncated_calls`` : integer or null
-       the agent calls of the attempt whose reply a token limit cut short (``TRUNCATED_REASONS``), among the calls of the attempt that the worker gave to the store: those that the attempt's ``agent_calls`` counts. Missing reads as null: the result is older than these two keys, so how its trial ended is unknown, and its null ``trial_exception`` does not mean "no error".
+       the agent calls of the attempt whose reply a token limit cut short (``TRUNCATED_FINISH_REASONS``), among the calls of the attempt that the worker gave to the store: those that the attempt's ``agent_calls`` counts. Missing reads as null: the result is older than these two keys, so how its trial ended is unknown, and its null ``trial_exception`` does not mean "no error".
 
 ``evaluation_task_template`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -691,7 +756,7 @@ The syncs that the data service asks control for after each data write, one for 
 ``data_sync`` items
 ^^^^^^^^^^^^^^^^^^^
 
-Sync the item's scenario, when it is loaded and has the owner, with the owner's items: wake its trainers and its samples service.
+Sync the item's scenario, when it is loaded and has the owner, with the owner's items: wake its trainers, whose record selections read the new and changed items.
 
 **Payload**
 

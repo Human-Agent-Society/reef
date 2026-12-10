@@ -26,10 +26,10 @@ from reef.core import plugins
 from reef.core.errors import RuntimeConfigError
 from reef.deploy import training
 from reef.deploy.inference import command_line_config
-from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.orchestrator import load_service_settings, resolve_deployment_config
 
 BACKEND = "tests.support.training_deployment:LocalDeployment"
-RECIPE = "recipes.sao.recipe:SAORecipe"
+RECIPE = "reef.control.recipe:WeightTrainingRecipe"
 
 
 def deployment():
@@ -73,6 +73,18 @@ def test_a_backend_that_trains_one_model_takes_it_from_its_options(tmp_path, mon
     assert runtime.received_model_path == "/models/test"
     inference.shutdown()
     runtime.close()
+
+
+def test_a_split_service_reads_the_model_that_the_training_options_name(tmp_path, monkeypatch):
+    """A process that reads the deployment file with ``load_service_settings``, as each split service of a Cell does,
+    gets the model that ``reef serve`` gets, and one of a backend that names none gets none."""
+    path = tmp_path / "serve.yaml"
+    path.write_text(yaml.safe_dump(deployment()))
+    assert load_service_settings(path).model_path is None
+    monkeypatch.setattr(LocalDeployment, "configured_model", lambda self, settings: "/models/test")
+    assert load_service_settings(path).model_path == "/models/test"
+    config, _ = resolve_deployment_config(deployment(), None, path)
+    assert service_config_from_mapping(config).model_path == "/models/test"
 
 
 @pytest.mark.parametrize("options", [{"lora-rank": 0}, {"unknown": 1}, {"type": "ray_training"}, {"connect": "x"}])
@@ -127,19 +139,23 @@ def test_a_component_factory_that_builds_no_training_component_is_refused(monkey
 
 
 def test_recipe_build_submits_jobs_to_the_backend_component_and_preserves_cleanup(tmp_path):
-    from recipes.sao.recipe import SAORecipe
+    from reef.control.recipe import WeightTrainingRecipe
 
     config, _ = resolve_deployment_config(deployment(), None, tmp_path / "serve.yaml")
     settings = service_config_from_mapping(config)
     recipe = DeploymentRecipes(settings, {}).load(
-        {"implementation": RECIPE, "pipeline": {"jobs": {"config": {"job_samples": 2}}}}
+        {
+            "implementation": RECIPE,
+            "config": {"job-parameters": {"objective": "sao"}},
+            "pipeline": {"jobs": {"config": {"job_samples": 2}}},
+        }
     )
     live = deployment_objects(settings, {}, runs_training=True)
     records = memory_records("scenario")
     try:
         trainer = recipe_trainer(recipe, live, "scenario", records, root=STUB_ROOT)
         assert trainer.job_loop.component is live.training_component
-        assert isinstance(recipe, SAORecipe)
+        assert isinstance(recipe, WeightTrainingRecipe)
         assert type(live.training_component).__name__ == "LocalRuntime"
         # The mounted recipe's pipeline section sets the job size.
         assert trainer.job_samples == 2
@@ -249,7 +265,7 @@ class NoTrainingStack:
             raise RuntimeError('unexpected training dependency: ' + fullname)
 sys.meta_path.insert(0, NoTrainingStack())
 from reef.api.assembly.services import build_service_app
-from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.orchestrator import load_service_settings, resolve_deployment_config
 from reef.config.parsing import service_config_from_mapping
 directory = Path(sys.argv[1])
 raw = {

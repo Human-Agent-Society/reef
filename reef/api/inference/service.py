@@ -630,28 +630,43 @@ class InferenceReplica:
         handler.use_connections(self.connections)
         return handler
 
-    def request_payload(self, scenario: str, served: ServedArtifact, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """The body that the engine of ``served`` receives for the client's ``payload`` to ``scenario``, with the
-        scenario's serving config; 400 when its handler refuses it."""
+    def scenario_serving_config(self, scenario: str) -> Mapping[str, JsonValue]:
+        """The override that ``scenario``'s routes serve with; 503 when the cache cannot read it."""
         try:
-            serving_config = self.cache.serving_config(scenario)
+            return self.cache.serving_config(scenario)
         except StaleServedModelsError as exc:
             raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+
+    def request_payload(
+        self, served: ServedArtifact, payload: Mapping[str, Any], serving_config: Mapping[str, JsonValue]
+    ) -> dict[str, Any]:
+        """The body that the engine of ``served`` receives for the client's ``payload``, with the scenario's
+        ``serving_config``; 400 when its handler refuses it."""
         try:
             return self.handler(served).request_payload(payload, serving_config=serving_config)
         except ValueError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
 
-    async def forward(self, served: ServedArtifact, path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """The answer of the engine of ``served`` to ``payload`` under the row's model name. An engine's 4xx keeps its
-        status and message; a 5xx, an unreachable engine or an answer that is no JSON object is 502, and an engine
-        that does not answer in time 504. ``RuntimeLoadMismatchError`` when the engine refuses the row's model name
-        (421); ``answer`` then retries once."""
+    async def forward(
+        self,
+        served: ServedArtifact,
+        path: str,
+        payload: Mapping[str, Any],
+        *,
+        serving_config: Mapping[str, JsonValue],
+    ) -> dict[str, Any]:
+        """The answer of the engine of ``served`` to ``payload`` under the row's model name. The handler gets
+        ``serving_config``, the override that its ``request_payload`` received, in ``InferenceArtifact``. An engine's
+        4xx keeps its status and message; a 5xx, an unreachable engine or an answer that is no JSON object is 502, and
+        an engine that does not answer in time 504. ``RuntimeLoadMismatchError`` when the engine refuses the row's
+        model name (421); ``answer`` then retries once."""
         handler = self.handler(served)
         try:
             return await asyncio.wait_for(
                 handler.inference(
-                    InferenceArtifact(served.artifact_id, served_model=served.model_name),
+                    InferenceArtifact(
+                        served.artifact_id, served_model=served.model_name, serving_config=serving_config
+                    ),
                     path,
                     handler.address_model(payload, served.model_name),
                 ),
@@ -749,17 +764,21 @@ class InferenceReplica:
         # Each attempt builds its body and handler from its row: a row read again can name another engine.
         attempts = 1 if strict else 2
         for attempt in range(attempts):
-            if strict:
-                try:
-                    sent = self.handler(served).request_payload(payload, serving_config=strict_config)
-                except ValueError as exc:
-                    raise web.HTTPBadRequest(text=str(exc)) from exc
-            else:
-                sent = self.request_payload(parsed.scenario, served, payload)
+            serving_config = strict_config if strict else self.scenario_serving_config(parsed.scenario)
+            sent = self.request_payload(served, payload, serving_config)
             try:
                 if streaming:
-                    return await self.relay_stream(request, path, parsed, sent, served, record=record, traffic=traffic)
-                response = await self.forward(served, path, sent)
+                    return await self.relay_stream(
+                        request,
+                        path,
+                        parsed,
+                        sent,
+                        served,
+                        record=record,
+                        traffic=traffic,
+                        serving_config=serving_config,
+                    )
+                response = await self.forward(served, path, sent, serving_config=serving_config)
             except RuntimeLoadMismatchError as exc:
                 if attempt == attempts - 1:
                     raise web.HTTPServiceUnavailable(text=str(exc), headers={"Retry-After": "1"}) from exc
@@ -795,9 +814,11 @@ class InferenceReplica:
         *,
         record: bool,
         traffic: TrafficChoice | None = None,
+        serving_config: Mapping[str, JsonValue],
     ) -> web.StreamResponse:
         """Stream the engine's answer to the client and, for a recorded call, append its record at the end, once. An
-        SSE stream gets the record's receipt before its terminal event.
+        SSE stream gets the record's receipt before its terminal event. The handler gets ``serving_config``, the
+        override that its ``request_payload`` received, in ``InferenceArtifact``.
 
         The stream is complete when the engine answered with a 2xx status, reported no error or abort, ended an SSE
         stream with a successful terminal event, and delivered a promised capture
@@ -815,7 +836,9 @@ class InferenceReplica:
         try:
             upstream = await asyncio.wait_for(
                 handler.inference_stream(
-                    InferenceArtifact(served.artifact_id, served_model=served.model_name),
+                    InferenceArtifact(
+                        served.artifact_id, served_model=served.model_name, serving_config=serving_config
+                    ),
                     path,
                     handler.address_model(payload, served.model_name),
                 ),

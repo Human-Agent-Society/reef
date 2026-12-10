@@ -43,8 +43,9 @@ Creates a scenario, or returns an existing one.
        service token sets it.
 
    ``model`` : string
-       The model that the scenario serves. Required, except on a Spindle deployment, whose model is the repository
-       of its ``training.options.base``. A scenario's model is set when it is created.
+       The model that the scenario serves. Required when the deployment names no model of its own, such as a
+       provider without a model or a training backend without a configured model; else the deployment's model is
+       the default. A scenario's model is set when it is created.
 
        - On a provider, Reef sends each of the scenario's requests under this name.
        - On engines, the model is a Hugging Face repository or a directory that the engine hosts and the training
@@ -65,9 +66,9 @@ then mounts no recipe.
 
    400
        An unknown key or wrong type, ``model`` with ``artifact_id``, an item that is not an artifact or has no
-       ``source_uri``, an invalid layout, an owner that cannot change, a refused ``recipe``, a ``model`` that the
-       deployment cannot train or serve, or a second scenario of a weight-training deployment that cannot share
-       training.
+       ``source_uri``, an invalid layout, an owner that cannot change, a refused ``recipe``, no ``model`` when the
+       deployment names none, a ``model`` that the deployment cannot train or serve, or a second scenario of a
+       weight-training deployment that cannot share training.
    403
        ``recipe`` without the service token.
    404
@@ -120,8 +121,8 @@ Reads the settings of a scenario.
 
 **Request:** no body.
 
-**Response:** 200 with ``Cache-Control: no-store``: the stored ``training_mode``, ``artifact_evaluation``,
-``activation``, ``serving_config``, ``samples_config`` and
+**Response:** 200 with ``Cache-Control: no-store``: ``scenario``; the stored ``training_mode``,
+``artifact_evaluation``, ``activation``, ``serving_config``, ``samples_config`` and
 ``recipe`` (null when the scenario mounts none); ``model``, the model that the scenario named when it was created
 (null for the deployment's);
 ``effective_activation``, the rule that applies: the stored ``activation``, else the rule of the scenario's

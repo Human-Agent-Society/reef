@@ -1,4 +1,4 @@
-"""The training pool of the generated-task recipe: each use of a train task, the reviews, and the retired tasks.
+"""The training pool of generated tasks: each use of a train task, the reviews, and the retired tasks.
 
 With a ``pool_capacity`` above 0, the stage trains its tasks with a ``TrainingPool``: a train task trains again.
 When its task job ends, the samples class makes the task's next sample, which waits after the samples that

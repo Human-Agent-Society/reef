@@ -1,9 +1,9 @@
 # SPADE
 
 SPADE is self play for task generation: one policy writes Harbor tasks as the Environment Designer and learns in them
-as the Reasoning Agent. The recipe follows [SPADE](https://arxiv.org/abs/2608.19197) (self play in adaptive synthetic
-executable environments); the reference code is [spade-rl/spade](https://github.com/spade-rl/spade). The recipe is
-beta ([issue #422](https://github.com/Human-Agent-Society/reef/issues/422); the pieces are in
+as the Reasoning Agent. The task generator follows [SPADE](https://arxiv.org/abs/2608.19197) (self play in adaptive
+synthetic executable environments); the reference code is [spade-rl/spade](https://github.com/spade-rl/spade). The
+SPADE is beta ([issue #422](https://github.com/Human-Agent-Society/reef/issues/422); the pieces are in
 [#482](https://github.com/Human-Agent-Society/reef/issues/482) and
 [#498](https://github.com/Human-Agent-Society/reef/issues/498)).
 
@@ -26,7 +26,7 @@ reef serve -c recipes/beta/spade/examples/tinker/serve.yaml
 reef scenario mount spade recipes/beta/spade/examples/tinker/recipe.yaml
 ```
 
-The mount creates the scenario with the generated-task recipe of `recipe.yaml`. Round 0 starts when the training
+The mount creates the scenario with the recipe file `recipe.yaml`. Round 0 starts when the training
 pipeline first asks for job data.
 
 Each generation's report is the state document `report/<n>` of the scenario's task store `generated-tasks`. To read
@@ -43,13 +43,13 @@ Designer may read, then `validate`.
 
 ## What it trains
 
-The served model's weights, on tasks that the served model writes. Each round of the generated-task recipe is
+The served model's weights, on tasks that the served model writes. Each round of the generated-task method is
 one SPADE generation:
 
 1. The Designer writes `count` tasks through the
    [generator](../../../docs/reference/configuration.rst#the-generator-section), and Harbor's oracle and nop agents check
    each one.
-2. The recipe trains the policy on the rollouts of the train tasks, with their verifier rewards, and the algorithm
+2. Reef trains the policy on the rollouts of the train tasks, with their verifier rewards, and the algorithm
    that the recipe file names (`recipe.config.job_parameters.objective`).
 3. The generator plays each task with its hint and reports each proposal's regret against the Designer's call. The
    regret is the hint reward minus the plain reward (0 for a refused proposal).
@@ -83,7 +83,8 @@ generator's keys in `recipe.samples.generator.config`:
 - `grounding_path` (none): a text file added to the Designer's prompt.
 - `hint_plays` (2): the rollouts of each task with its hint; 0 turns the hint arm off.
 - `designer_report` (true): report each proposal's regret against the Designer's call.
-- `served_model` (the deployment's): the model that the Designer and the hint plays ask for.
+- `served_model` (the scenario's model): a model that Reef serves for the scenario, which the Designer and the hint
+  plays ask for.
 
 The recipe file also sets:
 
@@ -114,7 +115,7 @@ spade/
   generation.py          the experience section of the prompt, and the records of one generation
   examples/tinker/
     serve.yaml           a Tinker deployment with the generator
-    recipe.yaml          the generated-task recipe, which the scenario mounts
+    recipe.yaml          the recipe file of generated tasks, which the scenario mounts
 ```
 
 The tests are in [`tests/recipes/spade/`](../../../tests/recipes/spade/).

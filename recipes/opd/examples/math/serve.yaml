@@ -1,8 +1,8 @@
 # A Qwen3-8B-Base OpenThoughts3 SFT student with a fresh rank/alpha 128 adapter, distilled from the
 # Qwen3-32B teacher engine on eight GPUs: the TP2 actor on two, four single-GPU rollout engines on
 # four, and the TP2 teacher engine on the other two. Mount model and experiment directories at
-# /work. See README.md. run.sh starts it, and then mounts recipe.yaml, the opd recipe, on the campaign's scenario
-# (reef scenario mount opd-math recipe.yaml).
+# /work. See README.md. run.sh starts it, and then mounts recipe.yaml, the recipe file of the opd algorithm, on the
+# campaign's scenario (reef scenario mount opd-math recipe.yaml).
 reef:
   ready-timeout: 3600
   host: 127.0.0.1

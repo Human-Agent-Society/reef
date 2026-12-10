@@ -332,7 +332,10 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     # Reef server as an environment variable once its service is up.
     environ = {TEACHER_URL_ENV: "http://127.0.0.1:30010"}
     arguments = [*slime_arguments(runtime["settings"]), *native_arguments(parameters.get("options", {}))]
-    algorithm_options = job_algorithm_options(recipe_settings_from_mapping(config).algorithm_options)
+    # A recipe file that names a built-in algorithm gives its options in its job parameters.
+    algorithm_options = parameters.get(
+        "algorithm_options", job_algorithm_options(recipe_settings_from_mapping(config).algorithm_options)
+    )
     options = {**algorithm_options, **teacher_options(runtime["settings"], environ)}
     flags = native_arguments({f"{loss_family}-{name}": value for name, value in options.items()})
     written = any(argument.startswith("--loss-type") for argument in arguments)
@@ -588,7 +591,9 @@ def test_cookbook_training_config_parses_and_validates(config_path: Path) -> Non
         "reef.train.slime_backend.objectives.distill.algorithm.validate_teacher_tokenizer"
     ) as validate_tokenizers:
         spec.validate_backend_args(args)
-    if getattr(args, "distill_teacher_url", ""):
+    # A deployment without a model names no student here: each job's driver checks the tokenizer against the job's
+    # model (test_a_deployment_without_a_model_checks_the_teacher_tokenizer_against_each_job_s_model).
+    if getattr(args, "distill_teacher_url", "") and args.hf_checkpoint:
         validate_tokenizers.assert_called_once_with(args.hf_checkpoint, args.distill_teacher_model_path)
     else:
         validate_tokenizers.assert_not_called()
@@ -677,9 +682,7 @@ def test_critic_steps_per_actor_defaults_to_the_paper_k() -> None:
     args, _ = parser.parse_known_args(_REQUIRED_BASELINE)
 
     assert args.critic_steps_per_actor is None
-    bound = resolve_loss_family("recipes.sao.slime.algorithm:SaoAlgorithm").bind(
-        critic_steps_per_actor=args.critic_steps_per_actor
-    )
+    bound = resolve_loss_family("sao").bind(critic_steps_per_actor=args.critic_steps_per_actor)
     assert bound.schedule.critic_steps_per_actor == 2
 
 

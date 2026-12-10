@@ -1,5 +1,5 @@
-"""The ReasoningBank recipe in the standard form: the class of each service, the example that names only the recipe,
-the samples stage, which makes one sample of each recorded run, and one run through every service."""
+"""The ReasoningBank example's recipe file: the harness recipe with the built-in method reasoning_bank, the samples
+stage that makes one sample of each recorded run, and one run through every service."""
 
 from __future__ import annotations
 
@@ -7,29 +7,24 @@ import json
 from pathlib import Path
 from typing import Any
 
-import pytest
 import yaml
-from tests.support.harness_jobs import PI_SEED, configured_live, configured_objects, rebuilt_recipe
+from tests.support.harness_jobs import configured_live, configured_objects, rebuilt_recipe
 from tests.support.harness_methods import QueueChat, served_runtime
 from tests.support.harness_service import drive_job, harness_dispatcher
 from tests.support.samples_service import make_samples
 
-from recipes.reasoning_bank import ReasoningBank, ReasoningBankRecipe, RunSamples
-from reef.control.recipe import RecipeConfigError
 from reef.control.recipe.config import recipe_config_from_file_layout
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.registry import recipe_class_for
-from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.reports import ScoredRolloutReport
-from reef.core.trajectory.atif import make_trajectory, source_record_id
-from reef.evaluation.harness import NoEvaluationPolicy
-from reef.harness.adapters import get_adapter
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
-from reef.train.harness_backend import Workspace
+from reef.samples.traces import FinishedRunSamples
+from reef.train.harness_backend.methods.reasoning_bank import ReasoningBank
 from reef.train.jobs.traces import TraceJobData
 
 # The recipe file of the example deployment, which the clients' scenario mounts.
@@ -55,82 +50,37 @@ def recorded_call(record: str, task: str | None, *, calls_tool: bool = False, sc
     )
 
 
-def test_the_recipe_names_one_class_for_each_service_and_the_example_names_only_the_recipe() -> None:
-    declared = (
-        ReasoningBankRecipe.report,
-        ReasoningBankRecipe.samples,
-        ReasoningBankRecipe.jobs,
-        ReasoningBankRecipe.algorithm,
-        ReasoningBankRecipe.evaluation,
-    )
-    assert declared == (ScoredRolloutReport, RunSamples, TraceJobData, ReasoningBank, NoEvaluationPolicy)
-    # The example names the recipe class, and no class or key that the recipe class fixes.
+def test_the_example_names_the_method_the_samples_stage_and_the_policy() -> None:
     file = example_file()
-    assert recipe_class_for(file["recipe"]["implementation"]) is ReasoningBankRecipe
+    assert recipe_class_for(file["recipe"]["implementation"]) is HarnessEvolutionRecipe
     evolution = file["recipe"]["config"]["evolution"]
-    assert "module" not in evolution["method"] and "evaluation" not in evolution
-    assert "pipeline" not in file and "jobs" not in file["recipe"]
-    recipe = load_recipe(ReasoningBankRecipe, recipe_config_from_file_layout(file), {})
-    assert isinstance(recipe, ReasoningBankRecipe)
+    assert evolution["method"]["module"] == "reasoning_bank" and evolution["evaluation"] == {"policy": "none"}
+    assert file["pipeline"] == {"samples": {"module": "reef.samples.traces:FinishedRunSamples"}}
+    assert "jobs" not in file["recipe"]
+    recipe = load_recipe(HarnessEvolutionRecipe, recipe_config_from_file_layout(file), {})
     # control and samples: a report with a score, one sample for each recorded run, and one run for each job.
     assert recipe.report_type is ScoredRolloutReport
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
-    assert (type(pipeline.samples), type(pipeline.jobs)) == (RunSamples, TraceJobData)
+    assert (type(pipeline.samples), type(pipeline.jobs)) == (FinishedRunSamples, TraceJobData)
     assert pipeline.jobs.job_samples == 1
-    # training: the recipe's method, with the example's config.
+    # training: the built-in method, with the example's config.
     method = configured_objects(recipe).method
     assert type(method) is ReasoningBank and method.settings.max_items_per_trace == 3
-    # evaluation: every valid tree is kept.
-    assert recipe.evaluation_settings.policy == "none" and recipe.publication_policy() is NoEvaluationPolicy
+    assert method.settings.max_items == 50
+    # evaluation: every valid tree is kept, and no task runs.
+    assert recipe.evaluation_settings.policy == "none" and recipe.publication_policy() is None
+    assert configured_objects(recipe).scorer is None
 
 
-def test_a_deployment_may_name_the_stage_of_reported_runs_and_no_other_method() -> None:
+def test_a_deployment_may_name_the_stage_of_reported_runs_and_the_method_by_its_class() -> None:
     reported = recipe_config_from_file_layout(
         {**example_file(), "pipeline": {"samples": {"module": "reef.samples.reports:ReportSamples"}}}
     )
-    assert load_recipe(ReasoningBankRecipe, reported, {}).stages().samples.plugin_class is ReportSamples
-    # The method keeps its name in the package, so a deployment may still name it.
+    assert load_recipe(HarnessEvolutionRecipe, reported, {}).stages().samples.plugin_class is ReportSamples
+    # The method's class, by its reference, is the same method as its built-in name.
     named = recipe_config_from_file_layout(example_file())
-    named["evolution"]["method"]["module"] = "recipes.reasoning_bank:ReasoningBank"
-    assert type(configured_objects(load_recipe(ReasoningBankRecipe, named, {})).method) is ReasoningBank
-    other = recipe_config_from_file_layout(example_file())
-    other["evolution"]["method"] = "tests.support.harness_jobs:IdleMethod"
-    with pytest.raises(RecipeConfigError, match="ReasoningBankRecipe runs the method ReasoningBank"):
-        load_recipe(ReasoningBankRecipe, other, {})
-
-
-def test_each_call_that_ends_a_run_is_one_sample_and_one_job_as_the_method_reads_a_run(tmp_path: Path) -> None:
-    calls = [
-        recorded_call("i1", "fix the parser", calls_tool=True),
-        recorded_call("i2", "fix the parser"),
-        recorded_call("i3", None),
-        recorded_call("i4", "sum the column"),
-    ]
-    stages = PipelineSettings.from_setting(None, spec=ReasoningBankRecipe.pipeline_spec(), environ={})
-    processor = TrainingPipeline.of(stages, PipelineContext("s"))
-    for call in calls:
-        processor.push(call)
-    # A call that ends with a tool call, and a call without a user prompt, make no sample. Each run is one job.
-    made = []
-    while processor.ready(1):
-        data = processor.build_job_data(1)
-        made.append([source_record_id(sample) for sample in data.samples])
-        processor.acknowledge(data.data_id)
-    assert made == [["i2"], ["i4"]]
-    # The method reads the same calls as runs when a job holds every call, as with InferenceSamples.
-    workspace = Workspace.create(
-        tmp_path / "step",
-        history_dir=tmp_path / "history",
-        step=1,
-        tree=PI_SEED,
-        descriptor=get_adapter("pi"),
-        tasks=(),
-        repeats=0,
-        task_directories=False,
-        samples=[make_trajectory((call,)) for call in calls],
-    )
-    runs = ReasoningBank.from_config({}).runs_of(workspace.traces())
-    assert [trace.record for trace in runs] == ["i2", "i4"]
+    named["evolution"]["method"]["module"] = "reef.train.harness_backend.methods.reasoning_bank:ReasoningBank"
+    assert type(configured_objects(load_recipe(HarnessEvolutionRecipe, named, {})).method) is ReasoningBank
 
 
 def test_one_recorded_run_goes_through_every_service_and_publishes_its_memory_item_as_a_skill(tmp_path: Path) -> None:
@@ -139,7 +89,7 @@ def test_one_recorded_run_goes_through_every_service_and_publishes_its_memory_it
     judge = QueueChat(json.dumps({"reason": "the tests fail", "outcome": "failure"}))
     item = {"title": "Run the tests", "description": "Use when you fix code.", "content": "- Run them."}
     extractor = QueueChat(json.dumps({"items": [item]}))
-    recipe = load_recipe(ReasoningBankRecipe, config, {})
+    recipe = load_recipe(HarnessEvolutionRecipe, config, {})
     recipe, live = rebuilt_recipe(
         recipe,
         configured_live(

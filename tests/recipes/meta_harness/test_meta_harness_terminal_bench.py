@@ -13,12 +13,12 @@ import pytest
 from tests.support.git_lfs import fake_git_lfs
 from tests.support.harness_jobs import objects_of, rebuilt_recipe
 
-from recipes.meta_harness import MetaHarness, MetaHarnessRecipe
-from recipes.meta_harness.evaluation import KeepHigherMean
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.harness import TaskResult
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree import HarnessTree
+from reef.train.harness_backend.methods.meta_harness import MetaHarness
 
 __all__ = ["fake_git_lfs"]
 
@@ -113,7 +113,7 @@ def test_configuration_fills_the_tasks_and_isolates_campaigns(driver, monkeypatc
     full = driver.configuration(tuple(driver.benchmark.MANIFEST["tasks"]), None)
     tasks = full["evolution"]["evaluation"]["tasks"]
     assert len(tasks) == len(set(tasks)) == 89
-    assert full["implementation"] == "recipes.meta_harness.recipe:MetaHarnessRecipe"
+    assert full["implementation"] == "reef.control.recipe.harness:HarnessEvolutionRecipe"
     assert full["evolution"]["evaluation"]["repeats"] == 2
     short = driver.configuration(("task",), 1)
     assert short["evolution"]["evaluation"]["repeats"] == 1
@@ -158,15 +158,14 @@ def campaign(driver, monkeypatch, tmp_path, fake_git_lfs):
     return recipe, live, chat, launches, tmp_path
 
 
-def test_the_example_names_the_recipe_class_which_fixes_the_method_the_mode_and_the_selection(driver, campaign):
+def test_the_example_names_the_built_in_method_the_mode_and_the_selection(driver, campaign):
     recipe, live, _, _, _ = campaign
     config = driver.configuration(("task",), 1)
-    # The file names none of the keys that the recipe class fixes.
-    assert "training_mode" not in config.get("data", {}) and "module" not in config["evolution"]["method"]
-    assert not {"policy", "statistic"} & set(config["evolution"]["evaluation"])
-    assert type(recipe) is MetaHarnessRecipe and recipe.training_mode == "manual"
+    # The file names the method by its built-in name, one job per training request, and compare on the means.
+    assert config["data"]["training_mode"] == "manual" and config["evolution"]["method"]["module"] == "meta_harness"
+    assert type(recipe) is HarnessEvolutionRecipe and recipe.training_mode == "manual"
     assert (recipe.evaluation_settings.policy, recipe.evaluation_settings.statistic) == ("compare", "mean")
-    assert recipe.publication_policy() is KeepHigherMean
+    assert recipe.publication_policy() is None
     method = objects_of(live).method
     assert type(method) is MetaHarness and method.settings.components == ("extension",)
 

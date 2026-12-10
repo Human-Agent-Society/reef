@@ -55,6 +55,7 @@ from reef.train.slime_backend.component import (
     start_slime_runner,
 )
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, TrainResult
+from reef.train.slime_backend.objectives.distill import algorithm as distill_algorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.parameters import SlimeJobParameters
@@ -893,13 +894,14 @@ def test_the_workers_of_a_runner_train_only_their_own_loss_family(tmp_path, stac
 @pytest.mark.unit
 def test_a_jobs_objective_resolves_by_its_reference_and_accepts_the_jobs_schedule(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
-    sao = SLIME_ALGORITHMS["sao"]
-    assert stack.component.job_parameters({"objective": sao, "scheduling": {"epochs": 2}}).objective == sao
+    pg = SLIME_ALGORITHMS["pg"]
+    assert stack.component.job_parameters({"objective": pg}).objective == pg
+    assert stack.component.job_parameters({"objective": "sao", "scheduling": {"epochs": 2}}).objective == "sao"
     with pytest.raises(ValueError, match="'tttd' does not support 2 epochs per job"):
-        stack.component.job_parameters({"objective": SLIME_ALGORITHMS["tttd"], "scheduling": {"epochs": 2}})
-    # A recipe's algorithm is no name that the component knows.
-    with pytest.raises(ValueError, match="unknown Slime objective 'sao'"):
-        stack.component.job_parameters({"objective": "sao"})
+        stack.component.job_parameters({"objective": "tttd", "scheduling": {"epochs": 2}})
+    # A class's loss family name is no name that the component knows: a job names the class by its reference.
+    with pytest.raises(ValueError, match="unknown Slime objective 'pg'"):
+        stack.component.job_parameters({"objective": "pg"})
     with pytest.raises(ValueError, match="unknown Slime objective 'nothing'"):
         stack.component.job_parameters({"objective": "nothing"})
 
@@ -993,10 +995,10 @@ def test_a_jobs_family_brings_its_loss_type_and_options_onto_a_copy_of_the_deplo
         offload_train=False,
         custom_critic_args_hook_path=None,
     )
-    tttd_family = resolve_loss_family(SLIME_ALGORITHMS["tttd"])
+    tttd_family = resolve_loss_family("tttd")
     tttd, _ = startup.loss_family_arguments(deployment, tttd_family, ["--lr=1e-06"])
     assert (tttd.loss_family, tttd.loss_type) == ("tttd", "custom_loss")
-    assert tttd.loss_family_ref == "recipes.tttd.slime.algorithm:TttdAlgorithm"
+    assert tttd.loss_family_ref == "reef.train.slime_backend.objectives.tttd.algorithm:TttdAlgorithm"
     # The family's checks run on its arguments: TTTD needs a positive --kl-coef.
     with pytest.raises(RuntimeError, match="positive finite --kl-coef"):
         startup.loss_family_arguments(
@@ -1856,6 +1858,58 @@ def test_a_job_with_a_teacher_option_is_refused_when_the_deployment_has_a_teache
 
 
 @pytest.mark.unit
+def test_a_deployment_without_a_model_checks_the_teacher_tokenizer_against_each_job_s_model(
+    monkeypatch, tmp_path, build_calls
+) -> None:
+    opd = resolve_loss_family(SLIME_ALGORITHMS["opd"])
+    args = build_calls["args"]
+    vars(args).update(
+        loss_type=opd.loss_type, use_critic=False, rollout_temperature=1.0, calculate_per_token_loss=False
+    )
+
+    def parse(arguments):
+        # Slime's parse keeps the last --hf-checkpoint, and none for a deployment that names no model.
+        models = [argument.split("=", 1)[1] for argument in arguments if argument.startswith("--hf-checkpoint=")]
+        args.hf_checkpoint = models[-1] if models else None
+        return args
+
+    checked: list[str] = []
+
+    def check_tokenizer(student_path: str, teacher_path: str) -> None:
+        checked.append(student_path)
+        if student_path != str(tmp_path / "student"):
+            raise ValueError("a distillation teacher engine must use the student's token-to-ID vocabulary")
+
+    monkeypatch.setattr(startup, "parse_slime_args", parse)
+    monkeypatch.setattr(distill_algorithm, "validate_teacher_tokenizer", check_tokenizer)
+    teacher = {"teacher-url": "http://teacher:30001", "teacher-model-path": "/models/teacher", "teacher-timeout": 60.0}
+    component = slime_component.SlimeTrainingComponent(settings(teacher_options=teacher))
+    try:
+        job = TrainingJob(
+            "job-0",
+            "slime",
+            component.base_start,
+            job_data_ref(batch_for(0)),
+            {"objective": SLIME_ALGORITHMS["opd"]},
+            scenario="s",
+        )
+        # The check has no model: it leaves the tokenizer to each job's driver.
+        component.check_job(job)
+        assert checked == []
+        # Each job's driver parses with its scenario's model, and refuses a teacher of another vocabulary.
+        parameters = SlimeJobParameters.from_parameters(job.parameters)
+        root = slime_component.scenario_save_root(component.root, job.scenario)
+        slime_component.job_slime_arguments(component.save_root_settings(root, tmp_path / "student"), opd, parameters)
+        with pytest.raises(ValueError, match="token-to-ID vocabulary"):
+            slime_component.job_slime_arguments(
+                component.save_root_settings(root, tmp_path / "other"), opd, parameters
+            )
+        assert checked == [str(tmp_path / "student"), str(tmp_path / "other")]
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
@@ -1952,10 +2006,10 @@ def test_the_component_stamps_a_dotted_family_reference_for_the_workers() -> Non
     startup.stamp_loss_family_reference(builtin, "sft")
     assert builtin.loss_family_ref == "reef.train.slime_backend.objectives.sft:SftAlgorithm"
 
-    # A cookbook family's name gets no reference: the driver stamps the reference of the job's algorithm class.
-    unreferenced = SimpleNamespace(loss_family="sao")
-    startup.stamp_loss_family_reference(unreferenced, "sao")
-    assert vars(unreferenced) == {"loss_family": "sao"}
+    # Another name gets no reference: the driver stamps the reference of the job's algorithm class.
+    unreferenced = SimpleNamespace(loss_family="toy")
+    startup.stamp_loss_family_reference(unreferenced, "toy")
+    assert vars(unreferenced) == {"loss_family": "toy"}
 
 
 @pytest.mark.unit
@@ -2099,6 +2153,38 @@ def test_the_next_driver_loads_the_optimizer_state_only_when_its_checkpoint_hold
         assert runner.args.no_load_optim is not saves_optimizer
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("rollout_id", [0, 2])
+def test_a_job_that_continues_a_saved_rollout_trains_on_the_rollout_its_driver_loaded(
+    build_calls, tmp_path, rollout_id
+) -> None:
+    # The driver of a job in a scenario's save root gets a --load that holds no checkpoint, so Slime's parse sees a
+    # first start, as for the scenario's first job.
+    vars(build_calls["args"]).update(start_rollout_id=0, finetune=True, no_load_rng=True, ckpt_step=None)
+    actor = FakeTrainGroup(str(tmp_path / "hf" / "{rollout_id}"), megatron_root=tmp_path / "megatron")
+    storage = checkpoint_storage(tmp_path)
+    for saved in (0, 2):
+        with storage.admit(rollout_id=saved):
+            actor.save_model(saved)
+            storage.complete(f"job-{saved}", saved, reward=None)
+    job, directory = first_job(tmp_path, rollout_id)
+    runner = start_slime_runner(settings(), job, directory)
+    runner.close()
+    # The workers resume the rollout, with its optimizer state, and the runner holds that rollout.
+    args = runner.args
+    assert (args.ckpt_step, args.start_rollout_id, args.finetune, args.no_load_rng, args.no_load_optim) == (
+        rollout_id,
+        rollout_id + 1,
+        False,
+        False,
+        False,
+    )
+    assert runner.loaded_rollout_id == rollout_id
+    runner.check_start(job, SlimeJobParameters.from_parameters(job.parameters))
+    # The job saves after the latest rollout, so it overwrites none.
+    assert runner.next_rollout_id == 3
+
+
 # -- The loss family's checks of the workers' arguments, which the component runs before the workers start
 
 
@@ -2124,7 +2210,7 @@ def test_reef_and_slime_objectives_must_match(loss_family, loss_type, use_rollou
 
 @pytest.mark.unit
 def test_the_tttd_custom_objective_is_accepted() -> None:
-    resolve_loss_family(SLIME_ALGORITHMS["tttd"]).validate_backend_args(
+    resolve_loss_family("tttd").validate_backend_args(
         SimpleNamespace(
             loss_type="custom_loss", use_rollout_logprobs=False, compute_advantages_and_returns=True, kl_coef=0.1
         ),
@@ -2135,8 +2221,8 @@ def sao_backend_args(**overrides) -> SimpleNamespace:
     values = {
         "loss_type": "policy_loss",
         "use_rollout_logprobs": False,
-        "custom_advantage_function_path": "recipes.sao.slime.worker.sao_advantages",
-        "custom_pg_loss_function_path": "recipes.sao.slime.worker.sao_loss",
+        "custom_advantage_function_path": "reef.train.slime_backend.objectives.sao.worker.sao_advantages",
+        "custom_pg_loss_function_path": "reef.train.slime_backend.objectives.sao.worker.sao_loss",
         "use_critic": True,
         "eps_clip": 0.3,
         "eps_clip_high": 5.0,
@@ -2173,7 +2259,7 @@ def test_sao_options_are_stripped_from_slimes_arguments_and_projected_onto_args(
     # The --sao-* family is owned by the sao plugin: the component strips the
     # flags before Slime's parser sees them and projects the values back onto
     # args so the Megatron-side advantage function can observe them.
-    from recipes.sao.slime.algorithm import SaoSettings
+    from reef.train.slime_backend.objectives.sao.algorithm import SaoSettings
 
     spec = resolve_loss_family(SLIME_ALGORITHMS["sao"])
     settings_value, remaining = spec.parse_specific_options(

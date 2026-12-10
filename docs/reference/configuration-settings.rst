@@ -628,7 +628,7 @@ The generator process, which writes, checks and runs Harbor tasks.
        The token for designer-url.
 
    ``generator.designer-model`` : string : unset
-       The served model the designer asks for; the deployment's by default.
+       The model the designer asks for; by default the model that the proposal names, else the scenario's.
 
    ``generator.designer-timeout-s`` : number : 1800
        Seconds one designer call may take; inference.timeout-s must allow it too.
@@ -798,6 +798,25 @@ Recipe selection, artifact activation and pipeline stages.
    ``recipe.jobs.evaluation-split`` : boolean : false
        Whether each job names the task paths of the scenario's eval split, which a harness step evaluates on. A harness recipe sets it from evolution.evaluation.imported_tasks.
 
+**recipe.jobs.** The jobs class ``SiblingDemonstrationJobData`` of a sampling grid.
+
+.. container:: config
+
+   ``recipe.jobs.success-reward-threshold`` : number : 0.5
+       An attempt at or above this score is correct.
+
+   ``recipe.jobs.allow-own-success-as-demonstration`` : boolean : false
+       Let a correct attempt read its own response.
+
+   ``recipe.jobs.remove-thinking-from-demonstration`` : boolean : true
+       Strip <think> blocks from the demonstration.
+
+   ``recipe.jobs.include-environment-feedback`` : boolean : false
+       Add the report's teacher_context to the teacher's prompt.
+
+   ``recipe.jobs.environment-feedback-only-without-solution`` : boolean : true
+       Use the feedback only when no correct sibling exists.
+
 **recipe.samples.** The samples class ``TrajectorySamples``.
 
 .. container:: config
@@ -820,6 +839,38 @@ Recipe selection, artifact activation and pipeline stages.
 
    ``recipe.samples.max-teacher-tokens`` : integer : 0
        The longest teacher sequence the trainer scores; a longer sample does not train. 0 is no limit.
+
+**recipe.samples.** The samples class ``DemonstrationSamples``, with the keys of ``DistillSamples``.
+
+.. container:: config
+
+   ``recipe.samples.context-template`` : string : "This is an example for a response to the question:\n{context}\n\nNow answer with a response of your own, including the thinking process."
+       The text added to the final user message; {context} marks the demonstration.
+
+**recipe.samples.** The samples class ``GridSamples``.
+
+.. container:: config
+
+   ``recipe.samples.accept-multi-turn-policy-samples`` : boolean : false
+       Train a report's trajectory of several model calls as one multi-turn sample; otherwise the report trains only the last call of its trajectory.
+
+   ``recipe.samples.realign-threshold`` : integer : 1024
+       Tokens a multi-turn sample may realign where a later prompt rewrote an earlier response.
+
+   ``recipe.samples.scaffold-tolerance`` : integer : 0
+       Tokens at the end of a prompt that the next prompt's history may drop, such as a thinking template's scaffold; the sample keeps them, and the response after them trains.
+
+   ``recipe.samples.groups-per-step`` : integer : 32
+       The questions in one sampling grid.
+
+   ``recipe.samples.rollouts-per-group`` : integer : 8
+       The attempts at each question; at least 2.
+
+   ``recipe.samples.max-teacher-prompt-tokens`` : integer : 10240
+       The rendered teacher prompt is cut to this many tokens.
+
+   ``recipe.samples.max-teacher-tokens`` : integer : 18432
+       The longest teacher sequence the trainer scores; a longer sample does not train.
 
 **recipe.samples.** The samples class ``SFTSamples``.
 
@@ -914,7 +965,7 @@ The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:Harnes
 .. container:: config
 
    ``recipe.config.evolution.method`` : plugin : unset
-       The HarnessAlgorithm that evolves the tree, a package.module:ClassName with its config. Required: a harness recipe without one refuses to load.
+       The HarnessAlgorithm that evolves the tree, with its config: a built-in method's name (ace, gepa, meta_harness, reasoning_bank or reefine) or a package.module:ClassName. Required: a harness recipe without one refuses to load.
 
    ``recipe.config.evolution.seed`` : string : unset
        The directory of the first tree, relative to Reef's working directory; none starts empty. Loading refuses a tree that fails the adapter's validation, a symbolic link, and a file that is not UTF-8 text.
@@ -986,7 +1037,7 @@ The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:Harnes
    ``recipe.config.evolution.evaluation.max-collected-per-client`` : integer : 5
        The most prompts collection adds per tagged client (the x-reef-tag-client tag, else the session tag); 0 sets no per-client limit. Untagged traffic has no per-client limit.
 
-**recipe.config.evolution.method.config.** With ``method.module: reef.train.harness_backend.agent:AgentMethod``.
+**recipe.config.evolution.method.config.** With ``method.module: reef.train.harness_backend.agent.method:AgentMethod``.
 
 .. container:: config
 
@@ -995,3 +1046,97 @@ The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:Harnes
 
    ``recipe.config.evolution.method.config.model`` : string : served
        The model the agent runs on: served, or an harness.models name.
+
+**recipe.config.evolution.method.config.** With the built-in ``method.module: ace``.
+
+.. container:: config
+
+   ``recipe.config.evolution.method.config.model`` : string : served
+       The model binding of the Reflector and the Curator.
+
+   ``recipe.config.evolution.method.config.sections`` : list : ["Strategies and insights", "Code and commands", "Common mistakes to avoid", "Others"]
+       The playbook's sections; each new bullet goes in one.
+
+   ``recipe.config.evolution.method.config.max-bullets`` : integer : 100
+       The most bullets that the playbook keeps.
+
+   ``recipe.config.evolution.method.config.prune-margin`` : integer : 2
+       Remove a bullet when its harmful count exceeds its helpful count by this many or more.
+
+   ``recipe.config.evolution.method.config.max-traces-per-step`` : integer : 0
+       The most runs (traces with a score or a reply) that one job reads. 0 sets no limit.
+
+**recipe.config.evolution.method.config.** With the built-in ``method.module: gepa``.
+
+.. container:: config
+
+   ``recipe.config.evolution.method.config.minibatch-size`` : integer : 3
+       The examples a parent and its child are compared on.
+
+   ``recipe.config.evolution.method.config.seed`` : integer : 0
+       The seed of the random generator that draws parents and minibatches.
+
+   ``recipe.config.evolution.method.config.skip-perfect-score`` : boolean : true
+       Skip an iteration whose parent scored perfect_score on every example.
+
+   ``recipe.config.evolution.method.config.perfect-score`` : number : 1
+       The score that counts as perfect.
+
+   ``recipe.config.evolution.method.config.max-metric-calls`` : integer : unset
+       The metric-call budget. None sets no budget.
+
+   ``recipe.config.evolution.method.config.components`` : list : ["rules", "skill"]
+       The parts of the tree GEPA may rewrite.
+
+   ``recipe.config.evolution.method.config.trainset-size`` : integer : unset
+       Plan each iteration over a training set of this size, in GEPA's order.
+
+   ``recipe.config.evolution.method.config.reflection-model`` : string : reflection
+       The model that reflects. The served model reflects when none has this name.
+
+   ``recipe.config.evolution.method.config.feedback`` : plugin : unset
+       The Feedback that explains each example to the reflection model. None restates the score.
+
+**recipe.config.evolution.method.config.** With the built-in ``method.module: meta_harness``.
+
+.. container:: config
+
+   ``recipe.config.evolution.method.config.mode`` : string : full_history
+       full_history branches from any candidate; incumbent_only from the served one.
+
+   ``recipe.config.evolution.method.config.model`` : string : proposer
+       The harness.models binding that proposes; never the served model.
+
+   ``recipe.config.evolution.method.config.components`` : list : []
+       The parts of the tree a proposal may change; none means every part.
+
+   ``recipe.config.evolution.method.config.max-files`` : integer : 32
+       The most files of one proposed tree.
+
+   ``recipe.config.evolution.method.config.max-runs`` : integer : 16
+       The most evaluation runs whose records one prompt shows.
+
+   ``recipe.config.evolution.method.config.run-chars`` : integer : 4000
+       The most characters one prompt shows of one run's records.
+
+**recipe.config.evolution.method.config.** With the built-in ``method.module: reasoning_bank``.
+
+.. container:: config
+
+   ``recipe.config.evolution.method.config.judge-model`` : string : served
+       The model that labels a run without a score.
+
+   ``recipe.config.evolution.method.config.extract-model`` : string : served
+       The model that writes the memory items of a run.
+
+   ``recipe.config.evolution.method.config.success-score`` : number : 1
+       A run scored at least this is a success, and a run with a lower score is a failure.
+
+   ``recipe.config.evolution.method.config.max-items-per-trace`` : integer : 3
+       The most memory items that one run adds.
+
+   ``recipe.config.evolution.method.config.max-items`` : integer : 50
+       The most items the bank keeps; the oldest go first. 0 sets no limit.
+
+   ``recipe.config.evolution.method.config.max-traces-per-step`` : integer : 0
+       The most runs that one job learns from, in trace order. 0 sets no limit.

@@ -328,6 +328,21 @@ class TaskStorage(ABC):
         """
 
 
+class ComponentTaskStorage(TaskStorage):
+    """Opens the task stores of one component under ``<component>/<name>``, so components never share a store.
+
+    The scenario's imported tasks are not a task store: every component reads them from the scenario's sample
+    store.
+    """
+
+    def __init__(self, storage: TaskStorage, component: str) -> None:
+        self.storage = storage
+        self.component = component
+
+    def open(self, name: str) -> TaskStore:
+        return self.storage.open(f"{self.component}/{name}")
+
+
 class TaskFileStore(Plugin, ABC):
     """Keeps the directory of each saved candidate, published task and imported task, addressed by the digest of its files.
 
@@ -367,6 +382,16 @@ class TaskFileStore(Plugin, ABC):
         must not change it. Raises ``TaskStoreError`` if the store does not
         hold the digest.
         """
+
+    def stored_path(self, scenario: str, digest: str) -> Path:
+        """Return a local task directory with the files of ``digest`` as ``write`` saved them.
+
+        A store whose ``path`` gives a view of the files for trials overrides this method. Such a view can rewrite
+        files, or wait until a build makes something that the trials need. A template build reads this directory,
+        because the build makes that thing itself. The default is ``path``. Raises ``TaskStoreError`` if the store
+        does not hold the digest.
+        """
+        return self.path(scenario, digest)
 
     def hold(self, path: Path) -> AbstractContextManager[None]:
         """Keep ``path``, a directory that ``path`` returned, on disk until the block ends.
@@ -719,6 +744,7 @@ __all__ = [
     "MAX_TASK_FILES",
     "MAX_TASK_FILE_BYTES",
     "TASK_LIMIT_CODES",
+    "ComponentTaskStorage",
     "FilesDigest",
     "GenerationState",
     "LocalTaskFileStore",

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import os
 import stat
@@ -18,6 +19,7 @@ from aiohttp.test_utils import TestServer
 
 from reef.execution.sandbox.agentenv.build import AgentEnvTemplates
 from reef.execution.sandbox.agentenv.compose import (
+    COMPOSE_VARIABLES_VARIABLE,
     GUEST_BASH_COMMAND,
     ComposeSandbox,
     ComposeStartError,
@@ -50,25 +52,24 @@ networks:
   agent_network: null
 """
 
-#: A fake ``aenv``: it records its arguments, its standard input, its compose resource environment and the credentials
-#: that it reads, then acts as FAKE_AENV_MODE says.
+#: A fake ``aenv``: it records its arguments, its standard input and the credentials that it reads, then acts as
+#: FAKE_AENV_MODE says. Like the real one, it interpolates only the values of ``--env``.
 FAKE_AENV = """#!/bin/sh
 printf '%s\\n' "$@" > "$FAKE_AENV_LOG.args"
 cat > "$FAKE_AENV_LOG.input"
-printf 'CPUS=%s\\nMEMORY=%s\\n' "${CPUS-<unset>}" "${MEMORY-<unset>}" > "$FAKE_AENV_LOG.env"
 cp "$XDG_CONFIG_HOME/aenv/credentials" "$FAKE_AENV_LOG.credentials"
 echo 'Starting Compose sandbox; waiting for services to become ready...' >&2
 case "$FAKE_AENV_MODE" in
   ok) echo sandbox-1 ;;
   resources)
-    if [ -z "$CPUS" ]; then
+    case " $* " in *" CPUS="?*) ;; *)
       echo 'Error: invalid Compose project: strconv.ParseFloat: parsing "": invalid syntax' >&2
-      exit 1
-    fi
-    if [ -z "$MEMORY" ]; then
+      exit 1 ;;
+    esac
+    case " $* " in *" MEMORY="?*) ;; *)
       echo "Error: invalid Compose project: invalid size: ''" >&2
-      exit 1
-    fi
+      exit 1 ;;
+    esac
     echo sandbox-1 ;;
   missing)
     echo "Error: HTTP 400: resolve attached drive 'compose_0' image 'aenv/t:latest': image tag 't:latest' was not found" >&2
@@ -86,6 +87,12 @@ esac
 """
 
 TEMPLATES = AgentEnvTemplates("https://api.agentenv.example", "key")
+
+
+def interpolated(fake_aenv: Path) -> list[str]:
+    """The ``--env`` values of the last ``aenv`` command."""
+    arguments = Path(f"{fake_aenv}.args").read_text().splitlines()
+    return [value for flag, value in itertools.pairwise(arguments) if flag == "--env"]
 
 
 @pytest.fixture
@@ -177,7 +184,7 @@ def test_a_start_gives_aenv_the_project_and_the_deployment_and_returns_the_sandb
     arguments = Path(f"{fake_aenv}.args").read_text().splitlines()
     assert arguments == [
         *("compose", "up", "--file", "-", "--timeout", "7200", "--startup-timeout", "600"),
-        *("--cpu", "2", "--memory", "4096"),
+        *("--cpu", "2", "--memory", "4096", "--env", "CPUS=2", "--env", "MEMORY=4096M"),
     ]
     assert json.loads(Path(f"{fake_aenv}.input").read_text()) == project
     credentials = tomllib.loads(Path(f"{fake_aenv}.credentials").read_text())
@@ -220,7 +227,7 @@ def test_a_compose_project_referencing_cpus_and_memory_receives_environment_valu
     monkeypatch.setenv("MEMORY", "16G")
     explicit = ComposeSandbox(bare_project, cpu_count=2, memory_mb=4096, lifetime_seconds=60, startup_seconds=60)
     assert asyncio.run(explicit.start(TEMPLATES)) == "sandbox-1"
-    assert Path(f"{fake_aenv}.env").read_text().splitlines() == ["CPUS=2", "MEMORY=4096M"]
+    assert interpolated(fake_aenv) == ["CPUS=2", "MEMORY=4096M"]
     assert json.loads(Path(f"{fake_aenv}.input").read_text())["services"]["main"]["deploy"] == {
         "resources": {"limits": {"cpus": "${CPUS}", "memory": "${MEMORY}"}}
     }
@@ -228,14 +235,14 @@ def test_a_compose_project_referencing_cpus_and_memory_receives_environment_valu
     # When the task sets no resources, non-empty operator host values are preserved.
     from_host = ComposeSandbox(bare_project, cpu_count=None, memory_mb=None, lifetime_seconds=60, startup_seconds=60)
     assert asyncio.run(from_host.start(TEMPLATES)) == "sandbox-1"
-    assert Path(f"{fake_aenv}.env").read_text().splitlines() == ["CPUS=8", "MEMORY=16G"]
+    assert interpolated(fake_aenv) == ["CPUS=8", "MEMORY=16G"]
 
     # When both task and host omit (or leave empty) the values, bare ${CPUS}/${MEMORY} receive safe defaults.
     monkeypatch.setenv("CPUS", "")
     monkeypatch.setenv("MEMORY", "")
     defaults = ComposeSandbox(bare_project, cpu_count=None, memory_mb=None, lifetime_seconds=60, startup_seconds=60)
     assert asyncio.run(defaults.start(TEMPLATES)) == "sandbox-1"
-    assert Path(f"{fake_aenv}.env").read_text().splitlines() == ["CPUS=1", "MEMORY=2048M"]
+    assert interpolated(fake_aenv) == ["CPUS=1", "MEMORY=2048M"]
     assert "--cpu" not in Path(f"{fake_aenv}.args").read_text()
     assert "--memory" not in Path(f"{fake_aenv}.args").read_text()
 
@@ -248,7 +255,29 @@ def test_a_compose_project_referencing_cpus_and_memory_receives_environment_valu
         defaulted_project, cpu_count=None, memory_mb=None, lifetime_seconds=60, startup_seconds=60
     )
     assert asyncio.run(file_defaults.start(TEMPLATES)) == "sandbox-1"
-    assert Path(f"{fake_aenv}.env").read_text().splitlines() == ["CPUS=<unset>", "MEMORY=<unset>"]
+    assert interpolated(fake_aenv) == []
+
+
+@pytest.mark.unit
+def test_a_compose_project_receives_only_the_host_variables_that_the_deployment_lists(
+    fake_aenv: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    compose = "services:\n  main: {}\n  helper:\n    image: x\n    environment:\n      KEY: '${HELPER_KEY}'\n"
+    sandbox = ComposeSandbox(
+        compose_project(compose, "aenv/task:latest", {}), None, None, lifetime_seconds=60, startup_seconds=60
+    )
+    monkeypatch.setenv("FAKE_AENV_MODE", "ok")
+    monkeypatch.setenv("HELPER_KEY", "sk-1")
+    monkeypatch.setenv("CELL_SECRET", "s")
+    monkeypatch.setenv("EMPTY", "")
+
+    monkeypatch.delenv(COMPOSE_VARIABLES_VARIABLE, raising=False)
+    assert asyncio.run(sandbox.start(TEMPLATES)) == "sandbox-1"
+    assert interpolated(fake_aenv) == []
+
+    monkeypatch.setenv(COMPOSE_VARIABLES_VARIABLE, " HELPER_KEY, EMPTY,,UNSET ")
+    assert asyncio.run(sandbox.start(TEMPLATES)) == "sandbox-1"
+    assert interpolated(fake_aenv) == ["HELPER_KEY=sk-1"]
 
 
 @pytest.mark.unit

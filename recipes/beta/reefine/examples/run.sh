@@ -20,7 +20,8 @@ export REEF_UPSTREAM_URL="${REEF_UPSTREAM_URL:-http://127.0.0.1:11434}"
 export REEFINE_MODEL="${REEFINE_MODEL:-gemma4:26b}"
 export REEF_UPSTREAM_API_KEY="${REEF_UPSTREAM_API_KEY:-dummy}"
 export REEF_TOKEN="${REEF_TOKEN:-reef-local}"
-# A local 26B model answers a request in minutes; the method package's default budget is two.
+# A local 26B model answers a request in minutes; the method package's defaults are 600 s for a request and
+# 120 s for its review.
 export REEF_REEFINE_CALL_TIMEOUT_S="${REEF_REEFINE_CALL_TIMEOUT_S:-900}"
 # A thinking model spends the reply budget on its reasoning first: 4096 tokens came back empty, which is why the
 # method package's defaults are 65536 for a request and 16384 for its review now; pinned here so a run does not

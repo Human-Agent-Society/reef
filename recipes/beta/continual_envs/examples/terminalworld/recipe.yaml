@@ -1,6 +1,6 @@
-# The generated-task recipe of serve.yaml beside this file, with the traffic task generator. Once Reef serves, mount
-# it on the scenario of the traffic (REEF_PLATFORM_URL, REEF_GENERATION_SPEC and REEF_GENERATION_GENERATOR come from
-# the shell):
+# The recipe file of serve.yaml beside this file: generated tasks, with the traffic task generator. Once Reef serves,
+# mount it on the scenario of the traffic (REEF_PLATFORM_URL, REEF_GENERATION_SPEC and REEF_GENERATION_GENERATOR come
+# from the shell):
 #   reef scenario mount traffic recipes/beta/continual_envs/examples/terminalworld/recipe.yaml
 # The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
 # training host.

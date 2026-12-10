@@ -2,14 +2,15 @@
 
 A recipe names its algorithm in ``WeightTrainingRecipe.algorithm``: a built-in name, or one class for each backend.
 Each job's ``objective`` parameter is the name, or the ``package.module:Name`` reference of the class for the
-deployment's backend (``job_objective``). The backend resolves the objective to one algorithm instance
+deployment's backend (``job_objective``). A name must be a built-in name of the backend (``check_objective_name``);
+control checks it when it mounts a recipe. The backend resolves the objective to one algorithm instance
 (``resolve_algorithm``): through its built-in names first, then as a reference that its environment imports
 (``reef.train.slime_backend.objectives``, ``reef.train.tinker_backend.objectives``). This module imports no backend.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, TypeVar
 
@@ -69,7 +70,7 @@ class WeightAlgorithm:
     #: The rows that one optimizer step keeps together: ``"sample"`` or ``"comparison_set"``.
     rollout_unit: Literal["sample", "comparison_set"] = "sample"
     #: How many artifacts the data of a job may lag behind the served one: a non-negative int, or None for data of
-    #: any age. 0 trains only the data of the served artifact: an on-policy loss. The samples service marks the
+    #: any age. 0 trains only the data of the served artifact: an on-policy loss. Control marks the
     #: samples past the bound stale (``reef.samples.staleness.lags_behind``), and no job trains them. A recipe file
     #: sets another bound as ``recipe.algorithm.max-artifact-lag``.
     max_artifact_lag: ClassVar[int | None] = 0
@@ -185,6 +186,22 @@ def job_objective(algorithm: AlgorithmDeclaration, algorithm_backend: str | None
     return class_reference(declared)
 
 
+def check_objective_name(objective: str, builtin_names: Collection[str], backend: str) -> None:
+    """Raise ``ValueError`` when a job's ``objective`` is a name that is not in ``builtin_names``.
+
+    ``objective`` is a name when it holds no ``:``; else it is a ``package.module:Name`` reference, which the check
+    accepts without an import: the backend imports it when it resolves the objective (``resolve_algorithm``).
+    ``builtin_names`` are the backend's built-in names (``TrainingBackendFacts.builtin_algorithms``), and
+    ``backend`` names the backend in the message, which lists those names.
+    """
+    if ":" in objective or objective in builtin_names:
+        return
+    names = f"the built-in ones are {', '.join(sorted(builtin_names))}" if builtin_names else "it has no built-in one"
+    raise ValueError(
+        f"unknown {backend} objective {objective!r}: {names}; or name a 'package.module:WeightAlgorithm' class"
+    )
+
+
 #: A subclass of ``WeightAlgorithm``: the base class of one backend's algorithms.
 AlgorithmT = TypeVar("AlgorithmT", bound=WeightAlgorithm)
 
@@ -195,20 +212,14 @@ def resolve_algorithm(objective: str, builtins: Mapping[str, str], base: type[Al
     ``objective`` is a name of ``builtins`` (the backend's built-in names, as references), else itself a
     ``package.module:Name`` reference, such as the class of a recipe's algorithm (``job_objective``). The class is
     imported (``reef.core.plugins.import_plugin_class``) and built without arguments, at each call.
-    ``ValueError``: the name is unknown; the algorithm declares no name (and so no ``loss_family``), or a
-    ``supports_multiple_epochs`` that is not a bool; or a name of ``builtins`` gives a class of another name.
-    ``PluginConfigError``, a ``ValueError``: a reference is malformed, its module does not import, or it names no
-    concrete subclass of ``base``.
+    ``ValueError``: the name is unknown (``check_objective_name``); the algorithm declares no name (and so no
+    ``loss_family``), or a ``supports_multiple_epochs`` that is not a bool; or a name of ``builtins`` gives a class of
+    another name. ``PluginConfigError``, a ``ValueError``: a reference is malformed, its module does not import, or it
+    names no concrete subclass of ``base``.
     """
     backend = base.backend.capitalize()
-    reference = builtins.get(objective)
-    if reference is None:
-        if ":" not in objective:
-            raise ValueError(
-                f"unknown {backend} objective {objective!r}: the built-in ones are {', '.join(sorted(builtins))}; "
-                "or name a 'package.module:WeightAlgorithm' class"
-            )
-        reference = objective
+    check_objective_name(objective, builtins, backend)
+    reference = builtins.get(objective, objective)
     algorithm = import_plugin_class(reference, base, setting=f"{backend} objective")()
     name = algorithm.objective_name()
     if not isinstance(name, str) or not name.strip():

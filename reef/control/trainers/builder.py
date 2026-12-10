@@ -21,8 +21,11 @@ from reef.core.components import RECORDS_COMPONENT
 from reef.core.job_data import SampleKind
 from reef.core.reports import Report
 from reef.observability import ExperimentLogger
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
+from reef.samples.service import QueuedGenerations, QueuedSampleRequests
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import TaskStorage, TaskStore
+from reef.storage.data.tasks import ComponentTaskStorage, TaskStorage
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleStore, TrainerSamples
 from reef.train.backend import CommittedArtifacts, ComponentArtifacts
@@ -41,7 +44,9 @@ class TrainerSpec:
 
     Live objects from their holder: ``job_component`` runs the trainer's jobs; None is a trainer that only reads
     records. ``data_store`` keeps the data directory of each job; None keeps them in a temporary directory
-    (``JobLoop``).
+    (``JobLoop``). ``sample_queue`` is the queue to which the trainer's stage sends its record sets, whose samples
+    the samples service makes (``QueuedSampleRequests``); None makes them in this process. ``samples_in_process`` is
+    whether the process also runs the samples service (``send_samples``).
 
     Purpose: the scenario factory reads one from a recipe (``reef.control.scenario.factory.read_trainer_specs``), and
     ``build_trainer`` builds the trainer.
@@ -55,6 +60,8 @@ class TrainerSpec:
     component: str | None = None
     job_component: TrainingComponent | None = None
     data_store: DataStore | None = None
+    sample_queue: WorkQueue | None = None
+    samples_in_process: bool = False
 
     def __post_init__(self) -> None:
         if self.training_mode not in ("auto", "manual"):
@@ -75,21 +82,6 @@ class ComponentTrainerSpecs:
 
     specs: Mapping[str, TrainerSpec]
     report_type: type[Report] | None = None
-
-
-class ComponentTaskStorage(TaskStorage):
-    """Opens the task stores of one component under ``<component>/<name>``, so components never share a store.
-
-    The scenario's imported tasks are not a task store: every component reads them from the scenario's sample
-    store.
-    """
-
-    def __init__(self, storage: TaskStorage, component: str) -> None:
-        self.storage = storage
-        self.component = component
-
-    def open(self, name: str) -> TaskStore:
-        return self.storage.open(f"{self.component}/{name}")
 
 
 def build_trainer(
@@ -178,6 +170,8 @@ def build_trainers(
     - One ``TrainerSpec`` gives one trainer. It is bound to the scenario's only component, or to ``records`` when
       the scenario serves none, and it reads the samples as the trainer ``""``.
 
+    A spec with a ``sample_queue`` has its trainer's stage send its record sets there (``send_samples``).
+
     ``components`` is what the scenario serves. ``algorithm_states`` holds each trainer's recovered state under its
     component name; a trainer with none is new. ``records`` is the scenario's records, ``task_storage`` opens the
     generated task stores of its session, and ``samples`` is the samples that it trains on. ``artifacts`` reads the
@@ -207,6 +201,7 @@ def build_trainers(
             )
             # Ingress admits what any component accepts; each trainer then releases the reports shaped for another.
             trainer.admit_reports_of(specs.report_type)
+            send_samples(spec, trainer, scenario, component, component)
             trainers.append(ComponentTrainer(component, trainer))
         return tuple(trainers)
     component = trainer_component(specs.component, components)
@@ -226,4 +221,46 @@ def build_trainers(
         ),
         model=model,
     )
+    send_samples(specs, trainer, scenario, component, "")
     return (ComponentTrainer(component, trainer),)
+
+
+def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: str, trainer_key: str) -> None:
+    """Have the stage of ``trainer``, the trainer ``trainer_key`` of ``component`` in ``scenario``, send its work to
+    the samples service through ``spec.sample_queue``. Without a queue, the stage does all of it itself.
+
+    - Its record sets (``QueuedSampleRequests``): in a process that runs the samples service, only when its class
+      calls a model (``Samples.model_call_concurrency``); the stage makes the other samples itself.
+    - The jobs of a generated-task stage's rounds (``QueuedGenerations``), always, so the stage owns no thread.
+    """
+    pipeline = trainer.pipeline
+    queue = spec.sample_queue
+    if queue is None:
+        return
+    samples_config = spec.stages.with_max_artifact_lag(spec.stages.max_artifact_lag).samples.config
+    if not spec.samples_in_process or pipeline.samples.model_call_concurrency > 0:
+        pipeline.stage.use_requests(
+            QueuedSampleRequests(
+                queue,
+                scenario,
+                component=component,
+                trainer=trainer_key,
+                samples=pipeline.samples,
+                samples_config=samples_config,
+                report_type=spec.report_type,
+            )
+        )
+    stage = pipeline.stage
+    if isinstance(stage, GeneratedTaskStage) and isinstance(pipeline.samples, GeneratedTaskSamples):
+        stage.use_generations(
+            QueuedGenerations(
+                queue,
+                scenario,
+                component=component,
+                trainer=trainer_key,
+                samples=pipeline.samples,
+                samples_config=samples_config,
+                report_type=spec.report_type,
+                task_store=stage.task_store,
+            )
+        )

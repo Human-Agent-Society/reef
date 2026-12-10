@@ -26,8 +26,8 @@ many samples. It takes whole groups, so it can hold more.
 A client can also upload an ATIF trajectory. It is not a record; the recipe renders it into its training sample
 when a job takes it (``Samples.uploaded_sample``), and it waits in the store with the other samples, in store order.
 
-The samples service gives the recipe the records and the served artifacts (``Trainer.produce_samples``); the
-trainer's worker asks for each job's data. The automatic jobs leave a sample that carries a stale mark out.
+The trainer's record selection gives the recipe the records and the served artifacts (``Trainer.produce_samples``);
+the trainer's worker asks for each job's data. The automatic jobs leave a sample that carries a stale mark out.
 """
 
 from __future__ import annotations
@@ -130,9 +130,11 @@ class TrainingPipeline:
     The trainer-facing methods (``push``, ``ready``, ``build_job_data``, and
     the others) run under the trainer's lock, whichever thread calls them (the
     trainer's worker, the worker's ``background_jobs_running``), and must not block on network or model
-    latency. Stages that call models run that work on a
-    background worker and release it in ``close``, which the owning scenario
-    calls when it drops the pipeline. State that lives only in memory is
+    latency. The samples service does the work that calls models: a judge in
+    ``make_samples``, and the rounds of a generated-task stage
+    (``reef.control.trainers.builder.send_samples``). A stage releases what it
+    holds in ``close``, which the owning scenario calls when it drops the
+    pipeline. State that lives only in memory is
     rebuilt after a restart: the trainer replays the records that no committed
     job data consumed.
     """
@@ -699,20 +701,23 @@ class TrainingPipeline:
         )
 
     def advance(self) -> None:
-        """Read the samples stored since the last call; the samples service makes them (``produce``).
+        """Read the samples stored since the last call; the record selection makes them (``produce``).
 
         Call it on the same serialized path as other pipeline operations; it starts no new thread.
         """
         self.read_store()
 
     def produce(self) -> bool:
-        """Give the recipe the time (``TimePassed``): the stage takes in background work and forms the sets that are
-        due, and the pipeline stores what it made. Return whether the trainer received new input since the last call:
+        """Give the recipe the time (``TimePassed``): the stage takes in background work and the samples that came,
+        forms the sets that are due, and the pipeline stores what it made. Then the stage's requests send the sets
+        whose samples come later (``SampleRequests.flush``). Return whether the trainer received new input since the last call:
         a sample stored here or by ``push``, or a training request that the pipeline read.
 
-        The samples service calls it (``Trainer.produce_samples``); ``advance`` only reads the sample store.
+        The trainer's record selection calls it (``Trainer.produce_samples``); ``advance`` only reads the sample store.
         """
         self.give(TimePassed(time.time()))
+        # The sets that the step formed go to the samples service together.
+        self.stage.requests.flush()
         stored, self.received_input = self.received_input, False
         return stored
 
@@ -731,7 +736,7 @@ class TrainingPipeline:
     def ready(self, sample_count: int | None) -> bool:
         """Advance the pipeline and check readiness (``holds_job_data``).
 
-        A held sample that left the scenario, left its ``train`` split, or that the samples service marked stale since
+        A held sample that left the scenario, left its ``train`` split, or that a record selection marked stale since
         the pipeline read it, leaves the next automatic job.
         """
         self.advance()

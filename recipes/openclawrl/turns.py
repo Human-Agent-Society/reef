@@ -1,9 +1,9 @@
 """Samples: what one turn's judgment gets and answers.
 
 :class:`TurnJob` is everything one turn's judgment needs;
-:class:`TurnJudgment` is what the judge answers. The worker that runs
-judgments lives on the shared engine
-(:class:`reef.execution.jobs.BackgroundJobWorker`).
+:class:`TurnJudgment` is what the judge answers. The samples service
+judges each turn as it makes the turn's sample
+(``OpenClawRLSamples.trajectory_sample``).
 """
 
 from __future__ import annotations
@@ -15,12 +15,11 @@ from typing import Any
 from reef.core.records_types import AgentRecord
 from reef.core.trajectory.atif import exchange_messages
 from reef.core.trajectory.rendering import flatten_content
-from reef.execution.jobs import SupportsReceipt
 
 
 @dataclass(frozen=True)
-class TurnJob(SupportsReceipt):
-    """Everything one turn's judgment needs, lifted off its record."""
+class TurnJob:
+    """Everything one turn's judgment needs, lifted off its record. ``receipt`` is the ID of the turn's record."""
 
     receipt: str
     request_messages: tuple[Any, ...]
@@ -31,18 +30,21 @@ class TurnJob(SupportsReceipt):
 
 
 @dataclass(frozen=True)
-class TurnJudgment(SupportsReceipt):
+class TurnJudgment:
     """One judged turn: a trainable score with teacher candidates, or terminal.
 
     Each teacher candidate is ``{"hint", "messages"}``: an accepted hint and the hint-enhanced request that the
     teacher reads, or ``{"hint": "", "messages": None}``, the un-enhanced anchor, whose teacher reads the student's
-    own sequence. The training component renders each with the model's chat template.
+    own sequence. The training component renders each with the model's chat template. ``receipt`` is the ID of the
+    turn's record. ``judged`` names what the judge saw, one key per fact (``next_state:<role>``, ``eval:<score>``,
+    the hint result and the candidate kind); the turn's sample carries it to the PRM record file.
     """
 
     receipt: str
     #: ``None`` is a declined judgment: the turn never trains.
     score: float | None = None
     teacher_cands: tuple[Mapping[str, Any], ...] = ()
+    judged: tuple[str, ...] = ()
 
 
 def session_tag(payload: Any) -> str | None:

@@ -114,8 +114,9 @@ class HarnessDeploymentSettings(Settings):
 class EvolutionSettings(Settings):
     """The parsed ``evolution`` section of a harness recipe, without its ``evaluation`` section.
 
-    Values: ``method`` is a plugin setting that names a ``HarnessAlgorithm``, ``None`` when the recipe class names
-    none and the section sets none. ``seed`` is the directory of the first tree, ``None`` for the empty tree. Every
+    Values: ``method`` is a plugin setting that names a ``HarnessAlgorithm`` by its built-in name or its reference
+    (``reef.train.harness_backend.methods.method_reference``), ``None`` when the recipe class names none and the
+    section sets none. ``seed`` is the directory of the first tree, ``None`` for the empty tree. Every
     count is ≥ 0, where 0 turns its limit off (``JobLimits``). The section refuses the keys of the deployment's
     ``harness`` section (``DEPLOYMENT_KEYS``), and the retired ``publish`` and ``review_kinds``: the top-level
     ``activation`` section decides whether a kept tree serves.
@@ -126,8 +127,9 @@ class EvolutionSettings(Settings):
     method: str | Mapping[str, Any] | None = config_option(
         None,
         help=(
-            "The HarnessAlgorithm that evolves the tree, a package.module:ClassName with its config. Required: a "
-            "harness recipe without one refuses to load."
+            "The HarnessAlgorithm that evolves the tree, with its config: a built-in method's name (ace, gepa, "
+            "meta_harness, reasoning_bank or reefine) or a package.module:ClassName. Required: a harness recipe "
+            "without one refuses to load."
         ),
     )
     seed: str | None = config_option(

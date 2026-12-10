@@ -610,12 +610,17 @@ class CandidateArtifacts(ABC):
         """The directory of the Harbor task ``task_name`` of ``scenario`` on this process's file system, which the task
         file store fetches when another process stored it. ``ReefError`` for a task that the scenario does not use."""
 
-    def candidate_task_for_digest(self, scenario: str, task_name: str, digest: str) -> Path:
-        """The directory of the pinned version of ``task_name`` in the scenario's owner's task file store."""
+    def candidate_task_for_digest(self, scenario: str, task_name: str, digest: str, *, stored: bool = False) -> Path:
+        """The directory of the pinned version of ``task_name`` in the scenario's owner's task file store. With
+        ``stored``, it is the directory of the stored files (``TaskFileStore.stored_path``), for a template build."""
         raise ReefError("this candidate provider cannot read a task by files digest")
 
-    def candidate_task_version(self, scenario: str, task_name: str) -> tuple[Path, str | None]:
-        """The current task directory and its stored files digest, or None when the digest is unavailable."""
+    def candidate_task_version(
+        self, scenario: str, task_name: str, *, stored: bool = False
+    ) -> tuple[Path, str | None]:
+        """The current task directory and its stored files digest, or None when the digest is unavailable. With
+        ``stored``, the directory is that of the stored files (``TaskFileStore.stored_path``); the default provider
+        has one directory for both."""
         return self.candidate_task(scenario, task_name), None
 
     def task_owner(self, scenario: str) -> str | None:

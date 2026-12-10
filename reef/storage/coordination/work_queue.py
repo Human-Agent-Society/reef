@@ -597,14 +597,15 @@ class WorkQueue(ABC):
         state: str | None = None,
         before_sequence: int | None = None,
         limit: int = 50,
+        kind: str | None = None,
     ) -> tuple[WorkItem, ...]:
-        """Return up to ``limit`` items, newest first, of one scenario and optional state.
+        """Return up to ``limit`` items, newest first, of one scenario and optional state and kind.
 
         Exclude sequences at or above ``before_sequence`` when given. The limit is 1 to 1000;
         the cursor is positive. Raise ValueError for an invalid state, limit, or cursor.
         """
         check_page(state, before_sequence, limit)
-        rows = self.items(queue, scenario=scenario)
+        rows = self.items(queue, scenario=scenario, kind=kind)
         return tuple(
             item
             for item in reversed(rows)
@@ -612,10 +613,11 @@ class WorkQueue(ABC):
             and (before_sequence is None or item.created_sequence < before_sequence)
         )[:limit]
 
-    def counts(self, queue: str, *, scenario: str) -> Mapping[str, int]:
-        """Return each work state's non-negative item count for this queue and scenario, including zero counts."""
+    def counts(self, queue: str, *, scenario: str, kind: str | None = None) -> Mapping[str, int]:
+        """Return each work state's non-negative item count for this queue and scenario, and of ``kind`` when given,
+        including zero counts."""
         counts: dict[str, int] = dict.fromkeys(WORK_STATES, 0)
-        for item in self.items(queue, scenario=scenario):
+        for item in self.items(queue, scenario=scenario, kind=kind, payload=False):
             counts[item.state] += 1
         return counts
 

@@ -28,6 +28,7 @@ from reef.core.model_metadata import ModelMetadata
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding
 from reef.inference.interfaces import InferenceRuntime
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
 from reef.train.component import (
     ScenarioRoot,
@@ -38,6 +39,7 @@ from reef.train.component import (
 )
 from reef.train.harness_backend.facts import HARNESS_COMPONENT, HarnessFacts
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
+from reef.train.objectives import check_objective_name
 
 
 @dataclass(frozen=True)
@@ -81,6 +83,12 @@ class LiveObjects:
       runtime's own endpoint.
     - ``harness_models`` are the models of the harness runs (``harness_models``): the runtime as the model under
       test and the deployment's named models, or ``None`` when the deployment evolves no harness.
+    - ``sample_queue`` is the work queue to which the trainers send the record sets whose samples the samples
+      service makes (``reef.samples.service.QueuedSampleRequests``), or ``None`` when the trainers make all samples
+      in this process. Only the value that the dispatcher gives its scenarios has it.
+    - ``samples_in_process`` is whether this process also runs the samples service. Its trainers then make the
+      samples of a class that calls no model themselves, and send only the sets of a class that calls one
+      (``reef.samples.Samples.model_call_concurrency``).
 
     A value with a component has the facts of the same backend: the two have the same name. The facts write the
     default start of a new scenario and check a root and an import (``default_start``, ``check_root_start``,
@@ -101,6 +109,8 @@ class LiveObjects:
     data_store: DataStore | None = None
     served_endpoint: ServedEndpoint | None = None
     harness_models: HarnessModels | None = None
+    sample_queue: WorkQueue | None = None
+    samples_in_process: bool = False
 
     def __post_init__(self) -> None:
         if self.runtime is not None and not isinstance(self.runtime, InferenceRuntime):
@@ -128,6 +138,8 @@ class LiveObjects:
             raise TypeError(f"served_endpoint must be a ServedEndpoint, got {type(self.served_endpoint).__name__}")
         if self.harness_models is not None and not isinstance(self.harness_models, HarnessModels):
             raise TypeError(f"harness_models must be HarnessModels, got {type(self.harness_models).__name__}")
+        if self.sample_queue is not None and not isinstance(self.sample_queue, WorkQueue):
+            raise TypeError(f"sample_queue must be a WorkQueue, got {type(self.sample_queue).__name__}")
         if (
             self.training_component is not None
             and self.harness_component is not None
@@ -202,11 +214,13 @@ def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
     A recipe that trains weights, alone or as a component of a composite, needs a runtime and the facts of its
     training backend (``LiveObjects.training_facts``). Its algorithm must run on that backend
     (``WeightTrainingRecipe.parameters_by_kind``): a recipe that names algorithm classes needs a class of the facts'
-    ``algorithm_backend``, and a backend whose ``algorithm_backend`` is None runs only built-in names. A weight recipe
-    whose jobs are task jobs (``WeightTrainingRecipe.trains_task_jobs``) needs a training component that takes the
-    recipe's task parameters (``TrainingComponent.check_task_jobs``); a process that holds the facts and no component
-    runs no job and leaves that check to the training service, which holds the component. Raise
-    ``RecipeConfigError`` otherwise.
+    ``algorithm_backend``, and a backend whose ``algorithm_backend`` is None runs only built-in names. The
+    ``objective`` of each job, from the recipe's algorithm or from its ``job_parameters``, must be a name of the facts'
+    ``builtin_algorithms``, or a ``package.module:Name`` reference, which the backend imports when it checks the job
+    (``check_objective_name``). Facts that state no names (None) check each job's objective when they admit the job. A weight recipe whose jobs are task jobs (``WeightTrainingRecipe.trains_task_jobs``)
+    needs a training component that takes the recipe's task parameters (``TrainingComponent.check_task_jobs``); a
+    process that holds the facts and no component runs no job and leaves that check to the training service, which
+    holds the component. Raise ``RecipeConfigError`` otherwise.
     """
     for _, one in component_recipes(recipe):
         if not isinstance(one, WeightTrainingRecipe):
@@ -215,11 +229,18 @@ def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
             raise RecipeConfigError(f"{type(one).__name__} requires the facts of its training backend")
         if live.runtime is None:
             raise RecipeConfigError("weight recipes require an independent inference runtime")
+        facts = live.training_facts
         try:
-            parameters = one.parameters_by_kind(live.training_facts.algorithm_backend)
+            parameters = one.parameters_by_kind(facts.algorithm_backend)
+            builtin_names = facts.builtin_algorithms
+            for values in parameters.values():
+                objective = values.get("objective")
+                # None: the backend checks each job's objective when it admits the job.
+                if isinstance(objective, str) and builtin_names is not None:
+                    check_objective_name(objective, builtin_names, facts.name)
         except ValueError as exc:
             raise RecipeConfigError(
-                f"{type(one).__name__} cannot train on the {live.training_facts.name} training backend: {exc}"
+                f"{type(one).__name__} cannot train on the {facts.name} training backend: {exc}"
             ) from exc
         if live.training_component is not None and one.trains_task_jobs:
             try:

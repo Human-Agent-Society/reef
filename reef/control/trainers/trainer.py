@@ -30,15 +30,16 @@ from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
-from reef.samples.context import PipelineContext, RecordReader
+from reef.samples.context import PipelineContext
 from reef.samples.service import ProducedSamples, Selection
+from reef.samples.service.records import TrainerRecords
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.record_items import used_record, used_records, used_records_named
+from reef.storage.scenario.record_items import used_record, used_records
 from reef.storage.scenario.records import RecordStore
-from reef.storage.scenario.samples import SampleStore, TrainerSamples, memory_samples
+from reef.storage.scenario.samples import TrainerSamples, memory_samples
 from reef.train.component import JobCheckPendingError, ScenarioRoot
 from reef.train.types import JobData, PreparedCommit, TrainingCommit
 
@@ -134,44 +135,6 @@ class ComponentTrainer:
 
 
 logger = logging.getLogger(__name__)
-
-
-class TrainerRecords(RecordReader):
-    """The records that a trainer gives its pipeline from its stores, read again by ID.
-
-    Values: as ``RecordReader``. ``records`` is the record store of the scenario ``samples.scenario``. ``samples`` is
-    the scenario's sample store, whose data store holds the record items of other scenarios that the scenario uses.
-    Purpose: ``Trainer.build`` makes it for a trainer that has a sample store and gives it to the pipeline
-    (``PipelineContext.records``). ``Trainer.push_retained`` marks each record that it gives (``giving``), and
-    ``read_many`` gives records as the trainer read them.
-    """
-
-    def __init__(self, records: RecordStore, samples: SampleStore) -> None:
-        super().__init__()
-        self.records = records
-        self.samples = samples
-
-    def read_many(self, record_ids: Sequence[str]) -> dict[str, AgentRecord]:
-        """Each record of ``record_ids`` that the scenario holds now, by ID: a record of the scenario
-        (``RecordStore.read_many``), else a record item of another scenario that the scenario uses
-        (``used_records_named``)."""
-        scenario = self.samples.scenario
-        found = self.records.read_many(scenario, record_ids)
-        others = [record_id for record_id in record_ids if record_id not in found]
-        if not others:
-            return found
-        return {**found, **used_records_named(self.samples.data, self.samples.owner, scenario, others)}
-
-    def links(self, records: Sequence[AgentRecord]) -> dict[str, RecordLink]:
-        """The store's link of each record of ``records``, by record ID: a record of the scenario from its record
-        store (``RecordStore.links``), else a record item of another scenario that the scenario uses from the data
-        store, whose item ID is its record ID, as is its parent's (``DataStore.record_links``)."""
-        record_ids = [record.agent_record_id for record in records]
-        links = self.records.links(self.samples.scenario, record_ids)
-        others = [record_id for record_id in record_ids if record_id not in links]
-        if others:
-            links.update(self.samples.data.record_links(self.samples.owner, others))
-        return links
 
 
 class Trainer:
@@ -590,7 +553,7 @@ class Trainer:
         (``TrainingPipeline.mark_stale``; nothing is stale without it), then push every record that arrived since the last
         call into the pipeline and make samples of the formed record sets, which are judged as they are stored.
         Return whether the trainer received new input (samples, requests, or a new judgment), whether background
-        work of the pipeline still runs, and when a set that waits for time alone is due, so the samples service comes
+        work of the pipeline still runs, and when a set that waits for time alone is due, so the record selection comes
         back. ``selection`` gets the counts so far after each page of records and after the stage runs, and names the
         task in the samples that the step stores."""
         with self._lock:
@@ -613,7 +576,7 @@ class Trainer:
             # Each write of the step checks first that the selection's worker still holds it.
             self._pipeline.selection = selection
             try:
-                # The samples service judges the stored samples first, so that the samples that this step stores are
+                # The selection judges the stored samples first, so that the samples that this step stores are
                 # judged against the same artifacts when they are stored.
                 judged = self._pipeline.mark_stale(ServedArtifacts() if served is None else served)
                 self._pipeline.selection_task = None if selection is None else selection.task_id
@@ -642,9 +605,8 @@ class Trainer:
 
     def read_commits(self, records: Iterable[CommitRecord]) -> None:
         """Read ``records``, this trainer's newer training commits in commit number order: give the pipeline each job end that
-        it has not read, and hold the record IDs that they name. The samples service calls it
-        (``Scenario.produce_samples``), also when control runs in another process and this trainer's own state stays
-        behind."""
+        it has not read, and hold the record IDs that they name. The record selection calls it
+        (``Scenario.produce_samples``)."""
         with self._lock:
             for record in records:
                 self.read_job_end(JobLoopState.from_dict(record.algorithm_state or {}))
@@ -840,7 +802,7 @@ class Trainer:
         lock."""
         if self.pending_commit is not None:
             return self.pending_commit.data
-        # The samples service makes the samples (``produce_samples``); the cycle only reads the sample store.
+        # The record selection makes the samples (``produce_samples``); the cycle only reads the sample store.
         # Without a sample count the pipeline starts no automatic job (``TrainingPipeline.holds_job_data``).
         sample_count = self.job_samples if automatic_jobs else None
         if not (self.trains and self._pipeline.ready(sample_count)):

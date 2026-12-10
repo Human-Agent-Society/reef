@@ -22,7 +22,7 @@ import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
@@ -240,13 +240,19 @@ class InferenceArtifact:
     Path supplied by local evaluation. ``served_model`` is None or the
     nonempty model name of the route that ``served_models`` selected for the
     request; a handler sends it to an engine receiver that keeps each request
-    on the weights that the name selects. This value contains no storage locator.
-    Serving and evaluation construct it; handlers read its fields without I/O.
+    on the weights that the name selects. ``serving_config`` maps string field
+    names to JSON values: the override that ``InferenceHandler.request_payload``
+    received for the same call (RFC #1097), so that a handler can apply a
+    scenario's field to the answer too. It is empty for a call that has no
+    scenario override, such as a call of ``ArtifactEndpoint``. This value
+    contains no storage locator. Serving and evaluation construct it; handlers
+    read its fields without I/O.
     """
 
     artifact_id: str
     local_path: Path | None = None
     served_model: str | None = None
+    serving_config: Mapping[str, JsonValue] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.artifact_id, str) or not self.artifact_id:
@@ -255,6 +261,10 @@ class InferenceArtifact:
             raise TypeError("inference local_path must be a Path or None")
         if self.served_model is not None and (not isinstance(self.served_model, str) or not self.served_model):
             raise ValueError("served_model must be a nonempty string or None")
+        if not isinstance(self.serving_config, Mapping) or not all(
+            isinstance(key, str) for key in self.serving_config
+        ):
+            raise TypeError("serving_config must map field names to JSON values")
 
     @classmethod
     def from_artifact(cls, artifact: Artifact) -> InferenceArtifact:

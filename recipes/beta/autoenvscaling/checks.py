@@ -447,7 +447,7 @@ class CalibrationCheck(TaskCheck):
     ``margin`` in [0, 1] and ``min_std`` in [0, 0.5]. ``band`` is the generator's immutable PassRateBand;
     a null bound is no bound and no edge. The rollouts run on the
     generator ``generator_client`` under ``scenario``, on the arm :data:`CALIBRATION_ARM`, with ``model``: a model
-    name, or None for the generator's default model.
+    name, or None for the scenario's active model.
     Purpose: ``from_config`` builds it from the ``calibration`` keys and puts it last in ``task_checks``.
     ``validate`` runs it once the other refusing checks pass, and ``record_results`` writes :meth:`settings` in
     the generation report.

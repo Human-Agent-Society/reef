@@ -41,15 +41,21 @@ from reef.inference.tinker import TinkerInferenceSettings
 from reef.observability.tracing import TracingSettings
 from reef.observability.wandb import WandbSettings
 from reef.routing.managed.settings import RoutingDeploymentSettings
-from reef.samples.distill import DistillSamplesSettings
+from reef.samples.distill import DemonstrationSettings, DistillSamplesSettings
 from reef.samples.generated_tasks.samples import GeneratedTaskSettings
+from reef.samples.grid import GridSettings
 from reef.samples.sft import SFTSettings
 from reef.samples.trajectories import TrajectorySettings
 from reef.storage.sql.data.store import PostgresDataStoreSettings
 from reef.storage.sql.scenario.postgres import PostgresStorageSettings
 from reef.train.harness_backend.agent.method import AgentMethodSettings
+from reef.train.harness_backend.methods.ace import ACESettings
+from reef.train.harness_backend.methods.gepa import GEPASettings
+from reef.train.harness_backend.methods.meta_harness import MetaHarnessSettings
+from reef.train.harness_backend.methods.reasoning_bank import ReasoningBankSettings
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 from reef.train.jobs.base import JobsSettings
+from reef.train.jobs.grid import SiblingDemonstrationSettings
 from reef.train.jobs.traces import TraceJobDataSettings
 from reef.train.spindle_backend.settings import SpindleFullSettings
 from reef.train.tinker_backend.settings import TinkerServiceSettings, TinkerSettings
@@ -258,8 +264,21 @@ RECIPE_FILE_SECTIONS = (
                 "The jobs classes ``TraceJobData`` and ``TrainTaskJobData`` of harness evolution.",
                 own_fields_only=True,
             ),
+            Table(
+                "recipe.jobs",
+                SiblingDemonstrationSettings,
+                "The jobs class ``SiblingDemonstrationJobData`` of a sampling grid.",
+                own_fields_only=True,
+            ),
             Table("recipe.samples", TrajectorySettings, "The samples class ``TrajectorySamples``."),
             Table("recipe.samples", DistillSamplesSettings, "The samples class ``DistillSamples``."),
+            Table(
+                "recipe.samples",
+                DemonstrationSettings,
+                "The samples class ``DemonstrationSamples``, with the keys of ``DistillSamples``.",
+                own_fields_only=True,
+            ),
+            Table("recipe.samples", GridSettings, "The samples class ``GridSamples``."),
             Table("recipe.samples", SFTSettings, "The samples class ``SFTSamples``."),
             Table("recipe.samples", GeneratedTaskSettings, "The samples class ``GeneratedTaskSamples``."),
         ),
@@ -275,7 +294,19 @@ RECIPE_FILE_SECTIONS = (
             Table(
                 "recipe.config.evolution.method.config",
                 AgentMethodSettings,
-                "With ``method.module: reef.train.harness_backend.agent:AgentMethod``.",
+                "With ``method.module: reef.train.harness_backend.agent.method:AgentMethod``.",
+            ),
+            Table("recipe.config.evolution.method.config", ACESettings, "With the built-in ``method.module: ace``."),
+            Table("recipe.config.evolution.method.config", GEPASettings, "With the built-in ``method.module: gepa``."),
+            Table(
+                "recipe.config.evolution.method.config",
+                MetaHarnessSettings,
+                "With the built-in ``method.module: meta_harness``.",
+            ),
+            Table(
+                "recipe.config.evolution.method.config",
+                ReasoningBankSettings,
+                "With the built-in ``method.module: reasoning_bank``.",
             ),
         ),
     ),
@@ -328,7 +359,8 @@ def default_text(default: object) -> str:
     if isinstance(default, float) and default.is_integer():
         return str(int(default))
     if isinstance(default, str):
-        return default if default else "empty"
+        # A text of several lines stays on the row's one line, as a quoted string with its line breaks escaped.
+        return json.dumps(default) if "\n" in default else default or "empty"
     if isinstance(default, (tuple, list, dict)):
         return json.dumps(default)
     return str(default)

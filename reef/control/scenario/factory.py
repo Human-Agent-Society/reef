@@ -283,7 +283,8 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
       In a dispatcher's ``live``, both are the jobs queue's views (``reef.train.service.worker.JobQueueComponent``).
     - Any other recipe only reads records.
 
-    The trainer writes the data of each job to ``live.data_store``.
+    The trainer writes the data of each job to ``live.data_store``, and sends its record sets to
+    ``live.sample_queue`` as ``reef.control.trainers.builder.send_samples`` says.
 
     Raise ``TypeError`` for a weight recipe whose class declares no ``jobs`` stage. Raise
     ``RecipeConfigError`` for a harness recipe or a weight recipe when ``live`` has no component for its jobs.
@@ -306,7 +307,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
             )
         if live.training_component is None or live.training_facts is None:
             raise RecipeConfigError(f"{type(recipe).__name__} requires a training component")
-        # A weight trainer's job size has no default: the deployment sets recipe.jobs.job_samples.
+        # A weight trainer's job size has no default: the recipe file sets recipe.jobs.job-samples.
         job_component = live.training_component
         job_parameters = recipe.parameters_by_kind(live.training_facts.algorithm_backend)
     return TrainerSpec(
@@ -318,6 +319,8 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
         component=recipe.trained_component,
         job_component=job_component,
         data_store=live.data_store,
+        sample_queue=live.sample_queue,
+        samples_in_process=live.samples_in_process,
     )
 
 
@@ -394,6 +397,12 @@ class RecipeLoader(ABC):
         """The recipe of a scenario that mounts none: the record-only ``Recipe``, which keeps the records and
         trains nothing."""
         return Recipe()
+
+    def stage_environ(self) -> Mapping[str, str]:
+        """The environment that the stage classes of a mounted recipe read when they are built
+        (``Samples.from_config``): control and the samples service build the samples class with it. The default is
+        empty."""
+        return {}
 
 
 @dataclass(frozen=True)

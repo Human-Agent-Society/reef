@@ -48,7 +48,7 @@ for _ in $(seq 1 720); do
 done
 [ "$ready" = 1 ] || { echo "run.sh: Reef did not become ready; see $SDPO_RUN_DIR/reef.log" >&2; exit 1; }
 
-# The rollout's scenario runs the sdpo recipe.
+# The rollout's scenario mounts the recipe file, which trains with the sdpo algorithm.
 python -m reef scenario mount "$REEF_SCENARIO" "$PWD/recipe.yaml" --url "http://127.0.0.1:$REEF_PORT"
 
 # The rollout, in an ephemeral uv environment: reef-eval with Harbor, the

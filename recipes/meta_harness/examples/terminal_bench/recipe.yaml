@@ -1,13 +1,16 @@
-# The recipe of the Terminal-Bench search, which run.py loads with serve.yaml beside this file.
-# The recipe class fixes the method, the request-started steps (training_mode: manual) and the selection on mean scores.
+# The recipe file of the Terminal-Bench search, which run.py loads with serve.yaml beside this file.
+# The harness evolution recipe runs Reef's built-in method meta_harness, one step for each training request
+# (training-mode: manual), and keeps a tree whose mean score is above the head tree's (compare on the mean).
 # The model that the scenario serves and its runs call.
 model: ${REEF_MODEL}
 recipe:
-  implementation: recipes.meta_harness.recipe:MetaHarnessRecipe
+  implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
   config:
+    training-mode: manual
     evolution:
       seed: seed  # The first tree, beside this file; run.py resolves the path.
       method:
+        module: meta_harness
         config:
           mode: full_history
           components: [extension]
@@ -17,3 +20,5 @@ recipe:
         repeats: 2
         task_timeout_s: 9000
         forbid_residue: true
+        policy: compare
+        statistic: mean

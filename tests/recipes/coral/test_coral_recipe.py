@@ -45,21 +45,21 @@ def test_the_recipe_binds_processor_and_grouped_machinery():
     from recipes.beta.coral.samples import CoralSamples
 
     assert (stages.samples, stages.jobs) == (CoralSamples, CoralJobData)
-    assert recipe_cls.default_parameters("slime")["trajectory"] == {
-        "objective": "recipes.tttd.slime.algorithm:TttdAlgorithm"
-    }
+    assert recipe_cls.default_parameters("slime")["trajectory"] == {"objective": "tttd"}
 
 
 def test_the_recipe_declares_the_reused_tttd_algorithm_on_both_backends():
     from recipes.tttd.recipe import TTTDRecipe
-    from recipes.tttd.slime.algorithm import TttdAlgorithm
-    from recipes.tttd.tinker import TttdTinkerAlgorithm
+    from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
+    from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 
     recipe_cls = _recipe_cls()
-    # CORAL names TTTD's classes, as TTTD's own recipe does.
-    assert recipe_cls.algorithm == TTTDRecipe.algorithm
+    # CORAL names the built-in tttd algorithm, as TTTD's own recipe does.
+    assert recipe_cls.algorithm == TTTDRecipe.algorithm == "tttd"
     slime = recipe_cls.default_parameters("slime")["trajectory"]["objective"]
     tinker = recipe_cls.default_parameters("tinker")["trajectory"]["objective"]
+    assert slime == tinker == "tttd"
+    assert coral_recipe({}).max_artifact_lag == 0
     assert isinstance(slime_objectives.resolve_objective(slime), TttdAlgorithm)
     assert isinstance(slime_loss_families.resolve_loss_family(slime), TttdAlgorithm)
     assert isinstance(tinker_objectives.resolve_objective(tinker), TttdTinkerAlgorithm)

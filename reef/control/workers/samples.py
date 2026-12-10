@@ -1,10 +1,9 @@
-"""The samples service on the scenarios of this process: it makes their trainers' samples.
+"""Control's record selections: each runs one step of a trainer of a loaded scenario.
 
-``LocalSampleProducers`` makes the samples of a trainer of a scenario with this process's copy of the scenario. When
-the process runs control, it uses the loaded scenario and then wakes the trainer's worker, which builds the next job
-from the sample store. When control runs in another process, it loads the scenario on demand, and loads it again when
-control mounted another recipe on the scenario or changed its ``samples_config``. Control learns of the samples from
-the samples queue.
+``LocalSampleProducers`` runs the step of a trainer with control's loaded scenario: the trainer's stage reads the new
+records, forms record sets, and takes in their samples, which the samples service makes when it runs in another
+process (``reef.samples.service.QueuedSampleRequests``). Then it wakes the trainer's worker, which builds the next job
+from the sample store.
 """
 
 from __future__ import annotations
@@ -26,7 +25,7 @@ class UndeletedSelection(Selection):
     Purpose: ``LocalSampleProducers`` gives it to the trainer, so a selection that runs past a delete's mark writes
     nothing after it: ``check_lease`` raises ``ItemFailedError`` with ``SCENARIO_DELETED_ERROR``, and the item fails
     for good. A write that passed its check before the mark lands before control archives the storage, because
-    control waits for the samples service to answer its ``delete`` selection, which runs after this one.
+    control's cleanup waits for its ``delete`` selection, which runs after this one.
     """
 
     def __init__(self, selection: Selection, registry: ScenarioRegistry, scenario: str) -> None:
@@ -48,31 +47,20 @@ class UndeletedSelection(Selection):
 
 
 class LocalSampleProducers(SampleProducers):
-    """Makes samples with the trainers of the scenarios that ``registry`` holds loaded in this process.
+    """Runs the steps of the trainers of the scenarios that ``registry`` holds loaded in this control process.
 
-    Values: ``registry`` holds the scenarios; ``local_workers`` runs the trainers' workers, which it wakes after it
-    stores samples, or is None when control runs in another process.
+    Values: ``registry`` holds the scenarios; ``local_workers`` runs the trainers' workers, which it wakes after a step
+    stores samples.
 
-    Purpose: the dispatcher gives it to the samples workers that it runs in this process.
+    Purpose: the dispatcher of a control process gives it to its samples worker.
     """
 
-    def __init__(self, registry: ScenarioRegistry, local_workers: LocalTrainingWorkers | None) -> None:
+    def __init__(self, registry: ScenarioRegistry, local_workers: LocalTrainingWorkers) -> None:
         self.registry = registry
         self.local_workers = local_workers
 
     def produce(self, scenario: str, component: str, selection: Selection) -> ProducedSamples:
-        if self.local_workers is not None:
-            current = self.registry.get_loaded(scenario)
-        elif selection.requested_by("delete") and self.registry.drop_deleted(scenario):
-            # Control's cleanup of the deleted scenario asks: this process dropped its instance and its backend.
-            current = None
-        else:
-            current = self.registry.get_or_create(scenario, allow_implicit_creation=False)
-            if current is not None:
-                stored = self.registry.stored_settings(scenario)
-                if (stored.recipe, stored.samples_config) != (current.recipe_setting, current.samples_config):
-                    # Control mounted another recipe, or changed the samples config, after this process loaded it.
-                    current = self.registry.reload(scenario)
+        current = self.registry.get_loaded(scenario)
         if current is None:
             # Control asks again when the scenario loads; a scenario that does not exist has no samples.
             return ProducedSamples(changed=False, background=False)
@@ -81,7 +69,7 @@ class LocalSampleProducers(SampleProducers):
             if component_trainer.component == component and component_trainer.trainer.trains:
                 produced = current.produce_samples(component, UndeletedSelection(selection, self.registry, scenario))
         # Only new input gives the trainer's worker something to build; a selection that brought none leaves it.
-        if self.local_workers is not None and produced.changed:
+        if produced.changed:
             self.local_workers.wake(current)
         return produced
 

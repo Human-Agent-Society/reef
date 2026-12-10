@@ -1,7 +1,7 @@
 # SAO on IMOAnswerBench
 
-This example trains a model with the [`sao` recipe](../../README.md) on IMOAnswerBench problems. Each prompt gets one
-scored rollout, and each scored rollout trains at once. The page gives a two-GPU smoke run, the paper-scale
+This example trains a model with the [`sao` algorithm](../../README.md) on IMOAnswerBench problems. Each prompt gets
+one scored rollout, and each scored rollout trains at once. The page gives a two-GPU smoke run, the paper-scale
 configurations, and a completed comparison with GRPO(+DIS).
 
 - **You will:** solve three IMOAnswerBench problems in order with Qwen2.5-1.5B-Instruct. Each problem is served by
@@ -79,7 +79,8 @@ on exit.
 
 `training.options` in `serve.yaml` holds the model, GPU and parallelism settings of Slime. In `recipe.yaml`,
 `recipe.config.job-parameters.options` holds Slime's training hyperparameters, such as `lr` and `global-batch-size`.
-`recipe.algorithm` in `recipe.yaml` holds the SAO options.
+`recipe.config.job-parameters.algorithm_options` holds the SAO options, and `recipe.algorithm.max-artifact-lag`
+holds how far a rollout can lag behind the served artifact.
 
 Command-line overrides of `reef serve` use the paths of `serve.yaml`, for example
 `--training.options.seq-length 8192`. They do not change a training hyperparameter: `reef serve` refuses it in
@@ -144,17 +145,16 @@ self._client.report(SCENARIO, {"score": score, "references": [agent_record_id]},
 
 1. Send inference through a scenario-scoped Reef endpoint (`inference_with_record`). Keep the returned
    `agent_record_id` as the receipt of the generation.
-2. After the local grader computes the reward, report it against that exact receipt. The dispatcher collects the
-   global batch size of reports into one training step. The smoke recipe file sets
-   `global-batch-size: 1`, so each report is one step.
+2. After the local grader computes the reward, report it against that exact receipt. Reef collects
+   `recipe.jobs.job-samples` reports into one job, and Slime trains `global-batch-size` of them in one optimizer
+   step. The smoke recipe file sets both to 1, so each report is one step.
 
 A third part runs after the trial. Harbor writes `result.json` when the verifier finishes. A watcher thread then
 posts the verifier's reward as one more report, which references all six receipts (`harness/report.py`). The report
 ID comes from the trial ID, so a repeated post changes nothing.
 
-That report does not train: its references have
-trained already, and the `sao` recipe does not accept samples with more than one reference. It records the result of
-the trial against the same receipts.
+That report does not train: its references have trained already, and `ScoredRolloutSamples` refuses a report whose
+references form several trajectories. It records the result of the trial against the same receipts.
 
 The runtime flow is:
 
@@ -165,7 +165,7 @@ reef-eval starts one Harbor trial for the next problem
   -> Reef records the provider exchange and the artifact that answered, without tokens
   -> the agent extracts \boxed{} and scores it against the gold answer
   -> the agent reports the score against that rollout's receipt
-  -> SAOSamples accepts the report and emits one ATIF TrajectorySample
+  -> ScoredRolloutSamples accepts the report and emits one ATIF TrajectorySample
   -> the training component renders the sample with the model's chat template
   -> the sao training objective hands Slime a batch of one
   -> the critic computes values; skip-observation GAE builds the advantages
@@ -199,8 +199,8 @@ The integration reproduces:
   old-policy log-probabilities that the actor computes with the weights at the start of the job, not against the
   engine's log-probabilities: Slime refuses `--use-rollout-logprobs`.
 
-  With `max_artifact_lag: 0` the two policies are the same weights. Above 0, the ratio does not measure the gap to the
-  weights that sampled the rollout;
+  With `recipe.algorithm.max-artifact-lag: 0` the two policies are the same weights. Above 0, the ratio does not
+  measure the gap to the weights that sampled the rollout;
 - sampling at `temperature=1.0, top_p=1.0`, a constant policy learning rate of `1e-6`, and no entropy bonus.
 
 ### Batch size is not group size
@@ -219,8 +219,8 @@ it is not the paper's setup:
 - The reward of each step is a coin flip.
 
 The smoke config also serves Qwen2.5-1.5B-Instruct with a 2048-token window, trains on the benchmark's own problems,
-and starts from the public instruction-tuned checkpoint. For a run whose numbers you will read, use the recipe
-default of 128 (`SAO_BATCH` in the paper-scale configs). The runs in [Results](#results) use the paper's model and
+and starts from the public instruction-tuned checkpoint. For a run whose numbers you will read, use the paper's
+batch of 128 (`SAO_BATCH` in the paper-scale configs). The runs in [Results](#results) use the paper's model and
 batch shape, and list their remaining differences.
 
 ## Run at paper scale
@@ -269,7 +269,7 @@ SAO_BATCH=128 SAO_IN_FLIGHT=256 SAO_SERVE_YAML=serve-30b-multi.yaml SAO_DRIVER=s
 SAO_PROBLEMS=work/deepmath.jsonl SAO_PROGRESS_FILE=work/progress SAO_BUDGET=12800 ./run.sh
 ```
 
-The GRPO(+DIS) control is not part of the recipe. It ran the same topology with a loss family that keeps the DIS
+The GRPO(+DIS) control is not part of this example. It ran the same topology with a loss family that keeps the DIS
 primitive and takes Slime's group-relative advantages without a critic: 16 prompts of 8 rollouts per step, with the
 group of each prompt reported together. The Results tables record its configuration and numbers.
 
@@ -469,8 +469,8 @@ harness/              agent harness (imports reef_client, not reef)
 serve.yaml            smoke stack config: Reef + Ray + Slime/Megatron + SGLang, critic on the actor GPU
 serve-30b.yaml        Qwen3-30B-A3B-Thinking-2507 on two 8-GPU nodes (one trains, one serves), fed by stream.py
 serve-30b-multi.yaml  the same model with data-parallel training nodes and separate serving engines, batch 128
-recipe*.yaml          the SAO recipe and Slime's training hyperparameters of each stack config (recipe.yaml: batch 1),
-                      which run.sh mounts on the drivers' scenario, sao-smoke
+recipe*.yaml          the recipe file of each stack config: the sao algorithm and Slime's training hyperparameters
+                      (recipe.yaml: batch 1), which run.sh mounts on the drivers' scenario, sao-smoke
 run.py                the loop, written out: solve, verify, report, task by task
 run.sh                starts the Reef training stack, then runs run.py or SAO_DRIVER
 stream.py             the paper-shaped streaming driver: one rollout per prompt, many prompts in flight

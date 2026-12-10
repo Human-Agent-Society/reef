@@ -1,6 +1,6 @@
 # GEPA on AIME: validating the method
 
-This example validates the [GEPA recipe](../../README.md) against upstream [GEPA](https://github.com/gepa-ai/gepa) on
+This example validates the [GEPA method](../../README.md) against upstream [GEPA](https://github.com/gepa-ai/gepa) on
 the upstream AIME quickstart. It runs the search with Pi, then scores the seed tree and the selected tree on a sealed
 test split.
 
@@ -42,9 +42,9 @@ a checkpoint or a published tree; the Pi runs authenticate to the local service 
 
 ## How it maps to GEPA
 
-`recipes/gepa/` is GEPA written as a Reef harness recipe: `recipes.gepa.recipe:GEPARecipe`, whose method is
-`recipes.gepa:GEPA` under the `evolution:` contract. The archive is the method's `state/archive.json`, which Reef
-commits with each step.
+GEPA is Reef's built-in harness method `gepa` (`reef/train/harness_backend/methods/gepa/`), which `recipe.yaml`
+names in `evolution.method` of Reef's harness recipe, `reef.control.recipe.harness:HarnessEvolutionRecipe`. The archive
+is the method's `state/archive.json`, which Reef commits with each step.
 
 | GEPA | Reef |
 | --- | --- |
@@ -164,7 +164,7 @@ The deterministic half of the contract is `tests/recipes/gepa/test_gepa_aime_har
 no Pi binary: the scorer, the feedback wording, the dataset drift refusal, and the driver's record lookup and report
 against a real embedded service with a stubbed inference backend.
 
-Where the upstream package is installed, `tests/recipes/gepa/test_gepa_fidelity.py` drives `gepa.optimize` and this
+Where the upstream package is installed, `tests/train/harness_backend/methods/gepa/test_gepa_fidelity.py` drives `gepa.optimize` and this
 method side by side on a synthetic task from the same seed, the method through whole steps on the real backend, and
 requires the same candidates, parents, minibatches, and validation means at every iteration.
 

@@ -1693,6 +1693,46 @@ def test_a_cancelled_evaluation_fails_with_its_rollouts_and_starts_no_waiting_ro
     asyncio.run(run())
 
 
+def test_a_task_lookup_reads_the_task_directory_outside_the_scenario_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A Cell reads its Compose tasks through a view whose path waits until the task's images are built
+    # (reef_cell.execution.compose_images). The wait must not hold the scenario's lock, and a template build, which
+    # makes those images, must not wait for the view.
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+    store = dispatcher.data_store.task_files
+    stored_path = store.path
+    lock_states: list[bool] = []
+
+    def view_path(scenario: str, digest: str) -> Path:
+        def take_lock() -> None:
+            with dispatcher.access.registry.lock_for("s", blocking=False) as acquired:
+                lock_states.append(acquired)
+
+        other = threading.Thread(target=take_lock)
+        other.start()
+        other.join()
+        return stored_path(scenario, digest)
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            await created(client, tmp_path, "add")
+
+    asyncio.run(run())
+    monkeypatch.setattr(store, "path", view_path)
+    monkeypatch.setattr(store, "stored_path", stored_path)
+    item = dispatcher.data_store.read("s", "add")
+    assert item is not None
+
+    path, digest = dispatcher.candidates.candidate_task_version("s", "add")
+    assert (lock_states, digest, files_digest(path)) == ([True], item.digest, item.digest)
+    assert dispatcher.candidates.candidate_task_version("s", "add", stored=True) == (path, item.digest)
+    pinned = dispatcher.candidates.candidate_task_for_digest("s", "add", item.digest, stored=True)
+    assert (pinned, lock_states) == (path, [True])
+    with pytest.raises(ReefError, match="uses no task 'missing'"):
+        dispatcher.candidates.candidate_task_version("s", "missing")
+
+
 @pytest.mark.parametrize("pin_task_files", [False, True])
 def test_a_retry_after_a_task_replace_uses_the_configured_task_version(tmp_path: Path, pin_task_files: bool) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
@@ -1876,6 +1916,47 @@ def test_a_retry_runs_the_rollouts_without_a_score_again_and_ends_the_evaluation
             # Every rollout has a score now. An unknown evaluation is 404.
             assert (await client.post(f"{route}/retry", headers=AUTH)).status == 409
             assert (await client.post("/reef/scenarios/s/evaluations/unknown/retry", headers=AUTH)).status == 404
+
+    asyncio.run(run())
+
+
+def test_a_retry_with_timed_out_runs_the_timed_out_rollouts_again_and_replaces_their_scores(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+    queue = dispatcher.queue
+
+    async def run() -> None:
+        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
+            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
+            route = f"/reef/scenarios/s/evaluations/{accepted['evaluation_id']}"
+
+            # The first rollout scores 0 after its agent ran out of time, and the second scores 1.
+            for exception, value in (("AgentTimeoutError", 0.0), (None, 1.0)):
+                item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+                result = {"score": RolloutScore(value).to_json(), "trial_exception": exception, "truncated_calls": 0}
+                queue.finish(EVALUATIONS_QUEUE, item.id, "w", result)
+            first = await finished(client, accepted["evaluation_id"])
+            assert (first["mean_score"], first["progress"]["timed_out"]) == (0.5, 1)
+
+            assert (await client.post(f"{route}/retry", headers=AUTH)).status == 409, "a timed-out rollout scored"
+            bad = await client.post(f"{route}/retry", headers=AUTH, json={"timed_out": "yes"})
+            assert bad.status == 400
+
+            retried = await client.post(f"{route}/retry", headers=AUTH, json={"timed_out": True})
+            assert retried.status == 202, await retried.text()
+            listed = (await (await client.get(f"{route}/rollouts", headers=AUTH)).json())["rollouts"]
+            assert [(row["state"], row["attempt_count"]) for row in listed] == [("queued", 1), ("finished", 1)]
+
+            item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+            assert item.attempt_count == 2
+            result = {"score": RolloutScore(1.0).to_json(), "trial_exception": None, "truncated_calls": 0}
+            queue.finish(EVALUATIONS_QUEUE, item.id, "w", result)
+            second = await finished(client, accepted["evaluation_id"])
+            assert (second["mean_score"], second["progress"]["timed_out"]) == (1.0, 0)
+            no_more = await client.post(f"{route}/retry", headers=AUTH, json={"timed_out": True})
+            assert no_more.status == 409
 
     asyncio.run(run())
 

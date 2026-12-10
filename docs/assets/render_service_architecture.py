@@ -81,7 +81,8 @@ CONTROL = (
     "control",
     "one active + N standby · control lease",
     [
-        "new records → record_selection",
+        "runs record_selection → make_samples,",
+        "generate_tasks",
         "trainers: samples → a job → jobs",
         "checkpoints → commits",
         "candidates → evaluations",
@@ -101,7 +102,13 @@ RIGHT = [
         132,
     ),
     ("harness", "harness", "N replicas · no lease", ["routes of harness clients", "control commits each import"], 112),
-    ("samples", "samples", "N workers", ["takes record_selection", "runs the samples class"], 112),
+    (
+        "samples",
+        "samples",
+        "N workers · no state",
+        ["takes make_samples, generate_tasks", "runs the samples class"],
+        112,
+    ),
     (
         "training",
         "training",
@@ -122,7 +129,7 @@ STORE_ROWS = [
     ("commit history · control lease", "control writes"),
     ("artifact repository", "Git LFS · S3 · Hugging Face"),
     ("serving · inference-owner", "control, evaluation, inference → inference"),
-    ("samples", "control, samples → samples"),
+    ("samples", "control, samples → control, samples"),
     ("jobs · training_checks · evaluations", "control → training, evaluation"),
     ("data", "control, data → data"),
     ("data_sync · harness_sync", "data, harness → control"),
@@ -198,8 +205,9 @@ def render(theme: str, fonts: list[tuple[str, int, bytes]]) -> str:
             'aria-label="The seven services of a Reef deployment around the shared store. Inference reads '
             "served_models, forwards each request to the engine and appends its record; one inference worker owns "
             "the engines and takes the serving queue. Control, one active instance with standbys, runs the trainers, "
-            "commits and queues work for the other services, and takes data_sync, harness_sync, training_requests "
-            "and scenario_deletes. Data, "
+            "commits and queues work for the other services, and takes record_selection, data_sync, harness_sync, "
+            "training_requests and scenario_deletes. The samples service takes make_samples and generate_tasks: it "
+            "makes the samples of the record sets that control formed, and runs task generation rounds. Data, "
             "harness, samples, training and evaluation take work from their queues and write their results back "
             'to the store. No service calls another.">'
         ),

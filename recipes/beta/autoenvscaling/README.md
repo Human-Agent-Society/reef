@@ -73,7 +73,7 @@ their slots to Claude Code's variants.
 ## What it trains
 
 The served model's weights, on generated Harbor tasks, with their verifier rewards. Each round of the built-in
-generated-task recipe is one generation of `count` tasks:
+generated-task method is one generation of `count` tasks:
 
 1. The Designer, pi or Claude Code in a cloud sandbox, rebuilds one session as a task from the session and the
    repository at its base commit. It runs the task's oracle and nop check until it passes.
@@ -123,7 +123,7 @@ generator's keys in `recipe.samples.generator.config`. A mode `off` may be a bar
 - `contamination` (`off`), `contamination_tasks_path`, `contamination_ngram` (13): the n-gram check against the
   instructions of reference tasks.
 - `calibration` (`off`, `measure` or `refuse`), `calibration_rollouts` (4), `calibration_max_rollouts` (8),
-  `calibration_margin` (0.15), `calibration_min_std` (0.1), `calibration_model` (the generator's model): the
+  `calibration_margin` (0.15), `calibration_min_std` (0.1), `calibration_model` (the scenario's model): the
   solver's rollouts in `validate`.
 - `adaptive` (false), `variant_share` (0.5): vary tasks outside the band, in at most this share of the slots.
 
@@ -140,8 +140,8 @@ The recipe file also sets, in `recipe.samples`:
 ### Deployment file
 
 The deployment file (`serve.yaml` or `serve-tinker.yaml`, [the deployment file](../../../docs/reference/configuration.rst))
-starts the generator process in its `generator` section: `tasks-root`, `environment`, `concurrency` (the calibration
-rollouts in flight) and the `agent` of the calibration rollouts.
+starts the generator process in its `generator` section: `tasks-root`, `concurrency` (the calibration rollouts in
+flight) and the `agent` of the calibration rollouts. `sandbox.tasks.provider` sets where the tasks run.
 
 The examples' YAML explains their agent settings. With compaction on, set `model_info.max_input_tokens` well under the
 context window.

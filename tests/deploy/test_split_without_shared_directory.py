@@ -52,7 +52,7 @@ from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.snapshot import ItemIdentity
 from reef.execution.workers import SERVICE_NAMES
 from reef.harness.tree import TreePatch
-from reef.samples.service.worker import SAMPLES_QUEUE
+from reef.samples.service import MAKE_SAMPLES_KIND, SAMPLES_QUEUE
 from reef.storage.sql.coordination.store import open_coordination
 from reef.train.component import SavedCheckpoint, TrainingComponent, TrainingJob
 from reef.train.service.worker import (
@@ -173,19 +173,25 @@ def split(
     inference_apart: bool = False,
     data_apart: bool = False,
     harness_apart: bool = False,
+    samples_apart: bool = False,
     services: dict[str, Dispatcher] | None = None,
 ) -> Iterator[Dispatcher]:
     """Control over ``recipe`` with the facts of ``live`` and no training component, while the training service
     runs ``components`` from the same queue. The control process also runs the other services. With
-    ``inference_apart``, ``data_apart`` or ``harness_apart``, that service is a dispatcher of its own, with its
-    own directory ``tmp_path / <service>``; with ``inference_apart`` it has its own runtime, so the weights that it
+    ``inference_apart``, ``data_apart``, ``harness_apart`` or ``samples_apart``, that service is a dispatcher of its
+    own, with its own directory ``tmp_path / <service>``; with ``inference_apart`` it has its own runtime, so the weights that it
     loads are not under control's. ``services`` gets each dispatcher that runs apart, by its service name."""
     storage = data_storage(tmp_path / "records")
     # The work queues live beside the records, so each service opens the coordination store itself.
     coordination = open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None)
     names = {
         name
-        for name, apart in (("inference", inference_apart), ("data", data_apart), ("harness", harness_apart))
+        for name, apart in (
+            ("inference", inference_apart),
+            ("data", data_apart),
+            ("harness", harness_apart),
+            ("samples", samples_apart),
+        )
         if apart
     }
     control = Dispatcher(
@@ -276,19 +282,26 @@ def real_lfs(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("samples_apart", [False, True])
 def test_a_weight_scenario_trains_serves_and_is_deleted_with_no_weight_byte_in_control(
-    tmp_path: Path, real_lfs: None
+    tmp_path: Path, real_lfs: None, samples_apart: bool
 ) -> None:
     component = SentinelWeights(tmp_path / "training" / "checkpoints")
     live = LiveObjects(runtime=StubInferenceRuntime(), training_facts=StubFacts(component))
     # The inference service of this process is the reader of the weights; control's own steps are checked before
     # anything serves, with the services that load weights left out.
-    with split(tmp_path, TestPolicyRecipe(max_artifact_lag=4), live, (component,)) as control:
+    with split(
+        tmp_path, TestPolicyRecipe(max_artifact_lag=4), live, (component,), samples_apart=samples_apart
+    ) as control:
         scenario = control.get_or_create_scenario("math")
         root = scenario.serving_artifact_id()
         control.accept_record(token_inference("i1", artifact_id=root))
         control.accept_record(report("r1", "i1"))
         wait_until(lambda: scenario.trainer.state["finished_jobs"] == 1, "the job did not train to a commit")
+        # Control formed the report's set; the samples service apart made its sample, and control queued nothing
+        # for a samples service in its own process.
+        made = [item.state for item in control.queue.items(SAMPLES_QUEUE, scenario="math", kind=MAKE_SAMPLES_KIND)]
+        assert made == (["finished"] if samples_apart else [])
 
         # The checkpoint was committed by name, from a directory that only the training service has.
         (job,) = scenario_jobs(control.queue, "math")
@@ -511,6 +524,7 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         data_apart=True,
         inference_apart=True,
         harness_apart=True,
+        samples_apart=True,
         services=services,
     ) as control:
         scenario = control.get_or_create_scenario("demo")

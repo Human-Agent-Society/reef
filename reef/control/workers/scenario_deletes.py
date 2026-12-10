@@ -24,11 +24,17 @@ from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.errors import ReefError
 from reef.core.messages import EmptyMessage, Message, MessageError, read_bool, read_texts
 from reef.execution.workers import ServiceWorker
-from reef.samples.service import RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE, request_selection
+from reef.samples.service import (
+    GENERATE_TASKS_KIND,
+    RECORD_SELECTION_KIND,
+    RECORD_SELECTION_KIND_CONTRACT,
+    SAMPLES_QUEUE,
+    request_selection,
+)
 from reef.storage.coordination.contracts import QueueContract, WorkKind
 from reef.storage.coordination.work_queue import JsonValue, LeaseExtender, WorkLeaseLostError, WorkQueue
 from reef.train.component import TrainingComponent
-from reef.train.service.worker import CHECKS_QUEUE, archive_item_id, cancel_scenario_jobs
+from reef.train.service.worker import CHECKS_QUEUE, SCENARIO_DELETED_ERROR, archive_item_id, cancel_scenario_jobs
 
 logger = logging.getLogger(__name__)
 
@@ -261,10 +267,11 @@ class DeletedScenarioCleanup:
         - Each training service is asked to move aside what its component keeps for the scenario
           (``JobQueueComponent.archive_scenario``, item ``archive_item_id``). An archive item that failed is queued
           again, once in each call.
-        - The samples service is asked, by a ``delete`` selection of each trainer that had a selection, to drop its
-          instance and its backend of the scenario (``LocalSampleProducers``). The selection runs after any
-          selection of the trainer that runs now, so once every selection of the scenario has ended, no selection
-          writes samples any more (``UndeletedSelection``). The cleanup waits for that.
+        - A ``delete`` selection is queued for each trainer that had a selection. It runs after any selection of the
+          trainer that runs now, so once every selection of the scenario has ended, no selection writes samples any
+          more (``UndeletedSelection``). The cleanup waits for that, and for the ``make_samples`` and
+          ``generate_tasks`` items of the scenario, which read its stores. A ``generate_tasks`` item that has not
+          started is cancelled; one that runs ends first.
         - The storage archives the scenario's records, commits, tasks, samples and settings
           (``ScenarioStorage.archive``).
         - The cleanup waits for every archive item to finish.
@@ -290,7 +297,13 @@ class DeletedScenarioCleanup:
                 archive = self.queue.read(CHECKS_QUEUE, item_id)
                 if archive is not None and archive.state == "failed":
                     self.queue.retry(CHECKS_QUEUE, item_id)
-            selections = self.queue.items(SAMPLES_QUEUE, scenario=scenario)
+            samples_items = self.queue.items(SAMPLES_QUEUE, scenario=scenario)
+            # A generation round that has not started never runs; one that runs ends before the store is archived.
+            generation_rounds = [
+                item.id for item in samples_items if item.kind == GENERATE_TASKS_KIND and item.state == "queued"
+            ]
+            self.queue.cancel_items(SAMPLES_QUEUE, generation_rounds, SCENARIO_DELETED_ERROR)
+            selections = [item for item in samples_items if item.kind == RECORD_SELECTION_KIND]
             components = {RECORD_SELECTION_KIND_CONTRACT.payload_of(selection).component for selection in selections}
             for component_name in sorted(components):
                 request_selection(self.queue, scenario, component_name, trigger="delete")

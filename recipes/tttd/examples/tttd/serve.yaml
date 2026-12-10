@@ -1,8 +1,10 @@
 # Qwen3-8B TTT-Discover LoRA stack for harbor/erdos_min_overlap on four GPUs:
 # two for the actor (tensor parallel 2) and two for two single-GPU engines.
-# Every value is literal except the two run.sh computes: TTTD_STATE_DIR, the
-# absolute root all durable state hangs off, and REEF_INFERENCE_HOST, this
-# machine's IP. run.sh then mounts recipe.yaml, the tttd recipe, on the task's scenario
+# Every value is literal except the ones run.sh exports: TTTD_STATE_DIR, the
+# absolute root all durable state hangs off; REEF_INFERENCE_HOST, this
+# machine's IP, which the engines bind to; and the task's TTTD_SEQ_LENGTH,
+# TTTD_MAX_TOKENS_PER_GPU and TTTD_LOG_PROBS_CHUNK_SIZE. run.sh then mounts
+# recipe.yaml, the TTT-Discover recipe file, on the task's scenario
 # (reef scenario mount tttd-<task> recipe.yaml).
 
 reef:

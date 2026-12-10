@@ -49,7 +49,7 @@ from reef.core.trajectory.atif import has_image_content
 from reef.core.values import deep_merge
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.observability import ExperimentTracker, NullExperimentTracker
-from reef.samples.service import SamplesWorker, request_selection
+from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration, request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination, instance_id
@@ -85,6 +85,9 @@ from reef.train.service.worker import (
 from reef.train.training_requests import RequestCancel, TrainingRequestQueue
 
 logger = logging.getLogger(__name__)
+
+#: The generation rounds that one samples service process runs at once, each of another trainer.
+GENERATION_SLOTS = 8
 
 
 @dataclass
@@ -246,9 +249,13 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                     )
                 )
         #: The live objects as the trainers see them: each component is the jobs queue's view of the backend whose
-        #: facts the process holds, and the data store is the store of the job data directories.
+        #: facts the process holds, and the data store is the store of the job data directories. The trainers send
+        #: their record sets to the samples queue, unless this process runs the samples service and the class calls
+        #: no model.
         self.live = replace(
             live,
+            sample_queue=self.queue,
+            samples_in_process=self.services.runs_samples,
             training_component=(
                 None if live.training_facts is None else JobQueueComponent(live.training_facts, self.queue)
             ),
@@ -355,14 +362,31 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                     local_artifact_dir=local_artifact_dir,
                 )
             )
-        if self.services.runs_samples:
-            # The samples service makes the samples of the record selections. With control in this process, it uses
-            # control's loaded scenarios and wakes their trainers; else it loads each scenario on demand.
+        if self.services.runs_control or self.services.runs_samples:
+            # Control runs the record selections with its loaded scenarios and wakes their trainers. The samples
+            # service makes the samples of the record sets that control queued.
+            stage_environ = {} if recipes is None else recipes.stage_environ()
             self.workers.add(
                 SamplesWorker(
                     self.queue,
-                    LocalSampleProducers(self.registry, self.local_workers if self.services.runs_control else None),
+                    LocalSampleProducers(self.registry, self.local_workers) if self.services.runs_control else None,
                     worker_id=instance_id("samples"),
+                    maker=(
+                        SampleMaker(StoredSampleSources(self.record_storage), stage_environ)
+                        if self.services.runs_samples
+                        else None
+                    ),
+                )
+            )
+        if self.services.runs_samples:
+            # The rounds of the generated-task stages run on a worker of their own: a round can take minutes.
+            self.workers.add(
+                SamplesWorker(
+                    self.queue,
+                    None,
+                    worker_id=instance_id("task-generation"),
+                    generation=TaskGeneration(StoredSampleSources(self.record_storage), stage_environ),
+                    slots=GENERATION_SLOTS,
                 )
             )
         #: What each scenario serves, and the changes to it.
@@ -523,11 +547,11 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
 
     def scenario_committed(self, instance: Scenario) -> None:
         """Write what ``instance`` serves now to ``served_models``, in the step of the commit that changed it, ask
-        the data service to copy the scenario's artifacts to artifact items, ask the samples service to read the
+        the data service to copy the scenario's artifacts to artifact items, queue a record selection that reads the
         commit, and finish the items of the requests that the commit consumed.
 
         The commit is durable already, so a failed write does not undo it: the publisher's next round writes the rows
-        again, and the next commit asks again. The samples service reads job ends and train counts from the commits,
+        again, and the next commit asks again. The record selection reads job ends and train counts from the commits,
         and a stage can act on them without a new record, such as the next round of generated tasks.
         """
         try:
@@ -543,7 +567,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             instance.refresh_requests()
         except Exception:
             logger.exception(
-                "scenario %r: the commit is durable, but the samples service was not asked, or the requests of the "
+                "scenario %r: the commit is durable, but no record selection was queued, or the requests of the "
                 "commit were not finished",
                 instance.name,
             )
@@ -557,7 +581,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             return newest
 
     def scenario_reloaded(self, instance: Scenario) -> None:
-        """A failure rebuilt ``instance``: ask the samples service again for the records after its progress. Its
+        """A failure rebuilt ``instance``: queue a record selection again for the records after its progress. Its
         workers keep the failure until the samples come and the next cycle runs."""
         if self.services.runs_control:
             self.request_samples(instance, "reload")
@@ -953,8 +977,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                     self.apply_sync(current, owner)
 
     def apply_sync(self, current: Scenario, owner: str) -> None:
-        """Wake the workers of the loaded scenario ``current``, which read the items that the write changed, and ask
-        the samples service for a selection, which reads the record items that it uses. The caller holds the scenario's lock.
+        """Wake the workers of the loaded scenario ``current``, which read the items that the write changed, and queue
+        a record selection, which reads the record items that it uses. The caller holds the scenario's lock.
         """
         if self.data_store is None:
             raise ReefError("this dispatcher has no data store")
@@ -1103,7 +1127,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
 
     def process_accepted_records(self, current: Scenario) -> None:
         """Start consumption only after the accepted records are durable."""
-        # Every component's trainer sees the record. The samples service makes the samples of a trainer that
+        # Every component's trainer sees the record. A record selection makes the samples of a trainer that
         # trains, and its worker builds jobs from them. A trainer that trains nothing only advances its record
         # cursor, here.
         self.request_samples(current, "records")
@@ -1128,7 +1152,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         self.request_samples(current, "records")
 
     def samples_added(self, scenario: str) -> None:
-        """The samples service stored samples of ``scenario``: its local workers build the next job from them."""
+        """A record selection stored samples of ``scenario``: its local workers build the next job from them."""
         current = self.registry.get_loaded(scenario)
         if current is not None:
             self.local_workers.wake(current)
@@ -1144,7 +1168,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         self.samples_added(scenario)
 
     def request_samples(self, current: Scenario, trigger: str) -> None:
-        """Ask the samples service for a selection of the new records of each trainer of ``current`` that trains,
+        """Queue a record selection of the new records of each trainer of ``current`` that trains,
         because of ``trigger`` (``reef.samples.service.TRIGGERS``)."""
         for component_trainer in current.trainers:
             if component_trainer.trainer.trains:

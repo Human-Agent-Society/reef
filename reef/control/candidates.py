@@ -15,7 +15,6 @@ from reef.artifact.artifact import Artifact
 from reef.control.scenario.access import ScenarioAccess
 from reef.core.errors import ReefError
 from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
-from reef.core.job_data import TaskSample
 from reef.evaluation.service.artifact_endpoint import CandidateArtifacts
 from reef.inference.interfaces import InferenceRuntime
 from reef.storage.data.store import DataStore, ScenarioArchivedError
@@ -66,23 +65,37 @@ class ScenarioCandidates(CandidateArtifacts):
         """The directory of the Harbor task ``task_name`` of ``scenario`` here (``CandidateArtifacts``)."""
         return self.candidate_task_version(scenario, task_name)[0]
 
-    def candidate_task_version(self, scenario: str, task_name: str) -> tuple[Path, str | None]:
-        """The directory and stored digest of the current task used by ``scenario``."""
+    def candidate_task_version(
+        self, scenario: str, task_name: str, *, stored: bool = False
+    ) -> tuple[Path, str | None]:
+        """The directory and stored digest of the current task used by ``scenario``; with ``stored``, the directory
+        of the stored files (``TaskFileStore.stored_path``).
+
+        The scenario's lock covers the read of the task's item, not the read of its directory. The task file store
+        can wait for a long time before it gives a directory, and every lookup of the scenario in this process waits
+        for the lock."""
         with self.access.locked(scenario) as current:
             samples = self.storage.sample_store(scenario, current.store)
-            found = () if samples is None else samples.read((task_name,))
-        sample = found[0].sample if found else None
-        if not isinstance(sample, TaskSample):
+            item = None if samples is None else samples.task_item(task_name)
+        if samples is None or item is None:
             raise ReefError(f"scenario {scenario!r} uses no task {task_name!r}")
-        return sample.task_path, sample.files.digest if sample.files is not None else None
+        if stored:
+            path = samples.data.stored_task_path_for_digest(item.owner, item.digest)
+        else:
+            path = samples.data.task_path(item)
+        return path, item.digest
 
-    def candidate_task_for_digest(self, scenario: str, task_name: str, digest: str) -> Path:
-        """The directory of the version of ``task_name`` with ``digest`` in the scenario owner's task file store."""
+    def candidate_task_for_digest(self, scenario: str, task_name: str, digest: str, *, stored: bool = False) -> Path:
+        """The directory of the version of ``task_name`` with ``digest`` in the scenario owner's task file store;
+        with ``stored``, the directory of the stored files (``TaskFileStore.stored_path``)."""
         with self.access.locked(scenario) as current:
             samples = self.storage.sample_store(scenario, current.store)
         if samples is None:
             raise ReefError(f"scenario {scenario!r} has no sample store")
-        path = samples.data.task_path_for_digest(samples.owner, digest)
+        if stored:
+            path = samples.data.stored_task_path_for_digest(samples.owner, digest)
+        else:
+            path = samples.data.task_path_for_digest(samples.owner, digest)
         if path.name != task_name:
             raise ReefError(f"the files with digest {digest} do not belong to task {task_name!r}")
         return path

@@ -1,6 +1,6 @@
-"""The driver side of a distillation family: its settings, its wire row and the base every recipe subclasses.
+"""The driver side of a distillation family: its settings, its wire row and the base every family subclasses.
 
-A recipe's family is a thin subclass of :class:`DistillAlgorithm`: it names
+A distillation family, such as the built-in ``sdft``, ``opd`` and ``sdpo``, is a thin subclass of :class:`DistillAlgorithm`: it names
 itself (``loss_family``), carries its defaults in a :class:`DistillAlgorithmSettings`
 subclass, and its worker module forwards the worker hooks to
 :mod:`.objective` or writes them with that module's step functions.
@@ -282,7 +282,9 @@ class DistillAlgorithm(SlimeAlgorithm):
     names the caller in the errors. It raises ``RuntimeError`` unless a rollout has one optimizer step (None
     or 0 selects one), unless per-token loss (``--calculate-per-token-loss``) skips no response tokens, and
     unless student-selected top-K has zero attention and hidden dropout. It raises ``ValueError`` for invalid
-    ``distill_*`` settings, and for a teacher engine without rollout temperature 1 or a matching tokenizer.
+    ``distill_*`` settings, and for a teacher engine without rollout temperature 1 or a matching tokenizer. It
+    compares the tokenizers only for arguments that name the student model (``--hf-checkpoint``): those of a
+    deployment that names no model name none until each job's driver adds its scenario's model.
     """
 
     loss_type = "custom_loss"
@@ -338,7 +340,11 @@ class DistillAlgorithm(SlimeAlgorithm):
                 raise ValueError(
                     "a teacher engine requires --rollout-temperature 1: SGLang's input log-probs are untempered"
                 )
-            validate_teacher_tokenizer(args.hf_checkpoint, settings.teacher_model_path)
+            # The training service checks a deployment that names no model with stand-in arguments, without
+            # --hf-checkpoint. Each job's driver parses the arguments again with its scenario's model and runs
+            # this check before its workers start, so a teacher of another vocabulary fails the job there.
+            if args.hf_checkpoint is not None:
+                validate_teacher_tokenizer(args.hf_checkpoint, settings.teacher_model_path)
         # The student's top-K ids come from a forward-only pass before the
         # step; the training forward must put the same distribution at them,
         # so dropout would let the loss compare the teacher against ids the

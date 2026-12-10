@@ -101,7 +101,7 @@ def test_preparation_emits_framework_agnostic_sft_rows() -> None:
 @pytest.mark.parametrize(
     ("batch", "objective", "advantages", "loss"),
     [
-        (policy_batch(), SLIME_ALGORITHMS["openclawrl"], (1.0, 0.5), "openclawrl"),
+        (policy_batch(), "openclawrl", (1.0, 0.5), "openclawrl"),
         (grouped_policy_batch(), GROUPED_PG_OBJECTIVE, (-1.0, 1.0), "pg"),
     ],
 )

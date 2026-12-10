@@ -1,6 +1,7 @@
 # Reefine (beta). From the repository root, with PYTHONPATH set to the checkout, start it and then mount the recipe
 # file beside it on your scenario:
-#   reef serve -c recipes/beta/reefine/examples/configs/serve.yaml --model ollama/gemma4:26b
+#   reef serve -c recipes/beta/reefine/examples/configs/serve.yaml \
+#     --inference.upstream-url http://127.0.0.1:11434 --inference.upstream-api-key dummy
 #   reef scenario mount my-harness recipes/beta/reefine/examples/configs/recipe.yaml --url http://127.0.0.1:8901
 reef:
   host: 127.0.0.1
@@ -11,7 +12,7 @@ reef:
 
 harness:
   adapter: pi
-  # The recipe's method, recipes.beta.reefine:ReefineMethod, answers each request. A coding agent (pi) does
+  # The recipe's method, the built-in reefine, answers each request. A coding agent (pi) does
   # it: the agent edits the step's tree, runs the changed harness to prove it, and stops. Jailed with
   # bubblewrap and pasta where the host has them; without them the served model answers in text, unless
   # sandbox.harness-agent.provider is a cloud sandbox (e2b with E2B_API_KEY, or modal with Modal's token), or

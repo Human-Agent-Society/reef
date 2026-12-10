@@ -997,7 +997,7 @@ class AutoEnvScalingGenerator(TaskGenerator):
     among the given checks: the checks a seed runs. ``temporary`` is the generator's temporary directory: it holds the
     directory of each run until the run ends, and the repository snapshots of a Designer that ``from_config`` built.
     Nothing in it is read after a restart.
-    Purpose: the generated-task recipe builds it with ``from_config`` and calls ``generate``, ``validate`` and
+    Purpose: a recipe that trains on generated tasks builds it with ``from_config`` and calls ``generate``, ``validate`` and
     ``record_results`` in each round.
     """
 

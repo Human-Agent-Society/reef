@@ -393,6 +393,9 @@ class DeploymentRecipes(RecipeLoader):
         ``recipe_of``). Raise ``ValueError`` for a recipe that does not load."""
         return recipe_of(mounted_recipe_settings(recipe), self.settings, self.environ)
 
+    def stage_environ(self) -> Mapping[str, str]:
+        return self.environ
+
 
 def default_served_url(host: str, port: int) -> str:
     """Where this service reaches itself: loopback for a wildcard bind, an IPv6 literal in brackets.

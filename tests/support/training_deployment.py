@@ -11,6 +11,7 @@ from reef.core.config import config_option
 from reef.inference.registry import RuntimeFactory
 from reef.train.component import TrainingBackendFacts, TrainingComponentFactory
 from reef.train.deployment import InProcessTrainingDeployment
+from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS as SLIME_ALGORITHMS
 
 
 @dataclass(frozen=True)
@@ -113,6 +114,10 @@ class LocalFacts(TrainingBackendFacts):
     @property
     def algorithm_backend(self):
         return "slime"
+
+    @property
+    def builtin_algorithms(self):
+        return frozenset(SLIME_ALGORITHMS)
 
     @property
     def start_files(self):

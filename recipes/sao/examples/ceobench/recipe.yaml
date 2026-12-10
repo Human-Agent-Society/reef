@@ -1,14 +1,22 @@
-# The SAO recipe of the CEO-Bench stack, serve.yaml beside this file. run.sh mounts it on the rollout's scenario
-# (REEF_SCENARIO, ceobench-sao by default) once the stack is healthy:
+# The recipe file of the CEO-Bench stack, serve.yaml beside this file, with the sao algorithm. run.sh mounts it on
+# the rollout's scenario (REEF_SCENARIO, ceobench-sao by default) once the stack is healthy:
 #   docker exec reef-ceobench reef scenario mount ceobench-sao \
 #     /workspace/Reef/recipes/sao/examples/ceobench/recipe.yaml --url http://127.0.0.1:28900
 # The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
 # training host.
 model: /root/models/Qwen3.6-27B
 recipe:
-  implementation: recipes.sao.recipe:SAORecipe
+  implementation: reef.control.recipe:WeightTrainingRecipe
+  # A report holds one rollout and its score.
+  report: reef.core.reports:ScoredRolloutReport
   config:
     job-parameters:
+      # Slime's built-in SAO algorithm trains each job.
+      objective: sao
+      # SAO's options: the --sao-* flags of Slime.
+      algorithm_options:
+        length-adaptive-lambda: true
+        lambda-alpha: "1.5"
       # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
       options:
         num-rollout: "100000000"
@@ -29,7 +37,7 @@ recipe:
         critic-lr: "5e-5"
         # Two commits of critic-only training, not the paper's ten: the value
         # model starts from --critic-init in serve.yaml (an earlier rollout's
-        # critic, see run.sh) and ten warm-up commits would spend the growth
+        # critic, see the README) and ten warm-up commits would spend the growth
         # weeks of a single-rollout run on the critic alone.
         num-critic-only-steps: "2"
         gamma: "1.0"
@@ -43,5 +51,7 @@ recipe:
   algorithm:
     # How many artifacts a rollout can lag behind the served one and still train.
     max-artifact-lag: 64
-    length-adaptive-lambda: true
-    lambda-alpha: "1.5"
+pipeline:
+  # Each scored rollout is one sample, which trains by itself; a job holds the samples as they come.
+  samples:
+    module: reef.samples.scored_rollout:ScoredRolloutSamples

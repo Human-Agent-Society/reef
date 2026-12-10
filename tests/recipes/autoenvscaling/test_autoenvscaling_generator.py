@@ -871,11 +871,11 @@ def test_a_round_of_the_generated_task_recipe_runs_autoenvscaling_end_to_end(tmp
         task_generator=generator,
         generator_client=service,
     ).make_stage(context)
-    generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
+    generated = asyncio.run(generation.generation_runner.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
         # The end of the task job saves each task's training rewards, from the training component's rollout.
-        generation.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.5, 0.5)))
-    delivery_error = asyncio.run(generation.deliver_results())
+        generation.generation_runner.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.5, 0.5)))
+    delivery_error = asyncio.run(generation.generation_runner.deliver_results())
     results = list(rollout_results(generation.task_store).values())
     generation.close()
     assert len(generated.tasks) == 2 and delivery_error == ""
@@ -898,7 +898,7 @@ def test_an_outage_that_makes_no_task_leaves_the_round_incomplete_so_a_restart_g
         task_generator=generator,
         generator_client=service,
     ).make_stage(context)
-    outcome = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
+    outcome = asyncio.run(generation.generation_runner.run(GenerationJob(receipt="generation-00000", generation=0)))
     generation.close()
     assert not outcome.is_complete and "the sandbox did not start" in outcome.error
     assert [call["source"] for call in stand_in.calls] == ["session-1", "session-2"], "one session for each attempt"
@@ -927,10 +927,10 @@ def test_a_task_whose_calibration_rollouts_cannot_run_leaves_the_generation_comp
         task_generator=generator,
         generator_client=service,
     ).make_stage(context)
-    generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
+    generated = asyncio.run(generation.generation_runner.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
-        generation.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.5, 0.5)))
-    asyncio.run(generation.deliver_results())
+        generation.generation_runner.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.5, 0.5)))
+    asyncio.run(generation.generation_runner.deliver_results())
     generation.close()
     assert generated.is_complete and [task.metadata["task"]["name"] for task in generated.tasks] == [NAMES[0]]
     assert service.requested_counts == [4, 4, 4]

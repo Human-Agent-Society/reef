@@ -5,8 +5,8 @@
 # size 1, SAO_BATCH (128) rollouts of different prompts per optimizer step,
 # fed by stream.py with SAO_IN_FLIGHT rollouts open. Each step's checkpoint
 # reaches the engines as weight files. Generation window 24k. Started by run.sh with
-# SAO_SERVE_YAML=serve-30b-multi.yaml SAO_DRIVER=stream.py; run.sh then mounts recipe-30b-multi.yaml, the SAO
-# recipe, on the drivers' scenario.
+# SAO_SERVE_YAML=serve-30b-multi.yaml SAO_DRIVER=stream.py; run.sh then mounts recipe-30b-multi.yaml, the recipe
+# file of the sao algorithm, on the drivers' scenario.
 
 reef:
   host: 127.0.0.1
@@ -18,7 +18,7 @@ reef:
 inference:
   num-gpus: "${SAO_ROLLOUT_GPUS}"
   tensor-parallel-size: "4"
-  # A 61k-token thinking rollout takes many minutes; the backend timeout must
+  # A long thinking rollout takes many minutes; the backend timeout must
   # cover it.
   timeout-s: 1800
   options:
@@ -26,7 +26,7 @@ inference:
     # Required by Reef's SGLang inference backend (#432).
     disable-radix-cache: true
     incremental-streaming-output: true
-    # Eight concurrent 61k-token rollouts: the KV pool must leave room for the
+    # Concurrent long rollouts: the KV pool must leave room for the
     # prefill logits of a chunk (all-gathered across TP with return_logprob),
     # which is what ran out of memory at the default fraction after the first
     # weight update.
@@ -74,7 +74,7 @@ training:
     recompute-granularity: "full"
     recompute-method: "uniform"
     recompute-num-layers: "1"
-    # Paper generation window (61,440 of a 65,536 sequence).
+    # The 24,576-token generation window of recipe-30b-multi.yaml inside a 28,672-token sequence.
     seq-length: "28672"
     no-save-optim: true
     use-dynamic-batch-size: true

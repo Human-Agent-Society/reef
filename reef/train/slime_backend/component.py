@@ -471,8 +471,9 @@ class SlimeJobRunner(SlimeJobs):
         # The learning-rate schedule state of the actor workers; None is Slime's configured scheduler.
         self.schedule_state: LearningRateScheduleState | None = None
         self.next_rollout_id = int(args.start_rollout_id or 0)
-        # The workers loaded the checkpoint of the rollout before the next one, or the startup weights. A job
-        # that a restart stopped after Megatron saved that rollout writes that rollout's start when it resumes.
+        # The workers loaded the checkpoint of the rollout before the next one, which load_start_checkpoint sets from
+        # the rollout that they load, or the startup weights. A job that a restart stopped after Megatron saved that
+        # rollout writes that rollout's start when it resumes.
         self.loaded_rollout_id: int | None = self.next_rollout_id - 1 if self.next_rollout_id > 0 else None
         super().__init__(args, lora=lora)
         # A job that continues an earlier rollout saves after the latest one, which Megatron's tracker names, so no

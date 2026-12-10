@@ -95,7 +95,8 @@ benchmark_scores, error}``; a repeated ``start_id`` returns it in its current st
    .. code:: json
 
       {"evaluation_id": "e1a2...", "state": "running", "request": {"artifact_id": "8f3c...", "...": "..."},
-       "created_at": 1767000000.0, "finished_at": null, "mean_score": null, "error": null}
+       "created_at": 1767000000.0, "finished_at": null, "policy_evaluation": null, "mean_score": null,
+       "benchmark_scores": [], "error": null}
 
 Read evaluation capabilities
 ----------------------------
@@ -369,8 +370,9 @@ Retry failed rollouts
 Runs the failed, unscored rollouts again; earlier calls and attempt counts stay. At the end, the activation rule
 applies. After ``max_failed_fraction`` stopped an evaluation, retry, then resume.
 
-**Request:** optional JSON body ``{"max_concurrent_rollouts": <n or null>}``; without it the limit stays, null
-removes it.
+**Request:** optional JSON body ``{"max_concurrent_rollouts": <n or null>, "timed_out": <bool>}``. Without
+``max_concurrent_rollouts`` the limit stays, and null removes it. With ``"timed_out": true``, the retry also runs the
+rollouts that scored after their agent ran out of time (``AgentTimeoutError``). The new attempt replaces the score.
 
 **Response:** 202 with the ``running`` evaluation.
 
@@ -381,7 +383,7 @@ removes it.
    400
        Another key or value.
    409
-       No failed rollout, or the rollouts expired.
+       No rollout to run again, or the rollouts expired.
 
 Resume an evaluation
 --------------------
@@ -395,7 +397,8 @@ Resume an evaluation
 Runs the cancelled, early-stopped and never-started rollouts, as retry does. Work that a restart lost counts as
 failed, not resumed.
 
-**Request:** as for retry.
+**Request:** optional JSON body ``{"max_concurrent_rollouts": <n or null>}``, as for retry.
+``timed_out`` returns 400.
 
 **Response:** 202 with the ``running`` evaluation.
 

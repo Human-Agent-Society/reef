@@ -13,7 +13,7 @@ import pytest
 import sqlalchemy.exc
 from tests.control.recipe.support import (
     DESCRIPTION,
-    InlineWorker,
+    InlineGenerations,
     ScriptedGenerator,
     finished_job,
     generated,
@@ -45,7 +45,6 @@ from reef.core.reports import ScoredRolloutReport
 from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.core.values import deep_merge
-from reef.execution.jobs import SupportsReceipt
 from reef.inference.http import InferenceProxyRuntime
 from reef.samples import NoSamples, NoStage, RecordSet, SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
@@ -216,25 +215,25 @@ class OverlapGenerator(ScriptedGenerator):
             self.in_flight -= 1
 
 
-class DeferredWorker(InlineWorker):
-    """Takes a round the moment it is submitted and runs it on ``finish``; the outcome lands on the next poll."""
+class DeferredGenerations(InlineGenerations):
+    """Takes a job the moment it is submitted and runs it on ``finish``; the outcome lands on the next poll."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.waiting: list[SupportsReceipt] = []
+        self.waiting: list[GenerationJob | DeliveryJob] = []
 
-    def submit(self, job: SupportsReceipt) -> bool:
+    def submit(self, job: GenerationJob | DeliveryJob) -> bool:
         self.submitted.append(job)
         self.waiting.append(job)
         return True
 
     def finish(self) -> None:
         """Run every job taken so far, on this thread; the next poll hands their outcomes back."""
-        if self.generation is None:
+        if self.runner is None:
             raise RuntimeError("no generation bound")
         jobs, self.waiting = self.waiting, []
         for job in jobs:
-            self.outcomes.append(asyncio.run(self.generation.run(job)))
+            self.outcomes.append(asyncio.run(self.runner.run(job)))
 
 
 def task_storage(tmp_path: Path, scenario: str = "tasks") -> TaskStorage:
@@ -256,7 +255,7 @@ def unfinished(p: TrainingPipeline) -> int:
     return stage.unfinished_task_count()
 
 
-def generation_numbers(worker: InlineWorker | DeferredWorker) -> list[int]:
+def generation_numbers(worker: InlineGenerations | DeferredGenerations) -> list[int]:
     """The generations that the worker took, in order."""
     return [job.generation for job in worker.submitted if isinstance(job, GenerationJob)]
 
@@ -327,7 +326,9 @@ def test_a_check_that_cannot_run_is_retried_from_the_saved_candidates_then_skipp
     assert pipeline.stage.task_store.generation(0).pending_indices == (1,)
     assert "the checks could not run" in pipeline.status()["task_generation"]["last_error"]
     task_generator.failing = None
-    outcome = asyncio.run(pipeline.stage.run(GenerationJob(receipt="generation-00000", generation=0)))
+    outcome = asyncio.run(
+        pipeline.stage.generation_runner.run(GenerationJob(receipt="generation-00000", generation=0))
+    )
     assert isinstance(outcome, GenerationOutcome) and len(outcome.tasks) == 2
     assert len(task_generator.requests) == 1
     assert pipeline.stage.task_store.generation(0).is_complete
@@ -411,7 +412,7 @@ def test_an_invalid_task_comes_back_with_its_errors_and_is_never_handed_out(tmp_
 
 
 def test_a_round_that_ran_no_task_does_not_block_the_next_one(tmp_path: Path) -> None:
-    worker = DeferredWorker()
+    worker = DeferredGenerations()
     p, _ = rounds(tmp_path, ScriptedGenerator([]), worker=worker)
     assert not p.ready(BATCH_SIZE) and generation_numbers(worker) == [0]
     worker.finish()
@@ -446,14 +447,14 @@ def test_results_that_the_generator_did_not_take_are_sent_again_by_a_later_job(t
     assert p.status()["task_generation"]["last_error"] == "the generator lost its state directory"
     assert 0 not in delivered_generations(p.stage.task_store)
     task_generator.failing_results = False
-    assert asyncio.run(p.stage.deliver_results()) == ""
+    assert asyncio.run(p.stage.generation_runner.deliver_results()) == ""
     assert task_generator.result_generations == [0, 0], "the second delivery reached it"
     assert 0 in delivered_generations(p.stage.task_store)
-    assert asyncio.run(p.stage.deliver_results()) == "" and len(task_generator.results) == 2
+    assert asyncio.run(p.stage.generation_runner.deliver_results()) == "" and len(task_generator.results) == 2
 
 
 def test_a_worker_that_refuses_a_round_stops_the_rounds_with_the_reason(tmp_path: Path) -> None:
-    worker = InlineWorker()
+    worker = InlineGenerations()
     p, _ = rounds(tmp_path, ScriptedGenerator([generated(0, 0)]), worker=worker, rounds=2)
     worker.close()
     assert not looked(p) and not p.background_jobs_running()
@@ -497,7 +498,7 @@ def test_a_restart_hands_out_the_saved_tasks_that_did_not_train_without_generati
 def test_a_task_that_an_earlier_generation_published_is_rejected_as_a_duplicate(tmp_path: Path) -> None:
     first = generated(0, 0, 1)
     task_generator = ScriptedGenerator([first, (first[0], *generated(1, 5))])
-    worker = DeferredWorker()
+    worker = DeferredGenerations()
     p, _ = rounds(tmp_path, task_generator, worker=worker, rounds=2, jobs_per_round=1)
     for _ in range(3):
         p.ready(BATCH_SIZE)
@@ -522,8 +523,11 @@ def test_a_restart_sends_results_that_the_generator_did_not_receive(tmp_path: Pa
     train_job(first)
     first.close()
     task_generator = ScriptedGenerator()
-    worker = DeferredWorker()
+    worker = DeferredGenerations()
     restarted, _ = rounds(tmp_path, task_generator, worker=worker, rounds=1)
+    # The stage asks for nothing before control gives it its queue, after the start.
+    assert worker.submitted == []
+    restarted.ready(BATCH_SIZE)
     assert [job.receipt for job in worker.submitted] == ["delivery"], "no round is due, yet the results go out"
     worker.finish()
     restarted.ready(BATCH_SIZE)
@@ -701,7 +705,7 @@ def test_a_collection_round_starts_without_a_share_of_sessions(tmp_path: Path) -
 
 
 def test_a_source_sessions_records_stay_until_the_round_that_uses_it_finishes(tmp_path: Path) -> None:
-    worker = DeferredWorker()
+    worker = DeferredGenerations()
     p, _ = rounds(tmp_path, ScriptedGenerator(), worker=worker, **SOURCES)
     sessions(p, "a")
     sessions(p, "untagged", tags={})
@@ -742,7 +746,7 @@ def test_replayed_sessions_of_a_complete_generation_are_not_used_again_and_do_no
     tmp_path: Path,
 ) -> None:
     config: dict[str, Any] = {"rounds": 2, "source_tag": "source=session", "source_records_per_round": 1}
-    worker = DeferredWorker()
+    worker = DeferredGenerations()
     first, _ = rounds(tmp_path, ScriptedGenerator([generated(0, 0)]), worker=worker, **config)
     sessions(first, "a")
     first.ready(BATCH_SIZE)
@@ -775,7 +779,7 @@ def test_a_processor_configuration_that_cannot_train_is_refused(config: dict[str
         processor(**config)
 
 
-def test_rounds_need_a_description_the_generator_and_task_storage() -> None:
+def test_rounds_need_a_description_the_generator_and_task_storage(tmp_path: Path) -> None:
     def built(**config: object) -> GeneratedTaskSamples:
         context = PipelineContext("tasks")
         sample_settings, _ = stage_settings({"rounds": 1, **config})
@@ -789,6 +793,12 @@ def test_rounds_need_a_description_the_generator_and_task_storage() -> None:
         built(description="x", generator_url="${endpoints.generator}")
     with pytest.raises(ValueError, match="task storage"):
         built(description="x", generator_url="http://g:8910")
+    # The samples service builds the class with the task storage alone; only the stage needs the samples.
+    context = PipelineContext("tasks", task_storage=task_storage(tmp_path))
+    sample_settings, _ = stage_settings({"rounds": 1, "description": "x", "generator_url": "http://g:8910"})
+    samples = GeneratedTaskSamples(context, sample_settings, task_generator=ScriptedGenerator())
+    with pytest.raises(ValueError, match="samples of a scenario session"):
+        samples.make_stage(context)
 
 
 # ---------------------------------------------------------------------------- replay from the trainer's records
@@ -815,7 +825,7 @@ def source_report(name: str, calls: Sequence[AgentRecord]) -> AgentRecord:
 def replaying_trainer(
     tmp_path: Path,
     task_generator: ScriptedGenerator,
-    worker: InlineWorker,
+    worker: InlineGenerations,
     *,
     records: RecordStore | None = None,
     **config: object,
@@ -834,10 +844,10 @@ def replaying_trainer(
             sample_settings,
             task_generator=task_generator,
             generator_client=StandInGenerator(tmp_path / "tasks"),
-            worker=worker,
+            generations=worker,
         )
         pipeline = TrainingPipeline(context, samples=generation, jobs=job_data_stage(batch_settings, context))
-        worker.generation = pipeline.stage
+        worker.runner = pipeline.stage.generation_runner
         return pipeline
 
     trainer = Trainer.build(
@@ -866,7 +876,7 @@ def replayed_records(scenario_store: ScenarioStore, record_ids: Sequence[str]) -
 
 def test_sessions_that_wait_keep_their_call_ids_and_a_restart_resumes_the_same_round(tmp_path: Path) -> None:
     config: dict[str, Any] = {"generation_attempts": 1, **SOURCES}
-    worker = DeferredWorker()
+    worker = DeferredGenerations()
     trainer, scenario_store = replaying_trainer(tmp_path, FailingGenerator(), worker, **config)
     session_calls = {"a": source_calls("a", 3), "b": source_calls("b", 2), "c": source_calls("c", 2)}
     session_calls["untagged"] = source_calls("untagged", 2, tags={"source": "other"})
@@ -900,7 +910,7 @@ def test_sessions_that_wait_keep_their_call_ids_and_a_restart_resumes_the_same_r
     trainer.close()
 
     # A restart replays the records: the sessions wait again, and the first round resumes generation 0.
-    restarted_worker = DeferredWorker()
+    restarted_worker = DeferredGenerations()
     restarted, _ = replaying_trainer(tmp_path, ScriptedGenerator(), restarted_worker, **config)
     restarted.produce_samples()
     restarted_stage = generated_task_stage(restarted)
@@ -940,7 +950,7 @@ class CountedRecords(ItemRecordStore):
 
 
 def counted_trainer(
-    tmp_path: Path, task_generator: ScriptedGenerator, worker: InlineWorker, **config: object
+    tmp_path: Path, task_generator: ScriptedGenerator, worker: InlineGenerations, **config: object
 ) -> tuple[Trainer, ScenarioStore, CountedRecords]:
     """``replaying_trainer`` over the records of the scenario session under ``tmp_path``, which count their reads."""
     _, samples = scenario_session(tmp_path)
@@ -950,7 +960,7 @@ def counted_trainer(
 
 
 def test_records_pushed_into_a_trainers_pipeline_keep_their_bodies(tmp_path: Path) -> None:
-    worker = DeferredWorker()
+    worker = DeferredGenerations()
     trainer, _, counted = counted_trainer(tmp_path, ScriptedGenerator(), worker, **SOURCES)
     calls = source_calls("a", 2)
     pushed = [*calls, source_report("a", calls)]
@@ -967,7 +977,7 @@ def test_records_pushed_into_a_trainers_pipeline_keep_their_bodies(tmp_path: Pat
 def test_a_round_reads_the_stored_calls_of_each_session_at_once_and_leaves_out_one_that_is_gone(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    worker = DeferredWorker()
+    worker = DeferredGenerations()
     config = {**SOURCES, "source_records_per_round": 4, "min_source_records_per_round": 4}
     trainer, scenario_store, counted = counted_trainer(tmp_path, ScriptedGenerator(), worker, **config)
     # Scenario other of the same owner recorded the sessions x and y, which scenario tasks uses (RFC #1219).
@@ -1013,7 +1023,7 @@ def test_a_round_reads_the_stored_calls_of_each_session_at_once_and_leaves_out_o
 
 
 def test_a_replay_reads_no_call_to_tell_a_source_session_or_to_replay_a_complete_one(tmp_path: Path) -> None:
-    worker = DeferredWorker()
+    worker = DeferredGenerations()
     trainer, scenario_store = replaying_trainer(tmp_path, ScriptedGenerator(), worker, **SOURCES)
     for name, call_count in (("a", 3), ("b", 2)):
         calls = source_calls(name, call_count)
@@ -1026,7 +1036,7 @@ def test_a_replay_reads_no_call_to_tell_a_source_session_or_to_replay_a_complete
 
     _, samples = scenario_session(tmp_path)
     counted = CountedRecords(samples.data, samples.owner, "tasks")
-    restarted_worker = DeferredWorker()
+    restarted_worker = DeferredGenerations()
     restarted, _ = replaying_trainer(tmp_path, ScriptedGenerator(), restarted_worker, records=counted, **SOURCES)
     restarted.produce_samples()
     # The trainer reads only the reference of each report, to check that it is stored. Telling the source sessions
@@ -1058,7 +1068,7 @@ def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(tmp_path:
         calls = source_calls(f"s{index}", call_count, filler="x" * 2000)
         scenario_store.records.append_many([*calls, source_report(f"s{index}", calls)])
     all_bodies = decoded_bytes(scenario_store.records, "tasks")
-    worker = DeferredWorker()
+    worker = DeferredGenerations()
     trainer, _ = replaying_trainer(tmp_path, ScriptedGenerator(), worker, **SOURCES)
     tracemalloc.start()
     try:
@@ -1103,7 +1113,7 @@ def test_the_recipe_binds_the_objective_and_its_stages() -> None:
     check_recipe_objects(recipe, training_live())
     assert recipe.parameters_by_kind("slime")["task"]["rollout"] == ROLLOUT, "every job is a task job"
     built = TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
-    assert isinstance(built.samples, GeneratedTaskSamples) and built.stage.worker is None, "no round runs"
+    assert isinstance(built.samples, GeneratedTaskSamples) and built.stage.generations is None, "no round runs"
     assert isinstance(built.jobs, GeneratedTaskJobData)
     assert (built.jobs.job_samples, built.buffer_size) == (1, 4), "a job takes one to four tasks"
     built.close()
@@ -1305,7 +1315,7 @@ def test_a_task_whose_result_cannot_be_saved_still_trains_and_the_next_job_saves
     assert set(rollout_results(store)) == {"harbor-00000-001"}
     assert p.status()["task_store"]["trained"] == 2, "the job's submission committed, so both tasks trained"
     store.write_document = write_document
-    assert asyncio.run(p.stage.run(DeliveryJob(receipt="delivery"))).error == ""
+    assert asyncio.run(p.stage.generation_runner.run(DeliveryJob(receipt="delivery"))).error == ""
     assert 0 in delivered_generations(store), "the next job saved the result, so the feedback went out"
 
 
@@ -1355,13 +1365,13 @@ def test_a_generation_checks_up_to_validation_concurrency_candidates_at_once(
 @pytest.mark.unit
 def test_a_generation_past_its_deadline_stops_the_checks_that_run(tmp_path: Path) -> None:
     task_generator = OverlapGenerator([generated(0, 0, 1, 2, 3)], delay=0.3)
-    worker = DeferredWorker()
+    worker = DeferredGenerations()
     p, _ = rounds(tmp_path, task_generator, worker=worker, validation_concurrency=2, generation_deadline_seconds=0.1)
     p.ready(BATCH_SIZE)
     (job,) = worker.waiting
 
     async def generation_then_wait() -> None:
-        await p.stage.run(job)
+        await p.stage.generation_runner.run(job)
         # A check left running would end within this wait.
         await asyncio.sleep(0.5)
 
@@ -1504,7 +1514,9 @@ def test_a_task_that_trained_before_its_result_was_saved_gets_it_when_the_restar
     rewards = {"harbor-00000-000": [1.0, 0.0], "harbor-00000-001": [1.0, 0.0]}
     again.job_ended(JobOutcome("job", "tinker", "finished", {"rollout_rewards": rewards}))
     assert rollout_results(again.stage.task_store)["harbor-00000-000"].rollout_rewards == (1.0, 0.0)
-    assert asyncio.run(again.stage.deliver_results()) == "" and task_generator.result_generations == [0]
+    assert asyncio.run(
+        again.stage.generation_runner.deliver_results()
+    ) == "" and task_generator.result_generations == [0]
 
 
 def test_a_round_that_ran_out_of_attempts_is_retried_with_the_same_sessions(tmp_path: Path) -> None:
@@ -1566,7 +1578,7 @@ def stop_after_one_attempt(
 ) -> None:
     """Run one attempt of generation 0 on session a, then stop the process before a retry. With ``monkeypatch``, the
     save of the generation's candidates fails after ``generate`` returned them."""
-    worker = DeferredWorker()
+    worker = DeferredGenerations()
     p, _ = rounds(tmp_path, task_generator, worker=worker, **ONE_ATTEMPT)
 
     def failing_write_candidates(*, generation: int, directories: tuple[Path, ...]) -> GenerationState:
@@ -1634,7 +1646,7 @@ def test_a_generation_keeps_its_number_when_retention_deleted_one_of_its_session
     task_generator = (
         ScriptedGenerator([generated(0, 0)], failing="harbor-00000-000") if candidates_saved else FailingGenerator()
     )
-    worker = DeferredWorker()
+    worker = DeferredGenerations()
     trainer, _, counted = counted_trainer(tmp_path, task_generator, worker, generation_attempts=1, **SOURCES)
     # Scenario other of the same owner recorded the sessions x and y, which scenario tasks uses.
     data, owner = counted.data, counted.owner
@@ -1690,7 +1702,7 @@ def test_a_store_of_older_reef_finishes_its_newest_incomplete_generation_first(t
 
 def test_a_generation_whose_checks_always_fail_ends_at_its_failure_limit_across_a_restart(tmp_path: Path) -> None:
     config = {**ONE_ATTEMPT, "generation_failure_limit": 3}
-    worker = DeferredWorker()
+    worker = DeferredGenerations()
     p, _ = rounds(tmp_path, ScriptedGenerator([generated(0, 0)], failing="harbor-00000-000"), worker=worker, **config)
     sessions(p, "a")
     # Two rounds fail one attempt each, then the process stops.

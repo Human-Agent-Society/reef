@@ -23,7 +23,7 @@ from typing import Any, Self
 
 import pytest
 from tests.support.record_stage import counting_jobs, inference, report
-from tests.support.record_stages import JudgedTurns
+from tests.support.record_stages import Judge, JudgedTurns
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT, job_sized_stages
 from tests.support.samples_service import make_samples
@@ -32,8 +32,6 @@ from tests.support.trainers import give_requests
 from tests.support.trajectories import policy_trajectory
 
 from recipes.beta.coral.recipe import CoralRecipe
-from recipes.sdpo import SDPOReport
-from recipes.sdpo.recipe import SDPORecipe
 from recipes.tttd import TTTDGroupedRolloutReport
 from recipes.tttd.recipe import TTTDRecipe
 from reef.control.recipe.stages import PipelineSpec
@@ -41,17 +39,19 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import NoSettings
-from reef.core.reports import Report, TeacherContextReport
+from reef.core.reports import GridRolloutReport, Report, TeacherContextReport
 from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import SupportsReceipt
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples, Samples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.distill import DistillSamples
+from reef.samples.grid import GridSamples
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train import PipelineContext
 from reef.train.jobs import DistillJobData, Jobs, JobsSettings
+from reef.train.jobs.grid import SiblingDemonstrationJobData
 from reef.train.jobs.traces import TraceJobData
 from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
@@ -106,7 +106,7 @@ def describe_item(item: Sample) -> dict[str, object]:
         "training": described,
         "recipe": {
             name: json_value(metadata[name])
-            for name in ("tttd", "coral", "sdpo", "task", "teacher")
+            for name in ("tttd", "coral", "grid", "task", "teacher")
             if name in metadata
         },
     }
@@ -315,13 +315,9 @@ THRESHOLD_STAGES = PipelineSpec(samples=ThresholdSamples, jobs=ThresholdJobData)
 SLOT_GROUP_STAGES = PipelineSpec(samples=SlotGroupSamples, jobs=SlotJobData)
 ORDERED_MIX_STAGES = PipelineSpec(samples=OrderedMixSamples, jobs=SlotJobData)
 DISTILL_STAGES = PipelineSpec(samples=DistillSamples, jobs=DistillJobData)
+GRID_STAGES = PipelineSpec(samples=GridSamples, jobs=SiblingDemonstrationJobData)
 #: The harness-evolution pipeline of reported traces.
 TRACE_STAGES = PipelineSpec(samples=ReportSamples, jobs=TraceJobData)
-
-
-@dataclass(frozen=True)
-class ToyJob(SupportsReceipt):
-    pass
 
 
 @dataclass(frozen=True)
@@ -329,31 +325,21 @@ class ToyJudgment(SupportsReceipt):
     good: bool = True
 
 
-class ImmediateWorker:
-    """A worker that judges each job when the pipeline next polls."""
+class EveryRunJudge(Judge):
+    """Judges every run as it is made: a run whose ID starts with ``bad`` is not good."""
 
-    def __init__(self) -> None:
-        self.ready: list[ToyJudgment] = []
-
-    def submit(self, job: ToyJob) -> bool:
-        self.ready.append(ToyJudgment(job.receipt, good=not job.receipt.startswith("bad")))
-        return True
-
-    def poll(self) -> list[ToyJudgment]:
-        judgments, self.ready = self.ready, []
-        return judgments
-
-    def close(self) -> None:
-        return None
+    def judgment(self, set_id: str) -> SupportsReceipt | None:
+        self.asked.append(set_id)
+        return ToyJudgment(set_id, good=not set_id.startswith("bad"))
 
 
 class ToySamples(JudgedTurns):
-    """Judges the records at the next poll, as one-token stub samples: a record that ``track`` marks waits, and a record
-    whose payload names ``completes`` finishes that receipt; a judgment that is not good cannot train. The pipeline's
-    bound (``max_artifact_lag`` of the stream's samples config) judges its samples."""
+    """Judges the records as their samples are made, as one-token stub samples: a record that ``track`` marks waits,
+    and a record whose payload names ``completes`` finishes that receipt; a judgment that is not good cannot train.
+    The pipeline's bound (``max_artifact_lag`` of the stream's samples config) judges its samples."""
 
     def __init__(self) -> None:
-        super().__init__(ImmediateWorker())
+        super().__init__(EveryRunJudge())
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
@@ -365,9 +351,6 @@ class ToySamples(JudgedTurns):
 
     def completes(self, record: AgentRecord) -> str | None:
         return record.payload.get("completes")
-
-    def job(self, receipt: str) -> SupportsReceipt:
-        return ToyJob(receipt)
 
     def make_sample(self, record: AgentRecord, judgment: SupportsReceipt) -> TrajectorySample | None:
         if not isinstance(judgment, ToyJudgment) or not judgment.good:
@@ -579,7 +562,9 @@ def sdpo_records(step: int, rollout: int, *, score: float, question: str = "What
         },
         artifact_id="slime-v3",
     )
-    body = SDPOReport(step=step, group=0, rollout=rollout, score=score, teacher_context="").to_dict(references=(name,))
+    body = GridRolloutReport(step=step, group=0, rollout=rollout, score=score, teacher_context="").to_dict(
+        references=(name,)
+    )
     return [
         record,
         AgentRecord.create(
@@ -667,7 +652,7 @@ def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
             coral_steps(),
         ),
         "distill_overflow": (StreamRun(DISTILL_STAGES, distill, TeacherContextReport), distill_steps()),
-        "sdpo": (StreamRun(SDPORecipe.pipeline_spec(), sdpo, SDPOReport), sdpo_steps()),
+        "sdpo": (StreamRun(GRID_STAGES, sdpo, GridRolloutReport), sdpo_steps()),
         "computed_exact_version": (StreamRun(TOY_COMPUTED_STAGES, job_samples=2), computed_steps()),
         "computed_window": (
             StreamRun(TOY_COMPUTED_STAGES, stage_configs(samples={"max_artifact_lag": 1}), job_samples=2),

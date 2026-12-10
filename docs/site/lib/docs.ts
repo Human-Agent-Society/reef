@@ -103,7 +103,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     ],
   },
   {
-    // Recipes: what a scenario mounts, and the methods that a recipe file can run.
+    // Recipes: what a scenario mounts, the recipes, and the built-in algorithms that a recipe file names.
     title: "Recipes",
     files: [
       "user-guide/recipes.rst",
@@ -113,14 +113,14 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       // Methods of Reef's own classes
       "user-guide/recipes/sft.rst",
       "user-guide/recipes/generated-tasks.rst",
-      // Weight training
+      // Recipes with control of their own
+      "../recipes/tttd/README.md",
+      "../recipes/openclawrl/README.md",
+      // The examples of the built-in algorithms: weight training, then harness evolution
       "../recipes/sao/README.md",
       "../recipes/sdft/README.md",
       "../recipes/sdpo/README.md",
       "../recipes/opd/README.md",
-      "../recipes/tttd/README.md",
-      "../recipes/openclawrl/README.md",
-      // Harness evolution
       "../recipes/gepa/README.md",
       "../recipes/meta_harness/README.md",
       "../recipes/ace/README.md",

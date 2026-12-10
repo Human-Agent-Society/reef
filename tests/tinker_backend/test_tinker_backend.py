@@ -16,11 +16,9 @@ from typing import Any
 import pytest
 import yaml
 from tests.support.job_data import job_data_ref
-from tests.support.objectives import TINKER_ALGORITHMS
 from tests.support.serving import wait_for_serving
 from tests.support.tinker_client import MODEL, UNTRAINED, ModelClients, ModelSamplers, RemoteClient, SameSampler
 
-from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
@@ -52,6 +50,7 @@ from reef.train.tinker_backend.launch import TinkerDeployment, component_factory
 from reef.train.tinker_backend.objectives import resolve_objective
 from reef.train.tinker_backend.objectives.base import TokenRow
 from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss, ImportanceSamplingLoss
+from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.settings import TinkerSettings
 from reef.train.tinker_backend.signals import TrainingSignal
@@ -572,7 +571,7 @@ def test_skip_and_an_algorithm_of_another_backend_do_not_mutate_remote(component
     skipped = train(component, batch(), reference(SkippingObjective()))
     assert skipped.state == "finished" and skipped.checkpoints == ()
     with pytest.raises(ValueError, match="must name a class that inherits TinkerAlgorithm"):
-        train(component, batch(2), "recipes.sao.slime.algorithm:SaoAlgorithm")
+        train(component, batch(2), "reef.train.slime_backend.objectives.sao.algorithm:SaoAlgorithm")
     assert not client.calls
 
 
@@ -734,8 +733,8 @@ def test_loss_alignment_mask_and_ttdd_centered_kl():
     inputs = TttdTinkerAlgorithm().inputs(rows, [[-0.5, -0.8], [-0.7]], kl_coef=0.1)
     assert inputs[0]["advantages"] == pytest.approx([0, 1.99, 2.0])
     assert inputs[1]["advantages"] == pytest.approx([-0.99])
-    assert resolve_objective(TINKER_ALGORITHMS["tttd"]).needs_base_logprobs
-    assert isinstance(resolve_objective(TINKER_ALGORITHMS["tttd"]), TttdTinkerAlgorithm)
+    assert resolve_objective("tttd").needs_base_logprobs
+    assert isinstance(resolve_objective("tttd"), TttdTinkerAlgorithm)
 
 
 @pytest.mark.parametrize(

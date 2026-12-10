@@ -2,7 +2,7 @@
 
 A scenario's trainers read its training samples, and the record items of other scenarios that it uses, from the data
 store (``reef.storage.scenario.samples``), so a write needs no copy of them. Control still runs a sync of each scenario that a
-write touched: it wakes the scenario's trainers and its samples service, which read the new and changed items. The data service writes the data store;
+write touched: it wakes the scenario's trainers, whose record selections read the new and changed items. The data service writes the data store;
 after each write it asks control for the sync with a ``data_sync`` item in control's sync queue
 (``request_data_sync``).
 """

@@ -49,6 +49,7 @@ from reef.control.operations.evaluation_results import (
     rollout_cancelled,
     rollout_ended,
     rollout_failed,
+    rollout_timed_out,
     rollout_work,
     template_work,
 )
@@ -344,6 +345,7 @@ class ArtifactEvaluations:
         changes: Mapping[str, object] | None = None,
         *,
         expected_attempts: Mapping[str, int] | None = None,
+        timed_out: bool = False,
     ) -> StoredEvaluation | None:
         """Run the failed rollouts of the evaluation ``evaluation_id`` of ``scenario`` once more, and return the
         evaluation, which runs (RFC #1340); None when the scenario has no such evaluation.
@@ -352,6 +354,9 @@ class ArtifactEvaluations:
         score (``rollout_failed``). A rollout that a cancel or a stop of the evaluation ended did not fail
         (``rollout_cancelled``): a retry leaves it, and the rollouts that never started, to ``resume``. After a retry
         of a cancelled or stopped evaluation, the evaluation fails with that error again once the failed rollouts end.
+
+        With ``timed_out``, the retry also runs again each rollout that scored after its agent ran out of the task's
+        time (``rollout_timed_out``). Its new attempt replaces its score.
 
         ``expected_attempts`` optionally maps rollout IDs to their attempt counts when the caller selected them.
         Only those failed attempts run again. Replays leave queued, running, waiting, and later attempts unchanged.
@@ -362,10 +367,16 @@ class ArtifactEvaluations:
         ``RetrySelectionConflictError`` when the queue no longer holds a selected rollout with a count of 1 or more,
         but holds a later rollout of its run: retention deleted it after the caller read it.
 
-        ``EvaluationStateConflictError`` for an unbounded retry with no failed rollout. ``run_again`` gives the rest.
+        ``EvaluationStateConflictError`` for an unbounded retry with no rollout to run again. ``run_again`` gives the
+        rest.
         """
         return self.run_again(
-            scenario, evaluation_id, resumes=False, changes=changes, expected_attempts=expected_attempts
+            scenario,
+            evaluation_id,
+            resumes=False,
+            changes=changes,
+            expected_attempts=expected_attempts,
+            timed_out=timed_out,
         )
 
     def resume(
@@ -391,6 +402,7 @@ class ArtifactEvaluations:
         resumes: bool,
         changes: Mapping[str, object] | None = None,
         expected_attempts: Mapping[str, int] | None = None,
+        timed_out: bool = False,
     ) -> StoredEvaluation | None:
         """Run once more the rollouts of the evaluation ``evaluation_id`` of ``scenario`` that ``resume`` (when
         ``resumes``) or ``retry`` chooses, and return the evaluation, which runs; None when the scenario has no such
@@ -495,7 +507,9 @@ class ArtifactEvaluations:
                 again = [
                     item
                     for item in items
-                    if rollout_ended(item) and rollout_failed(item) and not rollout_cancelled(item)
+                    if rollout_ended(item)
+                    and not rollout_cancelled(item)
+                    and (rollout_failed(item) or (timed_out and rollout_timed_out(item)))
                 ]
                 if expected_attempts is not None:
                     by_id = {item.id: item for item in items}
@@ -546,7 +560,10 @@ class ArtifactEvaluations:
                         self.results.settle_changed(scenario, evaluation_id)
                         return stored
                 if not again:
-                    raise EvaluationStateConflictError(f"evaluation {evaluation_id!r} has no failed rollout")
+                    raise EvaluationStateConflictError(
+                        f"evaluation {evaluation_id!r} has no failed rollout"
+                        + (" and no timed-out rollout" if timed_out else "")
+                    )
             # Before any change, read by ID the payloads that the run needs: the first rollout's, for the rollouts'
             # settings, and one rollout's of each task whose template item the queue no longer holds.
             first_again = self.queue.read(EVALUATIONS_QUEUE, again[0].id) if again else None

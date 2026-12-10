@@ -29,7 +29,8 @@ if ! kill -0 "$reef_pid" 2>/dev/null; then
     exit 1
 fi
 
-# The drivers' scenario runs the SAO recipe; the token is the one the deployment file writes.
+# The drivers' scenario mounts the recipe file, which trains with the sao algorithm; the token is the deployment
+# file's.
 python3 -m reef scenario mount sao-smoke "$PWD/$SAO_RECIPE_YAML" --token reef-local
 
 # run.py is the Harbor smoke loop; stream.py is the paper-shaped streaming driver.

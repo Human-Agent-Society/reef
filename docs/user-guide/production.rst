@@ -99,8 +99,8 @@ The other services take work from their queues, so you can run several copies of
      - Any number. One of them starts the engines
      - The GPUs, or the address of the engines
    * - samples
-     - Any number. Each trainer has one selection at a time
-     - The state, and the recipe's package
+     - Any number. They share the record sets that control sends, and keep nothing between them
+     - The state, and the recipe's package: it imports the samples class
    * - training
      - ``training.max-jobs`` jobs for each process
      - The training backend's credentials, write access to the checkpoints, and the recipe's package
@@ -146,8 +146,8 @@ A service that stops loses no work: its work waits in the queues until a process
        `the startup status <../reference/http-api-inference.rst#get-reef-scenarios-scenario-inference-status>`__
        before you send traffic. Restart inference after a reset of the coordination store
    * - samples
-     - Record selections wait in the samples queue, so no new sample and no new job
-     - The process loads each scenario on demand and takes the waiting selections
+     - The records that control sent wait in the samples queue, so no new sample and no new job
+     - The process takes the waiting items. It keeps nothing between items, so more replicas share the queue
    * - training
      - Jobs wait and use no samples. Tinker and Spindle imports return 503 after 60 seconds
      - The next worker continues each job from its checkpoints
@@ -231,7 +231,7 @@ Stop all writers, then copy:
 - the scenario, data and coordination databases, with any custom schemas;
 - the artifact repository with its Git LFS objects, or the storage of your plugin;
 - the task files, the segment files and the job directories;
-- the training checkpoints, the backend's ``state-dir`` and the harness ``harness.state_dir``.
+- the training checkpoints, the backend's ``state-dir`` and the harness ``harness.state-dir``.
 
 Working copies and caches can be built again. A Tinker artifact also needs its remote checkpoint and service.
 
@@ -288,9 +288,11 @@ Slime trains on your own GPUs. Give it the GPUs that inference does not use:
 The deployment file sets only where Slime trains. Each scenario's recipe file sets how its jobs train: the batch
 size, the optimizer and the loss (`Set Slime's options <../reference/configuration-training.rst#set-slime-s-options>`__).
 
-Slime trains on a Ray cluster: the one that Reef starts on this host, or yours at ``training.ray-address``. It trains
-one scenario for each deployment, and every weight recipe that ships trains on it. Tinker trains only ``sft`` and
-`TTT-Discover <../../recipes/tttd/README.md>`__; SAO, SDFT, SDPO, OPD and OpenClaw-RL need Slime.
+Slime trains on a Ray cluster: the one that Reef starts on this host, or yours at ``training.ray-address``. The
+scenarios of a deployment take turns on its training GPUs, each in a save root of its own. Of the built-in
+algorithms, Tinker has only ``sft`` and ``tttd`` (`TTT-Discover <../../recipes/tttd/README.md>`__). ``sao``,
+``sdft``, ``sdpo``, ``opd``, ``openclawrl`` and ``slime_dataset`` need Slime. Reef refuses to mount a recipe file
+that names an algorithm that the backend does not have.
 `Evolve a model <evolve-your-model.rst>`__ has the GPU image and the checkpoint settings,
 `Training backends <../developer-guide/production-interfaces.rst#training-backend>`__ the base class of your own
 backend, and `Training settings <../reference/configuration-settings.rst#training>`__ every key.
@@ -321,7 +323,7 @@ Run the paid smoke test once for each new state directory. It trains one step on
    python tutorials/tinker/smoke.py      # in another terminal, when /healthz answers
 
 A new scenario serves its base model. Each job restores the weights and the optimizer state, and saves at its end.
-``recipe.config.job_parameters.save_interval`` of the recipe file also saves at that interval of optimizer steps. The
+``recipe.config.job-parameters.save_interval`` of the recipe file also saves at that interval of optimizer steps. The
 next job, and a restart, continue from the last save, served or not
 (`train-from <operate.rst#train-from-an-artifact>`__ changes this). An artifact references a remote checkpoint, so
 keep the account, the project, the service and the checkpoints. Reef never deletes them, and refuses the checkpoints
@@ -329,8 +331,8 @@ of another service. An API call with an unknown result can cost credits, or leav
 
 Tinker's sampler serves each scenario's model by default, with limits. It takes text messages on
 ``/v1/chat/completions`` only; tools, multimodal content, other routes, several outputs and unknown options get 400.
-A stream arrives as one SSE reply when the answer is complete. Without a token limit, the answer can fill the context
-window (1024 tokens when the service states none), and a prompt that fills the window gets 400
+A stream arrives as one SSE reply when the answer is complete. Without a token limit, the answer can fill the rest
+of the context window, or 1024 tokens when the service states no window. A prompt that fills the window gets 400
 ``context_length_exceeded``. Use one chat template for training and serving: a sample that does not render or fit does
 not train.
 
@@ -395,7 +397,7 @@ Inference serves the current version of each scenario. Choose where the model ru
      - ``inference.backend: sglang`` or ``vllm``, ``inference.num-gpus``
      - The default is SGLang. vLLM serves full weights only
    * - A GPU host that you run
-     - ``inference.remote.url``
+     - ``inference.remote.components``
      - See below
    * - Tinker's sampler
      - ``training.backend: tinker``
@@ -420,7 +422,8 @@ To serve on a GPU host apart from Reef, install Reef and SGLang on that host and
 fails at once. Without it, a start waits until Ray can place its GPUs.
 
 Set ``REEF_REMOTE_CONTROL_TOKEN`` and ``REEF_REMOTE_INFERENCE_TOKEN`` to two different values on both hosts: the
-control token can start model code and replace weights. Prefer HTTPS for ``inference.remote.url``. One runtime
+control token can start model code and replace weights. Prefer HTTPS for the ``url`` of each entry of
+``inference.remote.components``. One runtime
 controls the host, and stopping the runtime stops the engines. When the GPU host sees Reef's files at the same paths,
 add ``--shared-filesystem`` and set ``inference.remote.shared-filesystem: true``; a new full-weight version then loads
 in place, without an upload.
@@ -450,7 +453,9 @@ each. Choose a provider:
    * - E2B
      - ``reef-infra[e2b]``
      - ``E2B_API_KEY``
-     - Starts the task's own image. A task with several Compose services needs an AgentENV deployment
+     - Starts the task's own image. A task with several Compose services needs an AgentENV deployment. Its
+       Compose file can read only the host variables that ``REEF_E2B_COMPOSE_VARIABLES`` lists, separated by
+       commas. Every task can read them.
    * - Modal
      - ``reef-infra[modal]``
      - ``MODAL_TOKEN_ID``, ``MODAL_TOKEN_SECRET``
@@ -476,8 +481,8 @@ A harness recipe uses ``sandbox.harness-runs.provider`` of the deployment file: 
 ``modal``.
 
 One evaluation process runs ``evaluation.max-sandboxes`` sandboxes at once, 4 by default. Set it to the provider's
-quota divided by the number of evaluation processes. E2B and Modal refuse ``egress_hosts`` and ``limits`` of the
-harness section. `Evaluation <../reference/http-api-evaluation.rst>`__ gives the request in full,
+quota divided by the number of evaluation processes. E2B and Modal refuse ``egress_hosts`` and ``limits`` in
+``sandbox.harness-runs``. `Evaluation <../reference/http-api-evaluation.rst>`__ gives the request in full,
 `Harness settings <../reference/configuration-harness.rst>`__ the harness sandbox keys, and
 `Sandboxes <../developer-guide/production-interfaces.rst#sandbox>`__ the base class for another provider.
 

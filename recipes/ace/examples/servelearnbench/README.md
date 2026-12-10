@@ -19,8 +19,8 @@ deterministic. Pitch needs a separately configured judge and is not included.
 | Report, source-tree reads and manual training requests | `reef_client.ReefClient` and existing HTTP routes |
 | Convert a final receipt and score into one complete trajectory | `ReportSamples` |
 | Select the report's exact sample for a request | `TraceJobData` |
-| Schedule steps, persist method state, validate and publish rules | `recipes.ace.recipe:ACERecipe` / harness backend |
-| Reflection, curation and playbook updates | `recipes.ace:ACE` |
+| Schedule steps, persist method state, validate and publish rules | `HarnessEvolutionRecipe` / harness backend |
+| Reflection, curation and playbook updates | Reef's built-in `ace` method |
 | Local process ownership, deadlines and shutdown on Volt | `reef.execution.processes.ProcessScope` |
 
 `run.py` only adapts the benchmark hooks to these components. It does not call
@@ -34,9 +34,10 @@ The example has two configuration files:
   holds no recipe or model. Its `harness` section sets the `pi` adapter and the state
   directory.
 - [recipe.yaml](recipe.yaml) is the recipe file. It names the scenario model
-  through `REEF_MODEL`, selects `ACERecipe`, sets
-  `training_mode: manual` and limits a step to two model calls. It sets no seed,
-  so each comparison starts from empty rules.
+  through `REEF_MODEL`, selects `HarnessEvolutionRecipe` with the built-in `ace`
+  method, sets `training_mode: manual` and limits a step to two model calls.
+  Its evaluation policy is `none`, so each valid update is published without
+  extra task runs. It sets no seed, so each comparison starts from empty rules.
 
 `run.py` mounts the recipe file on each scenario that it creates, as
 [`reef scenario mount`](../../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)
@@ -119,7 +120,8 @@ responses and token usage.
 Prepare an explicit bundle from the repository's Python environment. Install
 `uv` on the local PATH first. The script builds Reef, the local `reef-client`
 submodule and the pinned upstream benchmark as wheels. It includes only those
-wheels, tracked ACE source, dependency constraints and a source/checksum manifest.
+wheels, tracked ACE example files, dependency constraints and a source/checksum
+manifest. The built-in ACE method and its prompts ship in the Reef wheel.
 Add new example files to Git before bundling; untracked files are excluded.
 The source metadata hashes both staged and unstaged changes relative to HEAD.
 Keep records, transcripts and credentials outside the tracked source. The local
@@ -177,7 +179,7 @@ Separate scenarios keep test records available for inspection without admitting
 them to the learner's samples.
 The driver does not read hidden answers, drift variables, grading details or future
 tasks into context or reflection. No extra graded replay is used for candidate
-selection; `ACERecipe`'s `none` evaluation policy publishes validated updates.
+selection; the recipe file's `none` evaluation policy publishes validated updates.
 
 All episodes in a serving block read the same published rules. After the block,
 updates consume its trajectories in order. Test episodes read the rules after
@@ -194,7 +196,7 @@ that stops is incomplete and must not be reported as a complete scenario.
 
 ```bash
 .venv/bin/python -m pytest tests/api/harness/test_servelearnbench_ace.py \
-  tests/recipes/ace tests/recipes/reasoning_bank -q
+  tests/recipes/ace tests/train/harness_backend/methods/ace -q
 ```
 
 The service test uses local canned model responses, creates both scenarios

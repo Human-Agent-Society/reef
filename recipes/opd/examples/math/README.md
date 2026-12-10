@@ -1,14 +1,14 @@
 # OPD on mathematical reasoning
 
-This example distils `Qwen/Qwen3-32B` into a Qwen3-8B-Base student with the [`opd` recipe](../../README.md), and
+This example distils `Qwen/Qwen3-32B` into a Qwen3-8B-Base student with the [`opd` algorithm](../../README.md), and
 evaluates on AIME'24. Each update samples 64 prompts four times through Reef. The teacher scores every token that the
 student generated, and one optimizer step moves the student toward the teacher.
 
 - **You will:** run 55 updates and get a learning curve: the AIME'24 score of the served student every five updates.
 - **You need:** eight 80 GB GPUs with the repository's Slime GPU image (`docker/README.md`).
 
-The teacher is four times the student's size and shares only its tokenizer. So it runs on the recipe's teacher
-engine, not inside the actor.
+The teacher is four times the student's size and shares only its tokenizer. So it runs on the teacher
+engine of the deployment file's `teacher` section, not inside the actor.
 
 The method follows the
 [Thinking Machines write-up](https://thinkingmachines.ai/blog/on-policy-distillation/), which used the same
@@ -86,8 +86,8 @@ budget, prompt and scorer. The teacher control below was measured that way.
   The weights are used as published, and OPD trains a fresh rank/alpha 128 adapter on every attention and MLP
   projection, the adapter shape of the reference recipe.
 
-  The checkpoint ships a plain ChatML template without thinking tags. The setup below replaces it with the teacher's
-  Qwen3 template, which renders a single-turn prompt identically, so student and teacher read the same ids.
+  The checkpoint ships a plain ChatML template without thinking tags. [Setup](#setup-once) replaces it with the
+  teacher's Qwen3 template, which renders a single-turn prompt identically, so student and teacher read the same ids.
 - Teacher: [`Qwen/Qwen3-32B`](https://huggingface.co/Qwen/Qwen3-32B), frozen on
   its own TP2 SGLang engine. It scores the student's prompt and response ids,
   which the training component renders with the student's chat template. The
@@ -97,7 +97,7 @@ budget, prompt and scorer. The teacher control below was measured that way.
   OpenThoughts3 math. That gives 3840 prompts, 64 per update, each used once.
 - OPD: four responses per prompt at temperature 1 under a 16384-token response
   limit, 55 optimizer updates at learning rate 5e-5, the sampled-token reverse
-  KL (`recipe.algorithm.top-k: 1`) with no importance-sampling correction: one on-policy update
+  KL (the algorithm option `top-k: 1`) with no importance-sampling correction: one on-policy update
   per job. No answer labels, correctness rewards or teacher-only context.
 - Evaluation: the 30 AIME'24 questions, 16 samples per question at seeds 0 through 15, temperature 1, top-p 1, top-k
   disabled, a 30720-output-token budget (the student's 32768-token window less the prompt), the same boxed-answer
@@ -136,6 +136,6 @@ run.sh                          starts the Reef stack and runs the campaign
 run.py                          samples, reports and evaluates against the live service
 prepare.py                      pins the datasets and writes the prompts and the evaluation set
 serve.yaml                      the stack: TP2 actor, four serving engines and the TP2 teacher engine on eight GPUs
-recipe.yaml                     the opd recipe, which run.sh mounts on the campaign's scenario
+recipe.yaml                     the recipe file of the opd algorithm, which run.sh mounts on the campaign's scenario
 results/                        the learning curve of the recorded run
 ```

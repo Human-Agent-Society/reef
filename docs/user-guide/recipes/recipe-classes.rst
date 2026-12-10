@@ -1,8 +1,8 @@
 Recipe classes
 ==============
 
-A recipe names four classes, ``report``, ``samples``, ``algorithm`` and ``evaluation``, and the ``jobs`` class that
-belongs to the samples and has a default. This page gives the full contract of each base class: its methods, the rules that a subclass follows, the types that it reads and returns,
+A recipe names three classes, ``report``, ``samples`` and ``evaluation``, its ``algorithm``, which is a built-in
+name of the training backend or a class, and the ``jobs`` class that belongs to the samples and has a default. This page gives the full contract of each base class: its methods, the rules that a subclass follows, the types that it reads and returns,
 and the classes that Reef has. To learn how the classes fit together, read
 `Write a recipe <../../developer-guide/write-a-recipe.rst>`__ first.
 
@@ -56,7 +56,13 @@ Control answers 400 for a body that does not parse, and the message names the fi
 checks of Reef, with or without a report class: its ``score`` is a finite number, and its ``references`` name stored
 calls.
 
-**Classes that Reef has.** ``ScoredRolloutReport``: a required ``score``.
+**Classes that Reef has** (`reef/core/reports/ <../../../reef/core/reports/__init__.py>`__):
+
+- ``ScoredRolloutReport``: a required ``score``.
+- ``TeacherContextReport``: an optional ``teacher_context``, the text that a distillation teacher reads beyond the
+  student's request, and an optional ``score``.
+- ``GridRolloutReport``: the fields of ``TeacherContextReport``, and the required ``step``, ``group`` and
+  ``rollout`` of the rollout in its sampling grid, each at least 0.
 
 Samples
 -------
@@ -137,13 +143,13 @@ A method that learns from the recorded traffic alone subclasses ``TrajectorySamp
        def run_ends_after(self, last_call: AgentRecord, next_call: AgentRecord | None) -> float | None
        def trajectory_sample(self, run: TrajectorySet) -> TrajectorySample | None
 
-- The samples service links the calls into conversations, and cuts each conversation into runs. A run is the calls
+- Control links the calls into conversations, and cuts each conversation into runs. A run is the calls
   after the last cut, up to the call where it ends. A later call of the conversation starts the next run.
 - ``run_ends_after`` is the end condition: the seconds after ``last_call`` at which a run ends there, or None when
   none ends there. ``next_call`` is the first later call that continued or retried ``last_call``. The default ends a
   run when nothing continued its last call for ``recipe.samples.trajectory-idle-seconds`` (300).
-- A run whose end condition returns ``0`` ends as its call arrives. Any other run ends when the samples service next
-  looks after its end time.
+- A run whose end condition returns ``0`` ends as its call arrives. Any other run ends when control next looks after its
+  end time.
 - ``trajectory_sample`` makes the run's sample, or returns None for a run that trains nothing. The default is the
   run's calls as one trajectory, without a reward.
 
@@ -156,7 +162,7 @@ A method that learns from the recorded traffic alone subclasses ``TrajectorySamp
      - A conversation, after it is idle
    * - ``InferenceSamples`` (`traces.py <../../../reef/samples/traces.py>`__)
      - Each call by itself, at once: one unscored trace of each call
-   * - ``RunSamples`` of ReasoningBank (`samples.py <../../../recipes/reasoning_bank/samples.py>`__)
+   * - ``FinishedRunSamples`` (`traces.py <../../../reef/samples/traces.py>`__)
      - Each call by itself; only a call that ends with a final reply trains
 
 A class can also:
@@ -164,8 +170,13 @@ A class can also:
 - admit only some calls as calls of a conversation (``admits``), such as an agent's main turns and not its side
   calls;
 - name the call that a call follows when its messages do not continue it (``follows``), such as by a session tag;
-- have a model judge each run on a background worker before its sample (``judge_job`` and ``worker``): the stage
-  forms the run with the judge's answer in ``TrajectorySet.judgment``.
+- name the call after a run that its sample reads (``next_state``), such as the next state that a judge reads: the
+  set carries it in ``TrajectorySet.next_call``.
+
+A class whose sample calls a model, as a judge does, sets ``model_call_concurrency`` to the number of samples that
+may call it at once. Control then sends its record sets to the samples service in every deployment, so a trainer
+never waits for the model, and the samples service makes that many samples of one item at once, each on its own
+thread. ``make_samples`` of such a class may block; it must be safe to call from several threads at once.
 
 OpenClaw-RL uses all three (`samples.py <../../../recipes/openclawrl/samples.py>`__): a turn ends when its next turn
 arrives, and a judge scores it by that next turn.
@@ -185,7 +196,7 @@ Jobs
 - The result has the ID ``data_id``. Its ``samples`` are the samples that the job trains, in training order.
 - The default of a weight recipe, ``DistillJobData``, holds the samples as they come
   (`distill.py <../../../reef/train/jobs/distill.py>`__).
-- A jobs class's name ends in ``JobData`` by convention, such as ``SAOJobData``.
+- A jobs class's name ends in ``JobData`` by convention, such as ``SFTJobData``.
 - Its ``settings_type`` subclasses ``JobsSettings``, which holds ``job-samples`` and ``buffer-size``. Settings that
   subclass only ``PluginSettings`` refuse ``recipe.jobs.job-samples`` as an unknown field.
 - ``recipe.jobs.job-samples`` sets how many samples start a job.
@@ -219,7 +230,7 @@ its data may be:
 - ``max_artifact_lag`` is how many artifacts a sample may lag behind the served one. ``0``, the default, trains only
   the data of the served artifact: an on-policy loss. ``None`` trains data of any age.
 - ``recipe.algorithm.max-artifact-lag`` of the recipe file sets another bound.
-- The samples service applies the bound when it stores a sample and when the served artifact changes. It marks the
+- Control applies the bound when it stores a sample and when the served artifact changes. It marks the
   older samples stale, and no automatic job takes them.
 - A sample whose training turns no model sampled, such as an SFT demonstration, and a ``TaskSample`` never go stale.
   A recipe that trains no weights, such as a harness recipe, judges no sample stale.
@@ -256,16 +267,26 @@ The loss depends on the backend:
      - ``TinkerAlgorithm``
      - ``loss_fn`` names a loss of Tinker, and ``inputs(rows, ...)`` gives the values that it reads
 
-The attribute ``algorithm`` takes the name of a class that Reef has, one class, or one class for each backend. The
-deployment's ``training.backend`` selects the class that runs, and Reef refuses to mount a recipe that has no class
-for it (400). Each job names its class as ``package.module:Class``, so the class must be importable where the
-backend runs. ``recipe.algorithm`` of the recipe file sets its options, which each job carries as
-``algorithm_options``.
+The attribute ``algorithm`` takes the name of a built-in algorithm, one class, or one class for each backend. The
+deployment's ``training.backend`` selects the class that runs. Reef refuses to mount a recipe that has no class for
+that backend, or that names a built-in algorithm that the backend does not have (400). A job names a built-in
+algorithm by its name, and a class as ``package.module:Class``, so the class must be importable where the backend
+runs. ``recipe.algorithm`` of the recipe file sets its options, which each job carries as ``algorithm_options``.
 
 **Classes that Reef has.**
 
 - ``sft`` on both backends: cross-entropy on each reply of the model.
 - ``slime_dataset`` on Slime: Slime's own rollouts and loss on a prompt dataset.
+- ``sdft``, ``opd`` and ``sdpo`` on Slime: distillation from a teacher's distribution over the student's own reply
+  (`SDFT <../../../recipes/sdft/README.md>`__, `OPD <../../../recipes/opd/README.md>`__,
+  `SDPO <../../../recipes/sdpo/README.md>`__). A recipe file names one in ``recipe.config.job-parameters.objective``
+  and gives its options as ``algorithm_options`` there.
+- ``tttd`` on both backends: TTT-Discover's adaptive-entropic advantages of each comparison set, with a KL penalty
+  to the frozen base model (`TTT-Discover <../../../recipes/tttd/README.md>`__ and CORAL name it).
+- ``openclawrl`` on Slime: OpenClaw-RL's judged reward and distillation toward a frozen teacher that reads a hint
+  (`OpenClaw-RL <../../../recipes/openclawrl/README.md>`__ names it).
+- ``sao`` on Slime: SAO's critic beside the policy, which trains on single scored rollouts
+  (`SAO <../../../recipes/sao/README.md>`__).
 - Base classes to subclass on Tinker (`losses.py <../../../reef/train/tinker_backend/objectives/losses.py>`__):
   ``ImportanceSamplingLoss`` (the trajectory's advantage on each trained token) and ``ScoreCenteredLoss``
   (Spindle's ``cispo`` loss with score centering). ``TinkerCustomLoss``
@@ -281,8 +302,21 @@ Harness algorithm
 
    class HarnessAlgorithm:                        # reef/train/harness_backend/contract.py
        def run(self, job: HarnessJob) -> None
+       @classmethod
+       def check_recipe(cls, config, descriptor, evaluation) -> None   # optional
+       @classmethod
+       def job_samples(cls, config) -> int | None                     # optional
 
 - ``run`` is called once for each job, in a new workspace.
+- ``check_recipe`` runs when the recipe loads. It gets the method's config, the adapter and the
+  ``evolution.evaluation`` section, and raises ``PluginConfigError`` for a recipe that the method cannot run. The
+  default refuses nothing.
+- ``job_samples`` is the number of runs that one job of the method reads, or None for any number. The harness recipe
+  gives it to a ``TraceJobData`` job stage, and refuses a ``recipe.jobs.job-samples`` or ``recipe.jobs.buffer-size``
+  of another size.
+- Reef's built-in methods are ``ace``, ``gepa``, ``meta_harness``, ``reasoning_bank`` and ``reefine``
+  (`reef/train/harness_backend/methods/ <../../../reef/train/harness_backend/methods/__init__.py>`__). A recipe names
+  one by its name in ``evolution.method``, and any other method by its ``package.module:ClassName``.
 - Write only files that a part of the adapter takes: ``workspace.host()["parts"]`` lists them.
 - An unchanged tree skips the job. An exception fails the job, and Reef keeps none of its changes.
 - Take the models and the coding agent from ``job.services``. Wrap trace text in ``untrusted_text``. Keep

@@ -82,8 +82,9 @@ SERVICES: tuple[ServiceContract, ...] = (
     ServiceContract(
         name="control",
         summary=(
-            "Owns the scenarios: it accepts records and reports, runs the trainers that turn samples into training "
-            "jobs, commits new versions, decides which version serves, and queues work for the other services."
+            "Owns the scenarios: it accepts records and reports, runs the trainers, commits new versions, decides "
+            "which version serves, and queues work for the other services. Each trainer reads the new records, "
+            "groups them into record sets, and turns the samples of the sets into training jobs."
         ),
         http=(
             "The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status "
@@ -97,8 +98,10 @@ SERVICES: tuple[ServiceContract, ...] = (
             "coordination store: served models, the control lease and the work queues",
         ),
         recipe=(
-            "The report type (``Recipe.report``) and the class that makes the data of a job (``Recipe.jobs``). "
-            "The scenario's activation rule, from its recipe, decides whether a new version serves."
+            "The report type (``Recipe.report``), the samples class's choices of which records form a set "
+            "(``Recipe.samples``), when a generated-task recipe runs a task generation round, and the class "
+            "that makes the data of a job (``Recipe.jobs``). The scenario's activation rule, from its recipe, "
+            "decides whether a new version serves."
         ),
         lease="Needs the control lease. Standbys wait for it; an instance that loses it stops.",
         scaling=(
@@ -130,12 +133,26 @@ SERVICES: tuple[ServiceContract, ...] = (
     ),
     ServiceContract(
         name="samples",
-        summary="Reads new records and turns them into training samples with the recipe's samples class.",
+        summary=(
+            "Makes the samples of the record sets that control formed, with the samples class that control names, "
+            "and runs the task generation rounds of a generated-task trainer. It keeps nothing between items. In a "
+            "process that also runs control, control makes the samples of a class that calls no model itself."
+        ),
         http="None besides ``GET /healthz``.",
-        stores=("scenario storage: reads records", "data store: writes samples"),
-        recipe="The class that makes the samples (``Recipe.samples``), and the task generator of a generated-task recipe.",
+        stores=(
+            "scenario storage: reads the records and the task stores of each item's scenario",
+            "task store: a round writes the candidates and publishes the tasks that it generated",
+            "data store: reads the records that a scenario uses from other scenarios",
+        ),
+        recipe=(
+            "The samples class (``Recipe.samples``): its ``make_samples``, a judge that it calls there, and the task "
+            "generator of a generated-task recipe. The class and the generator must be importable in the process."
+        ),
         lease="No control lease.",
-        scaling="Any number of replicas. Each trainer of a scenario has one selection at a time.",
+        scaling=(
+            "Any number of replicas. They share the ``make_samples`` and ``generate_tasks`` items; the "
+            "``generate_tasks`` items of one trainer run one at a time."
+        ),
     ),
     ServiceContract(
         name="training",
@@ -197,7 +214,10 @@ SERVICES: tuple[ServiceContract, ...] = (
         summary="Answers the harness client: it gives the current harness tree and queues the trees that clients send back.",
         http="The harness routes ``/reef/harness*`` (Harness API).",
         stores=("scenario storage and artifact repository: reads commits and artifacts",),
-        recipe="The harness adapter of the harness recipe. The service refuses a recipe without a harness.",
+        recipe=(
+            "Whether the scenario's recipe trains a harness: the service answers a scenario whose recipe trains "
+            "none with 404. The deployment's ``harness`` section selects the adapter."
+        ),
         lease="No control lease. An import waits up to 30 seconds for control to commit it.",
         scaling="Any number of replicas.",
     ),

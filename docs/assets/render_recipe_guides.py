@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Rebuild the figures of the core guides and of the recipe examples: python3 docs/assets/render_recipe_guides.py
+"""Rebuild the figures of the core guides and of the algorithm examples: python3 docs/assets/render_recipe_guides.py
 
 Writes, each in a light and a dark file:
 
 - reef-loop-*.svg: one model call and its report through the services, for "Use Reef";
-- recipe-by-service-*.svg: the four classes that a recipe names at those steps, for "Write a recipe";
+- recipe-by-service-*.svg: the four parts that a recipe names at those steps, for "Write a recipe";
 - example-sdft-*.svg, example-gepa-*.svg, example-reasoning-bank-*.svg: a method's ideas at those steps, for the
-  three recipe examples;
+  examples of the algorithm sdft and the harness methods gepa and reasoning_bank ("Evolve a model" and the two
+  "Evolve a harness" pages);
 - production-choices-*.svg: where each part of a deployment can run, for "Run Reef in production";
 - production-interfaces-*.svg: the plug points of a deployment, each with its setting and its base class, for
   "Production interfaces".
@@ -60,22 +61,26 @@ LOOP_CARDS = [
 ]
 # The arrow from step 6 to step 8 is the default: the rule ``always`` asks for no evaluation.
 REEF_LOOP_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (8, 10), (10, 11), (11, 2)]
-# The classes of a recipe at the steps of the loop: the cards of "Write a recipe". The evaluation class decides
-# at step 7 whether the version of step 6 serves.
+# The parts of a recipe at the steps of the loop: the cards of "Write a recipe". Steps 2, 3 and 8 are classes that
+# the recipe names; step 5 is a built-in algorithm of the training backend, which the recipe names by its name. At
+# step 7 the evaluation service scores the version, only when the evaluation class reads scores. At step 8 control
+# asks the evaluation class whether the version serves.
 RECIPE_CARDS = [
     (0, 0, None, "Calls the model", ["through Reef"]),
     (0, 1, None, "Reports the run", ["the fields of the", "report type"]),
-    (0, 7, None, "Calls again", ["gets the", "new version"]),
+    (0, 8, None, "Calls again", ["gets the", "new version"]),
     (1, 0, 1, "Stores the call", ["nothing to write"]),
     (2, 1, 2, "report", ["`Report", "a report's fields"]),
     (3, 2, 3, "samples", ["`make_sample", "a report's sample"]),
     (2, 3, 4, "jobs, of samples", ["`Jobs", "a job's samples"]),
-    (4, 4, 5, "algorithm", ["`prepare_job", "or run (harness)"]),
+    (4, 4, 5, "algorithm", ["`objective: sft", "a backend built-in"]),
     (2, 5, 6, "Commits it", ["as a new version:", "nothing to write"]),
-    (5, 6, 7, "evaluation", ["`accepts", "whether it serves"]),
-    (1, 7, 8, "Serves it", ["nothing to write"]),
+    (5, 6, 7, "Scores it on tasks", ["if needed:", "nothing to write"]),
+    (2, 7, 8, "evaluation", ["`accepts", "whether it serves"]),
+    (1, 8, 9, "Serves it", ["nothing to write"]),
 ]
-RECIPE_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (10, 2)]
+# The arrow from step 6 to step 8 is the default: AlwaysActivate reads no scores, so nothing runs at step 7.
+RECIPE_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (8, 10), (10, 11), (11, 2)]
 # SDFT's ideas at the steps of the loop: the cards of "Example: SDFT".
 SDFT_CARDS = [
     (0, 0, None, "Calls the model", ["through Reef"]),
@@ -83,9 +88,9 @@ SDFT_CARDS = [
     (0, 6, None, "Calls again", ["gets the", "new version"]),
     (1, 0, 1, "The student", ["answers without", "the demonstration"]),
     (2, 1, 2, "Demonstration", ["`teacher_context", "of the report"]),
-    (3, 2, 3, "Teacher's request", ["`samples.py", "adds the block"]),
+    (3, 2, 3, "Teacher's request", ["`distill.py", "adds the block"]),
     (2, 3, 4, "A job", ["the samples", "as they come"]),
-    (4, 4, 5, "Self-teacher, KL", ["`slime/worker.py", "teacher's pass, loss"]),
+    (4, 4, 5, "Self-teacher, KL", ["`sdft/worker.py", "teacher's pass, loss"]),
     (2, 5, 6, "Commits a version", ["nothing to write"]),
     (1, 6, 7, "Serves it", ["nothing to write"]),
 ]
@@ -100,9 +105,9 @@ GEPA_CARDS = [
     (1, 0, 1, "Stores the call", ["nothing to write"]),
     (2, 1, 2, "A scored run", ["the default", "report type"]),
     (3, 2, 3, "One trace", ["`ReportSamples", "the run, its score"]),
-    (2, 3, 4, "One minibatch", ["`jobs.py", "is one job"]),
+    (2, 3, 4, "One minibatch", ["`minibatch_size", "runs, one job"]),
     (4, 4, 5, "Reflects, accepts", ["`GEPA.run", "on the minibatch"]),
-    (5, 5, 6, "Validation pass", ["`evaluation.py", "keeps by mean"]),
+    (5, 5, 6, "Validation pass", ["`compare", "on the mean"]),
     (2, 6, 7, "Commits the tree", ["when it is kept"]),
     (4, 8, 8, "Archive update", ["`archive_for_job", "the Pareto fronts"]),
 ]
@@ -115,11 +120,11 @@ REASONING_BANK_CARDS = [
     (0, 0, None, "Runs a task", ["calls the model", "through Reef"]),
     (0, 7, None, "Pulls the tree", ["opens the skills", "that fit its task"]),
     (1, 0, 1, "Stores each call", ["nothing to write"]),
-    (3, 1, 2, "A finished run", ["`samples.py", "is one sample"]),
+    (3, 1, 2, "A finished run", ["`traces.py", "is one sample"]),
     (2, 2, 3, "One run, one job", ["the default", "job data"]),
     (4, 3, 4, "Labels, extracts", ["`algorithm.py", "judge, extractor"]),
     (4, 4, 5, "Writes the skills", ["`memory.py", "one for each item"]),
-    (5, 5, 6, "Keeps the tree", ["the default policy,", "no task runs"]),
+    (5, 5, 6, "Keeps the tree", ["the none policy,", "no task runs"]),
     (2, 6, 7, "Commits the tree", ["nothing to write"]),
 ]
 REASONING_BANK_ARROWS = [(0, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 1)]
@@ -169,7 +174,7 @@ REEF_LOOP_LAYOUT = LoopLayout(
 RECIPE_LAYOUT = LoopLayout(
     tuple(HARNESS_LANES),
     tuple(RECIPE_ARROWS),
-    rows=8,
+    rows=9,
     lane_pitch=HARNESS_LANE_PITCH,
     card_width=HARNESS_CARD_WIDTH,
 )
@@ -320,16 +325,17 @@ def recipe_by_service(theme: str, fonts) -> str:
         theme,
         fonts,
         RECIPE_CARDS,
-        "The four classes that a recipe names, at their steps of the loop, from top to bottom. Inference stores "
+        "The four parts that a recipe names, at their steps of the loop, from top to bottom. Inference stores "
         "the call: nothing to write. Control checks each report with the class report, a Report: what a "
         "report holds. The samples service calls make_sample of the class samples: the sample of a report. "
         "Control makes a job from the samples that wait with the jobs class of the samples, Jobs: by default the "
-        "samples as they come. The training service calls the class algorithm: prepare_job and then its loss for "
-        "a weight recipe, run for a harness recipe. Control commits a version: nothing to "
-        "write. Reef calls accepts of the class evaluation, which decides whether the version serves. Inference "
-        "serves it: nothing to write.",
-        "The four classes of a recipe",
-        "A recipe names one class at each of the steps 2, 3, 5 and 7; at step 4 a jobs class may arrange the job.",
+        "samples as they come. The training service trains the job with the algorithm that the recipe names, such "
+        "as objective sft: a built-in of the training backend, not a class of the recipe. Control commits a "
+        "version: nothing to write. If the evaluation class reads scores, the evaluation service scores the "
+        "version on tasks: nothing to write. Control calls accepts of the class evaluation, which decides whether "
+        "the version serves. Inference serves it: nothing to write.",
+        "The four parts of a recipe",
+        "Steps 2, 3 and 8 are classes that the recipe names. Step 5 is a built-in algorithm, named by its name.",
         RECIPE_LAYOUT,
     )
 
@@ -341,8 +347,9 @@ def example_sdft(theme: str, fonts) -> str:
         SDFT_CARDS,
         "The ideas of SDFT at the steps of the loop, from top to bottom. Inference: the student answers the call "
         "without the demonstration. Control: the report holds the demonstration as its teacher_context. Samples: "
-        "samples.py makes the teacher's request, the student's request with the demonstration. Control: a job "
-        "holds the samples as they come. Training: slime/worker.py runs the self-teacher's pass and the KL loss. "
+        "DemonstrationSamples in distill.py makes the teacher's request, the student's request with the "
+        "demonstration. Control: a job holds the samples as they come. Training: the sdft algorithm's worker.py "
+        "runs the self-teacher's pass and the KL loss. "
         "Control commits a version, and inference serves it: nothing to write.",
         "SDFT on Reef",
         "The method's three ideas are at the steps 2, 3 and 5. Reef does the other steps.",
@@ -357,9 +364,9 @@ def example_gepa(theme: str, fonts) -> str:
         "The ideas of GEPA at the steps of the loop, from top to bottom. The agent runs a task with the served "
         "tree, and inference stores the call. The agent reports the run with its score. Control: the report is the "
         "default report type, a scored run. Samples: ReportSamples makes one trace of the run and its score. "
-        "Control: jobs.py makes one job of one minibatch. Training, in job N: GEPA.run reflects on the minibatch "
-        "and accepts a child that beats its parent on the minibatch. Evaluation, in the same job N: evaluation.py "
-        "runs the validation pass and keeps the child by the mean score. Control commits the tree when it is "
+        "Control: minibatch_size runs make one job, one minibatch. Training, in job N: GEPA.run reflects on the "
+        "minibatch and accepts a child that beats its parent on the minibatch. Evaluation, in the same job N: the "
+        "compare policy on the mean runs the validation pass and keeps the child by the mean score. Control commits the tree when it is "
         "kept. The agent pulls the tree, and the steps 1 to 4 make the next minibatch. Training, in job N+1: "
         "archive_for_job updates the archive and its Pareto fronts with the validation scores of job N.",
         "GEPA on Reef",
@@ -374,10 +381,10 @@ def example_reasoning_bank(theme: str, fonts) -> str:
         fonts,
         REASONING_BANK_CARDS,
         "The ideas of ReasoningBank at the steps of the loop, from top to bottom. The agent runs a task and calls "
-        "the model through Reef. Inference stores each call. Samples: samples.py makes one sample of the call that "
+        "the model through Reef. Inference stores each call. Samples: FinishedRunSamples makes one sample of the call that "
         "ends a run: a finished run is one sample, and no client reports. Control: one run is one job, the default job data. Training: algorithm.py "
         "labels the run with the judge and extracts memory items with the extractor, and memory.py writes one "
-        "skill for each item. Evaluation: the default policy keeps the tree, and no task runs. Control commits "
+        "skill for each item. Evaluation: the none policy keeps the tree, and no task runs. Control commits "
         "the tree. The agent pulls the tree, and opens the skills that fit its task.",
         "ReasoningBank on Reef",
         "No client reports, and no step retrieves: the agent opens the skills that fit its task.",
