@@ -1098,6 +1098,13 @@ class DataStore(Plugin, JobDataReader, ABC):
             raise ValueError(f"{digest!r} is not a files digest")
         return self.task_files.path(task_partition(owner), digest)
 
+    def stored_task_path_for_digest(self, owner: str, digest: str) -> Path:
+        """As ``task_path_for_digest``, the directory of the stored files (``TaskFileStore.stored_path``)."""
+        check_owner(owner)
+        if not isinstance(digest, str) or FILES_DIGEST_PATTERN.fullmatch(digest) is None:
+            raise ValueError(f"{digest!r} is not a files digest")
+        return self.task_files.stored_path(task_partition(owner), digest)
+
     def item_task_files(self, item: StoredItem) -> TaskFiles:
         """The name in the task file store of the directory of the task item ``item``, which ``task_path`` returns."""
         return TaskFiles(task_partition(item.owner), item.digest)

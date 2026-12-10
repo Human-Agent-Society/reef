@@ -1683,6 +1683,30 @@ def test_a_template_item_waits_again_for_a_template_that_found_no_free_builder(m
 
 
 @pytest.mark.unit
+def test_a_template_item_builds_from_the_stored_files_not_the_trials_view(monkeypatch, tmp_path):
+    pytest.importorskip("e2b")
+
+    class ViewEndpoints(OpenEndpoints):
+        def task_version(self, rollout: EvaluationRollout) -> tuple[Path, str | None]:
+            raise AssertionError("the trials' view waits until the task's template build is done")
+
+        def stored_task_version(self, rollout: EvaluationRollout) -> tuple[Path, str | None]:
+            return self.task_directory(rollout), rollout.task_digest
+
+    builds = TemplateBuilds(None)
+    monkeypatch.setattr("reef.execution.sandbox.e2b.build_task_template", builds)
+    queue = memory_coordination().work_queue
+    endpoints = ViewEndpoints(tmp_path / "tasks")
+    value = e2b_rollout()
+    item_id = template_item_id(value.evaluation_id, value.task_index)
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "s", TASK_TEMPLATE_KIND, value.to_json()))
+    worker = TaskTemplateWorker(queue, endpoints, DockerfileTemplateBuilder(), worker_id="w")
+    assert worker.run_once() is True
+    assert queue.read(EVALUATIONS_QUEUE, item_id).state == "finished"
+    assert builds.paths == [endpoints.task_directory(value)]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("outcome", "message"),
     [
@@ -1935,6 +1959,11 @@ def test_template_and_trial_resolve_the_same_local_task(tmp_path, pinned, resolv
             if rollout.task_digest is None:
                 return explicit, explicit_digest
             return super().task_version(rollout)
+
+        def stored_task_version(self, rollout):
+            if rollout.task_digest is None:
+                return explicit, explicit_digest
+            return super().stored_task_version(rollout)
 
     class Builder(RecordedBuilder):
         """A builder that records the directory and digest passed to preparation."""

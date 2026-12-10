@@ -49,8 +49,17 @@ class CandidateEndpoints(ABC):
 
         For a pinned rollout (``task_digest`` set) it is the directory of that digest, and that digest. Otherwise it
         is the current version, which can change between attempts, and its digest, or None when the digest is
-        unknown. A returned digest identifies the directory. Template preparation and scoring both use this lookup.
+        unknown. A returned digest identifies the directory. Scoring uses this lookup.
         """
+
+    def stored_task_version(self, rollout: EvaluationRollout) -> tuple[Path, str | None]:
+        """As ``task_version``, with the directory of the stored files (``TaskFileStore.stored_path``).
+
+        Template preparation uses this lookup. The trials' view of a task can wait until the task's build is done,
+        and the template build does that build. The default is ``task_version``: it is for endpoints whose trials
+        read the stored files.
+        """
+        return self.task_version(rollout)
 
     @contextmanager
     def held_task_version(self, rollout: EvaluationRollout) -> Iterator[tuple[Path, str | None]]:
@@ -102,6 +111,14 @@ class LocalCandidateEndpoints(CandidateEndpoints):
             return self.artifacts.candidate_task_version(rollout.scenario, rollout.task_name)
         task_directory = self.artifacts.candidate_task_for_digest(
             rollout.scenario, rollout.task_name, rollout.task_digest
+        )
+        return task_directory, rollout.task_digest
+
+    def stored_task_version(self, rollout: EvaluationRollout) -> tuple[Path, str | None]:
+        if rollout.task_digest is None:
+            return self.artifacts.candidate_task_version(rollout.scenario, rollout.task_name, stored=True)
+        task_directory = self.artifacts.candidate_task_for_digest(
+            rollout.scenario, rollout.task_name, rollout.task_digest, stored=True
         )
         return task_directory, rollout.task_digest
 

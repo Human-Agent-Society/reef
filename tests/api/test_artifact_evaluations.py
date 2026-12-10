@@ -1693,6 +1693,46 @@ def test_a_cancelled_evaluation_fails_with_its_rollouts_and_starts_no_waiting_ro
     asyncio.run(run())
 
 
+def test_a_task_lookup_reads_the_task_directory_outside_the_scenario_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A Cell reads its Compose tasks through a view whose path waits until the task's images are built
+    # (reef_cell.execution.compose_images). The wait must not hold the scenario's lock, and a template build, which
+    # makes those images, must not wait for the view.
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+    store = dispatcher.data_store.task_files
+    stored_path = store.path
+    lock_states: list[bool] = []
+
+    def view_path(scenario: str, digest: str) -> Path:
+        def take_lock() -> None:
+            with dispatcher.access.registry.lock_for("s", blocking=False) as acquired:
+                lock_states.append(acquired)
+
+        other = threading.Thread(target=take_lock)
+        other.start()
+        other.join()
+        return stored_path(scenario, digest)
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            await created(client, tmp_path, "add")
+
+    asyncio.run(run())
+    monkeypatch.setattr(store, "path", view_path)
+    monkeypatch.setattr(store, "stored_path", stored_path)
+    item = dispatcher.data_store.read("s", "add")
+    assert item is not None
+
+    path, digest = dispatcher.candidates.candidate_task_version("s", "add")
+    assert (lock_states, digest, files_digest(path)) == ([True], item.digest, item.digest)
+    assert dispatcher.candidates.candidate_task_version("s", "add", stored=True) == (path, item.digest)
+    pinned = dispatcher.candidates.candidate_task_for_digest("s", "add", item.digest, stored=True)
+    assert (pinned, lock_states) == (path, [True])
+    with pytest.raises(ReefError, match="uses no task 'missing'"):
+        dispatcher.candidates.candidate_task_version("s", "missing")
+
+
 @pytest.mark.parametrize("pin_task_files", [False, True])
 def test_a_retry_after_a_task_replace_uses_the_configured_task_version(tmp_path: Path, pin_task_files: bool) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
