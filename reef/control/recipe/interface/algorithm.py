@@ -285,6 +285,11 @@ class RecipeAlgorithm(ABC):
         """The recipe's progress now. Control reads it after each ``handle``; it must be cheap."""
 
     @abstractmethod
+    def close(self) -> None:
+        """Stop the recipe's own work. After it returns, no background work of the recipe delivers a result. Safe to
+        call more than once."""
+
+    @abstractmethod
     def status(self) -> Mapping[str, JsonValue]:
         """The recipe's status for a client: a JSON object, such as the state of its generated tasks. It may read
         the scenario's stores through their reads, so control asks for it only when a client asks."""

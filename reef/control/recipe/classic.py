@@ -57,6 +57,7 @@ from reef.control.recipe.interface import (
     WithdrawSamples,
     WriteTaskDocuments,
 )
+from reef.control.recipe.stages import PipelineSettings
 from reef.core.activation import ActivationRule
 from reef.core.job_data import SAMPLE_KINDS, JobData, Sample, TaskSample, TrajectorySample, WrittenSamples
 from reef.core.training_request import TrainingRequest
@@ -147,14 +148,21 @@ class ClassicRecipe(RecipeAlgorithm):
     @classmethod
     def of(cls, recipe: Recipe, context: PipelineContext) -> ClassicRecipe:
         """The classic recipe of the recipe value ``recipe``, with its stage classes built for ``context``."""
-        stages = recipe.stages()
+        return cls.from_stages(recipe.stages(), context, recipe.activation_rule())
+
+    @classmethod
+    def from_stages(
+        cls, stages: PipelineSettings, context: PipelineContext, rule: ActivationRule | None = None
+    ) -> ClassicRecipe:
+        """The classic recipe of ``stages``: each class from its config, built for ``context``, the jobs class with
+        the samples class, and the stages' staleness bound."""
         samples = Samples.referenced_class(stages.samples).from_config(
             stages.samples.config, context=context, environ=stages.environ
         )
         jobs = Jobs.referenced_class(stages.jobs).from_config(
             stages.jobs.config, context=context, samples=samples, environ=stages.environ
         )
-        return cls(samples, jobs, context, recipe.activation_rule(), max_artifact_lag=stages.max_artifact_lag)
+        return cls(samples, jobs, context, rule, max_artifact_lag=stages.max_artifact_lag)
 
     def describe(self) -> RecipeFacts:
         """The facts of the jobs class and the samples class."""
