@@ -74,9 +74,9 @@ from reef.evaluation.service.worker import (
     CAPACITY_WAIT_ERROR,
     EVALUATIONS_CONTRACT,
     EVALUATIONS_QUEUE,
-    PENDING_SANDBOX_STOP_METADATA,
+    SANDBOX_STOP_RECORD_METADATA,
     RETRY_WAIT_METADATA,
-    SANDBOX_PROVIDER_REQUEUE_COUNT_METADATA,
+    SANDBOX_REQUEUE_COUNT_METADATA,
     TASK_TEMPLATE_KIND_CONTRACT,
     EvaluationRolloutWorker,
     MovableAttempt,
@@ -2975,7 +2975,7 @@ def test_a_worker_without_a_handoff_opens_no_attempt_and_moves_no_sandbox(
     # The trial runs to its end, and its failure counts: nothing moves, and no record is kept.
     assert (lab.started, lab.cancelled, service.stops, service.sandboxes) == (1, 0, 0, {"sandbox-1"})
     assert item is not None and (item.attempt_count, item.stopped_attempt_count) == (1, 0)
-    assert not {SANDBOX_PROVIDER_REQUEUE_COUNT_METADATA, PENDING_SANDBOX_STOP_METADATA} & set(item.metadata)
+    assert not {SANDBOX_REQUEUE_COUNT_METADATA, SANDBOX_STOP_RECORD_METADATA} & set(item.metadata)
 
 
 @pytest.mark.unit
@@ -3003,9 +3003,9 @@ def test_a_requested_move_hands_the_attempt_back_unused_and_the_next_attempt_get
     assert (
         item.attempt_count,
         item.stopped_attempt_count,
-        item.metadata[SANDBOX_PROVIDER_REQUEUE_COUNT_METADATA],
+        item.metadata[SANDBOX_REQUEUE_COUNT_METADATA],
     ) == (1, 1, 1)
-    assert item.metadata.get(PENDING_SANDBOX_STOP_METADATA) is None
+    assert item.metadata.get(SANDBOX_STOP_RECORD_METADATA) is None
     assert (lab.cancelled, service.sandboxes) == (1, {interactive})
 
     # The next attempt gets the count. It then ends with no model call, which counts.
@@ -3044,16 +3044,16 @@ def test_the_next_owner_stops_the_recorded_sandboxes_before_it_runs_a_trial(
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
     # The stop stayed unknown when the worker stopped: the record stays, and the attempt does not count.
     assert item is not None and item.state == "queued" and item.stopped_attempt_count == 1
-    assert item.metadata[PENDING_SANDBOX_STOP_METADATA] == {"service": "service", "sandboxes": ["sandbox-1"]}
-    assert SANDBOX_PROVIDER_REQUEUE_COUNT_METADATA not in item.metadata
+    assert item.metadata[SANDBOX_STOP_RECORD_METADATA] == {"service": "service", "sandboxes": ["sandbox-1"]}
+    assert SANDBOX_REQUEUE_COUNT_METADATA not in item.metadata
 
     service.moving.clear()
     with service.lock:
         service.stop_answers = [False, True]
     assert second.run_once()
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert item is not None and item.state == "queued" and item.metadata.get(PENDING_SANDBOX_STOP_METADATA) is None
-    assert (item.metadata[SANDBOX_PROVIDER_REQUEUE_COUNT_METADATA], lab.started, service.sandboxes) == (1, 1, set())
+    assert item is not None and item.state == "queued" and item.metadata.get(SANDBOX_STOP_RECORD_METADATA) is None
+    assert (item.metadata[SANDBOX_REQUEUE_COUNT_METADATA], lab.started, service.sandboxes) == (1, 1, set())
     finish.set()
     assert second.run_once()
     assert (lab.started, service.handoffs) == (2, [0, 1])
@@ -3083,10 +3083,10 @@ def test_a_rollout_cancelled_while_its_stop_is_unknown_is_not_handed_back(
     assert worker.run_once()
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert item is not None and (item.state, item.error) == ("failed", "the evaluation was cancelled")
-    assert SANDBOX_PROVIDER_REQUEUE_COUNT_METADATA not in item.metadata and item.stopped_attempt_count == 0
+    assert SANDBOX_REQUEUE_COUNT_METADATA not in item.metadata and item.stopped_attempt_count == 0
     # The sandbox can still run, so its record stays for a retry of the rollout.
     assert "sandbox-1" in service.sandboxes
-    assert item.metadata[PENDING_SANDBOX_STOP_METADATA] == {"service": "service", "sandboxes": ["sandbox-1"]}
+    assert item.metadata[SANDBOX_STOP_RECORD_METADATA] == {"service": "service", "sandboxes": ["sandbox-1"]}
 
 
 @pytest.mark.unit
@@ -3097,7 +3097,7 @@ def test_a_record_that_the_worker_cannot_stop_fails_the_attempt_and_runs_no_tria
     queue = memory_coordination().work_queue
     value = queued_rollout(queue)
     record: JsonValue = {"service": "service", "sandboxes": ["sandbox-1"]}
-    queue.write_metadata(EVALUATIONS_QUEUE, value.item_id(), PENDING_SANDBOX_STOP_METADATA, record)
+    queue.write_metadata(EVALUATIONS_QUEUE, value.item_id(), SANDBOX_STOP_RECORD_METADATA, record)
     # The worker has no handoff, or the handoff of another sandbox service.
     service = FakeSandboxService("other")
     lab = SandboxLab(tmp_path, service, threading.Event())
@@ -3109,7 +3109,7 @@ def test_a_record_that_the_worker_cannot_stop_fails_the_attempt_and_runs_no_tria
     # not wait for capacity again and again, and no trial runs while the sandboxes can still run.
     assert item is not None and (item.state, item.attempt_count, item.deferred_attempt_count) == ("queued", 1, 0)
     assert item.error is not None and item.error.startswith("HandoffRecordError")
-    assert (item.metadata[PENDING_SANDBOX_STOP_METADATA], lab.started, service.stops) == (record, 0, 0)
+    assert (item.metadata[SANDBOX_STOP_RECORD_METADATA], lab.started, service.stops) == (record, 0, 0)
 
 
 class TrialEndingSandboxes(FakeSandboxes):
@@ -3155,7 +3155,7 @@ def test_a_trial_that_ends_first_keeps_its_result_and_an_attempt_that_cannot_mov
 
     assert asyncio.run(runs()) == ["scored", "scored again"]
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert item is not None and PENDING_SANDBOX_STOP_METADATA not in item.metadata and service.stops == 0
+    assert item is not None and SANDBOX_STOP_RECORD_METADATA not in item.metadata and service.stops == 0
 
 
 @pytest.mark.unit
@@ -3183,9 +3183,7 @@ def test_a_move_whose_stop_is_unknown_ends_with_the_lease_or_the_worker(
 
 @pytest.mark.unit
 def test_the_handoff_record_is_a_contract_key_that_only_the_lease_holder_writes() -> None:
-    assert {SANDBOX_PROVIDER_REQUEUE_COUNT_METADATA, PENDING_SANDBOX_STOP_METADATA} <= set(
-        EVALUATIONS_CONTRACT.metadata
-    )
+    assert {SANDBOX_REQUEUE_COUNT_METADATA, SANDBOX_STOP_RECORD_METADATA} <= set(EVALUATIONS_CONTRACT.metadata)
     queue = memory_coordination().work_queue
     value = queued_rollout(queue)
     held = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
@@ -3194,7 +3192,7 @@ def test_the_handoff_record_is_a_contract_key_that_only_the_lease_holder_writes(
     MovableAttempt(sandboxes, queue, held).keep_record(sandboxes.record())
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert item is not None
-    assert item.metadata[PENDING_SANDBOX_STOP_METADATA] == {
+    assert item.metadata[SANDBOX_STOP_RECORD_METADATA] == {
         "service": "service",
         "sandboxes": ["sandbox-a", "sandbox-b"],
     }
@@ -3204,4 +3202,4 @@ def test_the_handoff_record_is_a_contract_key_that_only_the_lease_holder_writes(
     with pytest.raises(WorkLeaseLostError):
         MovableAttempt(sandboxes, queue, held).keep_record({"service": "service", "sandboxes": ["sandbox-c"]})
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert item is not None and item.metadata[PENDING_SANDBOX_STOP_METADATA]["sandboxes"] == ["sandbox-a", "sandbox-b"]
+    assert item is not None and item.metadata[SANDBOX_STOP_RECORD_METADATA]["sandboxes"] == ["sandbox-a", "sandbox-b"]
