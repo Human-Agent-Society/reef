@@ -100,8 +100,9 @@ class SQLDataDatabase(ABC):
 
     @abstractmethod
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-        """Insert the ``data_item`` rows ``values`` in one statement, each unless the owner has its ID already; return
-        the sequence of each row that it inserted, by item ID.
+        """Insert the ``data_item`` rows ``values`` in order, each unless the owner has its ID already; return the
+        sequence of each row that it inserted, by item ID. The rows go to the database in statements of at most
+        ``IN_LIST_SIZE`` rows, so the number of rows has no limit of one statement's variables.
 
         The insert never fails on the unique ``(owner, item_id)``: a row that another transaction inserts first wins,
         and the caller compares digests after the insert.
@@ -164,13 +165,23 @@ class SQLDataDatabase(ABC):
         self, connection: Connection, owner: str, item_ids: Sequence[str], *, lock: bool = False
     ) -> dict[str, RowMapping]:
         """The rows of ``item_ids`` by item ID. With ``lock``, the transaction holds them until it ends, in item ID
-        order, so that two transactions that lock the same rows do not deadlock."""
-        statement = select(self.items_table).where(
-            self.items_table.c.owner == owner, self.items_table.c.item_id.in_(list(item_ids))
-        )
-        if lock:
-            statement = statement.order_by(self.items_table.c.item_id).with_for_update()
-        return {row["item_id"]: row for row in connection.execute(statement).mappings()}
+        order, so that two transactions that lock the same rows do not deadlock.
+
+        The IDs go to the database in lists of at most ``IN_LIST_SIZE``, so the number of IDs has no limit of one
+        statement's variables. A database with row locks takes them in one statement: only that statement locks
+        every row in the database's own order of the IDs."""
+        items = self.items_table
+        if lock and connection.dialect.name != "sqlite":
+            id_lists: Iterable[list[str]] = [list(item_ids)]
+        else:
+            id_lists = batches(item_ids)
+        found: dict[str, RowMapping] = {}
+        for ids in id_lists:
+            statement = select(items).where(items.c.owner == owner, items.c.item_id.in_(ids))
+            if lock:
+                statement = statement.order_by(items.c.item_id).with_for_update()
+            found.update((row["item_id"], row) for row in connection.execute(statement).mappings())
+        return found
 
     def stored_items(
         self, connection: Connection, owner: str, rows: Sequence[RowMapping], *, content: bool = True

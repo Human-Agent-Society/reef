@@ -91,6 +91,7 @@ from reef.storage.sql.data.uses import ItemUses
 from reef.storage.sql.data.writes import ItemWrites
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import enable_wal, postgres_url, validate_postgres_schema
+from reef.storage.sql.tables import batches
 
 
 #: The seconds that one ``maintain`` gives ``CallTotals.fill_call_totals``; the next call goes on where it stopped.
@@ -458,13 +459,17 @@ class SQLiteDataStore(SQLDataStore):
                 yield self.connection
 
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-        statement = (
-            sqlite_insert(self.items_table)
-            .values(list(values))
-            .on_conflict_do_nothing(index_elements=["owner", "item_id"])
-            .returning(self.items_table.c.item_id, self.items_table.c.sequence)
-        )
-        return {item_id: int(sequence) for item_id, sequence in connection.execute(statement)}
+        written: dict[str, int] = {}
+        # One statement holds one variable for each column of each row, so the rows go in bounded lists.
+        for rows in batches(values):
+            statement = (
+                sqlite_insert(self.items_table)
+                .values(rows)
+                .on_conflict_do_nothing(index_elements=["owner", "item_id"])
+                .returning(self.items_table.c.item_id, self.items_table.c.sequence)
+            )
+            written.update((item_id, int(sequence)) for item_id, sequence in connection.execute(statement))
+        return written
 
     def metadata_string(self, key: str) -> ColumnElement[str]:
         path = f"$.{key}"
@@ -573,13 +578,17 @@ class PostgresDataStore(SQLDataStore):
             yield connection
 
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-        statement = (
-            postgresql_insert(self.items_table)
-            .values(list(values))
-            .on_conflict_do_nothing(index_elements=["owner", "item_id"])
-            .returning(self.items_table.c.item_id, self.items_table.c.sequence)
-        )
-        return {item_id: int(sequence) for item_id, sequence in connection.execute(statement)}
+        written: dict[str, int] = {}
+        # One statement holds one variable for each column of each row, so the rows go in bounded lists.
+        for rows in batches(values):
+            statement = (
+                postgresql_insert(self.items_table)
+                .values(rows)
+                .on_conflict_do_nothing(index_elements=["owner", "item_id"])
+                .returning(self.items_table.c.item_id, self.items_table.c.sequence)
+            )
+            written.update((item_id, int(sequence)) for item_id, sequence in connection.execute(statement))
+        return written
 
     def metadata_string(self, key: str) -> ColumnElement[str]:
         metadata = cast(self.items_table.c.metadata_json, JSONB)

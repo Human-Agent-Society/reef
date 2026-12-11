@@ -45,6 +45,7 @@ from reef.storage.sql.data.deletes import ItemDeletes
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
 from reef.storage.sql.data.trajectory_nodes import NewNode, node_call_json
 from reef.storage.sql.data.uses import ItemUses, scenarios_of
+from reef.storage.sql.tables import batches
 
 #: The content bytes of the new trajectory items of one ``create`` call from which the call writes them as a segment.
 CREATE_SEGMENT_BYTES = 2**20
@@ -436,9 +437,10 @@ class ItemWrites:
             if holds is not None:
                 # The patch named a key of the sets: the rows of the items' sets follow their new metadata.
                 item_sets = self.database.item_sets_table
-                connection.execute(
-                    delete(item_sets).where(item_sets.c.owner == owner, item_sets.c.item_id.in_(unique_ids))
-                )
+                for ids in batches(unique_ids):
+                    connection.execute(
+                        delete(item_sets).where(item_sets.c.owner == owner, item_sets.c.item_id.in_(ids))
+                    )
                 self.item_sets.insert_sets(connection, owner, changed)
             return tuple(
                 StoredItem(existing[item_id]["sequence"], owner, item_id, metadata, existing[item_id]["digest"])
