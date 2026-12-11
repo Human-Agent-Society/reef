@@ -33,7 +33,7 @@ from reef.core.errors import (
 )
 from reef.routing.manifest import RoutingRequestError
 from reef.routing.preview import PREVIEW_BODY_LIMIT_BYTES
-from reef.storage.data.store import ItemConflictError, ItemNotFoundError
+from reef.storage.data.store import ItemConflictError, ItemNotFoundError, SetNotFoundError
 from reef.storage.data.task_collections import CollectionNotFoundError
 from reef.storage.data.tasks import TaskFilesNotFoundError
 from reef.storage.scenario.evaluations import EvaluationStartConflictError, EvaluationStateConflictError
@@ -46,6 +46,7 @@ ERROR_STATUS_TABLE: tuple[tuple[type[Exception], type[web.HTTPError]], ...] = (
     (ArtifactNotFoundError, web.HTTPNotFound),
     (ScenarioNotFoundError, web.HTTPNotFound),
     (ItemNotFoundError, web.HTTPNotFound),
+    (SetNotFoundError, web.HTTPNotFound),
     (CollectionNotFoundError, web.HTTPNotFound),
     (TaskFilesNotFoundError, web.HTTPNotFound),
     (ItemConflictError, web.HTTPConflict),

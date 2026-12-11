@@ -211,10 +211,73 @@ List sets
 
 Lists the nonempty sets of a kind, ``benchmark`` or ``trajectory_set``, as groups.
 
-**Request:** query ``scenario``, ``before`` and ``limit``.
+**Request:** query ``scenario``, ``before`` and ``limit``. With ``source_key``, the route answers the stored set
+with that source key instead: ``{owner, sets}``, a list of that one `stored set <#create-a-stored-set>`__ or an
+empty list.
 
 **Response:** 200 with ``{owner, sets, next}``. A set is ``{name, item_count, first_sequence, last_sequence,
-metadata}``.
+metadata, source_key, attributes, created_at}``. The last three are those of the set's stored set, or null for a
+set that has none.
+
+Create a stored set
+~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``POST /reef/namespaces/{owner}/data/sets/{kind}``
+
+   **Served by:** `data <services.rst#data>`__
+
+Makes a set as a stored object. A stored set has its own ID and needs no item: an item joins it when its
+``benchmarks`` or ``trajectory_sets`` metadata has the set's ``name``. A set that only the metadata of its items
+names has no stored set.
+
+**Request:** JSON body ``{name, source_key, attributes}``, each optional.
+
+``name`` : string
+    The set's ID. Without it, Reef gives the set a UUID.
+
+``source_key`` : string
+    Names the one thing that the set is for. An owner has at most one set of a kind with a source key, so the
+    writers of one source get one set.
+
+``attributes`` : object
+    At most 16,384 bytes of JSON. ``title`` is the set's shown name, a non-empty string. ``source`` says where
+    the set's items come from: an object with a non-empty string ``kind``. Reef reads no other key.
+
+**Response:** 201 with ``{owner, kind, name, source_key, attributes, created_at}``. When the owner has a set of
+the kind with this ``name`` or this ``source_key`` already, Reef writes nothing and answers 200 with that set. 400
+when the name and the source key belong to two different sets.
+
+Read a stored set
+~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``GET /reef/namespaces/{owner}/data/sets/{kind}/{name}``
+
+   **Served by:** `data <services.rst#data>`__
+
+Reads one stored set. The name can hold ``/``.
+
+**Request:** no body.
+
+**Response:** 200 with the stored set. 404 when the owner has no stored set of this name, also when items name it.
+
+Update a stored set
+~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``PUT /reef/namespaces/{owner}/data/sets/{kind}/{name}``
+
+   **Served by:** `data <services.rst#data>`__
+
+Replaces the attributes of a stored set. Its name and its source key do not change.
+
+**Request:** JSON body ``{attributes}``.
+
+**Response:** 200 with the stored set. 404 for an unknown stored set.
 
 List a scenario's tasks
 ~~~~~~~~~~~~~~~~~~~~~~~
