@@ -26,7 +26,7 @@ from reef.samples.generated_tasks.training import TASK_STORE_NAME
 from reef.samples.service import QueuedGenerations, QueuedSampleSets
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import ComponentTaskStorage, TaskStorage
+from reef.storage.data.tasks import ComponentTaskReads, ComponentTaskStorage, TaskReads, TaskStorage
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleStore, TrainerSamples
 from reef.train.backend import CommittedArtifacts, ComponentArtifacts
@@ -93,6 +93,7 @@ def build_trainer(
     algorithm_state: Mapping[str, Any] | None = None,
     experiment_logger: ExperimentLogger | None = None,
     task_storage: TaskStorage | None = None,
+    task_reads: TaskReads | None = None,
     artifacts: ComponentArtifacts | None = None,
     samples: TrainerSamples | None = None,
     root: ScenarioRoot | None = None,
@@ -102,8 +103,8 @@ def build_trainer(
 
     With ``spec.job_component``, the trainer submits jobs through a ``JobLoop`` on it, whose scenario component is
     the component of ``artifacts``, and a trainer with no ``algorithm_state`` starts from ``root``. Without it, the
-    trainer only reads records. Each job carries ``model``, the model that the scenario names, or None. ``records``, ``task_storage`` and ``samples`` belong to the scenario's storage
-    session (``Trainer.build``).
+    trainer only reads records. Each job carries ``model``, the model that the scenario names, or None. ``records``, ``task_storage``, ``task_reads`` and ``samples`` belong to the
+    scenario's storage session (``Trainer.build``).
 
     Raise ``PluginConfigError`` when a stage refuses its config, or when a trainer that trains has no
     ``job_samples``.
@@ -130,6 +131,7 @@ def build_trainer(
         experiment_logger=experiment_logger,
         training_mode=spec.training_mode,
         task_storage=task_storage,
+        task_reads=task_reads,
         samples=samples,
     )
 
@@ -154,6 +156,7 @@ def build_trainers(
     algorithm_states: Mapping[str, Mapping[str, Any] | None],
     experiment_logger: ExperimentLogger | None = None,
     task_storage: TaskStorage | None = None,
+    task_reads: TaskReads | None = None,
     artifacts: CommittedArtifacts | None = None,
     samples: SampleStore | None = None,
     root: ScenarioRoot | None = None,
@@ -175,7 +178,8 @@ def build_trainers(
 
     ``components`` is what the scenario serves. ``algorithm_states`` holds each trainer's recovered state under its
     component name; a trainer with none is new. ``records`` is the scenario's records, ``task_storage`` opens the
-    generated task stores of its session, and ``samples`` is the samples that it trains on. ``artifacts`` reads the
+    generated task stores of its session, ``task_reads`` opens their reads for the stages (``task_storage`` when
+    None), and ``samples`` is the samples that it trains on. ``artifacts`` reads the
     scenario's committed snapshots, and ``root`` is its root snapshot, where a new trainer starts. ``model`` is the
     model that the scenario names, or None; each trainer's jobs carry it (``TrainingJob.model``). The scenario runs
     the trainers as separate workers that take turns, one step at a time.
@@ -195,6 +199,7 @@ def build_trainers(
                 algorithm_state=algorithm_states.get(component),
                 experiment_logger=experiment_logger,
                 task_storage=None if task_storage is None else ComponentTaskStorage(task_storage, component),
+                task_reads=None if task_reads is None else ComponentTaskReads(task_reads, component),
                 artifacts=None if artifacts is None else ComponentArtifacts(artifacts, component),
                 samples=None if samples is None else samples.for_trainer(component),
                 root=None if root is None else component_root(root, component),
@@ -213,6 +218,7 @@ def build_trainers(
         algorithm_state=algorithm_states.get(component),
         experiment_logger=experiment_logger,
         task_storage=task_storage,
+        task_reads=task_reads,
         artifacts=None if artifacts is None else ComponentArtifacts(artifacts, component),
         samples=None if samples is None else samples.for_trainer(""),
         root=(

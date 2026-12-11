@@ -296,8 +296,8 @@ def test_scenario_state_enters_only_through_injected_storage() -> None:
         package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
         imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
         # Scenario state and served routes enter through injected storage readers. The data store of the job data
-        # directories and the queue of the samples service are injected too: the process gives them in its
-        # ``LiveObjects``.
+        # directories, the queue of the samples service and the data service's reads are injected too: the process
+        # gives them in its ``LiveObjects``.
         storage_imports = set(_imports_of(imported, "reef.storage")) - set(
             _imports_of(imported, "reef.storage.scenario.records")
             + _imports_of(imported, "reef.storage.scenario.store")
@@ -306,6 +306,7 @@ def test_scenario_state_enters_only_through_injected_storage() -> None:
                 "reef.storage.coordination.served_models.ServedModels",
                 "reef.storage.data.store.DataStore",
                 "reef.storage.coordination.work_queue.WorkQueue",
+                "reef.storage.data.task_reads.DataServiceReads",
             ]
         )
         assert storage_imports == set(), str(path.relative_to(REPO_ROOT))

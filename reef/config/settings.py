@@ -567,6 +567,15 @@ class ServiceSettings:
         public_path=("data", "max_task_archive_bytes"),
         help="The most bytes of the body of a task archive upload (POST and PUT .../data/tasks). Default: 512 MiB.",
     )
+    data_url: str | None = config_option(
+        None,
+        public_path=("data", "url"),
+        help=(
+            "Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task "
+            "store of a generated-task trainer, so the reads load the data service, not control. Unset reads them "
+            "in the control process. The reads send the first token of reef.tokens."
+        ),
+    )
     task_import_manifest: str | None = config_option(
         None,
         public_path=("task_import", "manifest"),
@@ -816,6 +825,8 @@ class ServiceSettings:
             if isinstance(self.task_file_backend, str) and ":" not in self.task_file_backend:
                 raise ValueError("storage.task_file_backend must be local or 'package.module:ClassName'")
             TaskFileStore.reference(self.task_file_backend, setting="storage.task_file_backend")
+        if self.data_url is not None and (not isinstance(self.data_url, str) or not self.data_url.strip()):
+            raise ValueError("data.url must be a non-empty URL")
         archive_bytes = self.max_task_archive_bytes
         if isinstance(archive_bytes, bool) or not isinstance(archive_bytes, int) or archive_bytes < 1:
             raise ValueError("data.max_task_archive_bytes must be a positive integer")

@@ -2,7 +2,9 @@
 
 A deployment runs seven services (``reef.execution.workers.SERVICE_NAMES``). ``reef serve`` runs all of them in one
 process; ``reef serve --service NAME`` runs one (``reef.api.assembly.services``). Services never call each other: they share
-one store, and a service asks another for work by adding an item to a work queue of that store. ``SERVICES`` says
+one store, and a service asks another for work by adding an item to a work queue of that store. One read is the
+exception: with ``data.url``, the recipe code that control runs reads a scenario's task stores through the data
+service's routes, so those reads load the data service, not control. ``SERVICES`` says
 what each service does, which HTTP routes it answers, which stores it uses and what a recipe adds to it. ``QUEUES``
 holds the contract of every queue (``reef.storage.coordination.contracts.QueueContract``): its items, who adds them
 and who runs them.
@@ -93,6 +95,8 @@ SERVICES: tuple[ServiceContract, ...] = (
         ),
         stores=(
             "scenario storage: records, commits and settings",
+            "task stores: writes a generated-task trainer's results; its recipe code reads them through the data "
+            "service when the deployment sets data.url",
             "data store: samples and training job data",
             "artifact repository: commits and activation",
             "coordination store: served models, the control lease and the work queues",

@@ -366,7 +366,20 @@ class TaskStore(TaskStoreReads):
         """
 
 
-class TaskStorage(ABC):
+class TaskReads(ABC):
+    """Opens the reads of the task stores of one scenario by name.
+
+    Purpose: control gives one to the stages of a scenario's trainers (``PipelineContext.task_reads``): the
+    scenario's ``TaskStorage`` in one process, or the data service's reads of the stores
+    (``reef.storage.data.task_reads.ServiceTaskReads``).
+    """
+
+    @abstractmethod
+    def open(self, name: str) -> TaskStoreReads:
+        """The reads of the task store ``name``. A store that holds nothing yet is empty."""
+
+
+class TaskStorage(TaskReads):
     """Opens the task stores of one scenario by name."""
 
     @abstractmethod
@@ -375,6 +388,18 @@ class TaskStorage(ABC):
 
         Each samples class uses its own ``name``.
         """
+
+
+class ComponentTaskReads(TaskReads):
+    """Opens the reads of the task stores of one component under ``<component>/<name>``, as
+    ``ComponentTaskStorage`` opens the stores."""
+
+    def __init__(self, reads: TaskReads, component: str) -> None:
+        self.reads = reads
+        self.component = component
+
+    def open(self, name: str) -> TaskStoreReads:
+        return self.reads.open(f"{self.component}/{name}")
 
 
 class ComponentTaskStorage(TaskStorage):
@@ -793,6 +818,7 @@ __all__ = [
     "MAX_TASK_FILES",
     "MAX_TASK_FILE_BYTES",
     "TASK_LIMIT_CODES",
+    "ComponentTaskReads",
     "ComponentTaskStorage",
     "FilesDigest",
     "GenerationState",
@@ -806,6 +832,7 @@ __all__ = [
     "TaskFilesNotFoundError",
     "TaskLimitCode",
     "TaskLimitError",
+    "TaskReads",
     "TaskStorage",
     "TaskStore",
     "TaskStoreError",

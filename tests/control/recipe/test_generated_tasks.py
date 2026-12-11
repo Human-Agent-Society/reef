@@ -338,9 +338,7 @@ def test_a_check_that_cannot_run_is_retried_from_the_saved_candidates_then_skipp
     assert pipeline.stage.task_store.generation(0).pending_indices == (1,)
     assert "the checks could not run" in pipeline.status()["task_generation"]["last_error"]
     task_generator.failing = None
-    outcome = asyncio.run(
-        pipeline.stage.generation_runner.run(GenerationJob(receipt="generation-00000", generation=0))
-    )
+    outcome = asyncio.run(pipeline.task_runner().run(GenerationJob(receipt="generation-00000", generation=0)))
     assert isinstance(outcome, GenerationOutcome) and len(outcome.tasks) == 2
     assert len(task_generator.requests) == 1
     assert pipeline.stage.task_store.generation(0).is_complete
@@ -459,10 +457,10 @@ def test_results_that_the_generator_did_not_take_are_sent_again_by_a_later_job(t
     assert p.status()["task_generation"]["last_error"] == "the generator lost its state directory"
     assert 0 not in delivered_generations(p.stage.task_store)
     task_generator.failing_results = False
-    assert asyncio.run(p.stage.generation_runner.deliver_results()) == ""
+    assert asyncio.run(p.task_runner().deliver_results()) == ""
     assert task_generator.result_generations == [0, 0], "the second delivery reached it"
     assert 0 in delivered_generations(p.stage.task_store)
-    assert asyncio.run(p.stage.generation_runner.deliver_results()) == "" and len(task_generator.results) == 2
+    assert asyncio.run(p.task_runner().deliver_results()) == "" and len(task_generator.results) == 2
 
 
 def test_a_job_that_control_cannot_run_fails_its_round_which_does_not_count(tmp_path: Path) -> None:
@@ -860,7 +858,7 @@ def replaying_trainer(
         )
         pipeline = TrainingPipeline(context, samples=generation, jobs=job_data_stage(batch_settings, context))
         pipeline.use_generations(worker)
-        worker.runner = pipeline.stage.generation_runner
+        worker.runner = pipeline.task_runner()
         return pipeline
 
     trainer = Trainer.build(
@@ -1321,14 +1319,14 @@ def test_a_task_whose_result_cannot_be_saved_still_trains_and_the_next_job_saves
     tmp_path: Path, error: Exception
 ) -> None:
     p, _ = rounds(tmp_path, ScriptedGenerator([generated(0, 0, 1)]))
-    store = p.stage.task_store
+    store = p.task_runner().task_store
     write_document, _ = fail_first_result_saves(store, error)
     looked(p)
     train_job(p)
     assert set(rollout_results(store)) == {"harbor-00000-001"}
     assert p.status()["task_store"]["trained"] == 2, "the job's submission committed, so both tasks trained"
     store.write_document = write_document
-    assert asyncio.run(p.stage.generation_runner.run(DeliveryJob(receipt="delivery"))).error == ""
+    assert asyncio.run(p.task_runner().run(DeliveryJob(receipt="delivery"))).error == ""
     assert 0 in delivered_generations(store), "the next job saved the result, so the feedback went out"
 
 
@@ -1384,7 +1382,7 @@ def test_a_generation_past_its_deadline_stops_the_checks_that_run(tmp_path: Path
     (job,) = worker.waiting
 
     async def generation_then_wait() -> None:
-        await p.stage.generation_runner.run(job)
+        await p.task_runner().run(job)
         # A check left running would end within this wait.
         await asyncio.sleep(0.5)
 
@@ -1438,7 +1436,7 @@ def test_a_check_that_raises_ends_the_attempt_when_the_checks_that_run_with_it_e
 def test_a_generation_whose_task_result_failed_to_save_once_still_gets_its_feedback(tmp_path: Path) -> None:
     task_generator = ScriptedGenerator([generated(0, 0, 1)])
     p, _ = rounds(tmp_path, task_generator, rounds=1)
-    _, raised = fail_first_result_saves(p.stage.task_store, OSError(28, "No space left on device"), times=1)
+    _, raised = fail_first_result_saves(p.task_runner().task_store, OSError(28, "No space left on device"), times=1)
     looked(p)
     train_job(p)
     assert len(raised) == 1
@@ -1516,7 +1514,7 @@ def test_a_task_that_trained_before_its_result_was_saved_gets_it_when_the_restar
 ) -> None:
     p, _ = rounds(tmp_path, ScriptedGenerator([generated(0, 0, 1)]), rounds=1)
     # The first task's result is never saved, but both tasks train before the stop.
-    fail_first_result_saves(p.stage.task_store, OSError(28, "No space left on device"))
+    fail_first_result_saves(p.task_runner().task_store, OSError(28, "No space left on device"))
     looked(p)
     train_job(p)
     p.close()
@@ -1527,9 +1525,7 @@ def test_a_task_that_trained_before_its_result_was_saved_gets_it_when_the_restar
     rewards = {"harbor-00000-000": [1.0, 0.0], "harbor-00000-001": [1.0, 0.0]}
     again.job_ended(JobOutcome("job", "tinker", "finished", {"rollout_rewards": rewards}))
     assert rollout_results(again.stage.task_store)["harbor-00000-000"].rollout_rewards == (1.0, 0.0)
-    assert asyncio.run(
-        again.stage.generation_runner.deliver_results()
-    ) == "" and task_generator.result_generations == [0]
+    assert asyncio.run(again.task_runner().deliver_results()) == "" and task_generator.result_generations == [0]
 
 
 def test_a_round_that_ran_out_of_attempts_is_retried_with_the_same_sessions(tmp_path: Path) -> None:
@@ -1598,7 +1594,7 @@ def stop_after_one_attempt(
         raise OSError(28, "No space left on device")
 
     if monkeypatch is not None:
-        monkeypatch.setattr(p.stage.task_store, "write_candidates", failing_write_candidates)
+        monkeypatch.setattr(p.task_runner().task_store, "write_candidates", failing_write_candidates)
     sessions(p, "a")
     p.ready(BATCH_SIZE)
     worker.finish()
@@ -1784,7 +1780,7 @@ def test_a_retry_wait_that_passed_is_no_longer_due(tmp_path: Path, monkeypatch: 
         raise OSError(28, "No space left on device")
 
     # A collection round fails before the store saves its generation, so no generation is incomplete.
-    monkeypatch.setattr(stage.task_store, "begin_generation", failing_begin_generation)
+    monkeypatch.setattr(p.task_runner().task_store, "begin_generation", failing_begin_generation)
     advance_stage(p, 1000.0)
     advance_stage(p, 1600.0)
     advance_stage(p, 1601.0)
