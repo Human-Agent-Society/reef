@@ -157,6 +157,7 @@ class Trainer:
         root: ScenarioRoot | None = None,
         algorithm_state: Mapping[str, Any] | None = None,
         report_type: type[Report] | None = None,
+        admitted_report_type: type[Report] | None = None,
         experiment_logger: ExperimentLogger | None = None,
         training_mode: str = "auto",
         task_storage: TaskStorage | None = None,
@@ -182,6 +183,8 @@ class Trainer:
         ``record_reader`` reads records again for the stages, such as ``reef.samples.service.records.ServiceRecordReader``;
         None reads them from the trainer's stores (``TrainerRecords``). ``sample_listing``
         lists the scenario's samples for the stages, such as the data service's; None lists them through ``samples``.
+        ``admitted_report_type`` is the contract that the scenario's ingress admits, when several trainers share one
+        scenario and it is wider than ``report_type`` (``PipelineContext.admitted_report_type``).
         ``job_parameters`` is the parameters of each job of ``job_loop``, by
         the kind of its samples (``PipelineContext.job_parameters``); the
         pipeline's stage gives them with each job's data. ``None`` gives
@@ -205,6 +208,7 @@ class Trainer:
             PipelineContext(
                 scenario=scenario,
                 report_type=report_type,
+                admitted_report_type=admitted_report_type,
                 experiment_logger=(experiment_logger if experiment_logger is not None else NullExperimentLogger()),
                 training_mode=training_mode,
                 task_reads=task_storage if task_reads is None else task_reads,
@@ -385,11 +389,6 @@ class Trainer:
         of the scenario accepts them.
         """
         return self._pipeline.accepts_imported_tasks
-
-    def admit_reports_of(self, report_type: type[Report] | None) -> None:
-        """Name the contract the scenario's ingress admits, when several trainers share one scenario."""
-        with self._lock:
-            self._pipeline.admit_reports_of(report_type)
 
     @property
     def job_loop(self) -> JobLoop | None:

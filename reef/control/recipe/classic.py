@@ -52,6 +52,7 @@ from reef.control.recipe.interface import (
     StartJob,
     StorePublishedTasks,
     TimePassed,
+    TrainingModeChanged,
     TrainingRequested,
     WithdrawSamples,
     WriteTaskDocuments,
@@ -169,6 +170,7 @@ class ClassicRecipe(RecipeAlgorithm):
             max_job_samples=jobs.max_job_samples,
             builds_job_data_in_batches=jobs.builds_job_data_in_batches,
             model_call_concurrency=self.samples.model_call_concurrency,
+            staleness_rule=f"{type(self.samples).__module__}:{type(self.samples).__qualname__}",
         )
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
@@ -197,6 +199,9 @@ class ClassicRecipe(RecipeAlgorithm):
             self.stage.advance(time.monotonic())
         elif isinstance(event, JobEnded):
             self.stage.job_ended(event.outcome)
+        elif isinstance(event, TrainingModeChanged):
+            self.context = replace(self.context, training_mode=event.training_mode)
+            self.stage.context_changed(self.context)
         elif isinstance(event, ServedChanged):
             self.served = event.served
             decisions.extend(self.judge(control))
@@ -243,11 +248,6 @@ class ClassicRecipe(RecipeAlgorithm):
             else self.rule.activates_evaluated(event.artifact_id, event.evaluation)
         )
         return Activate(event.artifact_id) if activates else KeepInactive(event.artifact_id)
-
-    def context_changed(self, context: PipelineContext) -> None:
-        """Take ``context``, such as a new training mode, and give it to the stage (``SampleStage.context_changed``)."""
-        self.context = context
-        self.stage.context_changed(context)
 
     def stale(self, samples: tuple[Sample, ...]) -> bool:
         """Whether ``samples`` lag more than ``max_artifact_lag`` behind the served artifacts that the recipe last

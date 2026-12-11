@@ -66,6 +66,7 @@ from reef.control.recipe.interface import (
     StartJob,
     StorePublishedTasks,
     TimePassed,
+    TrainingModeChanged,
     TrainingRequested,
     WithdrawSamples,
     WriteTaskDocuments,
@@ -73,7 +74,6 @@ from reef.control.recipe.interface import (
 from reef.control.recipe.stages import PipelineSettings, staleness_rule
 from reef.core.job_data import JobOutcome, SampleKind, WrittenSamples
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import Report
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.core.values import JsonValue
@@ -241,12 +241,9 @@ class TrainingPipeline:
         #: The runner with the task generator, on the same store, which runs the stage's jobs in this process when
         #: no samples queue runs them (``task_generations``); None until first used.
         self.local_generation_runner: GenerationRunner | None = None
-        stage_class = type(self.recipe.samples)
-        #: The name of the stage's staleness rule (``staleness_rule``); without one, the stage's class. A judgment
-        #: holds for one served commit under one rule.
-        self.staleness_rule = (
-            f"{stage_class.__module__}:{stage_class.__qualname__}" if staleness_rule is None else staleness_rule
-        )
+        #: The name of the stage's staleness rule (``staleness_rule``); without one, the recipe's
+        #: (``RecipeFacts.staleness_rule``). A judgment holds for one served commit under one rule.
+        self.staleness_rule = self.recipe.describe().staleness_rule if staleness_rule is None else staleness_rule
         #: The selection whose step runs now, which checks that its worker still holds the work before each write;
         #: None outside a step.
         self.selection: Selection | None = None
@@ -362,18 +359,16 @@ class TrainingPipeline:
         if training_mode not in ("auto", "manual"):
             raise ValueError("training_mode must be 'auto' or 'manual'")
         if training_mode not in self.supported_training_modes:
-            raise NotImplementedError(f"{type(self.jobs).__name__} does not implement training_mode={training_mode!r}")
+            supported = ", ".join(sorted(self.supported_training_modes))
+            raise NotImplementedError(
+                f"the recipe does not implement training_mode={training_mode!r}: it supports {supported}"
+            )
         self.context = replace(self.context, training_mode=training_mode)
         if training_mode == "manual":
             # A later switch to auto reads the store again: the train counts skip the samples that trained.
             self.held.clear()
             self.store_sequence = 0
-        self.recipe.context_changed(self.context)
-
-    def admit_reports_of(self, report_type: type[Report] | None) -> None:
-        """Name the contract the scenario's ingress admits when it is wider than this recipe's own."""
-        self.context = replace(self.context, admitted_report_type=report_type)
-        self.recipe.context_changed(self.context)
+        self.give(TrainingModeChanged(training_mode))
 
     # ------------------------------------------------------------ requests
 

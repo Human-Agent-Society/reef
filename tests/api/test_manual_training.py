@@ -424,7 +424,7 @@ def test_missing_mode_implementation_fails_at_processor_initialization():
             return JobData(data_id, samples)
 
     context = PipelineContext("s", training_mode="manual")
-    with pytest.raises(NotImplementedError, match="AutoOnlyJobData does not implement training_mode='manual'"):
+    with pytest.raises(NotImplementedError, match="does not implement training_mode='manual': it supports auto"):
         TrainingPipeline(context, jobs=AutoOnlyJobData(context, None, None))
     # The default job data trains nothing, so it is automatic only and a manual recipe has to name its own.
     with pytest.raises(NotImplementedError, match="does not implement training_mode='manual'"):

@@ -54,10 +54,11 @@ class SamplePipeline(TrainingPipeline):
         *,
         grouping: ReportGrouping | None = None,
         report_type: type[Report] | None = None,
+        admitted_report_type: type[Report] | None = None,
         tasks: type[NamedReportSamples] = NamedReportSamples,
         batches: type[SampleJobData] = SampleJobData,
     ) -> None:
-        context = PipelineContext("math", report_type)
+        context = PipelineContext("math", report_type, admitted_report_type=admitted_report_type)
         self.sample_tasks = tasks(context, grouping)
         super().__init__(
             context,
@@ -111,14 +112,18 @@ def test_a_report_shaped_for_another_component_is_released_not_raised() -> None:
     from reef.core.reports import ScoredRolloutReport
     from reef.core.reports.any_component import any_component_report
 
-    processor = SamplePipeline(report_type=TTTDGroupedRolloutReport)
-    processor.push(inference("i1"))
-    processor.push(inference("i2"))
+    alone = SamplePipeline(report_type=TTTDGroupedRolloutReport)
+    alone.push(inference("i1"))
     # Alone, the processor refuses a report of another shape, as ingress would have.
     with pytest.raises(ReportValidationError):
-        processor.push(report("r0", "i1"))
+        alone.push(report("r0", "i1"))
     # Told what the scenario's ingress admits, it releases such a report as another component's.
-    processor.admit_reports_of(any_component_report((TTTDGroupedRolloutReport, ScoredRolloutReport)))
+    processor = SamplePipeline(
+        report_type=TTTDGroupedRolloutReport,
+        admitted_report_type=any_component_report((TTTDGroupedRolloutReport, ScoredRolloutReport)),
+    )
+    processor.push(inference("i1"))
+    processor.push(inference("i2"))
     processor.push(report("r1", "i1"))  # the harness component's plain scored report
     assert processor.assembled == []
     assert "r1" in processor.stage.releasable_record_ids()
