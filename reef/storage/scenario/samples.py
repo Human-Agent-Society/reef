@@ -482,15 +482,19 @@ class TrainerSamples:
         so a stage that makes a sample again, after a restart, changes nothing. ``record_ids`` is empty for samples
         that a stage made from no record set.
 
-        The items get their sequences in the order of ``samples``. One read finds the items that exist, and one
-        ``create`` saves each run of trajectory samples between two task samples, so the number of store calls does
-        not grow with the number of trajectory samples.
+        The items get their sequences in the order of ``samples``. Reads and creates go in lists of at most
+        ``MAX_QUERY_LIMIT`` items, and one ``create`` saves each run of trajectory samples between two task
+        samples, so the number of store calls does not grow with the number of trajectory samples.
         """
         store, trainer = self.store, self.trainer
         named = [(stage_item_id(store.scenario, name), sample) for name, sample in samples]
-        # One read, without content, finds the samples that exist.
+        # Reads without content, in bounded lists, find the samples that exist.
         item_ids = [item_id for item_id, _ in named]
-        existing = {item.item_id for item in store.data.read_many(store.owner, item_ids, content=False)}
+        existing = {
+            item.item_id
+            for batch in batched(item_ids, MAX_QUERY_LIMIT)
+            for item in store.data.read_many(store.owner, list(batch), content=False)
+        }
 
         def _created(items: list[NewItem]) -> int:
             """Create ``items`` in one call and return how many are new. When another process made one of them
@@ -532,14 +536,16 @@ class TrainerSamples:
                 )
             else:
                 if trajectories:
-                    new += _created(trajectories)
+                    for chunk in batched(trajectories, MAX_QUERY_LIMIT):
+                        new += _created(list(chunk))
                     trajectories = []
                 with tempfile.TemporaryDirectory(prefix="reef-stage-task-") as directory:
                     task = shutil.copytree(sample.task_path, Path(directory) / item_id)
                     task_metadata = {"kind": "task", **metadata, "task_metadata": dict(sample.metadata)}
                     new += _created([NewItem(item_id, task, task_metadata)])
         if trajectories:
-            new += _created(trajectories)
+            for chunk in batched(trajectories, MAX_QUERY_LIMIT):
+                new += _created(list(chunk))
         store.state.consume_records(trainer, record_ids)
         return new
 
