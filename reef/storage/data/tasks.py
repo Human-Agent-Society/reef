@@ -117,6 +117,15 @@ class TaskCandidate:
     def is_pending(self) -> bool:
         return self.split is None and not self.error
 
+    def to_json(self) -> dict[str, str | None]:
+        """This candidate as a JSON object, which ``from_json`` reads back."""
+        return {"name": self.name, "files_digest": self.files_digest, "split": self.split, "error": self.error}
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> TaskCandidate:
+        """The candidate that ``to_json`` wrote. ``KeyError`` or ``ValueError`` for a malformed value."""
+        return cls(value["name"], value["files_digest"], value["split"], value["error"])
+
 
 @dataclass(frozen=True)
 class GenerationState:
@@ -149,6 +158,28 @@ class GenerationState:
         """The indices of the candidates that have no outcome. The stage validates these, also after a restart."""
         return tuple(index for index, candidate in enumerate(self.candidates or ()) if candidate.is_pending)
 
+    def to_json(self) -> dict[str, Any]:
+        """This checkpoint as a JSON object, which ``from_json`` reads back; ``candidates`` is null until they are
+        saved."""
+        return {
+            "generation": self.generation,
+            "source_record_ids": list(self.source_record_ids),
+            "candidates": None if self.candidates is None else [candidate.to_json() for candidate in self.candidates],
+            "is_complete": self.is_complete,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> GenerationState:
+        """The checkpoint that ``to_json`` wrote. ``KeyError``, ``TypeError`` or ``ValueError`` for a malformed
+        value."""
+        candidates = value["candidates"]
+        return cls(
+            value["generation"],
+            tuple(value["source_record_ids"]),
+            None if candidates is None else tuple(TaskCandidate.from_json(candidate) for candidate in candidates),
+            value["is_complete"],
+        )
+
 
 @dataclass(frozen=True)
 class StoredTask:
@@ -171,8 +202,50 @@ class StoredTask:
         if not self.name or self.split not in SPLIT_NAMES or not self.files_digest:
             raise ValueError("a stored task needs a name, the split 'train' or 'eval', and a files digest")
 
+    def to_json(self) -> dict[str, str]:
+        """This task as a JSON object, which ``from_json`` reads back."""
+        return {"name": self.name, "split": self.split, "files_digest": self.files_digest}
 
-class TaskStore(ABC):
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> StoredTask:
+        """The task that ``to_json`` wrote. ``KeyError`` or ``ValueError`` for a malformed value."""
+        return cls(value["name"], value["split"], value["files_digest"])
+
+
+class TaskStoreReads(ABC):
+    """The reads of one named task store of a scenario: its generations, published tasks and documents.
+
+    Operations: each read returns the store's current value and changes nothing, as ``TaskStore`` defines it.
+    Purpose: ``TaskStore`` is one; a process that only reads a store, such as recipe code, reads through one that the
+    data service answers (``GET /reef/scenarios/{scenario}/task-store``) instead of opening the store.
+    """
+
+    @abstractmethod
+    def generation(self, generation: int) -> GenerationState | None:
+        """Return the checkpoint of one generation, or ``None`` if the generation does not exist."""
+
+    @abstractmethod
+    def generations(self) -> tuple[GenerationState, ...]:
+        """Return all generation checkpoints in generation order."""
+
+    @abstractmethod
+    def tasks(self, *, split: SplitName | None = None) -> tuple[StoredTask, ...]:
+        """Return the published tasks in generation and candidate order, optionally of one split."""
+
+    @abstractmethod
+    def documents(self) -> Mapping[str, str]:
+        """Return ``D``: every saved document by its key."""
+
+    @abstractmethod
+    def state_document(self, key: str) -> str | None:
+        """Return ``S(key)``, or ``None`` if ``S`` has no document of ``key``."""
+
+    @abstractmethod
+    def state_document_keys(self, *, prefix: str = "") -> tuple[str, ...]:
+        """Return the keys of ``S`` that start with ``prefix``, in increasing string order."""
+
+
+class TaskStore(TaskStoreReads):
     """The generations, published tasks and documents of one named store of a scenario.
 
     Values: the state of a store is a triple ``(G, D, S)``. ``G`` is a finite
@@ -244,28 +317,12 @@ class TaskStore(ABC):
         """Mark a generation complete. Raises ``TaskStoreError`` if a candidate has no outcome."""
 
     @abstractmethod
-    def generation(self, generation: int) -> GenerationState | None:
-        """Return the checkpoint of one generation, or ``None`` if the generation does not exist."""
-
-    @abstractmethod
-    def generations(self) -> tuple[GenerationState, ...]:
-        """Return all generation checkpoints in generation order."""
-
-    @abstractmethod
-    def tasks(self, *, split: SplitName | None = None) -> tuple[StoredTask, ...]:
-        """Return the published tasks in generation and candidate order, optionally of one split."""
-
-    @abstractmethod
     def write_document(self, *, key: str, document: str) -> None:
         """Save ``document`` under ``key``: after the call, ``D(key) = document``.
 
         An identical retry changes nothing. Raises ``TaskStoreError`` if ``key``
         is empty, or if ``D(key)`` is already another document.
         """
-
-    @abstractmethod
-    def documents(self) -> Mapping[str, str]:
-        """Return ``D``: every saved document by its key."""
 
     @abstractmethod
     def write_state_document(self, *, key: str, document: str) -> None:
@@ -281,14 +338,6 @@ class TaskStore(ABC):
 
         A key that ``S`` does not hold changes nothing.
         """
-
-    @abstractmethod
-    def state_document(self, key: str) -> str | None:
-        """Return ``S(key)``, or ``None`` if ``S`` has no document of ``key``."""
-
-    @abstractmethod
-    def state_document_keys(self, *, prefix: str = "") -> tuple[str, ...]:
-        """Return the keys of ``S`` that start with ``prefix``, in increasing string order."""
 
     @abstractmethod
     def write_files(self, directory: Path) -> str:
@@ -760,6 +809,7 @@ __all__ = [
     "TaskStorage",
     "TaskStore",
     "TaskStoreError",
+    "TaskStoreReads",
     "files_digest",
     "task_directory_digest",
     "task_file_order",

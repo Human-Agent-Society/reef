@@ -233,6 +233,60 @@ Lists the task items that a scenario uses, in use order; generated tasks are not
 ``benchmark`` is the held benchmark, or null for a direct assignment; a task used twice has two rows. ``trained`` is
 true once a trainer committed a job of the task.
 
+Read a scenario's task store
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/task-store``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+Reads one task store of a scenario: the generations and published tasks that a generated-task trainer saved. It
+does not load the scenario.
+
+**Request:** query ``name``, the store's name: ``generated-tasks``, or ``<component>/generated-tasks`` for a
+trainer of a scenario with several components.
+
+**Response:** 200 with ``{scenario, store, generations, tasks}``. A generation is ``{generation, source_record_ids,
+candidates, is_complete}``, in generation order; ``candidates`` is null until the generation saved them, and each
+candidate is ``{name, files_digest, split, error}``: published with a ``split``, rejected with an ``error``, pending
+with neither. A task is ``{name, split, files_digest}``, a published candidate, in publication order. A store that
+holds nothing yet is empty. 400 without ``name``, 404 for an unknown scenario.
+
+Read a task store's documents
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/task-store/documents``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+Reads the documents that the trainer keeps in a task store. A document is written once, such as each task's rollout
+result.
+
+**Request:** query ``name``, as for the store, and ``prefix``, which keeps the keys that start with it; empty by
+default.
+
+**Response:** 200 with ``{scenario, store, documents}``, ``documents`` mapping each key to its text, in increasing
+key order.
+
+Read a task store's state documents
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/task-store/state-documents``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+Reads the state documents of a task store: the documents that can change, such as the state of the task generator.
+
+**Request:** query ``name`` and ``prefix``, as for the documents.
+
+**Response:** 200 with ``{scenario, store, documents}``, as for the documents.
+
 Deleted items
 -------------
 

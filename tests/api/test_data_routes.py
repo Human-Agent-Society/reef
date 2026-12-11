@@ -17,6 +17,7 @@ from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
 from reef.core.tasks import write_harbor_task
+from reef.storage.data.tasks import GenerationState
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -423,5 +424,55 @@ def test_a_recipe_that_trains_no_weights_stores_an_item_with_an_image(tmp_path: 
         body = record_item_body("r1", [IMAGE_PART], {})
         stored = await client.post("/reef/namespaces/acme/data", headers=AUTH, json=body)
         assert stored.status == 201, await stored.text()
+
+    served(dispatcher, check)
+
+
+def test_a_task_store_reads_its_generations_tasks_and_documents_without_loading_the_scenario(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def check(client: TestClient) -> None:
+        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
+        session = dispatcher.storage.open("math")
+        store = session.tasks.open("weights/generated-tasks")
+        store.begin_generation(generation=0, source_record_ids=("r1",))
+        directories = tuple(
+            write_harbor_task(task_for(name, "r1", port), tmp_path / "candidates")
+            for name, port in (("task-a", 9000), ("task-b", 9001))
+        )
+        store.write_candidates(generation=0, directories=directories)
+        published = store.publish_task(generation=0, index=0, split="train")
+        store.reject_task(generation=0, index=1, reason="the checks failed")
+        complete = store.complete_generation(generation=0)
+        store.begin_generation(generation=1, source_record_ids=())
+        store.write_document(key="rollout/task-a", document='{"rewards": [1.0]}')
+        store.write_document(key="delivered/0", document="{}")
+        store.write_state_document(key="generator/cursor", document="7")
+        session.close()
+        base = "/reef/scenarios/math/task-store"
+        name = {"name": "weights/generated-tasks"}
+
+        read = await (await client.get(base, headers=AUTH, params=name)).json()
+        assert read == {
+            "scenario": "math",
+            "store": "weights/generated-tasks",
+            "generations": [
+                complete.to_json(),
+                {"generation": 1, "source_record_ids": [], "candidates": None, "is_complete": False},
+            ],
+            "tasks": [published.to_json()],
+        }
+        assert GenerationState.from_json(read["generations"][0]) == complete
+        documents = await (
+            await client.get(f"{base}/documents", headers=AUTH, params={**name, "prefix": "rollout/"})
+        ).json()
+        assert documents["documents"] == {"rollout/task-a": '{"rewards": [1.0]}'}
+        state = await (await client.get(f"{base}/state-documents", headers=AUTH, params=name)).json()
+        assert state["documents"] == {"generator/cursor": "7"}
+        # A store that holds nothing yet is empty; a store needs a name, and the scenario must exist.
+        empty = await (await client.get(base, headers=AUTH, params={"name": "other"})).json()
+        assert (empty["generations"], empty["tasks"]) == ([], [])
+        assert (await client.get(base, headers=AUTH)).status == 400
+        assert (await client.get("/reef/scenarios/nowhere/task-store", headers=AUTH, params=name)).status == 404
 
     served(dispatcher, check)
