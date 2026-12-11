@@ -11,7 +11,7 @@ import sys
 
 import pytest
 from tests.support.interface_control import MemoryControl
-from tests.support.recipe_host import PrintingSamples
+from tests.support.recipe_host import PrintingSamples, ReadBackSamples
 
 from reef.config.settings import ServiceSettings
 from reef.control.recipe.host import (
@@ -34,7 +34,7 @@ from reef.core.plugins import PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.samples import Samples
 from reef.samples.base import NoSamples
-from reef.samples.context import PipelineContext
+from reef.samples.context import PipelineContext, RecordReader
 from reef.train.jobs import Jobs, NoJobData
 
 
@@ -61,6 +61,52 @@ def test_a_frame_reads_back_and_a_broken_frame_is_refused() -> None:
     ):
         with pytest.raises(RecipeHostError, match=message):
             read_frame(io.BytesIO(data))
+
+
+class StoredRecords(RecordReader):
+    """The trainer's reader over the records in ``stored``."""
+
+    def __init__(self, stored: dict[str, AgentRecord]) -> None:
+        super().__init__()
+        self.stored = stored
+
+    def read_many(self, record_ids) -> dict[str, AgentRecord]:
+        return {record_id: self.stored[record_id] for record_id in record_ids if record_id in self.stored}
+
+
+@pytest.mark.parametrize("host", [InProcessHost(), SubprocessHost()], ids=["in_process", "subprocess"])
+def test_a_stage_keeps_only_the_id_of_a_record_that_the_trainer_gives_and_reads_it_again(host) -> None:
+    given = AgentRecord.create(scenario="s", request_type=RequestType.INFERENCE, payload={"messages": ["a" * 1000]})
+    pushed = AgentRecord.create(scenario="s", request_type=RequestType.INFERENCE, payload={"messages": ["b"]})
+    reader = StoredRecords({given.agent_record_id: given})
+    if isinstance(host, InProcessHost):
+        pipeline = TrainingPipeline.of(stages(ReadBackSamples), PipelineContext("s", records=reader))
+        recipe = pipeline.recipe
+    else:
+        recipe = host.start(stages(ReadBackSamples), PipelineContext("s", records=reader))
+    try:
+        control = MemoryControl(recipe)
+        # The trainer gives a record from its stores while its reader marks it (``Trainer``).
+        with reader.giving(given):
+            recipe.handle(RecordArrived(given), control)
+        recipe.handle(RecordArrived(pushed), control)
+        status = recipe.status()
+    finally:
+        recipe.close()
+    assert status["kept_ids"] == [given.agent_record_id]
+    assert status["bodies"] == [pushed.agent_record_id]
+    assert status["read_back"] == {given.agent_record_id: {"messages": ["a" * 1000]}}
+
+
+def test_a_recipe_in_its_own_process_without_a_trainer_reader_keeps_each_body() -> None:
+    record = AgentRecord.create(scenario="s", request_type=RequestType.INFERENCE, payload={})
+    channel = SubprocessHost().start(stages(ReadBackSamples), PipelineContext("s"))
+    try:
+        channel.handle(RecordArrived(record), MemoryControl(channel))
+        status = channel.status()
+    finally:
+        channel.close()
+    assert status == {"kept_ids": [], "bodies": [record.agent_record_id], "read_back": {}}
 
 
 def test_a_recipe_in_its_own_process_answers_and_gets_no_credential(monkeypatch) -> None:
