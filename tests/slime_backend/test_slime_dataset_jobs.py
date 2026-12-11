@@ -192,6 +192,30 @@ def test_a_checkpoint_of_a_rollout_that_reported_no_reward_has_no_reward_for_ret
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("rank_metrics", "expected_reward"),
+    [
+        ({"rollout/rewards": 0.3}, 0.3),
+        ({"rollout/raw_reward": None, "rollout/rewards": 0.3}, 0.3),
+        ({"rollout/raw_reward": 0.0}, 0.0),
+        ({"rollout/rewards": 0.0}, 0.0),
+    ],
+)
+def test_a_checkpoint_keeps_the_reward_that_its_rollout_reported(
+    tmp_path, dataset_args, rank_metrics, expected_reward
+) -> None:
+    stack, _, _ = dataset_stack(tmp_path)
+    stack.group.rank_metrics = [rank_metrics]
+    try:
+        stack.component.submit(dataset_job(stack, "job-0"))
+        assert finished(stack.component, "job-0").state == "finished"
+        # A reported reward, 0 included, is the checkpoint's reward; only a missing one gives none.
+        assert read_json(stack.storage._record_path(1))["reward"] == expected_reward
+    finally:
+        stack.component.close()
+
+
+@pytest.mark.unit
 def test_a_dataset_job_trains_slimes_own_rollouts_and_saves_every_interval(tmp_path, dataset_args) -> None:
     stack, events, group = dataset_stack(tmp_path)
     try:

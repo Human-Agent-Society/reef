@@ -909,7 +909,8 @@ class SlimeJobRunner(SlimeJobs):
             rollout = SlimeRound(rollout_id, step, None, None, None, {})
             # Workers that report no reward give the checkpoint none: a reward of 0 would rank it among the scored
             # checkpoints under the ``best_reward`` retention policy.
-            reported = rollout_metrics.get("rollout/raw_reward", rollout_metrics.get("rollout/rewards"))
+            raw_reward = rollout_metrics.get("rollout/raw_reward")
+            reported = raw_reward if raw_reward is not None else rollout_metrics.get("rollout/rewards")
             reward = None if reported is None else float(reported)
             protected = set() if self.loaded_rollout_id is None else {self.loaded_rollout_id}
             with self.storage.admit(rollout_id=rollout_id, active_rollouts=protected) as storage_plan:
