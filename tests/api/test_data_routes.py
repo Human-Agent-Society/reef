@@ -20,8 +20,8 @@ from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
 from reef.core.tasks import write_harbor_task
-from reef.storage.data.task_reads import DataServiceReads, ServiceTaskReads
 from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreReads
+from reef.storage.scenario.data_service import DataServiceReads, ServiceTaskReads
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -515,10 +515,22 @@ def test_the_data_service_client_reads_a_task_store_as_the_store_does(tmp_path: 
 
         # The client blocks, so it runs off the server's event loop.
         assert await asyncio.to_thread(read_all, reads) == read_all(store)
+        # The sample listing of the data service lists what the sample store lists, one kind at a time.
+        uploaded = await upload_trajectories(client, AUTH, "t1", scenario="math", base="/reef/namespaces/math/data")
+        assert uploaded.status == 201, await uploaded.text()
+        listing = DataServiceReads(url, TOKEN).sample_listing("math")
+        local = dispatcher.storage.sample_store("math", session)
+        assert local is not None
+        for kind in ("trajectory", "task", None):
+            listed = await asyncio.to_thread(listing.listing, after_sequence=0, limit=10, kind=kind)
+            assert listed == local.listing(after_sequence=0, limit=10, kind=kind)
+        assert [sample.sample_id for sample in listed] == ["t1"]
+        refused = await client.get("/reef/scenarios/math/samples", headers=AUTH, params={"kind": "report"})
+        assert refused.status == 400
         session.close()
-        refused = ServiceTaskReads(url, "wrong-token", "math").open("generated-tasks")
+        wrong = ServiceTaskReads(url, "wrong-token", "math").open("generated-tasks")
         with pytest.raises(TaskStoreError, match="401"):
-            await asyncio.to_thread(refused.generations)
+            await asyncio.to_thread(wrong.generations)
 
     served(dispatcher, check)
 

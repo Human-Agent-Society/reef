@@ -127,6 +127,53 @@ class ListedSample:
     held_set: str | None = None
     stale: bool = False
 
+    def to_json(self) -> dict[str, Any]:
+        """This listing as a JSON object, which ``from_json`` reads back."""
+        return {
+            "sample_id": self.sample_id,
+            "sequence": self.sequence,
+            "kind": self.kind,
+            "digest": self.digest,
+            "split": self.split,
+            "component": self.component,
+            "group": self.group,
+            "held_set": self.held_set,
+            "train_counts": dict(self.train_counts),
+            "stale": self.stale,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> ListedSample:
+        """The listing that ``to_json`` wrote. ``KeyError`` or ``TypeError`` for a malformed value."""
+        return cls(
+            value["sequence"],
+            value["sample_id"],
+            value["kind"],
+            value["digest"],
+            value["split"],
+            dict(value["train_counts"]),
+            value["component"],
+            value["group"],
+            value["held_set"],
+            value["stale"],
+        )
+
+
+class SampleListing(ABC):
+    """The listing of a scenario's stored samples, without their content.
+
+    Operations: ``listing`` returns the samples whose use sequence is above ``after_sequence``, in use order, at most
+    ``limit``, only ``kind``'s if given; it changes nothing. Purpose: ``SampleStore`` is one; recipe code in control
+    lists a scenario's samples through one that the data service answers (``GET /reef/scenarios/{scenario}/samples``,
+    ``reef.storage.scenario.data_service.ServiceSampleListing``) instead of opening the store.
+    """
+
+    @abstractmethod
+    def listing(
+        self, *, after_sequence: int = 0, limit: int = 256, kind: SampleKind | None = None
+    ) -> tuple[ListedSample, ...]:
+        """The listing of the samples after ``after_sequence``, at most ``limit``, only ``kind``'s if given."""
+
 
 class TrainingState(ABC):
     """The training state of one scenario: what its trainers trained and consumed.
@@ -172,7 +219,7 @@ class MemoryTrainingState(TrainingState):
 
 
 @dataclass(frozen=True)
-class SampleStore:
+class SampleStore(SampleListing):
     """The sample store of one scenario: the data items that it trains on, read as samples, with its training state.
 
     Values: ``data`` is the deployment's data store, ``owner`` the scenario's owner there, ``scenario`` its name and
@@ -554,6 +601,7 @@ __all__ = [
     "ListedSample",
     "MemoryTrainingState",
     "SampleKind",
+    "SampleListing",
     "SampleStore",
     "StoredSample",
     "TrainerSamples",

@@ -18,13 +18,14 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from typing import Any
 
 from reef.core.job_data import TaskSample
 from reef.core.tasks import HarborTaskError, read_harbor_task
 from reef.core.values import canonical_json, require_integer, require_text
 from reef.samples.generated_tasks.generator import check_rewards
 from reef.storage.data.tasks import GenerationState, StoredTask, TaskStore, TaskStoreError, TaskStoreReads
-from reef.storage.scenario.samples import StoredSample, TrainerSamples
+from reef.storage.scenario.samples import SampleListing, stage_item_id
 
 logger = logging.getLogger(__name__)
 
@@ -32,8 +33,68 @@ logger = logging.getLogger(__name__)
 TASK_STORE_NAME = "generated-tasks"
 #: The key prefix of the documents of the task uses that a training pool saves.
 USE_KEY_PREFIX = "use/"
+
+
+@dataclass(frozen=True)
+class TaskItem:
+    """One stored sample of a generated task of one trainer, as the scenario's sample listing shows it.
+
+    Values: ``sample_id`` is the item's non-empty ID, ``sequence`` the positive sequence of the scenario's use of
+    it, ``task_name`` the non-empty name of its task, ``use_index`` the non-negative use of the task that the
+    sample trains (0 for the first use, ``k`` for use ``k`` of a training pool), and ``train_counts`` the train
+    count of each trainer. Purpose: ``task_items`` makes it from the listing; the stage and its ``TaskTraining``
+    read the uses and the train counts of the tasks without reading a sample's content.
+    """
+
+    sample_id: str
+    sequence: int
+    task_name: str
+    use_index: int
+    train_counts: Mapping[str, int]
+
+    def __post_init__(self) -> None:
+        require_text(self.sample_id, "a task item's sample_id")
+        require_text(self.task_name, "a task item's task_name")
+        require_integer(self.sequence, "a task item's sequence", minimum=1)
+        require_integer(self.use_index, "a task item's use_index")
+
+    def train_count(self, trainer: str) -> int:
+        """How many commits of ``trainer`` trained the sample."""
+        return self.train_counts.get(trainer, 0)
+
+
 #: The samples of each generated task that the scenario's items hold for one trainer, by task name, in use order.
-TaskItems = Mapping[str, tuple[StoredSample, ...]]
+TaskItems = Mapping[str, tuple[TaskItem, ...]]
+
+
+@dataclass(frozen=True)
+class TaskToStore:
+    """A sample of a published train task that the stage asks control to store.
+
+    Values: ``generation`` is the non-negative generation that published ``task``, a ``StoredTask`` of the ``train``
+    split, and ``use_index`` the non-negative use of the task that the sample trains (``task_item``). Purpose: the
+    stage and its ``TaskTraining`` name the samples that come next; control reads the task's files and stores the
+    sample under ``sample_name`` (``reef.control.recipe.interface.StorePublishedTasks``).
+    """
+
+    generation: int
+    task: StoredTask
+    use_index: int = 0
+
+    def __post_init__(self) -> None:
+        require_integer(self.generation, "a published task's generation")
+        require_integer(self.use_index, "a published task's use_index")
+        if self.task.split != "train":
+            raise ValueError(f"task {self.task.name!r} is not a train task")
+
+    def to_json(self) -> dict[str, object]:
+        """This sample as a JSON object, which ``from_json`` reads back."""
+        return {"generation": self.generation, "task": self.task.to_json(), "use_index": self.use_index}
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> TaskToStore:
+        """The sample that ``to_json`` wrote. ``KeyError``, ``TypeError`` or ``ValueError`` for a malformed value."""
+        return cls(value["generation"], StoredTask.from_json(value["task"]), value["use_index"])
 
 
 def train_task_names(state: GenerationState) -> tuple[str, ...]:
@@ -103,23 +164,27 @@ def sample_name(task: TaskSample) -> str:
     return name if use_index == 0 else f"{name}@{use_index}"
 
 
-def sample_use_index(stored: StoredSample) -> int:
-    """The use of its task that a stored generated-task sample trains: 0 for the first use (``task_item``)."""
-    use_index: int = stored.sample.metadata["task"].get("use_index", 0)
-    return use_index
+def task_items(listing: SampleListing, scenario: str, trainer: str) -> dict[str, tuple[TaskItem, ...]]:
+    """The generated tasks that the scenario's items hold for ``trainer``, by task name: the samples of each task that
+    its stage made, in use order, read from ``listing`` without content. Without a training pool, each task has
+    one sample.
 
-
-def task_items(samples: TrainerSamples) -> dict[str, tuple[StoredSample, ...]]:
-    """The generated tasks that the scenario's items hold for the trainer of ``samples``, by task name: the samples of
-    each task that its stage made, in use order. Without a training pool, each task has one sample."""
-    found: dict[str, list[StoredSample]] = {}
+    A stage makes the sample of use ``k`` of task ``t`` under ``sample_name``, prefixed with ``<trainer>:`` for a
+    trainer of a scenario with several, as item ``stage_item_id(scenario, ...)``; the listing gives the task and the
+    use back from that ID.
+    """
+    head = stage_item_id(scenario, f"{trainer}:{TASK_STORE_NAME}/" if trainer else f"{TASK_STORE_NAME}/")
+    found: dict[str, list[TaskItem]] = {}
     after_sequence = 0
-    while page := samples.page(after_sequence=after_sequence, kind="task"):
-        for stored in page:
-            if stored.component == samples.trainer:
-                found.setdefault(stored.sample.metadata["task"]["name"], []).append(stored)
+    while page := listing.listing(after_sequence=after_sequence, limit=1000, kind="task"):
+        for listed in page:
+            if listed.component != trainer or not listed.sample_id.startswith(head):
+                continue
+            name, _, use = listed.sample_id.removeprefix(head).partition("@")
+            item = TaskItem(listed.sample_id, listed.sequence, name, int(use) if use else 0, listed.train_counts)
+            found.setdefault(name, []).append(item)
         after_sequence = page[-1].sequence
-    return {name: tuple(sorted(stored, key=sample_use_index)) for name, stored in found.items()}
+    return {name: tuple(sorted(items, key=lambda item: item.use_index)) for name, items in found.items()}
 
 
 @dataclass(frozen=True)
@@ -176,23 +241,27 @@ class TaskUse:
 class NextSamples:
     """What the end of a task job changes in the samples that the stage hands to the pipeline.
 
-    Values: ``samples`` is a tuple of the samples of the next uses of train tasks, in the order that the stage hands
-    them out. ``withdrawn`` is a frozenset of the names of the tasks that do not train again: the stage drops each of
-    their samples that the pipeline has not stored. No sample of ``samples`` is of a task in ``withdrawn``. The
-    constructor refuses other values.
+    Values: ``tasks`` is a tuple of the samples of the next uses of train tasks (``TaskToStore``), in the order that
+    the stage hands them out. ``withdrawn`` is a frozenset of the names of the tasks that do not train again: the
+    stage drops each of their samples that the pipeline has not stored. No sample of ``tasks`` is of a task in
+    ``withdrawn``. ``removed`` is a tuple of the distinct sample IDs of stored samples of withdrawn tasks that no job
+    trained: control deletes them. The constructor refuses other values.
     Purpose: ``TaskTraining.reuse_tasks`` makes it, and ``GeneratedTaskStage.job_ended`` reads it.
     """
 
-    samples: tuple[TaskSample, ...] = ()
+    tasks: tuple[TaskToStore, ...] = ()
     withdrawn: frozenset[str] = frozenset()
+    removed: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if not isinstance(self.samples, tuple) or not all(isinstance(task, TaskSample) for task in self.samples):
-            raise TypeError("the next samples must be a tuple of task samples")
+        if not isinstance(self.tasks, tuple) or not all(isinstance(task, TaskToStore) for task in self.tasks):
+            raise TypeError("the next samples must be a tuple of TaskToStore")
         if not isinstance(self.withdrawn, frozenset):
             raise TypeError("the withdrawn tasks must be a frozenset of task names")
-        if any(task.metadata["task"]["name"] in self.withdrawn for task in self.samples):
+        if any(task.task.name in self.withdrawn for task in self.tasks):
             raise ValueError("a withdrawn task has no next sample")
+        if len(set(self.removed)) != len(self.removed):
+            raise ValueError("the removed samples are distinct")
 
 
 class TaskTraining(ABC):
@@ -200,7 +269,8 @@ class TaskTraining(ABC):
 
     An implementation keeps what it needs to decide; the stage passes what it holds itself: the names of the
     unfinished train tasks (the published train tasks without a first result), and the task samples of the
-    scenario's items (``task_items``).
+    scenario's items (``task_items``). It reads its task store through ``TaskStoreReads`` and writes nothing: the
+    documents that it keeps go to control (``take_documents``), which writes them.
     Purpose: ``GeneratedTaskSettings.task_training`` makes one for the stage of a scenario. ``GeneratedTaskSamples``
     asks it which samples a start adds (``start_samples``), whether a round is due (``is_idle``, ``has_room``), which
     uses the end of a task job ends (``ended_uses``), and what comes after the stage saved their first results
@@ -209,7 +279,7 @@ class TaskTraining(ABC):
     """
 
     @abstractmethod
-    def start_samples(self, items: TaskItems, results: frozenset[str]) -> tuple[TaskSample, ...]:
+    def start_samples(self, items: TaskItems, results: frozenset[str]) -> tuple[TaskToStore, ...]:
         """The samples that a start makes besides the first sample of each published train task that ``items`` lacks.
 
         ``items`` is ``task_items`` at the start, and ``results`` names the tasks that have a first result.
@@ -220,9 +290,9 @@ class TaskTraining(ABC):
         """Whether no train task waits for a job or trains in one, so no task job's end comes."""
 
     @abstractmethod
-    def has_room(self, unfinished: AbstractSet[str], samples: TrainerSamples | None) -> bool:
-        """Whether a round may add train tasks now. ``samples`` is the scenario's samples as the trainer reads them,
-        or None when the stage has none."""
+    def has_room(self, unfinished: AbstractSet[str], items: TaskItems, trainer: str) -> bool:
+        """Whether a round may add train tasks now. ``items`` is ``task_items`` now, and ``trainer`` the trainer's
+        ``train_counts`` key."""
 
     @abstractmethod
     def ended_uses(
@@ -233,10 +303,15 @@ class TaskTraining(ABC):
         ``task_items`` at the job's end, and ``trainer`` the trainer's ``train_counts`` key. It saves nothing."""
 
     @abstractmethod
-    def reuse_tasks(self, uses: Sequence[TaskUse], items: TaskItems, samples: TrainerSamples) -> NextSamples:
-        """What follows ``uses`` (``ended_uses``) once the stage saved their first results. ``items`` is
-        ``task_items`` at the job's end. The end of the same job again makes the same samples, and saves nothing
-        that it saved already."""
+    def reuse_tasks(self, uses: Sequence[TaskUse], items: TaskItems, trainer: str) -> NextSamples:
+        """What follows ``uses`` (``ended_uses``) once the stage gave their first results. ``items`` is
+        ``task_items`` at the job's end, and ``trainer`` the trainer's ``train_counts`` key. The end of the same job
+        again makes the same samples, and keeps no document that the store holds already."""
+
+    def take_documents(self) -> tuple[tuple[str, str], ...]:
+        """The documents, each a key and its text, that the training kept since the last call for control to write
+        to its task store, in order; the default keeps none."""
+        return ()
 
     @abstractmethod
     def tasks_published(self) -> None:
@@ -259,18 +334,16 @@ class SingleUseTraining(TaskTraining):
         require_integer(refill_tasks, "refill_tasks", minimum=1)
         self.refill_tasks = refill_tasks
 
-    def start_samples(self, items: TaskItems, results: frozenset[str]) -> tuple[TaskSample, ...]:
+    def start_samples(self, items: TaskItems, results: frozenset[str]) -> tuple[TaskToStore, ...]:
         return ()
 
     def is_idle(self, unfinished: AbstractSet[str]) -> bool:
         """Whether no train task is unfinished: a finished task does not train again."""
         return not unfinished
 
-    def has_room(self, unfinished: AbstractSet[str], samples: TrainerSamples | None) -> bool:
+    def has_room(self, unfinished: AbstractSet[str], items: TaskItems, trainer: str) -> bool:
         """Whether fewer than ``refill_tasks`` unfinished train tasks wait: no committed job trained any of their
         samples."""
-        trainer = "" if samples is None else samples.trainer
-        items = {} if samples is None else task_items(samples)
         waiting = sum(all(stored.train_count(trainer) == 0 for stored in items.get(name, ())) for name in unfinished)
         return waiting < self.refill_tasks
 
@@ -296,7 +369,7 @@ class SingleUseTraining(TaskTraining):
             if not rewards or name in rewards or (first_own is not None and sample.sequence < first_own)
         )
 
-    def reuse_tasks(self, uses: Sequence[TaskUse], items: TaskItems, samples: TrainerSamples) -> NextSamples:
+    def reuse_tasks(self, uses: Sequence[TaskUse], items: TaskItems, trainer: str) -> NextSamples:
         return NextSamples()
 
     def tasks_published(self) -> None:
@@ -310,12 +383,13 @@ __all__ = [
     "TASK_STORE_NAME",
     "NextSamples",
     "SingleUseTraining",
+    "TaskItem",
     "TaskItems",
+    "TaskToStore",
     "TaskTraining",
     "TaskUse",
     "published_train_tasks",
     "sample_name",
-    "sample_use_index",
     "task_item",
     "task_items",
     "train_task_names",

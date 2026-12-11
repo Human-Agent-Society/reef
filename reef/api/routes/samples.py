@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from typing import cast
 
 from aiohttp import web
 
 from reef.api.request_handling import RequestHandling
 from reef.control.operations.sample_processing import get_processing, list_processing, read_processing_log
 from reef.control.operations.samples import MAX_SAMPLES_PER_PAGE, list_samples, read_next_job
+from reef.core.job_data import SAMPLE_KINDS, SampleKind
 
 
 def register_sample_reads(app: web.Application, *, request_handling: RequestHandling) -> None:
@@ -19,8 +21,16 @@ def register_sample_reads(app: web.Application, *, request_handling: RequestHand
             limit = int(request.query.get("limit", str(MAX_SAMPLES_PER_PAGE)))
         except ValueError:
             raise web.HTTPBadRequest(text="after and limit must be integers") from None
+        kind = request.query.get("kind")
+        if kind is not None and kind not in SAMPLE_KINDS:
+            raise web.HTTPBadRequest(text=f"kind is one of {', '.join(SAMPLE_KINDS)}")
         listing = await asyncio.to_thread(
-            list_samples, dispatcher, request.match_info["scenario"], after_sequence=after, limit=limit
+            list_samples,
+            dispatcher,
+            request.match_info["scenario"],
+            after_sequence=after,
+            limit=limit,
+            kind=None if kind is None else cast(SampleKind, kind),
         )
         return web.json_response(listing)
 

@@ -74,14 +74,15 @@ from reef.samples.generated_tasks.results import TaskRolloutResult, rollout_resu
 from reef.samples.generated_tasks.training import (
     TASK_STORE_NAME,
     SingleUseTraining,
+    TaskItem,
+    TaskToStore,
     TaskTraining,
     published_train_tasks,
     sample_name,
     task_items,
 )
 from reef.samples.generator.client import Generator, HttpGenerator
-from reef.storage.data.tasks import GenerationState, StoredTask, TaskStore, TaskStoreReads
-from reef.storage.scenario.samples import TrainerSamples
+from reef.storage.data.tasks import GenerationState, TaskStore, TaskStoreReads
 
 logger = logging.getLogger(__name__)
 
@@ -341,8 +342,8 @@ class GeneratedTaskSettings(PluginSettings):
             ),
         )
 
-    def task_training(self, scenario: str, store: TaskStore | None) -> TaskTraining:
-        """How the stage of ``scenario``, with its task store ``store``, trains its tasks: once each with
+    def task_training(self, scenario: str, store: TaskStoreReads | None) -> TaskTraining:
+        """How the stage of ``scenario``, with the reads of its task store ``store``, trains its tasks: once each with
         ``pool_capacity`` 0, else from a ``TrainingPool``. Raises ``ValueError`` for a training pool without a task
         store."""
         if self.pool_capacity == 0:
@@ -703,15 +704,21 @@ class GeneratedTaskStage(ReportStage):
         )
         #: The results of task jobs that the stage asks control to save (``take_task_results``), in order.
         self.results_to_save: list[TaskRolloutResult] = []
-        #: The published train tasks, each with its generation, whose samples the stage asks control to store
-        #: (``take_published_tasks``): control reads their files.
-        self.published_to_store: list[tuple[int, StoredTask]] = []
+        #: The samples of published train tasks that the stage asks control to store (``take_published_tasks``):
+        #: control reads their files.
+        self.published_to_store: list[TaskToStore] = []
+        #: The stored samples of withdrawn tasks that no job trained, which the stage asks control to remove
+        #: (``take_removed_samples``).
+        self.samples_to_remove: list[str] = []
         #: Keeps the generation and delivery jobs for control to run, or None for a stage without rounds.
         self.generations = LaterGenerations() if self.rounds > 0 else None
         #: Rounds that ended without a job, such as a round of sessions that a complete generation already used.
         self.ended_rounds: list[RoundResult] = []
-        #: The scenario's samples as this trainer reads them, where the published train tasks train from.
-        self.trainer_samples: TrainerSamples | None = context.samples
+        #: Lists the scenario's samples (``PipelineContext.sample_listing``), where the published train tasks train
+        #: from; None without a scenario session.
+        self.sample_listing = context.sample_listing
+        #: The trainer's ``train_counts`` key: its component, or ``""`` for the only trainer of a scenario.
+        self.trainer = "" if context.samples is None else context.samples.trainer
         #: The published train tasks that the pipeline has not stored yet (``made_samples``).
         self.made: list[TaskSample] = []
         #: The names of the published train tasks without a result.
@@ -719,9 +726,7 @@ class GeneratedTaskStage(ReportStage):
         #: The generation that runs. One generation runs at a time.
         self.generation_in_flight: int | None = None
         #: How often each train task trains, and when a round has room (``GeneratedTaskSettings.task_training``).
-        self.task_training = settings.task_training(
-            self.scenario, None if context.task_storage is None else context.task_storage.open(TASK_STORE_NAME)
-        )
+        self.task_training = settings.task_training(self.scenario, self.task_store)
         self.last_error = ""
         store = self.task_store
         self.next_round = next_generation(store) if store is not None else 0
@@ -734,14 +739,14 @@ class GeneratedTaskStage(ReportStage):
         self.ended_generations = {} if store is None else ended_generations(store)
         if store is not None:
             saved = rollout_results(store)
-            stored = {} if self.trainer_samples is None else task_items(self.trainer_samples)
+            stored = self.task_items()
             for generation, published in published_train_tasks(store):
                 if published.name not in saved:
                     self.unfinished.add(published.name)
                 # A stop can fall between the generation's end and the pipeline storing its tasks.
                 if published.name not in stored:
-                    self.published_to_store.append((generation, published))
-            self.made.extend(self.task_training.start_samples(stored, frozenset(saved)))
+                    self.published_to_store.append(TaskToStore(generation, published))
+            self.published_to_store.extend(self.task_training.start_samples(stored, frozenset(saved)))
         # A trained task without a result waits for the end of its task job (job_ended).
         #: Whether the results that a stop kept from the generator go out at the first ``advance``, even when no
         #: other job is due.
@@ -754,12 +759,32 @@ class GeneratedTaskStage(ReportStage):
         self.results_to_save.clear()
         return results
 
-    def take_published_tasks(self) -> tuple[tuple[int, StoredTask], ...]:
-        """The published train tasks, each with its generation, whose samples the pipeline does not hold, since the
-        last call: control reads their files and stores their samples (``sample_name``)."""
-        published = tuple(self.published_to_store)
+    def take_published_tasks(self) -> tuple[TaskToStore, ...]:
+        """The samples of published train tasks that the stage named since the last call: of the tasks whose samples
+        the pipeline does not hold at a start, and of the next uses of a training pool. Control reads their files and
+        stores them (``sample_name``)."""
+        # A restart can name a use twice: at the start, and at the end of the last job that the trainer gives again.
+        published = tuple({(task.task.name, task.use_index): task for task in self.published_to_store}.values())
         self.published_to_store.clear()
         return published
+
+    def take_task_documents(self) -> tuple[tuple[str, str], ...]:
+        """The documents that the stage's ``TaskTraining`` kept since the last call, for control to write to the task
+        store (``TaskTraining.take_documents``)."""
+        return self.task_training.take_documents()
+
+    def take_removed_samples(self) -> tuple[str, ...]:
+        """The stored samples of withdrawn tasks that no job trained, named since the last call, for control to
+        remove."""
+        removed = tuple(dict.fromkeys(self.samples_to_remove))
+        self.samples_to_remove.clear()
+        return removed
+
+    def task_items(self) -> dict[str, tuple[TaskItem, ...]]:
+        """The trainer's samples of generated tasks, by task name (``task_items``); none without a scenario session."""
+        if self.sample_listing is None:
+            return {}
+        return task_items(self.sample_listing, self.scenario, self.trainer)
 
     def take_generation_jobs(self) -> tuple[GenerationJob | DeliveryJob, ...]:
         """The generation and delivery jobs that the stage submitted since the last call, in order, for control to
@@ -844,7 +869,7 @@ class GeneratedTaskStage(ReportStage):
         # With no task that waits or trains, no job end comes to count toward the next round.
         if not (self.follow_at_once or self.trained_jobs >= self.jobs_per_round or training.is_idle(self.unfinished)):
             return False
-        return training.has_room(self.unfinished, self.trainer_samples)
+        return training.has_room(self.unfinished, self.task_items(), self.trainer)
 
     def advance(self, now: float) -> None:
         """End the rounds that finished, then start the next round when it is due, or stop the rounds at the limit."""
@@ -1033,10 +1058,10 @@ class GeneratedTaskStage(ReportStage):
 
     def status(self) -> Mapping[str, Any]:
         store = self.task_store
-        trainer = "" if self.trainer_samples is None else self.trainer_samples.trainer
-        items = {} if self.trainer_samples is None else task_items(self.trainer_samples)
         trained = frozenset(
-            name for name, samples in items.items() if any(sample.train_count(trainer) > 0 for sample in samples)
+            name
+            for name, samples in self.task_items().items()
+            if any(sample.train_count(self.trainer) > 0 for sample in samples)
         )
         return {
             **super().status(),
@@ -1054,9 +1079,10 @@ class GeneratedTaskStage(ReportStage):
         }
 
     def job_ended(self, outcome: JobOutcome) -> None:
-        """Save a result for each task of the uses that the end ends (``TaskTraining.ended_uses``) and that has none:
-        its rewards in the job's ``rollout_rewards``, or why no rollout ran. Then hand out the samples that the
-        ``TaskTraining`` gives next (``reuse_tasks``), and drop the samples of the tasks that it withdrew.
+        """Give a result for each task of the uses that the end ends (``TaskTraining.ended_uses``) and that has none:
+        its rewards in the job's ``rollout_rewards``, or why no rollout ran (``take_task_results``). Then name the
+        samples that the ``TaskTraining`` gives next (``reuse_tasks``, ``take_published_tasks``), drop the samples of
+        the tasks that it withdrew, and name their stored samples that no job trained (``take_removed_samples``).
 
         A second call for the same end saves nothing new. Then the stage sends the finished generations' results to
         the generator.
@@ -1065,10 +1091,10 @@ class GeneratedTaskStage(ReportStage):
         if not isinstance(rewards, Mapping):
             raise TypeError("a task job's rollout_rewards metric must map task names to rewards")
         error = outcome.error or "no rollout of the task ran"
-        store, samples = self.task_store, self.trainer_samples
-        if store is not None and samples is not None:
-            items = task_items(samples)
-            uses = self.task_training.ended_uses(outcome.job_id, rewards, items, samples.trainer)
+        store = self.task_store
+        if store is not None and self.sample_listing is not None:
+            items = self.task_items()
+            uses = self.task_training.ended_uses(outcome.job_id, rewards, items, self.trainer)
             saved = rollout_results(store)
             for use in uses:
                 if use.task_name in saved:
@@ -1080,10 +1106,14 @@ class GeneratedTaskStage(ReportStage):
                         TaskRolloutResult(use.task_name, error=error, infrastructure_failure=True)
                     )
                 self.unfinished.discard(use.task_name)
-            following = self.task_training.reuse_tasks(uses, items, samples)
+            following = self.task_training.reuse_tasks(uses, items, self.trainer)
             # A sample that an earlier end made and the pipeline has not stored yet waits too.
             self.made = [task for task in self.made if task.metadata["task"]["name"] not in following.withdrawn]
-            self.made.extend(following.samples)
+            self.published_to_store = [
+                task for task in self.published_to_store if task.task.name not in following.withdrawn
+            ]
+            self.published_to_store.extend(following.tasks)
+            self.samples_to_remove.extend(following.removed)
         self.task_job_ended(finished=outcome.event == "finished")
         self.deliver_later()
 

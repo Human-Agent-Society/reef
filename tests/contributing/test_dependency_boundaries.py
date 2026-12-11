@@ -306,7 +306,7 @@ def test_scenario_state_enters_only_through_injected_storage() -> None:
                 "reef.storage.coordination.served_models.ServedModels",
                 "reef.storage.data.store.DataStore",
                 "reef.storage.coordination.work_queue.WorkQueue",
-                "reef.storage.data.task_reads.DataServiceReads",
+                "reef.storage.scenario.data_service.DataServiceReads",
             ]
         )
         assert storage_imports == set(), str(path.relative_to(REPO_ROOT))

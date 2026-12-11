@@ -215,11 +215,14 @@ List samples
 
 Lists the samples in assignment order.
 
-**Request:** query ``after`` (default 0) and ``limit`` (1 to 1000, default 1000).
+**Request:** query ``after`` (default 0), ``limit`` (1 to 1000, default 1000) and ``kind`` (``trajectory`` or
+``task``; all kinds by default).
 
-**Response:** 200 with ``{scenario, samples, next}``. A sample has ``sample_id``, ``sequence``, ``kind``, ``split``,
-``component`` (its trainer: ``""`` for one trainer, null for an upload), ``group`` (one job trains a group),
-``held_set`` (the assigning set, one row per use) and ``train_counts`` (committed jobs per trainer).
+**Response:** 200 with ``{scenario, samples, next}``. A sample has ``sample_id``, ``sequence``, ``kind``, ``digest``
+(of its item; of a task, the digest of its files), ``split``, ``component`` (its trainer: ``""`` for one trainer,
+null for an upload), ``group`` (one job trains a group), ``held_set`` (the assigning set, one row per use),
+``train_counts`` (committed jobs per trainer) and ``stale`` (true when no automatic job takes it). 400 for another
+``kind``.
 
 Preview the next job
 --------------------

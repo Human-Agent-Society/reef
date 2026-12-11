@@ -40,7 +40,7 @@ from reef.control.workers.training_manager import ManagedTraining, TrainingManag
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ReefError, ScenarioCapacityFullError, ScenarioNotFoundError
-from reef.core.job_data import SAMPLE_KINDS
+from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.served_models import CACHE_SECONDS
 from reef.core.serving_config import ServingConfig
@@ -1001,11 +1001,14 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             samples = self.storage.sample_store(scenario, current.store)
             return () if samples is None else samples.page(after_sequence=after_sequence, limit=limit)
 
-    def listed_samples(self, scenario: str, *, after_sequence: int, limit: int) -> tuple[ListedSample, ...]:
-        """The listing of the scenario's stored samples after ``after_sequence``, at most ``limit``, without content."""
+    def listed_samples(
+        self, scenario: str, *, after_sequence: int, limit: int, kind: SampleKind | None = None
+    ) -> tuple[ListedSample, ...]:
+        """The listing of the scenario's stored samples after ``after_sequence``, at most ``limit``, only ``kind``'s
+        if given, without content."""
         with self.locked_scenario(scenario) as current:
             samples = self.storage.sample_store(scenario, current.store)
-            return () if samples is None else samples.listing(after_sequence=after_sequence, limit=limit)
+            return () if samples is None else samples.listing(after_sequence=after_sequence, limit=limit, kind=kind)
 
     def locked_scenario(
         self, scenario: str, *, wait_for_newest_commit: bool = True

@@ -39,6 +39,8 @@ from reef.control.recipe.interface import (
     StorePublishedTasks,
     TimePassed,
     TrainingRequested,
+    WithdrawSamples,
+    WriteTaskDocuments,
     decision_from_json,
     event_from_json,
 )
@@ -49,6 +51,7 @@ from reef.core.records_types import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.samples.generated_tasks.results import TaskRolloutResult
+from reef.samples.generated_tasks.training import TaskToStore
 from reef.samples.service.making import MadeSet, SetToMake
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.tasks import StoredTask
@@ -113,7 +116,14 @@ DECISIONS = [
             TaskRolloutResult("task-b", error="no sandbox", infrastructure_failure=True),
         )
     ),
-    StorePublishedTasks(((3, StoredTask("task-a", "train", "a" * 64)),)),
+    StorePublishedTasks(
+        (
+            TaskToStore(3, StoredTask("task-a", "train", "a" * 64)),
+            TaskToStore(3, StoredTask("task-a", "train", "a" * 64), 2),
+        )
+    ),
+    WriteTaskDocuments((("use/task-a/job-1", '{"rewards": []}'), ("review/0", "{}"))),
+    WithdrawSamples(("tasks.generated-tasks.task-b@1",)),
     PutState("rounds", {"done": 3}),
     LogMetrics("coral", {"reward_min": 0.0, "siblings": 4}),
 ]
@@ -163,8 +173,10 @@ def test_a_job_plan_names_each_sample_once_and_a_patch_replaces_a_trajectory_alo
         (lambda: TimePassed(float("inf")), "finite number of seconds"),
         (lambda: RequestSamples(()), "the IDs of sets is a non-empty tuple"),
         (lambda: SaveTaskResults(()), "the task names of results"),
-        (lambda: StorePublishedTasks(((0, StoredTask("task-a", "eval", "a" * 64)),)), "not a train task"),
-        (lambda: StorePublishedTasks(((-1, StoredTask("task-a", "train", "a" * 64)),)), "non-negative int"),
+        (lambda: TaskToStore(0, StoredTask("task-a", "eval", "a" * 64)), "not a train task"),
+        (lambda: StorePublishedTasks((TaskToStore(0, StoredTask("task-a", "train", "a" * 64)),) * 2), "distinct"),
+        (lambda: WriteTaskDocuments((("", "x"),)), "the keys of documents"),
+        (lambda: WithdrawSamples(()), "sample_ids"),
         (lambda: SamplesMade((SetToMake("a", "record", ("a",)),), ()), "each with what the service made"),
         (lambda: SamplesMade((SetToMake("a", "record", ("a",)),), (MadeSet("b", "missing"),)), "names the set's ID"),
     ],

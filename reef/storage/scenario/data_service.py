@@ -1,8 +1,9 @@
-"""The reads of a scenario's task stores through the data service.
+"""The reads of a scenario's task stores and of its sample listing through the data service.
 
 ``ServiceTaskReads`` opens ``ServiceTaskStoreReads``, which answers each read of ``TaskStoreReads`` with a request to
 the data service's task store routes (``GET /reef/scenarios/{scenario}/task-store``, ``.../documents`` and
-``.../state-documents``). Recipe code in control reads a scenario's task stores this way, so the reads load the data
+``.../state-documents``), and ``ServiceSampleListing`` lists the scenario's samples (``GET
+/reef/scenarios/{scenario}/samples``). Recipe code in control reads a scenario's task stores this way, so the reads load the data
 service, not control, and no recipe opens a store.
 """
 
@@ -15,10 +16,26 @@ from urllib.parse import quote
 
 import httpx
 
+from reef.core.job_data import SampleKind
 from reef.storage.data.tasks import GenerationState, SplitName, StoredTask, TaskReads, TaskStoreError, TaskStoreReads
+from reef.storage.scenario.samples import ListedSample, SampleListing
 
 #: The seconds that one read waits for the data service.
 READ_TIMEOUT_SECONDS = 30.0
+
+
+def read_json(url: str, token: str | None, path: str, query: Mapping[str, str | int]) -> Mapping[str, Any]:
+    """The JSON answer of ``GET {url}{path}`` with ``query``. Raise ``TaskStoreError`` for a request that fails or an
+    answer other than 200."""
+    headers = {} if token is None else {"Authorization": f"Bearer {token}"}
+    try:
+        response = httpx.get(f"{url}{path}", params=dict(query), headers=headers, timeout=READ_TIMEOUT_SECONDS)
+    except httpx.HTTPError as exc:
+        raise TaskStoreError(f"the data service did not answer {path}: {exc}") from exc
+    if response.status_code != 200:
+        raise TaskStoreError(f"the data service answered {path} with {response.status_code}: {response.text[:200]}")
+    answer: Mapping[str, Any] = response.json()
+    return answer
 
 
 class ServiceTaskStoreReads(TaskStoreReads):
@@ -40,21 +57,8 @@ class ServiceTaskStoreReads(TaskStoreReads):
 
     def read(self, route: str, **query: str) -> Mapping[str, Any]:
         """The JSON answer of ``GET /reef/scenarios/{scenario}/task-store{route}`` with ``name`` and ``query``."""
-        target = f"{self.url}/reef/scenarios/{quote(self.scenario, safe='')}/task-store{route}"
-        headers = {} if self.token is None else {"Authorization": f"Bearer {self.token}"}
-        try:
-            response = httpx.get(
-                target, params={"name": self.name, **query}, headers=headers, timeout=READ_TIMEOUT_SECONDS
-            )
-        except httpx.HTTPError as exc:
-            raise TaskStoreError(f"the data service did not answer a read of task store {self.name!r}: {exc}") from exc
-        if response.status_code != 200:
-            raise TaskStoreError(
-                f"the data service answered a read of task store {self.name!r} with {response.status_code}: "
-                f"{response.text[:200]}"
-            )
-        answer: Mapping[str, Any] = response.json()
-        return answer
+        path = f"/reef/scenarios/{quote(self.scenario, safe='')}/task-store{route}"
+        return read_json(self.url, self.token, path, {"name": self.name, **query})
 
     def generation(self, generation: int) -> GenerationState | None:
         return next((state for state in self.generations() if state.generation == generation), None)
@@ -101,6 +105,10 @@ class DataServiceReads:
         """The data service's reads of the task stores of ``scenario``."""
         return ServiceTaskReads(self.url, self.token, scenario)
 
+    def sample_listing(self, scenario: str) -> ServiceSampleListing:
+        """The data service's listing of the samples of ``scenario``."""
+        return ServiceSampleListing(self.url, self.token, scenario)
+
 
 class ServiceTaskReads(TaskReads):
     """Opens the reads of the task stores of ``scenario`` that the data service at ``url`` answers, with ``token``.
@@ -118,4 +126,35 @@ class ServiceTaskReads(TaskReads):
         return ServiceTaskStoreReads(self.url, self.token, self.scenario, name)
 
 
-__all__ = ["READ_TIMEOUT_SECONDS", "DataServiceReads", "ServiceTaskReads", "ServiceTaskStoreReads"]
+class ServiceSampleListing(SampleListing):
+    """The listing of the samples of ``scenario`` that the data service at ``url`` answers, with ``token``.
+
+    Values: as ``ServiceTaskStoreReads``. A request that fails, or an answer other than 200, raises
+    ``TaskStoreError``. Purpose: ``DataServiceReads.sample_listing`` makes one for the trainers of a scenario.
+    """
+
+    def __init__(self, url: str, token: str | None, scenario: str) -> None:
+        if not url or not scenario:
+            raise ValueError("a sample listing names the data service and the scenario")
+        self.url = url.rstrip("/")
+        self.token = token
+        self.scenario = scenario
+
+    def listing(
+        self, *, after_sequence: int = 0, limit: int = 256, kind: SampleKind | None = None
+    ) -> tuple[ListedSample, ...]:
+        query: dict[str, str | int] = {"after": after_sequence, "limit": limit}
+        if kind is not None:
+            query["kind"] = kind
+        page = read_json(self.url, self.token, f"/reef/scenarios/{quote(self.scenario, safe='')}/samples", query)
+        return tuple(ListedSample.from_json(sample) for sample in page["samples"])
+
+
+__all__ = [
+    "READ_TIMEOUT_SECONDS",
+    "DataServiceReads",
+    "ServiceSampleListing",
+    "ServiceTaskReads",
+    "ServiceTaskStoreReads",
+    "read_json",
+]

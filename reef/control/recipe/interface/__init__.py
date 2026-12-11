@@ -9,7 +9,7 @@ recipe in control's process.
   artifact, a training request, the records that a commit consumed, a free job slot, the samples that the samples
   service made, a finished call.
 - ``decisions``: ``RecipeDecision`` and its kinds: samples of record sets, a named sample, skipped records, stale
-  samples, a request for the samples service, the results and the published tasks of a generated-task stage, a job, an activation, a model call, a generation round, the recipe's
+  samples, a request for the samples service, the results, published tasks, documents and withdrawn samples of a generated-task stage, a job, an activation, a model call, a generation round, the recipe's
   state, metrics.
 - ``plan``: ``JobPlan``, the samples of a job by ID, with their groups and patches. Control writes the job's data.
 - ``algorithm``: ``RecipeAlgorithm``, the recipe's side, and ``ControlQueries``, the reads that control answers.
@@ -33,6 +33,8 @@ from reef.control.recipe.interface.decisions import (
     SkipRecords,
     StartJob,
     StorePublishedTasks,
+    WithdrawSamples,
+    WriteTaskDocuments,
     decision_from_json,
 )
 from reef.control.recipe.interface.events import (
@@ -88,6 +90,8 @@ __all__ = [
     "StorePublishedTasks",
     "TimePassed",
     "TrainingRequested",
+    "WithdrawSamples",
+    "WriteTaskDocuments",
     "decision_from_json",
     "event_from_json",
 ]
