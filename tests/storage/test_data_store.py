@@ -2166,10 +2166,114 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
             nodes = {index["name"] for index in tables.get_indexes("data_record_node", schema=schema)}
             assert "data_record_node_scenario_bytes" in nodes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
         # A new use after the upgrade has its item's sequence too.
         store.create("acme", calls(3))
         assert read(store)[1] == ["coding/call-1", "coding/call-2", "coding/call-3"]
+
+
+def test_a_stored_set_has_its_own_id_and_needs_no_item(store):
+    made, created = store.create_set(
+        "acme", "trajectory_set", attributes={"title": "Week 43", "source": {"kind": "upload"}}
+    )
+    assert created and len(made.name) == 36 and made.source_key is None
+    assert made.attributes == {"title": "Week 43", "source": {"kind": "upload"}}
+    # The set exists with no item, and the listing of the sets that have items does not show it.
+    assert store.stored_sets("acme", "trajectory_set") == (made,)
+    assert store.sets("acme", "trajectory_set") == ()
+    # Another owner and another kind have their own sets.
+    assert store.stored_sets("other", "trajectory_set") == () and store.stored_sets("acme", "benchmark") == ()
+
+    # An item joins the set by its name, as it joins a set that has no stored object.
+    store.create("acme", [trajectory("t1", trajectory_sets=[made.name]), trajectory("t2", trajectory_sets=["day-1"])])
+    assert [group.value for group in store.sets("acme", "trajectory_set")] == ["day-1", made.name]
+    assert store.stored_sets("acme", "trajectory_set", names=["day-1", made.name]) == (made,)
+
+    # A create with a name that exists writes nothing and gives the set that exists.
+    again, created = store.create_set("acme", "trajectory_set", name=made.name, attributes={"title": "Other"})
+    assert not created and again == made
+
+
+def test_the_writers_of_one_source_get_one_set(store):
+    first, created = store.create_set("acme", "trajectory_set", source_key="evaluation:e1", attributes={"title": "E1"})
+    assert created and first.source_key == "evaluation:e1"
+    second, created = store.create_set(
+        "acme", "trajectory_set", source_key="evaluation:e1", attributes={"title": "No"}
+    )
+    assert not created and second == first
+    assert store.stored_sets("acme", "trajectory_set", source_key="evaluation:e1") == (first,)
+    assert store.stored_sets("acme", "trajectory_set", source_key="evaluation:e2") == ()
+    # The same source key of another kind or owner is another set, and many sets have no source key.
+    other, created = store.create_set("other", "trajectory_set", source_key="evaluation:e1")
+    assert created and other.name != first.name
+    assert store.create_set("acme", "benchmark", source_key="evaluation:e1")[1]
+    plain = [store.create_set("acme", "trajectory_set")[0] for _ in range(2)]
+    assert len({first.name, *(each.name for each in plain)}) == 3
+
+    # A set that existed under a name keeps the name when a source takes it.
+    named, created = store.create_set("acme", "trajectory_set", name="samples:coding", source_key="samples:coding")
+    assert created and named.name == "samples:coding"
+    assert store.create_set("acme", "trajectory_set", source_key="samples:coding") == (named, False)
+    # A name and a source key of two different sets do not make one create.
+    with pytest.raises(ValueError, match="two sets"):
+        store.create_set("acme", "trajectory_set", name=plain[0].name, source_key="evaluation:e1")
+
+
+def test_an_update_replaces_the_attributes_of_a_stored_set(store):
+    made, _ = store.create_set("acme", "trajectory_set", attributes={"title": "Draft", "note": 1})
+    changed = store.update_set("acme", "trajectory_set", made.name, {"title": "Final"})
+    assert changed == replace(made, attributes={"title": "Final"})
+    assert store.stored_sets("acme", "trajectory_set") == (changed,)
+    assert store.update_set("acme", "trajectory_set", "unknown", {}) is None
+    assert store.update_set("acme", "benchmark", made.name, {}) is None
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ({"kind": "group"}, "kind"),
+        ({"name": ""}, "name"),
+        ({"source_key": ""}, "source_key"),
+        ({"attributes": {"title": ""}}, "title"),
+        ({"attributes": {"source": {"kind": ""}}}, "source"),
+        ({"attributes": {"source": "upload"}}, "source"),
+        ({"attributes": {"text": "x" * 20000}}, "bytes"),
+        ({"attributes": {"when": {1, 2}}}, "JSON object"),
+    ],
+)
+def test_a_stored_set_refuses_what_is_no_set(store, arguments, message):
+    rest = {key: value for key, value in arguments.items() if key != "kind"}
+    with pytest.raises(ValueError, match=message):
+        store.create_set("acme", arguments.get("kind", "trajectory_set"), **rest)
+    assert store.stored_sets("acme", "trajectory_set") == ()
+
+
+def test_concurrent_creates_of_one_source_make_one_set(open_durable_store):
+    with closing(open_durable_store()) as store, ThreadPoolExecutor(max_workers=8) as pool:
+        made = list(
+            pool.map(lambda _: store.create_set("acme", "trajectory_set", source_key="traffic:coding"), range(16))
+        )
+        assert len({stored.name for stored, _ in made}) == 1
+        assert sum(created for _, created in made) == 1
+        assert len(store.stored_sets("acme", "trajectory_set")) == 1
+
+
+def test_a_store_upgrades_the_tables_of_the_version_before_stored_sets(open_durable_store):
+    with closing(open_durable_store()) as store:
+        store.create("acme", [trajectory("t1", trajectory_sets=["day-1"])])
+        schema = getattr(store, "schema", None)
+        prefix = f'"{schema}".' if schema else ""
+        with store.transaction() as connection:
+            connection.exec_driver_sql(f"DROP TABLE {prefix}data_set")
+            connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 9")
+    with closing(open_durable_store()) as store:
+        # The set of the item stays a name, with no stored object, and a new set gets its row.
+        assert [group.value for group in store.sets("acme", "trajectory_set")] == ["day-1"]
+        assert store.stored_sets("acme", "trajectory_set") == ()
+        assert store.create_set("acme", "trajectory_set", name="day-1")[1]
+        with store.transaction(read_only=True) as connection:
+            versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
+            assert versions.fetchall() == [(10,)]
 
 
 def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_store, tmp_path):
@@ -2234,9 +2338,9 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
                 assert ("data_item_by_item_id" in indexes) == (connection.dialect.name == "postgresql")
                 assert "data_item_task_by_sequence" not in indexes
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(9,)]
+                assert versions.fetchall() == [(10,)]
     with closing(open_durable_store()) as store, store.transaction() as connection:
-        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 10")
+        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 11")
     with pytest.raises(ReefError, match="a later Reef wrote them"):
         open_durable_store()
 
@@ -2268,7 +2372,7 @@ def test_a_store_drops_the_tables_of_the_task_digest_move(open_durable_store):
             indexes = {index["name"] for index in tables.get_indexes("data_item", schema=schema)}
             assert "data_item_task_by_sequence" not in indexes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
 
 
 def test_sqlite_database_only_read_leaves_the_writer_slot_available(tmp_path):
