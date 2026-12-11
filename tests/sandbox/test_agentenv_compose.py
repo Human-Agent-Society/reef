@@ -17,6 +17,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from reef.execution.sandbox.agentenv.attempts import SandboxAttempt, attempt_scope
 from reef.execution.sandbox.agentenv.build import AgentEnvTemplates
 from reef.execution.sandbox.agentenv.compose import (
     COMPOSE_VARIABLES_VARIABLE,
@@ -56,6 +57,7 @@ networks:
 #: FAKE_AENV_MODE says. Like the real one, it interpolates only the values of ``--env``.
 FAKE_AENV = """#!/bin/sh
 printf '%s\\n' "$@" > "$FAKE_AENV_LOG.args"
+printf '%s' "$AENV_WORKERS" > "$FAKE_AENV_LOG.workers"
 cat > "$FAKE_AENV_LOG.input"
 cp "$XDG_CONFIG_HOME/aenv/credentials" "$FAKE_AENV_LOG.credentials"
 echo 'Starting Compose sandbox; waiting for services to become ready...' >&2
@@ -194,6 +196,25 @@ def test_a_start_gives_aenv_the_project_and_the_deployment_and_returns_the_sandb
     assert "--cpu" not in Path(f"{fake_aenv}.args").read_text()
     with pytest.raises(ValueError, match="at least 1 s"):
         ComposeSandbox(project, None, None, lifetime_seconds=0, startup_seconds=60)
+
+
+@pytest.mark.unit
+def test_a_compose_start_joins_its_restartable_attempt(fake_aenv: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_AENV_MODE", "ok")
+    monkeypatch.delenv("AENV_WORKERS", raising=False)
+    project = compose_project(TASK_COMPOSE, "aenv/task:latest", {})
+    sandbox = ComposeSandbox(project, None, None, lifetime_seconds=60, startup_seconds=60)
+    # Outside an attempt, and in an attempt without current_workers_only, the start asks for any worker.
+    for attempt in (None, SandboxAttempt()):
+        with attempt_scope(attempt):
+            assert asyncio.run(sandbox.start(TEMPLATES)) == "sandbox-1"
+        assert Path(f"{fake_aenv}.workers").read_text() == ""
+    # An attempt with current_workers_only asks for a worker of the current release; its sandbox joins the attempt.
+    current = SandboxAttempt(current_workers_only=True)
+    with attempt_scope(current):
+        asyncio.run(sandbox.start(TEMPLATES))
+    assert Path(f"{fake_aenv}.workers").read_text() == "current"
+    assert (current.templates, current.sandbox_ids) == (TEMPLATES, {"sandbox-1"})
 
 
 @pytest.mark.unit

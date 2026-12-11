@@ -684,8 +684,7 @@ def build_dispatcher(
                     finish_timeout_s=settings.evaluation_finish_timeout_s,
                 )
             )
-            # The template builds of evaluations on e2b have their own slots, so a wait for a template builder holds
-            # no sandbox slot. A build mostly waits on AgentENV, so the slots can exceed the deployment's builders.
+            # Template preparation has its own slots so waiting for a builder leaves rollout workers available.
             dispatcher.workers.add(
                 TaskTemplateWorker(
                     dispatcher.queue,

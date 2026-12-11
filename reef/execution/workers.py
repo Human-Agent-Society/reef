@@ -127,6 +127,17 @@ class ItemDeferredError(InternalError):
     to the queue with this message, and waits before a worker takes it again (``QueueWorker``)."""
 
 
+class ItemHandedBackError(InternalError):
+    """``run_item`` stopped its attempt, and showed that the attempt's work no longer runs anywhere, so that another
+    attempt runs the item from the start: the item goes back to the queue at once with this message, and the attempt
+    does not count (``QueueWorker``). ``metadata`` holds the item's metadata keys that the hand-back sets in the same
+    change, such as a count of such hand-backs."""
+
+    def __init__(self, message: str, metadata: Mapping[str, JsonValue]) -> None:
+        super().__init__(message)
+        self.metadata = dict(metadata)
+
+
 class QueueWorker(ServiceWorker):
     """A worker that takes the items of some kinds from one queue and runs each one, until it stops.
 
@@ -148,6 +159,8 @@ class QueueWorker(ServiceWorker):
       ``PluginConfigError``, which fails as retryable;
     - ``WorkerStoppedError``: the item goes back to the queue at once, and the attempt does not count
       (``WorkQueue.give_back``);
+    - ``ItemHandedBackError``: as ``WorkerStoppedError``, with the error's message and metadata, while the worker
+      runs on;
     - ``ItemDeferredError``: the item goes back to the queue with the error's message, and the attempt does not
       count. No worker takes the item for ``first_deferral_seconds``, doubled for each earlier give-back of the item
       for want of capacity (``WorkItem.deferred_attempt_count``), at most ``max_deferral_seconds``. A give-back of a
@@ -302,6 +315,16 @@ class QueueWorker(ServiceWorker):
             except WorkLeaseLostError:
                 logger.warning("worker %s lost %s", self.worker_id, item.id)
             return
+        except ItemHandedBackError as exc:
+            reason = str(exc).strip() or "the worker handed the attempt back"
+            logger.info("worker %s hands %s back: %s", self.worker_id, item.id, reason)
+            try:
+                self.queue.give_back(
+                    self.queue_name, item.id, self.worker_id, error=reason, claim=item, metadata=exc.metadata
+                )
+            except WorkLeaseLostError:
+                logger.warning("worker %s lost %s", self.worker_id, item.id)
+            return
         except ItemFailedError as exc:
             self.fail(item, str(exc), retryable=False)
             return
@@ -434,6 +457,7 @@ __all__ = [
     "SERVICE_NAMES",
     "ItemDeferredError",
     "ItemFailedError",
+    "ItemHandedBackError",
     "QueueWorker",
     "ServiceSet",
     "ServiceWorker",

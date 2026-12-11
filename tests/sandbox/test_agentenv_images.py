@@ -11,6 +11,7 @@ import aiohttp
 import pytest
 from tests.support.agentenv import CAPACITY_REFUSAL, ColdAnswer, FakeAgentEnvApi, serving
 
+from reef.execution.sandbox.agentenv.attempts import SandboxAttempt, attempt_scope
 from reef.execution.sandbox.agentenv.images import ColdSandbox, SandboxCreateError, is_missing_snapshot
 from reef.execution.sandbox.process import SandboxCapacityError, SandboxRequestError
 
@@ -91,6 +92,25 @@ def test_a_cold_start_sends_the_values_of_the_template_start_and_returns_the_san
     plain = cold_sandbox(allow_internet_access=False, network=None, cpu_count=None, memory_mb=None).body()
     assert plain["allowInternetAccess"] is False
     assert not {"network", "cpuCount", "memoryMB"} & set(plain)
+
+
+@pytest.mark.unit
+def test_a_create_call_joins_its_open_attempt_and_asks_for_current_workers_when_the_attempt_does() -> None:
+    api = FakeAgentEnvApi([(201, {"sandboxID": f"sandbox-{n}"}) for n in (1, 2, 3)])
+    first, current = SandboxAttempt(), SandboxAttempt(current_workers_only=True)
+
+    async def run() -> None:
+        async with serving(api) as templates:
+            await cold_sandbox().create(templates, 30.0)
+            with attempt_scope(first):
+                await cold_sandbox().create(templates, 30.0)
+            with attempt_scope(current):
+                await cold_sandbox().create(templates, 30.0)
+
+    asyncio.run(run())
+    # Only an attempt with current_workers_only asks for a worker of the current release.
+    assert api.workers == [None, None, "current"]
+    assert (first.sandbox_ids, current.sandbox_ids) == ({"sandbox-2"}, {"sandbox-3"})
 
 
 @pytest.mark.unit
