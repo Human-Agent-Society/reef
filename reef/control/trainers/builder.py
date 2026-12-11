@@ -24,9 +24,11 @@ from reef.observability import ExperimentLogger
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples
 from reef.samples.generated_tasks.training import TASK_STORE_NAME
 from reef.samples.service import QueuedGenerations, QueuedSampleSets
+from reef.samples.service.records import ServiceRecordReader
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import ComponentTaskReads, ComponentTaskStorage, TaskReads, TaskStorage
+from reef.storage.scenario.data_service import DataServiceReads
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleListing, SampleStore, TrainerSamples
 from reef.train.backend import CommittedArtifacts, ComponentArtifacts
@@ -95,6 +97,7 @@ def build_trainer(
     task_storage: TaskStorage | None = None,
     task_reads: TaskReads | None = None,
     sample_listing: SampleListing | None = None,
+    data_service: DataServiceReads | None = None,
     artifacts: ComponentArtifacts | None = None,
     samples: TrainerSamples | None = None,
     root: ScenarioRoot | None = None,
@@ -134,6 +137,10 @@ def build_trainer(
         task_storage=task_storage,
         task_reads=task_reads,
         sample_listing=sample_listing,
+        # A stage reads records again through the data service when the deployment names it.
+        record_reader=(
+            None if data_service is None else ServiceRecordReader(data_service.url, data_service.token, scenario)
+        ),
         samples=samples,
     )
 
@@ -160,6 +167,7 @@ def build_trainers(
     task_storage: TaskStorage | None = None,
     task_reads: TaskReads | None = None,
     sample_listing: SampleListing | None = None,
+    data_service: DataServiceReads | None = None,
     artifacts: CommittedArtifacts | None = None,
     samples: SampleStore | None = None,
     root: ScenarioRoot | None = None,
@@ -182,7 +190,8 @@ def build_trainers(
     ``components`` is what the scenario serves. ``algorithm_states`` holds each trainer's recovered state under its
     component name; a trainer with none is new. ``records`` is the scenario's records, ``task_storage`` opens the
     generated task stores of its session, ``task_reads`` opens their reads for the stages (``task_storage`` when
-    None), ``sample_listing`` lists its samples for the stages (``samples`` when None), and ``samples`` is the samples that it trains on. ``artifacts`` reads the
+    None), ``sample_listing`` lists its samples for the stages (``samples`` when None), ``data_service`` is where the
+    stages read records again (``ServiceRecordReader``; the trainer's stores when None), and ``samples`` is the samples that it trains on. ``artifacts`` reads the
     scenario's committed snapshots, and ``root`` is its root snapshot, where a new trainer starts. ``model`` is the
     model that the scenario names, or None; each trainer's jobs carry it (``TrainingJob.model``). The scenario runs
     the trainers as separate workers that take turns, one step at a time.
@@ -204,6 +213,7 @@ def build_trainers(
                 task_storage=None if task_storage is None else ComponentTaskStorage(task_storage, component),
                 task_reads=None if task_reads is None else ComponentTaskReads(task_reads, component),
                 sample_listing=sample_listing,
+                data_service=data_service,
                 artifacts=None if artifacts is None else ComponentArtifacts(artifacts, component),
                 samples=None if samples is None else samples.for_trainer(component),
                 root=None if root is None else component_root(root, component),
@@ -224,6 +234,7 @@ def build_trainers(
         task_storage=task_storage,
         task_reads=task_reads,
         sample_listing=sample_listing,
+        data_service=data_service,
         artifacts=None if artifacts is None else ComponentArtifacts(artifacts, component),
         samples=None if samples is None else samples.for_trainer(""),
         root=(

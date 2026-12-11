@@ -759,6 +759,7 @@ class ScenarioFactory:
                     sample_listing=(
                         None if self.live.data_service is None else self.live.data_service.sample_listing(name)
                     ),
+                    data_service=self.live.data_service,
                     artifacts=ScenarioArtifactFiles(
                         name=name, store=store, repository=repository, components=components
                     ),
