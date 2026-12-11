@@ -47,6 +47,7 @@ from reef.control.recipe.interface import (
 )
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.job_data import TrajectorySample, sample_from_dict, sample_to_dict
+from reef.core.errors import InternalError, ReefError
 from reef.core.plugins import import_plugin_class
 from reef.core.records_types import AgentRecord
 from reef.core.reports import Report
@@ -67,11 +68,11 @@ CHILD_VARIABLES = ("PATH", "PYTHONHOME", "VIRTUAL_ENV", "LANG", "LC_ALL", "TMPDI
 KNOWN_ERRORS: dict[str, type[Exception]] = {"KeyError": KeyError, "TypeError": TypeError, "ValueError": ValueError}
 
 
-class RecipeHostError(RuntimeError):
+class RecipeHostError(InternalError):
     """The recipe process broke the protocol: it exited, sent no frame in time, or sent a frame that is not one."""
 
 
-class RecipeFailedError(RuntimeError):
+class RecipeFailedError(ReefError):
     """The recipe raised an exception of a type that does not cross the boundary as itself."""
 
 
