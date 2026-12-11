@@ -541,10 +541,10 @@ Where tasks and agents run, one subsection for each purpose. Each subsection nam
        Where Harbor task trials run, for the evaluations and the generator: docker, e2b or modal. An evaluation request that names no sandbox uses it.
 
    ``sandbox.harness-runs`` : object : {}
-       Where the runs of a harness recipe run: provider (none, host, e2b, modal or a package.module:ClassName; default none) and its options. none runs on the Reef host without isolation; host is the host's sandbox, bubblewrap on Linux and Seatbelt on macOS. Options: egress_hosts, limits and env_from for host; the provider's options, forward_ports and env_from for a cloud sandbox.
+       Where the runs of a harness recipe run: provider (none, host, e2b, modal, boxd or a package.module:ClassName; default none) and its options. none runs on the Reef host without isolation; host is the host's sandbox, bubblewrap on Linux and Seatbelt on macOS. Options: egress_hosts, limits and env_from for host; the provider's options, forward_ports and env_from for a cloud sandbox.
 
    ``sandbox.harness-agent`` : object : unset
-       Where a harness method's own coding agent (harness.agent) runs: provider (host, none, e2b, modal or a package.module:ClassName) and its options. Unset runs the agent in the host's sandbox where the host has one, and runs no agent where it has none.
+       Where a harness method's own coding agent (harness.agent) runs: provider (host, none, e2b, modal, boxd or a package.module:ClassName) and its options. Unset runs the agent in the host's sandbox where the host has one, and runs no agent where it has none.
 
 Evaluation
 ~~~~~~~~~~

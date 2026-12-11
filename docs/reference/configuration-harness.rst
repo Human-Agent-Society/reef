@@ -73,10 +73,10 @@ The deployment file's ``sandbox`` section sets where a harness deployment runs p
 
    sandbox:
      harness-runs:          # the runs of a harness recipe
-       provider: host       # none (default), host, e2b, modal, or package.module:ClassName
+       provider: host       # none (default), host, e2b, modal, boxd, or package.module:ClassName
        egress_hosts: [api.e2b.dev]
      harness-agent:         # the coding agent of a method (harness.agent)
-       provider: host       # host, none, e2b, modal, or package.module:ClassName
+       provider: host       # host, none, e2b, modal, boxd, or package.module:ClassName
 
 - ``none`` runs the program on the Reef host without isolation.
 - ``host`` is the host's sandbox: bubblewrap on Linux, Seatbelt on macOS.
@@ -88,6 +88,8 @@ Limits:
 
 - ``env_from`` passes the host variables that it names. Each one must be set and not empty.
 - On the host sandbox, any ``egress_hosts`` entry opens the whole network.
-- E2B and Modal allow outbound internet, and refuse a nonempty ``egress_hosts`` or ``limits``.
+- E2B, Modal and boxd allow outbound internet, and refuse a nonempty ``egress_hosts`` or ``limits``.
+- A boxd machine is always isolated: it has no boxd credentials and joins no private network.
+- Secrets scoped to the machine still reach commands outside Reef's jail, so do not scope a secret there that a task may not read.
 
 For sandbox setup, see `Sandboxes <../developer-guide/production-interfaces.rst#sandbox>`__.

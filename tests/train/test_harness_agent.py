@@ -221,10 +221,10 @@ def test_agent_settings_choose_the_adapter_and_the_isolation(monkeypatch, tmp_pa
     ):
         agent_settings({"sandbox": "none"}, None, {}, state_dir=state_dir)
     monkeypatch.setattr("reef.train.harness_backend.agent.settings.host_sandbox", lambda: BwrapExecutor)
-    with pytest.raises(ValueError, match="one of 'host', 'none', 'e2b', 'modal'"):
+    with pytest.raises(ValueError, match="one of 'host', 'none', 'boxd', 'e2b', 'modal'"):
         agent_settings({}, {"provider": "docker"}, {}, state_dir=state_dir)
     # The host's sandbox has one name on every host: bwrap and seatbelt are refused at startup.
-    with pytest.raises(ValueError, match="one of 'host', 'none', 'e2b', 'modal'"):
+    with pytest.raises(ValueError, match="one of 'host', 'none', 'boxd', 'e2b', 'modal'"):
         agent_settings({}, {"provider": "seatbelt"}, {}, state_dir=state_dir)
     with pytest.raises(ValueError, match="options only with a cloud provider"):
         agent_settings({}, {"provider": "host", "e2b_template": "mine"}, {}, state_dir=state_dir)
