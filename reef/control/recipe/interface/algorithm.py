@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -141,6 +142,51 @@ class RecipeFacts:
         )
 
 
+@dataclass(frozen=True)
+class RecipeProgress:
+    """The recipe's progress after it handled an event: what control needs to know when to give it the next one.
+
+    Values: ``due_in_seconds`` is None, or the non-negative, finite number of seconds after which the recipe can make
+    progress without a new record, so control gives it ``TimePassed`` then. ``background_work`` says whether work of
+    the recipe runs that can make it ready without a new record, such as a judgment; control then polls it at a fixed
+    interval. ``metrics`` maps names to numbers: the recipe's queue state. Purpose: ``RecipeAlgorithm.progress``
+    gives it, so that control calls no method of the recipe's stage (RFC #1861 step 2). It is cheap to make, and
+    a recipe in another process sends it with each answer.
+    """
+
+    due_in_seconds: float | None
+    background_work: bool
+    metrics: Mapping[str, float | int]
+
+    def __post_init__(self) -> None:
+        due = self.due_in_seconds
+        if due is not None and (
+            isinstance(due, bool) or not isinstance(due, (int, float)) or not math.isfinite(due) or due < 0
+        ):
+            raise ValueError("due_in_seconds is a non-negative finite number or None")
+        if not isinstance(self.background_work, bool):
+            raise ValueError("background_work is a bool")
+        if not all(
+            isinstance(name, str) and not isinstance(value, bool) and isinstance(value, (int, float))
+            for name, value in self.metrics.items()
+        ):
+            raise ValueError("metrics maps names to numbers")
+        object.__setattr__(self, "metrics", dict(self.metrics))
+
+    def to_json(self) -> dict[str, Any]:
+        """This progress as a JSON object, which ``from_json`` reads back."""
+        return {
+            "due_in_seconds": self.due_in_seconds,
+            "background_work": self.background_work,
+            "metrics": dict(self.metrics),
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> RecipeProgress:
+        """The progress that ``to_json`` wrote. ``KeyError`` or ``ValueError`` for a malformed value."""
+        return cls(value["due_in_seconds"], value["background_work"], value["metrics"])
+
+
 class ControlQueries(ABC):
     """The reads that control answers for the recipe of one scenario, while the recipe handles an event.
 
@@ -190,8 +236,8 @@ class ControlQueries(ABC):
 class RecipeAlgorithm(ABC):
     """A recipe: control's algorithm for one scenario.
 
-    Operations: ``describe()`` gives the recipe's ``RecipeFacts``. ``handle(event, control)`` returns the recipe's
-    decisions for ``event``, a tuple of
+    Operations: ``describe()`` gives the recipe's ``RecipeFacts``. ``progress()`` gives its ``RecipeProgress``, and
+    ``status()`` its status for a client. ``handle(event, control)`` returns the recipe's decisions for ``event``, a tuple of
     ``RecipeDecision`` in the order control carries them out. It reads the scenario only through ``control``, and it
     acts only through its decisions: it calls no service and opens no store. Control gives the events of one scenario
     one at a time, in order, to the same object.
@@ -207,3 +253,12 @@ class RecipeAlgorithm(ABC):
     @abstractmethod
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         """The decisions for ``event``."""
+
+    @abstractmethod
+    def progress(self) -> RecipeProgress:
+        """The recipe's progress now. Control reads it after each ``handle``; it must be cheap."""
+
+    @abstractmethod
+    def status(self) -> Mapping[str, JsonValue]:
+        """The recipe's status for a client: a JSON object, such as the state of its generated tasks. It may read
+        the scenario's stores through their reads, so control asks for it only when a client asks."""
