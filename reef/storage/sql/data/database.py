@@ -13,7 +13,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from sqlalchemy import Table, insert, select
+from sqlalchemy import Table, Text, any_, bindparam, insert, select
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -168,15 +169,23 @@ class SQLDataDatabase(ABC):
         order, so that two transactions that lock the same rows do not deadlock.
 
         The IDs go to the database in lists of at most ``IN_LIST_SIZE``, so the number of IDs has no limit of one
-        statement's variables. A database with row locks takes them in one statement: only that statement locks
-        every row in the database's own order of the IDs."""
+        statement's variables. On a database with row locks, the IDs go as one array in one statement instead:
+        the statement takes one variable for the whole list, and only one statement locks every row in the
+        database's own order of the IDs."""
         items = self.items_table
         if lock and connection.dialect.name != "sqlite":
-            id_lists: Iterable[list[str]] = [list(item_ids)]
-        else:
-            id_lists = batches(item_ids)
+            statement = (
+                select(items)
+                .where(
+                    items.c.owner == owner,
+                    items.c.item_id == any_(bindparam("lock_item_ids", type_=ARRAY(Text), value=list(item_ids))),
+                )
+                .order_by(items.c.item_id)
+                .with_for_update()
+            )
+            return {row["item_id"]: row for row in connection.execute(statement).mappings()}
         found: dict[str, RowMapping] = {}
-        for ids in id_lists:
+        for ids in batches(item_ids):
             statement = select(items).where(items.c.owner == owner, items.c.item_id.in_(ids))
             if lock:
                 statement = statement.order_by(items.c.item_id).with_for_update()

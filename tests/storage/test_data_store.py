@@ -1183,6 +1183,16 @@ def test_one_call_takes_more_items_than_one_statement_has_variables(tmp_path):
         assert [(found.value, found.item_count) for found in store.sets("acme", "trajectory_set")] == [("large", 6100)]
 
 
+def test_a_create_bounds_its_statements_by_the_variables_of_a_row(tmp_path):
+    """One inserted row takes one variable for each of its columns: a list of 500 rows would take 5500 variables.
+    The store bounds a statement by the variables of its rows, so a limit of 500 still takes a create of 100."""
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
+        store.connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 500)
+        ids = [f"t{index:04d}" for index in range(100)]
+        assert [item.item_id for item in store.create("acme", [trajectory(item_id) for item_id in ids])] == ids
+
+
 def test_a_create_of_many_records_takes_as_many_statements_as_a_create_of_one(open_durable_store):
     statements = []
 

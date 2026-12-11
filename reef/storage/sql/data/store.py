@@ -91,11 +91,18 @@ from reef.storage.sql.data.uses import ItemUses
 from reef.storage.sql.data.writes import ItemWrites
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import enable_wal, postgres_url, validate_postgres_schema
-from reef.storage.sql.tables import batches
+from reef.storage.sql.tables import IN_LIST_SIZE, batches
 
 
 #: The seconds that one ``maintain`` gives ``CallTotals.fill_call_totals``; the next call goes on where it stopped.
 CALL_TOTAL_FILL_SECONDS = 240.0
+
+
+def item_row_batches(values: Sequence[Mapping[str, Any]]) -> Iterable[list[Mapping[str, Any]]]:
+    """``values`` in lists that one statement can hold: a row takes one variable for each of its columns, so a
+    list holds at most ``IN_LIST_SIZE`` divided by the columns of a row."""
+    columns = len(values[0]) if values else 1
+    return batches(values, max(1, IN_LIST_SIZE // columns))
 
 
 class SQLDataStore(DataStore, SQLDataDatabase):
@@ -461,7 +468,7 @@ class SQLiteDataStore(SQLDataStore):
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
         written: dict[str, int] = {}
         # One statement holds one variable for each column of each row, so the rows go in bounded lists.
-        for rows in batches(values):
+        for rows in item_row_batches(values):
             statement = (
                 sqlite_insert(self.items_table)
                 .values(rows)
@@ -580,7 +587,7 @@ class PostgresDataStore(SQLDataStore):
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
         written: dict[str, int] = {}
         # One statement holds one variable for each column of each row, so the rows go in bounded lists.
-        for rows in batches(values):
+        for rows in item_row_batches(values):
             statement = (
                 postgresql_insert(self.items_table)
                 .values(rows)
