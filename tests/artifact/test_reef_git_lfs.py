@@ -790,6 +790,27 @@ def test_a_git_command_does_not_ask_a_terminal_for_a_credential(
     assert client.run(shown, environment={"GIT_TERMINAL_PROMPT": "0"}) == "0"
 
 
+def test_a_command_that_the_system_cannot_start_is_an_artifact_error(tmp_path: Path) -> None:
+    client = GitClient(tmp_path)
+    with pytest.raises(ArtifactPublicationError, match="command failed: reef-no-such-command"):
+        client.run(("reef-no-such-command",))
+    with pytest.raises(ArtifactSourceError, match="command failed: reef-no-such-command"):
+        client.run(("reef-no-such-command",), source_error=True)
+
+
+def test_a_failed_command_without_standard_error_names_the_system_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failed_run(*args: object, **kwargs: object) -> object:
+        raise subprocess.CalledProcessError(1, ["git", "status"], stderr="")
+
+    monkeypatch.setattr(subprocess, "run", failed_run)
+    with pytest.raises(
+        ArtifactPublicationError, match=r"Command '\['git', 'status'\]' returned non-zero exit status 1"
+    ):
+        GitClient(tmp_path).run(("git", "status"))
+
+
 def run_git_with(client: GitClient, *args: str) -> str:
     """``client``'s output of ``git args``, or empty when git finds nothing."""
     try:
