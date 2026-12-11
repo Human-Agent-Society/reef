@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import time
 import tracemalloc
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -1781,6 +1782,11 @@ def test_a_round_waits_the_retry_time_before_it_tries_an_incomplete_generation_a
     advance_stage(p, 1000.0)
     advance_stage(p, 1001.0)
     assert len(task_generator.requests) == 1 and stage.next_due() == 1061.0
+    # Control reads the due time as seconds from now (RecipeProgress), on its own monotonic clock.
+    now = time.monotonic()
+    progress = p.recipe.progress()
+    assert progress.due_in_seconds == pytest.approx(max(0.0, 1061.0 - now), abs=1.0)
+    assert progress.background_work is False and progress.metrics["waiting_source_sessions"] == 0
     advance_stage(p, 1060.0)
     assert len(task_generator.requests) == 1, "a short outage does not use up the attempts"
     advance_stage(p, 1061.0)

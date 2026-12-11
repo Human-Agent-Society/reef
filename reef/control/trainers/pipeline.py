@@ -1123,15 +1123,16 @@ class TrainingPipeline:
         While this is True, the scenario's worker polls at a fixed interval.
         Otherwise it sleeps until the next accepted record. It must not block.
         """
-        return self.stage.background_jobs_running()
+        return self.recipe.progress().background_work
 
     def next_due(self) -> float | None:
-        """The monotonic time at which ``produce`` can make samples without a new record (``SampleStage.next_due``)."""
-        return self.stage.next_due()
+        """The monotonic time at which ``produce`` can make samples without a new record (``RecipeProgress``)."""
+        due_in_seconds = self.recipe.progress().due_in_seconds
+        return None if due_in_seconds is None else time.monotonic() + due_in_seconds
 
     def operational_metrics(self) -> Mapping[str, float | int]:
         """Numeric queue state, sampled under the trainer lock without advancing work."""
-        return dict(self.stage.operational_metrics())
+        return dict(self.recipe.progress().metrics)
 
     def status(self) -> Mapping[str, Any]:
         """Return JSON-safe state that callers need while waiting.
@@ -1146,7 +1147,7 @@ class TrainingPipeline:
         external wait can fail explicitly.
         """
         state = {"ready_samples": len(self.auto_entries()), "buffer_size": self.buffer_size}
-        return {**state, **self.stage.status()}
+        return {**state, **self.recipe.status()}
 
     def close(self) -> None:
         """Close the recipe: its jobs class and its stage; safe to call more than once.

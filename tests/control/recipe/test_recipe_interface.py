@@ -26,6 +26,7 @@ from reef.control.recipe.interface import (
     MarkStale,
     PutState,
     RecipeFacts,
+    RecipeProgress,
     RecordArrived,
     RecordsConsumed,
     RequestSamples,
@@ -215,6 +216,25 @@ def test_recipe_facts_read_back_from_their_json_and_refuse_what_their_definition
     ):
         with pytest.raises(ValueError, match=message):
             replace(FACTS, **change)
+
+
+@pytest.mark.unit
+def test_recipe_progress_reads_back_from_its_json_and_refuses_what_its_definition_excludes():
+    progress = RecipeProgress(2.5, True, {"waiting": 3, "rate": 0.5})
+    assert RecipeProgress.from_json(json.loads(json.dumps(progress.to_json()))) == progress
+    assert RecipeProgress(None, False, {}).to_json() == {
+        "due_in_seconds": None,
+        "background_work": False,
+        "metrics": {},
+    }
+    for arguments, message in (
+        ((-1.0, False, {}), "due_in_seconds is a non-negative finite number or None"),
+        ((float("inf"), False, {}), "due_in_seconds is a non-negative finite number or None"),
+        ((None, 1, {}), "background_work is a bool"),
+        ((None, False, {"waiting": True}), "metrics maps names to numbers"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            RecipeProgress(*arguments)
 
 
 @pytest.mark.unit

@@ -38,6 +38,7 @@ from reef.control.recipe.interface import (
     RecipeDecision,
     RecipeEvent,
     RecipeFacts,
+    RecipeProgress,
     RecordArrived,
     RecordsConsumed,
     RequestSamples,
@@ -58,6 +59,7 @@ from reef.control.recipe.interface import (
 from reef.core.activation import ActivationRule
 from reef.core.job_data import SAMPLE_KINDS, JobData, Sample, TaskSample, TrajectorySample, WrittenSamples
 from reef.core.training_request import TrainingRequest
+from reef.core.values import JsonValue
 from reef.execution.jobs import Failed
 from reef.samples import Samples
 from reef.samples.base import SampleResult, SetResult
@@ -413,6 +415,20 @@ class ClassicRecipe(RecipeAlgorithm):
         summaries = control.imported_tasks("eval")
         tasks = control.samples(tuple(summary.sample_id for summary in summaries))
         return tuple(dict.fromkeys(str(task.task_path) for task in tasks if isinstance(task, TaskSample)))
+
+    def progress(self) -> RecipeProgress:
+        """The stage's progress: when it is due on its monotonic clock, as seconds from now, whether its background
+        work runs, and its queue metrics."""
+        due = self.stage.next_due()
+        return RecipeProgress(
+            None if due is None else max(0.0, due - time.monotonic()),
+            self.stage.background_jobs_running(),
+            self.stage.operational_metrics(),
+        )
+
+    def status(self) -> Mapping[str, JsonValue]:
+        """The stage's status (``SampleStage.status``)."""
+        return dict(self.stage.status())
 
     def close(self) -> None:
         """Close the jobs class and the stage; safe to call more than once. After it returns, no background worker of
