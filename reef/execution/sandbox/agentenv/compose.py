@@ -52,6 +52,7 @@ from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.dind_compose import DinDComposeOps
 
 from reef.core.errors import InternalError
+from reef.execution.sandbox.agentenv.attempts import WORKERS_ENVIRONMENT, current_attempt, track_create
 from reef.execution.sandbox.agentenv.build import BUILD_OUTPUT_TAIL_CHARS, AgentEnvTemplates
 from reef.execution.sandbox.process import SandboxCapacityError, SandboxRequestError
 
@@ -196,9 +197,11 @@ async def run_aenv(
     arguments: Sequence[str],
     templates: AgentEnvTemplates,
     standard_input: bytes = b"",
+    variables: Mapping[str, str] | None = None,
 ) -> tuple[int, str, str]:
-    """Run ``aenv`` with ``arguments`` on ``templates``' deployment, with ``standard_input`` as its input. Return
-    its exit code, its standard output and its standard error. A cancelled run kills the process."""
+    """Run ``aenv`` with ``arguments`` on ``templates``' deployment, with ``standard_input`` as its input and
+    ``variables`` added to its environment. Return its exit code, its standard output and its standard error. A
+    cancelled run kills the process."""
     with aenv_environment(templates) as environment:
         process = await asyncio.create_subprocess_exec(
             "aenv",
@@ -206,7 +209,7 @@ async def run_aenv(
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=environment,
+            env={**environment, **(variables or {})},
         )
         try:
             output, errors = await process.communicate(standard_input)
@@ -285,11 +288,21 @@ class ComposeSandbox:
         """Start the sandbox on ``templates``' deployment and return its ID, when every service runs. Raise
         ``ImageNotFoundError`` when the deployment has no image under a name of its own repository,
         ``SandboxRequestError`` for HTTP 400, ``TransientStartError`` for an explicit capacity refusal,
-        and ``ComposeStartError`` for other failures. ``aenv`` deletes the sandbox of a start that fails."""
+        and ``ComposeStartError`` for other failures. ``aenv`` deletes the sandbox of a start that fails. In a
+        restartable attempt the sandbox joins it, as in ``create_sandbox``."""
+        return await track_create(
+            self._start(templates),
+            lambda error: isinstance(error, (ImageNotFoundError, SandboxRequestError, TransientStartError)),
+        )
+
+    async def _start(self, templates: AgentEnvTemplates) -> str:
+        attempt = current_attempt()
+        current = attempt is not None and attempt.current_workers_only
         code, output, errors = await run_aenv(
             self.arguments(self.interpolation()),
             templates,
             json.dumps(self.project).encode(),
+            {WORKERS_ENVIRONMENT: "current"} if current else None,
         )
         logger.debug("aenv compose up:\n%s", errors)
         if code == 0:

@@ -11,6 +11,7 @@ import aiohttp
 import pytest
 from tests.support.agentenv import CAPACITY_REFUSAL, ColdAnswer, FakeAgentEnvApi, serving
 
+from reef.execution.sandbox.agentenv.attempts import SandboxAttempt, SandboxRestart, attempt_scope, track_create
 from reef.execution.sandbox.agentenv.images import ColdSandbox, SandboxCreateError, is_missing_snapshot
 from reef.execution.sandbox.process import SandboxCapacityError, SandboxRequestError
 
@@ -91,6 +92,77 @@ def test_a_cold_start_sends_the_values_of_the_template_start_and_returns_the_san
     plain = cold_sandbox(allow_internet_access=False, network=None, cpu_count=None, memory_mb=None).body()
     assert plain["allowInternetAccess"] is False
     assert not {"network", "cpuCount", "memoryMB"} & set(plain)
+
+
+@pytest.mark.unit
+def test_a_create_call_joins_its_restartable_attempt_and_asks_for_current_workers_after_a_move() -> None:
+    api = FakeAgentEnvApi([(201, {"sandboxID": f"sandbox-{n}"}) for n in (1, 2, 3)])
+    first, moved = SandboxAttempt(), SandboxAttempt(current_workers_only=True)
+
+    async def run() -> None:
+        async with serving(api) as templates:
+            await cold_sandbox().create(templates, 30.0)
+            with attempt_scope(first):
+                await cold_sandbox().create(templates, 30.0)
+            with attempt_scope(moved):
+                await cold_sandbox().create(templates, 30.0)
+
+    asyncio.run(run())
+    # Only an attempt after a moved one asks for a worker of the current release.
+    assert api.workers == [None, None, "current"]
+    assert (first.sandbox_ids, moved.sandbox_ids) == ({"sandbox-2"}, {"sandbox-3"})
+
+
+@pytest.mark.unit
+def test_inflight_or_ambiguous_create_prevents_an_automatic_move() -> None:
+    async def exercise() -> None:
+        attempt = SandboxAttempt(sandbox_ids={"running"})
+        source = FakeAgentEnvApi()
+        source.sandbox_reads = {"running": "replace"}
+        async with serving(source) as templates:
+            restart = SandboxRestart(templates, attempt)
+            arrived, release = asyncio.Event(), asyncio.Event()
+
+            async def lost_reply() -> str:
+                arrived.set()
+                await release.wait()
+                raise TimeoutError
+
+            with attempt_scope(attempt):
+                create = asyncio.create_task(track_create(lost_reply(), lambda error: False))
+                await arrived.wait()
+                assert not await restart.requested()
+                release.set()
+                with pytest.raises(TimeoutError):
+                    await create
+                assert not await restart.requested()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.unit
+def test_a_sandbox_restart_reads_the_replacement_and_counts_only_a_stop_that_agentenv_shows() -> None:
+    api = FakeAgentEnvApi()
+    api.sandbox_reads = {"kept": "", "moved": "replace"}
+    attempt = SandboxAttempt(sandbox_ids={"gone", "kept"})
+
+    async def run() -> list[object]:
+        async with serving(api) as templates:
+            restart = SandboxRestart(templates, attempt)
+            # "gone" answers 404 and leaves the attempt; "kept" runs on a worker that stays.
+            outcomes: list[object] = [await restart.requested(), set(attempt.sandbox_ids)]
+            attempt.hold("moved")
+            outcomes.append(await restart.requested())
+            # A refused delete and a lost answer leave the outcome unknown; 204 and 404 show the sandboxes gone.
+            api.delete_answers = [503, "drop"]
+            outcomes += [await restart.stop(), set(attempt.sandbox_ids)]
+            api.delete_answers = [204, 404]
+            outcomes += [await restart.stop(), set(attempt.sandbox_ids)]
+            return outcomes
+
+    assert asyncio.run(run()) == [False, {"kept"}, True, False, {"kept", "moved"}, True, set()]
+    assert api.deleted[0] == "kept" and api.deleted[-2:] == ["kept", "moved"]
+    assert set(api.deleted[1:-2]) == {"moved"}
 
 
 @pytest.mark.unit

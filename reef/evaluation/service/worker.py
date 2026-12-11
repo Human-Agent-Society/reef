@@ -25,6 +25,11 @@ wrote to ``/logs/verifier/judge/`` (``verifier_output``, RFC #1293), and gives t
 The messages of the queue are in ``reef.evaluation.service.messages``, the harness of a rollout in
 ``reef.evaluation.service.harnesses``, the endpoints in ``reef.evaluation.service.endpoints``, and the kept calls in
 ``reef.evaluation.service.calls``.
+
+A rollout attempt runs again from the start on a worker of the current AgentENV release when a release replaces the
+worker of its sandbox (``reef.execution.sandbox.agentenv.attempts``). The worker stops the trial, deletes the attempt's
+sandboxes until AgentENV shows them gone, and hands the attempt back: it does not count, and the next attempt asks for
+current workers only (``RESTARTED_METADATA``). A trial that ended first keeps its result.
 """
 
 from __future__ import annotations
@@ -32,12 +37,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import random
 import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
 
@@ -58,9 +65,17 @@ from reef.evaluation.service.messages import (
 )
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
+from reef.execution.sandbox.agentenv.attempts import SandboxAttempt, SandboxRestart, SourceRecorder, attempt_scope
+from reef.execution.sandbox.agentenv.build import AgentEnvTemplates
 from reef.execution.sandbox.prepared_images import PreparedImage, TaskImages, prepared_images_from_json
 from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
-from reef.execution.workers import ItemDeferredError, ItemFailedError, QueueWorker, WorkerStoppedError
+from reef.execution.workers import (
+    ItemDeferredError,
+    ItemFailedError,
+    ItemHandedBackError,
+    QueueWorker,
+    WorkerStoppedError,
+)
 from reef.harness.adapters import get_adapter
 from reef.harness.harbor.agent import task_agent_tools, trial_directory
 from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
@@ -104,6 +119,18 @@ TEMPLATE_FIRST_RETRY_S = 1.0
 TEMPLATE_MAX_RETRY_S = 30.0
 #: The seconds between two checks of a running trial's lease.
 LEASE_CHECK_S = 1.0
+#: The metadata of a rollout item that counts the attempts that the evaluation worker handed back because a release
+#: replaced the AgentENV worker of their sandbox. Each later attempt asks for workers of the current release only.
+RESTARTED_METADATA = "restarted_on_new_workers"
+#: The metadata of a rollout item whose attempt a release moves: the AgentENV deployment and the sandboxes of the
+#: attempt, which the worker records under its lease before it stops the trial (``LeasedRestartSource``). An attempt
+#: that finds it stops those sandboxes first, and runs no trial.
+RESTART_SOURCE = "agentenv_restart_source"
+#: The seconds between two reads of whether AgentENV replaces the worker of a running attempt's sandbox.
+RESTART_CHECK_S = 60.0
+#: The first and the longest pause between two tries to show the sandboxes of a moved attempt gone, in seconds.
+RESTART_STOP_FIRST_PAUSE_S = 2.0
+RESTART_STOP_MAX_PAUSE_S = 60.0
 #: What a stopping evaluation worker does with the rollouts that it runs: ``requeue`` cancels each one and gives it
 #: back to the queue, where another worker starts it again; ``finish`` takes no new rollout and finishes each one,
 #: and requeues those that still run at the end of the worker's ``finish_timeout_s``.
@@ -146,8 +173,48 @@ EVALUATIONS_CONTRACT = QueueContract(
         AGENT_CALLS_METADATA: "an object of each attempt, as a decimal string, to the number of agent calls that "
         "it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls "
         "check them against it (agent_calls_kept).",
+        RESTARTED_METADATA: "the number of maintenance restarts for this rollout. After a restart, the rollout "
+        "requires a worker of the current release.",
+        RESTART_SOURCE: "the source endpoint and sandbox IDs for a pending restart. The next attempt confirms "
+        "those sandboxes have stopped before it runs.",
     },
 )
+
+
+class AttemptMovedError(ReefError):
+    """A release replaced the AgentENV worker of a rollout attempt's sandbox, and the attempt's sandboxes are shown
+    gone: the attempt goes back to the queue, and runs again on a worker of the current release (``move_attempt``)."""
+
+
+@dataclass(frozen=True)
+class LeasedRestartSource(SourceRecorder):
+    """The record of a moving attempt's sandboxes in its rollout item (``RESTART_SOURCE``), kept under the attempt's
+    lease.
+
+    Values: ``queue`` is the queue of ``item``, and ``item`` the work item of the claim that runs the attempt.
+    Purpose: the evaluation worker gives one to each rollout attempt (``EvaluationRolloutWorker.run_item``), so that
+    a worker that crashes after it began to stop the attempt leaves the sandboxes to the next attempt. A claim that no
+    longer holds the item writes nothing: ``record`` raises ``WorkLeaseLostError``.
+    """
+
+    queue: WorkQueue
+    item: WorkItem
+
+    def record(self, endpoint: str, sandbox_ids: Sequence[str]) -> None:
+        self.queue.write_metadata(
+            EVALUATIONS_QUEUE,
+            self.item.id,
+            RESTART_SOURCE,
+            {"endpoint": endpoint, "sandboxes": list(sandbox_ids)},
+            lease=self.item,
+        )
+
+
+def restart_count(item: WorkItem) -> int:
+    """The attempts of ``item`` that moved (``RESTARTED_METADATA``): 0 without the key, and for a value that is no int
+    from 0."""
+    count = item.metadata.get(RESTARTED_METADATA, 0)
+    return count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else 0
 
 
 def agent_calls_kept(item: WorkItem, kept: Mapping[int, int]) -> bool:
@@ -219,18 +286,39 @@ def check_finish_timeout(on_stop: str, finish_timeout_s: object, *, prefix: str 
 Result = TypeVar("Result")
 
 
-async def run_while_held(work: Awaitable[Result], lease_lost: threading.Event, stopped: threading.Event) -> Result:
+async def run_while_held(
+    work: Awaitable[Result],
+    lease_lost: threading.Event,
+    stopped: threading.Event,
+    restart: SandboxRestart | None = None,
+) -> Result:
     """Run ``work`` of a rollout and return its result. When ``lease_lost`` or ``stopped`` is set first, cancel
     ``work``, so that Harbor stops a trial and its sandbox, or a template build stops. Then raise
     ``WorkLeaseLostError`` for ``lease_lost``: a client cancelled the rollout, or another worker took it. Raise
     ``WorkerStoppedError`` for ``stopped`` alone: the worker stops, and the rollout goes back to the queue. Work that
     had already ended when ``stopped`` alone is seen keeps its result. A process that ends with a trial still running
-    leaves the trial's sandbox running, so a stopping worker does not wait for the trial."""
+    leaves the trial's sandbox running, so a stopping worker does not wait for the trial.
+
+    With ``restart``, the attempt's AgentENV side, it also reads every ``RESTART_CHECK_S`` whether a release replaces
+    the worker of one of the attempt's sandboxes. Then it moves the attempt (``move_attempt``)."""
     run = asyncio.ensure_future(work)
+    next_check = time.monotonic() + RESTART_CHECK_S
     while not lease_lost.is_set() and not stopped.is_set():
         done, _ = await asyncio.wait({run}, timeout=LEASE_CHECK_S)
         if done:
             return run.result()
+        if restart is not None and time.monotonic() >= next_check:
+            next_check = time.monotonic() + RESTART_CHECK_S
+            if await restart.requested() and not run.done() and not lease_lost.is_set() and not stopped.is_set():
+                try:
+                    restart.record_source()
+                except WorkLeaseLostError:
+                    lease_lost.set()
+                    continue
+                except Exception:
+                    logger.warning("could not record the sandbox handoff; keeping the trial running", exc_info=True)
+                    continue
+                return await move_attempt(run, restart, lease_lost, stopped)
     if run.done() and not run.cancelled() and not lease_lost.is_set():
         # The work ended before the stop could cancel it; the queue still fences the result to the lease holder.
         return run.result()
@@ -240,6 +328,48 @@ async def run_while_held(work: Awaitable[Result], lease_lost: threading.Event, s
     if lease_lost.is_set():
         raise WorkLeaseLostError("the evaluation worker lost its lease")
     raise WorkerStoppedError
+
+
+async def move_attempt(
+    run: asyncio.Future[Result], restart: SandboxRestart, lease_lost: threading.Event, stopped: threading.Event
+) -> Result:
+    """Stop the attempt of ``run``, whose sandbox's worker a release replaces, so that the rollout runs again on a
+    worker of the current release.
+
+    Work that ended first keeps its result. Else cancel ``run``: Harbor stops the trial. A result or an error of the
+    cancelled run is not the rollout's. Then delete the attempt's sandboxes until AgentENV shows each one gone
+    (``SandboxRestart.stop``), with a growing pause between tries, and raise ``AttemptMovedError``. While a stop's
+    outcome stays unknown, the attempt keeps the rollout: it never goes back while one of its sandboxes can still run.
+    Raise ``WorkLeaseLostError`` when the lease is lost first (a cancel, or another worker has the rollout now), and
+    ``WorkerStoppedError`` when the worker stops first."""
+    if run.done() and not run.cancelled():
+        return run.result()
+    run.cancel()
+    try:
+        await run
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        logger.warning("the cancelled trial of a moved attempt ended with an error", exc_info=True)
+    await stop_source(restart, lease_lost, stopped)
+    raise AttemptMovedError("a release replaced the AgentENV worker of the attempt's sandbox")
+
+
+async def stop_source(restart: SandboxRestart, lease_lost: threading.Event, stopped: threading.Event) -> None:
+    """Keep an uncertain source recorded across an owner shutdown or a lost lease."""
+    pause = RESTART_STOP_FIRST_PAUSE_S
+    while True:
+        if lease_lost.is_set():
+            raise WorkLeaseLostError("the evaluation worker lost its lease")
+        gone = await restart.stop()
+        if lease_lost.is_set():
+            raise WorkLeaseLostError("the evaluation worker lost its lease")
+        if gone:
+            return
+        if stopped.is_set():
+            raise WorkerStoppedError
+        await asyncio.sleep(pause)
+        pause = min(2 * pause, RESTART_STOP_MAX_PAUSE_S)
 
 
 class EvaluationRolloutWorker(QueueWorker):
@@ -260,7 +390,8 @@ class EvaluationRolloutWorker(QueueWorker):
     that requires prepared templates when its task's template item did not finish, one whose sandbox request the
     sandbox service refused as invalid, and one that a provider's limit left with no score (``score``). A rollout
     whose sandbox found no capacity waits outside the queue (``ItemDeferredError``, ``defer``), and the worker goes on
-    with other rollouts.
+    with other rollouts. A rollout whose AgentENV worker a release replaces goes back to the queue once its sandboxes
+    are shown gone, and that attempt does not count (``run_item``, ``move_attempt``).
 
     Purpose: the evaluation service starts one (``start``), lets it begin to stop as soon as the process begins to
     stop (``begin_stop``), and stops it (``stop``).
@@ -363,7 +494,44 @@ class EvaluationRolloutWorker(QueueWorker):
             timer.join()
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
-        return self.score(rollout_of(item), lease_lost, item.attempt_count).to_json()
+        """Score the rollout of ``item`` (``score``). The attempt is restartable: an attempt that a release moved goes
+        back to the queue with one more ``RESTARTED_METADATA``, and an attempt after such one asks for workers of the
+        current release only. The item's own lease and attempt identify the attempt, not a sandbox's metadata."""
+        moved = restart_count(item)
+        sandboxes = SandboxAttempt(current_workers_only=moved > 0, source=LeasedRestartSource(self.queue, item))
+        source = item.metadata.get(RESTART_SOURCE)
+        if source is not None:
+            restart = self.sandbox_restart(sandboxes)
+            if (
+                restart is None
+                or not isinstance(source, dict)
+                or source.get("endpoint") != restart.templates.api_url
+                or not isinstance(ids := source.get("sandboxes"), list)
+                or not ids
+            ):
+                raise ItemDeferredError("waiting for the recorded AgentENV sandbox source to be verified")
+            for sandbox_id in ids:
+                if not isinstance(sandbox_id, str) or not sandbox_id or "/" in sandbox_id or sandbox_id in (".", ".."):
+                    raise ItemDeferredError("the saved AgentENV handoff contains an invalid sandbox ID")
+                sandboxes.hold(sandbox_id)
+            asyncio.run(stop_source(restart, lease_lost, self.rollouts_cancelled))
+            raise ItemHandedBackError(
+                "the source sandbox stopped", {RESTART_SOURCE: None, RESTARTED_METADATA: moved + 1}
+            )
+        try:
+            return self.score(rollout_of(item), lease_lost, item.attempt_count, sandboxes).to_json()
+        except AttemptMovedError as error:
+            raise ItemHandedBackError(str(error), {RESTART_SOURCE: None, RESTARTED_METADATA: moved + 1}) from error
+
+    @staticmethod
+    def sandbox_restart(sandboxes: SandboxAttempt) -> SandboxRestart | None:
+        """The AgentENV side of the attempt ``sandboxes``, or None when this process names no AgentENV deployment
+        (``E2B_API_URL`` and ``E2B_API_KEY``). Only Reef's AgentENV create calls add sandboxes to the attempt, so an
+        attempt on another sandbox service reads nothing."""
+        try:
+            return SandboxRestart(AgentEnvTemplates.from_environ(os.environ), sandboxes)
+        except ValueError:
+            return None
 
     def defer(self, item: WorkItem, reason: str) -> None:
         """Park ``item``, a rollout that found no capacity, outside the queue, in one change of the queue.
@@ -436,11 +604,19 @@ class EvaluationRolloutWorker(QueueWorker):
                     # The outage that ended the wait can also prevent cancellation. Keep the wait's error.
                     logger.exception("could not cancel abandoned candidate serving item %s", item_id)
 
-    def score(self, rollout: EvaluationRollout, lease_lost: threading.Event, attempt: int) -> RolloutResult:
+    def score(
+        self,
+        rollout: EvaluationRollout,
+        lease_lost: threading.Event,
+        attempt: int,
+        sandboxes: SandboxAttempt | None = None,
+    ) -> RolloutResult:
         """Run ``rollout`` once, when its candidate is ready, and return its result: its score, the rewards of its
         verifier (``verifier_rewards``), the reason of a failed score (None for a scored rollout), the class of the
         error that ended its trial, and the count of its truncated agent calls. ``attempt`` is the
         1-based attempt of the rollout's work item; the rollout's calls are kept under it (``RolloutCalls``).
+        ``sandboxes`` is the restartable attempt of the trial's AgentENV sandboxes, None for a new one. Raise
+        ``AttemptMovedError`` when a release replaced the worker of one of them (``move_attempt``).
 
         A rollout that requires prepared templates runs only when its task's template item finished, and its trial
         builds no template. Else it fails for good with the template item's error, before its candidate is served.
@@ -517,14 +693,18 @@ class EvaluationRolloutWorker(QueueWorker):
                     task_images=TaskImages.of_task(task_directory, prepared_images) if prepared_images else None,
                 )
                 request = RolloutRequest(runner.harness, runner.policy_model, str(task_directory))
+                sandboxes = SandboxAttempt() if sandboxes is None else sandboxes
                 try:
-                    [result] = asyncio.run(
-                        run_while_held(
-                            runner.run_rollouts_async([request], asyncio.Semaphore(1)),
-                            lease_lost,
-                            self.rollouts_cancelled,
+                    # The trial's tasks start in the attempt, so its AgentENV sandboxes join it.
+                    with attempt_scope(sandboxes):
+                        [result] = asyncio.run(
+                            run_while_held(
+                                runner.run_rollouts_async([request], asyncio.Semaphore(1)),
+                                lease_lost,
+                                self.rollouts_cancelled,
+                                self.sandbox_restart(sandboxes),
+                            )
                         )
-                    )
                 finally:
                     calls.close()
                     self.write_agent_calls(rollout, attempt, calls.submitted)
@@ -756,13 +936,19 @@ __all__ = [
     "EVALUATIONS_CONTRACT",
     "EVALUATIONS_QUEUE",
     "EVALUATION_ROLLOUT_KIND_CONTRACT",
+    "RESTARTED_METADATA",
+    "RESTART_SOURCE",
     "RETRY_STOP_METADATA",
     "RETRY_WAIT_METADATA",
     "TASK_TEMPLATE_KIND_CONTRACT",
+    "AttemptMovedError",
     "EvaluationRolloutWorker",
+    "LeasedRestartSource",
     "TaskTemplateWorker",
     "agent_calls_kept",
     "check_finish_timeout",
+    "move_attempt",
     "prepared_task_images",
+    "restart_count",
     "rollout_of",
 ]

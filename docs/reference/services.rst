@@ -663,6 +663,8 @@ Metadata keys:
 - ``waits_for_retry``: true on a final rollout item that runs again once max_concurrent_rollouts lets it, else false or missing. Control writes it for a retry or a resume; the evaluation worker writes it when it parks a rollout that found no capacity, whose error is then 'waiting for capacity' and which waits until its available_at. Control reads it.
 - ``retry_stopped``: on the first rollout item and each rollout item that a retry of a failure stop ran again, the number of rollouts that the stop left unstarted, which wait for a resume; false or missing otherwise. Control writes it, reads it, and sets it to false on a resume.
 - ``agent_calls``: an object of each attempt, as a decimal string, to the number of agent calls that it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls check them against it (agent_calls_kept).
+- ``restarted_on_new_workers``: the number of maintenance restarts for this rollout. After a restart, the rollout requires a worker of the current release.
+- ``agentenv_restart_source``: the source endpoint and sandbox IDs for a pending restart. The next attempt confirms those sandboxes have stopped before it runs.
 
 ``data``
 ~~~~~~~~
