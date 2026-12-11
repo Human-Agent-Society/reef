@@ -31,6 +31,8 @@ from reef.artifact.components import ArtifactLayout
 from reef.artifact.repository import StoredFiles
 from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotRestorableError
 from reef.artifact.sources import SourceFiles
+from reef.control.recipe.activation import ScenarioActivation
+from reef.control.recipe.interface import Activate, ArtifactMade
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
@@ -138,8 +140,8 @@ class ScenarioCommitter:
         #: The name of the scenario whose commits this committer orders; its errors name it.
         self.name = name
         self._binding = binding
-        #: Decides whether a training step's artifact serves. It starts as the binding's rule.
-        self.activation_rule = binding.activation_rule
+        #: Decides whether a training step's artifact serves, through events. It starts with the binding's rule.
+        self.activation = ScenarioActivation(binding.activation_rule)
         self._artifacts = artifacts
         #: Where the scenario's root snapshot came from; every snapshot that a training step makes records it.
         self.root_source = root_source
@@ -809,9 +811,12 @@ class ScenarioCommitter:
             )
             with self._publication_lock:
                 prepared = trainer.prepare_commit(result, correlation_metrics)
-                # The activation rule decides whether the step's artifact serves. The training record keeps the result.
-                activated = not isinstance(result.publication, NoArtifactPublication) and (
-                    self.activation_rule.activates(MadeArtifact(component, result.changed_kinds))
+                # The recipe's activation decides whether the step's artifact serves. The training record keeps the
+                # result. The artifact has no ID yet, so the event names the commit.
+                activated = not isinstance(result.publication, NoArtifactPublication) and self.activates(
+                    ArtifactMade(
+                        f"{self.name}:commit:{next_commit_number}", MadeArtifact(component, result.changed_kinds)
+                    )
                 )
                 recorded = self.recorded_retry(prepared, next_commit_number, activated=activated, component=component)
                 if recorded is not None:
@@ -867,6 +872,14 @@ class ScenarioCommitter:
         self.finish_commit(
             prepared, record, trainer, expected=self._artifacts.current, expected_checkpoint=self._artifacts.checkpoint
         )
+
+    def activates(self, made: ArtifactMade) -> bool:
+        """Whether the recipe's activation answers ``made`` with ``Activate`` of its artifact. ``ValueError``: the
+        answer names another artifact."""
+        decision = self.activation.handle(made)
+        if decision.artifact_id != made.artifact_id:
+            raise ValueError(f"the activation answered {made.artifact_id!r} with {decision.artifact_id!r}")
+        return isinstance(decision, Activate)
 
     def commit_saved_artifact(
         self,
