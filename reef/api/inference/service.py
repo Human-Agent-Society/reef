@@ -764,7 +764,12 @@ class InferenceReplica:
         # Each attempt builds its body and handler from its row: a row read again can name another engine.
         attempts = 1 if strict else 2
         for attempt in range(attempts):
-            serving_config = strict_config if strict else self.scenario_serving_config(parsed.scenario)
+            serving_config = (
+                strict_config
+                if strict
+                # The read can query the served_models table, so it runs off the event loop, as the row reads do.
+                else await asyncio.to_thread(self.scenario_serving_config, parsed.scenario)
+            )
             sent = self.request_payload(served, payload, serving_config)
             try:
                 if streaming:
