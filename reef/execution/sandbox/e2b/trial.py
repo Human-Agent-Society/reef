@@ -703,7 +703,7 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
                     raise
                 raise SandboxCreateError(f"could not connect to the new sandbox {sandbox_id}: {error}", 201) from error
             return
-        # A hosted SDK create cannot be recovered by the AgentENV adapter if this trial also has tracked sandboxes.
+        # The open attempt cannot name a sandbox of the SDK's create, so it stays where it is.
         attempt = current_attempt()
         if attempt is not None:
             attempt.pinned = True

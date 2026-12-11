@@ -95,22 +95,22 @@ def test_a_cold_start_sends_the_values_of_the_template_start_and_returns_the_san
 
 
 @pytest.mark.unit
-def test_a_create_call_joins_its_restartable_attempt_and_asks_for_current_workers_after_a_move() -> None:
+def test_a_create_call_joins_its_open_attempt_and_asks_for_current_workers_when_the_attempt_does() -> None:
     api = FakeAgentEnvApi([(201, {"sandboxID": f"sandbox-{n}"}) for n in (1, 2, 3)])
-    first, moved = SandboxAttempt(), SandboxAttempt(current_workers_only=True)
+    first, current = SandboxAttempt(), SandboxAttempt(current_workers_only=True)
 
     async def run() -> None:
         async with serving(api) as templates:
             await cold_sandbox().create(templates, 30.0)
             with attempt_scope(first):
                 await cold_sandbox().create(templates, 30.0)
-            with attempt_scope(moved):
+            with attempt_scope(current):
                 await cold_sandbox().create(templates, 30.0)
 
     asyncio.run(run())
-    # Only an attempt after a moved one asks for a worker of the current release.
+    # Only an attempt with current_workers_only asks for a worker of the current release.
     assert api.workers == [None, None, "current"]
-    assert (first.sandbox_ids, moved.sandbox_ids) == ({"sandbox-2"}, {"sandbox-3"})
+    assert (first.sandbox_ids, current.sandbox_ids) == ({"sandbox-2"}, {"sandbox-3"})
 
 
 @pytest.mark.unit

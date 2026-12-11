@@ -204,17 +204,17 @@ def test_a_compose_start_joins_its_restartable_attempt(fake_aenv: Path, monkeypa
     monkeypatch.delenv("AENV_WORKERS", raising=False)
     project = compose_project(TASK_COMPOSE, "aenv/task:latest", {})
     sandbox = ComposeSandbox(project, None, None, lifetime_seconds=60, startup_seconds=60)
-    # Outside an attempt, and in a first attempt, the start asks for any worker.
+    # Outside an attempt, and in an attempt without current_workers_only, the start asks for any worker.
     for attempt in (None, SandboxAttempt()):
         with attempt_scope(attempt):
             assert asyncio.run(sandbox.start(TEMPLATES)) == "sandbox-1"
         assert Path(f"{fake_aenv}.workers").read_text() == ""
-    # An attempt after a moved one asks for a worker of the current release; its sandbox joins the attempt.
-    moved = SandboxAttempt(current_workers_only=True)
-    with attempt_scope(moved):
+    # An attempt with current_workers_only asks for a worker of the current release; its sandbox joins the attempt.
+    current = SandboxAttempt(current_workers_only=True)
+    with attempt_scope(current):
         asyncio.run(sandbox.start(TEMPLATES))
     assert Path(f"{fake_aenv}.workers").read_text() == "current"
-    assert moved.sandbox_ids == {"sandbox-1"}
+    assert (current.templates, current.sandbox_ids) == (TEMPLATES, {"sandbox-1"})
 
 
 @pytest.mark.unit

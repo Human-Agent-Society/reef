@@ -140,8 +140,8 @@ async def create_sandbox(templates: AgentEnvTemplates, path: str, body: Mapping[
     ``SandboxRequestError`` for HTTP 400; AgentENV made no sandbox for either. Raise ``SandboxCreateError`` for every
     other answer, also a redirect or a 201 without a sandbox ID, and when no answer could be read by ``deadline``.
 
-    In an open attempt (``reef.execution.sandbox.agentenv.attempts``), the new sandbox joins the attempt, and a call of
-    an attempt that follows a moved one asks for a worker of the current release.
+    In an open attempt (``reef.execution.sandbox.agentenv.attempts``), the new sandbox joins the attempt, and with
+    ``current_workers_only`` the call asks for a worker of the current release.
     """
     seconds_left = deadline - time.monotonic()
     if seconds_left <= 0:

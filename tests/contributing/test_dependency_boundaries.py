@@ -409,6 +409,30 @@ def test_public_service_assembly_and_local_execution_do_not_load_cloud_sandbox_p
     )
 
 
+def test_the_e2b_program_executor_loads_without_the_agentenv_support_or_the_harbor_trial() -> None:
+    # A deployment that runs programs on hosted E2B selects only the executor; trials load the rest on first use.
+    _assert_isolated_import(
+        "import sys\n"
+        "sys.modules['reef.execution.sandbox.agentenv'] = None\n"
+        "from reef.execution.sandbox.config import REMOTE_EXECUTORS, remote_executor_class\n"
+        "from reef.execution.sandbox.e2b import E2BExecutor\n"
+        "assert REMOTE_EXECUTORS['e2b'] is E2BExecutor is remote_executor_class('e2b', setting='sandbox')\n"
+        "assert 'reef.execution.sandbox.e2b.trial' not in sys.modules\n"
+    )
+
+
+def test_e2b_keeps_its_package_exports_and_module_aliases() -> None:
+    from importlib import import_module
+
+    from reef.execution.sandbox import e2b
+
+    for alias in ("build", "compose"):
+        assert getattr(e2b, alias) is import_module(f"reef.execution.sandbox.agentenv.{alias}")
+    for alias in ("executor", "trial"):
+        assert getattr(e2b, alias) is import_module(f"reef.execution.sandbox.e2b.{alias}")
+    assert "build_image" not in e2b.__all__ and e2b.build_image is e2b.build.build_image
+
+
 def test_executor_config_and_the_e2b_module_do_not_require_the_e2b_package() -> None:
     # Selecting E2B can read its settings on a base install. Its preflight names the missing SDK.
     _assert_isolated_import(

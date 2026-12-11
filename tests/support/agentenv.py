@@ -1,5 +1,5 @@
 """A local stand-in for the AgentENV API that a trial on AgentENV calls: the status of a template, the create of a
-sandbox from a template or from an image (cold), the read and the deletion of a sandbox."""
+sandbox from a template or from an image (cold), and the deletion of a sandbox."""
 
 from __future__ import annotations
 
@@ -41,10 +41,6 @@ class FakeAgentEnvApi:
     header of each create of both kinds (None without one), ``workers`` its ``X-Agentenv-Workers`` header, ``deleted``
     the ID of each deleted sandbox, and ``followed`` the method of each request to ``/elsewhere``, in order. Each
     request to the API must carry ``API_KEY``.
-
-    ``sandbox_reads`` maps a sandbox ID to the answer of its read (``GET /sandboxes/<id>``): 200 with the value of
-    ``X-Agentenv-Node-Drain``, or no header for "". Another ID answers 404. ``delete_answers`` holds the statuses of the
-    deletes in order, or ``"drop"``, which closes the connection; the last one repeats.
     """
 
     def __init__(
@@ -62,8 +58,6 @@ class FakeAgentEnvApi:
         self.workers: list[str | None] = []
         self.deleted: list[str] = []
         self.followed: list[str] = []
-        self.sandbox_reads: dict[str, str] = {}
-        self.delete_answers: list[int | str] = [204]
 
     def app(self) -> web.Application:
         async def answer(
@@ -114,25 +108,10 @@ class FakeAgentEnvApi:
                 return web.json_response({"message": "refused"}, status=answer)
             return web.json_response({"templateID": template, "buildID": template, "status": answer})
 
-        async def read(request: web.Request) -> web.Response:
-            assert request.headers["X-API-Key"] == API_KEY
-            sandbox = request.match_info["sandbox"]
-            drain = self.sandbox_reads.get(sandbox)
-            if drain is None:
-                return web.json_response({"code": 404, "message": f"sandbox {sandbox} not found"}, status=404)
-            headers = {"X-Agentenv-Node-Drain": drain} if drain else {}
-            return web.json_response({"sandboxID": sandbox}, headers=headers)
-
         async def delete(request: web.Request) -> web.Response:
             assert request.headers["X-API-Key"] == API_KEY
             self.deleted.append(request.match_info["sandbox"])
-            reply = self.delete_answers.pop(0) if len(self.delete_answers) > 1 else self.delete_answers[0]
-            if reply == "drop":
-                assert request.transport is not None
-                request.transport.close()
-            if reply == 404:
-                return web.json_response({"code": 404, "error_code": "sandbox_absent"}, status=404)
-            return web.Response(status=204 if reply == "drop" else int(reply))
+            return web.Response(status=204)
 
         async def elsewhere(request: web.Request) -> web.Response:
             self.followed.append(request.method)
@@ -143,7 +122,6 @@ class FakeAgentEnvApi:
         app.router.add_post("/sandboxes", template)
         app.router.add_post("/v2/sandboxes", template)
         app.router.add_get("/templates/{template}/builds/{build}/status", status)
-        app.router.add_get("/sandboxes/{sandbox}", read)
         app.router.add_delete("/sandboxes/{sandbox}", delete)
         app.router.add_route("*", "/elsewhere", elsewhere)
         return app
