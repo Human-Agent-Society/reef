@@ -312,7 +312,9 @@ def data_tables(
         PrimaryKeyConstraint("owner", "kind", "name", "sequence"),
         Index("data_item_set_by_item", "owner", "item_id"),
     )
-    # A stored set (``StoredSet``, RFC #2047). A unique index allows many rows without a source key.
+    # A stored set (``StoredSet``, RFC #2047). A unique index allows many rows without a source key. The table has
+    # no step and no version of its own: ``upgrade_schema`` makes it in a database of this version that lacks it, and
+    # an earlier Reef reads the other tables as before, so a deployment can mix the two.
     stored_sets = Table(
         "data_set",
         metadata,
@@ -629,16 +631,6 @@ class DropTaskDigestMoves(SchemaStep):
             Table(name, tables).drop(connection, checkfirst=True)
 
 
-class StoredSets(SchemaStep):
-    """Version 9 to 10 of the data tables (RFC #2047): a set of items can be a stored object, a row of ``data_set``,
-    which ``upgrade_schema`` makes, empty. The step moves no row: a set that only the metadata of its items names
-    stays as it is, with no row. The version changes all the same, so that an earlier Reef refuses the tables: it
-    would not know the sets that have a row and no item."""
-
-    def apply(self, connection: Connection, schema: str | None) -> None:
-        return None
-
-
 #: The steps of the data tables, in the order of their versions: step ``n`` upgrades version ``n``.
 DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     UsesWithHeldSets(),
@@ -649,7 +641,6 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     DeletedItems(),
     TaskDigestMoves(),
     DropTaskDigestMoves(),
-    StoredSets(),
 )
 
 
