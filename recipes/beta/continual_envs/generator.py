@@ -11,8 +11,8 @@ The flow of one generation, in the order it runs:
                     So a run goes on across rounds: a task that one round's training does not wait for trains in a
                     later round.
                     Each task is the revision that the run published: its files must have the digest of the run's
-                    receipt. It gets the record IDs of the sessions that it came from as its source records; a task
-                    that names a session outside its run's source is not delivered.
+                    receipt. It gets the record IDs of the sessions that it came from as its source records; a name
+                    that is not a session of its run's source is dropped.
     validate        Harbor's oracle and nop agents on this host: the reference solution scores 1 and doing nothing
                     scores below 1. The training rollouts run on this host, so a task whose environment does not
                     build here does not train.
