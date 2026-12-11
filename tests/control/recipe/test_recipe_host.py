@@ -4,6 +4,7 @@ fail. ``test_classic_recipe.py`` runs the built-in recipes through the host."""
 from __future__ import annotations
 
 import io
+import socket
 import struct
 import subprocess
 import sys
@@ -16,9 +17,11 @@ from reef.config.settings import ServiceSettings
 from reef.control.recipe.host import (
     CHILD_VARIABLES,
     InProcessHost,
+    ProcessConnection,
     RecipeChannel,
     RecipeFailedError,
     RecipeHostError,
+    SocketConnection,
     SubprocessHost,
     read_frame,
     recipe_host,
@@ -85,7 +88,7 @@ def test_a_config_that_the_recipe_refuses_stops_its_start() -> None:
 def stand_in(code: str, timeout_seconds: float = 5.0) -> RecipeChannel:
     """A channel to a process that runs ``code`` in place of a recipe."""
     process = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
-    return RecipeChannel(process, timeout_seconds=timeout_seconds)
+    return RecipeChannel(ProcessConnection(process), timeout_seconds=timeout_seconds)
 
 
 def test_a_recipe_that_sends_no_frame_in_time_is_stopped() -> None:
@@ -196,3 +199,32 @@ def test_control_asks_the_recipe_again_while_it_answers_the_recipes_query() -> N
         assert len(control.jobs) == 1
     finally:
         channel.close()
+
+
+def test_a_recipe_that_listens_on_a_port_answers_over_a_socket() -> None:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    process = subprocess.Popen(
+        [sys.executable, "-m", "reef.control.recipe.host", "--listen", str(port)],
+        env=SubprocessHost.child_environment(),
+    )
+    try:
+        connection = SocketConnection.connect("127.0.0.1", port, timeout_seconds=30)
+        channel = RecipeChannel.started(connection, stages(), PipelineContext("s"), None, timeout_seconds=10)
+        assert channel.describe().samples_class.endswith("NoSamples")
+        channel.close()
+        assert not channel.alive()
+        # The recipe's process ends with its connection.
+        assert process.wait(timeout=10) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+
+
+def test_a_recipe_port_that_no_recipe_opens_fails_to_connect() -> None:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    with pytest.raises(RecipeHostError, match="did not connect"):
+        SocketConnection.connect("127.0.0.1", port, timeout_seconds=0.5)

@@ -21,6 +21,10 @@ another request in the same thread (the answer of ``untrained_samples`` asks ``t
 it, then waits for its answer again (``RecipeServer``). Control re-raises a ``KeyError``, ``TypeError`` or
 ``ValueError`` as that type, and any other failure as ``RecipeFailedError``.
 
+**Connections.** The frames go over a ``RecipeConnection``: the pipes of a child process (``ProcessConnection``), or a
+TCP connection to a recipe that listens on a port (``python -m reef.control.recipe.host --listen PORT``,
+``SocketConnection``). ``RecipeChannel.started`` sends the start frame over either.
+
 **Hosts.** ``SubprocessHost`` starts the recipe as a child process (``python -m reef.control.recipe.host``) with
 only the variables that Python needs. It keeps a failure of the recipe out of control, not its access: it is for
 installed recipes. A deployment plugs in a stronger host for code that a workspace uploads.
@@ -28,13 +32,18 @@ installed recipes. A deployment plugs in a stronger host for code that a workspa
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import json
 import os
 import select
+import socket
 import struct
 import subprocess
 import sys
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import replace
@@ -66,8 +75,12 @@ from reef.storage.data.tasks import ComponentTaskReads, TaskReads, TaskStoreErro
 from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads
 from reef.train.jobs import Jobs
 
+#: A stream of frames: a pipe, or a raw socket file whose waits ``select`` sees.
+FrameStream = IO[bytes] | io.RawIOBase
 #: The seconds that control waits for one frame of the recipe before it stops the recipe.
 FRAME_TIMEOUT_SECONDS = 60.0
+#: The seconds between two attempts to connect to a recipe that listens on a port, while it starts.
+CONNECT_RETRY_SECONDS = 0.2
 #: The most bytes of one frame, so that a broken length cannot make a side read without bound.
 MAX_FRAME_BYTES = 256 * 1024 * 1024
 #: The variables that the child process keeps from control's environment: what Python needs to run and its locale.
@@ -85,14 +98,14 @@ class RecipeFailedError(ReefError):
     """The recipe raised an exception of a type that does not cross the boundary as itself."""
 
 
-def write_frame(stream: IO[bytes], value: Mapping[str, Any]) -> None:
+def write_frame(stream: FrameStream, value: Mapping[str, Any]) -> None:
     """Write ``value`` to ``stream`` as one frame."""
     data = json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
     stream.write(struct.pack(">I", len(data)) + data)
     stream.flush()
 
 
-def read_frame(stream: IO[bytes], timeout_seconds: float | None = None) -> dict[str, Any]:
+def read_frame(stream: FrameStream, timeout_seconds: float | None = None) -> dict[str, Any]:
     """The next frame of ``stream``. ``RecipeHostError`` when the stream ends, when no frame starts within
     ``timeout_seconds`` (None waits), or when the frame is not one JSON object."""
     if timeout_seconds is not None:
@@ -111,7 +124,7 @@ def read_frame(stream: IO[bytes], timeout_seconds: float | None = None) -> dict[
     return value
 
 
-def read_exactly(stream: IO[bytes], size: int) -> bytes:
+def read_exactly(stream: FrameStream, size: int) -> bytes:
     """``size`` bytes of ``stream``, read in as many reads as an unbuffered pipe needs. ``RecipeHostError`` when the
     stream ends first."""
     data = bytearray()
@@ -214,25 +227,106 @@ def query_answer(control: ControlQueries, name: str, arguments: Mapping[str, Any
     raise ValueError(f"unknown query {name!r}")
 
 
+class RecipeConnection(ABC):
+    """The duplex stream to one recipe: the frames that control reads (``reader``) and writes (``writer``).
+
+    Operations: ``alive()`` says whether the recipe can still answer; ``close()`` ends the recipe's side, such as its
+    process or its socket, and is safe to call more than once. Purpose: ``RecipeChannel`` sends its frames over one;
+    each host gives its own (``ProcessConnection``, ``SocketConnection``, or a deployment's, such as one that also
+    removes the recipe's Pod).
+    """
+
+    reader: FrameStream
+    writer: FrameStream
+
+    @abstractmethod
+    def alive(self) -> bool:
+        """Whether the recipe can still answer."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """End the recipe's side. Safe to call more than once."""
+
+
+class ProcessConnection(RecipeConnection):
+    """The stdin and stdout of a child process that serves a recipe. ``close`` kills the process and waits for it."""
+
+    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+        if process.stdin is None or process.stdout is None:
+            raise ValueError("a recipe process has pipes on its stdin and stdout")
+        self.process = process
+        self.writer, self.reader = process.stdin, process.stdout
+
+    def alive(self) -> bool:
+        return self.process.poll() is None
+
+    def close(self) -> None:
+        if self.alive():
+            self.process.kill()
+        self.process.wait()
+
+
+class SocketConnection(RecipeConnection):
+    """A TCP connection to a recipe that listens on a port (``python -m reef.control.recipe.host --listen``).
+    ``close`` closes the socket; the recipe's process ends when its connection ends."""
+
+    def __init__(self, connection: socket.socket) -> None:
+        self.socket = connection
+        # Unbuffered: a frame wait (``select``) sees every byte that the recipe wrote.
+        self.reader = connection.makefile("rb", buffering=0)
+        self.writer = connection.makefile("wb", buffering=0)
+        self.closed = False
+
+    @classmethod
+    def connect(cls, host: str, port: int, *, timeout_seconds: float = FRAME_TIMEOUT_SECONDS) -> SocketConnection:
+        """A connection to the recipe at ``host``:``port``, tried again every ``CONNECT_RETRY_SECONDS`` while the recipe
+        starts. ``RecipeHostError`` when it does not connect within ``timeout_seconds``."""
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            try:
+                connection = socket.create_connection((host, port), timeout=max(0.1, deadline - time.monotonic()))
+            except OSError as error:
+                if time.monotonic() >= deadline:
+                    raise RecipeHostError(f"the recipe at {host}:{port} did not connect: {error}") from error
+                time.sleep(CONNECT_RETRY_SECONDS)
+                continue
+            connection.settimeout(None)
+            return cls(connection)
+
+    def alive(self) -> bool:
+        return not self.closed
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        for stream in (self.reader, self.writer):
+            stream.close()
+        # The peer may have closed already.
+        with contextlib.suppress(OSError):
+            self.socket.shutdown(socket.SHUT_RDWR)
+        self.socket.close()
+
+
 class RecipeChannel(RecipeAlgorithm):
     """Control's side of a recipe in another process: a ``RecipeAlgorithm`` whose every method is one request.
 
-    Values: ``process`` is the recipe's process, whose stdin and stdout carry the frames. ``timeout_seconds`` bounds
+    Values: ``connection`` carries the frames to the recipe (``RecipeConnection``). ``timeout_seconds`` bounds
     the wait for each frame. Operations: each method sends its request and returns the result. While the recipe
     handles a request that reads the scenario (``handle``, ``automatic_job_samples``), the channel answers its queries
     from ``control``; a query in another request gets an error. A broken protocol raises ``RecipeHostError`` and
-    stops the process. Purpose: a ``RecipeHost`` gives one to the training pipeline, which uses it as it uses an
+    closes the connection. Purpose: a ``RecipeHost`` gives one to the training pipeline, which uses it as it uses an
     in-process recipe.
     """
 
     def __init__(
         self,
-        process: subprocess.Popen[bytes],
+        connection: RecipeConnection,
         *,
         timeout_seconds: float = FRAME_TIMEOUT_SECONDS,
         credentials: DataServiceCredentials | None = None,
     ) -> None:
-        self.process = process
+        self.connection = connection
         self.timeout_seconds = timeout_seconds
         self.credentials = credentials
         #: One request at a time: control's threads (the record selection, the training cycle, a status read) share
@@ -248,9 +342,7 @@ class RecipeChannel(RecipeAlgorithm):
             return self.exchange(request, control)
 
     def exchange(self, request: Mapping[str, Any], control: ControlQueries | None) -> dict[str, Any]:
-        stdin, stdout = self.process.stdin, self.process.stdout
-        if stdin is None or stdout is None:
-            raise RecipeHostError("the recipe process has no pipes")
+        stdin, stdout = self.connection.writer, self.connection.reader
         try:
             write_frame(stdin, request)
             while True:
@@ -284,13 +376,40 @@ class RecipeChannel(RecipeAlgorithm):
         except (KeyError, TypeError, ValueError) as error:
             return {"error": error_json(error)}
 
+    @classmethod
+    def started(
+        cls,
+        connection: RecipeConnection,
+        stages: PipelineSettings,
+        context: PipelineContext,
+        reads: DataServiceReads | None,
+        *,
+        timeout_seconds: float = FRAME_TIMEOUT_SECONDS,
+    ) -> RecipeChannel:
+        """The channel to the recipe at the end of ``connection``, after it built the recipe of ``stages`` for
+        ``context`` (the ``start`` frame), reading through ``reads`` when one is given. The recipe's refusal of its
+        config raises as the recipe raised it, and closes the connection."""
+        channel = cls(
+            connection, timeout_seconds=timeout_seconds, credentials=None if reads is None else reads.credentials
+        )
+        try:
+            start = {
+                "stages": stages_json(stages),
+                "context": context_json(context),
+                "data_url": None if reads is None else reads.url,
+            }
+            channel.call({"start": start})
+        except Exception:
+            channel.kill()
+            raise
+        return channel
+
     def alive(self) -> bool:
-        return self.process.poll() is None
+        return self.connection.alive()
 
     def kill(self) -> None:
-        if self.alive():
-            self.process.kill()
-        self.process.wait()
+        """End the recipe's side at once, without a ``close`` request (``RecipeConnection.close``)."""
+        self.connection.close()
 
     def describe(self) -> RecipeFacts:
         return RecipeFacts.from_json(self.call({"request": "describe"})["facts"])
@@ -395,20 +514,9 @@ class SubprocessHost(RecipeHost):
             env=environment,
             bufsize=0,
         )
-        channel = RecipeChannel(
-            process, timeout_seconds=self.timeout_seconds, credentials=None if reads is None else reads.credentials
+        return RecipeChannel.started(
+            ProcessConnection(process), stages, context, reads, timeout_seconds=self.timeout_seconds
         )
-        try:
-            start = {
-                "stages": stages_json(stages),
-                "context": context_json(context),
-                "data_url": None if reads is None else reads.url,
-            }
-            channel.call({"start": start})
-        except Exception:
-            channel.kill()
-            raise
-        return channel
 
 
 class RemoteControl(ControlQueries):
@@ -499,7 +607,7 @@ class RecipeServer:
     answer. Purpose: ``serve`` runs one in a recipe process.
     """
 
-    def __init__(self, stdin: IO[bytes], stdout: IO[bytes]) -> None:
+    def __init__(self, stdin: FrameStream, stdout: FrameStream) -> None:
         self.stdin, self.stdout = stdin, stdout
         self.recipe: RecipeAlgorithm | None = None
         self.control = RemoteControl(self)
@@ -539,7 +647,7 @@ class RecipeServer:
         write_frame(self.stdout, {"result": result})
 
 
-def serve(stdin: IO[bytes], stdout: IO[bytes]) -> None:
+def serve(stdin: FrameStream, stdout: FrameStream) -> None:
     """Serve one recipe on ``stdin`` and ``stdout`` (``RecipeServer``)."""
     RecipeServer(stdin, stdout).run()
 
@@ -570,13 +678,30 @@ def answer_request(
     raise ValueError(f"unknown request {kind!r}")
 
 
-def main() -> None:
-    """Serve a recipe on this process's stdin and stdout. The frames keep their own copy of stdout, and what the
-    recipe's code prints goes to stderr, so it cannot break a frame."""
+def listen(port: int) -> None:
+    """Serve one recipe to the first connection on ``port`` (all addresses), then end when that connection ends. A
+    host that starts the recipe elsewhere, such as in a Pod of its own, connects to it (``SocketConnection``)."""
+    with socket.create_server(("", port)) as server:
+        connection, _ = server.accept()
+    with connection:
+        reader = connection.makefile("rb")
+        writer = connection.makefile("wb")
+        serve(reader, writer)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Serve a recipe on this process's stdin and stdout, or with ``--listen PORT`` to one connection on that port.
+    What the recipe's code prints goes to stderr, so it cannot break a frame on stdout."""
+    parser = argparse.ArgumentParser(prog="python -m reef.control.recipe.host")
+    parser.add_argument("--listen", type=int, help="serve the recipe to the first connection on this TCP port")
+    arguments = parser.parse_args(argv)
     frames = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     sys.stdout = sys.stderr
-    serve(sys.stdin.buffer, frames)
+    if arguments.listen is not None:
+        listen(arguments.listen)
+    else:
+        serve(sys.stdin.buffer, frames)
 
 
 if __name__ == "__main__":
@@ -586,10 +711,13 @@ if __name__ == "__main__":
 __all__ = [
     "RECIPE_HOSTS",
     "InProcessHost",
+    "ProcessConnection",
     "RecipeChannel",
+    "RecipeConnection",
     "RecipeFailedError",
     "RecipeHost",
     "RecipeHostError",
+    "SocketConnection",
     "SubprocessHost",
     "read_frame",
     "recipe_host",
