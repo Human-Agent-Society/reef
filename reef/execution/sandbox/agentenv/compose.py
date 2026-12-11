@@ -288,9 +288,10 @@ class ComposeSandbox:
         """Start the sandbox on ``templates``' deployment and return its ID, when every service runs. Raise
         ``ImageNotFoundError`` when the deployment has no image under a name of its own repository,
         ``SandboxRequestError`` for HTTP 400, ``TransientStartError`` for an explicit capacity refusal,
-        and ``ComposeStartError`` for other failures. ``aenv`` deletes the sandbox of a start that fails. In a
-        restartable attempt the sandbox joins it, as in ``create_sandbox``."""
+        and ``ComposeStartError`` for other failures. ``aenv`` deletes the sandbox of a start that fails. In an open
+        attempt the sandbox joins it, as in ``create_sandbox``."""
         return await track_create(
+            templates,
             self._start(templates),
             lambda error: isinstance(error, (ImageNotFoundError, SandboxRequestError, TransientStartError)),
         )

@@ -47,6 +47,7 @@ from harbor.models.trial.paths import TrialPaths
 from tenacity import retry, retry_if_exception_type, retry_if_not_exception_type, stop_after_attempt, wait_exponential
 
 from reef.core.errors import InternalError
+from reef.execution.sandbox.agentenv.attempts import current_attempt
 from reef.execution.sandbox.agentenv.build import (
     DOCKERFILE_BUILD_VARIABLE,
     AgentEnvTemplates,
@@ -702,6 +703,10 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
                     raise
                 raise SandboxCreateError(f"could not connect to the new sandbox {sandbox_id}: {error}", 201) from error
             return
+        # A hosted SDK create cannot be recovered by the AgentENV adapter if this trial also has tracked sandboxes.
+        attempt = current_attempt()
+        if attempt is not None:
+            attempt.pinned = True
         # Keep these optional SDK imports inside sandbox creation.
         import httpx
         from e2b import (

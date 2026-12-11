@@ -4,21 +4,44 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import ClassVar
 
 from reef.core.errors import ReefError
-from reef.core.plugins import PluginConfigError, resolve_plugin_class
+from reef.core.plugins import PluginConfigError, import_plugin_class, resolve_plugin_class
 from reef.execution.sandbox.bwrap import BwrapExecutor
-from reef.execution.sandbox.e2b.executor import E2BExecutor
-from reef.execution.sandbox.modal.executor import ModalExecutor
 from reef.execution.sandbox.process import LocalExecutor, ProgramExecutor, SandboxExecutor, SandboxUnavailableError
 from reef.execution.sandbox.remote import RemoteExecutor, deployment_owner
 from reef.execution.sandbox.seatbelt import SeatbeltExecutor
 
+
+class RemoteExecutors(Mapping[str, type[RemoteExecutor]]):
+    """Built-in executor classes by provider name. Looking up a class imports only that provider."""
+
+    references: ClassVar[Mapping[str, str]] = {
+        "e2b": "reef.execution.sandbox.e2b.executor:E2BExecutor",
+        "modal": "reef.execution.sandbox.modal.executor:ModalExecutor",
+    }
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.references)
+
+    def __len__(self) -> int:
+        return len(self.references)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.references
+
+    def __getitem__(self, name: str) -> type[RemoteExecutor]:
+        return import_plugin_class(
+            self.references[name], RemoteExecutor, setting="cloud sandbox"  # type: ignore[type-abstract]
+        )
+
+
 #: The cloud sandbox providers, by the name a deployment selects.
-REMOTE_EXECUTORS: Mapping[str, type[RemoteExecutor]] = {"e2b": E2BExecutor, "modal": ModalExecutor}
+REMOTE_EXECUTORS: Mapping[str, type[RemoteExecutor]] = RemoteExecutors()
 
 
 def host_sandbox() -> type[SandboxExecutor]:

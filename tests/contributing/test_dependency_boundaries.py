@@ -396,10 +396,21 @@ def test_harness_training_backend_does_not_require_gpu_dependencies() -> None:
     )
 
 
+def test_public_service_assembly_and_local_execution_do_not_load_cloud_sandbox_providers() -> None:
+    _assert_isolated_import(
+        "import sys\n"
+        "providers = ('reef.execution.sandbox.agentenv', 'reef.execution.sandbox.e2b', 'reef.execution.sandbox.modal')\n"
+        "sys.modules.update(dict.fromkeys(providers))\n"
+        "from reef.api.assembly.server import build_dispatcher\n"
+        "from reef.execution.sandbox.config import REMOTE_EXECUTORS, build_executor, selects_remote_executor\n"
+        "from reef.execution.sandbox.process import LocalExecutor\n"
+        "assert set(REMOTE_EXECUTORS) == {'e2b', 'modal'} and selects_remote_executor('e2b')\n"
+        "assert isinstance(build_executor({'provider': 'none'}), LocalExecutor)\n"
+    )
+
+
 def test_executor_config_and_the_e2b_module_do_not_require_the_e2b_package() -> None:
-    # The executor config imports the E2B executor for every deployment, and its package, reef.execution.sandbox.e2b,
-    # gives a subclass of Harbor's E2B environment. A base installation has no e2b package. The modules still import,
-    # a local executor is built and the E2B settings are read; only the E2B startup check names the missing extra.
+    # Selecting E2B can read its settings on a base install. Its preflight names the missing SDK.
     _assert_isolated_import(
         "import sys\n"
         "sys.modules['e2b'] = None\n"
@@ -463,7 +474,7 @@ def test_shared_trial_code_reads_prepared_images_without_a_provider_adapter() ->
     # their shared contract. Only a provider's trial environment imports the provider's adapter.
     shared = [
         path
-        for package in ("reef/evaluation", "reef/harness", "reef/train")
+        for package in ("reef/api/assembly", "reef/evaluation", "reef/harness", "reef/train")
         for path in sorted((REPO_ROOT / package).rglob("*.py"))
     ]
     shared += [REPO_ROOT / "reef/execution/sandbox/task_environment.py"]

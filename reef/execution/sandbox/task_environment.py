@@ -54,7 +54,9 @@ HARBOR_E2B_ENVIRONMENT = "reef.execution.sandbox.e2b:KillOnTimeoutE2BEnvironment
 HARBOR_MODAL_ENVIRONMENT = "reef.execution.sandbox.modal.trial:ModalTrialEnvironment"
 #: The variable of a training process that names the manifest of its tasks' prepared images
 #: (``task_images_from_environ``).
-TASK_IMAGES_VARIABLE = "REEF_AGENTENV_TASK_IMAGES"
+TASK_IMAGES_VARIABLE = "REEF_TASK_IMAGES"
+#: Older launchers use this name and can set it to empty to disable prepared images.
+LEGACY_TASK_IMAGES_VARIABLE = "REEF_AGENTENV_TASK_IMAGES"
 
 
 class ReadinessProbe(ABC):
@@ -439,13 +441,15 @@ def task_images_from_environ(environment: str, environ: Mapping[str, str]) -> Ta
     """
     if environment != "e2b":
         return None
-    path = environ.get(TASK_IMAGES_VARIABLE, "").strip()
+    # An existing launcher's selection, including an explicit empty value, remains authoritative.
+    variable = LEGACY_TASK_IMAGES_VARIABLE if LEGACY_TASK_IMAGES_VARIABLE in environ else TASK_IMAGES_VARIABLE
+    path = environ.get(variable, "").strip()
     if not path:
         return None
     try:
         return TaskImages.from_manifest(Path(path))
     except ValueError as error:
-        raise ValueError(f"{TASK_IMAGES_VARIABLE}: {error}") from error
+        raise ValueError(f"{variable}: {error}") from error
 
 
 __all__ = [
@@ -456,6 +460,7 @@ __all__ = [
     "HARBOR_MODAL_ENVIRONMENT",
     "HARBOR_TASK_ENVIRONMENTS",
     "HARBOR_VERIFIER_TIMEOUT_S",
+    "LEGACY_TASK_IMAGES_VARIABLE",
     "MODAL_SANDBOX_DEFAULT_S",
     "PROBED_TASK_ENVIRONMENTS",
     "SANDBOX_LIFETIME_MARGIN_S",

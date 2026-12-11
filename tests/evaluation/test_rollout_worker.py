@@ -6,7 +6,6 @@ import asyncio
 import errno
 import json
 import math
-import os
 import re
 import threading
 import time
@@ -15,6 +14,7 @@ import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,7 +24,6 @@ from unittest.mock import Mock
 import pytest
 from reef_client.serve import CapturedTurn
 from sqlalchemy.exc import OperationalError
-from tests.support.agentenv import FakeAgentEnvApi, serving
 from tests.support.polling import wait_until
 from tests.support.provider_streams import STREAMS, folded
 
@@ -35,6 +34,7 @@ from reef.core.evaluation import FAILED, EvaluationCall, EvaluationTrajectory, P
 from reef.core.messages import MessageError
 from reef.core.served_models import ServedArtifact
 from reef.core.snapshot import SnapshotRef
+from reef.core.values import JsonValue
 from reef.evaluation.service import artifact_endpoint
 from reef.evaluation.service import calls as service_calls
 from reef.evaluation.service.artifact_endpoint import CandidateArtifacts
@@ -74,12 +74,12 @@ from reef.evaluation.service.worker import (
     CAPACITY_WAIT_ERROR,
     EVALUATIONS_CONTRACT,
     EVALUATIONS_QUEUE,
-    RESTART_SOURCE,
-    RESTARTED_METADATA,
+    HANDOFF_RECORD_METADATA,
+    HANDOFFS_METADATA,
     RETRY_WAIT_METADATA,
     TASK_TEMPLATE_KIND_CONTRACT,
     EvaluationRolloutWorker,
-    LeasedRestartSource,
+    MovableAttempt,
     TaskTemplateWorker,
     agent_calls_kept,
     check_finish_timeout,
@@ -87,9 +87,7 @@ from reef.evaluation.service.worker import (
     rollout_of,
     run_while_held,
 )
-from reef.execution.sandbox.agentenv.attempts import SandboxAttempt, SandboxRestart
-from reef.execution.sandbox.agentenv.build import AgentEnvBuildError, AgentEnvTemplates
-from reef.execution.sandbox.agentenv.images import create_sandbox
+from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
 from reef.execution.sandbox.task_environment import environment_config
 from reef.execution.workers import ItemDeferredError, ItemFailedError, ServiceWorkers, WorkerStoppedError
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
@@ -1675,7 +1673,7 @@ class TemplateBuilds:
         outcome = self.outcomes.pop(0)
         if outcome is not None:
             raise outcome
-        return "add__0123456789ab__aenv"
+        return "add__0123456789ab"
 
 
 @pytest.mark.unit
@@ -1723,7 +1721,7 @@ def test_a_template_item_builds_from_the_stored_files_not_the_trials_view(monkey
     ("outcome", "message"),
     [
         (TimeoutError("the template was waiting after 600 s"), "the template of task 'add' was not ready after 0 s"),
-        (AgentEnvBuildError("aenv build of add failed with exit code 1"), "aenv build of add failed"),
+        (ReefError("template build of add failed"), "template build of add failed"),
     ],
 )
 def test_a_template_item_fails_as_retryable_when_its_template_is_not_ready(monkeypatch, tmp_path, outcome, message):
@@ -2824,113 +2822,124 @@ def test_rollout_worker_applies_agent_timeout_cap_with_task_directory(tmp_path: 
     assert expected_timeout < uncapped_timeout
 
 
-class ReleasingAgentEnv:
-    """An AgentENV gateway of one test on a free local port, served by a thread of its own, for a worker whose trial
-    runs its own event loop.
+class FakeSandboxService:
+    """A sandbox service of one test, which each worker of the test reaches, as the processes of a deployment do.
 
-    A create makes a sandbox on the worker ``old``, or on ``new`` for a create with ``X-Agentenv-Workers: current``,
-    and keeps that header in ``workers``. Once ``replacing`` is set, the read of a sandbox on ``old`` answers
-    ``X-Agentenv-Node-Drain: replace``. A delete answers the next of ``delete_answers`` (the last one repeats); a 204
-    removes the sandbox, or answers 404 for one that is gone. ``deleted`` keeps the ID of each delete.
+    ``sandboxes`` holds the running sandboxes, and ``started`` counts the starts. Once ``moving`` is set, the service
+    asks to move the sandboxes of each attempt. Each stop shows the sandboxes gone or not by the next of
+    ``stop_answers`` (the last one repeats), and ``stops`` counts the stops. ``handoffs`` keeps the ``handoffs`` of
+    each attempt that opened, in order.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, name: str = "service") -> None:
+        self.name = name
         self.lock = threading.Lock()
-        self.sandboxes: dict[str, str] = {}
-        self.workers: list[str | None] = []
-        self.deleted: list[str] = []
-        self.delete_answers = [204]
-        self.replacing = threading.Event()
-        gateway = self
+        self.sandboxes: set[str] = set()
+        self.started = 0
+        self.moving = threading.Event()
+        self.stop_answers = [True]
+        self.stops = 0
+        self.handoffs: list[int] = []
 
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *args: object) -> None:
+    def start(self) -> str:
+        """Start a sandbox. It joins the open attempt (``OPEN_FAKE_SANDBOXES``), when there is one."""
+        with self.lock:
+            self.started += 1
+            sandbox_id = f"sandbox-{self.started}"
+            self.sandboxes.add(sandbox_id)
+        attempt = OPEN_FAKE_SANDBOXES.get()
+        if attempt is not None:
+            attempt.sandbox_ids.add(sandbox_id)
+        return sandbox_id
+
+
+class FakeSandboxes(AttemptSandboxes):
+    """The sandboxes ``sandbox_ids`` of one attempt on ``service``. A ``pinned`` attempt cannot move."""
+
+    def __init__(self, service: FakeSandboxService, sandbox_ids: set[str], *, pinned: bool = False) -> None:
+        self.service = service
+        self.sandbox_ids = sandbox_ids
+        self.pinned = pinned
+
+    async def move_requested(self) -> None:
+        while True:
+            await asyncio.sleep(0.01)
+            if self.service.moving.is_set():
                 return
 
-            def answer(self, status: int, body: object = None, *, drain: bool = False) -> None:
-                data = b"" if body is None else json.dumps(body).encode()
-                self.send_response(status)
-                if drain:
-                    self.send_header("X-Agentenv-Node-Drain", "replace")
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+    def record(self) -> JsonValue | None:
+        if self.pinned or not self.sandbox_ids:
+            return None
+        return {"service": self.service.name, "sandboxes": [*sorted(self.sandbox_ids)]}
 
-            def do_POST(self) -> None:
-                self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                workers = self.headers.get("X-Agentenv-Workers")
-                with gateway.lock:
-                    gateway.workers.append(workers)
-                    sandbox = f"sandbox-{len(gateway.workers)}"
-                    gateway.sandboxes[sandbox] = "new" if workers == "current" else "old"
-                self.answer(201, {"sandboxID": sandbox})
+    async def stop(self) -> bool:
+        with self.service.lock:
+            self.service.stops += 1
+            answers = self.service.stop_answers
+            gone = answers.pop(0) if len(answers) > 1 else answers[0]
+            if gone:
+                self.service.sandboxes -= self.sandbox_ids
+                self.sandbox_ids.clear()
+        return gone
 
-            def do_GET(self) -> None:
-                sandbox = self.path.rsplit("/", 1)[-1]
-                with gateway.lock:
-                    worker = gateway.sandboxes.get(sandbox)
-                if worker is None:
-                    self.answer(404, {"code": 404, "error_code": "sandbox_absent"})
-                    return
-                self.answer(200, {"sandboxID": sandbox}, drain=worker == "old" and gateway.replacing.is_set())
 
-            def do_DELETE(self) -> None:
-                sandbox = self.path.rsplit("/", 1)[-1]
-                with gateway.lock:
-                    gateway.deleted.append(sandbox)
-                    answers = gateway.delete_answers
-                    status = answers.pop(0) if len(answers) > 1 else answers[0]
-                    if status == 204 and gateway.sandboxes.pop(sandbox, None) is None:
-                        status = 404
-                self.answer(
-                    status, {"code": 404, "message": f"sandbox {sandbox} not found"} if status == 404 else None
-                )
+#: The attempt of ``FakeHandoff`` that the running code belongs to.
+OPEN_FAKE_SANDBOXES: ContextVar[FakeSandboxes | None] = ContextVar("open_fake_sandboxes", default=None)
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    @property
-    def url(self) -> str:
-        return f"http://127.0.0.1:{self.server.server_address[1]}"
+class FakeHandoff(SandboxHandoff):
+    """The handoff of ``service``. It reads only the records of a service with its name."""
 
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
+    def __init__(self, service: FakeSandboxService) -> None:
+        self.service = service
+
+    @contextmanager
+    def attempt(self, handoffs: int) -> Iterator[AttemptSandboxes]:
+        self.service.handoffs.append(handoffs)
+        sandboxes = FakeSandboxes(self.service, set())
+        token = OPEN_FAKE_SANDBOXES.set(sandboxes)
+        try:
+            yield sandboxes
+        finally:
+            OPEN_FAKE_SANDBOXES.reset(token)
+
+    def recover(self, record: JsonValue) -> AttemptSandboxes:
+        if not isinstance(record, dict) or record.get("service") != self.service.name:
+            raise HandoffRecordError("the record is of another sandbox service")
+        listed = record["sandboxes"]
+        assert isinstance(listed, list)
+        return FakeSandboxes(self.service, {str(sandbox_id) for sandbox_id in listed})
 
 
 @pytest.fixture
-def releasing_agentenv(monkeypatch: pytest.MonkeyPatch) -> Iterator[ReleasingAgentEnv]:
-    """A ``ReleasingAgentEnv`` that this process names as its AgentENV deployment, with short checks of the worker."""
-    gateway = ReleasingAgentEnv()
-    monkeypatch.setenv("E2B_API_URL", gateway.url)
-    monkeypatch.setenv("E2B_API_KEY", "key")
+def quick_handoffs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Short checks of the lease, and short pauses between the stops of moving sandboxes."""
     monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
-    monkeypatch.setattr("reef.evaluation.service.worker.RESTART_CHECK_S", 0.05)
-    monkeypatch.setattr("reef.evaluation.service.worker.RESTART_STOP_FIRST_PAUSE_S", 0.01)
-    yield gateway
-    gateway.close()
+    monkeypatch.setattr("reef.evaluation.service.worker.HANDOFF_STOP_FIRST_PAUSE_S", 0.01)
 
 
-class AgentEnvSandboxLab(TaskLab):
-    """A lab whose trial makes one sandbox with AgentENV's create call, as a trial on AgentENV does, and runs until
-    ``finish`` is set; then it ends with no model call. ``cancelled`` counts the trials that a cancel stopped."""
+class SandboxLab(TaskLab):
+    """A lab whose trial starts one sandbox on ``service`` and runs until ``finish`` is set; then it ends with no model
+    call. ``started`` and ``cancelled`` count the trials that started and that a cancel stopped."""
 
-    def __init__(self, root: Path, finish: threading.Event) -> None:
+    def __init__(self, root: Path, service: FakeSandboxService, finish: threading.Event) -> None:
         self.root = root
+        self.service = service
         self.finish = finish
+        self.started = 0
         self.cancelled = 0
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
-        templates = AgentEnvTemplates.from_environ(os.environ)
-        await create_sandbox(templates, "/sandboxes", {"templateID": "task"}, time.monotonic() + 30)
+        self.started += 1
+        # The trial runs in a task of the worker's own event loop; the sandbox joins the attempt that the worker opened.
+        self.service.start()
         try:
             while not self.finish.is_set():
                 await asyncio.sleep(0.01)
         except asyncio.CancelledError:
             self.cancelled += 1
             raise
-        trial = self.root / key
+        trial = self.root / f"{key}-{self.started}"
         trial.mkdir(parents=True)
         return RolloutRow(rewards={}, error="the agent made no model call", trial_uri=trial.as_uri())
 
@@ -2945,184 +2954,245 @@ def queued_rollout(queue: WorkQueue) -> EvaluationRollout:
 
 
 @pytest.mark.unit
-def test_a_release_moves_only_the_restartable_rollout_onto_current_workers_and_uses_no_attempt(
-    releasing_agentenv: ReleasingAgentEnv, tmp_path: Path
+def test_a_worker_without_a_handoff_opens_no_attempt_and_moves_no_sandbox(
+    quick_handoffs: None, tmp_path: Path
 ) -> None:
-    gateway = releasing_agentenv
     queue = memory_coordination().work_queue
     value = queued_rollout(queue)
-    finish = threading.Event()
-    lab = AgentEnvSandboxLab(tmp_path / "trials", finish)
+    service, finish = FakeSandboxService(), threading.Event()
+    service.moving.set()
+    lab = SandboxLab(tmp_path / "trials", service, finish)
     worker = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab)
-    # An interactive session on the same worker: no restartable attempt owns it.
-    templates = AgentEnvTemplates(gateway.url, "key")
-    interactive = asyncio.run(create_sandbox(templates, "/sandboxes", {"templateID": "shell"}, time.monotonic() + 30))
 
-    def release() -> None:
-        # The release replaces the worker old once the rollout's sandbox runs there.
-        wait_until(lambda: len(gateway.workers) == 2, message="the rollout made no sandbox")
-        gateway.replacing.set()
+    def end_trial() -> None:
+        wait_until(lambda: service.started == 1, message="the rollout started no sandbox")
+        time.sleep(0.1)
+        finish.set()
 
-    threading.Thread(target=release, daemon=True).start()
+    threading.Thread(target=end_trial, daemon=True).start()
     assert worker.run_once()
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert item is not None and item.state == "queued"
-    assert (item.attempt_count, item.stopped_attempt_count, item.metadata[RESTARTED_METADATA]) == (1, 1, 1)
-    assert queue.has_attempts_left(item) and lab.cancelled == 1
-    # Only the rollout's own sandbox stopped; the interactive one drains normally.
-    assert gateway.deleted == ["sandbox-2"] and interactive in gateway.sandboxes
+    # The trial runs to its end, and its failure counts: nothing moves, and no record is kept.
+    assert (lab.started, lab.cancelled, service.stops, service.sandboxes) == (1, 0, 0, {"sandbox-1"})
+    assert item is not None and (item.attempt_count, item.stopped_attempt_count) == (1, 0)
+    assert not {HANDOFFS_METADATA, HANDOFF_RECORD_METADATA} & set(item.metadata)
 
-    # The next attempt asks for a worker of the current release. It then ends with no model call, which counts.
+
+@pytest.mark.unit
+def test_a_requested_move_hands_the_attempt_back_unused_and_the_next_attempt_gets_the_count(
+    quick_handoffs: None, tmp_path: Path
+) -> None:
+    queue = memory_coordination().work_queue
+    value = queued_rollout(queue)
+    service, finish = FakeSandboxService(), threading.Event()
+    lab = SandboxLab(tmp_path / "trials", service, finish)
+    worker = ServedWorker(
+        queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab, sandbox_handoff=FakeHandoff(service)
+    )
+    # A sandbox that no attempt started, such as an interactive session, stays.
+    interactive = service.start()
+
+    def request_move() -> None:
+        wait_until(lambda: service.started == 2, message="the rollout started no sandbox")
+        service.moving.set()
+
+    threading.Thread(target=request_move, daemon=True).start()
+    assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert item is not None and item.state == "queued" and queue.has_attempts_left(item)
+    assert (item.attempt_count, item.stopped_attempt_count, item.metadata[HANDOFFS_METADATA]) == (1, 1, 1)
+    assert item.metadata.get(HANDOFF_RECORD_METADATA) is None
+    assert (lab.cancelled, service.sandboxes) == (1, {interactive})
+
+    # The next attempt gets the count. It then ends with no model call, which counts.
+    service.moving.clear()
     finish.set()
     assert worker.run_once()
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert gateway.workers == [None, None, "current"]
+    assert service.handoffs == [0, 1]
     assert item is not None and (item.attempt_count, item.stopped_attempt_count) == (2, 1)
 
 
 @pytest.mark.unit
-def test_next_owner_reconciles_an_unconfirmed_source_before_starting_a_trial(
-    releasing_agentenv: ReleasingAgentEnv, tmp_path: Path
+def test_the_next_owner_stops_the_recorded_sandboxes_before_it_runs_a_trial(
+    quick_handoffs: None, tmp_path: Path
 ) -> None:
-    gateway = releasing_agentenv
-    gateway.delete_answers = [503]
     queue = memory_coordination().work_queue
     value = queued_rollout(queue)
-    finish = threading.Event()
-    lab = AgentEnvSandboxLab(tmp_path / "trials", finish)
+    service, finish = FakeSandboxService(), threading.Event()
+    service.stop_answers = [False]
+    lab = SandboxLab(tmp_path / "trials", service, finish)
     endpoints = OpenEndpoints(tmp_path / "tasks")
-    first = ServedWorker(queue, endpoints, worker_id="first", lab=lab)
-    second = ServedWorker(queue, endpoints, worker_id="second", lab=lab)
+    # The workers share only the queue and the sandbox service, as two processes do.
+    first, second = (
+        ServedWorker(queue, endpoints, worker_id=name, lab=lab, sandbox_handoff=FakeHandoff(service))
+        for name in ("first", "second")
+    )
 
     def stop_first_worker() -> None:
-        wait_until(lambda: len(gateway.workers) == 1, message="missing source sandbox")
-        gateway.replacing.set()
-        wait_until(lambda: bool(gateway.deleted), message="source deletion was never attempted")
+        wait_until(lambda: service.started == 1, message="the rollout started no sandbox")
+        service.moving.set()
+        wait_until(lambda: service.stops > 0, message="the worker did not try to stop the sandbox")
         first.rollouts_cancelled.set()
 
     threading.Thread(target=stop_first_worker, daemon=True).start()
     assert first.run_once()
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert item is not None and item.state == "queued"
-    assert item.metadata[RESTART_SOURCE] == {"endpoint": gateway.url, "sandboxes": ["sandbox-1"]}
-    before = len(gateway.deleted)
+    # The stop stayed unknown when the worker stopped: the record stays, and the attempt does not count.
+    assert item is not None and item.state == "queued" and item.stopped_attempt_count == 1
+    assert item.metadata[HANDOFF_RECORD_METADATA] == {"service": "service", "sandboxes": ["sandbox-1"]}
+    assert HANDOFFS_METADATA not in item.metadata
 
-    def confirm_deletion() -> None:
-        wait_until(lambda: len(gateway.deleted) > before, message="next owner skipped source cleanup")
-        with gateway.lock:
-            gateway.delete_answers = [204]
-
-    threading.Thread(target=confirm_deletion, daemon=True).start()
+    service.moving.clear()
+    with service.lock:
+        service.stop_answers = [False, True]
     assert second.run_once()
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert item is not None and item.state == "queued" and item.metadata.get(RESTART_SOURCE) is None
-    assert gateway.workers == [None] and gateway.sandboxes == {}
+    assert item is not None and item.state == "queued" and item.metadata.get(HANDOFF_RECORD_METADATA) is None
+    assert (item.metadata[HANDOFFS_METADATA], lab.started, service.sandboxes) == (1, 1, set())
     finish.set()
     assert second.run_once()
-    assert gateway.workers == [None, "current"]
+    assert (lab.started, service.handoffs) == (2, [0, 1])
 
 
 @pytest.mark.unit
 def test_a_rollout_cancelled_while_its_stop_is_unknown_is_not_handed_back(
-    releasing_agentenv: ReleasingAgentEnv, tmp_path: Path
+    quick_handoffs: None, tmp_path: Path
 ) -> None:
-    gateway = releasing_agentenv
-    # The deletes are refused: nothing shows that the sandbox stopped.
-    gateway.delete_answers = [503]
+    service = FakeSandboxService()
+    # No stop shows the sandbox gone.
+    service.stop_answers = [False]
     queue = memory_coordination(lease_seconds=0.3).work_queue
     value = queued_rollout(queue)
+    lab = SandboxLab(tmp_path, service, threading.Event())
     worker = ServedWorker(
-        queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w", lab=AgentEnvSandboxLab(tmp_path, threading.Event())
+        queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab, sandbox_handoff=FakeHandoff(service)
     )
 
-    def release_then_cancel() -> None:
-        wait_until(lambda: len(gateway.workers) == 1, message="the rollout made no sandbox")
-        gateway.replacing.set()
-        wait_until(lambda: len(gateway.deleted) >= 2, message="the worker did not try to stop the sandbox")
+    def move_then_cancel() -> None:
+        wait_until(lambda: service.started == 1, message="the rollout started no sandbox")
+        service.moving.set()
+        wait_until(lambda: service.stops >= 2, message="the worker did not try to stop the sandbox")
         queue.cancel(EVALUATIONS_QUEUE, value.item_id(), "the evaluation was cancelled")
 
-    threading.Thread(target=release_then_cancel, daemon=True).start()
+    threading.Thread(target=move_then_cancel, daemon=True).start()
     assert worker.run_once()
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert item is not None and (item.state, item.error) == ("failed", "the evaluation was cancelled")
-    assert RESTARTED_METADATA not in item.metadata and item.stopped_attempt_count == 0
-    # Its stop stays unknown: the sandbox is still there, and nothing claims that it stopped.
-    assert "sandbox-1" in gateway.sandboxes
+    assert HANDOFFS_METADATA not in item.metadata and item.stopped_attempt_count == 0
+    # The sandbox can still run, so its record stays for a retry of the rollout.
+    assert "sandbox-1" in service.sandboxes
+    assert item.metadata[HANDOFF_RECORD_METADATA] == {"service": "service", "sandboxes": ["sandbox-1"]}
 
 
 @pytest.mark.unit
-def test_a_trial_that_ended_before_the_move_keeps_its_result_and_a_staying_worker_moves_nothing() -> None:
-    api = FakeAgentEnvApi()
-    api.sandbox_reads = {"sandbox": ""}
-
-    async def held() -> list[str]:
-        async with serving(api) as templates:
-            restart = SandboxRestart(templates, SandboxAttempt(sandbox_ids={"sandbox"}))
-            ended = asyncio.get_running_loop().create_future()
-            ended.set_result("scored")
-            first = await move_attempt(ended, restart, threading.Event(), threading.Event())
-
-            async def trial() -> str:
-                await asyncio.sleep(0.2)
-                return "scored again"
-
-            return [first, await run_while_held(trial(), threading.Event(), threading.Event(), restart)]
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
-        patch.setattr("reef.evaluation.service.worker.RESTART_CHECK_S", 0.02)
-        assert asyncio.run(held()) == ["scored", "scored again"]
-    assert api.deleted == []
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("event", "error", "deletes"),
-    # A stale owner leaves the sandbox to the lease holder; a stopping worker tries once and claims nothing.
-    [("lease_lost", WorkLeaseLostError, []), ("stopped", WorkerStoppedError, ["sandbox"])],
-)
-def test_a_move_whose_stop_is_unknown_ends_with_the_lease_or_the_worker(
-    event: str, error: type[Exception], deletes: list[str]
+@pytest.mark.parametrize("has_handoff", [False, True])
+def test_a_record_that_the_worker_cannot_stop_fails_the_attempt_and_runs_no_trial(
+    tmp_path: Path, has_handoff: bool
 ) -> None:
-    api = FakeAgentEnvApi()
-    api.delete_answers = [503]
-    events = {"lease_lost": threading.Event(), "stopped": threading.Event()}
-    events[event].set()
+    queue = memory_coordination().work_queue
+    value = queued_rollout(queue)
+    record: JsonValue = {"service": "service", "sandboxes": ["sandbox-1"]}
+    queue.write_metadata(EVALUATIONS_QUEUE, value.item_id(), HANDOFF_RECORD_METADATA, record)
+    # The worker has no handoff, or the handoff of another sandbox service.
+    service = FakeSandboxService("other")
+    lab = SandboxLab(tmp_path, service, threading.Event())
+    handoff = FakeHandoff(service) if has_handoff else None
+    worker = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab, sandbox_handoff=handoff)
+    assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    # The attempt counts and the rollout is retried, as on another worker whose handoff can stop the sandboxes. It does
+    # not wait for capacity again and again, and no trial runs while the sandboxes can still run.
+    assert item is not None and (item.state, item.attempt_count, item.deferred_attempt_count) == ("queued", 1, 0)
+    assert item.error is not None and item.error.startswith("HandoffRecordError")
+    assert (item.metadata[HANDOFF_RECORD_METADATA], lab.started, service.stops) == (record, 0, 0)
 
-    async def held() -> None:
-        async with serving(api) as templates:
-            restart = SandboxRestart(templates, SandboxAttempt(sandbox_ids={"sandbox"}))
 
-            async def endless_trial() -> None:
-                await asyncio.sleep(3600)
+class TrialEndingSandboxes(FakeSandboxes):
+    """Sandboxes whose move request comes as the trial ends: the request sets ``ended``."""
 
-            run = asyncio.ensure_future(endless_trial())
-            await move_attempt(run, restart, events["lease_lost"], events["stopped"])
+    def __init__(self, service: FakeSandboxService, ended: asyncio.Event) -> None:
+        super().__init__(service, {"sandbox-1"})
+        self.ended = ended
 
-    with pytest.raises(error):
-        asyncio.run(held())
-    assert api.deleted == deletes
+    async def move_requested(self) -> None:
+        self.ended.set()
 
 
 @pytest.mark.unit
-def test_the_restart_source_is_a_contract_key_that_only_the_lease_holder_writes() -> None:
-    assert RESTART_SOURCE in EVALUATIONS_CONTRACT.metadata
+def test_a_trial_that_ends_first_keeps_its_result_and_an_attempt_that_cannot_move_runs_on(
+    quick_handoffs: None,
+) -> None:
     queue = memory_coordination().work_queue
     value = queued_rollout(queue)
     held = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
     assert held is not None
-    attempt = SandboxAttempt(sandbox_ids={"sandbox-b", "sandbox-a"}, source=LeasedRestartSource(queue, held))
-    SandboxRestart(AgentEnvTemplates("http://agentenv.test", "key"), attempt).record_source()
+    service = FakeSandboxService()
+    service.moving.set()
+
+    async def runs() -> list[str]:
+        ended = asyncio.Event()
+
+        async def trial_until_the_request() -> str:
+            await ended.wait()
+            return "scored"
+
+        async def trial_for_a_while() -> str:
+            await asyncio.sleep(0.1)
+            return "scored again"
+
+        lease_lost, stopped = threading.Event(), threading.Event()
+        ending = MovableAttempt(TrialEndingSandboxes(service, ended), queue, held)
+        first = await run_while_held(trial_until_the_request(), lease_lost, stopped, ending)
+        # A sandbox start with an unknown outcome pins the attempt: a request does not move it.
+        pinned = MovableAttempt(FakeSandboxes(service, {"sandbox-2"}, pinned=True), queue, held)
+        second = await run_while_held(trial_for_a_while(), lease_lost, stopped, pinned)
+        return [first, second]
+
+    assert asyncio.run(runs()) == ["scored", "scored again"]
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert item is not None and HANDOFF_RECORD_METADATA not in item.metadata and service.stops == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("event", "error", "stops"),
+    # A stale owner leaves the sandboxes to the lease holder; a stopping worker tries once and claims nothing.
+    [("lease_lost", WorkLeaseLostError, 0), ("stopped", WorkerStoppedError, 1)],
+)
+def test_a_move_whose_stop_is_unknown_ends_with_the_lease_or_the_worker(
+    event: str, error: type[Exception], stops: int
+) -> None:
+    service = FakeSandboxService()
+    service.stop_answers = [False]
+    events = {"lease_lost": threading.Event(), "stopped": threading.Event()}
+    events[event].set()
+
+    async def move() -> None:
+        run = asyncio.ensure_future(asyncio.sleep(3600))
+        await move_attempt(run, FakeSandboxes(service, {"sandbox-1"}), events["lease_lost"], events["stopped"])
+
+    with pytest.raises(error):
+        asyncio.run(move())
+    assert service.stops == stops
+
+
+@pytest.mark.unit
+def test_the_handoff_record_is_a_contract_key_that_only_the_lease_holder_writes() -> None:
+    assert {HANDOFFS_METADATA, HANDOFF_RECORD_METADATA} <= set(EVALUATIONS_CONTRACT.metadata)
+    queue = memory_coordination().work_queue
+    value = queued_rollout(queue)
+    held = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+    assert held is not None
+    sandboxes = FakeSandboxes(FakeSandboxService(), {"sandbox-b", "sandbox-a"})
+    MovableAttempt(sandboxes, queue, held).keep_record(sandboxes.record())
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert item is not None
-    assert item.metadata[RESTART_SOURCE] == {
-        "endpoint": "http://agentenv.test",
-        "sandboxes": ["sandbox-a", "sandbox-b"],
-    }
+    assert item.metadata[HANDOFF_RECORD_METADATA] == {"service": "service", "sandboxes": ["sandbox-a", "sandbox-b"]}
 
-    # A cancel ends the lease: the stale claim records nothing.
+    # A cancel ends the lease: the stale claim writes nothing.
     queue.cancel(EVALUATIONS_QUEUE, value.item_id(), "the evaluation was cancelled")
     with pytest.raises(WorkLeaseLostError):
-        LeasedRestartSource(queue, held).record("http://agentenv.test", ["sandbox-c"])
+        MovableAttempt(sandboxes, queue, held).keep_record({"service": "service", "sandboxes": ["sandbox-c"]})
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert item is not None and item.metadata[RESTART_SOURCE]["sandboxes"] == ["sandbox-a", "sandbox-b"]
+    assert item is not None and item.metadata[HANDOFF_RECORD_METADATA]["sandboxes"] == ["sandbox-a", "sandbox-b"]

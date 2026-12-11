@@ -373,6 +373,20 @@ def created_on_e2b(environment: object, api: FakeE2BApi, monkeypatch: pytest.Mon
 
 
 @pytest.mark.unit
+def test_a_hosted_sdk_create_leaves_a_mixed_attempt_on_its_original_worker(tmp_path, monkeypatch):
+    pytest.importorskip("e2b")
+    from reef.execution.sandbox.agentenv.attempts import SandboxAttempt, attempt_scope
+    from reef.execution.sandbox.agentenv.build import AgentEnvTemplates
+
+    attempt = SandboxAttempt(templates=AgentEnvTemplates("https://example.test", "test"), sandbox_ids={"tracked"})
+    environment = harbor_e2b_environments(tmp_path)["reef"]
+    assert attempt.can_move and not environment.creates_on_agentenv
+    with attempt_scope(attempt):
+        created_on_e2b(environment, FakeE2BApi(["create"]), monkeypatch)
+    assert not attempt.can_move and attempt.sandbox_ids == {"tracked"}
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("run", ["lost-reply", "dropped-reply"])
 def test_a_reefs_e2b_create_whose_reply_is_lost_gets_the_sandbox_of_the_first_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: CreateRun
