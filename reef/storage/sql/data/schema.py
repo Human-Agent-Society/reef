@@ -150,10 +150,13 @@ def item_columns() -> list[Column[Any]]:
 
 def data_tables(
     metadata: MetaData, *, sqlite: bool
-) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
+) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
     """Define ``data_item``, ``data_item_use``, ``data_record_node``, ``data_segment``, ``data_job_directory``,
     ``data_scenario``, ``data_record_loss``, ``data_collection``, ``data_scenario_hold``, ``data_item_set``,
-    ``data_deleted_item``, ``data_evaluation_call_total`` and ``data_evaluation_call_total_fill`` in ``metadata``.
+    ``data_deleted_item``, ``data_evaluation_call_total``, ``data_evaluation_call_total_fill`` and ``data_set`` in
+    ``metadata``. ``data_set`` has one row for each stored set of an owner (``StoredSet``): its kind and name, its
+    source key or null, its attributes as JSON, and the time of its create. An owner has at most one set of a kind
+    with a given source key.
     ``data_evaluation_call_total`` has one row for each attempt and ``Caller`` of an evaluation rollout with a counted
     call: the key ``CALL_TOTAL_KEY``, where ``scenario`` is the origin of the calls, and the ``EvaluationCallTotals``
     of these calls in ``CALL_TOTAL_COLUMNS``, with ``call_count`` from 1. ``data_evaluation_call_total_fill`` has at
@@ -309,6 +312,21 @@ def data_tables(
         PrimaryKeyConstraint("owner", "kind", "name", "sequence"),
         Index("data_item_set_by_item", "owner", "item_id"),
     )
+    # A stored set (``StoredSet``, RFC #2047). A unique index allows many rows without a source key. The table has
+    # no step and no version of its own: ``upgrade_schema`` makes it in a database of this version that lacks it, and
+    # an earlier Reef reads the other tables as before, so a deployment can mix the two.
+    stored_sets = Table(
+        "data_set",
+        metadata,
+        Column("owner", Text, nullable=False),
+        Column("kind", String(16), nullable=False),
+        Column("name", Text, nullable=False),
+        Column("source_key", Text),
+        Column("attributes_json", Text, nullable=False),
+        Column("created_at", Float, nullable=False),
+        PrimaryKeyConstraint("owner", "kind", "name"),
+        UniqueConstraint("owner", "kind", "source_key", name="data_set_by_source_key"),
+    )
     deleted = Table(
         "data_deleted_item",
         metadata,
@@ -354,6 +372,7 @@ def data_tables(
         deleted,
         call_totals,
         call_total_fill,
+        stored_sets,
     )
 
 

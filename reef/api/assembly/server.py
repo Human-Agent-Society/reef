@@ -67,8 +67,8 @@ from reef.routing.preview import PreviewSettings
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
 from reef.storage.data.store import DataStore
-from reef.storage.data.task_reads import DataServiceReads
 from reef.storage.data.tasks import LocalTaskFileStore, TaskFileStore
+from reef.storage.scenario.data_service import DataServiceReads
 from reef.storage.scenario.observer import ObservedScenarioStorage
 from reef.storage.scenario.records import RecordRetention
 from reef.storage.scenario.store import ScenarioStorage

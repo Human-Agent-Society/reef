@@ -756,6 +756,10 @@ class ScenarioFactory:
                     task_reads=(
                         store.tasks if self.live.data_service is None else self.live.data_service.task_reads(name)
                     ),
+                    sample_listing=(
+                        None if self.live.data_service is None else self.live.data_service.sample_listing(name)
+                    ),
+                    data_service=self.live.data_service,
                     artifacts=ScenarioArtifactFiles(
                         name=name, store=store, repository=repository, components=components
                     ),

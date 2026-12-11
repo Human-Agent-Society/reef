@@ -211,10 +211,73 @@ List sets
 
 Lists the nonempty sets of a kind, ``benchmark`` or ``trajectory_set``, as groups.
 
-**Request:** query ``scenario``, ``before`` and ``limit``.
+**Request:** query ``scenario``, ``before`` and ``limit``. With ``source_key``, the route answers the stored set
+with that source key instead: ``{owner, sets}``, a list of that one `stored set <#create-a-stored-set>`__ or an
+empty list.
 
 **Response:** 200 with ``{owner, sets, next}``. A set is ``{name, item_count, first_sequence, last_sequence,
-metadata}``.
+metadata, source_key, attributes, created_at}``. The last three are those of the set's stored set, or null for a
+set that has none.
+
+Create a stored set
+~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``POST /reef/namespaces/{owner}/data/sets/{kind}``
+
+   **Served by:** `data <services.rst#data>`__
+
+Makes a set as a stored object. A stored set has its own ID and needs no item: an item joins it when its
+``benchmarks`` or ``trajectory_sets`` metadata has the set's ``name``. A set that only the metadata of its items
+names has no stored set.
+
+**Request:** JSON body ``{name, source_key, attributes}``, each optional.
+
+``name`` : string
+    The set's ID. Without it, Reef gives the set a UUID.
+
+``source_key`` : string
+    Names the one thing that the set is for. An owner has at most one set of a kind with a source key, so the
+    writers of one source get one set.
+
+``attributes`` : object
+    At most 16,384 bytes of JSON. ``title`` is the set's shown name, a non-empty string. ``source`` says where
+    the set's items come from: an object with a non-empty string ``kind``. Reef reads no other key.
+
+**Response:** 201 with ``{owner, kind, name, source_key, attributes, created_at}``. When the owner has a set of
+the kind with this ``name`` or this ``source_key`` already, Reef writes nothing and answers 200 with that set. 400
+when the name and the source key belong to two different sets.
+
+Read a stored set
+~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``GET /reef/namespaces/{owner}/data/sets/{kind}/{name}``
+
+   **Served by:** `data <services.rst#data>`__
+
+Reads one stored set. The name can hold ``/``.
+
+**Request:** no body.
+
+**Response:** 200 with the stored set. 404 when the owner has no stored set of this name, also when items name it.
+
+Update a stored set
+~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``PUT /reef/namespaces/{owner}/data/sets/{kind}/{name}``
+
+   **Served by:** `data <services.rst#data>`__
+
+Replaces the attributes of a stored set. Its name and its source key do not change.
+
+**Request:** JSON body ``{attributes}``.
+
+**Response:** 200 with the stored set. 404 for an unknown stored set.
 
 List a scenario's tasks
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -232,6 +295,24 @@ Lists the task items that a scenario uses, in use order; generated tasks are not
 **Response:** 200 with ``{scenario, tasks}``. A row is ``{name, split, benchmark, files_digest, trained}``.
 ``benchmark`` is the held benchmark, or null for a direct assignment; a task used twice has two rows. ``trained`` is
 true once a trainer committed a job of the task.
+
+Read a scenario's records by ID
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/record-reads``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+Reads records of a scenario again by ID, as its trainers read them: a record of the scenario, or a record item of
+another scenario that it uses. A generated-task stage reads its source sessions this way. It does not load the
+scenario.
+
+**Request:** query ``record_id``, repeated, 1 to 100 IDs.
+
+**Response:** 200 with ``{scenario, records}``: each record that the scenario still holds, in the order of the IDs,
+without the others. 400 for no ID or more than 100, 404 for an unknown scenario.
 
 Read a scenario's task store
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -77,6 +77,10 @@ class ItemNotFoundError(ReefError):
     """An item ID that the owner does not store."""
 
 
+class SetNotFoundError(ReefError):
+    """A set name of a kind that the owner has no stored set for (``StoredSet``)."""
+
+
 class ScenarioArchivedError(ReefError):
     """A write of record items for a generation of their scenario that is no longer current."""
 
@@ -488,6 +492,97 @@ HOLD_ITEM_KINDS: Mapping[str, ItemKind] = {"benchmark": "task", "trajectory_set"
 SET_KEYS: Mapping[str, str] = {"benchmark": "benchmarks", "trajectory_set": "trajectory_sets"}
 
 
+#: The most bytes of the canonical JSON of the attributes of a stored set.
+MAX_SET_ATTRIBUTES_BYTES = 16384
+
+
+def check_set_attributes(attributes: object) -> dict[str, Any]:
+    """Return ``attributes`` as a dict if it is the attributes of a ``StoredSet``: a JSON object of at most
+    ``MAX_SET_ATTRIBUTES_BYTES`` bytes as canonical JSON, whose ``title``, when present, is a non-empty string, and
+    whose ``source``, when present, is an object with a non-empty string ``kind``. Raise ``ValueError`` otherwise."""
+    if not isinstance(attributes, Mapping) or not all(isinstance(key, str) for key in attributes):
+        raise ValueError("a set's attributes are a JSON object")
+    checked = dict(attributes)
+    try:
+        size = len(canonical_json(checked).encode("utf-8"))
+    except (TypeError, ValueError) as error:
+        raise ValueError("a set's attributes are a JSON object") from error
+    if size > MAX_SET_ATTRIBUTES_BYTES:
+        raise ValueError(f"a set's attributes have at most {MAX_SET_ATTRIBUTES_BYTES} bytes as JSON")
+    title = checked.get("title")
+    if "title" in checked and (not isinstance(title, str) or not title):
+        raise ValueError("attributes.title is a non-empty string")
+    source = checked.get("source")
+    if "source" in checked and (
+        not isinstance(source, Mapping) or not isinstance(source.get("kind"), str) or not source["kind"]
+    ):
+        raise ValueError("attributes.source is an object with a non-empty string kind")
+    return checked
+
+
+def check_set_key(kind: object, name: object, source_key: object) -> None:
+    """Raise ``ValueError`` unless ``kind`` is a key of ``HOLD_ITEM_KINDS``, and ``name`` and ``source_key`` are each
+    None or a non-empty string."""
+    if kind not in HOLD_ITEM_KINDS:
+        raise ValueError(f"a set's kind is one of {', '.join(HOLD_ITEM_KINDS)}")
+    for label, value in (("name", name), ("source_key", source_key)):
+        if value is not None and (not isinstance(value, str) or not value):
+            raise ValueError(f"a set's {label} is a non-empty string")
+
+
+@dataclass(frozen=True)
+class StoredSet:
+    """A set of items as a stored object of the data store (RFC #2047): a benchmark or a trajectory set that exists
+    apart from its items and from where they come.
+
+    Values: ``kind`` is ``benchmark`` or ``trajectory_set`` (``HOLD_ITEM_KINDS``). ``name`` is a non-empty string, the
+    set's ID: the string in ``benchmarks`` or ``trajectory_sets`` of the metadata of each of its items
+    (``held_sets``). The store gives a new set a UUID as its name unless the caller gives one, so the name says
+    nothing about the set's source. ``source_key`` is None or a non-empty string that names the one thing that the
+    set is for; an owner has at most one set of a kind with a given ``source_key``. ``attributes`` is a JSON object
+    (``check_set_attributes``): ``title`` is the set's shown name, ``source`` says where its items come from, and
+    Reef reads no other key. ``created_at`` is the time of the create, in seconds since the epoch.
+
+    A set can have no item. A set of items that no create made has no ``StoredSet``: it is only the name in the
+    metadata of its items, as before RFC #2047.
+
+    Purpose: ``DataStore.create_set``, ``DataStore.stored_sets`` and ``DataStore.update_set`` return it. A writer
+    finds the set of a source with ``source_key`` and builds no name, and a reader gets the source from
+    ``attributes`` and parses no name.
+    """
+
+    kind: str
+    name: str
+    source_key: str | None
+    attributes: Mapping[str, Any]
+    created_at: float
+
+    def __post_init__(self) -> None:
+        check_set_key(self.kind, self.name, self.source_key)
+        if self.name is None:
+            raise ValueError("a set's name is a non-empty string")
+        check_set_attributes(self.attributes)
+        if isinstance(self.created_at, bool) or not isinstance(self.created_at, int | float):
+            raise ValueError("a set's created_at is a number of seconds")
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "name": self.name,
+            "source_key": self.source_key,
+            "attributes": dict(self.attributes),
+            "created_at": self.created_at,
+        }
+
+
+def existing_set(named: StoredSet | None, keyed: StoredSet | None) -> StoredSet | None:
+    """The stored set that a create finds: ``named`` has the create's name and ``keyed`` its ``source_key``, each
+    None when the owner has no such set. Raise ``ValueError`` when they are two different sets."""
+    if named is not None and keyed is not None and named.name != keyed.name:
+        raise ValueError(f"the set {named.name!r} and the set of this source_key, {keyed.name!r}, are two sets")
+    return named or keyed
+
+
 def held_sets(metadata: Mapping[str, Any]) -> tuple[str, tuple[str, ...]] | None:
     """The sets that an item with ``metadata`` is in, with their kind (a key of ``HOLD_ITEM_KINDS``): the names under
     the kind's key of ``SET_KEYS``, none when the key is missing. None for an item of a kind that no set has."""
@@ -627,6 +722,16 @@ class DataStore(Plugin, JobDataReader, ABC):
       have an item of ``owner``, as ``ItemGroup`` with the set's name as ``value``: newest first by
       ``first_sequence``, only those with ``first_sequence < before`` when ``before`` is given, at most ``limit``.
       With ``scenario``, a set has only the items that the scenario uses, and a set without one is left out.
+    * ``create_set(owner, kind, name, source_key, attributes)`` makes the stored set (``StoredSet``, RFC #2047)
+      and returns it with True. ``name`` None gives the set a new UUID as its name. When the owner has a set of
+      ``kind`` with ``source_key`` already, or with ``name``, the store writes nothing and returns that set with
+      False: a create is safe to send again, and the writers of one source get one set. A ``name`` and a
+      ``source_key`` that two different sets have are a ``ValueError``. The set needs no item, and the create writes
+      no item.
+    * ``stored_sets(owner, kind, names, source_key)`` returns the stored sets of ``kind`` of ``owner`` in name
+      order: only those in ``names`` when it is given, and only the one with ``source_key`` when it is given.
+    * ``update_set(owner, kind, name, attributes)`` replaces the attributes of the stored set and returns it, or
+      returns None when the owner has no such stored set.
     * ``holding_scenarios(owner, kind, names)`` returns the scenarios that hold one of the sets ``names`` of
       ``kind``, in name order. A write that changes the items of a set wakes them.
     * ``last_use_sequence(owner, scenario)`` returns the sequence of the newest use by ``scenario``, or 0.
@@ -880,6 +985,25 @@ class DataStore(Plugin, JobDataReader, ABC):
 
     @abstractmethod
     def holding_scenarios(self, owner: str, kind: str, names: Sequence[str]) -> tuple[str, ...]: ...
+
+    @abstractmethod
+    def create_set(
+        self,
+        owner: str,
+        kind: str,
+        *,
+        name: str | None = None,
+        source_key: str | None = None,
+        attributes: Mapping[str, Any] | None = None,
+    ) -> tuple[StoredSet, bool]: ...
+
+    @abstractmethod
+    def stored_sets(
+        self, owner: str, kind: str, *, names: Sequence[str] | None = None, source_key: str | None = None
+    ) -> tuple[StoredSet, ...]: ...
+
+    @abstractmethod
+    def update_set(self, owner: str, kind: str, name: str, attributes: Mapping[str, Any]) -> StoredSet | None: ...
 
     @abstractmethod
     def last_use_sequence(self, owner: str, scenario: str) -> int: ...
@@ -1346,6 +1470,7 @@ class MemoryDataStore(DataStore):
         self.trajectories: dict[tuple[str, str], TrajectoryIndex] = {}
         self.uses: dict[tuple[str, str, str, str, str], int] = {}
         self.held: set[tuple[str, str, str, str, str]] = set()
+        self.set_objects: dict[tuple[str, str, str], StoredSet] = {}
         self.generations: dict[tuple[str, str], str] = {}
         self.losses: dict[tuple[str, str], RecordLoss] = {}
         self.stored_collections: dict[str, dict[str, TaskCollection]] = {}
@@ -1429,6 +1554,51 @@ class MemoryDataStore(DataStore):
                 }
             )
         )
+
+    def create_set(
+        self,
+        owner: str,
+        kind: str,
+        *,
+        name: str | None = None,
+        source_key: str | None = None,
+        attributes: Mapping[str, Any] | None = None,
+    ) -> tuple[StoredSet, bool]:
+        check_owner(owner)
+        check_set_key(kind, name, source_key)
+        checked = check_set_attributes({} if attributes is None else attributes)
+        named = None if name is None else self.set_objects.get((owner, kind, name))
+        keyed = self.stored_sets(owner, kind, source_key=source_key) if source_key is not None else ()
+        found = existing_set(named, keyed[0] if keyed else None)
+        if found is not None:
+            return found, False
+        made = StoredSet(kind, name or str(uuid.uuid4()), source_key, checked, time.time())
+        self.set_objects[(owner, kind, made.name)] = made
+        return made, True
+
+    def stored_sets(
+        self, owner: str, kind: str, *, names: Sequence[str] | None = None, source_key: str | None = None
+    ) -> tuple[StoredSet, ...]:
+        check_owner(owner)
+        check_set_key(kind, None, source_key)
+        wanted = None if names is None else set(names)
+        return tuple(
+            stored
+            for (set_owner, set_kind, name), stored in sorted(self.set_objects.items())
+            if (set_owner, set_kind) == (owner, kind)
+            and (wanted is None or name in wanted)
+            and (source_key is None or stored.source_key == source_key)
+        )
+
+    def update_set(self, owner: str, kind: str, name: str, attributes: Mapping[str, Any]) -> StoredSet | None:
+        check_owner(owner)
+        check_set_key(kind, name, None)
+        checked = check_set_attributes(attributes)
+        stored = self.set_objects.get((owner, kind, name))
+        if stored is None:
+            return None
+        self.set_objects[(owner, kind, name)] = replace(stored, attributes=checked)
+        return self.set_objects[(owner, kind, name)]
 
     @classmethod
     def from_config(

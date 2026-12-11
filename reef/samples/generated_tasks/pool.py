@@ -27,21 +27,19 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Literal
 
-from reef.core.job_data import TaskSample
 from reef.core.values import canonical_json, require_integer, require_text
 from reef.samples.generated_tasks.generator import check_rewards
 from reef.samples.generated_tasks.training import (
     USE_KEY_PREFIX,
     NextSamples,
+    TaskItem,
     TaskItems,
+    TaskToStore,
     TaskTraining,
     TaskUse,
     published_train_tasks,
-    readable_task_item,
-    sample_use_index,
 )
-from reef.storage.data.tasks import TaskStore
-from reef.storage.scenario.samples import StoredSample, TrainerSamples
+from reef.storage.data.tasks import TaskStoreReads
 
 logger = logging.getLogger(__name__)
 
@@ -248,20 +246,21 @@ def last_ended_use_index(uses: Sequence[TaskUse], *, has_result: bool) -> int:
 class TrainingPool(TaskTraining):
     """The training pool: the train tasks train again until a review retires them, and rounds fill the pool.
 
-    Values: ``scenario`` is the non-empty name of the scenario, which the log of a review names. ``store`` is the
+    Values: ``scenario`` is the non-empty name of the scenario, which the log of a review names. ``store`` reads the
     scenario's task store ``generated-tasks``. ``capacity`` is a positive int: a round has
     room only while fewer train tasks than this are active. ``review_rule`` is the ``PoolReviewRule`` of the reviews.
     ``tasks`` are the published train tasks of complete generations with their generation, oldest first, as the
     store held them at construction, at the last ``tasks_published`` or at the last ``ended_uses``; an active task
     is one of them that ``retired`` does not name. ``uses``, ``retired`` and ``reviews`` are the store's documents
-    ``use/``, ``retired/`` and ``review/``: the constructor reads them once, and the pool adds each document that it
-    writes after the write succeeds. The stage of a scenario is their only writer, so they equal the store's
-    documents. The constructor refuses other values.
+    ``use/``, ``retired/`` and ``review/``: the pool reads them at construction and again at each ``ended_uses``, and
+    adds each document that it keeps for control to write (``documents``, ``take_documents``). So a document whose
+    write failed is kept again at the next end. The stage of a scenario is their only writer. The constructor refuses
+    other values.
     Purpose: ``GeneratedTaskSettings.task_training`` makes it when ``pool_capacity`` is above 0, and
     ``GeneratedTaskSamples`` asks it as its ``TaskTraining``.
     """
 
-    def __init__(self, scenario: str, store: TaskStore, capacity: int, review_rule: PoolReviewRule) -> None:
+    def __init__(self, scenario: str, store: TaskStoreReads, capacity: int, review_rule: PoolReviewRule) -> None:
         require_text(scenario, "scenario")
         require_integer(capacity, "a training pool's capacity", minimum=1)
         if not isinstance(review_rule, PoolReviewRule):
@@ -270,18 +269,36 @@ class TrainingPool(TaskTraining):
         self.store = store
         self.capacity = capacity
         self.review_rule = review_rule
-        documents = store.documents()
+        #: The documents that the pool keeps for control to write, each a key and its text, in order.
+        self.documents: list[tuple[str, str]] = []
+        self.uses: dict[str, list[TaskUse]] = {}
+        self.retired: dict[str, RetiredTask] = {}
+        self.reviews: list[PoolReview] = []
+        self.read_documents()
+        self.tasks = published_train_tasks(store)
+
+    def read_documents(self) -> None:
+        """Read ``uses``, ``retired`` and ``reviews`` from the store again."""
+        documents = self.store.documents()
         self.uses = {name: list(found) for name, found in task_uses(documents).items()}
         self.retired = retired_tasks(documents)
         self.reviews = list(pool_reviews(documents))
-        self.tasks = published_train_tasks(store)
+
+    def keep_document(self, key: str, document: str) -> None:
+        """Keep ``document`` under ``key`` for control to write."""
+        self.documents.append((key, document))
+
+    def take_documents(self) -> tuple[tuple[str, str], ...]:
+        documents = tuple(self.documents)
+        self.documents.clear()
+        return documents
 
     def active_task_count(self) -> int:
         """The number of train tasks of complete generations that no review retired: each waits for a job or trains
         in one."""
         return sum(stored.name not in self.retired for _, stored in self.tasks)
 
-    def start_samples(self, items: TaskItems, results: frozenset[str]) -> tuple[TaskSample, ...]:
+    def start_samples(self, items: TaskItems, results: frozenset[str]) -> tuple[TaskToStore, ...]:
         """The next sample of each active task whose last use ended without it: after a stop, and of a task that
         trained before the deployment set ``pool_capacity``, which has a first result and no saved use."""
         return self.next_use_samples(items, results)
@@ -290,7 +307,7 @@ class TrainingPool(TaskTraining):
         """Whether no task is active: an active task trains again, so job ends come while one is."""
         return self.active_task_count() == 0
 
-    def has_room(self, unfinished: AbstractSet[str], samples: TrainerSamples | None) -> bool:
+    def has_room(self, unfinished: AbstractSet[str], items: TaskItems, trainer: str) -> bool:
         """Whether fewer train tasks than ``capacity`` are active."""
         return self.active_task_count() < self.capacity
 
@@ -309,30 +326,32 @@ class TrainingPool(TaskTraining):
         task, and its end ends the use of every candidate: the stage cannot tell the samples of that job from those
         of a job that started before it read the end.
         """
+        # Each end reads the store again: a document whose write failed at an earlier end is kept again.
+        self.read_documents()
         self.tasks = published_train_tasks(self.store)
-        candidates: dict[str, StoredSample] = {}
+        candidates: dict[str, TaskItem] = {}
         for _, stored in self.tasks:
             found = self.uses.get(stored.name, [])
             last = items.get(stored.name, ())[-1:]
             if (
                 last
                 and last[0].train_count(trainer) > 0
-                and sample_use_index(last[0]) > last_ended_use_index(found, has_result=False)
+                and last[0].use_index > last_ended_use_index(found, has_result=False)
                 and all(use.job_id != job_id for use in found)
             ):
                 candidates[stored.name] = last[0]
         first_own = min((sample.sequence for name, sample in candidates.items() if name in rewards), default=None)
         return tuple(
-            TaskUse(name, job_id, sample_use_index(sample), tuple(rewards[name] or ()) if name in rewards else ())
+            TaskUse(name, job_id, sample.use_index, tuple(rewards[name] or ()) if name in rewards else ())
             for name, sample in candidates.items()
             if not rewards or name in rewards or (first_own is not None and sample.sequence < first_own)
         )
 
-    def reuse_tasks(self, uses: Sequence[TaskUse], items: TaskItems, samples: TrainerSamples) -> NextSamples:
-        """Save ``uses``, run the review that is due, end the scenario's use of each sample of a retired task that
-        waits, and return the next sample of each active task whose last use ended, with the retired tasks withdrawn.
+    def reuse_tasks(self, uses: Sequence[TaskUse], items: TaskItems, trainer: str) -> NextSamples:
+        """Keep ``uses``, run the review that is due, remove each sample of a retired task that waits, and return the
+        next sample of each active task whose last use ended, with the retired tasks withdrawn.
 
-        Each step reads what the earlier steps saved, so the end of the same job again, as after a restart, saves the
+        Each step reads what the earlier steps kept, so the end of the same job again, as after a restart, keeps the
         uses that a stop left out, runs a review that a stop or a failed write cut short, and makes the samples that
         it did not make.
         """
@@ -341,7 +360,7 @@ class TrainingPool(TaskTraining):
             # A repeated end of a job saves nothing new.
             if any(earlier.job_id == use.job_id for earlier in found):
                 continue
-            self.store.write_document(key=use.key, document=use.document())
+            self.keep_document(use.key, use.document())
             found.append(use)
             found.sort(key=lambda saved: saved.use_index)
         review = self.review()
@@ -354,15 +373,15 @@ class TrainingPool(TaskTraining):
                 review.kept,
                 ", ".join(f"{name} ({reason})" for name, reason in review.retired.items()) or "none",
             )
-        waiting = [
-            sample.sample_id
-            for name in self.retired
-            for sample in items.get(name, ())
-            if sample.train_count(samples.trainer) == 0
-        ]
-        if waiting:
-            samples.delete_samples(waiting)
-        return NextSamples(self.next_use_samples(items, frozenset()), frozenset(self.retired))
+        waiting = tuple(
+            dict.fromkeys(
+                sample.sample_id
+                for name in self.retired
+                for sample in items.get(name, ())
+                if sample.train_count(trainer) == 0
+            )
+        )
+        return NextSamples(self.next_use_samples(items, frozenset()), frozenset(self.retired), waiting)
 
     def review(self) -> PoolReview | None:
         """Run the review that is due, save it, and return it; return None when no review is due.
@@ -394,29 +413,26 @@ class TrainingPool(TaskTraining):
                 kept += 1
                 continue
             retired = RetiredTask(name, number, recent, reason)
-            self.store.write_document(key=retired.key, document=retired.document())
+            self.keep_document(retired.key, retired.document())
             self.retired[name] = retired
             retired_reasons[name] = reason
         result = PoolReview(number, jobs, kept, retired_reasons)
-        self.store.write_document(key=result.key, document=result.document())
+        self.keep_document(result.key, result.document())
         self.reviews.append(result)
         return result
 
-    def next_use_samples(self, items: TaskItems, results: frozenset[str]) -> tuple[TaskSample, ...]:
+    def next_use_samples(self, items: TaskItems, results: frozenset[str]) -> tuple[TaskToStore, ...]:
         """The sample of the next use of each active task whose last use ended (``last_ended_use_index``): its last
         sample in ``items`` is of that use or an earlier one. ``results`` names the tasks whose first result counts as
         the end of their first use when they have no saved use. The samples are in the order of those last samples,
-        which is the order in which the tasks trained. A task whose files cannot be read now has no sample
-        (``readable_task_item``)."""
-        found: list[tuple[int, TaskSample]] = []
+        which is the order in which the tasks trained."""
+        found: list[tuple[int, TaskToStore]] = []
         for generation, stored in self.tasks:
             last = items.get(stored.name, ())[-1:]
             ended = last_ended_use_index(self.uses.get(stored.name, []), has_result=stored.name in results)
-            if stored.name in self.retired or not last or sample_use_index(last[0]) > ended:
+            if stored.name in self.retired or not last or last[0].use_index > ended:
                 continue
-            sample = readable_task_item(self.store, self.scenario, generation, stored, use_index=ended + 1)
-            if sample is not None:
-                found.append((last[0].sequence, sample))
+            found.append((last[0].sequence, TaskToStore(generation, stored, ended + 1)))
         return tuple(task for _, task in sorted(found, key=lambda entry: entry[0]))
 
     def tasks_published(self) -> None:

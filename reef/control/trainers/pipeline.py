@@ -67,6 +67,8 @@ from reef.control.recipe.interface import (
     StorePublishedTasks,
     TimePassed,
     TrainingRequested,
+    WithdrawSamples,
+    WriteTaskDocuments,
 )
 from reef.control.recipe.stages import PipelineSettings, staleness_rule
 from reef.core.job_data import JobOutcome, SampleKind, WrittenSamples
@@ -207,9 +209,13 @@ class TrainingPipeline:
         self.generations: GenerationRequests | None = None
         #: The jobs that ``generations`` refused, because it was closed; ``produce`` gives them back as failed.
         self.refused_jobs: list[str] = []
-        #: The runner of the recipe's generated-task samples class on the scenario's task store, which control opens:
-        #: it saves the stage's results and runs its jobs in this process (``task_runner``); None until first used.
+        #: The runner of the recipe's generated-task samples class on the scenario's task store, which control opens,
+        #: without a generator: it saves the stage's results and reads its tasks (``task_runner``); None until first
+        #: used.
         self.generation_runner: GenerationRunner | None = None
+        #: The runner with the task generator, on the same store, which runs the stage's jobs in this process when
+        #: no samples queue runs them (``task_generations``); None until first used.
+        self.local_generation_runner: GenerationRunner | None = None
         stage_class = type(self.recipe.samples)
         #: The name of the stage's staleness rule (``staleness_rule``); without one, the stage's class. A judgment
         #: holds for one served commit under one rule.
@@ -466,10 +472,13 @@ class TrainingPipeline:
         - ``RequestSamples``: the sets wait for the next ``produce``, which queues them (``use_sample_queue``).
         - ``GenerateTasks``: the job runs (``task_generations``); ``produce`` gives back how it ended. The results
           whose save failed are saved again first.
+        - ``WriteTaskDocuments``: each document is written to the trainer's task store, once.
+        - ``WithdrawSamples``: each named sample that is the trainer's own and that no job of the trainer trained is
+          removed (``TrainerSamples.delete_samples``).
         - ``SaveTaskResults``: each result is saved in the trainer's task store unless its task has one
           (``GenerationRunner.save_result``).
-        - ``StorePublishedTasks``: each task's sample, read from the task store, is stored as ``MakeNamedSample`` stores
-          a sample, under ``sample_name``.
+        - ``StorePublishedTasks``: the sample of each task's use, read from the task store, is stored as
+          ``MakeNamedSample`` stores a sample, under ``sample_name``.
         - ``LogMetrics``: the values go to the scenario's experiment logger (``PipelineContext.experiment_logger``).
 
         After new samples, the pipeline reads the store again (``read_store``).
@@ -513,6 +522,23 @@ class TrainingPipeline:
                     self.generation_runner.save_unsaved_results()
                 if not self.task_generations().submit(job):
                     self.refused_jobs.append(decision.call_id)
+            elif isinstance(decision, WriteTaskDocuments):
+                task_store = self.task_runner().task_store
+                if task_store is None:
+                    raise ValueError(f"scenario {self.scenario!r}: task documents need the scenario's task store")
+                self.check_lease()
+                for key, document in decision.documents:
+                    task_store.write_document(key=key, document=document)
+            elif isinstance(decision, WithdrawSamples):
+                trainer = self.store.trainer
+                removable = [
+                    entry.sample_id
+                    for entry in self.store.listed(decision.sample_ids)
+                    if entry.component == trainer and not entry.train_counts.get(trainer)
+                ]
+                if removable:
+                    self.check_lease()
+                    self.store.delete_samples(removable)
             elif isinstance(decision, SaveTaskResults):
                 runner = self.task_runner()
                 for result in decision.results:
@@ -521,8 +547,10 @@ class TrainingPipeline:
                 task_store = self.task_runner().task_store
                 if task_store is None:
                     raise ValueError(f"scenario {self.scenario!r}: published tasks need the scenario's task store")
-                for generation, published in decision.tasks:
-                    task = readable_task_item(task_store, self.scenario, generation, published)
+                for to_store in decision.tasks:
+                    task = readable_task_item(
+                        task_store, self.scenario, to_store.generation, to_store.task, use_index=to_store.use_index
+                    )
                     if task is not None:
                         named = ((f"{prefix}{sample_name(task)}", task),)
                         stored = self.write_record_samples(None, (), named, stale=False) or stored
@@ -787,26 +815,40 @@ class TrainingPipeline:
         such as ``reef.samples.service.QueuedGenerations``. Call it before the pipeline gives a record."""
         self.generations = generations
 
+    def generated_task_samples(self) -> GeneratedTaskSamples:
+        """The recipe's generated-task samples class. Raise ``ValueError`` for a recipe without one, or a pipeline
+        without the task storage of a scenario session."""
+        samples = self.samples
+        if not isinstance(samples, GeneratedTaskSamples) or self.context.task_storage is None:
+            raise ValueError(
+                f"scenario {self.scenario!r}: only a generated-task samples class with the task storage of a "
+                "scenario session writes a task store"
+            )
+        return samples
+
     def task_runner(self) -> GenerationRunner:
         """The runner of the recipe's generated-task samples class on the scenario's task store, which control
-        opens. Raise ``ValueError`` for a recipe without that class, or a pipeline without the task storage of a
-        scenario session."""
+        opens, without a generator (``GeneratedTaskSamples.generation_runner``): control builds no generator unless
+        it runs the generations itself (``task_generations``)."""
         if self.generation_runner is None:
-            samples = self.samples
-            if not isinstance(samples, GeneratedTaskSamples) or self.context.task_storage is None:
-                raise ValueError(
-                    f"scenario {self.scenario!r}: only a generated-task samples class with the task storage of a "
-                    "scenario session writes a task store"
-                )
-            task_store = self.context.task_storage.open(TASK_STORE_NAME)
-            self.generation_runner = samples.generation_runner(self.scenario, task_store)
+            samples = self.generated_task_samples()
+            task_storage = self.context.task_storage
+            if task_storage is None:
+                raise ValueError(f"scenario {self.scenario!r} has no task storage")
+            self.generation_runner = samples.generation_runner(
+                self.scenario, task_storage.open(TASK_STORE_NAME), runs_generations=False
+            )
         return self.generation_runner
 
     def task_generations(self) -> GenerationRequests:
-        """The ``generations`` that run the recipe's jobs. Without one, the jobs run in this process with
-        ``task_runner`` (``LocalGenerations``)."""
+        """The ``generations`` that run the recipe's jobs. Without one, the jobs run in this process
+        (``LocalGenerations``) with a runner that has the task generator, on the store of ``task_runner``."""
         if self.generations is None:
-            self.generations = LocalGenerations(self.task_runner())
+            if self.local_generation_runner is None:
+                self.local_generation_runner = self.generated_task_samples().generation_runner(
+                    self.scenario, self.task_runner().task_store
+                )
+            self.generations = LocalGenerations(self.local_generation_runner)
         return self.generations
 
     def produce(self) -> bool:

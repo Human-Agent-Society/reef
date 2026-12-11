@@ -30,7 +30,7 @@ from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
-from reef.samples.context import PipelineContext
+from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service import ProducedSamples, Selection
 from reef.samples.service.records import TrainerRecords
 from reef.samples.staleness import ServedArtifacts
@@ -39,7 +39,7 @@ from reef.storage.data.tasks import TaskReads, TaskStorage
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import used_record, used_records
 from reef.storage.scenario.records import RecordStore
-from reef.storage.scenario.samples import TrainerSamples, memory_samples
+from reef.storage.scenario.samples import SampleListing, TrainerSamples, memory_samples
 from reef.train.component import JobCheckPendingError, ScenarioRoot
 from reef.train.types import JobData, PreparedCommit, TrainingCommit
 
@@ -161,6 +161,8 @@ class Trainer:
         training_mode: str = "auto",
         task_storage: TaskStorage | None = None,
         task_reads: TaskReads | None = None,
+        sample_listing: SampleListing | None = None,
+        record_reader: RecordReader | None = None,
         samples: TrainerSamples | None = None,
         job_parameters: Mapping[SampleKind, Mapping[str, Any]] | None = None,
     ) -> Trainer:
@@ -173,7 +175,10 @@ class Trainer:
         and the stage checks its own size rules. A trainer that trains with no
         ``job_samples`` is a ``PluginConfigError``.
         ``task_reads`` opens the reads of the task stores that the stages read, such as the data service's
-        (``reef.storage.data.task_reads.ServiceTaskReads``); None reads them through ``task_storage``.
+        (``reef.storage.scenario.data_service.ServiceTaskReads``); None reads them through ``task_storage``.
+        ``record_reader`` reads records again for the stages, such as ``reef.samples.service.records.ServiceRecordReader``;
+        None reads them from the trainer's stores (``TrainerRecords``). ``sample_listing``
+        lists the scenario's samples for the stages, such as the data service's; None lists them through ``samples``.
         ``job_parameters`` is the parameters of each job of ``job_loop``, by
         the kind of its samples (``PipelineContext.job_parameters``); the
         pipeline's stage gives them with each job's data. ``None`` gives
@@ -190,6 +195,9 @@ class Trainer:
             # Without a scenario session, the samples are in memory. Their task files go to the store that the
             # jobs' data directories name them in.
             samples = memory_samples(scenario, job_loop.data_store.task_files).for_trainer("")
+        # The trainer reads the links of its records from its stores; its stages read records again through
+        # ``record_reader`` when one is given.
+        stored_records = None if samples is None else TrainerRecords(records, samples.store)
         pipeline = pipeline_factory(
             PipelineContext(
                 scenario=scenario,
@@ -198,12 +206,13 @@ class Trainer:
                 training_mode=training_mode,
                 task_storage=task_storage,
                 task_reads=task_reads,
+                sample_listing=sample_listing,
                 samples=samples,
                 # None gives every kind empty parameters: the training component's own defaults.
                 job_parameters={kind: {} for kind in SAMPLE_KINDS} if job_parameters is None else job_parameters,
                 # A stage can read again a record that the trainer gives from these stores (push_retained), instead of
                 # keeping every body of a long replay.
-                records=None if samples is None else TrainerRecords(records, samples.store),
+                records=stored_records if record_reader is None or stored_records is None else record_reader,
             )
         )
         if pipeline.training_mode != training_mode:
@@ -238,6 +247,7 @@ class Trainer:
                 pipeline=pipeline,
                 job_loop=job_loop,
                 state=initial_state,
+                record_links=stored_records,
             )
         except BaseException:
             pipeline.close()
@@ -252,8 +262,12 @@ class Trainer:
         pipeline: TrainingPipeline,
         state: Mapping[str, Any],
         job_loop: JobLoop | None = None,
+        record_links: RecordReader | None = None,
     ) -> None:
         self._scenario = scenario
+        #: Reads the store's links of the records that the trainer reads (``page_links``); None without a sample
+        #: store.
+        self._record_links = record_links
         self._records = records
         self._pipeline = pipeline
         self._job_loop = job_loop
@@ -656,7 +670,7 @@ class Trainer:
     def page_links(self, records: Sequence[AgentRecord]) -> dict[str, RecordLink]:
         """The store's links of the inference records of one page that the trainer reads, read together; none without
         a record reader."""
-        reader = self._pipeline.context.records
+        reader = self._record_links
         inferences = [record for record in records if record.request_type is RequestType.INFERENCE]
         return {} if reader is None or not inferences else reader.links(inferences)
 

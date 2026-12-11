@@ -51,6 +51,8 @@ from reef.control.recipe.interface import (
     StorePublishedTasks,
     TimePassed,
     TrainingRequested,
+    WithdrawSamples,
+    WriteTaskDocuments,
 )
 from reef.core.activation import ActivationRule
 from reef.core.job_data import SAMPLE_KINDS, JobData, Sample, TaskSample, TrajectorySample, WrittenSamples
@@ -103,8 +105,9 @@ class ClassicRecipe(RecipeAlgorithm):
       set ``MakeNamedSample``, and the records that it ended ``SkipRecords``. The sets whose samples the stage asks
       the samples service for (``SampleRequests.take_sent``) become ``RequestSamples``, and the generation and
       delivery jobs of a generated-task stage (``GeneratedTaskStage.take_generation_jobs``) ``GenerateTasks``, whose
-      end (``CallFinished``) goes back to the stage (``generations_ended``). Before them, the stage's results become
-      ``SaveTaskResults`` and the published tasks whose samples it asks for ``StorePublishedTasks``;
+      end (``CallFinished``) goes back to the stage (``generations_ended``). Before them, its training pool's documents
+      become ``WriteTaskDocuments``, the waiting samples of retired tasks ``WithdrawSamples``, its results
+      ``SaveTaskResults`` and the samples that it names ``StorePublishedTasks``;
     - new served artifacts make the recipe judge its untrained samples against ``max_artifact_lag``
       (``lags_behind``): ``MarkStale``;
     - a free job slot, in ``auto`` mode, gives ``StartJob`` of the next automatic job (``automatic_entries``) when it
@@ -189,7 +192,13 @@ class ClassicRecipe(RecipeAlgorithm):
         if sent:
             decisions.append(RequestSamples(tuple(set_to_make(record_set) for record_set in sent)))
         if isinstance(self.stage, GeneratedTaskStage):
-            # The results go first: a delivery job after them reads them from the task store.
+            # The pool's documents and the results go first: a delivery job after them reads the results.
+            documents = self.stage.take_task_documents()
+            if documents:
+                decisions.append(WriteTaskDocuments(documents))
+            removed = self.stage.take_removed_samples()
+            if removed:
+                decisions.append(WithdrawSamples(removed))
             results = self.stage.take_task_results()
             if results:
                 decisions.append(SaveTaskResults(results))
