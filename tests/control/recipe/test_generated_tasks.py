@@ -38,7 +38,7 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
 from reef.control.trainers.job_loop import JobLoop
-from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import JobOutcome, TaskSample
@@ -809,7 +809,7 @@ def test_rounds_need_a_description_the_generator_and_task_storage(tmp_path: Path
     with pytest.raises(ValueError, match="task storage"):
         built(description="x", generator_url="http://g:8910")
     # The samples service builds the class with the task storage alone; only the stage needs the samples.
-    context = PipelineContext("tasks", task_storage=task_storage(tmp_path))
+    context = PipelineContext("tasks", task_reads=task_storage(tmp_path))
     sample_settings, _ = stage_settings({"rounds": 1, "description": "x", "generator_url": "http://g:8910"})
     samples = GeneratedTaskSamples(context, sample_settings, task_generator=ScriptedGenerator())
     with pytest.raises(ValueError, match="samples of a scenario session"):
@@ -849,6 +849,7 @@ def replaying_trainer(
     ``records``, as the samples service runs it, with the generated-task stage of ``config``; ``worker`` runs the
     rounds. A second call with the same ``tmp_path`` is a restart."""
     scenario_store, samples = scenario_session(tmp_path)
+    stores = PipelineStores(scenario_store.tasks, samples.for_trainer(""))
     sample_settings, batch_settings = stage_settings(
         {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, "generation_retry_seconds": 0, **config}
     )
@@ -860,7 +861,10 @@ def replaying_trainer(
             task_generator=task_generator,
             generator_client=StandInGenerator(tmp_path / "tasks"),
         )
-        pipeline = TrainingPipeline(context, samples=generation, jobs=job_data_stage(batch_settings, context))
+        # The runner below opens the task store, so the pipeline needs its stores before Trainer.build gives them.
+        pipeline = TrainingPipeline(
+            context, samples=generation, jobs=job_data_stage(batch_settings, context), stores=stores
+        )
         pipeline.use_generations(worker)
         worker.runner = generation_runner(pipeline)
         return pipeline
@@ -871,8 +875,8 @@ def replaying_trainer(
         pipeline_factory=stages,
         job_loop=JobLoop(StubTrainingComponent(), scenario="tasks"),
         root=STUB_ROOT,
-        task_storage=scenario_store.tasks,
-        samples=samples.for_trainer(""),
+        task_storage=stores.task_storage,
+        samples=stores.samples,
     )
     return trainer, scenario_store
 
@@ -1188,8 +1192,11 @@ def test_the_pipeline_section_configures_the_stages_and_the_runner_builds_the_ge
     )
     ScriptedGenerator.built.clear()
     session, samples = scenario_session(tmp_path, "one")
+    trainer_samples = samples.for_trainer("")
     built = TrainingPipeline.of(
-        recipe.stages(), PipelineContext("one", task_storage=session.tasks, samples=samples.for_trainer(""))
+        recipe.stages(),
+        PipelineContext("one", task_reads=session.tasks, sample_listing=trainer_samples.store),
+        stores=PipelineStores(session.tasks, trainer_samples),
     )
     assert isinstance(built.samples, GeneratedTaskSamples)
     # Control builds no generator: the runner that runs the generations builds it, once.

@@ -275,7 +275,7 @@ def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: 
                 report_type=spec.report_type,
             )
         )
-    task_storage = pipeline.context.task_storage
+    task_storage = pipeline.stores.task_storage
     if isinstance(pipeline.samples, GeneratedTaskSamples) and task_storage is not None:
         pipeline.use_generations(
             QueuedGenerations(

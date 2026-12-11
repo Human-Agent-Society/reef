@@ -14,6 +14,7 @@ from tests.control.recipe.support import CommittingPipeline, handed_out_names, j
 from tests.support.samples import data_storage, sample_store
 from tests.support.task_service_stubs import task_for
 
+from reef.control.trainers.pipeline import PipelineStores
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import TaskSample
 from reef.core.messages import MessageError
@@ -116,10 +117,15 @@ def queued_rounds(
     storage = data_storage(tmp_path / "records")
     session = storage.open("tasks")
     samples = sample_store(storage, "tasks", session)
-    context = PipelineContext("tasks", task_storage=session.tasks, samples=samples.for_trainer(""))
+    trainer_samples = samples.for_trainer("")
+    context = PipelineContext("tasks", task_reads=session.tasks, sample_listing=trainer_samples.store)
     generated = GeneratedTaskSamples.from_config(CONFIG, context=context, environ={})
     pipeline = CommittingPipeline(
-        context, session, samples=generated, jobs=job_data_stage(JobsSettings(buffer_size=2), context)
+        context,
+        session,
+        samples=generated,
+        jobs=job_data_stage(JobsSettings(buffer_size=2), context),
+        stores=PipelineStores(session.tasks, trainer_samples),
     )
     stage = pipeline.stage
     assert isinstance(stage, GeneratedTaskStage)

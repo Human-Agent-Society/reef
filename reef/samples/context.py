@@ -19,8 +19,8 @@ from reef.core.records_types import AgentRecord
 from reef.core.reports import Report
 from reef.core.trajectory.index import RecordLink
 from reef.observability import ExperimentLogger, NullExperimentLogger
-from reef.storage.data.tasks import TaskReads, TaskStorage
-from reef.storage.scenario.samples import SampleListing, TrainerSamples
+from reef.storage.data.tasks import TaskReads
+from reef.storage.scenario.samples import SampleListing
 
 
 class RecordReader(ABC):
@@ -65,6 +65,8 @@ class RecordReader(ABC):
 @dataclass(frozen=True)
 class PipelineContext:
     """What the training pipeline and its stages read for one scenario: its report contract, logger, and mode.
+    It holds no store: the stages read through ``task_reads``, ``sample_listing`` and ``records``, and control writes
+    the stores (``reef.control.trainers.pipeline.PipelineStores``).
 
     Values: ``training_mode`` is ``auto`` or ``manual``. ``job_parameters``
     maps a subset of the sample kinds to mappings that encode as JSON; the
@@ -82,20 +84,16 @@ class PipelineContext:
     #: The contract the scenario's ingress admits, when it is wider than ``report_type``: a report it
     #: accepts and ``report_type`` refuses is another component's, and this pipeline releases it.
     admitted_report_type: type[Report] | None = None
-    #: Opens the generated task stores of the scenario. ``None`` if the trainer has no scenario session.
-    task_storage: TaskStorage | None = None
     #: Opens the reads of the scenario's task stores, which the stages read: the data service's
-    #: (``reef.storage.scenario.data_service.ServiceTaskReads``), or ``task_storage`` in one process. None at construction
-    #: reads through ``task_storage``, and is None only without it.
+    #: (``reef.storage.scenario.data_service.ServiceTaskReads``), or control's task storage in one process. None if the
+    #: trainer has no scenario session.
     task_reads: TaskReads | None = None
     #: Lists the scenario's stored samples without content, which the stages read: the data service's
-    #: (``reef.storage.scenario.data_service.ServiceSampleListing``), or the sample store of ``samples`` in one process. None
-    #: at construction lists through ``samples``, and is None only without it.
+    #: (``reef.storage.scenario.data_service.ServiceSampleListing``), or control's sample store in one process. None if
+    #: the trainer has no sample store.
     sample_listing: SampleListing | None = None
-    #: The training samples of the scenario as this trainer reads them, such as its uploads, its imported tasks and
-    #: the samples that its samples class makes. ``None`` if the trainer has no scenario session: the pipeline then
-    #: keeps its samples in memory.
-    samples: TrainerSamples | None = None
+    #: The trainer whose samples the stages read: its component, or ``""`` for the only trainer of a scenario.
+    trainer: str = ""
     #: The parameters of each training job, by the kind of the job's samples (``trajectory`` or ``task``), each a
     #: mapping that encodes as JSON, which Reef does not read; the recipe gives them. Empty for a trainer without a job
     #: loop. ``Jobs.job_parameters`` reads them.
@@ -105,10 +103,6 @@ class PipelineContext:
     records: RecordReader | None = None
 
     def __post_init__(self) -> None:
-        if self.task_reads is None:
-            object.__setattr__(self, "task_reads", self.task_storage)
-        if self.sample_listing is None and self.samples is not None:
-            object.__setattr__(self, "sample_listing", self.samples.store)
         if self.training_mode not in ("auto", "manual"):
             raise ValueError("training_mode must be 'auto' or 'manual'")
         if not isinstance(self.job_parameters, Mapping) or set(self.job_parameters) - set(SAMPLE_KINDS):

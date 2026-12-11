@@ -531,7 +531,7 @@ class GeneratedTaskSamples(ReportSamples):
                         "when the deployment has a generator section"
                     )
                 generator_client = HttpGenerator(generator_url)
-            if context.task_storage is None:
+            if context.task_reads is None:
                 raise ValueError("rounds need the task storage of a scenario session")
         self.task_generator = task_generator
         self.generator_client = generator_client
@@ -549,10 +549,10 @@ class GeneratedTaskSamples(ReportSamples):
 
         The class is checked, not built: ``generation_runner`` builds the generator where generations run, with its
         state in that runner's task store. Raises ``PluginConfigError`` if the config names a generator and the
-        context has no task storage.
+        context reads no task stores.
         """
         settings = cls.settings_type.parse(config, plugin_class=cls)
-        if settings.generator is not None and context.task_storage is None:
+        if settings.generator is not None and context.task_reads is None:
             raise PluginConfigError(
                 "recipe.samples.generator needs the task storage of a scenario session: "
                 "the generator keeps its state in the task store"
@@ -717,7 +717,7 @@ class GeneratedTaskStage(ReportStage):
         self.source_calls: dict[str, bool] = {}
         self.waiting_sources: list[SourceSession] = []
         self.rounds = settings.rounds
-        if self.rounds > 0 and context.samples is None:
+        if self.rounds > 0 and context.sample_listing is None:
             raise ValueError("rounds need the samples of a scenario session: the stage stores their tasks there")
         #: The name of the class of the task generator, or None; the generator itself runs where the generations run.
         self.generator_name = samples.generator_name
@@ -745,7 +745,7 @@ class GeneratedTaskStage(ReportStage):
         #: from; None without a scenario session.
         self.sample_listing = context.sample_listing
         #: The trainer's ``train_counts`` key: its component, or ``""`` for the only trainer of a scenario.
-        self.trainer = "" if context.samples is None else context.samples.trainer
+        self.trainer = context.trainer
         #: The published train tasks that the pipeline has not stored yet (``made_samples``).
         self.made: list[TaskSample] = []
         #: The names of the published train tasks without a result.
