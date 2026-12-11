@@ -12,6 +12,7 @@ from sqlalchemy.engine import Connection
 from reef.storage.data.store import MAX_QUERY_LIMIT, StoredItem, check_owner, held_sets, record_link_scope
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
+from reef.storage.sql.tables import batches
 
 
 def scenarios_of(metadata: Iterable[Mapping[str, Any]]) -> set[str]:
@@ -107,8 +108,8 @@ class ItemUses:
         its metadata gives: one for each scenario of its ``scenarios``, and one for each hold in ``holds``
         (``holds_of``) of a set of the item (``held_sets``). With None for ``holds``, the write leaves the uses that
         holds give: the caller did not change the sets of the items, and does not hold ``HOLDS_LOCK``. An unchanged
-        use keeps its row and sequence, and a new use gets a new row. At most three statements read and write the
-        uses."""
+        use keeps its row and sequence, and a new use gets a new row. One statement for each ``IN_LIST_SIZE`` items
+        reads the uses, and at most two statements write them."""
         uses = self.database.uses_table
         metadata = {item_id: value for item_id, (_, value) in items.items()}
         wanted: dict[str, set[tuple[str, str, str]]] = {}
@@ -120,12 +121,13 @@ class ItemUses:
                     wanted[item_id].update((scenario, name, split) for scenario, split in holds.get((kind, name), ()))
         current: dict[str, set[tuple[str, str, str]]] = {item_id: set() for item_id in metadata}
         own = () if holds is not None else (uses.c.held_set == "",)
-        for row in connection.execute(
-            select(uses.c.item_id, uses.c.scenario, uses.c.held_set, uses.c.split).where(
-                uses.c.owner == owner, uses.c.item_id.in_(list(metadata)), *own
-            )
-        ):
-            current[row.item_id].add((row.scenario, row.held_set, row.split))
+        for item_ids in batches(metadata):
+            for row in connection.execute(
+                select(uses.c.item_id, uses.c.scenario, uses.c.held_set, uses.c.split).where(
+                    uses.c.owner == owner, uses.c.item_id.in_(item_ids), *own
+                )
+            ):
+                current[row.item_id].add((row.scenario, row.held_set, row.split))
         ended = [
             {"row_item_id": item_id, "row_scenario": scenario, "row_held_set": held_set, "row_split": split}
             for item_id, kept in wanted.items()
