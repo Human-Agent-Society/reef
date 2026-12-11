@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 from reef.core.tasks import HarborTask
 from reef.samples.generated_tasks.generator import FailedTask, RolledOutTask, check_rewards
-from reef.storage.data.tasks import TaskStore
+from reef.storage.data.tasks import TaskStore, TaskStoreReads
 
 ROLLOUT_KEY_PREFIX = "rollout/"
 DELIVERED_KEY_PREFIX = "delivered/"
@@ -88,7 +88,7 @@ class TaskRolloutResult:
         )
 
 
-def rollout_results(store: TaskStore) -> dict[str, TaskRolloutResult]:
+def rollout_results(store: TaskStoreReads) -> dict[str, TaskRolloutResult]:
     """Return ``rollout``: the saved rollout result of each train task, by task name."""
     return {
         key.removeprefix(ROLLOUT_KEY_PREFIX): TaskRolloutResult.from_document(document)
@@ -102,7 +102,7 @@ def save_rollout_result(store: TaskStore, result: TaskRolloutResult) -> None:
     store.write_document(key=f"{ROLLOUT_KEY_PREFIX}{result.task_name}", document=result.document())
 
 
-def delivered_generations(store: TaskStore) -> frozenset[int]:
+def delivered_generations(store: TaskStoreReads) -> frozenset[int]:
     """Return ``Δ``: the generations whose results reached the generator."""
     return frozenset(
         int(key.removeprefix(DELIVERED_KEY_PREFIX))

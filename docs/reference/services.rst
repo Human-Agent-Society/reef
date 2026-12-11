@@ -61,6 +61,7 @@ Owns the scenarios: it accepts records and reports, runs the trainers, commits n
 - **Stores:**
 
   - scenario storage: records, commits and settings
+  - task stores: writes a generated-task trainer's results; its recipe code reads them through the data service when the deployment sets data.url
   - data store: samples and training job data
   - artifact repository: commits and activation
   - coordination store: served models, the control lease and the work queues

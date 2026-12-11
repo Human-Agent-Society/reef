@@ -30,6 +30,7 @@ from reef.harness.runs.model_binding import ModelBinding
 from reef.inference.interfaces import InferenceRuntime
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
+from reef.storage.data.task_reads import DataServiceReads
 from reef.train.component import (
     ScenarioRoot,
     TrainingArtifactLayout,
@@ -86,6 +87,8 @@ class LiveObjects:
     - ``sample_queue`` is the work queue to which the trainers send the record sets whose samples the samples
       service makes (``reef.samples.service.QueuedSampleSets``), or ``None`` when the trainers make all samples
       in this process. Only the value that the dispatcher gives its scenarios has it.
+    - ``data_service`` is where recipe code reads a scenario's stores, the data service
+      (``reef.storage.data.task_reads.DataServiceReads``), or ``None`` to read them in this process.
     - ``samples_in_process`` is whether this process also runs the samples service. Its trainers then make the
       samples of a class that calls no model themselves, and send only the sets of a class that calls one
       (``reef.samples.Samples.model_call_concurrency``).
@@ -111,6 +114,7 @@ class LiveObjects:
     harness_models: HarnessModels | None = None
     sample_queue: WorkQueue | None = None
     samples_in_process: bool = False
+    data_service: DataServiceReads | None = None
 
     def __post_init__(self) -> None:
         if self.runtime is not None and not isinstance(self.runtime, InferenceRuntime):

@@ -35,7 +35,7 @@ from reef.samples.service import ProducedSamples, Selection
 from reef.samples.service.records import TrainerRecords
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.job_data import JobDataRef
-from reef.storage.data.tasks import TaskStorage
+from reef.storage.data.tasks import TaskReads, TaskStorage
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import used_record, used_records
 from reef.storage.scenario.records import RecordStore
@@ -160,6 +160,7 @@ class Trainer:
         experiment_logger: ExperimentLogger | None = None,
         training_mode: str = "auto",
         task_storage: TaskStorage | None = None,
+        task_reads: TaskReads | None = None,
         samples: TrainerSamples | None = None,
         job_parameters: Mapping[SampleKind, Mapping[str, Any]] | None = None,
     ) -> Trainer:
@@ -171,6 +172,8 @@ class Trainer:
         ``job_samples``: the stage config's value, or the stage's own default,
         and the stage checks its own size rules. A trainer that trains with no
         ``job_samples`` is a ``PluginConfigError``.
+        ``task_reads`` opens the reads of the task stores that the stages read, such as the data service's
+        (``reef.storage.data.task_reads.ServiceTaskReads``); None reads them through ``task_storage``.
         ``job_parameters`` is the parameters of each job of ``job_loop``, by
         the kind of its samples (``PipelineContext.job_parameters``); the
         pipeline's stage gives them with each job's data. ``None`` gives
@@ -194,6 +197,7 @@ class Trainer:
                 experiment_logger=(experiment_logger if experiment_logger is not None else NullExperimentLogger()),
                 training_mode=training_mode,
                 task_storage=task_storage,
+                task_reads=task_reads,
                 samples=samples,
                 # None gives every kind empty parameters: the training component's own defaults.
                 job_parameters={kind: {} for kind in SAMPLE_KINDS} if job_parameters is None else job_parameters,

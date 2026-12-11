@@ -6,18 +6,22 @@ import asyncio
 import io
 import json
 import tarfile
+from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
 from tests.support.task_service_stubs import task_for
-from tests.support.trajectory_uploads import TOKEN, UploadRecipe, dispatcher_for, upload_trajectories
+from tests.support.trajectory_uploads import TOKEN, UploadComponent, UploadRecipe, dispatcher_for, upload_trajectories
 
 from reef.api.app import create_app
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
 from reef.core.tasks import write_harbor_task
-from reef.storage.data.tasks import GenerationState
+from reef.storage.data.task_reads import DataServiceReads, ServiceTaskReads
+from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreReads
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -474,5 +478,66 @@ def test_a_task_store_reads_its_generations_tasks_and_documents_without_loading_
         assert (empty["generations"], empty["tasks"]) == ([], [])
         assert (await client.get(base, headers=AUTH)).status == 400
         assert (await client.get("/reef/scenarios/nowhere/task-store", headers=AUTH, params=name)).status == 404
+
+    served(dispatcher, check)
+
+
+def test_the_data_service_client_reads_a_task_store_as_the_store_does(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def check(client: TestClient) -> None:
+        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
+        session = dispatcher.storage.open("math")
+        store = session.tasks.open("generated-tasks")
+        store.begin_generation(generation=0, source_record_ids=("r1",))
+        store.write_candidates(
+            generation=0, directories=(write_harbor_task(task_for("task-a", "r1", 9000), tmp_path / "candidates"),)
+        )
+        store.publish_task(generation=0, index=0, split="train")
+        store.complete_generation(generation=0)
+        store.write_document(key="rollout/task-a", document="{}")
+        store.write_state_document(key="generator/cursor", document="7")
+        url = str(client.make_url("")).rstrip("/")
+        reads = ServiceTaskReads(url, TOKEN, "math").open("generated-tasks")
+
+        def read_all(source: TaskStoreReads) -> tuple:
+            return (
+                source.generations(),
+                source.generation(0),
+                source.generation(1),
+                source.tasks(split="train"),
+                source.tasks(split="eval"),
+                dict(source.documents()),
+                source.state_document("generator/cursor"),
+                source.state_document("missing"),
+                source.state_document_keys(prefix="generator/"),
+            )
+
+        # The client blocks, so it runs off the server's event loop.
+        assert await asyncio.to_thread(read_all, reads) == read_all(store)
+        session.close()
+        refused = ServiceTaskReads(url, "wrong-token", "math").open("generated-tasks")
+        with pytest.raises(TaskStoreError, match="401"):
+            await asyncio.to_thread(refused.generations)
+
+    served(dispatcher, check)
+
+
+def test_a_deployment_that_names_the_data_service_gives_the_stages_its_reads(tmp_path: Path) -> None:
+    runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
+    recipe = UploadRecipe()
+    live = replace(
+        live_objects(UploadComponent(recipe.batches, recipe.start), runtime),
+        data_service=DataServiceReads(url="http://data.internal:8000/", token="data-token"),
+    )
+    dispatcher = dispatcher_for(tmp_path, recipe, live=live)
+
+    async def check(client: TestClient) -> None:
+        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
+        with dispatcher.locked_scenario("math") as scenario:
+            reads = scenario.trainer.pipeline.context.task_reads
+        assert isinstance(reads, ServiceTaskReads)
+        opened = reads.open("generated-tasks")
+        assert (opened.url, opened.token, opened.scenario) == ("http://data.internal:8000", "data-token", "math")
 
     served(dispatcher, check)

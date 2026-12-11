@@ -212,7 +212,7 @@ def rounds(
         jobs=job_data_stage(batch_settings, context),
     )
     built.use_generations(worker)
-    worker.runner = built.stage.generation_runner
+    worker.runner = built.task_runner()
     return built, service
 
 

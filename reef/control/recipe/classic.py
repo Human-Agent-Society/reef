@@ -44,9 +44,11 @@ from reef.control.recipe.interface import (
     SampleSet,
     SamplesMade,
     SampleSummary,
+    SaveTaskResults,
     ServedChanged,
     SkipRecords,
     StartJob,
+    StorePublishedTasks,
     TimePassed,
     TrainingRequested,
 )
@@ -101,7 +103,8 @@ class ClassicRecipe(RecipeAlgorithm):
       set ``MakeNamedSample``, and the records that it ended ``SkipRecords``. The sets whose samples the stage asks
       the samples service for (``SampleRequests.take_sent``) become ``RequestSamples``, and the generation and
       delivery jobs of a generated-task stage (``GeneratedTaskStage.take_generation_jobs``) ``GenerateTasks``, whose
-      end (``CallFinished``) goes back to the stage (``generations_ended``);
+      end (``CallFinished``) goes back to the stage (``generations_ended``). Before them, the stage's results become
+      ``SaveTaskResults`` and the published tasks whose samples it asks for ``StorePublishedTasks``;
     - new served artifacts make the recipe judge its untrained samples against ``max_artifact_lag``
       (``lags_behind``): ``MarkStale``;
     - a free job slot, in ``auto`` mode, gives ``StartJob`` of the next automatic job (``automatic_entries``) when it
@@ -186,6 +189,13 @@ class ClassicRecipe(RecipeAlgorithm):
         if sent:
             decisions.append(RequestSamples(tuple(set_to_make(record_set) for record_set in sent)))
         if isinstance(self.stage, GeneratedTaskStage):
+            # The results go first: a delivery job after them reads them from the task store.
+            results = self.stage.take_task_results()
+            if results:
+                decisions.append(SaveTaskResults(results))
+            published = self.stage.take_published_tasks()
+            if published:
+                decisions.append(StorePublishedTasks(published))
             decisions.extend(GenerateTasks(job.receipt, job_to_json(job)) for job in self.stage.take_generation_jobs())
         if isinstance(event, TrainingRequested):
             decisions.append(self.request_job(event.request, control))

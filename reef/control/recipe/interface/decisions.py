@@ -15,7 +15,9 @@ from typing import Any, ClassVar
 from reef.control.recipe.interface.plan import JobPlan
 from reef.core.job_data import Sample, sample_from_dict, sample_to_dict
 from reef.core.values import JsonValue
+from reef.samples.generated_tasks.results import TaskRolloutResult
 from reef.samples.service.making import SetToMake
+from reef.storage.data.tasks import StoredTask
 
 
 def check_ids(ids: tuple[str, ...], name: str) -> None:
@@ -259,6 +261,51 @@ class GenerateTasks(RecipeDecision):
 
 
 @dataclass(frozen=True)
+class SaveTaskResults(RecipeDecision):
+    """Save the first rollout result of each train task of ``results`` in the trainer's generated-task store.
+
+    Values: ``results`` is a non-empty tuple of ``TaskRolloutResult`` with distinct task names. Control saves each
+    one unless its task has a result, and saves a result whose write failed again before it runs the next generation
+    job. Purpose: a generated-task stage gives the results of a task job's end.
+    """
+
+    kind: ClassVar[str] = "save_task_results"
+    results: tuple[TaskRolloutResult, ...]
+
+    def __post_init__(self) -> None:
+        check_ids(tuple(result.task_name for result in self.results), "the task names of results")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"results": [result.document() for result in self.results]}
+
+
+@dataclass(frozen=True)
+class StorePublishedTasks(RecipeDecision):
+    """Store the sample of each published train task of ``tasks`` as the trainer's sample.
+
+    Values: ``tasks`` is a non-empty tuple of pairs ``(generation, task)``: a non-negative generation number and the
+    ``StoredTask`` that the generation published to ``train``, each task name once. Control reads each task's files
+    from the trainer's generated-task store and stores its sample under ``sample_name``, as ``MakeNamedSample`` does; a
+    task whose files cannot be read now is left out. Purpose: a generated-task stage names the published tasks whose
+    samples the pipeline does not hold, so the stage reads no task file.
+    """
+
+    kind: ClassVar[str] = "store_published_tasks"
+    tasks: tuple[tuple[int, StoredTask], ...]
+
+    def __post_init__(self) -> None:
+        check_ids(tuple(task.name for _, task in self.tasks), "the names of tasks")
+        for generation, task in self.tasks:
+            if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+                raise ValueError("a published task's generation is a non-negative int")
+            if task.split != "train":
+                raise ValueError(f"task {task.name!r} is not a train task")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"tasks": [{"generation": generation, "task": task.to_json()} for generation, task in self.tasks]}
+
+
+@dataclass(frozen=True)
 class PutState(RecipeDecision):
     """Store the JSON value ``value`` under the non-empty ``key`` of the recipe's own state; None deletes it."""
 
@@ -320,6 +367,12 @@ def decision_from_json(value: Mapping[str, Any]) -> RecipeDecision:
         return RequestSamples(tuple(SetToMake.from_json(entry) for entry in value["sets"]))
     if kind == GenerateTasks.kind:
         return GenerateTasks(value["call_id"], dict(value["request"]))
+    if kind == SaveTaskResults.kind:
+        return SaveTaskResults(tuple(TaskRolloutResult.from_document(result) for result in value["results"]))
+    if kind == StorePublishedTasks.kind:
+        return StorePublishedTasks(
+            tuple((entry["generation"], StoredTask.from_json(entry["task"])) for entry in value["tasks"])
+        )
     if kind == PutState.kind:
         return PutState(value["key"], value["value"])
     if kind == LogMetrics.kind:

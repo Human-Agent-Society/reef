@@ -68,6 +68,7 @@ from reef.samples.generated_tasks.generation import GenerationJob, complete_gene
 from reef.samples.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
 from reef.samples.generated_tasks.results import TaskRolloutResult, rollout_results
 from reef.samples.generated_tasks.samples import DEFAULT_GENERATION_DEADLINE_SECONDS
+from reef.samples.generated_tasks.training import TASK_STORE_NAME
 from reef.samples.generator import DuplicateTaskError, GeneratorError, WrittenTask
 from reef.samples.generator.harbor import ORACLE_TIMEOUT_S
 from reef.samples.generator.inputs import TaskGenerationRequest
@@ -870,14 +871,13 @@ def test_a_round_of_the_generated_task_recipe_runs_autoenvscaling_end_to_end(tmp
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    ).make_stage(context)
-    generated = asyncio.run(generation.generation_runner.run(GenerationJob(receipt="generation-00000", generation=0)))
+    ).generation_runner(context.scenario, context.task_storage.open(TASK_STORE_NAME))
+    generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
         # The end of the task job saves each task's training rewards, from the training component's rollout.
-        generation.generation_runner.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.5, 0.5)))
-    delivery_error = asyncio.run(generation.generation_runner.deliver_results())
+        generation.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.5, 0.5)))
+    delivery_error = asyncio.run(generation.deliver_results())
     results = list(rollout_results(generation.task_store).values())
-    generation.close()
     assert len(generated.tasks) == 2 and delivery_error == ""
     assert [result.rollout_rewards for result in results] == [(0.5, 0.5)] * 2
     assert service.rollout_requests == [], "the training component runs the training rollouts"
@@ -897,9 +897,8 @@ def test_an_outage_that_makes_no_task_leaves_the_round_incomplete_so_a_restart_g
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION, generation_attempts=2),
         task_generator=generator,
         generator_client=service,
-    ).make_stage(context)
-    outcome = asyncio.run(generation.generation_runner.run(GenerationJob(receipt="generation-00000", generation=0)))
-    generation.close()
+    ).generation_runner(context.scenario, context.task_storage.open(TASK_STORE_NAME))
+    outcome = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     assert not outcome.is_complete and "the sandbox did not start" in outcome.error
     assert [call["source"] for call in stand_in.calls] == ["session-1", "session-2"], "one session for each attempt"
     assert generation.task_store is not None and complete_generation_count(generation.task_store) == 0
@@ -926,12 +925,11 @@ def test_a_task_whose_calibration_rollouts_cannot_run_leaves_the_generation_comp
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    ).make_stage(context)
-    generated = asyncio.run(generation.generation_runner.run(GenerationJob(receipt="generation-00000", generation=0)))
+    ).generation_runner(context.scenario, context.task_storage.open(TASK_STORE_NAME))
+    generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
-        generation.generation_runner.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.5, 0.5)))
-    asyncio.run(generation.generation_runner.deliver_results())
-    generation.close()
+        generation.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.5, 0.5)))
+    asyncio.run(generation.deliver_results())
     assert generated.is_complete and [task.metadata["task"]["name"] for task in generated.tasks] == [NAMES[0]]
     assert service.requested_counts == [4, 4, 4]
     assert [proposal["stage"] for proposal in report(tmp_path)["proposals"]] == ["", "unchecked"]

@@ -753,6 +753,9 @@ class ScenarioFactory:
                     },
                     experiment_logger=experiment_logger,
                     task_storage=store.tasks,
+                    task_reads=(
+                        store.tasks if self.live.data_service is None else self.live.data_service.task_reads(name)
+                    ),
                     artifacts=ScenarioArtifactFiles(
                         name=name, store=store, repository=repository, components=components
                     ),
