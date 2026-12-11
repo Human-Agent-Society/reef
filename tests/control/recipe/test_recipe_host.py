@@ -4,14 +4,16 @@ fail. ``test_classic_recipe.py`` runs the built-in recipes through the host."""
 from __future__ import annotations
 
 import io
+import json
 import socket
 import struct
 import subprocess
 import sys
+from dataclasses import replace
 
 import pytest
 from tests.support.interface_control import MemoryControl
-from tests.support.recipe_host import PrintingSamples, ReadBackSamples
+from tests.support.recipe_host import EnvironSamples, PrintingSamples, ReadBackSamples
 
 from reef.config.settings import ServiceSettings
 from reef.control.recipe.host import (
@@ -25,6 +27,7 @@ from reef.control.recipe.host import (
     SubprocessHost,
     read_frame,
     recipe_host,
+    stages_json,
     write_frame,
 )
 from reef.control.recipe.interface import RecordArrived
@@ -107,6 +110,23 @@ def test_a_recipe_in_its_own_process_without_a_trainer_reader_keeps_each_body() 
     finally:
         channel.close()
     assert status == {"kept_ids": [], "bodies": [record.agent_record_id], "read_back": {}}
+
+
+def test_a_recipe_in_its_own_process_gets_no_variable_of_controls_environment() -> None:
+    secret = {"REEF_INTERNAL_TOKEN": "do-not-pass"}
+    settings = replace(stages(EnvironSamples), environ=secret)
+    assert "do-not-pass" not in json.dumps(stages_json(settings))
+    channel = SubprocessHost().start(settings, PipelineContext("s"))
+    try:
+        assert channel.status() == {"environ_names": []}
+    finally:
+        channel.close()
+    # In control's process the recipe keeps the deployment's environment, as before.
+    pipeline = TrainingPipeline.of(settings, PipelineContext("s"))
+    try:
+        assert pipeline.recipe.status() == {"environ_names": ["REEF_INTERNAL_TOKEN"]}
+    finally:
+        pipeline.recipe.close()
 
 
 def test_a_recipe_in_its_own_process_answers_and_gets_no_credential(monkeypatch) -> None:

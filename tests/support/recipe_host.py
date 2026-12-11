@@ -51,3 +51,23 @@ class ReadBackSamples(NoSamples):
 
     def make_stage(self, context: PipelineContext) -> SampleStage:
         return ReadBackStage(self, context)
+
+
+class EnvironSamples(NoSamples):
+    """``NoSamples`` whose stage status names the variables of the environment that the class was built with."""
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
+        built = super().from_config(config, context=context, environ=environ)
+        built.environ_names = sorted(environ)
+        return built
+
+    def make_stage(self, context: PipelineContext) -> SampleStage:
+        return EnvironStage(self)
+
+
+class EnvironStage(NoStage):
+    """The stage of ``EnvironSamples``."""
+
+    def status(self) -> Mapping[str, Any]:
+        return {"environ_names": self.samples.environ_names}

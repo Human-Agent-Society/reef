@@ -149,7 +149,9 @@ def raised(error: Mapping[str, Any]) -> Exception:
 
 
 def stages_json(stages: PipelineSettings) -> dict[str, Any]:
-    """``stages`` as JSON: each class reference with its config, the staleness bound, and the environment."""
+    """``stages`` as JSON: each class reference with its config, and the staleness bound. The environment stays in
+    control: it holds the deployment's credentials, and control expanded the config's references to it when it
+    loaded the recipe (``reef.control.recipe.loading``)."""
 
     def reference(stage: Any) -> dict[str, Any]:
         plugin_class = stage.plugin_class
@@ -159,16 +161,14 @@ def stages_json(stages: PipelineSettings) -> dict[str, Any]:
         "samples": reference(stages.samples),
         "jobs": reference(stages.jobs),
         "max_artifact_lag": stages.max_artifact_lag,
-        "environ": dict(stages.environ),
     }
 
 
 def stages_from_json(value: Mapping[str, Any]) -> PipelineSettings:
-    """The stages that ``stages_json`` wrote."""
+    """The stages that ``stages_json`` wrote, with an empty environment."""
     return PipelineSettings(
         samples=Samples.reference(value["samples"], setting="pipeline.samples"),
         jobs=Jobs.reference(value["jobs"], setting="pipeline.jobs"),
-        environ=dict(value["environ"]),
         max_artifact_lag=value["max_artifact_lag"],
     )
 
