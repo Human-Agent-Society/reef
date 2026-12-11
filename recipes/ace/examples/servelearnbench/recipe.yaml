@@ -1,5 +1,5 @@
-# The ACE recipe of the ServeLearnBench bridge. run.py mounts it on the serving
-# scenario and on the test scenario when it creates them.
+# The recipe file of the ServeLearnBench bridge, which runs the `ace` method. run.py
+# mounts it on the serving scenario and on the test scenario when it creates them.
 model: ${REEF_MODEL:?}
 
 recipe:

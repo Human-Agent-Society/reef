@@ -16,6 +16,8 @@ from recipes.ace.examples.servelearnbench import campaign
 
 
 def test_model_probe_starts_with_the_installed_reef_interfaces() -> None:
+    # The probe imports the optional benchmark package; without it there is nothing to start.
+    pytest.importorskip("servelearnbench")
     subprocess.run(
         [sys.executable, "-m", "recipes.ace.examples.servelearnbench.check_model", "--help"],
         check=True,
