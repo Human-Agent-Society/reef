@@ -167,3 +167,32 @@ def test_a_pipeline_trains_the_same_jobs_with_its_recipe_in_another_process(monk
         in_process.close()
         remote.close()
     assert not remote.recipe.alive()
+
+
+class AskingControl(MemoryControl):
+    """A control whose answer of ``untrained_samples`` first asks the recipe ``trains_upload``, as the training
+    pipeline's answer does for an upload that it reads."""
+
+    def untrained_samples(self, limit: int, after: str | None = None) -> tuple:
+        for sample_id, entry in self.entries.items():
+            if entry.origin == "upload":
+                assert self.recipe.trains_upload(sample_id, entry.sample)
+        return super().untrained_samples(limit, after)
+
+
+def test_control_asks_the_recipe_again_while_it_answers_the_recipes_query() -> None:
+    from tests.support.interface_control import StoredEntry
+    from tests.support.recipe_files import sft_recipe
+    from tests.support.trajectories import recorded_trajectory
+
+    recipe = sft_recipe({"pipeline": {"jobs": {"config": {"job_samples": 1}}}})
+    channel = SubprocessHost(timeout_seconds=10).start(recipe.stages(), PipelineContext("s"))
+    try:
+        control = AskingControl(channel, scenario="s")
+        upload = recorded_trajectory("call-1", {"messages": [{"role": "user", "content": "Hi"}]}, 1.0)
+        control.entries["upload-1"] = StoredEntry(upload, None, origin="upload")
+        # The free slot makes the recipe read the untrained samples; the answer asks the recipe in the same thread.
+        assert control.offer_job(1)
+        assert len(control.jobs) == 1
+    finally:
+        channel.close()
