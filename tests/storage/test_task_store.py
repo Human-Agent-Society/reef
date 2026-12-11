@@ -506,3 +506,19 @@ def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_roo
 def test_the_deployment_rejects_an_invalid_task_file_backend(backend):
     with pytest.raises(ValueError, match="task_file_backend"):
         ServiceSettings(task_file_backend=backend)
+
+
+def test_the_values_of_a_store_read_back_from_their_json() -> None:
+    candidates = (
+        TaskCandidate("task-a", "a" * 64, "train"),
+        TaskCandidate("task-b", "b" * 64, error="the checks failed"),
+        TaskCandidate("task-c", "c" * 64),
+    )
+    for state in (
+        GenerationState(0, ("r1", "r2"), candidates),
+        GenerationState(1, ()),
+        GenerationState(2, ("r3",), candidates[:2], is_complete=True),
+    ):
+        assert GenerationState.from_json(state.to_json()) == state
+    task = StoredTask("task-a", "eval", "a" * 64)
+    assert StoredTask.from_json(task.to_json()) == task

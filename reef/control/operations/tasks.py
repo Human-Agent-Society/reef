@@ -9,12 +9,15 @@ here. ``reef.api.routes.tasks`` adapts the listing to HTTP.
 from __future__ import annotations
 
 import tarfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from reef.control.dispatcher import Dispatcher
+from reef.core.errors import ScenarioNotFoundError
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
-from reef.storage.data.tasks import task_limit_errors
+from reef.storage.data.tasks import TaskStoreReads, task_limit_errors
 
 #: The most tasks in one upload.
 MAX_TASKS_PER_UPLOAD = 1000
@@ -96,3 +99,47 @@ def list_imported_tasks(dispatcher: Dispatcher, scenario: str) -> dict[str, Any]
             for task in dispatcher.listed_imported_tasks(scenario)
         ],
     }
+
+
+@contextmanager
+def opened_task_store(dispatcher: Dispatcher, scenario: str, name: str) -> Iterator[TaskStoreReads]:
+    """The task store ``name`` of ``scenario``, read from a session of the scenario's storage that closes when the
+    block ends; the scenario is not loaded. Raise ``ScenarioNotFoundError`` for an unknown scenario, and
+    ``ValueError`` for an empty ``name``."""
+    if not name:
+        raise ValueError("name the task store, such as generated-tasks")
+    if not dispatcher.has_scenario(scenario):
+        raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+    session = dispatcher.storage.open(scenario)
+    try:
+        yield session.tasks.open(name)
+    finally:
+        session.close()
+
+
+def read_task_store(dispatcher: Dispatcher, scenario: str, name: str) -> dict[str, Any]:
+    """The generations and published tasks of the task store ``name`` of ``scenario``: ``{scenario, store,
+    generations, tasks}``. A generation is ``GenerationState.to_json``, in generation order; a task is
+    ``StoredTask.to_json``, in publication order. A store that holds nothing yet is empty."""
+    with opened_task_store(dispatcher, scenario, name) as store:
+        return {
+            "scenario": scenario,
+            "store": name,
+            "generations": [state.to_json() for state in store.generations()],
+            "tasks": [task.to_json() for task in store.tasks()],
+        }
+
+
+def read_task_store_documents(
+    dispatcher: Dispatcher, scenario: str, name: str, *, state: bool, prefix: str = ""
+) -> dict[str, Any]:
+    """The documents of the task store ``name`` of ``scenario`` whose keys start with ``prefix``, in increasing key
+    order: ``{scenario, store, documents}``, ``documents`` mapping each key to its text. ``state`` reads the state
+    documents (``S``) instead of the documents (``D``)."""
+    with opened_task_store(dispatcher, scenario, name) as store:
+        if state:
+            found = {key: store.state_document(key) for key in store.state_document_keys(prefix=prefix)}
+        else:
+            found = {key: document for key, document in store.documents().items() if key.startswith(prefix)}
+        documents = {key: found[key] for key in sorted(found) if found[key] is not None}
+        return {"scenario": scenario, "store": name, "documents": documents}
