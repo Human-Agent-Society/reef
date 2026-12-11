@@ -2,9 +2,9 @@
 
 A recipe file makes SFT, the generated-task method or a distillation algorithm from ``WeightTrainingRecipe``: it
 names the report type, the samples and jobs classes, and the job parameters. ``SFT_MOUNT``,
-``GENERATED_TASKS_MOUNT``, ``SDFT_MOUNT``, ``OPD_MOUNT`` and ``SDPO_MOUNT`` are the recipe objects that a scenario
-mounts (``ScenarioSettings.recipe``); ``sft_recipe``, ``generated_task_recipe`` and ``mounted_recipe`` load the same
-recipes from a flat config, with the test's keys merged over the file's.
+``GENERATED_TASKS_MOUNT``, ``SDFT_MOUNT``, ``OPD_MOUNT``, ``OPSD_MOUNT`` and ``SDPO_MOUNT`` are the recipe objects
+that a scenario mounts (``ScenarioSettings.recipe``); ``sft_recipe``, ``generated_task_recipe`` and
+``mounted_recipe`` load the same recipes from a flat config, with the test's keys merged over the file's.
 """
 
 from __future__ import annotations
@@ -51,6 +51,15 @@ OPD_MOUNT: Mapping[str, Any] = {
     "report": "reef.core.reports:TeacherContextReport",
     "config": {"job_parameters": {"objective": "opd"}},
     "pipeline": {"samples": {"module": "reef.samples.distill:StudentSequenceSamples"}},
+}
+
+#: The recipe file of the built-in ``opsd`` algorithm: a failed attempt's teacher reads the report's hint, and a
+#: solved attempt's teacher reads the student's own sequence.
+OPSD_MOUNT: Mapping[str, Any] = {
+    "implementation": WEIGHT_TRAINING_RECIPE,
+    "report": "reef.core.reports:TeacherContextReport",
+    "config": {"job_parameters": {"objective": "opsd"}},
+    "pipeline": {"samples": {"module": "reef.samples.distill:HintSamples"}},
 }
 
 #: The recipe file of the built-in ``sdpo`` algorithm: a sampling grid, with a correct sibling's reply as each

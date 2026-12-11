@@ -77,6 +77,7 @@ Each algorithm is a built-in of its backend. A recipe file names it by the name 
 | `sdft` | Slime | Offline tasks with a known answer | Weights: the model with a demonstration in its prompt teaches the model without it | [SDFT](sdft/README.md): a skill stream |
 | `sdpo` | Slime | Offline tasks with a known answer | Weights: the correct attempts at a question teach the other attempts | [SDPO](sdpo/README.md): SciKnowEval Chemistry |
 | `opd` | Slime | Offline tasks with a known answer | Weights: a frozen teacher model scores each token of the student's own response | [OPD](opd/README.md): mathematical reasoning |
+| `opsd` | Slime | Offline tasks with a known answer | Weights: the model with a hint in its prompt teaches its failed attempts, and the weights of the start hold its solved attempts | [OPSD](opsd/README.md): no measured results yet |
 | `tttd` | Slime, Tinker | Open-ended discovery | Weights (LoRA): an adaptive-entropic advantage in each group, with a KL penalty to the base model | The [TTT-Discover](tttd/README.md) and [CORAL TTT](beta/coral/README.md) recipes name it |
 | `openclawrl` | Slime | Online learning from usage | Weights: the judge's reward, and distillation toward a frozen teacher that reads a hint | The [OpenClaw-RL](openclawrl/README.md) recipe names it |
 | `slime_dataset` | Slime | Generated tasks | Weights: Slime's own rollouts and loss on a prompt dataset | The [Continual environments](beta/continual_envs/README.md) and [AutoEnvScaling](beta/autoenvscaling/README.md) recipes name it |

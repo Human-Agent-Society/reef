@@ -98,6 +98,11 @@ Algorithms
      - Weights
      - Prompts, and a frozen teacher model
      - `OPD <../../recipes/opd/README.md>`__
+   * - ``opsd``
+     - Slime
+     - Weights
+     - Scored attempts, and a hint for each task
+     - `OPSD <../../recipes/opsd/README.md>`__
    * - ``tttd``
      - Slime, Tinker
      - Weights (LoRA)

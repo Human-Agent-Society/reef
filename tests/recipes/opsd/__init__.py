@@ -1,0 +1,1 @@
+"""Recipes opsd test suite."""

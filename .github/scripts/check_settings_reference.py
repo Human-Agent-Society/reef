@@ -41,7 +41,7 @@ from reef.inference.tinker import TinkerInferenceSettings
 from reef.observability.tracing import TracingSettings
 from reef.observability.wandb import WandbSettings
 from reef.routing.managed.settings import RoutingDeploymentSettings
-from reef.samples.distill import DemonstrationSettings, DistillSamplesSettings
+from reef.samples.distill import DemonstrationSettings, DistillSamplesSettings, HintSettings
 from reef.samples.generated_tasks.samples import GeneratedTaskSettings
 from reef.samples.grid import GridSettings
 from reef.samples.sft import SFTSettings
@@ -276,6 +276,12 @@ RECIPE_FILE_SECTIONS = (
                 "recipe.samples",
                 DemonstrationSettings,
                 "The samples class ``DemonstrationSamples``, with the keys of ``DistillSamples``.",
+                own_fields_only=True,
+            ),
+            Table(
+                "recipe.samples",
+                HintSettings,
+                "The samples class ``HintSamples``, with the keys of ``DistillSamples``.",
                 own_fields_only=True,
             ),
             Table("recipe.samples", GridSettings, "The samples class ``GridSamples``."),

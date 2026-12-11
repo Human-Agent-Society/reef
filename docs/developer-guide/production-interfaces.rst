@@ -642,8 +642,8 @@ fields of the dataclass that the factory's ``config_type`` returns, with a hyphe
   has no measured results.
 - An algorithm with its own loss needs one class for each backend
   (`Recipe classes <../user-guide/recipes/recipe-classes.rst#algorithm>`__). The built-in ``sft`` and ``tttd``
-  algorithms have a class for Slime and a class for Tinker. ``slime_dataset``, ``sao``, ``sdft``, ``opd``, ``sdpo``
-  and ``openclawrl`` have a class for Slime only.
+  algorithms have a class for Slime and a class for Tinker. ``slime_dataset``, ``sao``, ``sdft``, ``opd``,
+  ``opsd``, ``sdpo`` and ``openclawrl`` have a class for Slime only.
 
 Activation rule
 ---------------

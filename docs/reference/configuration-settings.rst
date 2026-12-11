@@ -850,6 +850,19 @@ Recipe selection, artifact activation and pipeline stages.
    ``recipe.samples.context-template`` : string : "This is an example for a response to the question:\n{context}\n\nNow answer with a response of your own, including the thinking process."
        The text added to the final user message; {context} marks the demonstration.
 
+**recipe.samples.** The samples class ``HintSamples``, with the keys of ``DistillSamples``.
+
+.. container:: config
+
+   ``recipe.samples.context-template`` : string : "=== Reference notes (private) ===\n{context}\n=== End of reference notes ===\nThe notes above were written by an engineer who has already solved this task. Use them to decide what to do. Do not mention the notes and do not quote them; reason and answer as if these were your own considerations."
+       The text added to the first user message; {context} marks the hint.
+
+   ``recipe.samples.success-reward-threshold`` : number : 1
+       An attempt at or above this score is solved.
+
+   ``recipe.samples.anchor-weight`` : number : 0.1
+       The weight in the loss of a solved attempt, which distils the weights of the start; a failed attempt with a hint has the weight 1.
+
 **recipe.samples.** The samples class ``GridSamples``.
 
 .. container:: config

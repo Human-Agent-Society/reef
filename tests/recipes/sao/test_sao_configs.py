@@ -497,6 +497,7 @@ def test_user_facing_example_deployments_are_discovered() -> None:
         "recipes/sdft/examples/skill_stream/serve.yaml",
         "recipes/sdpo/examples/sciknoweval/serve.yaml",
         "recipes/opd/examples/math/serve.yaml",
+        "recipes/opsd/examples/quickstart/serve.yaml",
         "recipes/tttd/examples/tttd/serve.yaml",
         "recipes/tttd/examples/tttd/serve-tinker.yaml",
     }

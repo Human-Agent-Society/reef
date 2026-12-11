@@ -1,0 +1,46 @@
+# OPSD on two GPUs: Qwen2.5-1.5B-Instruct, one GPU trains and one GPU serves. See client.py beside this file.
+# Start it, then mount the recipe file beside it on the client's scenario:
+#   reef serve -c recipes/opsd/examples/quickstart/serve.yaml
+#   reef scenario mount opsd-quickstart recipes/opsd/examples/quickstart/recipe.yaml
+reef:
+  host: 127.0.0.1
+  port: 8900
+  token: ${REEF_TOKEN}
+  run-dir: work/stack
+  ready-timeout: 3600
+inference:
+  num-gpus: 1
+  tensor-parallel-size: 1
+  options:
+    router-port: 30000
+
+# Slime: where it saves, the batch, the model's architecture, the optimizer.
+training:
+  backend: slime
+  config:
+    checkpoint_dir: work/checkpoints
+  options:
+    megatron-to-hf-mode: bridge
+    load: ${training.config.checkpoint_dir}/megatron
+    save: ${training.config.checkpoint_dir}/megatron
+    save-interval: 1
+    save-hf: ${training.config.checkpoint_dir}/hf/{rollout_id}
+    micro-batch-size: 1
+    actor-num-nodes: 1
+    actor-num-gpus-per-node: 1
+    num-gpus-per-node: 2
+    tensor-model-parallel-size: 1
+    pipeline-model-parallel-size: 1
+    seq-length: 2048
+    # Qwen2.5 architecture flags beyond the sizes that Reef reads from the model's config.
+    padded-vocab-size: 151936
+    position-embedding-type: rope
+    swiglu: true
+    disable-bias-linear: true
+    add-qkv-bias: true
+    normalization: RMSNorm
+storage:
+  artifact-repository: work/artifacts.git
+  artifact-work-dir: work/artifact-work
+  artifact-cache-dir: work/artifact-cache
+  agent-record-dir: work/agent-record

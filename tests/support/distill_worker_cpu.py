@@ -115,8 +115,11 @@ def two_step_teacher_passes(
     hook: Callable[[Any, dict[str, Any]], None],
     algorithm: DistillAlgorithm,
     settings: DistillAlgorithmSettings,
+    batches: tuple[dict[str, Any], dict[str, Any]] | None = None,
 ) -> SimpleNamespace:
     """Two optimizer steps of a fresh worker: the hook, one training step, and the hook again.
+
+    ``batches`` holds the samples of the two steps, which the hook changes; None gives ``step_batch`` for each.
 
     The plain forward pass scales its logits by the model's weight, so the kept values show which weights a pass
     ran on. The result holds the two batches after their hook (``first``, ``second``), the model's weights after
@@ -175,7 +178,7 @@ def two_step_teacher_passes(
     )
     algorithm.apply_driver_options(actor.args, settings)
 
-    first, second = step_batch(), step_batch()
+    first, second = (step_batch(), step_batch()) if batches is None else batches
     hook(actor, first)
     actor.train_step(1.0)
     hook(actor, second)
