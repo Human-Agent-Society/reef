@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from threading import Event, Lock, Thread
 from typing import Literal
 
+from reef.control.recipe.host import RecipeHostError
 from reef.control.scenario.registry import InstanceState, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.training_errors import TrainingErrors, error_text, local_error_source
@@ -240,7 +241,10 @@ class LocalTrainingWorkers:
             try:
                 result = current.next_commit(component, automatic_jobs=self.automatic_jobs)
             except Exception as exc:
-                self.fail_request(current, exc, component)
+                # A recipe process that failed is no result of the request: the reload starts the recipe again, and
+                # the request trains on the rebuilt instance.
+                if not isinstance(exc, RecipeHostError):
+                    self.fail_request(current, exc, component)
                 self.reload_after_local_failure(current)
                 raise
             if result is None:

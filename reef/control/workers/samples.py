@@ -8,6 +8,7 @@ from the sample store.
 
 from __future__ import annotations
 
+from reef.control.recipe.host import RecipeHostError
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.execution.workers import ItemFailedError
@@ -67,7 +68,15 @@ class LocalSampleProducers(SampleProducers):
         produced = ProducedSamples(changed=False, background=False)
         for component_trainer in current.trainers:
             if component_trainer.component == component and component_trainer.trainer.trains:
-                produced = current.produce_samples(component, UndeletedSelection(selection, self.registry, scenario))
+                try:
+                    produced = current.produce_samples(
+                        component, UndeletedSelection(selection, self.registry, scenario)
+                    )
+                except RecipeHostError:
+                    # The recipe's process failed: the rebuilt instance starts the recipe again and replays the
+                    # records, and the selection, which fails as retryable, runs again on it.
+                    self.local_workers.reload_after_local_failure(current)
+                    raise
         # Only new input gives the trainer's worker something to build; a selection that brought none leaves it.
         if produced.changed:
             self.local_workers.wake(current)

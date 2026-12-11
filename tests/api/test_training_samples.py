@@ -323,3 +323,45 @@ def test_sample_processing_counts_the_records_after_the_last_one_that_each_train
         assert list_processing(dispatcher, "s")["records_waiting"] == expected
     finally:
         dispatcher.close()
+
+
+def test_a_scenario_whose_recipe_process_dies_starts_it_again_and_trains_on(tmp_path):
+    from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
+    from tests.support.trajectory_uploads import UploadComponent
+
+    from reef.control.recipe.host import RecipeChannel, SubprocessHost
+
+    recipe = UploadRecipe()
+    runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
+    live = replace(live_objects(UploadComponent(recipe.batches, recipe.start), runtime), recipe_host=SubprocessHost())
+    dispatcher = dispatcher_for(tmp_path, recipe, live=live)
+
+    def recipe_process() -> RecipeChannel:
+        channel = dispatcher.get_or_create_scenario("s").trainer.pipeline.recipe
+        assert isinstance(channel, RecipeChannel)
+        return channel
+
+    async def jobs_reach(count: int) -> None:
+        async with asyncio.timeout(30):
+            while len(recipe.batches) < count:
+                await asyncio.sleep(0.05)
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
+            assert (await upload_trajectories(client, HEADERS, "t1", "t2")).status == 201
+            await jobs_reach(1)
+            first = recipe_process()
+            first.kill()
+            # The next use of the recipe fails, the scenario is rebuilt, and its new recipe process replays the
+            # records and trains the next uploads.
+            assert (await upload_trajectories(client, HEADERS, "t3", "t4")).status == 201
+            await jobs_reach(2)
+            second = recipe_process()
+            assert second is not first and second.alive()
+            assert [sample.trajectory["session_id"] for sample in recipe.batches[1].samples] == ["t3", "t4"]
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()

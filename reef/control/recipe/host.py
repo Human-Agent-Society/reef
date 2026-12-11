@@ -16,7 +16,9 @@ While it handles a request, the recipe can send ``{"query": <method of ControlQu
 gets ``{"answer": value}``, or ``{"error": {"type", "message"}}``. With a ``data_url``, the recipe reads its scenario's
 task stores and samples through that data service, and asks control for each credential: the query
 ``data_credential`` with ``scenario``, which control answers in any request. A request ends with ``{"result": {...}}``, or with
-``{"failure": {"type", "message"}}`` when the recipe raised. Control re-raises a ``KeyError``, ``TypeError`` or
+``{"failure": {"type", "message"}}`` when the recipe raised. While control answers a query, it can send the recipe
+another request in the same thread (the answer of ``untrained_samples`` asks ``trains_upload``): the recipe answers
+it, then waits for its answer again (``RecipeServer``). Control re-raises a ``KeyError``, ``TypeError`` or
 ``ValueError`` as that type, and any other failure as ``RecipeFailedError``.
 
 **Hosts.** ``SubprocessHost`` starts the recipe as a child process (``python -m reef.control.recipe.host``) with
@@ -32,6 +34,7 @@ import select
 import struct
 import subprocess
 import sys
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import replace
@@ -232,9 +235,19 @@ class RecipeChannel(RecipeAlgorithm):
         self.process = process
         self.timeout_seconds = timeout_seconds
         self.credentials = credentials
+        #: One request at a time: control's threads (the record selection, the training cycle, a status read) share
+        #: the channel, and the frames of two requests must not interleave. It is re-entrant: while the recipe
+        #: handles a request, the answer of its query can ask the recipe again in the same thread, as a recipe in this
+        #: process allows (``RecipeServer``).
+        self.lock = threading.RLock()
 
     def call(self, request: Mapping[str, Any], control: ControlQueries | None = None) -> dict[str, Any]:
-        """Send ``request`` and return its result, answering the recipe's queries from ``control``."""
+        """Send ``request`` and return its result, answering the recipe's queries from ``control``. Requests of
+        several threads go one at a time."""
+        with self.lock:
+            return self.exchange(request, control)
+
+    def exchange(self, request: Mapping[str, Any], control: ControlQueries | None) -> dict[str, Any]:
         stdin, stdout = self.process.stdin, self.process.stdout
         if stdin is None or stdout is None:
             raise RecipeHostError("the recipe process has no pipes")
@@ -399,17 +412,25 @@ class SubprocessHost(RecipeHost):
 
 
 class RemoteControl(ControlQueries):
-    """The recipe's side of ``ControlQueries``: each read is one query frame to control."""
+    """The recipe's side of ``ControlQueries``: each read is one query frame to control.
 
-    def __init__(self, stdin: IO[bytes], stdout: IO[bytes]) -> None:
-        self.stdin, self.stdout = stdin, stdout
+    While it waits for the answer, control can ask the recipe again in the same thread (the answer of
+    ``untrained_samples`` asks ``trains_upload``): ``server`` answers such a request, then the wait goes on.
+    """
+
+    def __init__(self, server: RecipeServer) -> None:
+        self.server = server
 
     def query(self, name: str, **arguments: Any) -> Any:
-        write_frame(self.stdout, {"query": name, "arguments": arguments})
-        frame = read_frame(self.stdin)
-        if "error" in frame:
-            raise raised(frame["error"])
-        return frame["answer"]
+        write_frame(self.server.stdout, {"query": name, "arguments": arguments})
+        while True:
+            frame = read_frame(self.server.stdin)
+            if "request" in frame:
+                self.server.respond(frame)
+                continue
+            if "error" in frame:
+                raise raised(frame["error"])
+            return frame["answer"]
 
     def records(self, record_ids: tuple[str, ...]) -> tuple[AgentRecord, ...]:
         return tuple(AgentRecord.from_json(value) for value in self.query("records", record_ids=list(record_ids)))
@@ -469,35 +490,58 @@ def with_service_reads(context: PipelineContext, reads: DataServiceReads) -> Pip
     return replace(context, task_reads=task_reads, sample_listing=reads.sample_listing(context.scenario))
 
 
-def serve(stdin: IO[bytes], stdout: IO[bytes]) -> None:
-    """Serve one recipe on ``stdin`` and ``stdout`` until control sends ``close`` or the stream ends: build it from
-    the ``start`` frame, then answer each request (module docstring)."""
-    start = read_frame(stdin)["start"]
-    control = RemoteControl(stdin, stdout)
-    try:
-        context = context_from_json(start["context"])
-        if start.get("data_url") is not None:
-            context = with_service_reads(context, DataServiceReads(start["data_url"], ChannelCredentials(control)))
-        recipe: RecipeAlgorithm = ClassicRecipe.from_stages(stages_from_json(start["stages"]), context)
-    except Exception as error:
-        write_frame(stdout, {"failure": error_json(error)})
-        return
-    write_frame(stdout, {"result": {}})
-    while True:
+class RecipeServer:
+    """The recipe's side of the frames: it builds the recipe from the ``start`` frame, then answers each request.
+
+    Values: ``stdin`` and ``stdout`` carry the frames; ``recipe`` is the recipe, None until the start;
+    ``control`` is the recipe's ``RemoteControl``. Operations: ``run`` answers requests until control sends ``close``
+    or the stream ends; ``respond`` answers one request, also one that comes while the recipe waits for a query
+    answer. Purpose: ``serve`` runs one in a recipe process.
+    """
+
+    def __init__(self, stdin: IO[bytes], stdout: IO[bytes]) -> None:
+        self.stdin, self.stdout = stdin, stdout
+        self.recipe: RecipeAlgorithm | None = None
+        self.control = RemoteControl(self)
+
+    def run(self) -> None:
+        start = read_frame(self.stdin)["start"]
         try:
-            request = read_frame(stdin)
-        except RecipeHostError:
-            recipe.close()
-            return
-        kind = request.get("request")
-        try:
-            result = answer_request(recipe, kind, request, control)
+            context = context_from_json(start["context"])
+            if start.get("data_url") is not None:
+                reads = DataServiceReads(start["data_url"], ChannelCredentials(self.control))
+                context = with_service_reads(context, reads)
+            self.recipe = ClassicRecipe.from_stages(stages_from_json(start["stages"]), context)
         except Exception as error:
-            write_frame(stdout, {"failure": error_json(error)})
-            continue
-        write_frame(stdout, {"result": result})
-        if kind == "close":
+            write_frame(self.stdout, {"failure": error_json(error)})
             return
+        write_frame(self.stdout, {"result": {}})
+        while True:
+            try:
+                request = read_frame(self.stdin)
+            except RecipeHostError:
+                self.recipe.close()
+                return
+            self.respond(request)
+            if request.get("request") == "close":
+                return
+
+    def respond(self, request: Mapping[str, Any]) -> None:
+        """Answer ``request`` with its result, or with the failure that the recipe raised."""
+        if self.recipe is None:
+            write_frame(self.stdout, {"failure": {"type": "ValueError", "message": "the recipe has not started"}})
+            return
+        try:
+            result = answer_request(self.recipe, request.get("request"), request, self.control)
+        except Exception as error:
+            write_frame(self.stdout, {"failure": error_json(error)})
+            return
+        write_frame(self.stdout, {"result": result})
+
+
+def serve(stdin: IO[bytes], stdout: IO[bytes]) -> None:
+    """Serve one recipe on ``stdin`` and ``stdout`` (``RecipeServer``)."""
+    RecipeServer(stdin, stdout).run()
 
 
 def answer_request(
