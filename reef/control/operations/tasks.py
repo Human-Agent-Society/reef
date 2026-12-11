@@ -9,7 +9,7 @@ here. ``reef.api.routes.tasks`` adapts the listing to HTTP.
 from __future__ import annotations
 
 import tarfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -17,6 +17,7 @@ from typing import Any
 from reef.control.dispatcher import Dispatcher
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
+from reef.samples.service.records import TrainerRecords
 from reef.storage.data.tasks import TaskStoreReads, task_limit_errors
 
 #: The most tasks in one upload.
@@ -143,3 +144,34 @@ def read_task_store_documents(
             found = {key: document for key, document in store.documents().items() if key.startswith(prefix)}
         documents = {key: found[key] for key in sorted(found) if found[key] is not None}
         return {"scenario": scenario, "store": name, "documents": documents}
+
+
+#: The most record IDs that one read of ``read_trainer_records`` names.
+MAX_RECORD_READS = 100
+
+
+def read_trainer_records(dispatcher: Dispatcher, scenario: str, record_ids: Sequence[str]) -> dict[str, Any]:
+    """The records ``record_ids`` of ``scenario`` as its trainers read them again (``TrainerRecords.read_many``): a
+    record of the scenario, else a record item of another scenario that it uses. ``{scenario, records}``, each record
+    as ``AgentRecord.to_json``, in the order of ``record_ids``, without the IDs that the scenario no longer holds. It
+    reads from a session of the scenario's storage and does not load the scenario. Raise ``ScenarioNotFoundError``
+    for an unknown scenario, and ``ValueError`` for no ID or more than ``MAX_RECORD_READS``."""
+    if not record_ids or len(record_ids) > MAX_RECORD_READS:
+        raise ValueError(f"name 1 to {MAX_RECORD_READS} record IDs")
+    if not dispatcher.has_scenario(scenario):
+        raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+    session = dispatcher.storage.open(scenario)
+    try:
+        samples = dispatcher.storage.sample_store(scenario, session)
+        ids = list(dict.fromkeys(record_ids))
+        found = (
+            session.records.read_many(scenario, ids)
+            if samples is None
+            else TrainerRecords(session.records, samples).read_many(ids)
+        )
+        return {
+            "scenario": scenario,
+            "records": [found[record_id].to_json() for record_id in ids if record_id in found],
+        }
+    finally:
+        session.close()

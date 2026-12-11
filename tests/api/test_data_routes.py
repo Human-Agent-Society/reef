@@ -19,7 +19,9 @@ from reef.api.app import create_app
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
+from reef.core import AgentRecord, RequestType
 from reef.core.tasks import write_harbor_task
+from reef.samples.service.records import ServiceRecordReader, TrainerRecords
 from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.data_service import DataServiceReads, ServiceTaskReads
 from reef.storage.sql.coordination.store import memory_coordination
@@ -527,6 +529,20 @@ def test_the_data_service_client_reads_a_task_store_as_the_store_does(tmp_path: 
         assert [sample.sample_id for sample in listed] == ["t1"]
         refused = await client.get("/reef/scenarios/math/samples", headers=AUTH, params={"kind": "report"})
         assert refused.status == 400
+        # The records that a stage reads again come from the data service as the trainer reads them.
+        records = dispatcher.storage.open("math").records
+        written = [
+            records.append(
+                AgentRecord.create(scenario="math", request_type=RequestType.REPORT, payload={"score": float(index)})
+            )
+            for index in range(3)
+        ]
+        ids = [record.agent_record_id for record in written]
+        reader = ServiceRecordReader(url, TOKEN, "math")
+        local = TrainerRecords(records, dispatcher.storage.sample_store("math", session))
+        assert await asyncio.to_thread(reader.read_many, [*ids, "missing"]) == local.read_many([*ids, "missing"])
+        too_many = [("record_id", f"r{index}") for index in range(101)]
+        assert (await client.get("/reef/scenarios/math/record-reads", headers=AUTH, params=too_many)).status == 400
         session.close()
         wrong = ServiceTaskReads(url, "wrong-token", "math").open("generated-tasks")
         with pytest.raises(TaskStoreError, match="401"):
@@ -551,5 +567,6 @@ def test_a_deployment_that_names_the_data_service_gives_the_stages_its_reads(tmp
         assert isinstance(reads, ServiceTaskReads)
         opened = reads.open("generated-tasks")
         assert (opened.url, opened.token, opened.scenario) == ("http://data.internal:8000", "data-token", "math")
+        assert isinstance(scenario.trainer.pipeline.context.records, ServiceRecordReader)
 
     served(dispatcher, check)

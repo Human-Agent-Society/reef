@@ -233,6 +233,24 @@ Lists the task items that a scenario uses, in use order; generated tasks are not
 ``benchmark`` is the held benchmark, or null for a direct assignment; a task used twice has two rows. ``trained`` is
 true once a trainer committed a job of the task.
 
+Read a scenario's records by ID
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/record-reads``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+Reads records of a scenario again by ID, as its trainers read them: a record of the scenario, or a record item of
+another scenario that it uses. A generated-task stage reads its source sessions this way. It does not load the
+scenario.
+
+**Request:** query ``record_id``, repeated, 1 to 100 IDs.
+
+**Response:** 200 with ``{scenario, records}``: each record that the scenario still holds, in the order of the IDs,
+without the others. 400 for no ID or more than 100, 404 for an unknown scenario.
+
 Read a scenario's task store
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

@@ -1,13 +1,17 @@
-"""The records that a trainer gives its pipeline from its stores, read again by ID: ``TrainerRecords``."""
+"""The records that a trainer gives its pipeline from its stores, read again by ID: ``TrainerRecords`` from the
+stores, and ``ServiceRecordReader`` through the data service."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from itertools import batched
+from urllib.parse import quote
 
 from reef.core.records_types import AgentRecord
 from reef.core.trajectory.index import RecordLink
 from reef.samples.context import RecordReader
 from reef.storage.scenario.record_items import used_records_named
+from reef.storage.scenario.data_service import read_json
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleStore
 
@@ -50,4 +54,39 @@ class TrainerRecords(RecordReader):
         return links
 
 
-__all__ = ["TrainerRecords"]
+#: The most record IDs that ``ServiceRecordReader`` names in one request: the data service's limit.
+RECORDS_PER_READ = 100
+
+
+class ServiceRecordReader(RecordReader):
+    """The records that a trainer gives its pipeline from its stores, read again by ID through the data service.
+
+    Values: as ``RecordReader``; ``url`` is the data service's base URL, ``token`` a bearer token that it accepts or
+    None, and ``scenario`` the trainer's scenario. ``read_many`` asks ``GET /reef/scenarios/{scenario}/record-reads``
+    for ``RECORDS_PER_READ`` IDs at a time, which answers as ``TrainerRecords.read_many`` does; a request that fails
+    raises ``TaskStoreError``. It reads no link: the trainer reads the links of its records itself.
+    Purpose: the trainers of a scenario give one to their stages (``PipelineContext.records``) when the deployment
+    names the data service (``data.url``), so a stage's reads load the data service, not control.
+    """
+
+    def __init__(self, url: str, token: str | None, scenario: str) -> None:
+        super().__init__()
+        if not url or not scenario:
+            raise ValueError("a record reader names the data service and the scenario")
+        self.url = url.rstrip("/")
+        self.token = token
+        self.scenario = scenario
+
+    def read_many(self, record_ids: Sequence[str]) -> dict[str, AgentRecord]:
+        found: dict[str, AgentRecord] = {}
+        path = f"/reef/scenarios/{quote(self.scenario, safe='')}/record-reads"
+        for batch in batched(dict.fromkeys(record_ids), RECORDS_PER_READ):
+            answer = read_json(self.url, self.token, path, [("record_id", record_id) for record_id in batch])
+            found.update(
+                (record.agent_record_id, record)
+                for record in (AgentRecord.from_json(value) for value in answer["records"])
+            )
+        return found
+
+
+__all__ = ["RECORDS_PER_READ", "ServiceRecordReader", "TrainerRecords"]

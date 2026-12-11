@@ -9,7 +9,7 @@ service, not control, and no recipe opens a store.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
@@ -24,12 +24,15 @@ from reef.storage.scenario.samples import ListedSample, SampleListing
 READ_TIMEOUT_SECONDS = 30.0
 
 
-def read_json(url: str, token: str | None, path: str, query: Mapping[str, str | int]) -> Mapping[str, Any]:
-    """The JSON answer of ``GET {url}{path}`` with ``query``. Raise ``TaskStoreError`` for a request that fails or an
-    answer other than 200."""
+def read_json(
+    url: str, token: str | None, path: str, query: Mapping[str, str | int] | Sequence[tuple[str, str]]
+) -> Mapping[str, Any]:
+    """The JSON answer of ``GET {url}{path}`` with ``query``: a mapping, or pairs for a name that repeats. Raise
+    ``TaskStoreError`` for a request that fails or an answer other than 200."""
     headers = {} if token is None else {"Authorization": f"Bearer {token}"}
+    params = httpx.QueryParams(dict(query) if isinstance(query, Mapping) else list(query))
     try:
-        response = httpx.get(f"{url}{path}", params=dict(query), headers=headers, timeout=READ_TIMEOUT_SECONDS)
+        response = httpx.get(f"{url}{path}", params=params, headers=headers, timeout=READ_TIMEOUT_SECONDS)
     except httpx.HTTPError as exc:
         raise TaskStoreError(f"the data service did not answer {path}: {exc}") from exc
     if response.status_code != 200:
