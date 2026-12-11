@@ -53,9 +53,30 @@ def consumed_sample_id(sample_id: str) -> str:
     return f"{CONSUMED_SAMPLE_PREFIX}{sample_id}"
 
 
-def record_samples_set(scenario: str) -> str:
-    """The trajectory set of the trajectory samples that the stages of ``scenario`` made from its records."""
+def record_samples_key(scenario: str) -> str:
+    """The source key (``StoredSet.source_key``) of the trajectory set of the trajectory samples that the stages of
+    ``scenario`` made from its records. Before RFC #2047 it was the set's name."""
     return f"samples:{scenario}"
+
+
+def record_samples_set(data: DataStore, owner: str, scenario: str) -> str:
+    """The name of the trajectory set of the trajectory samples that the stages of ``scenario`` of ``owner`` made
+    from its records: the stored set with the source key ``record_samples_key(scenario)``, which the call makes
+    when the owner has none.
+
+    A new set gets a UUID as its name, and ``source`` in its attributes: ``{kind: "record_samples", scenario}``. A
+    scenario whose trajectories are in the set that the key names, from before RFC #2047, keeps that set: the stored
+    set then gets the key as its name too, and no item moves.
+    """
+    key = record_samples_key(scenario)
+    found = data.stored_sets(owner, "trajectory_set", source_key=key)
+    if found:
+        return found[0].name
+    earlier = data.query(owner, kind="trajectory", trajectory_set=key, limit=1, content=False)
+    attributes = {"source": {"kind": "record_samples", "scenario": scenario}}
+    return data.create_set(
+        owner, "trajectory_set", name=key if earlier else None, source_key=key, attributes=attributes
+    )[0].name
 
 
 def stage_item_id(scenario: str, name: str) -> str:
@@ -478,7 +499,7 @@ class TrainerSamples:
         them. With ``stale``, the samples are stored with the stale mark (``mark_stale``).
 
         The sample named ``name`` is the item ``stage_item_id(scenario, name)``. A trajectory sample is in the
-        trajectory set ``record_samples_set(scenario)``. An item that exists stays as it is,
+        trajectory set ``record_samples_set`` of the scenario. An item that exists stays as it is,
         so a stage that makes a sample again, after a restart, changes nothing. ``record_ids`` is empty for samples
         that a stage made from no record set.
 
@@ -511,6 +532,7 @@ class TrainerSamples:
         # The trajectory samples between two task samples go to the store in one call, so the items keep the order
         # of ``samples`` and a stage's samples cost one transaction, not one for each sample.
         trajectories: list[NewItem] = []
+        samples_set: str | None = None
         for item_id, sample in named:
             if item_id in existing:
                 continue
@@ -530,7 +552,9 @@ class TrainerSamples:
             }
             if isinstance(sample, TrajectorySample):
                 group_id = {} if sample.group_id is None else {"group_id": sample.group_id}
-                in_set = {"trajectory_sets": [record_samples_set(store.scenario)]}
+                if samples_set is None:
+                    samples_set = record_samples_set(store.data, store.owner, store.scenario)
+                in_set = {"trajectory_sets": [samples_set]}
                 trajectories.append(
                     NewItem(item_id, dict(sample.trajectory), {"kind": "trajectory", **metadata, **group_id, **in_set})
                 )

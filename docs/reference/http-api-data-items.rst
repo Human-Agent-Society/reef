@@ -23,8 +23,8 @@ Reef reads these metadata keys; other keys are the caller's:
        scenario stays in ``scenarios``.
 
    ``benchmarks``, ``trajectory_sets`` : list
-       Distinct names of the sets of a task or a trajectory. A scenario's training trajectories are in
-       ``samples:<scenario>``.
+       Distinct names of the sets of a task or a trajectory. The trajectories that a scenario's stages make from
+       its records are in the `stored set <#create-a-stored-set>`__ with the source key ``samples:<scenario>``.
 
    ``evaluation_id`` : string
        The evaluation of an evaluation call. It cannot change.
