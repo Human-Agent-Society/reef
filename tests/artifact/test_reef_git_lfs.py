@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -774,6 +775,19 @@ def test_a_token_authorizes_its_https_host_only_and_stays_out_of_commands(tmp_pa
     assert token not in str(refused.value)
     with pytest.raises(ValueError, match="https:// repository"):
         token_config("git@huggingface.co:org/artifacts", token)
+
+
+def test_a_git_command_does_not_ask_a_terminal_for_a_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GIT_TERMINAL_PROMPT", raising=False)
+    client = GitClient(tmp_path)
+    shown = (sys.executable, "-c", "import os; print(os.environ['GIT_TERMINAL_PROMPT'])")
+    assert client.run(shown) == "0"
+    # The setting of the process, and then the setting of one call, replace the default.
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "1")
+    assert client.run(shown) == "1"
+    assert client.run(shown, environment={"GIT_TERMINAL_PROMPT": "0"}) == "0"
 
 
 def run_git_with(client: GitClient, *args: str) -> str:

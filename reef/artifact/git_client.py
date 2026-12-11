@@ -38,6 +38,10 @@ class GitClient:
         input_text: str | None = None,
         environment: Mapping[str, str] | None = None,
     ) -> str:
+        # Git never asks a terminal for a credential: a service has no person to answer, and the command would wait
+        # without end. A missing credential fails the command instead.
+        git_environment = {"GIT_TERMINAL_PROMPT": "0", **os.environ, **self.config_environment, **(environment or {})}
+        error = ArtifactSourceError if source_error else ArtifactPublicationError
         try:
             return subprocess.run(
                 list(command),
@@ -46,13 +50,9 @@ class GitClient:
                 capture_output=True,
                 text=True,
                 input=input_text,
-                env=(
-                    None
-                    if environment is None and not self.config_environment
-                    else {**os.environ, **self.config_environment, **(environment or {})}
-                ),
+                env=git_environment,
             ).stdout.strip()
-        except (OSError, subprocess.CalledProcessError) as exc:
-            stderr = getattr(exc, "stderr", "") or str(exc)
-            error = ArtifactSourceError if source_error else ArtifactPublicationError
-            raise error(f"command failed: {' '.join(command)}: {stderr.strip()}") from exc
+        except subprocess.CalledProcessError as exc:
+            raise error(f"command failed: {' '.join(command)}: {(exc.stderr or str(exc)).strip()}") from exc
+        except OSError as exc:
+            raise error(f"command failed: {' '.join(command)}: {exc}") from exc
