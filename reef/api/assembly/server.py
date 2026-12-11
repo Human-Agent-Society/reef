@@ -39,6 +39,7 @@ from reef.control.operations.harness_imports import HarnessSyncWorker
 from reef.control.recipe import Recipe, WeightTrainingRecipe
 from reef.control.recipe.base import ALGORITHM_SECTION
 from reef.control.recipe.config_fields import resolve_config_field_values
+from reef.control.recipe.host import recipe_host
 from reef.control.recipe.loading import build_recipe, load_recipe, weight_training_selection
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
@@ -593,6 +594,8 @@ def build_dispatcher(
         # A composite's evaluation calls come back to this Reef, so they sample the snapshot it serves.
         served_url = settings.served_url or default_served_url(settings.host, settings.port)
         live = replace(live, served_endpoint=ServedEndpoint(url=served_url, token=evaluation_token))
+    # Where each trainer's recipe runs (``reef.recipe_host``).
+    live = replace(live, recipe_host=recipe_host(settings.recipe_host))
     if settings.data_url is not None:
         # Recipe code reads the scenarios' stores through the data service, not in this process.
         live = replace(

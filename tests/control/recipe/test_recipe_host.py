@@ -12,17 +12,22 @@ import pytest
 from tests.support.interface_control import MemoryControl
 from tests.support.recipe_host import PrintingSamples
 
+from reef.config.settings import ServiceSettings
 from reef.control.recipe.host import (
     CHILD_VARIABLES,
+    InProcessHost,
     RecipeChannel,
     RecipeFailedError,
     RecipeHostError,
     SubprocessHost,
     read_frame,
+    recipe_host,
     write_frame,
 )
 from reef.control.recipe.interface import RecordArrived
 from reef.control.recipe.stages import PipelineSettings
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.core.plugins import PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.samples import Samples
 from reef.samples.base import NoSamples
@@ -110,3 +115,55 @@ def test_a_failure_of_a_known_type_crosses_as_itself_and_a_query_outside_a_read_
     with pytest.raises(ValueError, match="reads nothing of the scenario"):
         channel.describe()
     channel.kill()
+
+
+def test_the_deployment_names_its_recipe_host() -> None:
+    assert isinstance(recipe_host(None), InProcessHost)
+    assert isinstance(recipe_host("in_process"), InProcessHost)
+    assert recipe_host({"module": "subprocess", "config": {"timeout_seconds": 5}}).timeout_seconds == 5.0
+    for setting, message in (
+        ("elsewhere", r"unknown reef\.recipe_host 'elsewhere'"),
+        ({"module": "subprocess", "config": {"timeout_seconds": 0}}, "timeout_seconds, a positive number"),
+        ({"module": "in_process", "config": {"x": 1}}, "x"),
+    ):
+        with pytest.raises(PluginConfigError, match=message):
+            recipe_host(setting)
+    with pytest.raises(PluginConfigError, match=r"reef\.recipe_host"):
+        ServiceSettings(recipe_host="elsewhere")
+
+
+def trained_jobs(pipeline: TrainingPipeline, records: list[AgentRecord], job_samples: int) -> list[tuple]:
+    """The data of each job that ``pipeline`` builds from ``records``, as control trains them one by one."""
+    jobs = []
+    for record in records:
+        pipeline.push(record)
+        pipeline.produce()
+        while pipeline.ready(job_samples):
+            data = pipeline.build_job_data(job_samples)
+            jobs.append((data.data_id, data.samples))
+            pipeline.acknowledge(data.data_id)
+    return jobs
+
+
+def test_a_pipeline_trains_the_same_jobs_with_its_recipe_in_another_process(monkeypatch) -> None:
+    from tests.control.recipe.test_classic_recipe import ENVIRONMENT, demonstrations, recorded, sft
+
+    for name, value in ENVIRONMENT.items():
+        monkeypatch.setenv(name, value)
+    records = recorded(sft(), demonstrations)
+    base = sft()
+    context = base.pipeline.context
+    in_process = TrainingPipeline.of(base.recipe.stages(), context)
+    remote = TrainingPipeline.of(base.recipe.stages(), context, host=SubprocessHost())
+    try:
+        assert isinstance(remote.recipe, RecipeChannel)
+        assert remote.facts == in_process.facts
+        with pytest.raises(TypeError, match="runs in another process"):
+            assert remote.samples is not None
+        expected = trained_jobs(in_process, records, 3)
+        assert expected, "the script makes at least one job"
+        assert trained_jobs(remote, records, 3) == expected
+    finally:
+        in_process.close()
+        remote.close()
+    assert not remote.recipe.alive()

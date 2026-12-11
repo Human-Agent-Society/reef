@@ -18,6 +18,7 @@ from typing import Any
 from reef.artifact.repository import ConfigurableRepositoryBackendFactory
 from reef.artifact.sources import ArtifactSourceReader
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
+from reef.control.recipe.host import RECIPE_HOSTS, RecipeHost
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.core.config import ConfigArgument, config_arguments, config_metadata, config_option
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
@@ -586,6 +587,15 @@ class ServiceSettings:
             "gives a credential for each read's scenario. Unset sends the first token of reef.tokens."
         ),
     )
+    #: Unset, a key of ``RECIPE_HOSTS``, or a ``RecipeHost`` plugin: ``package.module:ClassName`` or module and config.
+    recipe_host: str | Mapping[str, Any] | None = config_option(
+        None,
+        public_path=("reef", "recipe_host"),
+        help=(
+            "Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only "
+            "Python's variables), or a RecipeHost plugin reference."
+        ),
+    )
     task_import_manifest: str | None = config_option(
         None,
         public_path=("task_import", "manifest"),
@@ -839,6 +849,8 @@ class ServiceSettings:
             if isinstance(self.data_credentials, str) and ":" not in self.data_credentials:
                 raise ValueError("data.credentials must be 'package.module:ClassName' or a module with its config")
             DataServiceCredentials.reference(self.data_credentials, setting="data.credentials")
+        if self.recipe_host is not None:
+            RecipeHost.reference(self.recipe_host, setting="reef.recipe_host", builtins=RECIPE_HOSTS)
         if self.data_url is not None and (not isinstance(self.data_url, str) or not self.data_url.strip()):
             raise ValueError("data.url must be a non-empty URL")
         archive_bytes = self.max_task_archive_bytes

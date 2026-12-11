@@ -30,8 +30,9 @@ import select
 import struct
 import subprocess
 import sys
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import IO, Any, Literal
+from typing import IO, Any, Literal, Self
 
 from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.interface import (
@@ -48,7 +49,7 @@ from reef.control.recipe.interface import (
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.errors import InternalError, ReefError
 from reef.core.job_data import TrajectorySample, sample_from_dict, sample_to_dict
-from reef.core.plugins import import_plugin_class
+from reef.core.plugins import NoSettings, Plugin, PluginConfigError, import_plugin_class
 from reef.core.records_types import AgentRecord
 from reef.core.reports import Report
 from reef.core.values import JsonValue
@@ -289,13 +290,49 @@ class RecipeChannel(RecipeAlgorithm):
         self.kill()
 
 
-class SubprocessHost:
+class RecipeHost(Plugin, ABC):
+    """Where the recipe of each trainer runs.
+
+    Operations: ``start(stages, context)`` gives the recipe of ``stages`` for the trainer of ``context`` as a
+    ``RecipeAlgorithm``; it raises as the recipe raised when the recipe refuses its config. Purpose: the trainer
+    builder starts each trainer's recipe with the host of the deployment (``reef.recipe_host``), and the training
+    pipeline uses what it gives.
+    """
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any]) -> Self:
+        """The host of ``config``, the ``config`` of ``reef.recipe_host``. The built-in hosts take none."""
+        NoSettings.parse(config, plugin_class=cls)
+        return cls()
+
+    @abstractmethod
+    def start(self, stages: PipelineSettings, context: PipelineContext) -> RecipeAlgorithm:
+        """The recipe of ``stages`` for ``context``."""
+
+
+class InProcessHost(RecipeHost):
+    """Runs each recipe in control's process (``ClassicRecipe.from_stages``): the default."""
+
+    def start(self, stages: PipelineSettings, context: PipelineContext) -> ClassicRecipe:
+        return ClassicRecipe.from_stages(stages, context)
+
+
+class SubprocessHost(RecipeHost):
     """Starts each recipe as a child process of control, with only the variables that Python needs
     (``CHILD_VARIABLES``) and the frames on its stdin and stdout. It isolates a recipe's failure, not its access.
     Purpose: a deployment of installed recipes runs each recipe out of the control process with it."""
 
     def __init__(self, *, timeout_seconds: float = FRAME_TIMEOUT_SECONDS) -> None:
         self.timeout_seconds = timeout_seconds
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any]) -> Self:
+        """The host of ``config``: ``timeout_seconds``, the seconds that control waits for one frame, or none."""
+        unknown = sorted(set(config) - {"timeout_seconds"})
+        timeout = config.get("timeout_seconds", FRAME_TIMEOUT_SECONDS)
+        if unknown or isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
+            raise PluginConfigError("reef.recipe_host.config takes timeout_seconds, a positive number")
+        return cls(timeout_seconds=float(timeout))
 
     @staticmethod
     def child_environment() -> dict[str, str]:
@@ -439,11 +476,28 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "RECIPE_HOSTS",
+    "InProcessHost",
     "RecipeChannel",
     "RecipeFailedError",
+    "RecipeHost",
     "RecipeHostError",
     "SubprocessHost",
     "read_frame",
+    "recipe_host",
     "serve",
     "write_frame",
 ]
+
+
+#: The hosts that ``reef.recipe_host`` names by a short name.
+RECIPE_HOSTS: dict[str, type[RecipeHost]] = {"in_process": InProcessHost, "subprocess": SubprocessHost}
+
+
+def recipe_host(setting: object) -> RecipeHost:
+    """The host that ``reef.recipe_host`` names: None for ``InProcessHost``, a key of ``RECIPE_HOSTS``, or a
+    ``package.module:ClassName`` (or module and config) of a ``RecipeHost``. ``PluginConfigError`` for another."""
+    if setting is None:
+        return InProcessHost()
+    reference = RecipeHost.reference(setting, setting="reef.recipe_host", builtins=RECIPE_HOSTS)
+    return RecipeHost.referenced_class(reference).from_config(reference.config)

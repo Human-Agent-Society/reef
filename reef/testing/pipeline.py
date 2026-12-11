@@ -210,7 +210,7 @@ class OfflinePipeline:
         if not self.pipeline.ready(job_samples):
             return None
         data = self.pipeline.build_job_data(job_samples)
-        evaluation_tasks = self.pipeline.recipe.evaluation_tasks(self.pipeline.queries)
+        evaluation_tasks = self.pipeline.classic_recipe.evaluation_tasks(self.pipeline.queries)
         job = OfflineJob(data, dict(self.pipeline.jobs.job_parameters(data, evaluation_tasks)))
         self.pipeline.acknowledge(data.data_id)
         return job

@@ -13,6 +13,7 @@ from functools import partial
 from typing import Any
 
 from reef.artifact.components import ScenarioComponents
+from reef.control.recipe.host import RecipeHost
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.job_loop import JobLoop
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -64,6 +65,8 @@ class TrainerSpec:
     data_store: DataStore | None = None
     sample_queue: WorkQueue | None = None
     samples_in_process: bool = False
+    #: Where the trainer's recipe runs; None runs it in this process.
+    recipe_host: RecipeHost | None = None
 
     def __post_init__(self) -> None:
         if self.training_mode not in ("auto", "manual"):
@@ -127,7 +130,7 @@ def build_trainer(
     return Trainer.build(
         scenario,
         records,
-        pipeline_factory=partial(TrainingPipeline.of, spec.stages),
+        pipeline_factory=partial(TrainingPipeline.of, spec.stages, host=spec.recipe_host),
         job_loop=job_loop,
         root=root,
         job_parameters=spec.job_parameters,
