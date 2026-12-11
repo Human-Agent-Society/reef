@@ -691,32 +691,22 @@ class TrainingPipeline:
                         self.held.pop(sample_id, None)
 
     def trainable(self, stored: StoredSample) -> Sample | None:
-        """The sample that job data trains for ``stored``, or None when this trainer cannot train it.
+        """The sample of ``stored`` when this trainer trains it, or None.
 
-        A sample that this trainer's stages made trains as it is, and another trainer's does not. A task of no
-        component is an imported task: a ``train`` task trains as it is when the jobs class accepts
-        imported tasks, and an ``eval`` task never trains, since an evaluation runs it. A trajectory of no component
-        is an upload, which trains only when the jobs class accepts uploads, rendered by the
-        samples class; one that it cannot render now, for example after ``max_tokens`` was lowered, is
-        skipped with a warning.
+        A sample that this trainer's stages made trains, and another trainer's does not. A task of no component is an
+        imported task: a ``train`` task trains when the jobs class accepts imported tasks, and an ``eval`` task never
+        trains, since an evaluation runs it. A trajectory of no component is an upload, which trains only when the
+        jobs class accepts uploads and the recipe can render it now (``RecipeAlgorithm.trains_upload``). The recipe
+        renders it when it plans the job.
         """
         if stored.component is not None:
             # Another trainer's sample is that trainer's to train.
             return stored.sample if stored.component == self.store.trainer else None
         if not isinstance(stored.sample, TrajectorySample):
             return stored.sample if stored.split == "train" and self.accepts_imported_tasks else None
-        if not self.accepts_trajectories:
+        if not self.accepts_trajectories or not self.recipe.trains_upload(stored.sample_id, stored.sample):
             return None
-        try:
-            return self.samples.uploaded_sample(stored.sample)
-        except ValueError:
-            logger.warning(
-                "uploaded trajectory %s of scenario %s cannot train and is skipped",
-                stored.sample_id,
-                self.scenario,
-                exc_info=True,
-            )
-            return None
+        return stored.sample
 
     def listed_trains(self, listed: ListedSample) -> bool:
         """Whether this trainer trains the sample of ``listed``, as ``trainable`` decides from the content: a sample of
@@ -734,14 +724,13 @@ class TrainingPipeline:
         return self.training_mode == "auto" and bool(self.store.page(after_sequence=self.store_sequence, limit=1))
 
     def auto_entries(self) -> tuple[tuple[StoredSample, Sample], ...]:
-        """The samples that the next automatic job takes, as the recipe chooses them (``ClassicRecipe.automatic_entries``),
-        in store order, each with the sample that it trains: an upload rendered by the samples class, else the stored
-        sample. It reads no sample from the store and asks the recipe for no job. ``manual`` starts no automatic job,
+        """The samples that the next automatic job takes, as the recipe chooses them
+        (``RecipeAlgorithm.automatic_job_samples``), in store order, each with its stored sample. It reads no sample from the store and asks the recipe for no job. ``manual`` starts no automatic job,
         so it has none: the pipeline holds no sample (``read_store``)."""
         if self.training_mode != "auto":
             return ()
         self.queries.forget()
-        return tuple(self.held[summary.sample_id] for summary in self.recipe.automatic_entries(self.queries))
+        return tuple(self.held[sample_id] for sample_id in self.recipe.automatic_job_samples(self.queries))
 
     def request_entries(self, request: TrainingRequest) -> tuple[tuple[StoredSample, Sample], ...]:
         """The samples that ``request`` names and the store holds, in store order, each with the sample that it

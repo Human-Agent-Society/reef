@@ -334,6 +334,25 @@ class ClassicRecipe(RecipeAlgorithm):
         prefix_ids = {summary.sample_id for summary in prefix}
         return [summary for summary in candidates if summary.sample_id in prefix_ids or summary.group in groups]
 
+    def automatic_job_samples(self, control: ControlQueries) -> tuple[str, ...]:
+        """The IDs of ``automatic_entries``."""
+        return tuple(summary.sample_id for summary in self.automatic_entries(control))
+
+    def trains_upload(self, sample_id: str, sample: TrajectorySample) -> bool:
+        """Whether the samples class renders the upload ``sample`` (``Samples.uploaded_sample``). One that it cannot
+        render now, for example after ``max_tokens`` was lowered, does not train, with a warning."""
+        try:
+            self.samples.uploaded_sample(sample)
+        except ValueError:
+            logger.warning(
+                "uploaded trajectory %s of scenario %s cannot train and is skipped",
+                sample_id,
+                self.context.scenario,
+                exc_info=True,
+            )
+            return False
+        return True
+
     def automatic_job(self, slot: JobSlotFree, control: ControlQueries) -> list[RecipeDecision]:
         """``StartJob`` of the next automatic job (``automatic_entries``), in ``auto`` mode, when the slot asks for one
         and it holds at least ``slot.sample_count`` samples."""

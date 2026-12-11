@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from reef.control.recipe.interface.decisions import RecipeDecision
 from reef.control.recipe.interface.events import RecipeEvent
-from reef.core.job_data import SAMPLE_KINDS, Sample, SampleKind
+from reef.core.job_data import SAMPLE_KINDS, Sample, SampleKind, TrajectorySample
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.values import JsonValue
 from reef.samples.staleness import ServedArtifacts
@@ -237,7 +237,8 @@ class RecipeAlgorithm(ABC):
     """A recipe: control's algorithm for one scenario.
 
     Operations: ``describe()`` gives the recipe's ``RecipeFacts``. ``progress()`` gives its ``RecipeProgress``, and
-    ``status()`` its status for a client. ``handle(event, control)`` returns the recipe's decisions for ``event``, a tuple of
+    ``status()`` its status for a client. ``automatic_job_samples(control)`` and ``trains_upload(sample_id, sample)`` answer
+    the polls of control without a change of state. ``handle(event, control)`` returns the recipe's decisions for ``event``, a tuple of
     ``RecipeDecision`` in the order control carries them out. It reads the scenario only through ``control``, and it
     acts only through its decisions: it calls no service and opens no store. Control gives the events of one scenario
     one at a time, in order, to the same object.
@@ -253,6 +254,17 @@ class RecipeAlgorithm(ABC):
     @abstractmethod
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         """The decisions for ``event``."""
+
+    @abstractmethod
+    def automatic_job_samples(self, control: ControlQueries) -> tuple[str, ...]:
+        """The IDs of the stored samples that the next automatic job would take, in store order, whatever their
+        number: the samples that ``JobSlotFree`` would plan a job of now. It plans no job and changes no state, so
+        control asks it on each poll."""
+
+    @abstractmethod
+    def trains_upload(self, sample_id: str, sample: TrajectorySample) -> bool:
+        """Whether the recipe can train ``sample``, the uploaded trajectory of the stored sample ``sample_id``, now. It
+        changes no state."""
 
     @abstractmethod
     def progress(self) -> RecipeProgress:
