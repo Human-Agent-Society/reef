@@ -308,6 +308,11 @@ class TaskTraining(ABC):
         ``task_items`` at the job's end, and ``trainer`` the trainer's ``train_counts`` key. The end of the same job
         again makes the same samples, and keeps no document that the store holds already."""
 
+    def refresh(self) -> None:
+        """Read again what the training keeps from its task store; the stage calls it when it starts. The default
+        reads nothing. A read that fails raises ``TaskStoreError``."""
+        return
+
     def take_documents(self) -> tuple[tuple[str, str], ...]:
         """The documents, each a key and its text, that the training kept since the last call for control to write
         to its task store, in order; the default keeps none."""

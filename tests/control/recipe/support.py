@@ -34,6 +34,7 @@ from reef.samples.generated_tasks.generator import (
 )
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.generator.inputs import TaskGenerationRequest
+from reef.storage.data.tasks import GenerationState, SplitName, StoredTask, TaskReads, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioStore
@@ -134,6 +135,54 @@ def generation_runner(pipeline: TrainingPipeline) -> GenerationRunner:
     return pipeline.generated_task_samples().generation_runner(pipeline.scenario, pipeline.task_runner().task_store)
 
 
+class FailingStoreReads(TaskStoreReads):
+    """The reads of ``store``, each of which raises ``TaskStoreError`` while ``failing`` is set, as a data service
+    that does not answer does."""
+
+    def __init__(self, store: TaskStoreReads, failing: list[bool]) -> None:
+        self.store = store
+        self.failing = failing
+
+    def check(self) -> None:
+        if self.failing[0]:
+            raise TaskStoreError("the data service did not answer")
+
+    def generation(self, generation: int) -> GenerationState | None:
+        self.check()
+        return self.store.generation(generation)
+
+    def generations(self) -> tuple[GenerationState, ...]:
+        self.check()
+        return self.store.generations()
+
+    def tasks(self, *, split: SplitName | None = None) -> tuple[StoredTask, ...]:
+        self.check()
+        return self.store.tasks(split=split)
+
+    def documents(self) -> Mapping[str, str]:
+        self.check()
+        return self.store.documents()
+
+    def state_document(self, key: str) -> str | None:
+        self.check()
+        return self.store.state_document(key)
+
+    def state_document_keys(self, *, prefix: str = "") -> tuple[str, ...]:
+        self.check()
+        return self.store.state_document_keys(prefix=prefix)
+
+
+class FailingTaskReads(TaskReads):
+    """Opens the reads of ``storage``'s stores as ``FailingStoreReads``: they fail while ``failing[0]`` is True."""
+
+    def __init__(self, storage: TaskReads) -> None:
+        self.storage = storage
+        self.failing = [True]
+
+    def open(self, name: str) -> TaskStoreReads:
+        return FailingStoreReads(self.storage.open(name), self.failing)
+
+
 class CommittingPipeline(TrainingPipeline):
     """A pipeline whose ``acknowledge`` also commits what the job data consumed, as the trainer's commit of a
     job's submission does: the commit counts the stored samples trained. Each look also makes the samples first,
@@ -193,6 +242,7 @@ def rounds(
     service: StandInGenerator | None = None,
     *,
     worker: InlineGenerations | None = None,
+    task_reads: TaskReads | None = None,
     **config: object,
 ) -> tuple[TrainingPipeline, StandInGenerator]:
     """A generated-task pipeline; ``worker`` runs the generation and delivery jobs, inline by default."""
@@ -202,6 +252,7 @@ def rounds(
     context = PipelineContext(
         "tasks",
         task_storage=session.tasks,
+        task_reads=task_reads,
         samples=samples.for_trainer(""),
         training_mode=str(config.pop("training_mode", "auto")),
     )

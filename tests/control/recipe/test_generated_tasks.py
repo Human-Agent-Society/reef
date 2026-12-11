@@ -13,6 +13,7 @@ import pytest
 import sqlalchemy.exc
 from tests.control.recipe.support import (
     DESCRIPTION,
+    FailingTaskReads,
     InlineGenerations,
     ScriptedGenerator,
     finished_job,
@@ -370,7 +371,9 @@ def test_a_task_joins_the_split_of_its_sources_and_a_task_that_joins_both_splits
     renamed = sourced("train-task", "other-source", port=9104)
     task_generator = ScriptedGenerator([(follower, bridge, renamed)])
     pipeline, _ = rounds(tmp_path, task_generator)
-    store = pipeline.stage.task_store
+    store = pipeline.task_runner().task_store
+    # The stage reads its store before the earlier generation below is written, as a running stage would.
+    assert isinstance(pipeline.stage, GeneratedTaskStage) and pipeline.stage.start()
     # The Designer's record is a source of a train task too; it must not join the follower to the train split.
     earlier = (
         sourced("train-task", "designer-1", "train-source", port=9100, designer_record_id="designer-1"),
@@ -1796,4 +1799,27 @@ def test_a_retry_wait_that_passed_is_no_longer_due(tmp_path: Path, monkeypatch: 
     advance_stage(p, 1700.0)
     # No round is due until the next collection, so the samples worker has no time to come back for.
     assert stage.next_due() is None
+    p.close()
+
+
+def test_a_stage_whose_store_cannot_be_read_loads_waits_and_starts_when_the_reads_come_back(tmp_path: Path) -> None:
+    session, _ = scenario_session(tmp_path)
+    reads = FailingTaskReads(session.tasks)
+    task_generator = ScriptedGenerator([generated(0, 0, 1)])
+    p, _ = rounds(tmp_path, task_generator, task_reads=reads, rounds=1)
+    # The pipeline is built although the store does not answer; no round starts, and the status says why.
+    assert not looked(p) and task_generator.requests == []
+    status = p.status()["task_generation"]
+    assert "cannot read its task store" in status["last_error"] and p.status()["task_store"] == {}
+    reads.failing[0] = False
+    assert looked(p) and len(task_generator.requests) == 1
+    assert p.status()["task_generation"]["last_error"] == ""
+    # A job end that comes while the store fails again waits, and the next step ends it.
+    names = submit_job(p)
+    reads.failing[0] = True
+    p.job_ended(finished_job("job", dict.fromkeys(names, (1.0, 0.0))))
+    assert unfinished(p) == 2
+    reads.failing[0] = False
+    looked(p)
+    assert unfinished(p) == 0
     p.close()
