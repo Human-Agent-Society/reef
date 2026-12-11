@@ -289,25 +289,55 @@ class SampleSources(ABC):
         """The stores of ``scenario``, open until the block ends."""
 
 
+class SampleWorkers(ABC):
+    """Runs the samples class of a ``make_samples`` item out of the samples service's process, where the deployment
+    runs its recipes (``reef.control.recipe.host``).
+
+    Operations: ``make(scenario, work, records)`` returns what the class of ``work`` makes of each set of ``work``, in
+    the order of its sets, as ``made_set`` defines it; ``records`` holds the records of the sets by ID. It raises as
+    the class raised, and raises another error when the place where the class runs fails. ``close`` ends every place
+    that it started. Purpose: a ``SampleMaker`` with one never imports a recipe's samples class.
+    """
+
+    @abstractmethod
+    def make(self, scenario: str, work: SampleWork, records: Mapping[str, AgentRecord]) -> MadeSamples:
+        """What the samples class of ``work`` makes of its sets."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """End every place that this object started."""
+
+
 class SampleMaker:
     """Makes the samples of a ``make_samples`` item.
 
     Values: ``sources`` opens the stores of each item's scenario. ``environ`` is the deployment's environment, which
-    the samples class reads in ``from_config``, as it does when control builds it.
+    the samples class reads in ``from_config``, as it does when control builds it. ``workers`` runs the samples class
+    out of this process (``SampleWorkers``), or is None to run it here.
     Purpose: the samples service's ``SamplesWorker`` calls ``make`` for each ``make_samples`` item.
     """
 
-    def __init__(self, sources: SampleSources, environ: Mapping[str, str]) -> None:
+    def __init__(
+        self, sources: SampleSources, environ: Mapping[str, str], workers: SampleWorkers | None = None
+    ) -> None:
         self.sources = sources
         self.environ = environ
+        self.workers = workers
 
     def make(self, scenario: str, work: SampleWork) -> MadeSamples:
         """The samples of each set of ``work``, a ``make_samples`` item of ``scenario``, in the order of its sets.
 
         The class is built for the trainer of ``work``, with the trainer's task stores and samples. A set whose
         records, or next record, the scenario no longer holds is ``missing``. A class with a positive
-        ``model_call_concurrency`` makes that many sets at once. A class that raises fails the item.
+        ``model_call_concurrency`` makes that many sets at once. A class that raises fails the item. With ``workers``,
+        this process reads the records of the sets, and the workers make the samples.
         """
+        if self.workers is not None:
+            with self.sources.opened(scenario) as stores:
+                records = read_records(
+                    stores, trainer_context(scenario, stores, work.trainer, None), work_records(work)
+                )
+            return self.workers.make(scenario, work, records)
         samples_class = import_plugin_class(work.samples, Samples, setting="make_samples samples")
         report_type = (
             None
@@ -317,9 +347,7 @@ class SampleMaker:
         with self.sources.opened(scenario) as stores:
             context = trainer_context(scenario, stores, work.trainer, report_type)
             samples = samples_class.from_config(work.samples_config, context=context, environ=self.environ)
-            record_ids = [record_id for record_set in work.sets for record_id in record_set.record_ids]
-            record_ids += [record_set.next_record_id for record_set in work.sets if record_set.next_record_id]
-            records = read_records(stores, context, record_ids)
+            records = read_records(stores, context, work_records(work))
             if samples.model_call_concurrency <= 0:
                 return MadeSamples(
                     tuple(made_set(samples, record_set, records, report_type) for record_set in work.sets)
@@ -329,6 +357,12 @@ class SampleMaker:
             ) as threads:
                 made = threads.map(lambda record_set: made_set(samples, record_set, records, report_type), work.sets)
                 return MadeSamples(tuple(made))
+
+
+def work_records(work: SampleWork) -> list[str]:
+    """The IDs of the records of the sets of ``work``, and of their next records."""
+    record_ids = [record_id for record_set in work.sets for record_id in record_set.record_ids]
+    return record_ids + [record_set.next_record_id for record_set in work.sets if record_set.next_record_id]
 
 
 def trainer_task_storage(stores: ScenarioStores, trainer: str) -> TaskStorage:
@@ -545,6 +579,7 @@ __all__ = [
     "SampleMaker",
     "SampleSources",
     "SampleWork",
+    "SampleWorkers",
     "ScenarioStores",
     "SetToMake",
     "StoredSampleSources",
@@ -554,4 +589,5 @@ __all__ = [
     "set_to_make",
     "trainer_context",
     "trainer_task_storage",
+    "work_records",
 ]

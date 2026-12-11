@@ -3,6 +3,7 @@ record IDs alone, equal to the samples that the stage made; a stage that sends i
 
 from __future__ import annotations
 
+import sys
 import threading
 from collections.abc import Sequence
 from dataclasses import replace
@@ -15,6 +16,7 @@ from recipes.minimal.report import RunReport
 from recipes.minimal.samples import PassedRuns
 from reef.config.layout import class_reference
 from reef.control.recipe.classic import ClassicRecipe
+from reef.control.recipe.host import HostedSampleWorkers, RecipeHostError, SubprocessHost
 from reef.control.recipe.interface import (
     MakeSamples,
     RecordArrived,
@@ -138,6 +140,84 @@ def test_the_service_makes_the_samples_that_the_stage_made_from_the_record_ids(
     expected = [(str(set_id), samples) for unit in units for set_id, samples in unit.samples]
     assert [(made_set.set_id, made_set.samples) for made_set in made.sets] == expected
     assert {made_set.status for made_set in made.sets} == {"ready"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("samples_class", "config", "report_type"),
+    [
+        (ReportSamples, {}, None),
+        (PassedRuns, {"min_score": 0.5}, class_reference(RunReport)),
+        (TrajectorySamples, {}, None),
+    ],
+)
+def test_a_sample_worker_makes_the_samples_that_the_service_makes_in_its_own_process(
+    storage, samples_class, config, report_type
+):
+    scenario_storage, session = storage
+    records = [call("i1"), report("r1", "i1", 0.9), call("i2"), report("r2", "i2", 0.7), call("i3")]
+    for record in records:
+        session.records.append(record)
+    context = PipelineContext("math", report_type=RunReport if report_type else None)
+    units = stage_units(samples_class.from_config(config, context=context, environ={}), records[:4])
+    work = work_of(units, samples_class, config, report_type)
+    # A set whose record is gone is missing in both.
+    work = replace(work, sets=(*work.sets, SetToMake("r9", "report", ("i9", "r9"))))
+    workers = HostedSampleWorkers(SubprocessHost())
+    try:
+        made = SampleMaker(StoredSampleSources(scenario_storage), {}, workers).make("math", work)
+    finally:
+        workers.close()
+
+    assert made == SampleMaker(StoredSampleSources(scenario_storage), {}).make("math", work)
+    assert made.sets[-1] == MadeSet("r9", "missing")
+
+
+@pytest.mark.unit
+def test_the_service_with_sample_workers_never_imports_the_samples_class(storage):
+    scenario_storage, session = storage
+    for record in (call("i1"), report("r1", "i1", 0.9)):
+        session.records.append(record)
+    module = "tests.support.worker_samples"
+    work = SampleWork(
+        "weights", "", f"{module}:WorkerOnlySamples", {}, None, (SetToMake("r1", "report", ("i1", "r1")),)
+    )
+    workers = HostedSampleWorkers(SubprocessHost())
+    try:
+        (made,) = SampleMaker(StoredSampleSources(scenario_storage), {}, workers).make("math", work).sets
+    finally:
+        workers.close()
+
+    assert made.status == "ready"
+    assert module not in sys.modules
+
+
+@pytest.mark.unit
+def test_a_sample_worker_that_died_fails_its_item_and_the_retry_starts_another(storage):
+    scenario_storage, session = storage
+    for record in (call("i1"), report("r1", "i1", 0.9)):
+        session.records.append(record)
+    work = SampleWork(
+        "weights", "", class_reference(ReportSamples), {}, None, (SetToMake("r1", "report", ("i1", "r1")),)
+    )
+    workers = HostedSampleWorkers(SubprocessHost())
+    maker = SampleMaker(StoredSampleSources(scenario_storage), {}, workers)
+    try:
+        maker.make("math", work)
+        ((first, _),) = workers.idle.values()
+        first.channel.connection.process.kill()
+        with pytest.raises(RecipeHostError):
+            maker.make("math", work)
+        assert workers.idle == {}
+        assert maker.make("math", work).sets[0].status == "ready"
+        ((second, _),) = workers.idle.values()
+        assert second is not first
+        # A worker that made nothing for idle_seconds is closed at the next item.
+        workers.idle_seconds = 0
+        workers.close_idle()
+        assert workers.idle == {} and not second.channel.alive()
+    finally:
+        workers.close()
 
 
 @pytest.mark.unit

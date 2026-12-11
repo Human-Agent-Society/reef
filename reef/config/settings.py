@@ -593,7 +593,8 @@ class ServiceSettings:
         public_path=("reef", "recipe_host"),
         help=(
             "Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only "
-            "Python's variables), or a RecipeHost plugin reference."
+            "Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples "
+            "service also makes each recipe's samples in a worker process of that host, not in its own process."
         ),
     )
     task_import_manifest: str | None = config_option(
