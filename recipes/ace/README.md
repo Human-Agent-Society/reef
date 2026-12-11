@@ -63,6 +63,9 @@ playbook.
 To keep each lesson as a separate skill that the agent opens on demand, use [ReasoningBank](../reasoning_bank/README.md).
 To improve harness text on fixed tasks with a scorer, use [GEPA](../gepa/README.md).
 
+For the native benchmark runner and a no-learning baseline, see the
+[ServeLearnBench example](examples/servelearnbench/README.md).
+
 ## Configuration
 
 `recipe.implementation: reef.control.recipe.harness:HarnessEvolutionRecipe` selects Reef's harness recipe, and
@@ -93,7 +96,9 @@ Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../.
 
 ## Results
 
-No measured results.
+One historical Qwen3-32B run on the first `banking_l1` window scored ACE **24/41** and Blind **27/41**.
+The [results page](examples/servelearnbench/RESULTS.md) records the exact setup and limits; this is no improvement
+or paper-reproduction claim. The [reproduction audit](AUDIT.md) tracks the remaining comparison work.
 
 ## Differences from the paper
 
@@ -113,6 +118,8 @@ ace/
   examples/serve.yaml    an online deployment on pi
   examples/recipe.yaml   its recipe file, which a scenario mounts: the method ace and the none policy
   examples/seed/rules.md the first tree: base rules
+  examples/servelearnbench/ native benchmark driver and finite Volt campaign
+  AUDIT.md               reproduction scope and component ownership
 ```
 
 The method is in [`reef/train/harness_backend/methods/ace/`](../../reef/train/harness_backend/methods/ace/):
@@ -128,4 +135,5 @@ ace/
 ```
 
 The method's tests are in [`tests/train/harness_backend/methods/ace/`](../../tests/train/harness_backend/methods/ace/),
-and the example's in [`tests/recipes/ace/`](../../tests/recipes/ace/).
+and the example's in [`tests/recipes/ace/`](../../tests/recipes/ace/). The benchmark HTTP contract is in
+[`test_servelearnbench_ace.py`](../../tests/api/harness/test_servelearnbench_ace.py).

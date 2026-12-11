@@ -1,0 +1,15 @@
+# Submit the explicit bundle made by prepare_volt.sh with --tar.
+# The model, Reef and benchmark run together; Volt archives /volt/artifacts.
+cluster: aws-1
+project: your-volt-project
+name: reef-slb-qwen3-32b-tp2
+description: Qwen3-32B on two GB200 GPUs with Reef ACE and Blind window-zero runs; outputs archived by Volt.
+image: vllm/vllm-openai@sha256:6755b858d1dd7098b48c4239c0c13533a9ebf2887ce4e3ae8b73dc6ab546c6e0
+command:
+- /bin/bash
+- /volt/code/recipes/ace/examples/servelearnbench/run_volt.sh
+resources:
+  machine_type: p6e-gb200.36xlarge
+  num_gpus: 2
+  disk_gb: 6500
+timeout: 8h
