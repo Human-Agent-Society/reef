@@ -130,7 +130,7 @@ def build_trainer(
     return Trainer.build(
         scenario,
         records,
-        pipeline_factory=partial(TrainingPipeline.of, spec.stages, host=spec.recipe_host),
+        pipeline_factory=partial(TrainingPipeline.of, spec.stages, host=spec.recipe_host, data_service=data_service),
         job_loop=job_loop,
         root=root,
         job_parameters=spec.job_parameters,
