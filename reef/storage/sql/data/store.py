@@ -66,6 +66,7 @@ from reef.storage.data.store import (
     RolloutCallTotals,
     ScenarioHold,
     StoredItem,
+    StoredSet,
 )
 from reef.storage.data.task_collections import TaskCollection
 from reef.storage.data.tasks import TaskFileStore
@@ -121,7 +122,9 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     def __init__(
         self,
-        tables: tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table],
+        tables: tuple[
+            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
+        ],
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directories: SegmentStore | None = None,
@@ -286,6 +289,25 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     def holding_scenarios(self, owner: str, kind: str, names: Sequence[str]) -> tuple[str, ...]:
         return self.item_sets.holding_scenarios(owner, kind, names)
+
+    def create_set(
+        self,
+        owner: str,
+        kind: str,
+        *,
+        name: str | None = None,
+        source_key: str | None = None,
+        attributes: Mapping[str, Any] | None = None,
+    ) -> tuple[StoredSet, bool]:
+        return self.item_sets.create_set(owner, kind, name=name, source_key=source_key, attributes=attributes)
+
+    def stored_sets(
+        self, owner: str, kind: str, *, names: Sequence[str] | None = None, source_key: str | None = None
+    ) -> tuple[StoredSet, ...]:
+        return self.item_sets.stored_sets(owner, kind, names=names, source_key=source_key)
+
+    def update_set(self, owner: str, kind: str, name: str, attributes: Mapping[str, Any]) -> StoredSet | None:
+        return self.item_sets.update_set(owner, kind, name, attributes)
 
     def scenarios_with_records(self, owner: str) -> tuple[str, ...]:
         return self.item_uses.scenarios_with_records(owner)
