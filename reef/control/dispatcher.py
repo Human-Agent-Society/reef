@@ -19,6 +19,7 @@ from reef.artifact.sources import SourceFiles
 from reef.control import ingest
 from reef.control.candidates import ScenarioCandidates
 from reef.control.operational_metrics import OperationalMetrics
+from reef.control.recipe.host import HostedSampleWorkers, ProcessHost
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.committer import ComponentArtifact
@@ -207,6 +208,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         self.coordination = coordination
         #: The background workers of the services that this process runs; the dispatcher stops them first.
         self.workers = workers if workers is not None else ServiceWorkers()
+        #: The sample workers of this process's samples service, when its recipes run out of control's process.
+        self.sample_workers: HostedSampleWorkers | None = None
         #: The services that this process runs. Control runs the trainers' local workers, ``served_models`` and
         #: the store watcher.
         self.services = ServiceSet.of(components)
@@ -366,13 +369,18 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             # Control runs the record selections with its loaded scenarios and wakes their trainers. The samples
             # service makes the samples of the record sets that control queued.
             stage_environ = {} if recipes is None else recipes.stage_environ()
+            # Where recipes run out of control's process, their samples classes run out of this one too.
+            host = self.live.recipe_host
+            self.sample_workers = (
+                HostedSampleWorkers(host) if self.services.runs_samples and isinstance(host, ProcessHost) else None
+            )
             self.workers.add(
                 SamplesWorker(
                     self.queue,
                     LocalSampleProducers(self.registry, self.local_workers) if self.services.runs_control else None,
                     worker_id=instance_id("samples"),
                     maker=(
-                        SampleMaker(StoredSampleSources(self.record_storage), stage_environ)
+                        SampleMaker(StoredSampleSources(self.record_storage), stage_environ, self.sample_workers)
                         if self.services.runs_samples
                         else None
                     ),
@@ -1239,6 +1247,11 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             self.workers.stop()
         except BaseException as exc:
             errors.append(exc)
+        if self.sample_workers is not None:
+            try:
+                self.sample_workers.close()
+            except BaseException as exc:
+                errors.append(exc)
         if self.background_threads.metrics_thread is not None:
             self.background_threads.metrics_thread.join()
             self.operational_metrics.record()
