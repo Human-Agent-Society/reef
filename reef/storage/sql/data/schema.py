@@ -441,7 +441,7 @@ class ItemSets(SchemaStep):
 
     The ``set_id`` of a trajectory's metadata, when it is a non-empty string, becomes ``trajectory_sets``, a list of
     that one name, and leaves the metadata. A trajectory sample that a scenario's stage made from its records
-    (``origin`` with a ``component``) joins the set ``samples:<scenario>`` (``record_samples_set``).
+    (``origin`` with a ``component``) joins the set ``samples:<scenario>`` (``record_samples_key``).
     ``data_item_set`` then gets one row for each set of each task and trajectory: the names of its ``benchmarks`` or
     ``trajectory_sets``. The step reads the items a page at a time, and parses only the metadata whose text has one
     of these keys.
