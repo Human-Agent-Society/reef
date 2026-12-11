@@ -26,6 +26,7 @@ from typing import Any
 
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
+from reef.core.errors import UpstreamStatusError
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
 from reef.core.values import JsonValue, require_integer
 from reef.inference.anthropic import NATIVE_REQUEST_KEYS, anthropic_request, anthropic_response
@@ -761,7 +762,13 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             self._client.generate_path,
             self._client.payload(call.request, call.prompt_ids, call.sampling_params, stream=False),
         )
-        captured = self._client.parse(native)
+        try:
+            captured = self._client.parse(native)
+        except ValueError as exc:
+            # The engine answered, but without the sample: its failure, which a 400 would lay on the caller's request.
+            raise UpstreamStatusError(
+                f"the engine's answer is not usable: {exc}", status=502, is_unusable_answer=True
+            ) from exc
         response = self._response_from_capture(call, captured, call.tool_parser)
         if not call.anthropic:
             return response, response

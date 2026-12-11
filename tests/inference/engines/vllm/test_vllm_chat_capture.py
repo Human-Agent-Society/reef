@@ -12,7 +12,7 @@ from aiohttp.test_utils import TestServer
 from reef_client.provider_protocol import fold_stream, stream_events
 from tests.support.tokenizers import FakeTokenizer, TemplateTokenizer
 
-from reef.core.errors import inference_aborted
+from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.inference.engines.vllm.chat import (
     ParsedToolCall,
     VLLMGenerateClient,
@@ -146,12 +146,14 @@ def test_vllm_facade_rejects_a_response_without_one_logprob_per_token() -> None:
 
     async def run(base_url, received):
         backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=FakeTokenizer())
-        with pytest.raises(ValueError, match="one log probability per sampled token"):
+        # The engine's answer lacks the sample: its failure (502), where a ``ValueError`` would be a bad request.
+        with pytest.raises(UpstreamStatusError, match="one log probability per sampled token") as failure:
             await backend.inference(
                 live_artifact(),
                 "/v1/chat/completions",
                 {"model": "m", "messages": [{"role": "user", "content": "hello"}], "max_completion_tokens": 2},
             )
+        assert failure.value.status == 502 and failure.value.is_unusable_answer
 
     asyncio.run(serve(body, run))
 
