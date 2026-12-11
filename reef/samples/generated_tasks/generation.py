@@ -30,11 +30,13 @@ import queue
 import tempfile
 from abc import ABC, abstractmethod
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from reef.core import AgentRecord
-from reef.core.job_data import TaskSample
+from reef.core.job_data import TaskSample, sample_from_dict, sample_to_dict
 from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.tasks.split import TaskSplit, TaskSplitConflictError, extend_split_by_source
 from reef.core.values import require_integer
@@ -253,6 +255,62 @@ class DeliveryOutcome(SupportsReceipt):
     """
 
     error: str
+
+
+def generation_receipt(generation: int) -> str:
+    """The receipt of the job of ``generation``: ``generation-<generation>``, with five digits at least."""
+    return f"generation-{generation:05d}"
+
+
+def job_to_json(job: GenerationJob | DeliveryJob) -> dict[str, Any]:
+    """The JSON form of ``job``, which ``job_from_json`` reads back: ``generation``, the job's generation, or null for
+    a delivery; and ``source_records``, the job's source records as ``AgentRecord.to_json`` writes them, empty for a
+    delivery."""
+    if isinstance(job, DeliveryJob):
+        return {"generation": None, "source_records": []}
+    return {"generation": job.generation, "source_records": [record.to_json() for record in job.source_records]}
+
+
+def job_from_json(value: Mapping[str, Any]) -> GenerationJob | DeliveryJob:
+    """The job that ``job_to_json`` wrote as ``value``. ``KeyError``, ``TypeError`` or ``ValueError`` for a malformed
+    value."""
+    generation = value["generation"]
+    if generation is None:
+        return DeliveryJob(receipt=DELIVERY_RECEIPT)
+    records = tuple(AgentRecord.from_json(record) for record in value["source_records"])
+    return GenerationJob(receipt=generation_receipt(generation), generation=generation, source_records=records)
+
+
+def outcome_to_json(outcome: GenerationOutcome | DeliveryOutcome) -> dict[str, Any]:
+    """The JSON form of ``outcome``, which ``outcome_from_json`` reads back: ``error``, and for a generation also
+    ``generation``, ``is_complete`` and ``tasks``, each task as ``sample_to_dict`` writes it."""
+    if isinstance(outcome, DeliveryOutcome):
+        return {"error": outcome.error}
+    return {
+        "generation": outcome.generation,
+        "is_complete": outcome.is_complete,
+        "tasks": [sample_to_dict(task) for task in outcome.tasks],
+        "error": outcome.error,
+    }
+
+
+def outcome_from_json(receipt: str, value: Mapping[str, Any]) -> GenerationOutcome | DeliveryOutcome:
+    """The outcome of the job ``receipt`` that ``outcome_to_json`` wrote as ``value``: a ``DeliveryOutcome`` for
+    ``DELIVERY_RECEIPT``, else a ``GenerationOutcome``. ``KeyError``, ``TypeError`` or ``ValueError`` for a malformed
+    value."""
+    if receipt == DELIVERY_RECEIPT:
+        return DeliveryOutcome(receipt=receipt, error=value["error"])
+    tasks = tuple(sample_from_dict(task) for task in value["tasks"])
+    task_samples = tuple(task for task in tasks if isinstance(task, TaskSample))
+    if len(task_samples) != len(tasks):
+        raise TypeError("a generation's tasks are task samples")
+    return GenerationOutcome(
+        receipt=receipt,
+        generation=value["generation"],
+        tasks=task_samples,
+        is_complete=value["is_complete"],
+        error=value["error"],
+    )
 
 
 class GenerationRunner:
@@ -574,9 +632,9 @@ class GenerationRequests(ABC):
 
     ``submit`` takes a job; ``poll`` returns how each job that ended since the last poll ended: a
     ``GenerationOutcome`` or ``DeliveryOutcome`` with the job's receipt, or ``Failed`` for a job that did not finish.
-    Purpose: the stage submits jobs (``GeneratedTaskStage.start_round``, ``deliver_later``) and polls them
-    (``finished_rounds``). ``LocalGenerations`` runs each job in this process;
-    ``reef.samples.service.QueuedGenerations`` sends it to the samples service.
+    Purpose: the stage submits jobs (``GeneratedTaskStage.start_round``, ``deliver_later``) to its
+    ``LaterGenerations`` and polls them (``finished_rounds``). Control runs them: ``LocalGenerations`` runs each job in
+    control's process, and ``reef.samples.service.QueuedGenerations`` sends it to the samples service.
     """
 
     @abstractmethod
@@ -592,13 +650,54 @@ class GenerationRequests(ABC):
         return
 
 
+class LaterGenerations(GenerationRequests):
+    """Keeps each job of a stage for control to run, and holds the outcomes that come back.
+
+    Values: ``submitted`` holds the jobs that ``submit`` took and ``take_submitted`` has not given, in order;
+    ``outcomes`` the outcomes that ``deliver`` took and ``poll`` has not given, in order. After ``close``, ``submit``
+    takes no job.
+    Purpose: a generated-task stage with rounds holds one, so the stage runs no job and opens no queue. The recipe
+    asks control to run each job (``reef.control.recipe.interface.GenerateTasks``), and gives the stage each outcome
+    (``CallFinished``).
+    """
+
+    def __init__(self) -> None:
+        self.submitted: list[GenerationJob | DeliveryJob] = []
+        self.outcomes: list[GenerationOutcome | DeliveryOutcome | Failed] = []
+        self.closed = False
+
+    def submit(self, job: GenerationJob | DeliveryJob) -> bool:
+        if self.closed:
+            return False
+        self.submitted.append(job)
+        return True
+
+    def take_submitted(self) -> tuple[GenerationJob | DeliveryJob, ...]:
+        """The jobs that ``submit`` took since the last call, in order; they are not given again."""
+        submitted = tuple(self.submitted)
+        self.submitted.clear()
+        return submitted
+
+    def deliver(self, outcomes: tuple[GenerationOutcome | DeliveryOutcome | Failed, ...]) -> None:
+        """Take the outcomes of jobs that ``take_submitted`` gave, for the next ``poll``."""
+        self.outcomes.extend(outcomes)
+
+    def poll(self) -> list[GenerationOutcome | DeliveryOutcome | Failed]:
+        outcomes, self.outcomes = self.outcomes, []
+        return outcomes
+
+    def close(self) -> None:
+        self.closed = True
+
+
 class LocalGenerations(GenerationRequests):
     """Runs each job at once, on the caller's thread, with ``runner``.
 
     Values: ``runner`` is the stage's ``GenerationRunner``. ``outcomes`` holds the outcomes that ``poll`` has not
     returned. A job that raises ends as ``Failed``. After ``close``, ``submit`` takes no job.
-    Purpose: a stage without a samples queue, as in a test or a pipeline that no dispatcher runs, runs its rounds
-    with it; the call blocks the trainer for the length of the round.
+    Purpose: control runs the jobs of a stage with it when it has no samples queue, as in a test or a pipeline that
+    no dispatcher runs (``reef.control.trainers.pipeline.TrainingPipeline``); the call blocks the trainer for the
+    length of the round.
     """
 
     def __init__(self, runner: GenerationRunner) -> None:

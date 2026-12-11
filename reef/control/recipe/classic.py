@@ -22,7 +22,9 @@ from reef.control.recipe.interface import (
     Activate,
     ArtifactEvaluated,
     ArtifactMade,
+    CallFinished,
     ControlQueries,
+    GenerateTasks,
     JobEnded,
     JobPlan,
     JobPlanEntry,
@@ -51,9 +53,12 @@ from reef.control.recipe.interface import (
 from reef.core.activation import ActivationRule
 from reef.core.job_data import SAMPLE_KINDS, JobData, Sample, TaskSample, TrajectorySample, WrittenSamples
 from reef.core.training_request import TrainingRequest
+from reef.execution.jobs import Failed
 from reef.samples import Samples
 from reef.samples.base import SampleResult, SetResult
 from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.generation import job_to_json, outcome_from_json
+from reef.samples.generated_tasks.samples import GeneratedTaskStage
 from reef.samples.service.making import set_to_make
 from reef.samples.staleness import ServedArtifacts, lags_behind
 from reef.train.jobs import Jobs
@@ -94,7 +99,9 @@ class ClassicRecipe(RecipeAlgorithm):
       (``SampleRequests.deliver``), and the stage takes them in (``advance``);
     - after each event, each unit that the stage made ready becomes ``MakeSamples``, each sample that it made from no
       set ``MakeNamedSample``, and the records that it ended ``SkipRecords``. The sets whose samples the stage asks
-      the samples service for (``SampleRequests.take_sent``) become ``RequestSamples``;
+      the samples service for (``SampleRequests.take_sent``) become ``RequestSamples``, and the generation and
+      delivery jobs of a generated-task stage (``GeneratedTaskStage.take_generation_jobs``) ``GenerateTasks``, whose
+      end (``CallFinished``) goes back to the stage (``generations_ended``);
     - new served artifacts make the recipe judge its untrained samples against ``max_artifact_lag``
       (``lags_behind``): ``MarkStale``;
     - a free job slot, in ``auto`` mode, gives ``StartJob`` of the next automatic job (``automatic_entries``) when it
@@ -159,6 +166,10 @@ class ClassicRecipe(RecipeAlgorithm):
                 )
             )
             self.stage.advance(time.monotonic())
+        elif isinstance(event, CallFinished) and isinstance(self.stage, GeneratedTaskStage):
+            outcome = Failed(event.call_id) if event.result is None else outcome_from_json(event.call_id, event.result)
+            self.stage.generations_ended((outcome,))
+            self.stage.advance(time.monotonic())
         elif isinstance(event, JobEnded):
             self.stage.job_ended(event.outcome)
         elif isinstance(event, ServedChanged):
@@ -174,6 +185,8 @@ class ClassicRecipe(RecipeAlgorithm):
         sent = self.stage.requests.take_sent()
         if sent:
             decisions.append(RequestSamples(tuple(set_to_make(record_set) for record_set in sent)))
+        if isinstance(self.stage, GeneratedTaskStage):
+            decisions.extend(GenerateTasks(job.receipt, job_to_json(job)) for job in self.stage.take_generation_jobs())
         if isinstance(event, TrainingRequested):
             decisions.append(self.request_job(event.request, control))
         elif isinstance(event, JobSlotFree):

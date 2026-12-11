@@ -21,7 +21,8 @@ from reef.core.components import RECORDS_COMPONENT
 from reef.core.job_data import SampleKind
 from reef.core.reports import Report
 from reef.observability import ExperimentLogger
-from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples.generated_tasks.training import TASK_STORE_NAME
 from reef.samples.service import QueuedGenerations, QueuedSampleSets
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
@@ -232,7 +233,8 @@ def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: 
     - Its record sets (``TrainingPipeline.use_sample_queue``): the recipe asks for their samples, and the pipeline
       queues them (``QueuedSampleSets``). In a process that runs the samples service, only when its class calls a
       model (``Samples.model_call_concurrency``); the stage makes the other samples itself.
-    - The jobs of a generated-task stage's rounds (``QueuedGenerations``), always, so the stage owns no thread.
+    - The jobs of a generated-task stage's rounds (``TrainingPipeline.use_generations``, ``QueuedGenerations``),
+      always: the recipe asks for them, and the pipeline queues them, so the stage owns no thread and no queue.
     """
     pipeline = trainer.pipeline
     queue = spec.sample_queue
@@ -251,9 +253,9 @@ def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: 
                 report_type=spec.report_type,
             )
         )
-    stage = pipeline.stage
-    if isinstance(stage, GeneratedTaskStage) and isinstance(pipeline.samples, GeneratedTaskSamples):
-        stage.use_generations(
+    task_storage = pipeline.context.task_storage
+    if isinstance(pipeline.samples, GeneratedTaskSamples) and task_storage is not None:
+        pipeline.use_generations(
             QueuedGenerations(
                 queue,
                 scenario,
@@ -262,6 +264,6 @@ def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: 
                 samples=pipeline.samples,
                 samples_config=samples_config,
                 report_type=spec.report_type,
-                task_store=stage.task_store,
+                task_store=task_storage.open(TASK_STORE_NAME),
             )
         )

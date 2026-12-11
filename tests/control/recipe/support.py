@@ -101,7 +101,7 @@ def generated(round_number: int, *indices: int) -> tuple[HarborTask, ...]:
 
 
 class InlineGenerations(GenerationRequests):
-    """Runs each generation and delivery job the moment it is submitted, on this thread, with the stage's runner
+    """Runs each generation and delivery job the moment control submits it, on this thread, with the stage's runner
     (``runner``, bound once the stage exists), so a test reads the outcome right away. A job that raises ends as
     ``Failed``; after ``close``, or before a runner is bound, it takes no job."""
 
@@ -203,7 +203,7 @@ def rounds(
         {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, "generation_retry_seconds": 0, **config}
     )
     generation = GeneratedTaskSamples(
-        context, sample_settings, task_generator=task_generator, generator_client=service, generations=worker
+        context, sample_settings, task_generator=task_generator, generator_client=service
     )
     built = CommittingPipeline(
         context,
@@ -211,6 +211,7 @@ def rounds(
         samples=generation,
         jobs=job_data_stage(batch_settings, context),
     )
+    built.use_generations(worker)
     worker.runner = built.stage.generation_runner
     return built, service
 
