@@ -179,6 +179,19 @@ def test_native_job_options_reject_rollouts_that_the_steps_do_not_divide(global_
 
 
 @pytest.mark.unit
+def test_a_checkpoint_of_a_rollout_that_reported_no_reward_has_no_reward_for_retention(tmp_path, dataset_args) -> None:
+    stack, _, _ = dataset_stack(tmp_path)
+    stack.group.rank_metrics = [{"train/pg_loss": -0.1}]
+    try:
+        stack.component.submit(dataset_job(stack, "job-0"))
+        assert finished(stack.component, "job-0").state == "finished"
+        # A reward of 0 would rank the checkpoint among the scored ones under the best_reward policy.
+        assert read_json(stack.storage._record_path(1))["reward"] is None
+    finally:
+        stack.component.close()
+
+
+@pytest.mark.unit
 def test_a_dataset_job_trains_slimes_own_rollouts_and_saves_every_interval(tmp_path, dataset_args) -> None:
     stack, events, group = dataset_stack(tmp_path)
     try:
