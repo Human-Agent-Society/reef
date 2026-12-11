@@ -556,10 +556,20 @@ def create_stored_set(data: DataAccess, owner: str, kind: str, body: Mapping[str
     return {"owner": owner, **stored.to_json()}, created
 
 
-def read_stored_sets(data: DataAccess, owner: str, kind: str, *, source_key: str) -> dict[str, Any]:
-    """The stored set of ``kind`` of ``owner`` with ``source_key``, as ``{owner, sets}``: a list of that one set
-    (``create_stored_set``), or an empty list when there is none."""
-    found = data.require_store().stored_sets(owner, kind, source_key=source_key)
+def read_stored_sets(
+    data: DataAccess, owner: str, kind: str, *, source_key: str | None = None, names: Sequence[str] = ()
+) -> dict[str, Any]:
+    """The stored sets of ``kind`` of ``owner`` (``create_stored_set``), as ``{owner, sets}``: the one set with
+    ``source_key``, or the sets among ``names``. A source key or a name without a stored set gives no entry.
+    ``ValueError`` for more than ``MAX_QUERY_LIMIT`` names."""
+    if len(names) > MAX_QUERY_LIMIT:
+        raise ValueError(f"a read of sets names at most {MAX_QUERY_LIMIT} sets")
+    store = data.require_store()
+    found = (
+        store.stored_sets(owner, kind, source_key=source_key)
+        if source_key
+        else store.stored_sets(owner, kind, names=list(names))
+    )
     return {"owner": owner, "sets": [stored.to_json() for stored in found]}
 
 

@@ -234,10 +234,9 @@ def register_data_routes(
             body = await read_object(request)
             made, created = await asyncio.to_thread(create_stored_set, data, owner, kind, body)
             return web.json_response(made, status=201 if created else 200)
-        if request.query.get("source_key"):
-            found = await asyncio.to_thread(
-                read_stored_sets, data, owner, kind, source_key=request.query["source_key"]
-            )
+        source_key, names = request.query.get("source_key") or None, request.query.getall("name", [])
+        if source_key or names:
+            found = await asyncio.to_thread(read_stored_sets, data, owner, kind, source_key=source_key, names=names)
             return web.json_response(found)
         before = query_int(request, "before", 0)
         listing = await asyncio.to_thread(
