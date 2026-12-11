@@ -79,6 +79,18 @@ class TimePassed(RecipeEvent):
 
 
 @dataclass(frozen=True)
+class SampleServiceStarted(RecipeEvent):
+    """Control queues the samples of the recipe's record sets for the samples service from now on: the recipe asks
+    for them (``RequestSamples``) and gets them in ``SamplesMade``, in place of making them itself. It has no
+    fields."""
+
+    kind: ClassVar[str] = "sample_service_started"
+
+    def fields_json(self) -> dict[str, Any]:
+        return {}
+
+
+@dataclass(frozen=True)
 class TrainingModeChanged(RecipeEvent):
     """The scenario's training mode changed: ``training_mode`` is ``auto`` or ``manual``, the mode of the jobs that
     start from now on. A recipe gets it only for a mode that it supports (``RecipeFacts.training_modes``)."""
@@ -279,6 +291,8 @@ def event_from_json(value: Mapping[str, Any]) -> RecipeEvent:
         )
     if kind == TimePassed.kind:
         return TimePassed(value["now"])
+    if kind == SampleServiceStarted.kind:
+        return SampleServiceStarted()
     if kind == TrainingModeChanged.kind:
         return TrainingModeChanged(value["training_mode"])
     if kind == ServedChanged.kind:

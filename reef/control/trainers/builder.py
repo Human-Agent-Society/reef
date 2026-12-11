@@ -21,7 +21,6 @@ from reef.core.components import RECORDS_COMPONENT
 from reef.core.job_data import SampleKind
 from reef.core.reports import Report
 from reef.observability import ExperimentLogger
-from reef.samples.generated_tasks.samples import GeneratedTaskSamples
 from reef.samples.generated_tasks.training import TASK_STORE_NAME
 from reef.samples.service import QueuedGenerations, QueuedSampleSets
 from reef.samples.service.records import ServiceRecordReader
@@ -274,20 +273,20 @@ def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: 
                 scenario,
                 component=component,
                 trainer=trainer_key,
-                samples=pipeline.samples,
+                samples_class=pipeline.facts.samples_class,
                 samples_config=samples_config,
                 report_type=spec.report_type,
             )
         )
     task_storage = pipeline.stores.task_storage
-    if isinstance(pipeline.samples, GeneratedTaskSamples) and task_storage is not None:
+    if pipeline.facts.generates_tasks and task_storage is not None:
         pipeline.use_generations(
             QueuedGenerations(
                 queue,
                 scenario,
                 component=component,
                 trainer=trainer_key,
-                samples=pipeline.samples,
+                samples_class=pipeline.facts.samples_class,
                 samples_config=samples_config,
                 report_type=spec.report_type,
                 task_store=task_storage.open(TASK_STORE_NAME),

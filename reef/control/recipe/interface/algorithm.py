@@ -79,8 +79,9 @@ class RecipeFacts:
     None: the samples that the recipe keeps ready, the fewest and the most samples of one job.
     ``builds_job_data_in_batches`` says whether the recipe builds a job's data in several answers.
     ``model_call_concurrency`` is the non-negative number of sample sets whose samples the samples service makes at
-    once. ``staleness_rule`` is the non-empty name of the rule by which the recipe judges a sample stale, when its
-    stages name none: a judgment holds for one served commit under one rule. Purpose: ``RecipeAlgorithm.describe`` gives it, so that control reads no object of the recipe (RFC #1861
+    once. ``samples_class`` is the non-empty ``package.module:ClassName`` of the samples class, which the samples
+    service builds to make samples, and which names the staleness rule when the stages name none.
+    ``generates_tasks`` says whether the recipe generates tasks (``GenerateTasks``). Purpose: ``RecipeAlgorithm.describe`` gives it, so that control reads no object of the recipe (RFC #1861
     step 2).
     """
 
@@ -94,7 +95,8 @@ class RecipeFacts:
     max_job_samples: int | None
     builds_job_data_in_batches: bool
     model_call_concurrency: int
-    staleness_rule: str
+    samples_class: str
+    generates_tasks: bool
 
     def __post_init__(self) -> None:
         if not self.training_modes or not self.training_modes <= set(TRAINING_MODES):
@@ -111,8 +113,10 @@ class RecipeFacts:
         concurrency = self.model_call_concurrency
         if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 0:
             raise ValueError("model_call_concurrency is a non-negative integer")
-        if not isinstance(self.staleness_rule, str) or not self.staleness_rule:
-            raise ValueError("staleness_rule is a non-empty string")
+        if not isinstance(self.samples_class, str) or ":" not in self.samples_class:
+            raise ValueError("samples_class is a package.module:ClassName")
+        if not isinstance(self.generates_tasks, bool):
+            raise ValueError("generates_tasks is a bool")
 
     def to_json(self) -> dict[str, Any]:
         """These facts as a JSON object, which ``from_json`` reads back. The sets are sorted lists."""
@@ -127,7 +131,8 @@ class RecipeFacts:
             "max_job_samples": self.max_job_samples,
             "builds_job_data_in_batches": self.builds_job_data_in_batches,
             "model_call_concurrency": self.model_call_concurrency,
-            "staleness_rule": self.staleness_rule,
+            "samples_class": self.samples_class,
+            "generates_tasks": self.generates_tasks,
         }
 
     @classmethod
@@ -144,7 +149,8 @@ class RecipeFacts:
             max_job_samples=value["max_job_samples"],
             builds_job_data_in_batches=value["builds_job_data_in_batches"],
             model_call_concurrency=value["model_call_concurrency"],
-            staleness_rule=value["staleness_rule"],
+            samples_class=value["samples_class"],
+            generates_tasks=value["generates_tasks"],
         )
 
 

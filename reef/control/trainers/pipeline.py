@@ -58,6 +58,7 @@ from reef.control.recipe.interface import (
     RecordsConsumed,
     RequestSamples,
     SampleOrigin,
+    SampleServiceStarted,
     SamplesMade,
     SampleSummary,
     SaveTaskResults,
@@ -80,7 +81,6 @@ from reef.core.values import JsonValue
 from reef.execution.jobs import Failed
 from reef.observability import ExperimentLogger
 from reef.samples import NoSamples, Samples, SampleStage
-from reef.samples.base import LaterSampleRequests
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (
     GenerationRequests,
@@ -242,8 +242,8 @@ class TrainingPipeline:
         #: no samples queue runs them (``task_generations``); None until first used.
         self.local_generation_runner: GenerationRunner | None = None
         #: The name of the stage's staleness rule (``staleness_rule``); without one, the recipe's
-        #: (``RecipeFacts.staleness_rule``). A judgment holds for one served commit under one rule.
-        self.staleness_rule = self.recipe.describe().staleness_rule if staleness_rule is None else staleness_rule
+        #: samples class (``RecipeFacts.samples_class``). A judgment holds for one served commit under one rule.
+        self.staleness_rule = self.recipe.describe().samples_class if staleness_rule is None else staleness_rule
         #: The selection whose step runs now, which checks that its worker still holds the work before each write;
         #: None outside a step.
         self.selection: Selection | None = None
@@ -824,7 +824,7 @@ class TrainingPipeline:
         stage keeps them (``LaterSampleRequests``), the recipe asks for them (``RequestSamples``), and the pipeline
         queues them with ``sample_sets``. Call it before the pipeline gives a record."""
         self.sample_sets = sample_sets
-        self.recipe.stage.use_requests(LaterSampleRequests())
+        self.give(SampleServiceStarted())
 
     def use_stores(self, stores: PipelineStores) -> None:
         """Write ``stores`` for this pipeline, in place of the memory samples that a pipeline starts with. Call it
