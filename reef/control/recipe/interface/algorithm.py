@@ -10,7 +10,7 @@ from typing import Any, Literal
 from reef.control.recipe.interface.decisions import RecipeDecision
 from reef.control.recipe.interface.events import RecipeEvent
 from reef.core.job_data import SAMPLE_KINDS, Sample, SampleKind
-from reef.core.records_types import AgentRecord
+from reef.core.records_types import AgentRecord, RequestType
 from reef.core.values import JsonValue
 from reef.samples.staleness import ServedArtifacts
 
@@ -63,6 +63,84 @@ class SampleSummary:
         return cls(value["sample_id"], value["kind"], value["group"], value["origin"], value["split"])
 
 
+TRAINING_MODES = ("auto", "manual")
+
+
+@dataclass(frozen=True)
+class RecipeFacts:
+    """What control reads of a recipe once, when it mounts the recipe: the facts that do not change while the recipe
+    runs.
+
+    Values: ``training_modes`` is a non-empty subset of ``auto`` and ``manual``. ``request_types`` is a non-empty set
+    of the request types whose records the recipe reads. ``accepts_trajectories`` and ``accepts_imported_tasks`` say
+    whether a job trains uploaded trajectories and imported tasks. ``reads_requests`` says whether a manual job
+    reads the training request. ``buffer_size``, ``job_samples`` and ``max_job_samples`` are positive integers or
+    None: the samples that the recipe keeps ready, the fewest and the most samples of one job.
+    ``builds_job_data_in_batches`` says whether the recipe builds a job's data in several answers.
+    ``model_call_concurrency`` is the non-negative number of sample sets whose samples the samples service makes at
+    once. Purpose: ``RecipeAlgorithm.describe`` gives it, so that control reads no object of the recipe (RFC #1861
+    step 2).
+    """
+
+    training_modes: frozenset[str]
+    request_types: frozenset[RequestType]
+    accepts_trajectories: bool
+    accepts_imported_tasks: bool
+    reads_requests: bool
+    buffer_size: int | None
+    job_samples: int | None
+    max_job_samples: int | None
+    builds_job_data_in_batches: bool
+    model_call_concurrency: int
+
+    def __post_init__(self) -> None:
+        if not self.training_modes or not self.training_modes <= set(TRAINING_MODES):
+            raise ValueError(f"training_modes is a non-empty subset of {TRAINING_MODES}")
+        if not self.request_types or not all(isinstance(kind, RequestType) for kind in self.request_types):
+            raise ValueError("request_types is a non-empty set of RequestType")
+        for name in ("accepts_trajectories", "accepts_imported_tasks", "reads_requests", "builds_job_data_in_batches"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} is a bool")
+        for name in ("buffer_size", "job_samples", "max_job_samples"):
+            value = getattr(self, name)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+                raise ValueError(f"{name} is a positive integer or None")
+        concurrency = self.model_call_concurrency
+        if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 0:
+            raise ValueError("model_call_concurrency is a non-negative integer")
+
+    def to_json(self) -> dict[str, Any]:
+        """These facts as a JSON object, which ``from_json`` reads back. The sets are sorted lists."""
+        return {
+            "training_modes": sorted(self.training_modes),
+            "request_types": sorted(kind.value for kind in self.request_types),
+            "accepts_trajectories": self.accepts_trajectories,
+            "accepts_imported_tasks": self.accepts_imported_tasks,
+            "reads_requests": self.reads_requests,
+            "buffer_size": self.buffer_size,
+            "job_samples": self.job_samples,
+            "max_job_samples": self.max_job_samples,
+            "builds_job_data_in_batches": self.builds_job_data_in_batches,
+            "model_call_concurrency": self.model_call_concurrency,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> RecipeFacts:
+        """The facts that ``to_json`` wrote. ``KeyError`` or ``ValueError`` for a malformed value."""
+        return cls(
+            training_modes=frozenset(value["training_modes"]),
+            request_types=frozenset(RequestType(kind) for kind in value["request_types"]),
+            accepts_trajectories=value["accepts_trajectories"],
+            accepts_imported_tasks=value["accepts_imported_tasks"],
+            reads_requests=value["reads_requests"],
+            buffer_size=value["buffer_size"],
+            job_samples=value["job_samples"],
+            max_job_samples=value["max_job_samples"],
+            builds_job_data_in_batches=value["builds_job_data_in_batches"],
+            model_call_concurrency=value["model_call_concurrency"],
+        )
+
+
 class ControlQueries(ABC):
     """The reads that control answers for the recipe of one scenario, while the recipe handles an event.
 
@@ -112,13 +190,19 @@ class ControlQueries(ABC):
 class RecipeAlgorithm(ABC):
     """A recipe: control's algorithm for one scenario.
 
-    Operations: ``handle(event, control)`` returns the recipe's decisions for ``event``, a tuple of
+    Operations: ``describe()`` gives the recipe's ``RecipeFacts``. ``handle(event, control)`` returns the recipe's
+    decisions for ``event``, a tuple of
     ``RecipeDecision`` in the order control carries them out. It reads the scenario only through ``control``, and it
     acts only through its decisions: it calls no service and opens no store. Control gives the events of one scenario
     one at a time, in order, to the same object.
 
     Purpose: control mounts one on each scenario (RFC #1861).
     """
+
+    @abstractmethod
+    def describe(self) -> RecipeFacts:
+        """The recipe's facts, which do not change while it runs. Control reads them once, when it mounts the
+        recipe."""
 
     @abstractmethod
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:

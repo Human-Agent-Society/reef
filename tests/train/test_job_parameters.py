@@ -47,7 +47,6 @@ def test_a_job_gets_the_parameters_of_its_samples_kind() -> None:
     assert jobs.job_parameters(JobData("s:2", (TASK,)), ()) == {"objective": "provided:Objective"}
     # A harness step's data can hold no sample; it takes no parameters.
     assert jobs.job_parameters(JobData("s:3"), ()) == {}
-    assert jobs.experiment_config() == {"job_parameters": parameters}
 
 
 def training_request(**parameters: object) -> TrainingRequest:

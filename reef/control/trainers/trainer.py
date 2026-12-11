@@ -222,11 +222,10 @@ class Trainer:
         if pipeline.training_mode != training_mode:
             pipeline.close()
             raise ValueError("pipeline_factory must preserve the requested training_mode")
-        stage = pipeline.jobs
-        if trains and stage.job_samples is None:
+        if trains and pipeline.facts.job_samples is None:
             pipeline.close()
             raise PluginConfigError(
-                f"{type(stage).__name__} has no job_samples: set recipe.jobs.job-samples, "
+                "the recipe's jobs class has no job_samples: set recipe.jobs.job-samples, "
                 "the fewest samples one training job trains"
             )
         try:
@@ -277,7 +276,7 @@ class Trainer:
         self._job_loop = job_loop
         #: The fewest samples one job trains: automatic job data holds at least this many. None when the
         #: trainer trains nothing (it reads every record and is never ready).
-        self.job_samples = pipeline.jobs.job_samples if self.trains else None
+        self.job_samples = pipeline.facts.job_samples if self.trains else None
         self._state = dict(state)
         self._data_offset = 0
         self._data_sequence = 0

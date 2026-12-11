@@ -254,7 +254,10 @@ class TrainingPipeline:
         #: once whatever the stored judgments say, so a stage whose code changed under the same class and config
         #: judges the stored samples again.
         self.judged_once = False
-        self.supported_training_modes = self.jobs.supported_training_modes
+        #: What the recipe told control when it was mounted (``RecipeAlgorithm.describe``). Control reads no object
+        #: of the recipe.
+        self.facts = self.recipe.describe()
+        self.supported_training_modes = self.facts.training_modes
         self.training_requests: dict[str, TrainingRequest] = {}
         #: Whether this trainer takes each queued request, by ID. ``count_request_entries`` decides it once: it reads
         #: every sample of the request, and ``holds_job_data`` runs on each poll.
@@ -327,22 +330,22 @@ class TrainingPipeline:
     @property
     def required_request_types(self) -> frozenset[RequestType]:
         """The kinds of record that the trainer gives the pipeline: the stage's."""
-        return self.jobs.required_request_types
+        return self.facts.request_types
 
     @property
     def accepts_trajectories(self) -> bool:
         """Whether the trainer gives the pipeline uploaded trajectories."""
-        return self.jobs.accepts_trajectories
+        return self.facts.accepts_trajectories
 
     @property
     def accepts_imported_tasks(self) -> bool:
         """Whether the recipe trains the scenario's imported ``train`` tasks (``Jobs.accepts_imported_tasks``)."""
-        return self.jobs.accepts_imported_tasks
+        return self.facts.accepts_imported_tasks
 
     @property
     def buffer_size(self) -> int | None:
         """The most samples that one automatic job takes before group completion, or None for every sample."""
-        return self.jobs.buffer_size
+        return self.facts.buffer_size
 
     @property
     def training_mode(self) -> str:
@@ -401,7 +404,7 @@ class TrainingPipeline:
         if request is None or request.id in self.failed_requests:
             return request
         if not request.samples:
-            return request if self.jobs.reads_requests else None
+            return request if self.facts.reads_requests else None
         if request.id not in self.takes_request:
             try:
                 self.takes_request[request.id] = self.count_request_entries(request, all_stored=False) > 0
@@ -771,7 +774,7 @@ class TrainingPipeline:
             raise ValueError(f"this trainer cannot train the samples {sorted(untrainable)}")
         if len(kinds) > 1:
             raise ValueError("a request names samples of one kind: trajectories or tasks")
-        limit = self.jobs.max_job_samples
+        limit = self.facts.max_job_samples
         if limit is not None and entry_count > limit:
             raise ValueError(f"one job's data holds at most {limit} samples")
 
@@ -806,7 +809,7 @@ class TrainingPipeline:
         and ``request_entries`` takes them; a request that names none needs a stage that
         ``reads_requests``."""
         if not request.samples:
-            if not self.jobs.reads_requests:
+            if not self.facts.reads_requests:
                 raise ValueError("the request names no samples to train")
             return
         self.count_request_entries(request, all_stored=True)
@@ -1041,7 +1044,7 @@ class TrainingPipeline:
         The commit consumes every sample that the plan takes, including one that the recipe leaves out of the data.
         """
         data_id = f"{self.scenario}:request:{request.id}"
-        batches = self.jobs.builds_job_data_in_batches
+        batches = self.facts.builds_job_data_in_batches
         # The digest reads no content, so an unchanged request costs one query for each batch and no sample.
         identity = self.store.identity_digest(request.samples) if batches else ""
         written = self.written_request

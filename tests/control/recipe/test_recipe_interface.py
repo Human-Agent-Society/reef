@@ -25,6 +25,7 @@ from reef.control.recipe.interface import (
     MakeSamples,
     MarkStale,
     PutState,
+    RecipeFacts,
     RecordArrived,
     RecordsConsumed,
     RequestSamples,
@@ -184,6 +185,36 @@ def test_a_job_plan_names_each_sample_once_and_a_patch_replaces_a_trajectory_alo
 def test_a_value_refuses_what_its_definition_excludes(build, message):
     with pytest.raises(ValueError, match=message):
         build()
+
+
+FACTS = RecipeFacts(
+    training_modes=frozenset({"auto", "manual"}),
+    request_types=frozenset({RequestType.INFERENCE, RequestType.REPORT}),
+    accepts_trajectories=True,
+    accepts_imported_tasks=False,
+    reads_requests=False,
+    buffer_size=4,
+    job_samples=2,
+    max_job_samples=None,
+    builds_job_data_in_batches=False,
+    model_call_concurrency=0,
+)
+
+
+@pytest.mark.unit
+def test_recipe_facts_read_back_from_their_json_and_refuse_what_their_definition_excludes():
+    assert RecipeFacts.from_json(json.loads(json.dumps(FACTS.to_json()))) == FACTS
+    for change, message in (
+        ({"training_modes": frozenset()}, "training_modes is a non-empty subset"),
+        ({"training_modes": frozenset({"nightly"})}, "training_modes is a non-empty subset"),
+        ({"request_types": frozenset()}, "request_types is a non-empty set"),
+        ({"reads_requests": 1}, "reads_requests is a bool"),
+        ({"buffer_size": 0}, "buffer_size is a positive integer or None"),
+        ({"job_samples": True}, "job_samples is a positive integer or None"),
+        ({"model_call_concurrency": -1}, "model_call_concurrency is a non-negative integer"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            replace(FACTS, **change)
 
 
 @pytest.mark.unit
