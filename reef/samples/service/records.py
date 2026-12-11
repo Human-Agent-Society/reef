@@ -10,8 +10,8 @@ from urllib.parse import quote
 from reef.core.records_types import AgentRecord
 from reef.core.trajectory.index import RecordLink
 from reef.samples.context import RecordReader
-from reef.storage.scenario.record_items import used_records_named
 from reef.storage.scenario.data_service import read_json
+from reef.storage.scenario.record_items import used_records_named
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleStore
 
