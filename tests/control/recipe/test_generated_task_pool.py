@@ -18,23 +18,17 @@ from tests.control.recipe.support import (
     train_job,
 )
 
+from reef.control.recipe.interface import SaveTaskResults, WriteTaskDocuments
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
 from reef.samples.generated_tasks.generator import RolledOutTask
-from reef.samples.generated_tasks.pool import (
-    PoolReview,
-    RetiredTask,
-    TrainingPool,
-    pool_reviews,
-    retired_tasks,
-    task_uses,
-)
+from reef.samples.generated_tasks.pool import PoolReview, RetiredTask, pool_reviews, retired_tasks, task_uses
 from reef.samples.generated_tasks.results import rollout_results
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings, GeneratedTaskStage
-from reef.samples.generated_tasks.training import TaskUse, task_items
+from reef.samples.generated_tasks.training import TaskItem, TaskUse
 from reef.storage.data.tasks import TaskStore, TaskStoreError
-from reef.storage.scenario.samples import TrainerSamples, stage_item_id
+from reef.storage.scenario.samples import stage_item_id
 
 TASK_A, TASK_B, TASK_C = "harbor-00000-000", "harbor-00000-001", "harbor-00000-002"
 #: The review keys of a band and a spread, AutoEnvScaling's: a review retires a task whose pass rate is outside 0.25 to
@@ -59,10 +53,9 @@ def task_stage(stages: TrainingPipeline) -> GeneratedTaskStage:
     return stage
 
 
-def trainer_samples(stages: TrainingPipeline) -> TrainerSamples:
-    samples = task_stage(stages).trainer_samples
-    assert samples is not None
-    return samples
+def stage_items(stages: TrainingPipeline) -> dict[str, tuple[TaskItem, ...]]:
+    """The trainer's samples of generated tasks, by task name, as the stage lists them (``task_items``)."""
+    return task_stage(stages).task_items()
 
 
 def task_store(stages: TrainingPipeline) -> TaskStore:
@@ -72,10 +65,10 @@ def task_store(stages: TrainingPipeline) -> TaskStore:
 
 
 def pool_store(stages: TrainingPipeline) -> TaskStore:
-    """The task store that the stage's training pool writes its documents to."""
-    pool = task_stage(stages).task_training
-    assert isinstance(pool, TrainingPool)
-    return pool.store
+    """The task store to which control writes the documents that the stage's training pool keeps."""
+    store = stages.task_runner().task_store
+    assert store is not None
+    return store
 
 
 def look_until_ready(stages: TrainingPipeline) -> None:
@@ -95,12 +88,12 @@ def handed_out(stages: TrainingPipeline) -> list[str]:
 def waiting(stages: TrainingPipeline) -> list[str]:
     """Look for job data, then return the names of the tasks whose sample waits, in the order that jobs take them."""
     stages.ready(job_size(stages))
-    samples = task_items(trainer_samples(stages)).values()
+    samples = stage_items(stages).values()
     untrained = sorted(
         (sample for found in samples for sample in found if not sample.train_counts),
         key=lambda sample: sample.sequence,
     )
-    return [sample.sample.metadata["task"]["name"] for sample in untrained]
+    return [sample.task_name for sample in untrained]
 
 
 def submit(stages: TrainingPipeline) -> list[str]:
@@ -134,7 +127,7 @@ def test_with_pool_capacity_a_task_returns_to_the_pool_after_its_job_ends(tmp_pa
     assert waiting(stages) == [TASK_B, TASK_C, TASK_A]
     uses = task_uses(task_store(stages).documents())
     assert [(use.job_id, use.use_index) for use in uses[TASK_A]] == [("job-1", 0), ("job-2", 1)]
-    samples = task_items(trainer_samples(stages))[TASK_A]
+    samples = stage_items(stages)[TASK_A]
     assert [sample.sample_id for sample in samples] == [
         stage_item_id("tasks", f"generated-tasks/{TASK_A}"),
         stage_item_id("tasks", f"generated-tasks/{TASK_A}@1"),
@@ -349,7 +342,7 @@ def test_a_review_retires_a_waiting_task_before_it_trains_again(tmp_path: Path) 
     assert set(retired_tasks(task_store(stages).documents())) == {TASK_A}
     assert handed_out(stages) == [TASK_B], "task A waited in the pool when the review retired it"
     assert waiting(stages) == [TASK_B], "the scenario no longer uses the sample of task A that waited"
-    (trained,) = task_items(trainer_samples(stages))[TASK_A]
+    (trained,) = stage_items(stages)[TASK_A]
     assert trained.sample_id == stage_item_id("tasks", f"generated-tasks/{TASK_A}"), "the trained sample stays"
 
 
@@ -538,8 +531,14 @@ def test_a_restart_makes_the_next_samples_that_a_stop_left_out(
     config = {"pool_capacity": 2, "review_interval": 0}
     first = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0, 1)]), **config)
     names = submit(first)
-    # The service stops after the job's end saved the uses and before the pipeline stored the next samples.
-    monkeypatch.setattr(first, "carry_out", lambda decisions: None)
+    # The service stops after the job's end saved the uses and the results and before the pipeline stored the next
+    # samples.
+    carry_out = first.carry_out
+    monkeypatch.setattr(
+        first,
+        "carry_out",
+        lambda decisions: carry_out([d for d in decisions if isinstance(d, (WriteTaskDocuments, SaveTaskResults))]),
+    )
     first.job_ended(finished_job("job-1", dict.fromkeys(names, (1.0, 0.0))))
     monkeypatch.undo()
     assert waiting(first) == []

@@ -67,6 +67,8 @@ from reef.control.recipe.interface import (
     StorePublishedTasks,
     TimePassed,
     TrainingRequested,
+    WithdrawSamples,
+    WriteTaskDocuments,
 )
 from reef.control.recipe.stages import PipelineSettings, staleness_rule
 from reef.core.job_data import JobOutcome, SampleKind, WrittenSamples
@@ -466,10 +468,13 @@ class TrainingPipeline:
         - ``RequestSamples``: the sets wait for the next ``produce``, which queues them (``use_sample_queue``).
         - ``GenerateTasks``: the job runs (``task_generations``); ``produce`` gives back how it ended. The results
           whose save failed are saved again first.
+        - ``WriteTaskDocuments``: each document is written to the trainer's task store, once.
+        - ``WithdrawSamples``: each named sample that is the trainer's own and that no job of the trainer trained is
+          removed (``TrainerSamples.delete_samples``).
         - ``SaveTaskResults``: each result is saved in the trainer's task store unless its task has one
           (``GenerationRunner.save_result``).
-        - ``StorePublishedTasks``: each task's sample, read from the task store, is stored as ``MakeNamedSample`` stores
-          a sample, under ``sample_name``.
+        - ``StorePublishedTasks``: the sample of each task's use, read from the task store, is stored as
+          ``MakeNamedSample`` stores a sample, under ``sample_name``.
         - ``LogMetrics``: the values go to the scenario's experiment logger (``PipelineContext.experiment_logger``).
 
         After new samples, the pipeline reads the store again (``read_store``).
@@ -513,6 +518,23 @@ class TrainingPipeline:
                     self.generation_runner.save_unsaved_results()
                 if not self.task_generations().submit(job):
                     self.refused_jobs.append(decision.call_id)
+            elif isinstance(decision, WriteTaskDocuments):
+                task_store = self.task_runner().task_store
+                if task_store is None:
+                    raise ValueError(f"scenario {self.scenario!r}: task documents need the scenario's task store")
+                self.check_lease()
+                for key, document in decision.documents:
+                    task_store.write_document(key=key, document=document)
+            elif isinstance(decision, WithdrawSamples):
+                trainer = self.store.trainer
+                removable = [
+                    entry.sample_id
+                    for entry in self.store.listed(decision.sample_ids)
+                    if entry.component == trainer and not entry.train_counts.get(trainer)
+                ]
+                if removable:
+                    self.check_lease()
+                    self.store.delete_samples(removable)
             elif isinstance(decision, SaveTaskResults):
                 runner = self.task_runner()
                 for result in decision.results:
@@ -521,8 +543,10 @@ class TrainingPipeline:
                 task_store = self.task_runner().task_store
                 if task_store is None:
                     raise ValueError(f"scenario {self.scenario!r}: published tasks need the scenario's task store")
-                for generation, published in decision.tasks:
-                    task = readable_task_item(task_store, self.scenario, generation, published)
+                for to_store in decision.tasks:
+                    task = readable_task_item(
+                        task_store, self.scenario, to_store.generation, to_store.task, use_index=to_store.use_index
+                    )
                     if task is not None:
                         named = ((f"{prefix}{sample_name(task)}", task),)
                         stored = self.write_record_samples(None, (), named, stale=False) or stored

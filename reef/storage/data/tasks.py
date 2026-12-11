@@ -371,7 +371,7 @@ class TaskReads(ABC):
 
     Purpose: control gives one to the stages of a scenario's trainers (``PipelineContext.task_reads``): the
     scenario's ``TaskStorage`` in one process, or the data service's reads of the stores
-    (``reef.storage.data.task_reads.ServiceTaskReads``).
+    (``reef.storage.scenario.data_service.ServiceTaskReads``).
     """
 
     @abstractmethod

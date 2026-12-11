@@ -20,7 +20,7 @@ from reef.core.reports import Report
 from reef.core.trajectory.index import RecordLink
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.storage.data.tasks import TaskReads, TaskStorage
-from reef.storage.scenario.samples import TrainerSamples
+from reef.storage.scenario.samples import SampleListing, TrainerSamples
 
 
 class RecordReader(ABC):
@@ -85,9 +85,13 @@ class PipelineContext:
     #: Opens the generated task stores of the scenario. ``None`` if the trainer has no scenario session.
     task_storage: TaskStorage | None = None
     #: Opens the reads of the scenario's task stores, which the stages read: the data service's
-    #: (``reef.storage.data.task_reads.ServiceTaskReads``), or ``task_storage`` in one process. None at construction
+    #: (``reef.storage.scenario.data_service.ServiceTaskReads``), or ``task_storage`` in one process. None at construction
     #: reads through ``task_storage``, and is None only without it.
     task_reads: TaskReads | None = None
+    #: Lists the scenario's stored samples without content, which the stages read: the data service's
+    #: (``reef.storage.scenario.data_service.ServiceSampleListing``), or the sample store of ``samples`` in one process. None
+    #: at construction lists through ``samples``, and is None only without it.
+    sample_listing: SampleListing | None = None
     #: The training samples of the scenario as this trainer reads them, such as its uploads, its imported tasks and
     #: the samples that its samples class makes. ``None`` if the trainer has no scenario session: the pipeline then
     #: keeps its samples in memory.
@@ -103,6 +107,8 @@ class PipelineContext:
     def __post_init__(self) -> None:
         if self.task_reads is None:
             object.__setattr__(self, "task_reads", self.task_storage)
+        if self.sample_listing is None and self.samples is not None:
+            object.__setattr__(self, "sample_listing", self.samples.store)
         if self.training_mode not in ("auto", "manual"):
             raise ValueError("training_mode must be 'auto' or 'manual'")
         if not isinstance(self.job_parameters, Mapping) or set(self.job_parameters) - set(SAMPLE_KINDS):

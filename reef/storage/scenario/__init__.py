@@ -9,6 +9,8 @@
 - ``samples`` holds the training samples of a scenario and its training state.
 - ``evaluations`` defines the store of the artifact evaluations that clients ask a scenario for.
 - ``observer`` wraps a scenario storage to report accepted records and commits to an observer.
+- ``data_service`` reads a scenario's task stores and lists its samples through the data service's routes, for
+  recipe code in control (``DataServiceReads``).
 - ``task_import`` wraps a scenario storage, so that each scenario that opens gets its owner, its record items and
   the deployment's imported Harbor tasks.
 

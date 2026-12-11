@@ -16,8 +16,8 @@ from reef.control.recipe.interface.plan import JobPlan
 from reef.core.job_data import Sample, sample_from_dict, sample_to_dict
 from reef.core.values import JsonValue
 from reef.samples.generated_tasks.results import TaskRolloutResult
+from reef.samples.generated_tasks.training import TaskToStore
 from reef.samples.service.making import SetToMake
-from reef.storage.data.tasks import StoredTask
 
 
 def check_ids(ids: tuple[str, ...], name: str) -> None:
@@ -281,28 +281,63 @@ class SaveTaskResults(RecipeDecision):
 
 @dataclass(frozen=True)
 class StorePublishedTasks(RecipeDecision):
-    """Store the sample of each published train task of ``tasks`` as the trainer's sample.
+    """Store each sample of a published train task of ``tasks`` as the trainer's sample.
 
-    Values: ``tasks`` is a non-empty tuple of pairs ``(generation, task)``: a non-negative generation number and the
-    ``StoredTask`` that the generation published to ``train``, each task name once. Control reads each task's files
-    from the trainer's generated-task store and stores its sample under ``sample_name``, as ``MakeNamedSample`` does; a
-    task whose files cannot be read now is left out. Purpose: a generated-task stage names the published tasks whose
-    samples the pipeline does not hold, so the stage reads no task file.
+    Values: ``tasks`` is a non-empty tuple of ``TaskToStore`` with distinct pairs of task name and use. Control reads
+    each task's files from the trainer's generated-task store and stores the sample of its use under
+    ``sample_name``, as ``MakeNamedSample`` does; a task whose files cannot be read now is left out. Purpose: a
+    generated-task stage names the samples that it needs, so the stage reads no task file.
     """
 
     kind: ClassVar[str] = "store_published_tasks"
-    tasks: tuple[tuple[int, StoredTask], ...]
+    tasks: tuple[TaskToStore, ...]
 
     def __post_init__(self) -> None:
-        check_ids(tuple(task.name for _, task in self.tasks), "the names of tasks")
-        for generation, task in self.tasks:
-            if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
-                raise ValueError("a published task's generation is a non-negative int")
-            if task.split != "train":
-                raise ValueError(f"task {task.name!r} is not a train task")
+        check_ids(tuple(f"{task.task.name}@{task.use_index}" for task in self.tasks), "the uses of tasks")
 
     def fields_json(self) -> dict[str, Any]:
-        return {"tasks": [{"generation": generation, "task": task.to_json()} for generation, task in self.tasks]}
+        return {"tasks": [task.to_json() for task in self.tasks]}
+
+
+@dataclass(frozen=True)
+class WriteTaskDocuments(RecipeDecision):
+    """Write each document of ``documents`` to the trainer's generated-task store.
+
+    Values: ``documents`` is a non-empty tuple of pairs ``(key, text)`` with distinct non-empty keys. A document is
+    written once: control writes each one, and an identical document that the store holds changes nothing
+    (``TaskStore.write_document``). Purpose: a generated-task stage's training pool keeps its uses, retirements and
+    reviews.
+    """
+
+    kind: ClassVar[str] = "write_task_documents"
+    documents: tuple[tuple[str, str], ...]
+
+    def __post_init__(self) -> None:
+        check_ids(tuple(key for key, _ in self.documents), "the keys of documents")
+        if not all(isinstance(text, str) for _, text in self.documents):
+            raise ValueError("a document is text")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"documents": [{"key": key, "text": text} for key, text in self.documents]}
+
+
+@dataclass(frozen=True)
+class WithdrawSamples(RecipeDecision):
+    """The stored samples ``sample_ids`` no longer train: control removes each one that is the trainer's own and
+    that no job of the trainer trained, and keeps the others.
+
+    Values: ``sample_ids`` is a non-empty tuple of distinct sample IDs. Purpose: a generated-task stage withdraws the
+    waiting samples of the tasks that its training pool retired.
+    """
+
+    kind: ClassVar[str] = "withdraw_samples"
+    sample_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        check_ids(self.sample_ids, "sample_ids")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"sample_ids": list(self.sample_ids)}
 
 
 @dataclass(frozen=True)
@@ -370,9 +405,11 @@ def decision_from_json(value: Mapping[str, Any]) -> RecipeDecision:
     if kind == SaveTaskResults.kind:
         return SaveTaskResults(tuple(TaskRolloutResult.from_document(result) for result in value["results"]))
     if kind == StorePublishedTasks.kind:
-        return StorePublishedTasks(
-            tuple((entry["generation"], StoredTask.from_json(entry["task"])) for entry in value["tasks"])
-        )
+        return StorePublishedTasks(tuple(TaskToStore.from_json(entry) for entry in value["tasks"]))
+    if kind == WriteTaskDocuments.kind:
+        return WriteTaskDocuments(tuple((entry["key"], entry["text"]) for entry in value["documents"]))
+    if kind == WithdrawSamples.kind:
+        return WithdrawSamples(tuple(value["sample_ids"]))
     if kind == PutState.kind:
         return PutState(value["key"], value["value"])
     if kind == LogMetrics.kind:
