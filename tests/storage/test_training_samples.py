@@ -115,6 +115,40 @@ def test_a_listing_shows_the_samples_without_reading_their_content(scenario, mon
     assert scenario.samples.listing(after_sequence=listed[-1].sequence) == ()
 
 
+def test_a_stage_saves_its_trajectory_samples_in_one_create_and_keeps_the_others_when_one_conflicts(
+    scenario, monkeypatch
+):
+    samples, data = scenario.samples.for_trainer("a"), scenario.data
+    create, read_many, create_sizes = data.create, data.read_many, []
+
+    def counted(owner, items):
+        create_sizes.append(len(items))
+        return create(owner, items)
+
+    monkeypatch.setattr(data, "create", counted)
+    grid = tuple((f"a:r{index}:0", trajectory(f"t{index}")) for index in range(5))
+    assert samples.write_record_samples(None, (), grid) == 5
+    assert create_sizes == [5]
+    assert scenario.ids(trainer="a") == [stage_item_id("math", name) for name, _ in grid]
+
+    # Another process saves one of the samples, with other content, after the read: its item wins.
+    raced_id = stage_item_id("math", "a:r6:0")
+    others = [upload(raced_id, "first", math="train")]
+
+    def raced(owner, item_ids, **options):
+        found = read_many(owner, item_ids, **options)
+        if others:
+            create("acme", [others.pop()])
+        return found
+
+    monkeypatch.setattr(data, "read_many", raced)
+    late = (("a:r5:0", trajectory("t5")), ("a:r6:0", trajectory("other")), ("a:r7:0", trajectory("t7")))
+    assert samples.write_record_samples(None, (), late) == 2
+    assert create_sizes == [5, 3, 1, 1, 1]
+    assert scenario.samples.read((raced_id,))[0].sample == trajectory("first")
+    assert set(scenario.ids(trainer="a")) >= {stage_item_id("math", "a:r5:0"), stage_item_id("math", "a:r7:0")}
+
+
 def test_get_reads_the_samples_of_the_ids_that_the_scenario_uses_in_item_order(scenario):
     scenario.data.create("acme", [upload("t1", math="train"), upload("t2"), upload("t3", math="train")])
     assert [stored.sample_id for stored in scenario.samples.read(("t3", "t1", "t2", "missing"))] == ["t1", "t3"]

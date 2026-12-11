@@ -481,13 +481,37 @@ class TrainerSamples:
         trajectory set ``record_samples_set(scenario)``. An item that exists stays as it is,
         so a stage that makes a sample again, after a restart, changes nothing. ``record_ids`` is empty for samples
         that a stage made from no record set.
+
+        The items get their sequences in the order of ``samples``. One read finds the items that exist, and one
+        ``create`` saves each run of trajectory samples between two task samples, so the number of store calls does
+        not grow with the number of trajectory samples.
         """
         store, trainer = self.store, self.trainer
+        named = [(stage_item_id(store.scenario, name), sample) for name, sample in samples]
+        # One read, without content, finds the samples that exist.
+        item_ids = [item_id for item_id, _ in named]
+        existing = {item.item_id for item in store.data.read_many(store.owner, item_ids, content=False)}
+
+        def _created(items: list[NewItem]) -> int:
+            """Create ``items`` in one call and return how many are new. When another process made one of them
+            first, with other content, its item wins: the others are then created one by one."""
+            try:
+                store.data.create(store.owner, items)
+                return len(items)
+            except ItemConflictError:
+                if len(items) == 1:
+                    return 0
+                return sum(_created([item]) for item in items)
+
         new = 0
-        for name, sample in samples:
-            item_id = stage_item_id(store.scenario, name)
-            if store.data.read(store.owner, item_id) is not None:
+        # The trajectory samples between two task samples go to the store in one call, so the items keep the order
+        # of ``samples`` and a stage's samples cost one transaction, not one for each sample.
+        trajectories: list[NewItem] = []
+        for item_id, sample in named:
+            if item_id in existing:
                 continue
+            # A name that ``samples`` gives twice is one item: the first one.
+            existing.add(item_id)
             origin = {
                 "scenario": store.scenario,
                 "component": trainer,
@@ -500,23 +524,22 @@ class TrainerSamples:
                 **({STALE_KEY: True} if stale else {}),
                 **(lineage or {}),
             }
-            try:
-                if isinstance(sample, TrajectorySample):
-                    group_id = {} if sample.group_id is None else {"group_id": sample.group_id}
-                    in_set = {"trajectory_sets": [record_samples_set(store.scenario)]}
-                    item = NewItem(
-                        item_id, dict(sample.trajectory), {"kind": "trajectory", **metadata, **group_id, **in_set}
-                    )
-                    store.data.create(store.owner, [item])
-                else:
-                    with tempfile.TemporaryDirectory(prefix="reef-stage-task-") as directory:
-                        task = shutil.copytree(sample.task_path, Path(directory) / item_id)
-                        task_metadata = {"kind": "task", **metadata, "task_metadata": dict(sample.metadata)}
-                        store.data.create(store.owner, [NewItem(item_id, task, task_metadata)])
-            except ItemConflictError:
-                # Another process made the same sample first: its item wins.
-                continue
-            new += 1
+            if isinstance(sample, TrajectorySample):
+                group_id = {} if sample.group_id is None else {"group_id": sample.group_id}
+                in_set = {"trajectory_sets": [record_samples_set(store.scenario)]}
+                trajectories.append(
+                    NewItem(item_id, dict(sample.trajectory), {"kind": "trajectory", **metadata, **group_id, **in_set})
+                )
+            else:
+                if trajectories:
+                    new += _created(trajectories)
+                    trajectories = []
+                with tempfile.TemporaryDirectory(prefix="reef-stage-task-") as directory:
+                    task = shutil.copytree(sample.task_path, Path(directory) / item_id)
+                    task_metadata = {"kind": "task", **metadata, "task_metadata": dict(sample.metadata)}
+                    new += _created([NewItem(item_id, task, task_metadata)])
+        if trajectories:
+            new += _created(trajectories)
         store.state.consume_records(trainer, record_ids)
         return new
 
