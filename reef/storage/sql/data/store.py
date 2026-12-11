@@ -29,7 +29,6 @@ connections, the locks and the SQL of their dialect.
 
 from __future__ import annotations
 
-import hashlib
 import shutil
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -90,7 +89,13 @@ from reef.storage.sql.data.sets import ItemSets
 from reef.storage.sql.data.uses import ItemUses
 from reef.storage.sql.data.writes import ItemWrites
 from reef.storage.sql.schema_upgrades import upgrade_schema
-from reef.storage.sql.setup import enable_wal, postgres_url, validate_postgres_schema
+from reef.storage.sql.setup import (
+    advisory_lock_key,
+    enable_wal,
+    postgres_url,
+    resolve_advisory_lock_namespace,
+    validate_postgres_schema,
+)
 
 
 #: The seconds that one ``maintain`` gives ``CallTotals.fill_call_totals``; the next call goes on where it stopped.
@@ -515,8 +520,10 @@ class PostgresDataStore(SQLDataStore):
         segments: SegmentStore | None = None,
         job_directories: SegmentStore | None = None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        advisory_lock_namespace: str | None = None,
     ) -> None:
         validate_postgres_schema(schema)
+        self.advisory_lock_namespace = resolve_advisory_lock_namespace(schema, advisory_lock_namespace)
         metadata = MetaData(schema=schema)
         tables = data_tables(metadata, sqlite=False)
         super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds)
@@ -526,7 +533,7 @@ class PostgresDataStore(SQLDataStore):
             )
         except ModuleNotFoundError:
             raise ReefError("the PostgreSQL data store requires the reef-infra[postgres] extra") from None
-        key = int.from_bytes(hashlib.sha256(f"reef-data-schema:{schema}".encode()).digest()[:8], "big", signed=True)
+        key = advisory_lock_key("reef-data-schema", namespace=self.advisory_lock_namespace)
         self.schema = schema
         with self.engine.begin() as connection:
             # Serialize the check-then-create of the schema across deployments that start together.
@@ -602,9 +609,7 @@ class PostgresDataStore(SQLDataStore):
         # A session lock on its own connection: a pack runs several transactions and writes segments between them.
         if self.engine is None:
             raise ReefError("the data store is closed")
-        key = int.from_bytes(
-            hashlib.sha256(f"reef-data-pack:{self.schema}:{owner}".encode()).digest()[:8], "big", signed=True
-        )
+        key = advisory_lock_key("reef-data-pack", owner, namespace=self.advisory_lock_namespace)
         with self.engine.connect() as connection:
             locked = bool(connection.scalar(select(func.pg_try_advisory_lock(key))))
             connection.commit()
@@ -625,8 +630,7 @@ class PostgresDataStore(SQLDataStore):
         # no listing of the scenario, so their order does not matter to such a reader.
         alone = set(scenarios)
         for scenario in sorted(alone | set(shared)):
-            name = f"reef-data-use:{self.schema}:{owner}:{scenario}"
-            key = int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big", signed=True)
+            key = advisory_lock_key("reef-data-use", owner, scenario, namespace=self.advisory_lock_namespace)
             lock = func.pg_advisory_xact_lock(key) if scenario in alone else func.pg_advisory_xact_lock_shared(key)
             connection.execute(select(lock))
 

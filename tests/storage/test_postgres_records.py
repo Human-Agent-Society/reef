@@ -226,3 +226,124 @@ def test_deployment_selects_record_backend(backend, request, tmp_path):
                 scenario.records.append(record())
         finally:
             dispatcher.close()
+
+
+def _fake_postgres_engine(monkeypatch, module_path: str):
+    """Patch ``create_engine`` in ``module_path`` and record compiled advisory-lock SQL statements."""
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+
+    from sqlalchemy.dialects import postgresql
+
+    executed: list[str] = []
+
+    class FakeResult:
+        def __init__(self, scalar_val=None, rows=()):
+            self._scalar = scalar_val
+            self._rows = list(rows)
+
+        def scalars(self):
+            return self
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+        def __iter__(self):
+            return iter(self._rows)
+
+    class FakeConnection:
+        dialect = postgresql.dialect()
+
+        def _run_ddl_visitor(self, *args, **kwargs):
+            pass
+
+        def execute(self, stmt, *args, **kwargs):
+            sql = str(stmt.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+            executed.append(sql)
+            if "schema_version" in sql and sql.lstrip().upper().startswith("SELECT"):
+                from reef.storage.sql.scenario.postgres import POSTGRES_SCHEMA_VERSION
+
+                return FakeResult(rows=[POSTGRES_SCHEMA_VERSION])
+            if "data_schema_version" in sql and sql.lstrip().upper().startswith("SELECT"):
+                return FakeResult(rows=[])
+            return FakeResult()
+
+        def scalar(self, stmt, *args, **kwargs):
+            self.execute(stmt, *args, **kwargs)
+            return True
+
+        def commit(self):
+            pass
+
+    @contextmanager
+    def begin_ctx():
+        yield FakeConnection()
+
+    engine = MagicMock()
+    engine.begin.side_effect = begin_ctx
+    engine.connect.side_effect = begin_ctx
+    monkeypatch.setattr(f"{module_path}.create_engine", lambda *a, **kw: engine)
+    return executed
+
+
+def test_advisory_lock_namespace_defaults_and_validation():
+    from reef.storage.sql.setup import advisory_lock_key, resolve_advisory_lock_namespace
+
+    assert resolve_advisory_lock_namespace("my_schema", None) == "my_schema"
+    assert resolve_advisory_lock_namespace("my_schema", "worker_1") == "worker_1"
+    with pytest.raises(ValueError, match="advisory_lock_namespace"):
+        resolve_advisory_lock_namespace("my_schema", "")
+    with pytest.raises(ValueError, match="advisory_lock_namespace"):
+        resolve_advisory_lock_namespace("my_schema", "   ")
+
+    k_default = advisory_lock_key("reef-data-pack", "owner", namespace="my_schema")
+    k_same = advisory_lock_key("reef-data-pack", "owner", namespace=resolve_advisory_lock_namespace("my_schema", None))
+    k_other = advisory_lock_key("reef-data-pack", "owner", namespace="worker_2")
+    assert k_default == k_same
+    assert k_default != k_other
+
+
+def test_postgres_stores_scope_advisory_locks_by_namespace(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+
+    from reef.storage.data.tasks import LocalTaskFileStore
+    from reef.storage.sql.coordination.store import PostgresCoordinationDatabase
+    from reef.storage.sql.data.call_totals import CallTotals
+    from reef.storage.sql.data.store import PostgresDataStore
+    from reef.storage.sql.scenario.postgres import PostgresScenarioDatabase
+    from reef.storage.sql.setup import advisory_lock_key
+
+    rec_sql = _fake_postgres_engine(monkeypatch, "reef.storage.sql.scenario.postgres")
+    db = PostgresRecordDatabase("postgresql://u@localhost/db", schema="shared_schema", advisory_lock_namespace="w1")
+    assert str(advisory_lock_key("reef-record-schema", namespace="w1")) in rec_sql[0]
+    with pytest.raises(ValueError, match="database URL"):
+        PostgresScenarioDatabase(db, advisory_lock_namespace="w2")
+    db.close()
+
+    coord_sql = _fake_postgres_engine(monkeypatch, "reef.storage.sql.coordination.store")
+    coord = PostgresCoordinationDatabase(
+        "postgresql://u@localhost/db", schema="shared_coord", advisory_lock_namespace="w1"
+    )
+    assert str(advisory_lock_key("reef-coordination-schema", namespace="w1")) in coord_sql[0]
+    coord.close()
+
+    data_sql = _fake_postgres_engine(monkeypatch, "reef.storage.sql.data.store")
+    monkeypatch.setattr("reef.storage.sql.data.store.upgrade_schema", lambda *a, **kw: None)
+    monkeypatch.setattr(CallTotals, "start_call_total_fill", lambda self, conn: None)
+    store = PostgresDataStore(
+        "postgresql://u@localhost/db",
+        LocalTaskFileStore(tmp_path / "tasks"),
+        schema="shared_data",
+        advisory_lock_namespace="w1",
+    )
+    assert str(advisory_lock_key("reef-data-schema", namespace="w1")) in data_sql[0]
+    with store.pack_lock("owner1") as locked:
+        assert locked
+    assert any(str(advisory_lock_key("reef-data-pack", "owner1", namespace="w1")) in s for s in data_sql)
+    conn = MagicMock()
+    store.lock_scenarios(conn, "owner1", ["scen1"])
+    assert conn.execute.called
+    store.close()
