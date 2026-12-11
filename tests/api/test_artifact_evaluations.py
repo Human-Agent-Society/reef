@@ -1492,6 +1492,57 @@ def test_collection_average_controls_progress_and_activation(
     asyncio.run(run())
 
 
+def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_reopens_it(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+    queue = dispatcher.queue
+
+    async def run() -> None:
+        evaluations = ArtifactEvaluations(dispatcher)
+        store_end = evaluations.results.end
+        retries: list[threading.Thread] = []
+
+        def end_while_a_retry_arrives(current, evaluation_id, request, **ending):
+            if not retries:
+                entered = threading.Event()
+
+                def run_retry():
+                    entered.set()
+                    evaluations.retry("s", evaluation_id)
+
+                retries.append(threading.Thread(target=run_retry))
+                retries[0].start()
+                assert entered.wait(timeout=5)
+                # The retry waits for the scenario's lock, which the settle holds from its read of the rollouts:
+                # it cannot finish while the end is stored. An end that is stored under no lock lets it finish.
+                retries[0].join(timeout=5)
+            return store_end(current, evaluation_id, request, **ending)
+
+        evaluations.results.end = end_while_a_retry_arrives
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
+            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
+            scored = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+            queue.finish(EVALUATIONS_QUEUE, scored.id, "w", {"score": RolloutScore(0.0).to_json()})
+            failed = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+            queue.fail(EVALUATIONS_QUEUE, failed.id, "w", "the sandbox stopped", retryable=False)
+            for _ in range(200):
+                if retries and not retries[0].is_alive():
+                    break
+                await asyncio.sleep(0.05)
+            # The retry found the ended evaluation and opened it again: no result hides the rollout that runs again.
+            route = f"/reef/scenarios/s/evaluations/{accepted['evaluation_id']}"
+            reopened = await (await client.get(route, headers=AUTH)).json()
+            assert (reopened["state"], reopened["policy_evaluation"]) == ("running", None)
+            again = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+            assert again.id == failed.id
+            queue.finish(EVALUATIONS_QUEUE, again.id, "w", {"score": RolloutScore(1.0).to_json()})
+            answer = await finished(client, accepted["evaluation_id"])
+            assert (answer["state"], answer["mean_score"]) == ("finished", 0.5)
+
+    asyncio.run(run())
+
+
 def test_an_evaluation_with_num_samples_runs_that_many_tasks_chosen_by_their_names(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
 
