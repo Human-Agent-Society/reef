@@ -45,6 +45,9 @@ The Reef server: its address, authentication and scenario limits.
    ``reef.routing-manifest`` : string : unset
        Path of the manifest that routes requests among external targets, for a deployment that trains nothing. Unset turns routing off; reef.routing-deployment holds the router's settings.
 
+   ``reef.recipe-host`` : plugin : unset
+       Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only Python's variables), or a RecipeHost plugin reference.
+
    ``reef.allow-implicit-scenario-creation`` : boolean : true
        Let a report or a record import create a scenario that does not exist yet. When false, such a request gets HTTP 404.
 

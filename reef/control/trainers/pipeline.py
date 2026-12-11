@@ -41,6 +41,7 @@ from itertools import batched
 from typing import Any, Literal
 
 from reef.control.recipe.classic import REQUEST_BATCH_SAMPLES, ClassicRecipe
+from reef.control.recipe.host import InProcessHost, RecipeHost
 from reef.control.recipe.interface import (
     CallFinished,
     ControlQueries,
@@ -52,6 +53,7 @@ from reef.control.recipe.interface import (
     MakeNamedSample,
     MakeSamples,
     MarkStale,
+    RecipeAlgorithm,
     RecipeDecision,
     RecipeEvent,
     RecordArrived,
@@ -183,12 +185,26 @@ class TrainingPipeline:
 
     @classmethod
     def of(
-        cls, stages: PipelineSettings, context: PipelineContext, *, stores: PipelineStores | None = None
+        cls,
+        stages: PipelineSettings,
+        context: PipelineContext,
+        *,
+        stores: PipelineStores | None = None,
+        host: RecipeHost | None = None,
     ) -> TrainingPipeline:
         """The pipeline of one scenario for the recipe's ``stages``: each class from its config, the jobs class with
         the samples class, and the stages' staleness bound. A samples config that still holds the bound under its
-        older key gives the bound (``PipelineSettings.with_max_artifact_lag``)."""
+        older key gives the bound (``PipelineSettings.with_max_artifact_lag``). With a ``host`` other than
+        ``InProcessHost``, the recipe runs where the host starts it (``RecipeHost.start``)."""
         stages = stages.with_max_artifact_lag(stages.max_artifact_lag)
+        if host is not None and not isinstance(host, InProcessHost):
+            return cls(
+                context,
+                recipe=host.start(stages, context),
+                staleness_rule=staleness_rule(stages),
+                max_artifact_lag=stages.max_artifact_lag,
+                stores=stores,
+            )
         samples = Samples.referenced_class(stages.samples).from_config(
             stages.samples.config, context=context, environ=stages.environ
         )
@@ -213,16 +229,24 @@ class TrainingPipeline:
         staleness_rule: str | None = None,
         max_artifact_lag: int | None = 0,
         stores: PipelineStores | None = None,
+        recipe: RecipeAlgorithm | None = None,
     ) -> None:
         self.context = context
         self.scenario = context.scenario
-        #: The trainer's recipe: the samples class and the jobs class through the decision interface. It holds the
-        #: samples class's stage (``stage``), and judges the samples against ``max_artifact_lag``.
-        self.recipe = ClassicRecipe(
-            NoSamples() if samples is None else samples,
-            NoJobData(context) if jobs is None else jobs,
-            context,
-            max_artifact_lag=max_artifact_lag,
+        if recipe is not None and (samples is not None or jobs is not None):
+            raise ValueError("a pipeline takes a recipe, or its samples and jobs classes, not both")
+        #: The trainer's recipe, which control reaches only through ``RecipeAlgorithm``: the ``recipe`` given, such as
+        #: one in another process, else the classic recipe of the samples class and the jobs class, which judges the
+        #: samples against ``max_artifact_lag``.
+        self.recipe: RecipeAlgorithm = (
+            ClassicRecipe(
+                NoSamples() if samples is None else samples,
+                NoJobData(context) if jobs is None else jobs,
+                context,
+                max_artifact_lag=max_artifact_lag,
+            )
+            if recipe is None
+            else recipe
         )
         #: The reads that the pipeline answers for its recipe.
         self.queries = PipelineQueries(self)
@@ -310,19 +334,27 @@ class TrainingPipeline:
         self.set_training_mode(context.training_mode)
 
     @property
+    def classic_recipe(self) -> ClassicRecipe:
+        """The recipe as an object of this process. ``TypeError``: the recipe runs in another process
+        (``RecipeHost``), and control reaches it only through ``RecipeAlgorithm``."""
+        if not isinstance(self.recipe, ClassicRecipe):
+            raise TypeError(f"the recipe of scenario {self.scenario!r} runs in another process")
+        return self.recipe
+
+    @property
     def samples(self) -> Samples:
-        """The recipe's samples class."""
-        return self.recipe.samples
+        """The recipe's samples class (``classic_recipe``)."""
+        return self.classic_recipe.samples
 
     @property
     def jobs(self) -> Jobs:
-        """The recipe's jobs class."""
-        return self.recipe.jobs
+        """The recipe's jobs class (``classic_recipe``)."""
+        return self.classic_recipe.jobs
 
     @property
     def stage(self) -> SampleStage:
-        """The stage of the recipe's samples class (``Samples.make_stage``)."""
-        return self.recipe.stage
+        """The stage of the recipe's samples class (``Samples.make_stage``, ``classic_recipe``)."""
+        return self.classic_recipe.stage
 
     @property
     def required_request_types(self) -> frozenset[RequestType]:

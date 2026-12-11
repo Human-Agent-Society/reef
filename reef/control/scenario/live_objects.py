@@ -13,7 +13,7 @@ scenario, the default start, the check of an item start, and the models of a har
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from reef.artifact.base_root import MODEL_INPUT
@@ -23,6 +23,7 @@ from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe, WeightTrainingRe
 from reef.control.recipe.composite import component_recipes
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.host import InProcessHost, RecipeHost
 from reef.core.errors import ConfigError, ReefError
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.runs.harness_models import HarnessModels
@@ -89,6 +90,8 @@ class LiveObjects:
       in this process. Only the value that the dispatcher gives its scenarios has it.
     - ``data_service`` is where recipe code reads a scenario's stores, the data service
       (``reef.storage.scenario.data_service.DataServiceReads``), or ``None`` to read them in this process.
+    - ``recipe_host`` is where each trainer's recipe runs (``reef.control.recipe.host.RecipeHost``, the deployment's
+      ``reef.recipe_host``): in this process by default.
     - ``samples_in_process`` is whether this process also runs the samples service. Its trainers then make the
       samples of a class that calls no model themselves, and send only the sets of a class that calls one
       (``reef.samples.Samples.model_call_concurrency``).
@@ -115,6 +118,7 @@ class LiveObjects:
     sample_queue: WorkQueue | None = None
     samples_in_process: bool = False
     data_service: DataServiceReads | None = None
+    recipe_host: RecipeHost = field(default_factory=InProcessHost)
 
     def __post_init__(self) -> None:
         if self.runtime is not None and not isinstance(self.runtime, InferenceRuntime):
