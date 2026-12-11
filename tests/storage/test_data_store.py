@@ -2166,7 +2166,7 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
             nodes = {index["name"] for index in tables.get_indexes("data_record_node", schema=schema)}
             assert "data_record_node_scenario_bytes" in nodes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(10,)]
+            assert versions.fetchall() == [(9,)]
         # A new use after the upgrade has its item's sequence too.
         store.create("acme", calls(3))
         assert read(store)[1] == ["coding/call-1", "coding/call-2", "coding/call-3"]
@@ -2258,14 +2258,15 @@ def test_concurrent_creates_of_one_source_make_one_set(open_durable_store):
         assert len(store.stored_sets("acme", "trajectory_set")) == 1
 
 
-def test_a_store_upgrades_the_tables_of_the_version_before_stored_sets(open_durable_store):
+def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(open_durable_store):
+    # A Reef before RFC #2047 made the tables of this version without ``data_set``. The version does not change, so
+    # that Reef still opens the database beside this one.
     with closing(open_durable_store()) as store:
         store.create("acme", [trajectory("t1", trajectory_sets=["day-1"])])
         schema = getattr(store, "schema", None)
         prefix = f'"{schema}".' if schema else ""
         with store.transaction() as connection:
             connection.exec_driver_sql(f"DROP TABLE {prefix}data_set")
-            connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 9")
     with closing(open_durable_store()) as store:
         # The set of the item stays a name, with no stored object, and a new set gets its row.
         assert [group.value for group in store.sets("acme", "trajectory_set")] == ["day-1"]
@@ -2273,7 +2274,7 @@ def test_a_store_upgrades_the_tables_of_the_version_before_stored_sets(open_dura
         assert store.create_set("acme", "trajectory_set", name="day-1")[1]
         with store.transaction(read_only=True) as connection:
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(10,)]
+            assert versions.fetchall() == [(9,)]
 
 
 def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_store, tmp_path):
@@ -2338,9 +2339,9 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
                 assert ("data_item_by_item_id" in indexes) == (connection.dialect.name == "postgresql")
                 assert "data_item_task_by_sequence" not in indexes
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(10,)]
+                assert versions.fetchall() == [(9,)]
     with closing(open_durable_store()) as store, store.transaction() as connection:
-        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 11")
+        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 10")
     with pytest.raises(ReefError, match="a later Reef wrote them"):
         open_durable_store()
 
@@ -2372,7 +2373,7 @@ def test_a_store_drops_the_tables_of_the_task_digest_move(open_durable_store):
             indexes = {index["name"] for index in tables.get_indexes("data_item", schema=schema)}
             assert "data_item_task_by_sequence" not in indexes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(10,)]
+            assert versions.fetchall() == [(9,)]
 
 
 def test_sqlite_database_only_read_leaves_the_writer_slot_available(tmp_path):
