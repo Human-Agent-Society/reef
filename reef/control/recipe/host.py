@@ -46,8 +46,8 @@ from reef.control.recipe.interface import (
     event_from_json,
 )
 from reef.control.recipe.stages import PipelineSettings
-from reef.core.job_data import TrajectorySample, sample_from_dict, sample_to_dict
 from reef.core.errors import InternalError, ReefError
+from reef.core.job_data import TrajectorySample, sample_from_dict, sample_to_dict
 from reef.core.plugins import import_plugin_class
 from reef.core.records_types import AgentRecord
 from reef.core.reports import Report
