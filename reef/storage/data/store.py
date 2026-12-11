@@ -77,6 +77,10 @@ class ItemNotFoundError(ReefError):
     """An item ID that the owner does not store."""
 
 
+class SetNotFoundError(ReefError):
+    """A set name of a kind that the owner has no stored set for (``StoredSet``)."""
+
+
 class ScenarioArchivedError(ReefError):
     """A write of record items for a generation of their scenario that is no longer current."""
 

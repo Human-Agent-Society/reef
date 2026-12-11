@@ -45,7 +45,9 @@ from reef.storage.data.store import (
     ItemKind,
     ItemNotFoundError,
     NewItem,
+    SetNotFoundError,
     StoredItem,
+    StoredSet,
     check_item_id,
     check_owner,
     check_scenarios,
@@ -505,12 +507,18 @@ def set_listing(
     data: DataAccess, owner: str, *, kind: str, scenario: str | None, before: int | None, limit: int
 ) -> dict[str, Any]:
     """The sets of ``kind`` that have an item of ``owner`` (``DataStore.sets``), with only the items that
-    ``scenario`` uses when it is given, newest first: ``{owner, sets, next}``. Each set is ``{name, item_count, first_sequence, last_sequence, metadata}``, where ``metadata`` is the
-    metadata of its first item.
+    ``scenario`` uses when it is given, newest first: ``{owner, sets, next}``. Each set is ``{name, item_count,
+    first_sequence, last_sequence, metadata, source_key, attributes, created_at}``, where ``metadata`` is the
+    metadata of its first item. ``source_key``, ``attributes`` and ``created_at`` are those of the stored set
+    (``StoredSet``), or null for a set that has none.
 
     ``next`` is the ``before`` of the next page, or null after the last set.
     """
-    found = data.require_store().sets(owner, kind, scenario=scenario, before=before, limit=limit)
+    store = data.require_store()
+    found = store.sets(owner, kind, scenario=scenario, before=before, limit=limit)
+    names = [group.value for group in found if group.value is not None]
+    stored = {each.name: each for each in store.stored_sets(owner, kind, names=names)} if names else {}
+    no_object: dict[str, Any] = {"source_key": None, "attributes": None, "created_at": None}
     return {
         "owner": owner,
         "sets": [
@@ -520,11 +528,60 @@ def set_listing(
                 "first_sequence": group.first_sequence,
                 "last_sequence": group.last_sequence,
                 "metadata": dict(group.metadata),
+                **(stored_set_fields(stored[group.value]) if group.value in stored else no_object),
             }
             for group in found
         ],
         "next": found[-1].first_sequence if len(found) == limit else None,
     }
+
+
+def stored_set_fields(stored: StoredSet) -> dict[str, Any]:
+    """The fields of ``stored`` that a set of a listing shows beside its name: ``{source_key, attributes,
+    created_at}``."""
+    return {"source_key": stored.source_key, "attributes": dict(stored.attributes), "created_at": stored.created_at}
+
+
+def create_stored_set(data: DataAccess, owner: str, kind: str, body: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Make a stored set of ``kind`` for ``owner`` from the body ``{name?, source_key?, attributes?}``
+    (``DataStore.create_set``). Return ``{owner, kind, name, source_key, attributes, created_at}`` and
+    whether the call made the set: False when the owner had a set with this name or this source key, which the
+    answer then is. ``ValueError`` for another key, or for a value that ``create_set`` refuses."""
+    unknown = sorted(set(body) - {"name", "source_key", "attributes"})
+    if unknown:
+        raise ValueError(f"a set is {{name, source_key, attributes}}, got {', '.join(unknown)}")
+    stored, created = data.require_store().create_set(
+        owner, kind, name=body.get("name"), source_key=body.get("source_key"), attributes=body.get("attributes")
+    )
+    return {"owner": owner, **stored.to_json()}, created
+
+
+def read_stored_sets(data: DataAccess, owner: str, kind: str, *, source_key: str) -> dict[str, Any]:
+    """The stored set of ``kind`` of ``owner`` with ``source_key``, as ``{owner, sets}``: a list of that one set
+    (``create_stored_set``), or an empty list when there is none."""
+    found = data.require_store().stored_sets(owner, kind, source_key=source_key)
+    return {"owner": owner, "sets": [stored.to_json() for stored in found]}
+
+
+def read_stored_set(data: DataAccess, owner: str, kind: str, name: str) -> dict[str, Any]:
+    """The stored set ``name`` of ``kind`` of ``owner`` (``create_stored_set``); ``SetNotFoundError`` when the owner
+    has no stored set of this name, also when items name it."""
+    found = data.require_store().stored_sets(owner, kind, names=[name])
+    if not found:
+        raise SetNotFoundError(f"{owner} has no stored {kind} {name!r}")
+    return {"owner": owner, **found[0].to_json()}
+
+
+def update_stored_set(data: DataAccess, owner: str, kind: str, name: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    """Replace the attributes of the stored set ``name`` of ``kind`` of ``owner`` with ``attributes`` of the body
+    ``{attributes}`` (``DataStore.update_set``), and return the set (``create_stored_set``). ``SetNotFoundError``
+    for an unknown set, and ``ValueError`` for another body."""
+    if set(body) != {"attributes"}:
+        raise ValueError("an update of a set is {attributes}")
+    stored = data.require_store().update_set(owner, kind, name, body["attributes"])
+    if stored is None:
+        raise SetNotFoundError(f"{owner} has no stored {kind} {name!r}")
+    return {"owner": owner, **stored.to_json()}
 
 
 def read_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
@@ -691,6 +748,7 @@ __all__ = [
     "DataAccess",
     "DataStoreUnavailableError",
     "create_items",
+    "create_stored_set",
     "create_task_directories",
     "create_task_items",
     "create_task_references",
@@ -704,6 +762,8 @@ __all__ = [
     "purge_item",
     "query_items",
     "read_item",
+    "read_stored_set",
+    "read_stored_sets",
     "replace_task_files",
     "replace_task_item",
     "replace_task_reference",
@@ -711,4 +771,5 @@ __all__ = [
     "set_listing",
     "store_items",
     "update_items",
+    "update_stored_set",
 ]

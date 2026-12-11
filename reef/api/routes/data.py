@@ -31,6 +31,7 @@ from reef.control.operations.collections import (
 from reef.control.operations.data import (
     DataAccess,
     create_items,
+    create_stored_set,
     create_task_items,
     create_task_references,
     create_trajectory_items,
@@ -42,11 +43,14 @@ from reef.control.operations.data import (
     purge_item,
     query_items,
     read_item,
+    read_stored_set,
+    read_stored_sets,
     replace_task_item,
     replace_task_reference,
     restore_items,
     set_listing,
     update_items,
+    update_stored_set,
 )
 from reef.control.operations.data_transfer import TRANSFER_KINDS, item_archive, start_transfer, transfer_status
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
@@ -225,6 +229,16 @@ def register_data_routes(
         return web.json_response(listing)
 
     async def sets(request: web.Request) -> web.Response:
+        owner, kind = request.match_info["owner"], request.match_info["kind"]
+        if request.method == "POST":
+            body = await read_object(request)
+            made, created = await asyncio.to_thread(create_stored_set, data, owner, kind, body)
+            return web.json_response(made, status=201 if created else 200)
+        if request.query.get("source_key"):
+            found = await asyncio.to_thread(
+                read_stored_sets, data, owner, kind, source_key=request.query["source_key"]
+            )
+            return web.json_response(found)
         before = query_int(request, "before", 0)
         listing = await asyncio.to_thread(
             set_listing,
@@ -236,6 +250,14 @@ def register_data_routes(
             limit=query_int(request, "limit", MAX_QUERY_LIMIT),
         )
         return web.json_response(listing)
+
+    async def stored_set(request: web.Request) -> web.Response:
+        """Read one stored set, or replace its attributes, by the method."""
+        names = (request.match_info["owner"], request.match_info["kind"], request.match_info["name"])
+        if request.method == "PUT":
+            body = await read_object(request)
+            return web.json_response(await asyncio.to_thread(update_stored_set, data, *names, body))
+        return web.json_response(await asyncio.to_thread(read_stored_set, data, *names))
 
     async def groups(request: web.Request) -> web.Response:
         before = query_int(request, "before", 0)
@@ -340,6 +362,10 @@ def register_data_routes(
     app.router.add_get(f"{base}/{transfers}/{{transfer_id}}", transfer)
     app.router.add_get(f"{base}/groups/{{key}}", groups)
     app.router.add_get(f"{base}/sets/{{kind}}", sets)
+    app.router.add_post(f"{base}/sets/{{kind}}", sets)
+    # A set's name can hold '/', so the route takes the rest of the path.
+    for method in ("GET", "PUT"):
+        app.router.add_route(method, base + "/sets/{kind}/{name:.+}", stored_set)
     add_signed_download(app, base + "/{item_id:.+}/archive", archive)
     # An item ID can hold '/', so the route takes the rest of the path.
     app.router.add_get(base + "/{item_id:.+}", read)

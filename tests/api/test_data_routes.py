@@ -340,6 +340,64 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
     served(dispatcher, check)
 
 
+def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def check(client: TestClient) -> None:
+        base = "/reef/namespaces/acme/data"
+        sets = f"{base}/sets/trajectory_set"
+        body = {
+            "source_key": "evaluation:e1",
+            "attributes": {"title": "E1 rollouts", "source": {"kind": "evaluation"}},
+        }
+        made = await client.post(sets, headers=AUTH, json=body)
+        assert made.status == 201, await made.text()
+        stored = await made.json()
+        assert stored["owner"] == "acme" and stored["kind"] == "trajectory_set" and len(stored["name"]) == 36
+        assert stored["source_key"] == "evaluation:e1" and stored["attributes"] == body["attributes"]
+        # A second create of the source answers the set that exists, and writes nothing.
+        again = await client.post(sets, headers=AUTH, json={"source_key": "evaluation:e1"})
+        assert again.status == 200 and await again.json() == stored
+        found = await (await client.get(f"{sets}?source_key=evaluation:e1", headers=AUTH)).json()
+        assert found == {"owner": "acme", "sets": [{key: stored[key] for key in stored if key != "owner"}]}
+        assert (await (await client.get(f"{sets}?source_key=evaluation:e2", headers=AUTH)).json())["sets"] == []
+        assert await (await client.get(f"{sets}/{stored['name']}", headers=AUTH)).json() == stored
+
+        # The set has no item, so the listing of the sets that have items does not show it. An item joins it by name.
+        assert (await (await client.get(sets, headers=AUTH)).json())["sets"] == []
+        await upload_trajectories(client, AUTH, "t1", "t2", scenario=None, base=base)
+        joined = {"ids": ["t1"], "patch": {"trajectory_sets": [stored["name"]]}}
+        assert (await client.post(f"{base}/metadata", headers=AUTH, json=joined)).status == 200
+        plain = {"ids": ["t2"], "patch": {"trajectory_sets": ["day/1"]}}
+        assert (await client.post(f"{base}/metadata", headers=AUTH, json=plain)).status == 200
+        listed = (await (await client.get(sets, headers=AUTH)).json())["sets"]
+        assert [(each["name"], each["item_count"], each["source_key"]) for each in listed] == [
+            ("day/1", 1, None),
+            (stored["name"], 1, "evaluation:e1"),
+        ]
+        assert listed[0]["attributes"] is None and listed[0]["created_at"] is None
+        assert listed[1]["attributes"] == body["attributes"] and listed[1]["created_at"] == stored["created_at"]
+
+        # A set that only its items name has no stored set until a create gives it one, under its own name.
+        assert (await client.get(f"{sets}/day/1", headers=AUTH)).status == 404
+        named = await client.post(sets, headers=AUTH, json={"name": "day/1"})
+        assert named.status == 201 and (await named.json())["name"] == "day/1"
+        changed = await client.put(f"{sets}/day/1", headers=AUTH, json={"attributes": {"title": "Day 1"}})
+        assert changed.status == 200 and (await changed.json())["attributes"] == {"title": "Day 1"}
+        assert (await (await client.get(f"{sets}/day/1", headers=AUTH)).json())["attributes"] == {"title": "Day 1"}
+
+        assert (await client.put(f"{sets}/unknown", headers=AUTH, json={"attributes": {}})).status == 404
+        assert (await client.put(f"{sets}/day/1", headers=AUTH, json={"title": "x"})).status == 400
+        assert (await client.post(sets, headers=AUTH, json={"title": "x"})).status == 400
+        assert (await client.post(sets, headers=AUTH, json={"attributes": {"title": ""}})).status == 400
+        both = {"name": "day/1", "source_key": "evaluation:e1"}
+        assert (await client.post(sets, headers=AUTH, json=both)).status == 400
+        assert (await client.post(f"{base}/sets/group", headers=AUTH, json={})).status == 400
+        assert (await client.post(sets, json={})).status == 401
+
+    served(dispatcher, check)
+
+
 def test_a_deployment_without_a_data_store_serves_no_data_route(tmp_path: Path) -> None:
     (tmp_path / "initial").mkdir()
     dispatcher = Dispatcher(
