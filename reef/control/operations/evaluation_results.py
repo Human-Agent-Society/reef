@@ -271,6 +271,10 @@ class EvaluationResults:
         #: The time from which each evaluation needs a settle that no change of its rollouts starts: the end of the
         #: capacity wait of a parked rollout (``settle``). By scenario and evaluation ID; ``read_results`` runs them.
         self.due_settles: dict[tuple[str, str], float] = {}
+        #: The activations that found a training result waiting for its commit (``activate``): the request, the
+        #: tries made, and the time of the next try. By scenario and evaluated artifact ID; ``read_results`` runs
+        #: them. ``due_settles_lock`` guards both dicts.
+        self.due_activations: dict[tuple[str, str], tuple[ArtifactEvaluationRequest, int, float]] = {}
         self.due_settles_lock = threading.Lock()
 
     def open(self) -> None:
@@ -348,9 +352,14 @@ class EvaluationResults:
                 due = [key for key, due_at in self.due_settles.items() if due_at <= now]
                 for key in due:
                     self.due_settles.pop(key)
+                activations = {key: retry for key, retry in self.due_activations.items() if retry[2] <= now}
+                for key in activations:
+                    self.due_activations.pop(key)
             for scenario, evaluation_id in due:
                 if not self.settle_changed(scenario, evaluation_id):
                     self.settle_after(scenario, evaluation_id, now + DUE_SETTLE_RETRY_SECONDS)
+            for key, retry in activations.items():
+                self.activate(key[0], retry[0], tries=retry[1])
             if not changes:
                 self.stopped.wait(RESULT_POLL_SECONDS)
 
@@ -697,24 +706,29 @@ class EvaluationResults:
         if activates:
             self.activate(scenario, request)
 
-    def activate(self, scenario: str, request: ArtifactEvaluationRequest) -> None:
-        """Activate the evaluated artifact, waiting while a training result waits for its commit."""
-        for attempt in range(ACTIVATION_ATTEMPTS):
-            try:
-                self.dispatcher.serving.activate(scenario, request.artifact_id, request.component)
-                return
-            except CommitPendingError:
-                time.sleep(ACTIVATION_RETRY_SECONDS * (attempt + 1))
-            except InternalError:
-                raise
-            except (ReefError, ValueError) as exc:
-                logger.warning("could not activate artifact %s of %s: %s", request.artifact_id, scenario, exc)
-                return
-        logger.warning(
-            "artifact %s of %s passed its evaluation but stayed inactive: training kept committing",
-            request.artifact_id,
-            scenario,
-        )
+    def activate(self, scenario: str, request: ArtifactEvaluationRequest, *, tries: int = 0) -> None:
+        """Activate the evaluated artifact. While a training result waits for its commit, the activation is refused:
+        ``read_results`` then tries again after ``ACTIVATION_RETRY_SECONDS`` times the tries made, up to
+        ``ACTIVATION_ATTEMPTS`` tries in all. The caller does not wait for those tries, so the thread that ends
+        evaluations goes on with the other evaluations meanwhile. ``tries`` is the number of tries made before."""
+        try:
+            self.dispatcher.serving.activate(scenario, request.artifact_id, request.component)
+        except CommitPendingError:
+            tries += 1
+            if tries < ACTIVATION_ATTEMPTS:
+                due_at = time.time() + ACTIVATION_RETRY_SECONDS * tries
+                with self.due_settles_lock:
+                    self.due_activations[(scenario, request.artifact_id)] = (request, tries, due_at)
+            else:
+                logger.warning(
+                    "artifact %s of %s passed its evaluation but stayed inactive: training kept committing",
+                    request.artifact_id,
+                    scenario,
+                )
+        except InternalError:
+            raise
+        except (ReefError, ValueError) as exc:
+            logger.warning("could not activate artifact %s of %s: %s", request.artifact_id, scenario, exc)
 
     def fail_stopped(self) -> None:
         """Fail each queued or running evaluation whose rollouts are not in the queue, with ``STOPPED_ERROR``.
