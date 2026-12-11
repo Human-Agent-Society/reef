@@ -38,6 +38,7 @@ others, such as a generator's own reports.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -476,6 +477,92 @@ class RoundResult:
     retry: bool = False
 
 
+@dataclass(frozen=True)
+class GenerationSettings:
+    """The settings of the runner of a generated-task recipe's generations, which service code builds.
+
+    Values: ``generator`` is None or the ``TaskGenerator`` reference of the recipe: a mapping with ``module`` and an
+    optional ``config``. ``description`` is text. ``generation_attempts``, ``generation_failure_limit`` and
+    ``validation_concurrency`` are positive integers. ``generation_deadline_seconds`` is a positive number, infinity
+    for no time limit. ``eval_fraction`` is a number in [0, 1], and ``split_seed`` an integer; the runner checks these
+    (``GenerationRunner``). Purpose: ``GeneratedTaskSamples.generation_settings`` gives them, the recipe's facts carry
+    them (``RecipeFacts.generation``), and ``generation_runner_of`` builds the runner from them, so that no service
+    asks the recipe's samples object for a runner (RFC #1861 step 2).
+    """
+
+    generator: Mapping[str, Any] | None
+    description: str
+    generation_attempts: int
+    generation_failure_limit: int
+    generation_deadline_seconds: float
+    eval_fraction: float
+    split_seed: int
+    validation_concurrency: int
+
+    def to_json(self) -> dict[str, Any]:
+        """These settings as a JSON object, which ``from_json`` reads back; a deadline of infinity is null."""
+        deadline = self.generation_deadline_seconds
+        return {
+            "generator": None if self.generator is None else dict(self.generator),
+            "description": self.description,
+            "generation_attempts": self.generation_attempts,
+            "generation_failure_limit": self.generation_failure_limit,
+            "generation_deadline_seconds": None if math.isinf(deadline) else deadline,
+            "eval_fraction": self.eval_fraction,
+            "split_seed": self.split_seed,
+            "validation_concurrency": self.validation_concurrency,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> GenerationSettings:
+        """The settings that ``to_json`` wrote. ``KeyError`` or ``TypeError`` for a malformed value."""
+        deadline = value["generation_deadline_seconds"]
+        return cls(
+            generator=None if value["generator"] is None else dict(value["generator"]),
+            description=value["description"],
+            generation_attempts=value["generation_attempts"],
+            generation_failure_limit=value["generation_failure_limit"],
+            generation_deadline_seconds=math.inf if deadline is None else float(deadline),
+            eval_fraction=value["eval_fraction"],
+            split_seed=value["split_seed"],
+            validation_concurrency=value["validation_concurrency"],
+        )
+
+
+def generation_runner_of(
+    scenario: str,
+    task_store: TaskStore | None,
+    settings: GenerationSettings,
+    *,
+    environ: Mapping[str, str] | None = None,
+    task_generator: TaskGenerator | None = None,
+) -> GenerationRunner:
+    """The runner of ``scenario``'s generations in ``task_store`` with ``settings``.
+
+    The runner's generator is ``task_generator`` when one is given. Else, with ``environ``, it is built from
+    ``settings.generator`` with its state in ``task_store`` (``StoredGeneratorState``). Without either, the runner has
+    no generator: it saves results and reads tasks, as control does, so control builds no generator.
+    """
+    generator = task_generator
+    if generator is None and environ is not None and settings.generator is not None and task_store is not None:
+        reference = TaskGenerator.reference(settings.generator, setting="recipe.samples.generator")
+        generator = TaskGenerator.referenced_class(reference).from_config(
+            reference.config, scenario=scenario, environ=environ, state=StoredGeneratorState(task_store)
+        )
+    return GenerationRunner(
+        scenario,
+        task_store,
+        generator,
+        description=settings.description,
+        generation_attempts=settings.generation_attempts,
+        generation_failure_limit=settings.generation_failure_limit,
+        generation_deadline_seconds=settings.generation_deadline_seconds,
+        eval_fraction=settings.eval_fraction,
+        split_seed=settings.split_seed,
+        validation_concurrency=settings.validation_concurrency,
+    )
+
+
 class GeneratedTaskSamples(ReportSamples):
     """The generated-task samples class: the config of the rounds, the task generator and the source sessions.
 
@@ -569,32 +656,11 @@ class GeneratedTaskSamples(ReportSamples):
     def make_stage(self, context: PipelineContext) -> SampleStage:
         return GeneratedTaskStage(self, context)
 
-    def generation_runner(
-        self, scenario: str, task_store: TaskStore | None, *, runs_generations: bool = True
-    ) -> GenerationRunner:
-        """The runner of the generations of ``scenario``'s rounds in ``task_store``, with this class's settings.
-
-        With ``runs_generations``, the runner has the task generator: the one given to the constructor, else one
-        that the runner builds from ``settings.generator``, with its state in ``task_store``
-        (``StoredGeneratorState``). Without it, the runner has no generator: it saves results and reads tasks, as
-        control's pipeline does, so control builds no generator where the samples service runs the generations.
-        """
+    def generation_settings(self) -> GenerationSettings:
+        """The settings of this class's generation runner (``GenerationSettings``)."""
         settings = self.settings
-        generator = None
-        if runs_generations:
-            generator = self.task_generator
-            if generator is None and self.generator_class is not None and task_store is not None:
-                reference = TaskGenerator.reference(settings.generator, setting="recipe.samples.generator")
-                generator = self.generator_class.from_config(
-                    reference.config,
-                    scenario=scenario,
-                    environ=self.environ,
-                    state=StoredGeneratorState(task_store),
-                )
-        return GenerationRunner(
-            scenario,
-            task_store,
-            generator,
+        return GenerationSettings(
+            generator=None if settings.generator is None else dict(settings.generator),
             description=settings.description,
             generation_attempts=settings.generation_attempts,
             generation_failure_limit=settings.generation_failure_limit,
@@ -602,6 +668,23 @@ class GeneratedTaskSamples(ReportSamples):
             eval_fraction=settings.eval_fraction,
             split_seed=settings.split_seed,
             validation_concurrency=settings.validation_concurrency,
+        )
+
+    def generation_runner(
+        self, scenario: str, task_store: TaskStore | None, *, runs_generations: bool = True
+    ) -> GenerationRunner:
+        """The runner of the generations of ``scenario``'s rounds in ``task_store``, with this class's settings
+        (``generation_runner_of``).
+
+        With ``runs_generations``, the runner has the task generator: the one given to the constructor, else one that
+        the runner builds from ``settings.generator``. Without it, the runner has no generator.
+        """
+        return generation_runner_of(
+            scenario,
+            task_store,
+            self.generation_settings(),
+            environ=self.environ if runs_generations else None,
+            task_generator=self.task_generator if runs_generations else None,
         )
 
 

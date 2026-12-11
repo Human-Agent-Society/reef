@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Self
 
@@ -111,10 +112,14 @@ class WithoutSampleStore(SampleSources):
 
 
 def queued_rounds(
-    tmp_path: Path, config: Mapping[str, Any] = CONFIG, *, sample_store_in_service: bool = True
+    tmp_path: Path,
+    config: Mapping[str, Any] = CONFIG,
+    *,
+    sample_store_in_service: bool = True,
+    generator: Mapping[str, Any] | None = None,
 ) -> tuple:
     """A generated-task pipeline of scenario ``tasks`` whose stage queues its jobs, the queue, and a samples worker
-    that runs them on the same storage."""
+    that runs them on the same storage. ``generator`` replaces the generator of the settings that the items carry."""
     storage = data_storage(tmp_path / "records")
     session = storage.open("tasks")
     samples = sample_store(storage, "tasks", session)
@@ -140,6 +145,11 @@ def queued_rounds(
             samples_class=class_reference(type(generated)),
             samples_config=config,
             report_type=None,
+            generation=(
+                generated.generation_settings()
+                if generator is None
+                else replace(generated.generation_settings(), generator=generator)
+            ),
             task_store=stage.task_store,
         )
     )
@@ -187,8 +197,8 @@ def test_a_round_runs_in_the_samples_service_and_its_tasks_train_from_the_task_s
 
 
 def test_a_round_whose_item_fails_for_good_is_tried_again(tmp_path: Path) -> None:
-    # The samples service builds the class from a config that it refuses: the item fails for good.
-    pipeline, queue, worker = queued_rounds(tmp_path, {**CONFIG, "unknown": 1})
+    # The samples service builds the runner from settings that name no generator class: the item fails for good.
+    pipeline, queue, worker = queued_rounds(tmp_path, generator={"module": "tests.no_such_module:Generator"})
     pipeline.ready(1)
     assert worker.run_once() is True
     (item,) = generate_items(queue)
@@ -221,8 +231,11 @@ def test_the_messages_refuse_values_outside_their_definition(build) -> None:
 
 
 def test_the_messages_read_back_what_they_wrote() -> None:
-    work = TaskWork("weights", "weights", "m:C", {"rounds": 1}, "m:R", 3, ("i1", "r1"))
+    work = TaskWork("weights", "weights", "m:C", {"rounds": 1}, "m:R", 3, ("i1", "r1"), {"description": "x"})
     assert TaskWork.from_json(work.to_json()) == work
+    # An item of an older control has no generation settings.
+    older = {key: value for key, value in work.to_json().items() if key != "generation_settings"}
+    assert TaskWork.from_json(older) == replace(work, generation_settings=None)
     result = GeneratedTasks(3, False, "the generator timed out")
     assert GeneratedTasks.from_json(result.to_json()) == result
 
@@ -238,3 +251,19 @@ def test_a_job_and_its_outcome_read_back_from_the_json_that_control_and_the_reci
         DeliveryOutcome(receipt=DELIVERY_RECEIPT, error="the generator is down"),
     )
     assert tuple(outcome_from_json(outcome.receipt, outcome_to_json(outcome)) for outcome in outcomes) == outcomes
+
+
+def test_an_item_of_an_older_control_runs_with_the_samples_class_that_it_names(tmp_path: Path) -> None:
+    # An item without generation settings, as the control of the release before writes it: the service builds the
+    # samples class from the item's config, so a config that the class refuses fails the item.
+    _, queue, worker = queued_rounds(tmp_path)
+    work = TaskWork("weights", "", class_reference(GeneratedTaskSamples), {**CONFIG, "unknown": 1}, None, 0)
+    assert work.to_json()["generation_settings"] is None
+    queue.append(
+        GENERATE_TASKS_KIND_CONTRACT.new_work(
+            SAMPLES_QUEUE, "generate_tasks:tasks:weights:old", "tasks", GENERATE_TASKS_KIND, work
+        )
+    )
+    assert worker.run_once() is True
+    (item,) = generate_items(queue)
+    assert item.state == "failed"

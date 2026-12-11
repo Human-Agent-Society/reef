@@ -172,7 +172,9 @@ class ClassicRecipe(RecipeAlgorithm):
             builds_job_data_in_batches=jobs.builds_job_data_in_batches,
             model_call_concurrency=self.samples.model_call_concurrency,
             samples_class=f"{type(self.samples).__module__}:{type(self.samples).__qualname__}",
-            generates_tasks=isinstance(self.samples, GeneratedTaskSamples),
+            generation=(
+                self.samples.generation_settings() if isinstance(self.samples, GeneratedTaskSamples) else None
+            ),
         )
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:

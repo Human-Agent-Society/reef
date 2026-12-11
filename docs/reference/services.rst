@@ -375,6 +375,8 @@ Run one job of a trainer's task generation rounds: a generation, or a delivery o
        the non-negative number of the generation to run; null for a job that only sends the generator the results that it has not received.
    ``source_record_ids`` : list of string
        the distinct IDs of the round's source records, in the order that the generator gets them; empty for a delivery, and for a generation without sources.
+   ``generation_settings`` : object or null
+       the settings of the recipe's generation runner (``GenerationSettings``). The service builds the runner from them and builds no samples class. Null, or no key, in an item of an older control, which the service runs with the samples class.
 
 **Result**
 
