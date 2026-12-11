@@ -28,8 +28,8 @@ The messages of the queue are in ``reef.evaluation.service.messages``, the harne
 
 A worker that has a sandbox handoff (``reef.execution.sandbox.handoff``) runs a rollout attempt again from the start
 when the sandbox service asks to move the attempt's sandboxes. It keeps their record under the attempt's lease
-(``HANDOFF_RECORD_METADATA``), stops the trial, stops the sandboxes until the service shows them gone, and hands the
-attempt back: the attempt does not count (``HANDOFFS_METADATA``). A trial that ended first keeps its result. The next
+(``PENDING_SANDBOX_STOP_METADATA``), stops the trial, stops the sandboxes until the service shows them gone, and hands the
+attempt back: the attempt does not use a retry. A trial that ended first keeps its result. The next
 attempt that finds a record stops those sandboxes before it runs a trial.
 """
 
@@ -119,11 +119,11 @@ TEMPLATE_MAX_RETRY_S = 30.0
 LEASE_CHECK_S = 1.0
 #: The metadata of a rollout item that counts the attempts that the evaluation worker handed back because the sandbox
 #: service asked to move their sandboxes (``SandboxHandoff``). Each later attempt gives the count to the handoff.
-HANDOFFS_METADATA = "sandbox_handoffs"
+SANDBOX_PROVIDER_REQUEUE_COUNT_METADATA = "sandbox_provider_requeue_count"
 #: The metadata of a rollout item whose attempt moves: the record of the attempt's sandboxes
 #: (``AttemptSandboxes.record``), which the worker keeps under the attempt's lease before it stops the trial
 #: (``MovableAttempt``). An attempt that finds it stops those sandboxes first, and runs no trial.
-HANDOFF_RECORD_METADATA = "sandbox_handoff_record"
+PENDING_SANDBOX_STOP_METADATA = "pending_sandbox_stop"
 #: The first and the longest pause between two tries to show the sandboxes of a moved attempt gone, in seconds.
 HANDOFF_STOP_FIRST_PAUSE_S = 2.0
 HANDOFF_STOP_MAX_PAUSE_S = 60.0
@@ -169,10 +169,10 @@ EVALUATIONS_CONTRACT = QueueContract(
         AGENT_CALLS_METADATA: "an object of each attempt, as a decimal string, to the number of agent calls that "
         "it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls "
         "check them against it (agent_calls_kept).",
-        HANDOFFS_METADATA: "number of times the worker requeued this rollout at the sandbox provider's request. "
-        "These handoffs do not use a retry. Defaults to 0.",
-        HANDOFF_RECORD_METADATA: "provider data the worker uses to confirm that the attempt's sandboxes have stopped "
-        "before the rollout runs again. Null or absent when no handoff is pending.",
+        SANDBOX_PROVIDER_REQUEUE_COUNT_METADATA: "number of times the worker requeued this rollout at the sandbox "
+        "provider's request without consuming a retry. Defaults to 0.",
+        PENDING_SANDBOX_STOP_METADATA: "provider data the worker uses to stop the attempt's sandboxes and confirm "
+        "they are gone before the rollout runs again. Null or absent when no stop is pending.",
     },
 )
 
@@ -198,15 +198,16 @@ class MovableAttempt:
     item: WorkItem
 
     def keep_record(self, record: JsonValue) -> None:
-        """Keep ``record`` in the item (``HANDOFF_RECORD_METADATA``). Raise ``WorkLeaseLostError``, and write nothing,
+        """Keep ``record`` in the item (``PENDING_SANDBOX_STOP_METADATA``). Raise ``WorkLeaseLostError``, and write nothing,
         when the claim no longer holds the item."""
-        self.queue.write_metadata(EVALUATIONS_QUEUE, self.item.id, HANDOFF_RECORD_METADATA, record, lease=self.item)
+        self.queue.write_metadata(
+            EVALUATIONS_QUEUE, self.item.id, PENDING_SANDBOX_STOP_METADATA, record, lease=self.item
+        )
 
 
-def handoff_count(item: WorkItem) -> int:
-    """The attempts of ``item`` that moved (``HANDOFFS_METADATA``): 0 without the key, and for a value that is no int
-    from 0."""
-    count = item.metadata.get(HANDOFFS_METADATA, 0)
+def sandbox_provider_requeue_count(item: WorkItem) -> int:
+    """Return the number of provider-requested requeues, or zero if the count is missing or invalid."""
+    count = item.metadata.get(SANDBOX_PROVIDER_REQUEUE_COUNT_METADATA, 0)
     return count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else 0
 
 
@@ -507,14 +508,14 @@ class EvaluationRolloutWorker(QueueWorker):
         """Score the rollout of ``item`` (``score``).
 
         With ``sandbox_handoff``, the attempt can move (``run_while_held``): an attempt whose sandboxes the service
-        moved goes back to the queue with one more ``HANDOFFS_METADATA``. An attempt that finds a record of moving
-        sandboxes (``HANDOFF_RECORD_METADATA``) runs no trial: it stops those sandboxes until the service shows them
+        moved goes back to the queue, incrementing its requeue count. An attempt that finds a record of moving
+        sandboxes (``PENDING_SANDBOX_STOP_METADATA``) runs no trial: it stops those sandboxes until the service shows them
         gone (``SandboxHandoff.recover``), and goes back to the queue in the same way. When the worker has no handoff,
         or its handoff cannot stop them (``HandoffRecordError``), the attempt fails and the rollout is retried; a
         worker whose handoff can stop them runs it then."""
-        handoffs = handoff_count(item)
-        handed_back = {HANDOFF_RECORD_METADATA: None, HANDOFFS_METADATA: handoffs + 1}
-        record = item.metadata.get(HANDOFF_RECORD_METADATA)
+        requeues = sandbox_provider_requeue_count(item)
+        handed_back = {PENDING_SANDBOX_STOP_METADATA: None, SANDBOX_PROVIDER_REQUEUE_COUNT_METADATA: requeues + 1}
+        record = item.metadata.get(PENDING_SANDBOX_STOP_METADATA)
         if record is not None:
             if self.sandbox_handoff is None:
                 raise HandoffRecordError("an earlier attempt left moving sandboxes, and this worker has no handoff")
@@ -522,7 +523,7 @@ class EvaluationRolloutWorker(QueueWorker):
             raise ItemHandedBackError("the sandboxes of the moved attempt are shown gone", handed_back)
         if self.sandbox_handoff is None:
             return self.score(rollout_of(item), lease_lost, item.attempt_count).to_json()
-        with self.sandbox_handoff.attempt(handoffs) as sandboxes:
+        with self.sandbox_handoff.attempt(requeues) as sandboxes:
             try:
                 movable = MovableAttempt(sandboxes, self.queue, item)
                 return self.score(rollout_of(item), lease_lost, item.attempt_count, movable).to_json()
@@ -929,10 +930,10 @@ __all__ = [
     "EVALUATIONS_CONTRACT",
     "EVALUATIONS_QUEUE",
     "EVALUATION_ROLLOUT_KIND_CONTRACT",
-    "HANDOFFS_METADATA",
-    "HANDOFF_RECORD_METADATA",
+    "PENDING_SANDBOX_STOP_METADATA",
     "RETRY_STOP_METADATA",
     "RETRY_WAIT_METADATA",
+    "SANDBOX_PROVIDER_REQUEUE_COUNT_METADATA",
     "TASK_TEMPLATE_KIND_CONTRACT",
     "AttemptMovedError",
     "EvaluationRolloutWorker",
@@ -940,9 +941,9 @@ __all__ = [
     "TaskTemplateWorker",
     "agent_calls_kept",
     "check_finish_timeout",
-    "handoff_count",
     "move_attempt",
     "prepared_task_images",
     "rollout_of",
+    "sandbox_provider_requeue_count",
     "stop_sandboxes",
 ]
