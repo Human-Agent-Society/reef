@@ -234,7 +234,8 @@ class QueuedGenerations(GenerationRequests):
     items, one at a time, and reads how each ended.
 
     Values: ``queue`` holds the items. ``scenario``, ``component`` and ``trainer`` name the trainer, as ``TaskWork``
-    does. ``samples`` is the trainer's ``GeneratedTaskSamples``, built from ``samples_config``; ``report_type`` is the
+    does. ``samples_class`` is the ``package.module:ClassName`` of the trainer's ``GeneratedTaskSamples``, which the
+    service builds from ``samples_config``; ``report_type`` is the
     trainer's report contract, or None. ``task_store`` is the trainer's task store, from which a complete generation's
     train tasks are read. ``sent`` is the item that runs and its job, or None. ``waiting`` holds the generation jobs
     that wait for it, in order. ``delivery_waits`` says whether a delivery waits for it. ``closed`` is set by
@@ -258,7 +259,7 @@ class QueuedGenerations(GenerationRequests):
         *,
         component: str,
         trainer: str,
-        samples: GeneratedTaskSamples,
+        samples_class: str,
         samples_config: Mapping[str, JsonValue],
         report_type: type[Report] | None,
         task_store: TaskStore | None,
@@ -267,7 +268,7 @@ class QueuedGenerations(GenerationRequests):
         self.scenario = scenario
         self.component = component
         self.trainer = trainer
-        self.samples = samples
+        self.samples_class = samples_class
         self.samples_config = dict(samples_config)
         self.report_type = report_type
         self.task_store = task_store
@@ -305,7 +306,7 @@ class QueuedGenerations(GenerationRequests):
         work = TaskWork(
             self.component,
             self.trainer,
-            class_reference(type(self.samples)),
+            self.samples_class,
             self.samples_config,
             None if self.report_type is None else class_reference(self.report_type),
             generation,

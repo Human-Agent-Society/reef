@@ -19,6 +19,7 @@ from reef.control.recipe.interface import (
     MakeSamples,
     RecordArrived,
     RequestSamples,
+    SampleServiceStarted,
     SamplesMade,
     SkipRecords,
     TimePassed,
@@ -27,7 +28,7 @@ from reef.core import AgentRecord, RequestType
 from reef.core.messages import MessageError
 from reef.core.trajectory.atif import make_trajectory
 from reef.samples import ReportSamples
-from reef.samples.base import LaterSampleRequests, ReadyUnit, Samples
+from reef.samples.base import ReadyUnit, Samples
 from reef.samples.service import (
     MAKE_SAMPLES_KIND,
     MAKE_SAMPLES_KIND_CONTRACT,
@@ -215,14 +216,14 @@ class QueuedRecipe:
             "math",
             component="weights",
             trainer="",
-            samples=samples,
+            samples_class=class_reference(type(samples)),
             samples_config=config,
             report_type=report_type,
         )
         context = PipelineContext("math")
         self.recipe = ClassicRecipe(samples, NoJobData(context), context)
-        self.recipe.stage.use_requests(LaterSampleRequests())
         self.control = MemoryControl(self.recipe)
+        self.control.give(SampleServiceStarted())
         self.worker = SamplesWorker(
             self.queue, None, worker_id="samples-1", maker=SampleMaker(StoredSampleSources(scenario_storage), {})
         )

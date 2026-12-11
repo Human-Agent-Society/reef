@@ -422,7 +422,8 @@ class QueuedSampleSets:
     """Sends the record sets of one trainer to the samples service as ``make_samples`` items, and reads the results.
 
     Values: ``queue`` holds the items. ``scenario``, ``component`` and ``trainer`` name the trainer, as
-    ``SampleWork`` does. ``samples`` is the trainer's samples class, built from ``samples_config`` for the trainer;
+    ``SampleWork`` does. ``samples_class`` is the ``package.module:ClassName`` of the trainer's samples class, which
+    the service builds from ``samples_config`` for the trainer;
     ``report_type`` is the trainer's report contract, or None. ``unsent`` holds the sets that ``keep`` took, in the
     order of ``keep``. ``sent`` holds the sets of each item that control queued and has not read, by item ID.
 
@@ -445,7 +446,7 @@ class QueuedSampleSets:
         *,
         component: str,
         trainer: str,
-        samples: Samples,
+        samples_class: str,
         samples_config: Mapping[str, JsonValue],
         report_type: type[Report] | None,
     ) -> None:
@@ -453,7 +454,7 @@ class QueuedSampleSets:
         self.scenario = scenario
         self.component = component
         self.trainer = trainer
-        self.samples = samples
+        self.samples_class = samples_class
         self.samples_config = dict(samples_config)
         self.report_type = report_type
         self.unsent: list[SetToMake] = []
@@ -471,7 +472,7 @@ class QueuedSampleSets:
             work = SampleWork(
                 self.component,
                 self.trainer,
-                class_reference(type(self.samples)),
+                self.samples_class,
                 self.samples_config,
                 None if self.report_type is None else class_reference(self.report_type),
                 sets,

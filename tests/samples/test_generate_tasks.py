@@ -55,6 +55,7 @@ from reef.samples.service import (
     TaskWork,
     selection_triggers,
 )
+from reef.samples.service.making import class_reference
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.jobs import JobsSettings
 
@@ -136,7 +137,7 @@ def queued_rounds(
             "tasks",
             component="weights",
             trainer="",
-            samples=generated,
+            samples_class=class_reference(type(generated)),
             samples_config=config,
             report_type=None,
             task_store=stage.task_store,

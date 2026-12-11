@@ -43,6 +43,7 @@ from reef.control.recipe.interface import (
     RecordsConsumed,
     RequestSamples,
     SamplePatch,
+    SampleServiceStarted,
     SampleSet,
     SamplesMade,
     SampleSummary,
@@ -63,10 +64,10 @@ from reef.core.training_request import TrainingRequest
 from reef.core.values import JsonValue
 from reef.execution.jobs import Failed
 from reef.samples import Samples
-from reef.samples.base import SampleResult, SetResult
+from reef.samples.base import LaterSampleRequests, SampleResult, SetResult
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import job_to_json, outcome_from_json
-from reef.samples.generated_tasks.samples import GeneratedTaskStage
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
 from reef.samples.service.making import set_to_make
 from reef.samples.staleness import ServedArtifacts, lags_behind
 from reef.train.jobs import Jobs
@@ -170,7 +171,8 @@ class ClassicRecipe(RecipeAlgorithm):
             max_job_samples=jobs.max_job_samples,
             builds_job_data_in_batches=jobs.builds_job_data_in_batches,
             model_call_concurrency=self.samples.model_call_concurrency,
-            staleness_rule=f"{type(self.samples).__module__}:{type(self.samples).__qualname__}",
+            samples_class=f"{type(self.samples).__module__}:{type(self.samples).__qualname__}",
+            generates_tasks=isinstance(self.samples, GeneratedTaskSamples),
         )
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
@@ -199,6 +201,8 @@ class ClassicRecipe(RecipeAlgorithm):
             self.stage.advance(time.monotonic())
         elif isinstance(event, JobEnded):
             self.stage.job_ended(event.outcome)
+        elif isinstance(event, SampleServiceStarted):
+            self.stage.use_requests(LaterSampleRequests())
         elif isinstance(event, TrainingModeChanged):
             self.context = replace(self.context, training_mode=event.training_mode)
             self.stage.context_changed(self.context)
