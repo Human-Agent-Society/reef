@@ -169,12 +169,10 @@ EVALUATIONS_CONTRACT = QueueContract(
         AGENT_CALLS_METADATA: "an object of each attempt, as a decimal string, to the number of agent calls that "
         "it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls "
         "check them against it (agent_calls_kept).",
-        HANDOFFS_METADATA: "the number of attempts that the evaluation worker handed back because the sandbox "
-        "service asked to move their sandboxes; these attempts do not count. The worker writes it with each "
-        "hand-back, and gives it to the sandbox service for the next attempt.",
-        HANDOFF_RECORD_METADATA: "the sandbox service's record of the sandboxes of an attempt that moves, which the "
-        "evaluation worker keeps under the attempt's lease before it stops the trial; null or missing otherwise. The "
-        "next attempt stops those sandboxes and runs no trial, and its hand-back sets it to null.",
+        HANDOFFS_METADATA: "number of times the worker requeued this rollout at the sandbox provider's request. "
+        "These handoffs do not use a retry. Defaults to 0.",
+        HANDOFF_RECORD_METADATA: "provider data the worker uses to confirm that the attempt's sandboxes have stopped "
+        "before the rollout runs again. Null or absent when no handoff is pending.",
     },
 )
 

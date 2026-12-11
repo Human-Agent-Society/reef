@@ -917,7 +917,7 @@ One evaluation process holds ``evaluation.max-sandboxes`` sandboxes at once (4 b
      - E2B sandboxes
      - ``reef-infra[e2b]``
      - ``E2B_API_KEY``
-     - Reef supports multi-service Compose on this backend through AgentENV. For a harness: E2B grants a sandbox
+     - A task with several Compose services needs an AgentENV deployment. For a harness: E2B grants a sandbox
        one hour at a time, and Reef renews it; ``egress_hosts`` and ``limits`` are refused.
      - Fake: `test_e2b_executor.py <../../tests/harness/test_e2b_executor.py>`__ and
        `tests/sandbox/ <../../tests/sandbox>`__. Real, opt-in:

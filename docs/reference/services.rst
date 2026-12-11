@@ -664,8 +664,8 @@ Metadata keys:
 - ``waits_for_retry``: true on a final rollout item that runs again once max_concurrent_rollouts lets it, else false or missing. Control writes it for a retry or a resume; the evaluation worker writes it when it parks a rollout that found no capacity, whose error is then 'waiting for capacity' and which waits until its available_at. Control reads it.
 - ``retry_stopped``: on the first rollout item and each rollout item that a retry of a failure stop ran again, the number of rollouts that the stop left unstarted, which wait for a resume; false or missing otherwise. Control writes it, reads it, and sets it to false on a resume.
 - ``agent_calls``: an object of each attempt, as a decimal string, to the number of agent calls that it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls check them against it (agent_calls_kept).
-- ``sandbox_handoffs``: the number of attempts that the evaluation worker handed back because the sandbox service asked to move their sandboxes; these attempts do not count. The worker writes it with each hand-back, and gives it to the sandbox service for the next attempt.
-- ``sandbox_handoff_record``: the sandbox service's record of the sandboxes of an attempt that moves, which the evaluation worker keeps under the attempt's lease before it stops the trial; null or missing otherwise. The next attempt stops those sandboxes and runs no trial, and its hand-back sets it to null.
+- ``sandbox_handoffs``: number of times the worker requeued this rollout at the sandbox provider's request. These handoffs do not use a retry. Defaults to 0.
+- ``sandbox_handoff_record``: provider data the worker uses to confirm that the attempt's sandboxes have stopped before the rollout runs again. Null or absent when no handoff is pending.
 
 ``data``
 ~~~~~~~~
