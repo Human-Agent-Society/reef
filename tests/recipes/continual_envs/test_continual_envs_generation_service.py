@@ -204,6 +204,23 @@ def test_a_read_and_a_keyed_start_are_tried_again_after_a_failure_that_can_pass(
     assert started.run_id == "run-1" and [call[3]["request_id"] for call in platform.calls] == ["r-1", "r-1"]
 
 
+@pytest.mark.parametrize("status", [400, 401, 499])
+def test_a_refusal_status_is_a_whole_number_in_range(status: int) -> None:
+    assert GenerationRefusedError("POST", "/runs", status, "no").status == status
+
+
+@pytest.mark.parametrize("status", [399, 500, 400.5, 499.5, "400", True, None])
+def test_a_refusal_status_outside_the_whole_numbers_in_range_is_a_value_error(status: object) -> None:
+    with pytest.raises(ValueError, match="a refusal has a status from 400 to 499"):
+        GenerationRefusedError("POST", "/runs", status, "no")  # type: ignore[arg-type]
+
+
+def test_an_answer_of_500_or_more_is_a_service_error_not_a_refusal() -> None:
+    with pytest.raises(GenerationServiceError, match=r"failed \(503\)") as failure:
+        generation_service.answer("POST", "/runs", 503, "the Cell restarts")
+    assert not isinstance(failure.value, GenerationRefusedError)
+
+
 def test_a_refusal_is_not_tried_again() -> None:
     async def work(service: PlatformGenerationService) -> object:
         service.headers = {"Authorization": "Bearer wrong"}

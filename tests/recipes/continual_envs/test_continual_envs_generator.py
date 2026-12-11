@@ -221,6 +221,18 @@ def test_a_conflict_after_a_config_change_ends_the_attempt_and_the_next_one_star
     assert len(service.started) == 2 and service.started[-1]["spec"] == "terminal-failures@2"
 
 
+def test_a_plain_failure_whose_text_names_a_refusal_does_not_end_the_attempt(tmp_path: Path) -> None:
+    class RefusedInTextOnly(MemoryGenerationService):
+        async def start(self, **body):
+            raise generator_module.GenerationServiceError("POST /runs was refused (409): the proxy refused it")
+
+    generator = traffic_generator(tmp_path, RefusedInTextOnly())
+    with pytest.raises(generator_module.GenerationServiceError, match="was refused"):
+        asyncio.run(generator.generate(request(*session("a", 0.0), generation=2)))
+    # Only a typed refusal ends the attempt: the text of a plain failure does not.
+    assert generator.state.read("attempt/00002") is None
+
+
 @pytest.mark.parametrize(
     ("failure", "kept"),
     [

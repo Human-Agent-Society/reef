@@ -64,7 +64,7 @@ class GenerationRefusedError(GenerationServiceError):
     """
 
     def __init__(self, method: str, path: str, status: int, text: str) -> None:
-        if not 400 <= status < 500:
+        if isinstance(status, bool) or not isinstance(status, int) or not 400 <= status < 500:
             raise ValueError(f"a refusal has a status from 400 to 499, not {status}")
         super().__init__(f"{method} {path} was refused ({status}): {text[:500]}")
         self.status = status
@@ -297,7 +297,10 @@ class PlatformGenerationService(GenerationService):
 
 
 def answer(method: str, path: str, status: int, text: str) -> dict[str, JsonValue]:
-    """The JSON object of an answer below 500. A refusal (4xx) raises ``GenerationRefusedError`` with its status."""
+    """The JSON object of an answer. A refusal (4xx) raises ``GenerationRefusedError`` with its status; a
+    5xx answer raises ``GenerationServiceError``."""
+    if status >= 500:
+        raise GenerationServiceError(f"{method} {path} failed ({status}): {text[:500]}")
     if status >= 400:
         raise GenerationRefusedError(method, path, status, text)
     try:
