@@ -257,8 +257,26 @@ def test_an_upload_trains_as_the_samples_class_renders_it():
     upload = recorded_trajectory("call-1", {"messages": [{"role": "user", "content": "Hi"}]}, 1.0)
     control = interface_of(pipeline)
     control.entries["upload-1"] = StoredEntry(upload, None, origin="upload")
+    # Control's polls: the next automatic job would take the upload, which the recipe can render. They plan no job.
+    assert control.recipe.automatic_job_samples(control) == ("upload-1",)
+    assert control.recipe.trains_upload("upload-1", upload)
+    assert control.jobs == []
     assert control.offer_job(1)
 
     rendered = pipeline.pipeline.samples.uploaded_sample(upload)
     assert len(control.jobs) == 1
     assert control.jobs[0][0].samples == (rendered,)
+
+
+@pytest.mark.unit
+def test_an_upload_that_the_samples_class_cannot_render_does_not_train(monkeypatch, caplog):
+    pipeline = OfflinePipeline(sft_recipe({"pipeline": {"jobs": {"config": {"job_samples": 1}}}}))
+    upload = recorded_trajectory("call-1", {"messages": [{"role": "user", "content": "Hi"}]}, 1.0)
+    control = interface_of(pipeline)
+
+    def refused(trajectory):
+        raise ValueError("the upload is longer than max_tokens")
+
+    monkeypatch.setattr(control.recipe.samples, "uploaded_sample", refused)
+    assert not control.recipe.trains_upload("upload-1", upload)
+    assert "uploaded trajectory upload-1" in caplog.text
