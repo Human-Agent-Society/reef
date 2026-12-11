@@ -88,10 +88,12 @@ import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Self
 
 from recipes.beta.continual_envs.generation_service import (
+    GenerationRefusedError,
     GenerationRun,
     GenerationService,
     GenerationServiceError,
@@ -311,10 +313,10 @@ class TrafficTaskGenerator(TaskGenerator):
                 params=self.settings.params,
                 targets=self.settings.targets,
             )
-        except GenerationServiceError as error:
+        except GenerationRefusedError as error:
             # The request ID has another body: ``spec``, ``params`` or ``targets`` changed after a start whose answer
             # was lost. That ends the attempt, so the next start of the generation has a new request ID.
-            if "was refused (409)" in str(error):
+            if error.status == HTTPStatus.CONFLICT:
                 self.state.write(f"attempt/{generation:05d}", json.dumps({"attempt": attempt + 1}))
             raise
         record = {"run_id": run.run_id, "request_id": request_id, "attempt": attempt, "stage": self.settings.stage}
@@ -342,17 +344,19 @@ class TrafficTaskGenerator(TaskGenerator):
             generation = int(key.removeprefix("pending/"))
             try:
                 await self.started_run(generation, json.loads(self.state.read(key) or "{}"))
-            except GenerationServiceError as error:
-                if "(429)" in str(error):
+            except GenerationRefusedError as error:
+                if error.status == HTTPStatus.TOO_MANY_REQUESTS:
                     logger.info("generation %d waits for a free run of the workspace", generation)
                     return len(pending) - index
                 if generation == current:
                     raise
-                if "was refused (" in str(error):
-                    logger.error("the start of generation %d was refused, and ends: %s", generation, error)
-                    self.state.remove(key)
-                else:
-                    logger.warning("the start of generation %d waits for the next look: %s", generation, error)
+                logger.error("the start of generation %d was refused, and ends: %s", generation, error)
+                self.state.remove(key)
+                continue
+            except GenerationServiceError as error:
+                if generation == current:
+                    raise
+                logger.warning("the start of generation %d waits for the next look: %s", generation, error)
                 continue
             except OlderStartError as error:
                 if generation == current:

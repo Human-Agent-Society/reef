@@ -14,6 +14,7 @@ from aiohttp.test_utils import TestServer
 
 from recipes.beta.continual_envs import generation_service
 from recipes.beta.continual_envs.generation_service import (
+    GenerationRefusedError,
     GenerationServiceError,
     PlatformGenerationService,
     PublishedTask,
@@ -209,8 +210,9 @@ def test_a_refusal_is_not_tried_again() -> None:
         return await service.run("run-1")
 
     platform = FakePlatform()
-    with pytest.raises(GenerationServiceError, match=r"was refused \(401\): no token"):
+    with pytest.raises(GenerationRefusedError, match=r"was refused \(401\): no token") as refusal:
         served(platform, work)
+    assert refusal.value.status == 401
     assert len(platform.calls) == 1
 
 
