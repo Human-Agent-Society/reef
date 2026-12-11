@@ -657,9 +657,11 @@ class InferenceReplica:
     ) -> dict[str, Any]:
         """The answer of the engine of ``served`` to ``payload`` under the row's model name. The handler gets
         ``serving_config``, the override that its ``request_payload`` received, in ``InferenceArtifact``. An engine's
-        4xx keeps its status and message; a 5xx, an unreachable engine or an answer that is no JSON object is 502, and
-        an engine that does not answer in time 504. ``RuntimeLoadMismatchError`` when the engine refuses the row's
-        model name (421); ``answer`` then retries once."""
+        4xx keeps its status and message; a 5xx, an unreachable engine or an answer that is not usable (no JSON
+        object, or one without a usable sample or another field that the handler reads) is 502, and an engine
+        that does not answer in time 504.
+        ``RuntimeLoadMismatchError`` when the engine refuses the row's model name (421); ``answer`` then retries
+        once."""
         handler = self.handler(served)
         try:
             return await asyncio.wait_for(
