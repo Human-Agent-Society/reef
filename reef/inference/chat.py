@@ -26,7 +26,7 @@ from typing import Any
 
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
-from reef.core.errors import UpstreamStatusError
+from reef.core.errors import ReefError, UpstreamStatusError
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
 from reef.core.values import JsonValue, require_integer
 from reef.inference.anthropic import NATIVE_REQUEST_KEYS, anthropic_request, anthropic_response
@@ -67,7 +67,7 @@ class CapturedGeneration:
             raise ValueError(f"captured finish reason must be stop, length or abort, got {self.finish_reason!r}")
 
 
-class EngineAnswerError(ValueError):
+class EngineAnswerError(ReefError, ValueError):
     """The engine's answer is not usable: it lacks the sample or another field that the handler reads from it.
 
     Values: the message names the field that the answer lacks or that has the wrong form.
