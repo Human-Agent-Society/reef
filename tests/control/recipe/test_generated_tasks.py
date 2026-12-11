@@ -17,6 +17,7 @@ from tests.control.recipe.support import (
     ScriptedGenerator,
     finished_job,
     generated,
+    generation_runner,
     handed_out_names,
     job_data_stage,
     rounds,
@@ -338,7 +339,7 @@ def test_a_check_that_cannot_run_is_retried_from_the_saved_candidates_then_skipp
     assert pipeline.stage.task_store.generation(0).pending_indices == (1,)
     assert "the checks could not run" in pipeline.status()["task_generation"]["last_error"]
     task_generator.failing = None
-    outcome = asyncio.run(pipeline.task_runner().run(GenerationJob(receipt="generation-00000", generation=0)))
+    outcome = asyncio.run(generation_runner(pipeline).run(GenerationJob(receipt="generation-00000", generation=0)))
     assert isinstance(outcome, GenerationOutcome) and len(outcome.tasks) == 2
     assert len(task_generator.requests) == 1
     assert pipeline.stage.task_store.generation(0).is_complete
@@ -457,10 +458,10 @@ def test_results_that_the_generator_did_not_take_are_sent_again_by_a_later_job(t
     assert p.status()["task_generation"]["last_error"] == "the generator lost its state directory"
     assert 0 not in delivered_generations(p.stage.task_store)
     task_generator.failing_results = False
-    assert asyncio.run(p.task_runner().deliver_results()) == ""
+    assert asyncio.run(generation_runner(p).deliver_results()) == ""
     assert task_generator.result_generations == [0, 0], "the second delivery reached it"
     assert 0 in delivered_generations(p.stage.task_store)
-    assert asyncio.run(p.task_runner().deliver_results()) == "" and len(task_generator.results) == 2
+    assert asyncio.run(generation_runner(p).deliver_results()) == "" and len(task_generator.results) == 2
 
 
 def test_a_job_that_control_cannot_run_fails_its_round_which_does_not_count(tmp_path: Path) -> None:
@@ -858,7 +859,7 @@ def replaying_trainer(
         )
         pipeline = TrainingPipeline(context, samples=generation, jobs=job_data_stage(batch_settings, context))
         pipeline.use_generations(worker)
-        worker.runner = pipeline.task_runner()
+        worker.runner = generation_runner(pipeline)
         return pipeline
 
     trainer = Trainer.build(
@@ -1159,7 +1160,7 @@ def generated_pipeline_recipe(environ: Mapping[str, str], pipeline: Mapping[str,
     )
 
 
-def test_the_pipeline_section_configures_the_stages_and_builds_the_generator_once_for_each_scenario(
+def test_the_pipeline_section_configures_the_stages_and_the_runner_builds_the_generator_once(
     tmp_path: Path,
 ) -> None:
     generator = {"module": f"{SUPPORT_MODULE}:ScriptedGenerator", "config": {"count": 3}}
@@ -1188,11 +1189,16 @@ def test_the_pipeline_section_configures_the_stages_and_builds_the_generator_onc
         recipe.stages(), PipelineContext("one", task_storage=session.tasks, samples=samples.for_trainer(""))
     )
     assert isinstance(built.samples, GeneratedTaskSamples)
-    assert isinstance(built.samples.task_generator, ScriptedGenerator)
+    # Control builds no generator: the runner that runs the generations builds it, once.
+    assert built.samples.generator_name == "ScriptedGenerator" and ScriptedGenerator.built == []
+    built.task_runner()
+    assert ScriptedGenerator.built == [], "control's runner saves results and has no generator"
+    runner = generation_runner(built)
+    assert isinstance(runner.task_generator, ScriptedGenerator)
     [generator_arguments] = ScriptedGenerator.built
     state = generator_arguments.pop("state")
     assert generator_arguments == {"config": {"count": 3}, "scenario": "one", "environ": environ}
-    store = built.stage.task_store
+    store = runner.task_store
     assert store is not None
     batches = built.jobs
     assert isinstance(batches, GeneratedTaskJobData) and batches.buffer_size == 2
@@ -1326,7 +1332,9 @@ def test_a_task_whose_result_cannot_be_saved_still_trains_and_the_next_job_saves
     assert set(rollout_results(store)) == {"harbor-00000-001"}
     assert p.status()["task_store"]["trained"] == 2, "the job's submission committed, so both tasks trained"
     store.write_document = write_document
-    assert asyncio.run(p.task_runner().run(DeliveryJob(receipt="delivery"))).error == ""
+    # Control saves the results whose save failed before it submits the next job, such as this delivery.
+    p.task_runner().save_unsaved_results()
+    assert asyncio.run(generation_runner(p).run(DeliveryJob(receipt="delivery"))).error == ""
     assert 0 in delivered_generations(store), "the next job saved the result, so the feedback went out"
 
 
@@ -1382,7 +1390,7 @@ def test_a_generation_past_its_deadline_stops_the_checks_that_run(tmp_path: Path
     (job,) = worker.waiting
 
     async def generation_then_wait() -> None:
-        await p.task_runner().run(job)
+        await generation_runner(p).run(job)
         # A check left running would end within this wait.
         await asyncio.sleep(0.5)
 
@@ -1525,7 +1533,7 @@ def test_a_task_that_trained_before_its_result_was_saved_gets_it_when_the_restar
     rewards = {"harbor-00000-000": [1.0, 0.0], "harbor-00000-001": [1.0, 0.0]}
     again.job_ended(JobOutcome("job", "tinker", "finished", {"rollout_rewards": rewards}))
     assert rollout_results(again.stage.task_store)["harbor-00000-000"].rollout_rewards == (1.0, 0.0)
-    assert asyncio.run(again.task_runner().deliver_results()) == "" and task_generator.result_generations == [0]
+    assert asyncio.run(generation_runner(again).deliver_results()) == "" and task_generator.result_generations == [0]
 
 
 def test_a_round_that_ran_out_of_attempts_is_retried_with_the_same_sessions(tmp_path: Path) -> None:
