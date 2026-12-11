@@ -128,6 +128,12 @@ class InlineGenerations(GenerationRequests):
         self.runner = None
 
 
+def generation_runner(pipeline: TrainingPipeline) -> GenerationRunner:
+    """A runner with the pipeline's task generator, on the task store that control writes (``task_runner``), as the
+    samples service builds it to run the stage's jobs."""
+    return pipeline.generated_task_samples().generation_runner(pipeline.scenario, pipeline.task_runner().task_store)
+
+
 class CommittingPipeline(TrainingPipeline):
     """A pipeline whose ``acknowledge`` also commits what the job data consumed, as the trainer's commit of a
     job's submission does: the commit counts the stored samples trained. Each look also makes the samples first,
@@ -212,7 +218,7 @@ def rounds(
         jobs=job_data_stage(batch_settings, context),
     )
     built.use_generations(worker)
-    worker.runner = built.task_runner()
+    worker.runner = generation_runner(built)
     return built, service
 
 

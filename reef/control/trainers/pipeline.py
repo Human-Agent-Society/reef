@@ -209,9 +209,13 @@ class TrainingPipeline:
         self.generations: GenerationRequests | None = None
         #: The jobs that ``generations`` refused, because it was closed; ``produce`` gives them back as failed.
         self.refused_jobs: list[str] = []
-        #: The runner of the recipe's generated-task samples class on the scenario's task store, which control opens:
-        #: it saves the stage's results and runs its jobs in this process (``task_runner``); None until first used.
+        #: The runner of the recipe's generated-task samples class on the scenario's task store, which control opens,
+        #: without a generator: it saves the stage's results and reads its tasks (``task_runner``); None until first
+        #: used.
         self.generation_runner: GenerationRunner | None = None
+        #: The runner with the task generator, on the same store, which runs the stage's jobs in this process when
+        #: no samples queue runs them (``task_generations``); None until first used.
+        self.local_generation_runner: GenerationRunner | None = None
         stage_class = type(self.recipe.samples)
         #: The name of the stage's staleness rule (``staleness_rule``); without one, the stage's class. A judgment
         #: holds for one served commit under one rule.
@@ -811,26 +815,40 @@ class TrainingPipeline:
         such as ``reef.samples.service.QueuedGenerations``. Call it before the pipeline gives a record."""
         self.generations = generations
 
+    def generated_task_samples(self) -> GeneratedTaskSamples:
+        """The recipe's generated-task samples class. Raise ``ValueError`` for a recipe without one, or a pipeline
+        without the task storage of a scenario session."""
+        samples = self.samples
+        if not isinstance(samples, GeneratedTaskSamples) or self.context.task_storage is None:
+            raise ValueError(
+                f"scenario {self.scenario!r}: only a generated-task samples class with the task storage of a "
+                "scenario session writes a task store"
+            )
+        return samples
+
     def task_runner(self) -> GenerationRunner:
         """The runner of the recipe's generated-task samples class on the scenario's task store, which control
-        opens. Raise ``ValueError`` for a recipe without that class, or a pipeline without the task storage of a
-        scenario session."""
+        opens, without a generator (``GeneratedTaskSamples.generation_runner``): control builds no generator unless
+        it runs the generations itself (``task_generations``)."""
         if self.generation_runner is None:
-            samples = self.samples
-            if not isinstance(samples, GeneratedTaskSamples) or self.context.task_storage is None:
-                raise ValueError(
-                    f"scenario {self.scenario!r}: only a generated-task samples class with the task storage of a "
-                    "scenario session writes a task store"
-                )
-            task_store = self.context.task_storage.open(TASK_STORE_NAME)
-            self.generation_runner = samples.generation_runner(self.scenario, task_store)
+            samples = self.generated_task_samples()
+            task_storage = self.context.task_storage
+            if task_storage is None:
+                raise ValueError(f"scenario {self.scenario!r} has no task storage")
+            self.generation_runner = samples.generation_runner(
+                self.scenario, task_storage.open(TASK_STORE_NAME), runs_generations=False
+            )
         return self.generation_runner
 
     def task_generations(self) -> GenerationRequests:
-        """The ``generations`` that run the recipe's jobs. Without one, the jobs run in this process with
-        ``task_runner`` (``LocalGenerations``)."""
+        """The ``generations`` that run the recipe's jobs. Without one, the jobs run in this process
+        (``LocalGenerations``) with a runner that has the task generator, on the store of ``task_runner``."""
         if self.generations is None:
-            self.generations = LocalGenerations(self.task_runner())
+            if self.local_generation_runner is None:
+                self.local_generation_runner = self.generated_task_samples().generation_runner(
+                    self.scenario, self.task_runner().task_store
+                )
+            self.generations = LocalGenerations(self.local_generation_runner)
         return self.generations
 
     def produce(self) -> bool:

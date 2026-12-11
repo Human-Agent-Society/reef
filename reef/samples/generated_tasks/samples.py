@@ -483,8 +483,11 @@ class GeneratedTaskSamples(ReportSamples):
 
     Values: ``settings`` is the class's ``GeneratedTaskSettings``, and ``source_grouping`` its
     ``SourceSessionGrouping``, which is also its ``grouping``. ``task_generator`` is the deployment's
-    ``TaskGenerator`` or None, and ``generator_client`` the generator process that it calls or None. The constructor
-    refuses
+    ``TaskGenerator`` that a caller gives, or None; ``generator_class`` is the class that ``settings.generator``
+    names, checked and not built: ``generation_runner`` builds the generator only where generations run, the samples
+    service or control without a samples queue, with its state in that runner's task store, so control builds none
+    for a stage whose generations run in the samples service. ``environ`` is the environment that the generator is
+    built with. ``generator_client`` is the generator process that it calls or None. The constructor refuses
     rounds without a task generator, without the generator's address, or without the task storage of a scenario
     session (``ValueError``). Its stage also needs the samples of the session; the samples service, which only runs
     the jobs, needs none.
@@ -507,11 +510,18 @@ class GeneratedTaskSamples(ReportSamples):
         *,
         task_generator: TaskGenerator | None = None,
         generator_client: Generator | None = None,
+        environ: Mapping[str, str] | None = None,
     ) -> None:
         self.source_grouping = SourceSessionGrouping(source_tag_of(settings.source_tag))
         super().__init__(context, settings, grouping=self.source_grouping)
+        #: The class that ``settings.generator`` names, checked here and built only where generations run
+        #: (``generation_runner``); None without one.
+        self.generator_class: type[TaskGenerator] | None = None
+        if settings.generator is not None and task_generator is None:
+            reference = TaskGenerator.reference(settings.generator, setting="recipe.samples.generator")
+            self.generator_class = TaskGenerator.referenced_class(reference)
         if settings.rounds > 0:
-            if task_generator is None:
+            if task_generator is None and self.generator_class is None:
                 raise ValueError("rounds need a task generator: set recipe.samples.generator")
             if generator_client is None:
                 generator_url = settings.generator_url
@@ -525,6 +535,7 @@ class GeneratedTaskSamples(ReportSamples):
                 raise ValueError("rounds need the task storage of a scenario session")
         self.task_generator = task_generator
         self.generator_client = generator_client
+        self.environ = {} if environ is None else dict(environ)
 
     @classmethod
     def from_config(
@@ -534,40 +545,56 @@ class GeneratedTaskSamples(ReportSamples):
         context: PipelineContext,
         environ: Mapping[str, str],
     ) -> Self:
-        """Build the rounds of one scenario, with the ``TaskGenerator`` that ``generator`` names.
+        """Build the rounds of one scenario, with the ``TaskGenerator`` class that ``generator`` names.
 
-        The generator gets its state in the stage's task store. Raises ``PluginConfigError`` if the config names
-        a generator and the context has no task storage.
+        The class is checked, not built: ``generation_runner`` builds the generator where generations run, with its
+        state in that runner's task store. Raises ``PluginConfigError`` if the config names a generator and the
+        context has no task storage.
         """
         settings = cls.settings_type.parse(config, plugin_class=cls)
-        task_generator = None
-        if settings.generator is not None:
-            generator = TaskGenerator.reference(settings.generator, setting="recipe.samples.generator")
-            generator_class = TaskGenerator.referenced_class(generator)
-            if context.task_storage is None:
-                raise PluginConfigError(
-                    "recipe.samples.generator needs the task storage of a scenario session: "
-                    "the generator keeps its state in the task store"
-                )
-            task_generator = generator_class.from_config(
-                generator.config,
-                scenario=context.scenario,
-                environ=environ,
-                state=StoredGeneratorState(context.task_storage.open(TASK_STORE_NAME)),
+        if settings.generator is not None and context.task_storage is None:
+            raise PluginConfigError(
+                "recipe.samples.generator needs the task storage of a scenario session: "
+                "the generator keeps its state in the task store"
             )
-        return cls(context, settings, task_generator=task_generator)
+        return cls(context, settings, environ=environ)
+
+    @property
+    def generator_name(self) -> str | None:
+        """The name of the class of the task generator, or None without one."""
+        if self.task_generator is not None:
+            return type(self.task_generator).__name__
+        return None if self.generator_class is None else self.generator_class.__name__
 
     def make_stage(self, context: PipelineContext) -> SampleStage:
         return GeneratedTaskStage(self, context)
 
-    def generation_runner(self, scenario: str, task_store: TaskStore | None) -> GenerationRunner:
-        """The runner of the generations of ``scenario``'s rounds in ``task_store``, with this class's generator and
-        settings."""
+    def generation_runner(
+        self, scenario: str, task_store: TaskStore | None, *, runs_generations: bool = True
+    ) -> GenerationRunner:
+        """The runner of the generations of ``scenario``'s rounds in ``task_store``, with this class's settings.
+
+        With ``runs_generations``, the runner has the task generator: the one given to the constructor, else one
+        that the runner builds from ``settings.generator``, with its state in ``task_store``
+        (``StoredGeneratorState``). Without it, the runner has no generator: it saves results and reads tasks, as
+        control's pipeline does, so control builds no generator where the samples service runs the generations.
+        """
         settings = self.settings
+        generator = None
+        if runs_generations:
+            generator = self.task_generator
+            if generator is None and self.generator_class is not None and task_store is not None:
+                reference = TaskGenerator.reference(settings.generator, setting="recipe.samples.generator")
+                generator = self.generator_class.from_config(
+                    reference.config,
+                    scenario=scenario,
+                    environ=self.environ,
+                    state=StoredGeneratorState(task_store),
+                )
         return GenerationRunner(
             scenario,
             task_store,
-            self.task_generator,
+            generator,
             description=settings.description,
             generation_attempts=settings.generation_attempts,
             generation_failure_limit=settings.generation_failure_limit,
@@ -692,11 +719,11 @@ class GeneratedTaskStage(ReportStage):
         self.rounds = settings.rounds
         if self.rounds > 0 and context.samples is None:
             raise ValueError("rounds need the samples of a scenario session: the stage stores their tasks there")
-        task_generator = samples.task_generator
-        self.task_generator = task_generator
+        #: The name of the class of the task generator, or None; the generator itself runs where the generations run.
+        self.generator_name = samples.generator_name
         self.generator_client = samples.generator_client
-        if self.task_generator is not None:
-            logger.info("scenario %r generates tasks with %s", self.scenario, type(self.task_generator).__name__)
+        if self.generator_name is not None:
+            logger.info("scenario %r generates tasks with %s", self.scenario, self.generator_name)
         # With no rounds, the stage still trains the train tasks that earlier generations saved.
         #: The reads of the stage's task store (``PipelineContext.task_reads``): the stage writes nothing to it.
         self.task_store: TaskStoreReads | None = (
@@ -1067,7 +1094,7 @@ class GeneratedTaskStage(ReportStage):
             **super().status(),
             "task_store": task_counts(store, trained) if store is not None else {},
             "task_generation": {
-                "generator": None if self.task_generator is None else type(self.task_generator).__name__,
+                "generator": self.generator_name,
                 "in_flight": self.generation_in_flight,
                 "next": self.next_round,
                 "completed": self.completed_rounds,
