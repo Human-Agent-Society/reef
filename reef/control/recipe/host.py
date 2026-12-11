@@ -2,7 +2,7 @@
 control's channel to it, and the hosts that start one.
 
 **Frames.** Each frame is one JSON object: four bytes of its length (big-endian), then its UTF-8 text. Control sends
-the first frame, ``{"start": {"stages": ..., "context": ...}}``, and the recipe answers ``{"result": {}}`` once it
+the first frame, ``{"start": {"stages": ..., "context": ..., "data_url": ...}}``, and the recipe answers ``{"result": {}}`` once it
 built its classes. Then control sends one request at a time, ``{"request": <kind>, ...}``, one for each method of
 ``RecipeAlgorithm``:
 
@@ -13,7 +13,9 @@ built its classes. Then control sends one request at a time, ``{"request": <kind
   ``{"trains": bool}``; ``close`` → ``{}``.
 
 While it handles a request, the recipe can send ``{"query": <method of ControlQueries>, "arguments": {...}}`` and
-gets ``{"answer": value}``, or ``{"error": {"type", "message"}}``. A request ends with ``{"result": {...}}``, or with
+gets ``{"answer": value}``, or ``{"error": {"type", "message"}}``. With a ``data_url``, the recipe reads its scenario's
+task stores and samples through that data service, and asks control for each credential: the query
+``data_credential`` with ``scenario``, which control answers in any request. A request ends with ``{"result": {...}}``, or with
 ``{"failure": {"type", "message"}}`` when the recipe raised. Control re-raises a ``KeyError``, ``TypeError`` or
 ``ValueError`` as that type, and any other failure as ``RecipeFailedError``.
 
@@ -32,6 +34,7 @@ import subprocess
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import IO, Any, Literal, Self
 
 from reef.control.recipe.classic import ClassicRecipe
@@ -56,6 +59,8 @@ from reef.core.values import JsonValue
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
+from reef.storage.data.tasks import ComponentTaskReads, TaskReads, TaskStoreError
+from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads
 from reef.train.jobs import Jobs
 
 #: The seconds that control waits for one frame of the recipe before it stops the recipe.
@@ -217,9 +222,16 @@ class RecipeChannel(RecipeAlgorithm):
     in-process recipe.
     """
 
-    def __init__(self, process: subprocess.Popen[bytes], *, timeout_seconds: float = FRAME_TIMEOUT_SECONDS) -> None:
+    def __init__(
+        self,
+        process: subprocess.Popen[bytes],
+        *,
+        timeout_seconds: float = FRAME_TIMEOUT_SECONDS,
+        credentials: DataServiceCredentials | None = None,
+    ) -> None:
         self.process = process
         self.timeout_seconds = timeout_seconds
+        self.credentials = credentials
 
     def call(self, request: Mapping[str, Any], control: ControlQueries | None = None) -> dict[str, Any]:
         """Send ``request`` and return its result, answering the recipe's queries from ``control``."""
@@ -244,6 +256,14 @@ class RecipeChannel(RecipeAlgorithm):
             raise RecipeHostError(f"the recipe process failed: {error}") from error
 
     def answer(self, frame: Mapping[str, Any], control: ControlQueries | None) -> dict[str, Any]:
+        if frame["query"] == "data_credential":
+            # The recipe reads its scenario through the data service in any request, with control's credential.
+            if self.credentials is None:
+                return {"error": {"type": "ValueError", "message": "control reads through no data service"}}
+            try:
+                return {"answer": self.credentials.credential(str(frame.get("arguments", {})["scenario"]))}
+            except (KeyError, TaskStoreError) as error:
+                return {"error": error_json(error)}
         if control is None:
             return {"error": {"type": "ValueError", "message": "this request reads nothing of the scenario"}}
         try:
@@ -306,14 +326,19 @@ class RecipeHost(Plugin, ABC):
         return cls()
 
     @abstractmethod
-    def start(self, stages: PipelineSettings, context: PipelineContext) -> RecipeAlgorithm:
-        """The recipe of ``stages`` for ``context``."""
+    def start(
+        self, stages: PipelineSettings, context: PipelineContext, reads: DataServiceReads | None = None
+    ) -> RecipeAlgorithm:
+        """The recipe of ``stages`` for ``context``. ``reads`` is the data service through which control reads the
+        scenario for its recipes, or None when control reads it in its own process (the reads of ``context``)."""
 
 
 class InProcessHost(RecipeHost):
     """Runs each recipe in control's process (``ClassicRecipe.from_stages``): the default."""
 
-    def start(self, stages: PipelineSettings, context: PipelineContext) -> ClassicRecipe:
+    def start(
+        self, stages: PipelineSettings, context: PipelineContext, reads: DataServiceReads | None = None
+    ) -> ClassicRecipe:
         return ClassicRecipe.from_stages(stages, context)
 
 
@@ -343,7 +368,9 @@ class SubprocessHost(RecipeHost):
         environment["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path and os.path.isdir(path))
         return environment
 
-    def start(self, stages: PipelineSettings, context: PipelineContext) -> RecipeChannel:
+    def start(
+        self, stages: PipelineSettings, context: PipelineContext, reads: DataServiceReads | None = None
+    ) -> RecipeChannel:
         """The channel to a new recipe process of ``stages`` for ``context``. ``RecipeHostError`` when the process does
         not start; the recipe's own refusal of its config raises as the recipe raised it."""
         environment = self.child_environment()
@@ -355,9 +382,16 @@ class SubprocessHost(RecipeHost):
             env=environment,
             bufsize=0,
         )
-        channel = RecipeChannel(process, timeout_seconds=self.timeout_seconds)
+        channel = RecipeChannel(
+            process, timeout_seconds=self.timeout_seconds, credentials=None if reads is None else reads.credentials
+        )
         try:
-            channel.call({"start": {"stages": stages_json(stages), "context": context_json(context)}})
+            start = {
+                "stages": stages_json(stages),
+                "context": context_json(context),
+                "data_url": None if reads is None else reads.url,
+            }
+            channel.call({"start": start})
         except Exception:
             channel.kill()
             raise
@@ -406,19 +440,49 @@ class RemoteControl(ControlQueries):
         return value
 
 
+class ChannelCredentials(DataServiceCredentials):
+    """The recipe's credentials of its data service reads: each one is a ``data_credential`` query to control, which
+    answers with its own credential of the scenario. The recipe holds no credential of its own."""
+
+    def __init__(self, control: RemoteControl) -> None:
+        self.control = control
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any], *, environ: Mapping[str, str]) -> Self:
+        raise PluginConfigError("ChannelCredentials is built by a recipe process, not by a deployment")
+
+    def credential(self, scenario: str) -> str | None:
+        try:
+            credential: str | None = self.control.query("data_credential", scenario=scenario)
+        except (KeyError, ValueError) as error:
+            raise TaskStoreError(f"control gave no data credential of {scenario}: {error}") from error
+        return credential
+
+
+def with_service_reads(context: PipelineContext, reads: DataServiceReads) -> PipelineContext:
+    """``context`` with the reads of its scenario through the data service ``reads``: the task stores of its trainer
+    and the sample listing, as control gives them to a trainer. Records are not read again: a stage keeps their
+    bodies."""
+    task_reads: TaskReads = reads.task_reads(context.scenario)
+    if context.trainer:
+        task_reads = ComponentTaskReads(task_reads, context.trainer)
+    return replace(context, task_reads=task_reads, sample_listing=reads.sample_listing(context.scenario))
+
+
 def serve(stdin: IO[bytes], stdout: IO[bytes]) -> None:
     """Serve one recipe on ``stdin`` and ``stdout`` until control sends ``close`` or the stream ends: build it from
     the ``start`` frame, then answer each request (module docstring)."""
     start = read_frame(stdin)["start"]
+    control = RemoteControl(stdin, stdout)
     try:
-        recipe: RecipeAlgorithm = ClassicRecipe.from_stages(
-            stages_from_json(start["stages"]), context_from_json(start["context"])
-        )
+        context = context_from_json(start["context"])
+        if start.get("data_url") is not None:
+            context = with_service_reads(context, DataServiceReads(start["data_url"], ChannelCredentials(control)))
+        recipe: RecipeAlgorithm = ClassicRecipe.from_stages(stages_from_json(start["stages"]), context)
     except Exception as error:
         write_frame(stdout, {"failure": error_json(error)})
         return
     write_frame(stdout, {"result": {}})
-    control = RemoteControl(stdin, stdout)
     while True:
         try:
             request = read_frame(stdin)

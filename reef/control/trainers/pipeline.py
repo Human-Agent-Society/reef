@@ -98,6 +98,7 @@ from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.store import MAX_QUERY_LIMIT
 from reef.storage.data.tasks import TaskStorage
+from reef.storage.scenario.data_service import DataServiceReads
 from reef.storage.scenario.samples import (
     ListedSample,
     StoredSample,
@@ -191,16 +192,18 @@ class TrainingPipeline:
         *,
         stores: PipelineStores | None = None,
         host: RecipeHost | None = None,
+        data_service: DataServiceReads | None = None,
     ) -> TrainingPipeline:
         """The pipeline of one scenario for the recipe's ``stages``: each class from its config, the jobs class with
         the samples class, and the stages' staleness bound. A samples config that still holds the bound under its
         older key gives the bound (``PipelineSettings.with_max_artifact_lag``). With a ``host`` other than
-        ``InProcessHost``, the recipe runs where the host starts it (``RecipeHost.start``)."""
+        ``InProcessHost``, the recipe runs where the host starts it (``RecipeHost.start``), and reads the scenario
+        through ``data_service``, the data service of control's recipe reads, when one is given."""
         stages = stages.with_max_artifact_lag(stages.max_artifact_lag)
         if host is not None and not isinstance(host, InProcessHost):
             return cls(
                 context,
-                recipe=host.start(stages, context),
+                recipe=host.start(stages, context, data_service),
                 staleness_rule=staleness_rule(stages),
                 max_artifact_lag=stages.max_artifact_lag,
                 stores=stores,
