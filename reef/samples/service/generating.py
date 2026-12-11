@@ -32,6 +32,7 @@ from reef.core.messages import (
     read_bool,
     read_object,
     read_optional_int,
+    read_optional_object,
     read_optional_text,
     read_string,
     read_text,
@@ -40,6 +41,7 @@ from reef.core.messages import (
 from reef.core.plugins import import_plugin_class
 from reef.core.reports import Report
 from reef.execution.jobs import Failed
+from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (
     DELIVERY_RECEIPT,
     DeliveryJob,
@@ -47,13 +49,15 @@ from reef.samples.generated_tasks.generation import (
     GenerationJob,
     GenerationOutcome,
     GenerationRequests,
+    GenerationRunner,
     generation_receipt,
 )
-from reef.samples.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GenerationSettings, generation_runner_of
 from reef.samples.generated_tasks.training import TASK_STORE_NAME, published_train_tasks, readable_task_item
 from reef.samples.service.making import (
     SAMPLES_QUEUE,
     SampleSources,
+    ScenarioStores,
     class_reference,
     read_records,
     trainer_context,
@@ -86,6 +90,9 @@ class TaskWork(Message):
       sends the generator the results that it has not received.
     - ``source_record_ids`` (list of string): the distinct IDs of the round's source records, in the order that the
       generator gets them; empty for a delivery, and for a generation without sources.
+    - ``generation_settings`` (object or null): the settings of the recipe's generation runner
+      (``GenerationSettings``). The service builds the runner from them and builds no samples class. Null, or no
+      key, in an item of an older control, which the service runs with the samples class.
 
     Purpose: control writes it (``QueuedGenerations``); the samples service's ``TaskGeneration`` reads it.
     """
@@ -97,6 +104,7 @@ class TaskWork(Message):
     report_type: str | None
     generation: int | None
     source_record_ids: tuple[str, ...] = ()
+    generation_settings: Mapping[str, JsonValue] | None = None
 
     def __post_init__(self) -> None:
         if not self.component or not self.samples:
@@ -119,6 +127,7 @@ class TaskWork(Message):
             "report_type": self.report_type,
             "generation": self.generation,
             "source_record_ids": list(self.source_record_ids),
+            "generation_settings": None if self.generation_settings is None else dict(self.generation_settings),
         }
 
     @classmethod
@@ -131,6 +140,7 @@ class TaskWork(Message):
             read_optional_text(value, "report_type"),
             read_optional_int(value, "generation"),
             read_texts(value, "source_record_ids", default=()),
+            read_optional_object(value, "generation_settings"),
         )
 
 
@@ -199,19 +209,15 @@ class TaskGeneration:
 
         Raise ``TypeError`` for a class that is no ``GeneratedTaskSamples``. A runner that raises fails the item.
         """
-        samples_class = import_plugin_class(work.samples, GeneratedTaskSamples, setting="generate_tasks samples")
-        report_type = (
-            None
-            if work.report_type is None
-            else import_plugin_class(work.report_type, Report, setting="generate_tasks report_type")
-        )
         with self.sources.opened(scenario) as stores:
-            context = trainer_context(scenario, stores, work.trainer, report_type)
-            samples = samples_class.from_config(work.samples_config, context=context, environ=self.environ)
-            if not isinstance(samples, GeneratedTaskSamples):
-                raise TypeError(f"generate_tasks runs a GeneratedTaskSamples, not {type(samples).__name__}")
             task_store = trainer_task_storage(stores, work.trainer).open(TASK_STORE_NAME)
-            runner = samples.generation_runner(scenario, task_store)
+            if work.generation_settings is not None:
+                # The runner and its generator come from the recipe's settings; no samples class is built.
+                context = trainer_context(scenario, stores, work.trainer, None)
+                settings = GenerationSettings.from_json(work.generation_settings)
+                runner = generation_runner_of(scenario, task_store, settings, environ=self.environ)
+            else:
+                context, runner = self.class_runner(scenario, stores, work, task_store)
             if work.generation is None:
                 delivered = asyncio.run(runner.run(DeliveryJob(receipt=DELIVERY_RECEIPT)))
                 return GeneratedTasks(None, True, delivered.error)
@@ -227,6 +233,24 @@ class TaskGeneration:
             if not isinstance(outcome, GenerationOutcome):
                 raise TypeError("a generation job ends with a GenerationOutcome")
             return GeneratedTasks(outcome.generation, outcome.is_complete, outcome.error)
+
+    def class_runner(
+        self, scenario: str, stores: ScenarioStores, work: TaskWork, task_store: TaskStore
+    ) -> tuple[PipelineContext, GenerationRunner]:
+        """The context and runner of an item without ``generation_settings``, which an older control wrote: built
+        from the samples class that the item names. Raise ``TypeError`` for a class that is no
+        ``GeneratedTaskSamples``."""
+        samples_class = import_plugin_class(work.samples, GeneratedTaskSamples, setting="generate_tasks samples")
+        report_type = (
+            None
+            if work.report_type is None
+            else import_plugin_class(work.report_type, Report, setting="generate_tasks report_type")
+        )
+        context = trainer_context(scenario, stores, work.trainer, report_type)
+        samples = samples_class.from_config(work.samples_config, context=context, environ=self.environ)
+        if not isinstance(samples, GeneratedTaskSamples):
+            raise TypeError(f"generate_tasks runs a GeneratedTaskSamples, not {type(samples).__name__}")
+        return context, samples.generation_runner(scenario, task_store)
 
 
 class QueuedGenerations(GenerationRequests):
@@ -262,6 +286,7 @@ class QueuedGenerations(GenerationRequests):
         samples_class: str,
         samples_config: Mapping[str, JsonValue],
         report_type: type[Report] | None,
+        generation: GenerationSettings,
         task_store: TaskStore | None,
     ) -> None:
         self.queue = queue
@@ -271,6 +296,7 @@ class QueuedGenerations(GenerationRequests):
         self.samples_class = samples_class
         self.samples_config = dict(samples_config)
         self.report_type = report_type
+        self.generation = generation
         self.task_store = task_store
         self.sent: tuple[str, GenerationJob | DeliveryJob] | None = None
         self.waiting: list[GenerationJob] = []
@@ -311,6 +337,9 @@ class QueuedGenerations(GenerationRequests):
             None if self.report_type is None else class_reference(self.report_type),
             generation,
             source_record_ids,
+            # The service builds the runner from these; the samples class above serves a service of the release
+            # before, during a deploy.
+            self.generation.to_json(),
         )
         serial_key = f"{GENERATE_TASKS_KIND}:{self.scenario}:{self.component}"
         item_id = f"{serial_key}:{uuid.uuid4().hex}"

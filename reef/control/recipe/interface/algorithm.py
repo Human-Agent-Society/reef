@@ -13,6 +13,7 @@ from reef.control.recipe.interface.events import RecipeEvent
 from reef.core.job_data import SAMPLE_KINDS, Sample, SampleKind, TrajectorySample
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.values import JsonValue
+from reef.samples.generated_tasks.samples import GenerationSettings
 from reef.samples.staleness import ServedArtifacts
 
 #: Where an untrained sample came from: the recipe made it, a client uploaded the trajectory, or the scenario
@@ -81,7 +82,8 @@ class RecipeFacts:
     ``model_call_concurrency`` is the non-negative number of sample sets whose samples the samples service makes at
     once. ``samples_class`` is the non-empty ``package.module:ClassName`` of the samples class, which the samples
     service builds to make samples, and which names the staleness rule when the stages name none.
-    ``generates_tasks`` says whether the recipe generates tasks (``GenerateTasks``). Purpose: ``RecipeAlgorithm.describe`` gives it, so that control reads no object of the recipe (RFC #1861
+    ``generation`` is the settings of the recipe's generation runner (``GenerationSettings``), or None for a recipe
+    that generates no tasks (``GenerateTasks``). Purpose: ``RecipeAlgorithm.describe`` gives it, so that control reads no object of the recipe (RFC #1861
     step 2).
     """
 
@@ -96,7 +98,7 @@ class RecipeFacts:
     builds_job_data_in_batches: bool
     model_call_concurrency: int
     samples_class: str
-    generates_tasks: bool
+    generation: GenerationSettings | None
 
     def __post_init__(self) -> None:
         if not self.training_modes or not self.training_modes <= set(TRAINING_MODES):
@@ -115,8 +117,8 @@ class RecipeFacts:
             raise ValueError("model_call_concurrency is a non-negative integer")
         if not isinstance(self.samples_class, str) or ":" not in self.samples_class:
             raise ValueError("samples_class is a package.module:ClassName")
-        if not isinstance(self.generates_tasks, bool):
-            raise ValueError("generates_tasks is a bool")
+        if self.generation is not None and not isinstance(self.generation, GenerationSettings):
+            raise ValueError("generation is GenerationSettings or None")
 
     def to_json(self) -> dict[str, Any]:
         """These facts as a JSON object, which ``from_json`` reads back. The sets are sorted lists."""
@@ -132,7 +134,7 @@ class RecipeFacts:
             "builds_job_data_in_batches": self.builds_job_data_in_batches,
             "model_call_concurrency": self.model_call_concurrency,
             "samples_class": self.samples_class,
-            "generates_tasks": self.generates_tasks,
+            "generation": None if self.generation is None else self.generation.to_json(),
         }
 
     @classmethod
@@ -150,7 +152,7 @@ class RecipeFacts:
             builds_job_data_in_batches=value["builds_job_data_in_batches"],
             model_call_concurrency=value["model_call_concurrency"],
             samples_class=value["samples_class"],
-            generates_tasks=value["generates_tasks"],
+            generation=None if value["generation"] is None else GenerationSettings.from_json(value["generation"]),
         )
 
 

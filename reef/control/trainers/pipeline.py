@@ -89,7 +89,7 @@ from reef.samples.generated_tasks.generation import (
     job_from_json,
     outcome_to_json,
 )
-from reef.samples.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, generation_runner_of
 from reef.samples.generated_tasks.training import TASK_STORE_NAME, readable_task_item, sample_name
 from reef.samples.service import QueuedSampleSets, Selection
 from reef.samples.staleness import ServedArtifacts
@@ -850,17 +850,18 @@ class TrainingPipeline:
         return samples
 
     def task_runner(self) -> GenerationRunner:
-        """The runner of the recipe's generated-task samples class on the scenario's task store, which control
-        opens, without a generator (``GeneratedTaskSamples.generation_runner``): control builds no generator unless
-        it runs the generations itself (``task_generations``)."""
+        """The runner of the recipe's generations on the scenario's task store, which control opens, without a
+        generator, built from the recipe's ``RecipeFacts.generation`` (``generation_runner_of``): control builds no
+        generator unless it runs the generations itself (``task_generations``)."""
         if self.generation_runner is None:
-            samples = self.generated_task_samples()
+            settings = self.facts.generation
             task_storage = self.stores.task_storage
-            if task_storage is None:
-                raise ValueError(f"scenario {self.scenario!r} has no task storage")
-            self.generation_runner = samples.generation_runner(
-                self.scenario, task_storage.open(TASK_STORE_NAME), runs_generations=False
-            )
+            if settings is None or task_storage is None:
+                raise ValueError(
+                    f"scenario {self.scenario!r}: only a recipe that generates tasks, with the task storage of a "
+                    "scenario session, writes a task store"
+                )
+            self.generation_runner = generation_runner_of(self.scenario, task_storage.open(TASK_STORE_NAME), settings)
         return self.generation_runner
 
     def task_generations(self) -> GenerationRequests:

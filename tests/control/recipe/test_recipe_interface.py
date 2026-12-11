@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import replace
 
 import pytest
@@ -55,6 +56,7 @@ from reef.core.records_types import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.samples.generated_tasks.results import TaskRolloutResult
+from reef.samples.generated_tasks.samples import GenerationSettings
 from reef.samples.generated_tasks.training import TaskToStore
 from reef.samples.service.making import MadeSet, SetToMake
 from reef.samples.staleness import ServedArtifacts
@@ -193,6 +195,18 @@ def test_a_value_refuses_what_its_definition_excludes(build, message):
         build()
 
 
+GENERATION = GenerationSettings(
+    generator={"module": "tests.support:Generator", "config": {"k": 1}},
+    description="math tasks",
+    generation_attempts=2,
+    generation_failure_limit=3,
+    generation_deadline_seconds=math.inf,
+    eval_fraction=0.25,
+    split_seed=7,
+    validation_concurrency=1,
+)
+
+
 FACTS = RecipeFacts(
     training_modes=frozenset({"auto", "manual"}),
     request_types=frozenset({RequestType.INFERENCE, RequestType.REPORT}),
@@ -205,13 +219,15 @@ FACTS = RecipeFacts(
     builds_job_data_in_batches=False,
     model_call_concurrency=0,
     samples_class="reef.samples:Samples",
-    generates_tasks=False,
+    generation=None,
 )
 
 
 @pytest.mark.unit
 def test_recipe_facts_read_back_from_their_json_and_refuse_what_their_definition_excludes():
     assert RecipeFacts.from_json(json.loads(json.dumps(FACTS.to_json()))) == FACTS
+    generating = replace(FACTS, generation=GENERATION)
+    assert RecipeFacts.from_json(json.loads(json.dumps(generating.to_json()))) == generating
     for change, message in (
         ({"training_modes": frozenset()}, "training_modes is a non-empty subset"),
         ({"training_modes": frozenset({"nightly"})}, "training_modes is a non-empty subset"),
@@ -221,7 +237,7 @@ def test_recipe_facts_read_back_from_their_json_and_refuse_what_their_definition
         ({"job_samples": True}, "job_samples is a positive integer or None"),
         ({"model_call_concurrency": -1}, "model_call_concurrency is a non-negative integer"),
         ({"samples_class": "Samples"}, "samples_class is a package.module:ClassName"),
-        ({"generates_tasks": None}, "generates_tasks is a bool"),
+        ({"generation": {}}, "generation is GenerationSettings or None"),
     ):
         with pytest.raises(ValueError, match=message):
             replace(FACTS, **change)
