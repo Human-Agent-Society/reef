@@ -21,6 +21,7 @@ from dataclasses import replace
 from typing import cast
 
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.interface import Activate, ArtifactEvaluated
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import CommitPendingError, InternalError, ReefError, ScenarioNotFoundError
 from reef.core.evaluation import (
@@ -33,7 +34,6 @@ from reef.core.evaluation import (
     mean_score,
 )
 from reef.core.messages import MessageError
-from reef.evaluation.activation import EvaluatedActivation
 from reef.evaluation.service.messages import (
     EVALUATION_ROLLOUT_KIND,
     TASK_TEMPLATE_KIND,
@@ -713,12 +713,8 @@ class EvaluationResults:
                 self.keep_progress(current.name, evaluations, finished)
                 # A score with a harness from an item says nothing of the harness that the deployment serves.
                 if harness_item(request.harness) is None:
-                    rule = current.activation_rule
-                    # Plugin subclasses keep the same evaluation and its rollout mean.
-                    if type(rule) is EvaluatedActivation:
-                        activates = rule.meets_threshold(finished.mean_score)
-                    else:
-                        activates = rule.activates_evaluated(request.artifact_id, result)
+                    evaluated = ArtifactEvaluated(request.artifact_id, result, finished.mean_score)
+                    activates = isinstance(current.activation.handle(evaluated), Activate)
             else:
                 failed = evaluations.fail(
                     evaluation_id, error=error or "the evaluation failed", finished_at=time.time()

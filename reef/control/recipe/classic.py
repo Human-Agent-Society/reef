@@ -17,9 +17,9 @@ from dataclasses import replace
 from itertools import batched
 from typing import Any
 
+from reef.control.recipe.activation import ScenarioActivation
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.interface import (
-    Activate,
     ArtifactEvaluated,
     ArtifactMade,
     CallFinished,
@@ -29,7 +29,6 @@ from reef.control.recipe.interface import (
     JobPlan,
     JobPlanEntry,
     JobSlotFree,
-    KeepInactive,
     LogMetrics,
     MakeNamedSample,
     MakeSamples,
@@ -244,16 +243,11 @@ class ClassicRecipe(RecipeAlgorithm):
         return tuple(decisions)
 
     def activation(self, event: ArtifactMade | ArtifactEvaluated) -> RecipeDecision:
-        """``Activate`` or ``KeepInactive`` of the event's artifact, as the rule decides. ``ValueError``: the recipe
-        has no rule."""
+        """``Activate`` or ``KeepInactive`` of the event's artifact, as the rule decides (``ScenarioActivation``).
+        ``ValueError``: the recipe has no rule."""
         if self.rule is None:
             raise ValueError("this classic recipe has no activation rule")
-        activates = (
-            self.rule.activates(event.made)
-            if isinstance(event, ArtifactMade)
-            else self.rule.activates_evaluated(event.artifact_id, event.evaluation)
-        )
-        return Activate(event.artifact_id) if activates else KeepInactive(event.artifact_id)
+        return ScenarioActivation(self.rule).handle(event)
 
     def stale(self, samples: tuple[Sample, ...]) -> bool:
         """Whether ``samples`` lag more than ``max_artifact_lag`` behind the served artifacts that the recipe last

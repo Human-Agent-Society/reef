@@ -11,6 +11,7 @@ from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository
 from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotRestorableError
 from reef.artifact.sources import SourceFiles
+from reef.control.recipe.activation import ScenarioActivation
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.committer import ComponentArtifact, ScenarioCommitter
 from reef.control.scenario.live_objects import root_model
@@ -143,16 +144,21 @@ class Scenario:
         return self._binding.runtime
 
     @property
+    def activation(self) -> ScenarioActivation:
+        """The recipe's activation: it decides, through events, whether an artifact serves."""
+        return self._committer.activation
+
+    @property
     def activation_rule(self) -> ActivationRule:
-        """The rule that decides whether an artifact that training makes serves."""
-        return self._committer.activation_rule
+        """The rule of the recipe's activation."""
+        return self._committer.activation.rule
 
     def set_activation_rule(self, rule: ActivationRule) -> None:
         """Select the rule for the artifacts that training makes from now on.
 
         An artifact made before the change keeps the decision it got.
         """
-        self._committer.activation_rule = rule
+        self._committer.activation = ScenarioActivation(rule)
 
     @property
     def serving_config(self) -> ServingConfig:

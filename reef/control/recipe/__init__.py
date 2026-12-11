@@ -24,6 +24,9 @@ weights or the harness*. This package holds everything a method binds to:
 - ``config`` — recipe-config YAML loading; ``errors`` — the error family.
 - ``classic`` — ``ClassicRecipe``: a recipe of the classes ``Samples``, ``Jobs`` and ``ActivationRule`` through the
   decision interface. Control's training pipeline runs every recipe through it.
+- ``activation`` — ``ScenarioActivation``: the activation of a scenario's recipe, which answers ``ArtifactMade``
+  and ``ArtifactEvaluated`` with ``Activate`` or ``KeepInactive``. The committer and the evaluation results act on
+  its answer.
 - ``interface`` — the decision interface of RFC #1861: the events that control gives a recipe, the decisions
   that a recipe gives control, and the job plan. A recipe that implements ``RecipeAlgorithm`` acts only through it.
 
@@ -34,8 +37,8 @@ evaluation reads.
 
 The activation rule is part of this contract, not a separate subsystem:
 every ``Recipe`` carries ``activation``, built from the top-level
-``activation`` section of its config, and the scenario asks it whether an
-artifact that training makes serves. The contract lives in
+``activation`` section of its config, and the scenario asks it, through
+events (``activation``), whether an artifact serves. The contract lives in
 ``reef.core.activation``; the built-in rules live in ``reef.evaluation``.
 
 A recipe file can make a method of the classes that Reef ships, with no class of its own: it mounts

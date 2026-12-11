@@ -9,6 +9,7 @@ from dataclasses import replace
 import pytest
 from tests.support.trajectories import recorded_trajectory
 
+from reef.control.recipe.activation import ScenarioActivation
 from reef.control.recipe.interface import (
     Activate,
     ArtifactEvaluated,
@@ -55,6 +56,7 @@ from reef.core.job_data import JobOutcome
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
+from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
 from reef.samples.generated_tasks.results import TaskRolloutResult
 from reef.samples.generated_tasks.samples import GenerationSettings
 from reef.samples.generated_tasks.training import TaskToStore
@@ -95,6 +97,7 @@ EVENTS = [
     JobEnded("job-1", JobOutcome("job-1", "slime", "finished", {"loss": 0.5})),
     ArtifactMade("artifact-2", MadeArtifact("harness", frozenset({"skill"}))),
     ArtifactEvaluated("artifact-2", EVALUATION),
+    ArtifactEvaluated("artifact-3", EVALUATION, 0.5),
     TrainingRequested(TrainingRequest("make it shorter", "session-1", "artifact-1", id="request-1")),
     RecordsConsumed(("report-3", "call-4")),
     JobSlotFree("scenario:data:3", 8),
@@ -286,3 +289,18 @@ def test_a_plan_writes_the_job_data_of_the_stored_samples_with_their_groups_and_
     assert data.samples[0].source_agent_record_ids == ("call-9",)
     assert data.samples[0].group_id == "stored-group"
     assert data.samples[1] == replace(first, group_id="job-group")
+
+
+@pytest.mark.unit
+def test_the_scenario_activation_answers_each_artifact_event_as_its_rule_decides():
+    made = ArtifactMade("s:commit:3", MadeArtifact("weights"))
+    assert ScenarioActivation(AlwaysActivate()).handle(made) == Activate("s:commit:3")
+    assert ScenarioActivation(NeverActivate()).handle(made) == KeepInactive("s:commit:3")
+    evaluated = ScenarioActivation(EvaluatedActivation(0.6))
+    assert evaluated.reads_scores() and evaluated.handle(made) == KeepInactive("s:commit:3")
+    # The evaluated activation reads the mean by the request's weighting, not the plain mean of the rollouts (1.0).
+    assert evaluated.handle(ArtifactEvaluated("a1", EVALUATION, 0.5)) == KeepInactive("a1")
+    assert evaluated.handle(ArtifactEvaluated("a1", EVALUATION, 0.7)) == Activate("a1")
+    assert evaluated.handle(ArtifactEvaluated("a1", EVALUATION, None)) == KeepInactive("a1")
+    with pytest.raises(ValueError, match="mean_score is a finite number or None"):
+        ArtifactEvaluated("a1", EVALUATION, float("nan"))
