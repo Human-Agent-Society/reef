@@ -20,7 +20,7 @@ from tests.support.threshold_pipeline import ThresholdSamples, threshold_pipelin
 from tests.support.trajectories import policy_trajectory
 
 from reef.artifact import SnapshotRef
-from reef.control.trainers.pipeline import REQUEST_BATCH_SAMPLES, TrainingPipeline
+from reef.control.trainers.pipeline import REQUEST_BATCH_SAMPLES, PipelineStores, TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import JobOutcome, WrittenSamples
@@ -1101,8 +1101,11 @@ def test_imported_train_tasks_are_buffer_samples_of_a_stage_that_trains_them(tmp
     )
 
     def pipeline(stage: type[RecordingJobData], **context: Any) -> TrainingPipeline:
-        built = PipelineContext("s", samples=samples.for_trainer(""), **context)
-        return TrainingPipeline(built, samples=RecordingSamples(), jobs=stage(built))
+        trainer_samples = samples.for_trainer("")
+        built = PipelineContext("s", sample_listing=trainer_samples.store, **context)
+        return TrainingPipeline(
+            built, samples=RecordingSamples(), jobs=stage(built), stores=PipelineStores(samples=trainer_samples)
+        )
 
     trains = pipeline(TaskJobData)
     assert trains.ready(1) and auto_ids(trains) == ("task-a",), "an eval task never trains"

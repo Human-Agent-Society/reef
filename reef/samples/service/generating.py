@@ -51,7 +51,14 @@ from reef.samples.generated_tasks.generation import (
 )
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples
 from reef.samples.generated_tasks.training import TASK_STORE_NAME, published_train_tasks, readable_task_item
-from reef.samples.service.making import SAMPLES_QUEUE, SampleSources, class_reference, read_records, trainer_context
+from reef.samples.service.making import (
+    SAMPLES_QUEUE,
+    SampleSources,
+    class_reference,
+    read_records,
+    trainer_context,
+    trainer_task_storage,
+)
 from reef.storage.coordination.contracts import WorkKind
 from reef.storage.coordination.work_queue import JsonValue, WorkQueue
 from reef.storage.data.tasks import TaskStore
@@ -203,7 +210,7 @@ class TaskGeneration:
             samples = samples_class.from_config(work.samples_config, context=context, environ=self.environ)
             if not isinstance(samples, GeneratedTaskSamples):
                 raise TypeError(f"generate_tasks runs a GeneratedTaskSamples, not {type(samples).__name__}")
-            task_store = None if context.task_storage is None else context.task_storage.open(TASK_STORE_NAME)
+            task_store = trainer_task_storage(stores, work.trainer).open(TASK_STORE_NAME)
             runner = samples.generation_runner(scenario, task_store)
             if work.generation is None:
                 delivered = asyncio.run(runner.run(DeliveryJob(receipt=DELIVERY_RECEIPT)))

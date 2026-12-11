@@ -13,7 +13,7 @@ from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import StandInGenerator, task_for
 
 from reef.artifact import SnapshotRef
-from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
 from reef.core.job_data import JobOutcome
 from reef.core.tasks import HarborTask
 from reef.execution.jobs import Failed
@@ -249,11 +249,11 @@ def rounds(
     service = service if service is not None else StandInGenerator(tmp_path / "tasks")
     worker = worker if worker is not None else InlineGenerations()
     session, samples = scenario_session(tmp_path)
+    trainer_samples = samples.for_trainer("")
     context = PipelineContext(
         "tasks",
-        task_storage=session.tasks,
-        task_reads=task_reads,
-        samples=samples.for_trainer(""),
+        task_reads=session.tasks if task_reads is None else task_reads,
+        sample_listing=trainer_samples.store,
         training_mode=str(config.pop("training_mode", "auto")),
     )
     sample_settings, batch_settings = stage_settings(
@@ -267,6 +267,7 @@ def rounds(
         session,
         samples=generation,
         jobs=job_data_stage(batch_settings, context),
+        stores=PipelineStores(session.tasks, trainer_samples),
     )
     built.use_generations(worker)
     worker.runner = generation_runner(built)

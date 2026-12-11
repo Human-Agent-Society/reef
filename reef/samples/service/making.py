@@ -331,17 +331,24 @@ class SampleMaker:
                 return MadeSamples(tuple(made))
 
 
+def trainer_task_storage(stores: ScenarioStores, trainer: str) -> TaskStorage:
+    """The task storage of the trainer ``trainer`` of a scenario with ``stores`` (empty for a scenario with one
+    trainer)."""
+    return stores.tasks if not trainer else ComponentTaskStorage(stores.tasks, trainer)
+
+
 def trainer_context(
     scenario: str, stores: ScenarioStores, trainer: str, report_type: type[Report] | None
 ) -> PipelineContext:
     """The context in which the samples service builds the samples class of the trainer ``trainer`` of ``scenario``
-    (empty for a scenario with one trainer): the trainer's task stores and samples, and a reader of its records
-    (``TrainerRecords``) when the scenario has a sample store."""
+    (empty for a scenario with one trainer): the reads of the trainer's task stores and samples, and a reader of its
+    records (``TrainerRecords``) when the scenario has a sample store. The class gets no store."""
     return PipelineContext(
         scenario=scenario,
         report_type=report_type,
-        task_storage=stores.tasks if not trainer else ComponentTaskStorage(stores.tasks, trainer),
-        samples=None if stores.samples is None else stores.samples.for_trainer(trainer),
+        task_reads=trainer_task_storage(stores, trainer),
+        sample_listing=stores.samples,
+        trainer=trainer,
         records=None if stores.samples is None else TrainerRecords(stores.records, stores.samples),
     )
 
@@ -545,4 +552,5 @@ __all__ = [
     "read_records",
     "set_to_make",
     "trainer_context",
+    "trainer_task_storage",
 ]

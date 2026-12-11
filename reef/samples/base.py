@@ -82,8 +82,8 @@ class Samples(ABC, Plugin):
 
     A deployment names a samples class in ``pipeline.samples`` and gives its config. The class parses the config
     into its settings dataclass and builds itself in ``from_config``. It keeps no state that a replay of the
-    retained records does not rebuild, and no directory of its own: durable state goes in the scenario's stores
-    (``PipelineContext.task_storage``).
+    retained records does not rebuild, and no directory of its own: durable state goes in the scenario's stores,
+    which control writes for its decisions (``reef.control.recipe.interface``).
     """
 
     #: The sets whose samples the samples service makes at once, when ``make_samples`` calls a model; 0, the
