@@ -263,7 +263,7 @@ def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: 
     if queue is None:
         return
     samples_config = spec.stages.with_max_artifact_lag(spec.stages.max_artifact_lag).samples.config
-    if not spec.samples_in_process or pipeline.samples.model_call_concurrency > 0:
+    if not spec.samples_in_process or pipeline.facts.model_call_concurrency > 0:
         pipeline.use_sample_queue(
             QueuedSampleSets(
                 queue,

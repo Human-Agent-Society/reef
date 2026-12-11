@@ -37,6 +37,7 @@ from reef.control.recipe.interface import (
     RecipeAlgorithm,
     RecipeDecision,
     RecipeEvent,
+    RecipeFacts,
     RecordArrived,
     RecordsConsumed,
     RequestSamples,
@@ -151,6 +152,22 @@ class ClassicRecipe(RecipeAlgorithm):
             stages.jobs.config, context=context, samples=samples, environ=stages.environ
         )
         return cls(samples, jobs, context, recipe.activation_rule(), max_artifact_lag=stages.max_artifact_lag)
+
+    def describe(self) -> RecipeFacts:
+        """The facts of the jobs class and the samples class."""
+        jobs = self.jobs
+        return RecipeFacts(
+            training_modes=frozenset(jobs.supported_training_modes),
+            request_types=frozenset(jobs.required_request_types),
+            accepts_trajectories=jobs.accepts_trajectories,
+            accepts_imported_tasks=jobs.accepts_imported_tasks,
+            reads_requests=jobs.reads_requests,
+            buffer_size=jobs.buffer_size,
+            job_samples=jobs.job_samples,
+            max_job_samples=jobs.max_job_samples,
+            builds_job_data_in_batches=jobs.builds_job_data_in_batches,
+            model_call_concurrency=self.samples.model_call_concurrency,
+        )
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         if isinstance(event, (ArtifactMade, ArtifactEvaluated)):

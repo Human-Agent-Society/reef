@@ -838,10 +838,9 @@ class ScenarioCommitter:
         job_loop = trainer.job_loop
         backend_config: dict[str, Any] | None = None
         if job_loop is not None:
-            try:
-                backend_config = dict(trainer.pipeline.jobs.experiment_config())
-            except Exception:
-                logger.exception("training backend failed to describe experiment configuration")
+            # A non-secret description of the jobs: their parameters, which control holds.
+            parameters = trainer.pipeline.context.job_parameters
+            backend_config = {"job_parameters": {kind: dict(values) for kind, values in parameters.items()}}
         backend_name = None if job_loop is None else job_loop.component.name
         context = TrainingExperimentContext(
             scenario=self.name,

@@ -135,8 +135,13 @@ def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, m
         training_mode=base.recipe.training_mode,
         job_parameters=base.pipeline.context.job_parameters,
     )
-    control = MemoryControl(ClassicRecipe.of(base.recipe, context), scenario=base.scenario)
-    job_samples = base.pipeline.jobs.job_samples
+    recipe = ClassicRecipe.of(base.recipe, context)
+    jobs = base.pipeline.jobs
+    # Control reads the stage classes' facts from the recipe's answer, not from the classes.
+    assert recipe.describe() == base.pipeline.facts
+    assert (recipe.describe().job_samples, recipe.describe().buffer_size) == (jobs.job_samples, jobs.buffer_size)
+    control = MemoryControl(recipe, scenario=base.scenario)
+    job_samples = base.pipeline.facts.job_samples
     for record in records:
         control.give(RecordArrived(record))
         # The reference advances the stage before it looks for a job (``OfflinePipeline.next_job``); control's step

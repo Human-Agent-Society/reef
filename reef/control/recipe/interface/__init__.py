@@ -12,10 +12,17 @@ recipe in control's process.
   samples, a request for the samples service, the results, published tasks, documents and withdrawn samples of a generated-task stage, a job, an activation, a model call, a generation round, the recipe's
   state, metrics.
 - ``plan``: ``JobPlan``, the samples of a job by ID, with their groups and patches. Control writes the job's data.
-- ``algorithm``: ``RecipeAlgorithm``, the recipe's side, and ``ControlQueries``, the reads that control answers.
+- ``algorithm``: ``RecipeAlgorithm``, the recipe's side, ``RecipeFacts``, what control reads of it once, and
+  ``ControlQueries``, the reads that control answers.
 """
 
-from reef.control.recipe.interface.algorithm import ControlQueries, RecipeAlgorithm, SampleOrigin, SampleSummary
+from reef.control.recipe.interface.algorithm import (
+    ControlQueries,
+    RecipeAlgorithm,
+    RecipeFacts,
+    SampleOrigin,
+    SampleSummary,
+)
 from reef.control.recipe.interface.decisions import (
     Activate,
     CallModel,
@@ -75,6 +82,7 @@ __all__ = [
     "RecipeAlgorithm",
     "RecipeDecision",
     "RecipeEvent",
+    "RecipeFacts",
     "RecordArrived",
     "RecordsConsumed",
     "RequestSamples",

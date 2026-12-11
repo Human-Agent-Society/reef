@@ -249,10 +249,6 @@ class Jobs(ABC, Plugin):
             defaults = {key: value for key, value in defaults.items() if key != "algorithm_options"}
         return deep_merge(defaults, overrides)
 
-    def experiment_config(self) -> Mapping[str, Any]:
-        """A non-secret description of the jobs that the stage makes, which experiment runs record."""
-        return {"job_parameters": {kind: dict(parameters) for kind, parameters in self.context.job_parameters.items()}}
-
     def close(self) -> None:
         """Stop the stage's own work. Calling it more than one time is safe."""
         return
