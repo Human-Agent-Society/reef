@@ -1,0 +1,449 @@
+"""A recipe in its own process (RFC #1861 step 2): the frames between control and the recipe, the recipe's server,
+control's channel to it, and the hosts that start one.
+
+**Frames.** Each frame is one JSON object: four bytes of its length (big-endian), then its UTF-8 text. Control sends
+the first frame, ``{"start": {"stages": ..., "context": ...}}``, and the recipe answers ``{"result": {}}`` once it
+built its classes. Then control sends one request at a time, ``{"request": <kind>, ...}``, one for each method of
+``RecipeAlgorithm``:
+
+- ``describe`` → ``{"facts": RecipeFacts}``; ``progress`` → ``{"progress": RecipeProgress}``; ``status`` →
+  ``{"status": object}``;
+- ``handle`` with ``event`` → ``{"decisions": [decision, ...]}``;
+- ``automatic_job_samples`` → ``{"sample_ids": [...]}``; ``trains_upload`` with ``sample_id`` and ``sample`` →
+  ``{"trains": bool}``; ``close`` → ``{}``.
+
+While it handles a request, the recipe can send ``{"query": <method of ControlQueries>, "arguments": {...}}`` and
+gets ``{"answer": value}``, or ``{"error": {"type", "message"}}``. A request ends with ``{"result": {...}}``, or with
+``{"failure": {"type", "message"}}`` when the recipe raised. Control re-raises a ``KeyError``, ``TypeError`` or
+``ValueError`` as that type, and any other failure as ``RecipeFailedError``.
+
+**Hosts.** ``SubprocessHost`` starts the recipe as a child process (``python -m reef.control.recipe.host``) with
+only the variables that Python needs. It keeps a failure of the recipe out of control, not its access: it is for
+installed recipes. A deployment plugs in a stronger host for code that a workspace uploads.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import select
+import struct
+import subprocess
+import sys
+from collections.abc import Mapping
+from typing import IO, Any, Literal
+
+from reef.control.recipe.classic import ClassicRecipe
+from reef.control.recipe.interface import (
+    ControlQueries,
+    RecipeAlgorithm,
+    RecipeDecision,
+    RecipeEvent,
+    RecipeFacts,
+    RecipeProgress,
+    SampleSummary,
+    decision_from_json,
+    event_from_json,
+)
+from reef.control.recipe.stages import PipelineSettings
+from reef.core.errors import InternalError, ReefError
+from reef.core.job_data import TrajectorySample, sample_from_dict, sample_to_dict
+from reef.core.plugins import import_plugin_class
+from reef.core.records_types import AgentRecord
+from reef.core.reports import Report
+from reef.core.values import JsonValue
+from reef.samples import Samples
+from reef.samples.context import PipelineContext
+from reef.samples.staleness import ServedArtifacts
+from reef.train.jobs import Jobs
+
+#: The seconds that control waits for one frame of the recipe before it stops the recipe.
+FRAME_TIMEOUT_SECONDS = 60.0
+#: The most bytes of one frame, so that a broken length cannot make a side read without bound.
+MAX_FRAME_BYTES = 256 * 1024 * 1024
+#: The variables that the child process keeps from control's environment: what Python needs to run and its locale.
+#: No other variable, such as a credential, reaches the recipe. ``PYTHONPATH`` is control's import path.
+CHILD_VARIABLES = ("PATH", "PYTHONHOME", "VIRTUAL_ENV", "LANG", "LC_ALL", "TMPDIR", "HOME")
+#: The exception types that cross the boundary as themselves.
+KNOWN_ERRORS: dict[str, type[Exception]] = {"KeyError": KeyError, "TypeError": TypeError, "ValueError": ValueError}
+
+
+class RecipeHostError(InternalError):
+    """The recipe process broke the protocol: it exited, sent no frame in time, or sent a frame that is not one."""
+
+
+class RecipeFailedError(ReefError):
+    """The recipe raised an exception of a type that does not cross the boundary as itself."""
+
+
+def write_frame(stream: IO[bytes], value: Mapping[str, Any]) -> None:
+    """Write ``value`` to ``stream`` as one frame."""
+    data = json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
+    stream.write(struct.pack(">I", len(data)) + data)
+    stream.flush()
+
+
+def read_frame(stream: IO[bytes], timeout_seconds: float | None = None) -> dict[str, Any]:
+    """The next frame of ``stream``. ``RecipeHostError`` when the stream ends, when no frame starts within
+    ``timeout_seconds`` (None waits), or when the frame is not one JSON object."""
+    if timeout_seconds is not None:
+        ready, _, _ = select.select([stream], [], [], timeout_seconds)
+        if not ready:
+            raise RecipeHostError(f"the recipe sent no frame in {timeout_seconds:g} s")
+    (length,) = struct.unpack(">I", read_exactly(stream, 4))
+    if length > MAX_FRAME_BYTES:
+        raise RecipeHostError(f"a frame of {length} bytes is longer than {MAX_FRAME_BYTES}")
+    try:
+        value = json.loads(read_exactly(stream, length))
+    except ValueError as error:
+        raise RecipeHostError(f"a frame is not JSON: {error}") from error
+    if not isinstance(value, dict):
+        raise RecipeHostError("a frame is not a JSON object")
+    return value
+
+
+def read_exactly(stream: IO[bytes], size: int) -> bytes:
+    """``size`` bytes of ``stream``, read in as many reads as an unbuffered pipe needs. ``RecipeHostError`` when the
+    stream ends first."""
+    data = bytearray()
+    while len(data) < size:
+        chunk = stream.read(size - len(data))
+        if not chunk:
+            raise RecipeHostError("the recipe's stream ended")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def error_json(error: BaseException) -> dict[str, str]:
+    return {"type": type(error).__name__, "message": str(error)}
+
+
+def raised(error: Mapping[str, Any]) -> Exception:
+    """The exception that ``error_json`` wrote: a known type as itself, else ``RecipeFailedError``."""
+    known = KNOWN_ERRORS.get(str(error.get("type")))
+    message = str(error.get("message", ""))
+    return known(message) if known is not None else RecipeFailedError(f"{error.get('type')}: {message}")
+
+
+def stages_json(stages: PipelineSettings) -> dict[str, Any]:
+    """``stages`` as JSON: each class reference with its config, the staleness bound, and the environment."""
+
+    def reference(stage: Any) -> dict[str, Any]:
+        plugin_class = stage.plugin_class
+        return {"module": f"{plugin_class.__module__}:{plugin_class.__qualname__}", "config": dict(stage.config)}
+
+    return {
+        "samples": reference(stages.samples),
+        "jobs": reference(stages.jobs),
+        "max_artifact_lag": stages.max_artifact_lag,
+        "environ": dict(stages.environ),
+    }
+
+
+def stages_from_json(value: Mapping[str, Any]) -> PipelineSettings:
+    """The stages that ``stages_json`` wrote."""
+    return PipelineSettings(
+        samples=Samples.reference(value["samples"], setting="pipeline.samples"),
+        jobs=Jobs.reference(value["jobs"], setting="pipeline.jobs"),
+        environ=dict(value["environ"]),
+        max_artifact_lag=value["max_artifact_lag"],
+    )
+
+
+def class_name(value: type | None) -> str | None:
+    return None if value is None else f"{value.__module__}:{value.__qualname__}"
+
+
+def context_json(context: PipelineContext) -> dict[str, Any]:
+    """The parts of ``context`` that cross to a recipe process: its scenario, contracts, mode, trainer and job
+    parameters. The reads and the logger stay in control."""
+    return {
+        "scenario": context.scenario,
+        "report_type": class_name(context.report_type),
+        "admitted_report_type": class_name(context.admitted_report_type),
+        "training_mode": context.training_mode,
+        "trainer": context.trainer,
+        "job_parameters": {kind: dict(parameters) for kind, parameters in context.job_parameters.items()},
+    }
+
+
+def context_from_json(value: Mapping[str, Any]) -> PipelineContext:
+    """The context that ``context_json`` wrote, with no reads."""
+
+    def report(name: str | None) -> type[Report] | None:
+        return None if name is None else import_plugin_class(name, Report, setting="report_type")
+
+    return PipelineContext(
+        value["scenario"],
+        report(value["report_type"]),
+        admitted_report_type=report(value["admitted_report_type"]),
+        training_mode=value["training_mode"],
+        trainer=value["trainer"],
+        job_parameters={kind: dict(parameters) for kind, parameters in value["job_parameters"].items()},
+    )
+
+
+def query_answer(control: ControlQueries, name: str, arguments: Mapping[str, Any]) -> JsonValue:
+    """The JSON answer of the query ``name`` with ``arguments`` (a method of ``ControlQueries``)."""
+    if name == "records":
+        return [record.to_json() for record in control.records(tuple(arguments["record_ids"]))]
+    if name == "samples":
+        return [sample_to_dict(sample) for sample in control.samples(tuple(arguments["sample_ids"]))]
+    if name == "untrained_samples":
+        found = control.untrained_samples(arguments["limit"], arguments["after"])
+        return [summary.to_json() for summary in found]
+    if name == "sample_summaries":
+        return [summary.to_json() for summary in control.sample_summaries(tuple(arguments["sample_ids"]))]
+    if name == "imported_tasks":
+        return [summary.to_json() for summary in control.imported_tasks(arguments["split"])]
+    if name == "running_job_ids":
+        return list(control.running_job_ids())
+    if name == "served":
+        return control.served().to_json()
+    if name == "state":
+        return control.state(arguments["key"])
+    raise ValueError(f"unknown query {name!r}")
+
+
+class RecipeChannel(RecipeAlgorithm):
+    """Control's side of a recipe in another process: a ``RecipeAlgorithm`` whose every method is one request.
+
+    Values: ``process`` is the recipe's process, whose stdin and stdout carry the frames. ``timeout_seconds`` bounds
+    the wait for each frame. Operations: each method sends its request and returns the result. While the recipe
+    handles a request that reads the scenario (``handle``, ``automatic_job_samples``), the channel answers its queries
+    from ``control``; a query in another request gets an error. A broken protocol raises ``RecipeHostError`` and
+    stops the process. Purpose: a ``RecipeHost`` gives one to the training pipeline, which uses it as it uses an
+    in-process recipe.
+    """
+
+    def __init__(self, process: subprocess.Popen[bytes], *, timeout_seconds: float = FRAME_TIMEOUT_SECONDS) -> None:
+        self.process = process
+        self.timeout_seconds = timeout_seconds
+
+    def call(self, request: Mapping[str, Any], control: ControlQueries | None = None) -> dict[str, Any]:
+        """Send ``request`` and return its result, answering the recipe's queries from ``control``."""
+        stdin, stdout = self.process.stdin, self.process.stdout
+        if stdin is None or stdout is None:
+            raise RecipeHostError("the recipe process has no pipes")
+        try:
+            write_frame(stdin, request)
+            while True:
+                frame = read_frame(stdout, self.timeout_seconds)
+                if "query" in frame:
+                    write_frame(stdin, self.answer(frame, control))
+                elif "result" in frame:
+                    result: dict[str, Any] = frame["result"]
+                    return result
+                elif "failure" in frame:
+                    raise raised(frame["failure"])
+                else:
+                    raise RecipeHostError(f"an unknown frame: {sorted(frame)}")
+        except (RecipeHostError, OSError) as error:
+            self.kill()
+            raise RecipeHostError(f"the recipe process failed: {error}") from error
+
+    def answer(self, frame: Mapping[str, Any], control: ControlQueries | None) -> dict[str, Any]:
+        if control is None:
+            return {"error": {"type": "ValueError", "message": "this request reads nothing of the scenario"}}
+        try:
+            return {"answer": query_answer(control, str(frame["query"]), frame.get("arguments", {}))}
+        except (KeyError, TypeError, ValueError) as error:
+            return {"error": error_json(error)}
+
+    def alive(self) -> bool:
+        return self.process.poll() is None
+
+    def kill(self) -> None:
+        if self.alive():
+            self.process.kill()
+        self.process.wait()
+
+    def describe(self) -> RecipeFacts:
+        return RecipeFacts.from_json(self.call({"request": "describe"})["facts"])
+
+    def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
+        result = self.call({"request": "handle", "event": event.to_json()}, control)
+        return tuple(decision_from_json(decision) for decision in result["decisions"])
+
+    def automatic_job_samples(self, control: ControlQueries) -> tuple[str, ...]:
+        return tuple(self.call({"request": "automatic_job_samples"}, control)["sample_ids"])
+
+    def trains_upload(self, sample_id: str, sample: TrajectorySample) -> bool:
+        request = {"request": "trains_upload", "sample_id": sample_id, "sample": sample_to_dict(sample)}
+        return bool(self.call(request)["trains"])
+
+    def progress(self) -> RecipeProgress:
+        return RecipeProgress.from_json(self.call({"request": "progress"})["progress"])
+
+    def status(self) -> Mapping[str, JsonValue]:
+        status: Mapping[str, JsonValue] = self.call({"request": "status"})["status"]
+        return status
+
+    def close(self) -> None:
+        """End the recipe: send ``close``, then wait for the process to exit. Safe to call more than once."""
+        if self.alive():
+            try:
+                self.call({"request": "close"})
+            except RecipeHostError:
+                return
+        self.kill()
+
+
+class SubprocessHost:
+    """Starts each recipe as a child process of control, with only the variables that Python needs
+    (``CHILD_VARIABLES``) and the frames on its stdin and stdout. It isolates a recipe's failure, not its access.
+    Purpose: a deployment of installed recipes runs each recipe out of the control process with it."""
+
+    def __init__(self, *, timeout_seconds: float = FRAME_TIMEOUT_SECONDS) -> None:
+        self.timeout_seconds = timeout_seconds
+
+    @staticmethod
+    def child_environment() -> dict[str, str]:
+        """The variables of the child process: those of ``CHILD_VARIABLES`` that this process has, and
+        ``PYTHONPATH``, the directories of this process's import path. So the child imports what control imports,
+        such as the recipe package that control added to its path (``reef.deploy.orchestrator``)."""
+        environment = {name: os.environ[name] for name in CHILD_VARIABLES if name in os.environ}
+        environment["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path and os.path.isdir(path))
+        return environment
+
+    def start(self, stages: PipelineSettings, context: PipelineContext) -> RecipeChannel:
+        """The channel to a new recipe process of ``stages`` for ``context``. ``RecipeHostError`` when the process does
+        not start; the recipe's own refusal of its config raises as the recipe raised it."""
+        environment = self.child_environment()
+        # Unbuffered pipes: a frame wait (``select``) sees every byte that the recipe wrote.
+        process = subprocess.Popen(
+            [sys.executable, "-m", "reef.control.recipe.host"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env=environment,
+            bufsize=0,
+        )
+        channel = RecipeChannel(process, timeout_seconds=self.timeout_seconds)
+        try:
+            channel.call({"start": {"stages": stages_json(stages), "context": context_json(context)}})
+        except Exception:
+            channel.kill()
+            raise
+        return channel
+
+
+class RemoteControl(ControlQueries):
+    """The recipe's side of ``ControlQueries``: each read is one query frame to control."""
+
+    def __init__(self, stdin: IO[bytes], stdout: IO[bytes]) -> None:
+        self.stdin, self.stdout = stdin, stdout
+
+    def query(self, name: str, **arguments: Any) -> Any:
+        write_frame(self.stdout, {"query": name, "arguments": arguments})
+        frame = read_frame(self.stdin)
+        if "error" in frame:
+            raise raised(frame["error"])
+        return frame["answer"]
+
+    def records(self, record_ids: tuple[str, ...]) -> tuple[AgentRecord, ...]:
+        return tuple(AgentRecord.from_json(value) for value in self.query("records", record_ids=list(record_ids)))
+
+    def samples(self, sample_ids: tuple[str, ...]) -> tuple[Any, ...]:
+        return tuple(sample_from_dict(value) for value in self.query("samples", sample_ids=list(sample_ids)))
+
+    def untrained_samples(self, limit: int, after: str | None = None) -> tuple[SampleSummary, ...]:
+        return tuple(
+            SampleSummary.from_json(value) for value in self.query("untrained_samples", limit=limit, after=after)
+        )
+
+    def sample_summaries(self, sample_ids: tuple[str, ...]) -> tuple[SampleSummary, ...]:
+        found = self.query("sample_summaries", sample_ids=list(sample_ids))
+        return tuple(SampleSummary.from_json(value) for value in found)
+
+    def imported_tasks(self, split: Literal["train", "eval"]) -> tuple[SampleSummary, ...]:
+        return tuple(SampleSummary.from_json(value) for value in self.query("imported_tasks", split=split))
+
+    def running_job_ids(self) -> tuple[str, ...]:
+        return tuple(self.query("running_job_ids"))
+
+    def served(self) -> ServedArtifacts:
+        return ServedArtifacts.from_json(self.query("served"))
+
+    def state(self, key: str) -> JsonValue:
+        value: JsonValue = self.query("state", key=key)
+        return value
+
+
+def serve(stdin: IO[bytes], stdout: IO[bytes]) -> None:
+    """Serve one recipe on ``stdin`` and ``stdout`` until control sends ``close`` or the stream ends: build it from
+    the ``start`` frame, then answer each request (module docstring)."""
+    start = read_frame(stdin)["start"]
+    try:
+        recipe: RecipeAlgorithm = ClassicRecipe.from_stages(
+            stages_from_json(start["stages"]), context_from_json(start["context"])
+        )
+    except Exception as error:
+        write_frame(stdout, {"failure": error_json(error)})
+        return
+    write_frame(stdout, {"result": {}})
+    control = RemoteControl(stdin, stdout)
+    while True:
+        try:
+            request = read_frame(stdin)
+        except RecipeHostError:
+            recipe.close()
+            return
+        kind = request.get("request")
+        try:
+            result = answer_request(recipe, kind, request, control)
+        except Exception as error:
+            write_frame(stdout, {"failure": error_json(error)})
+            continue
+        write_frame(stdout, {"result": result})
+        if kind == "close":
+            return
+
+
+def answer_request(
+    recipe: RecipeAlgorithm, kind: object, request: Mapping[str, Any], control: ControlQueries
+) -> dict[str, Any]:
+    """The result of the request ``kind`` of ``recipe``. ``ValueError`` for an unknown kind."""
+    if kind == "describe":
+        return {"facts": recipe.describe().to_json()}
+    if kind == "handle":
+        decisions = recipe.handle(event_from_json(request["event"]), control)
+        return {"decisions": [decision.to_json() for decision in decisions]}
+    if kind == "automatic_job_samples":
+        return {"sample_ids": list(recipe.automatic_job_samples(control))}
+    if kind == "trains_upload":
+        sample = sample_from_dict(request["sample"])
+        if not isinstance(sample, TrajectorySample):
+            raise ValueError("trains_upload takes a trajectory")
+        return {"trains": recipe.trains_upload(request["sample_id"], sample)}
+    if kind == "progress":
+        return {"progress": recipe.progress().to_json()}
+    if kind == "status":
+        return {"status": dict(recipe.status())}
+    if kind == "close":
+        recipe.close()
+        return {}
+    raise ValueError(f"unknown request {kind!r}")
+
+
+def main() -> None:
+    """Serve a recipe on this process's stdin and stdout. The frames keep their own copy of stdout, and what the
+    recipe's code prints goes to stderr, so it cannot break a frame."""
+    frames = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    sys.stdout = sys.stderr
+    serve(sys.stdin.buffer, frames)
+
+
+if __name__ == "__main__":
+    main()
+
+
+__all__ = [
+    "RecipeChannel",
+    "RecipeFailedError",
+    "RecipeHostError",
+    "SubprocessHost",
+    "read_frame",
+    "serve",
+    "write_frame",
+]

@@ -14,6 +14,7 @@ from tests.support.recipe_files import SDPO_MOUNT, mounted_recipe, sft_recipe
 from tests.support.trajectories import recorded_trajectory
 
 from reef.control.recipe.classic import ClassicRecipe
+from reef.control.recipe.host import SubprocessHost
 from reef.control.recipe.interface import ArtifactMade, RecordArrived, ServedChanged, TimePassed, TrainingRequested
 from reef.control.trainers.pipeline import grouped
 from reef.core.activation import MadeArtifact
@@ -116,7 +117,8 @@ def recorded(pipeline: OfflinePipeline, script: Callable[[OfflinePipeline], None
     [(minimal, runs), (sft, demonstrations), (sdft, demonstrations), (sdpo, sdpo_steps)],
     ids=["minimal", "sft", "sdft", "sdpo"],
 )
-def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, make, script):
+@pytest.mark.parametrize("host", ["in-process", "subprocess"])
+def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, make, script, host):
     for name, value in ENVIRONMENT.items():
         monkeypatch.setenv(name, value)
     records = recorded(make(), script)
@@ -135,7 +137,12 @@ def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, m
         training_mode=base.recipe.training_mode,
         job_parameters=base.pipeline.context.job_parameters,
     )
-    recipe = ClassicRecipe.of(base.recipe, context)
+    # A recipe in its own process makes the same samples and jobs (``reef.control.recipe.host``).
+    recipe = (
+        ClassicRecipe.of(base.recipe, context)
+        if host == "in-process"
+        else SubprocessHost().start(base.recipe.stages(), context)
+    )
     jobs = base.pipeline.jobs
     # Control reads the stage classes' facts from the recipe's answer, not from the classes.
     assert recipe.describe() == base.pipeline.facts
@@ -150,6 +157,7 @@ def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, m
         while control.offer_job(job_samples):
             pass
 
+    recipe.close()
     assert reference_jobs, "the script makes at least one job"
     assert [(data.data_id, data.samples, parameters) for data, parameters in control.jobs] == [
         (data.data_id, data.samples, dict(parameters)) for data, parameters in reference_jobs
