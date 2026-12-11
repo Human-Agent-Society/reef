@@ -40,6 +40,7 @@ from reef.control.recipe.interface import (
     StartJob,
     StorePublishedTasks,
     TimePassed,
+    TrainingModeChanged,
     TrainingRequested,
     WithdrawSamples,
     WriteTaskDocuments,
@@ -85,6 +86,7 @@ EVENTS = [
     RecordArrived(RECORD, link=RecordLink("call-0", 3)),
     RecordArrived(RECORD, link=RecordLink(None, 0)),
     TimePassed(100.0),
+    TrainingModeChanged("manual"),
     ServedChanged(ServedArtifacts(("artifact-1", "artifact-2"), frozenset({"artifact-3"}), 4)),
     JobEnded("job-1", JobOutcome("job-1", "slime", "finished", {"loss": 0.5})),
     ArtifactMade("artifact-2", MadeArtifact("harness", frozenset({"skill"}))),
@@ -173,6 +175,7 @@ def test_a_job_plan_names_each_sample_once_and_a_patch_replaces_a_trajectory_alo
         (lambda: CallFinished("call-1", result={}, error="no"), "a result or an error"),
         (lambda: LogMetrics("coral", {"x": float("nan")}), "finite number"),
         (lambda: TimePassed(float("inf")), "finite number of seconds"),
+        (lambda: TrainingModeChanged("nightly"), "training_mode is auto or manual"),
         (lambda: RequestSamples(()), "the IDs of sets is a non-empty tuple"),
         (lambda: SaveTaskResults(()), "the task names of results"),
         (lambda: TaskToStore(0, StoredTask("task-a", "eval", "a" * 64)), "not a train task"),
@@ -199,6 +202,7 @@ FACTS = RecipeFacts(
     max_job_samples=None,
     builds_job_data_in_batches=False,
     model_call_concurrency=0,
+    staleness_rule="reef.samples:Samples",
 )
 
 
@@ -213,6 +217,7 @@ def test_recipe_facts_read_back_from_their_json_and_refuse_what_their_definition
         ({"buffer_size": 0}, "buffer_size is a positive integer or None"),
         ({"job_samples": True}, "job_samples is a positive integer or None"),
         ({"model_call_concurrency": -1}, "model_call_concurrency is a non-negative integer"),
+        ({"staleness_rule": ""}, "staleness_rule is a non-empty string"),
     ):
         with pytest.raises(ValueError, match=message):
             replace(FACTS, **change)

@@ -292,11 +292,11 @@ class Scenario:
         if training_mode not in ("auto", "manual"):
             raise ValueError("training_mode must be 'auto' or 'manual'")
         stepping = self.stepping_trainers()
-        unsupported = [
-            f"{component_trainer.component} ({type(component_trainer.trainer.pipeline.jobs).__name__})"
-            for component_trainer in stepping
-            if training_mode not in component_trainer.trainer.pipeline.supported_training_modes
-        ]
+        unsupported = []
+        for component_trainer in stepping:
+            modes = component_trainer.trainer.pipeline.supported_training_modes
+            if training_mode not in modes:
+                unsupported.append(f"{component_trainer.component} (supports {', '.join(sorted(modes))})")
         if unsupported:
             raise NotImplementedError(f"{', '.join(unsupported)} does not implement training_mode={training_mode!r}")
         for component_trainer in stepping:

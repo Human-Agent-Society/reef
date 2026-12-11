@@ -5,7 +5,7 @@ with decisions, and may read the scenario through control while it does. Control
 acts on it. Every event and decision has a JSON form, so a recipe in its own process sees the same interface as a
 recipe in control's process.
 
-- ``events``: ``RecipeEvent`` and its kinds: a record, time, the served artifacts, a job's end, a made or evaluated
+- ``events``: ``RecipeEvent`` and its kinds: a record, time, the training mode, the served artifacts, a job's end, a made or evaluated
   artifact, a training request, the records that a commit consumed, a free job slot, the samples that the samples
   service made, a finished call.
 - ``decisions``: ``RecipeDecision`` and its kinds: samples of record sets, a named sample, skipped records, stale
@@ -57,6 +57,7 @@ from reef.control.recipe.interface.events import (
     SamplesMade,
     ServedChanged,
     TimePassed,
+    TrainingModeChanged,
     TrainingRequested,
     event_from_json,
 )
@@ -99,6 +100,7 @@ __all__ = [
     "StartJob",
     "StorePublishedTasks",
     "TimePassed",
+    "TrainingModeChanged",
     "TrainingRequested",
     "WithdrawSamples",
     "WriteTaskDocuments",

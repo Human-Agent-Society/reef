@@ -1071,7 +1071,9 @@ def test_training_mode_switches_every_trainer_or_none(dispatchers: _Dispatchers)
     """A mode one component cannot run is refused before any component switches."""
     dispatcher, _ = dispatchers.open(auto_only_components=frozenset({HARNESS}))
     scenario = _scenario(dispatcher)
-    with pytest.raises(NotImplementedError, match=r"harness \(AutoOnlyThresholdJobData\)"):
+    with pytest.raises(
+        NotImplementedError, match=r"harness \(supports auto\) does not implement training_mode='manual'"
+    ):
         scenario.set_training_mode("manual")
     assert [component_trainer.trainer.pipeline.training_mode for component_trainer in scenario.trainers] == [
         "auto",

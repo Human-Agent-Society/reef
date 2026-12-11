@@ -79,6 +79,22 @@ class TimePassed(RecipeEvent):
 
 
 @dataclass(frozen=True)
+class TrainingModeChanged(RecipeEvent):
+    """The scenario's training mode changed: ``training_mode`` is ``auto`` or ``manual``, the mode of the jobs that
+    start from now on. A recipe gets it only for a mode that it supports (``RecipeFacts.training_modes``)."""
+
+    kind: ClassVar[str] = "training_mode_changed"
+    training_mode: str
+
+    def __post_init__(self) -> None:
+        if self.training_mode not in ("auto", "manual"):
+            raise ValueError("training_mode is auto or manual")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"training_mode": self.training_mode}
+
+
+@dataclass(frozen=True)
 class ServedChanged(RecipeEvent):
     """The artifacts that the scenario serves changed: ``served`` is their new ``ServedArtifacts``."""
 
@@ -263,6 +279,8 @@ def event_from_json(value: Mapping[str, Any]) -> RecipeEvent:
         )
     if kind == TimePassed.kind:
         return TimePassed(value["now"])
+    if kind == TrainingModeChanged.kind:
+        return TrainingModeChanged(value["training_mode"])
     if kind == ServedChanged.kind:
         return ServedChanged(ServedArtifacts.from_json(value["served"]))
     if kind == JobEnded.kind:

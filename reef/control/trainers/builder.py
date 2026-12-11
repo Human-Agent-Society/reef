@@ -102,12 +102,14 @@ def build_trainer(
     samples: TrainerSamples | None = None,
     root: ScenarioRoot | None = None,
     model: str | None = None,
+    admitted_report_type: type[Report] | None = None,
 ) -> Trainer:
     """Build the trainer of ``spec`` for the scenario ``scenario``.
 
     With ``spec.job_component``, the trainer submits jobs through a ``JobLoop`` on it, whose scenario component is
     the component of ``artifacts``, and a trainer with no ``algorithm_state`` starts from ``root``. Without it, the
-    trainer only reads records. Each job carries ``model``, the model that the scenario names, or None. ``records``, ``task_storage``, ``task_reads`` and ``samples`` belong to the
+    trainer only reads records. Each job carries ``model``, the model that the scenario names, or None. ``admitted_report_type`` is the
+    contract that the scenario's ingress admits, when several trainers share it (``Trainer.build``). ``records``, ``task_storage``, ``task_reads`` and ``samples`` belong to the
     scenario's storage session (``Trainer.build``).
 
     Raise ``PluginConfigError`` when a stage refuses its config, or when a trainer that trains has no
@@ -132,6 +134,7 @@ def build_trainer(
         job_parameters=spec.job_parameters,
         algorithm_state=algorithm_state,
         report_type=spec.report_type,
+        admitted_report_type=admitted_report_type,
         experiment_logger=experiment_logger,
         training_mode=spec.training_mode,
         task_storage=task_storage,
@@ -218,9 +221,10 @@ def build_trainers(
                 samples=None if samples is None else samples.for_trainer(component),
                 root=None if root is None else component_root(root, component),
                 model=model,
+                # Ingress admits what any component accepts; each trainer then releases the reports shaped for
+                # another.
+                admitted_report_type=specs.report_type,
             )
-            # Ingress admits what any component accepts; each trainer then releases the reports shaped for another.
-            trainer.admit_reports_of(specs.report_type)
             send_samples(spec, trainer, scenario, component, component)
             trainers.append(ComponentTrainer(component, trainer))
         return tuple(trainers)
