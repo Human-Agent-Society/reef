@@ -23,7 +23,7 @@ from reef.core.job_data import TaskSample
 from reef.core.tasks import HarborTaskError, read_harbor_task
 from reef.core.values import canonical_json, require_integer, require_text
 from reef.samples.generated_tasks.generator import check_rewards
-from reef.storage.data.tasks import GenerationState, StoredTask, TaskStore, TaskStoreError
+from reef.storage.data.tasks import GenerationState, StoredTask, TaskStore, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.samples import StoredSample, TrainerSamples
 
 logger = logging.getLogger(__name__)
@@ -41,7 +41,7 @@ def train_task_names(state: GenerationState) -> tuple[str, ...]:
     return tuple(candidate.name for candidate in state.candidates or () if candidate.split == "train")
 
 
-def published_train_tasks(store: TaskStore) -> tuple[tuple[int, StoredTask], ...]:
+def published_train_tasks(store: TaskStoreReads) -> tuple[tuple[int, StoredTask], ...]:
     """The published train tasks of complete generations, with their generation, oldest first."""
     published = {stored.name: stored for stored in store.tasks(split="train")}
     return tuple(

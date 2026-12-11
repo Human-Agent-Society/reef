@@ -32,9 +32,11 @@ from reef.control.recipe.interface import (
     SampleSet,
     SamplesMade,
     SampleSummary,
+    SaveTaskResults,
     ServedChanged,
     SkipRecords,
     StartJob,
+    StorePublishedTasks,
     TimePassed,
     TrainingRequested,
     decision_from_json,
@@ -46,8 +48,10 @@ from reef.core.job_data import JobOutcome
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
+from reef.samples.generated_tasks.results import TaskRolloutResult
 from reef.samples.service.making import MadeSet, SetToMake
 from reef.samples.staleness import ServedArtifacts
+from reef.storage.data.tasks import StoredTask
 
 RECORD = AgentRecord.create(
     scenario="demo",
@@ -103,6 +107,13 @@ DECISIONS = [
     CallModel("call-9", "judge", {"messages": [{"role": "user", "content": "rate it"}]}),
     RequestSamples((SetToMake("call-3", "trajectory", ("call-2", "call-3"), "call-4"),)),
     GenerateTasks("call-10", {"round": 1}),
+    SaveTaskResults(
+        (
+            TaskRolloutResult("task-a", (1.0, 0.0)),
+            TaskRolloutResult("task-b", error="no sandbox", infrastructure_failure=True),
+        )
+    ),
+    StorePublishedTasks(((3, StoredTask("task-a", "train", "a" * 64)),)),
     PutState("rounds", {"done": 3}),
     LogMetrics("coral", {"reward_min": 0.0, "siblings": 4}),
 ]
@@ -151,6 +162,9 @@ def test_a_job_plan_names_each_sample_once_and_a_patch_replaces_a_trajectory_alo
         (lambda: LogMetrics("coral", {"x": float("nan")}), "finite number"),
         (lambda: TimePassed(float("inf")), "finite number of seconds"),
         (lambda: RequestSamples(()), "the IDs of sets is a non-empty tuple"),
+        (lambda: SaveTaskResults(()), "the task names of results"),
+        (lambda: StorePublishedTasks(((0, StoredTask("task-a", "eval", "a" * 64)),)), "not a train task"),
+        (lambda: StorePublishedTasks(((-1, StoredTask("task-a", "train", "a" * 64)),)), "non-negative int"),
         (lambda: SamplesMade((SetToMake("a", "record", ("a",)),), ()), "each with what the service made"),
         (lambda: SamplesMade((SetToMake("a", "record", ("a",)),), (MadeSet("b", "missing"),)), "names the set's ID"),
     ],

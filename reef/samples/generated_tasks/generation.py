@@ -51,7 +51,14 @@ from reef.samples.generated_tasks.results import (
 )
 from reef.samples.generated_tasks.training import published_train_tasks, task_item, train_task_names
 from reef.samples.generator.inputs import TaskGenerationRequest
-from reef.storage.data.tasks import GenerationState, SplitName, TaskConflictError, TaskStore, TaskStoreError
+from reef.storage.data.tasks import (
+    GenerationState,
+    SplitName,
+    TaskConflictError,
+    TaskStore,
+    TaskStoreError,
+    TaskStoreReads,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +103,7 @@ def assigned_split(store: TaskStore, task: HarborTask, *, seed: int, eval_fracti
 # ---------------------------------------------------------------- store lookups
 
 
-def newest_incomplete_generation(store: TaskStore) -> GenerationState | None:
+def newest_incomplete_generation(store: TaskStoreReads) -> GenerationState | None:
     """Return the incomplete generation with the highest number, or None when every generation is complete.
 
     The next round finishes it before a new generation starts, whatever sessions wait. A store holds at most one
@@ -107,14 +114,14 @@ def newest_incomplete_generation(store: TaskStore) -> GenerationState | None:
     return next((state for state in reversed(store.generations()) if not state.is_complete), None)
 
 
-def failed_attempt_errors(store: TaskStore, generation: int) -> tuple[str, ...]:
+def failed_attempt_errors(store: TaskStoreReads, generation: int) -> tuple[str, ...]:
     """The errors of the failed attempts of ``generation``, in attempt order; empty in a store of older Reef."""
     prefix = f"{FAILED_ATTEMPT_KEY_PREFIX}{generation:05d}/"
     documents = store.documents()
     return tuple(documents[key] for key in sorted(documents) if key.startswith(prefix))
 
 
-def ended_generations(store: TaskStore) -> dict[int, str]:
+def ended_generations(store: TaskStoreReads) -> dict[int, str]:
     """Each generation that ended after its failed attempts, with the reason."""
     return {
         int(key.removeprefix(ENDED_KEY_PREFIX)): document
@@ -123,23 +130,23 @@ def ended_generations(store: TaskStore) -> dict[int, str]:
     }
 
 
-def completed_source_record_ids(store: TaskStore) -> frozenset[str]:
+def completed_source_record_ids(store: TaskStoreReads) -> frozenset[str]:
     """The source records of complete generations, which no new generation uses again."""
     return frozenset(
         record_id for state in store.generations() if state.is_complete for record_id in state.source_record_ids
     )
 
 
-def next_generation(store: TaskStore) -> int:
+def next_generation(store: TaskStoreReads) -> int:
     """The number after the highest saved generation, 0 for an empty store."""
     return max((state.generation for state in store.generations()), default=-1) + 1
 
 
-def complete_generation_count(store: TaskStore) -> int:
+def complete_generation_count(store: TaskStoreReads) -> int:
     return sum(state.is_complete for state in store.generations())
 
 
-def deliverable_generations(store: TaskStore) -> tuple[GenerationState, ...]:
+def deliverable_generations(store: TaskStoreReads) -> tuple[GenerationState, ...]:
     """The deliverable generations, oldest first: ``complete(g)``, ``train(g) ⊆ dom rollout`` and ``g ∉ Δ``."""
     saved = rollout_results(store)
     delivered = delivered_generations(store)
@@ -171,7 +178,7 @@ def task_results(store: TaskStore, state: GenerationState) -> tuple[GeneratedTas
     return tuple(results)
 
 
-def task_counts(store: TaskStore, trained: frozenset[str]) -> dict[str, int]:
+def task_counts(store: TaskStoreReads, trained: frozenset[str]) -> dict[str, int]:
     """Count the published tasks of each split, the train tasks by training state, and the other candidates.
 
     ``trained`` holds the names of the train tasks that a committed job trained.

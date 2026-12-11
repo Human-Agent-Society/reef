@@ -22,7 +22,14 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
 from reef.samples.generated_tasks.generator import RolledOutTask
-from reef.samples.generated_tasks.pool import PoolReview, RetiredTask, pool_reviews, retired_tasks, task_uses
+from reef.samples.generated_tasks.pool import (
+    PoolReview,
+    RetiredTask,
+    TrainingPool,
+    pool_reviews,
+    retired_tasks,
+    task_uses,
+)
 from reef.samples.generated_tasks.results import rollout_results
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings, GeneratedTaskStage
 from reef.samples.generated_tasks.training import TaskUse, task_items
@@ -62,6 +69,13 @@ def task_store(stages: TrainingPipeline) -> TaskStore:
     store = task_stage(stages).task_store
     assert store is not None
     return store
+
+
+def pool_store(stages: TrainingPipeline) -> TaskStore:
+    """The task store that the stage's training pool writes its documents to."""
+    pool = task_stage(stages).task_training
+    assert isinstance(pool, TrainingPool)
+    return pool.store
 
 
 def look_until_ready(stages: TrainingPipeline) -> None:
@@ -585,7 +599,7 @@ def test_a_pool_set_on_a_scenario_whose_tasks_trained_once_trains_them_again(tmp
 def test_a_restart_after_retirement_repeats_the_same_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config = {"pool_capacity": 2, "review_interval": 1, "review_window": 2, **REVIEW_BAND}
     first = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0, 1)]), **config)
-    store = task_store(first)
+    store = pool_store(first)
     write_document = store.write_document
 
     def stopping_write_document(*, key: str, document: str) -> None:
@@ -614,7 +628,7 @@ def test_a_restart_after_a_stop_between_two_uses_reviews_every_use_of_the_job(
 ) -> None:
     config = {"pool_capacity": 2, "review_interval": 1, "review_window": 2, **REVIEW_BAND}
     first = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0, 1)]), **config)
-    store = task_store(first)
+    store = pool_store(first)
     write_document = store.write_document
 
     def stopping_write_document(*, key: str, document: str) -> None:
@@ -648,7 +662,7 @@ def test_a_review_that_a_failed_write_cut_short_keeps_its_retirements_at_a_later
     assert submit(stages) == [TASK_B]
     # The trainer submits job-3 before the samples service reads job-2's end.
     assert submit(stages) == [TASK_A]
-    store = task_store(stages)
+    store = pool_store(stages)
     write_document = store.write_document
 
     def failing_write_document(*, key: str, document: str) -> None:

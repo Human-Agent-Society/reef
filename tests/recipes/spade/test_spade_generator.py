@@ -26,6 +26,7 @@ from reef.samples.generated_tasks.generator import (
     RolledOutTask,
 )
 from reef.samples.generated_tasks.results import TaskRolloutResult
+from reef.samples.generated_tasks.training import TASK_STORE_NAME
 from reef.samples.generator import GeneratorError, TaskNameConflictError
 from reef.samples.generator.inputs import TaskGenerationRequest
 
@@ -295,14 +296,13 @@ def test_a_round_of_the_generated_task_recipe_runs_spade_end_to_end(tmp_path: Pa
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    ).make_stage(context)
-    generated = asyncio.run(generation.generation_runner.run(GenerationJob(receipt="generation-00000", generation=0)))
+    ).generation_runner(context.scenario, context.task_storage.open(TASK_STORE_NAME))
+    generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     saved_tasks = generation.task_store.tasks(split="train")
     for task in generated.tasks:
         # The end of the task job saves each task's training rewards, from the training component's rollout.
-        generation.generation_runner.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.25, 0.25)))
-    delivery_error = asyncio.run(generation.generation_runner.deliver_results())
-    generation.close()
+        generation.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.25, 0.25)))
+    delivery_error = asyncio.run(generation.deliver_results())
     assert len(generated.tasks) == len(saved_tasks) == 2 and delivery_error == ""
     requests = [(call["task"], call["arm"], call["count"], call["extra"]) for call in service.rollout_requests]
     assert requests == [

@@ -67,6 +67,7 @@ from reef.routing.preview import PreviewSettings
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
 from reef.storage.data.store import DataStore
+from reef.storage.data.task_reads import DataServiceReads
 from reef.storage.data.tasks import LocalTaskFileStore, TaskFileStore
 from reef.storage.scenario.observer import ObservedScenarioStorage
 from reef.storage.scenario.records import RecordRetention
@@ -583,6 +584,10 @@ def build_dispatcher(
         # A composite's evaluation calls come back to this Reef, so they sample the snapshot it serves.
         served_url = settings.served_url or default_served_url(settings.host, settings.port)
         live = replace(live, served_endpoint=ServedEndpoint(url=served_url, token=evaluation_token))
+    if settings.data_url is not None:
+        # Recipe code reads the scenarios' stores through the data service, not in this process.
+        token = settings.tokens[0] if settings.tokens else None
+        live = replace(live, data_service=DataServiceReads(url=settings.data_url, token=token))
     experiment_tracker = None
     scenario_storage: ScenarioStorage | None = None
     data_store: DataStore | None = None
