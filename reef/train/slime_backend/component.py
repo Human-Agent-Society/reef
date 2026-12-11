@@ -767,9 +767,10 @@ class SlimeJobRunner(SlimeJobs):
         rollout: SlimeRound,
         schedule_state: LearningRateScheduleState | None,
         metrics: Mapping[str, Any],
-        reward: float,
+        reward: float | None,
     ) -> None:
-        """Save the trained ``rollout``'s checkpoint pair, with ``reward`` for retention, and record it."""
+        """Save the trained ``rollout``'s checkpoint pair, with ``reward`` for retention (None when the rollout
+        reported none), and record it."""
         self.group.save_model(rollout.rollout_id, force_sync=True)
         if self.critic_group is not None and critic_checkpoint_due(
             rollout.rollout_id, self.storage.critic_save_interval
@@ -906,7 +907,11 @@ class SlimeJobRunner(SlimeJobs):
                 self.next_rollout_id = rollout_id + 1
                 continue
             rollout = SlimeRound(rollout_id, step, None, None, None, {})
-            reward = float(rollout_metrics.get("rollout/raw_reward", rollout_metrics.get("rollout/rewards", 0.0)))
+            # Workers that report no reward give the checkpoint none: a reward of 0 would rank it among the scored
+            # checkpoints under the ``best_reward`` retention policy.
+            raw_reward = rollout_metrics.get("rollout/raw_reward")
+            reported = raw_reward if raw_reward is not None else rollout_metrics.get("rollout/rewards")
+            reward = None if reported is None else float(reported)
             protected = set() if self.loaded_rollout_id is None else {self.loaded_rollout_id}
             with self.storage.admit(rollout_id=rollout_id, active_rollouts=protected) as storage_plan:
                 if storage_plan["blocked"]:
