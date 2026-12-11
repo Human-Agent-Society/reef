@@ -657,9 +657,11 @@ class InferenceReplica:
     ) -> dict[str, Any]:
         """The answer of the engine of ``served`` to ``payload`` under the row's model name. The handler gets
         ``serving_config``, the override that its ``request_payload`` received, in ``InferenceArtifact``. An engine's
-        4xx keeps its status and message; a 5xx, an unreachable engine or an answer that is no JSON object is 502, and
-        an engine that does not answer in time 504. ``RuntimeLoadMismatchError`` when the engine refuses the row's
-        model name (421); ``answer`` then retries once."""
+        4xx keeps its status and message; a 5xx, an unreachable engine or an answer that is not usable (no JSON
+        object, or one without a usable sample or another field that the handler reads) is 502, and an engine
+        that does not answer in time 504.
+        ``RuntimeLoadMismatchError`` when the engine refuses the row's model name (421); ``answer`` then retries
+        once."""
         handler = self.handler(served)
         try:
             return await asyncio.wait_for(
@@ -764,7 +766,12 @@ class InferenceReplica:
         # Each attempt builds its body and handler from its row: a row read again can name another engine.
         attempts = 1 if strict else 2
         for attempt in range(attempts):
-            serving_config = strict_config if strict else self.scenario_serving_config(parsed.scenario)
+            serving_config = (
+                strict_config
+                if strict
+                # The read can query the served_models table, so it runs off the event loop, as the row reads do.
+                else await asyncio.to_thread(self.scenario_serving_config, parsed.scenario)
+            )
             sent = self.request_payload(served, payload, serving_config)
             try:
                 if streaming:

@@ -16,7 +16,7 @@ from recipes.openclawrl.turns import main_turn_message, turn_request_messages
 from reef.api.inference.service import build_inference_app
 from reef.api.streaming import stream_record
 from reef.artifact import Artifact
-from reef.core.errors import inference_aborted
+from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
 from reef.harness.capture import call_answered
 from reef.inference.chat import ChatStreamRelay, _AnthropicEventWriter, remaining_tool_arguments, sse_json_events
@@ -151,6 +151,44 @@ def test_chat_facade_splits_a_tag_free_reply_by_the_rendered_prompt(tmp_path, te
 
         assert response["choices"][0]["message"] == message
         assert "prompt_token_ids" not in response and "token_ids" not in response["choices"][0]
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"text": "The answer is 5."},
+        {"text": "The answer is 5.", "meta_info": {"finish_reason": {"type": "stop"}}},
+        {"meta_info": {"finish_reason": {"type": "stop"}, "output_token_logprobs": [[-0.25, 20]]}},
+        {"text": "", "meta_info": {"finish_reason": {"type": "stop"}, "output_token_logprobs": []}},
+    ],
+)
+def test_an_engine_answer_without_the_sample_is_the_engines_failure_not_a_bad_request(tmp_path, answer) -> None:
+    """The service gives a caller the status of an ``UpstreamStatusError``: 502 here, where a ``ValueError`` is 400."""
+
+    async def run() -> None:
+        async def generate(request):
+            return web.json_response(answer)
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"), model_path="model", tokenizer=FakeTokenizer()
+            )
+            with pytest.raises(UpstreamStatusError, match="the engine's answer is not usable") as failure:
+                await backend.inference(
+                    local_artifact(tmp_path),
+                    "/v1/chat/completions",
+                    {"model": "served-model", "messages": [{"role": "user", "content": "what is 2+3?"}]},
+                )
+        finally:
+            await server.close()
+        assert failure.value.status == 502 and failure.value.is_unusable_answer
 
     asyncio.run(run())
 

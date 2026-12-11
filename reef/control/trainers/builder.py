@@ -139,7 +139,7 @@ def build_trainer(
         sample_listing=sample_listing,
         # A stage reads records again through the data service when the deployment names it.
         record_reader=(
-            None if data_service is None else ServiceRecordReader(data_service.url, data_service.token, scenario)
+            None if data_service is None else ServiceRecordReader(data_service.url, data_service.credentials, scenario)
         ),
         samples=samples,
     )
@@ -275,7 +275,7 @@ def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: 
                 report_type=spec.report_type,
             )
         )
-    task_storage = pipeline.context.task_storage
+    task_storage = pipeline.stores.task_storage
     if isinstance(pipeline.samples, GeneratedTaskSamples) and task_storage is not None:
         pipeline.use_generations(
             QueuedGenerations(

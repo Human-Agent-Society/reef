@@ -23,8 +23,8 @@ Reef reads these metadata keys; other keys are the caller's:
        scenario stays in ``scenarios``.
 
    ``benchmarks``, ``trajectory_sets`` : list
-       Distinct names of the sets of a task or a trajectory. A scenario's training trajectories are in
-       ``samples:<scenario>``.
+       Distinct names of the sets of a task or a trajectory. The trajectories that a scenario's stages make from
+       its records are in the `stored set <#create-a-stored-set>`__ with the source key ``samples:<scenario>``.
 
    ``evaluation_id`` : string
        The evaluation of an evaluation call. It cannot change.
@@ -213,7 +213,8 @@ Lists the nonempty sets of a kind, ``benchmark`` or ``trajectory_set``, as group
 
 **Request:** query ``scenario``, ``before`` and ``limit``. With ``source_key``, the route answers the stored set
 with that source key instead: ``{owner, sets}``, a list of that one `stored set <#create-a-stored-set>`__ or an
-empty list.
+empty list. With one or more ``name`` parameters and no ``source_key``, it answers ``{owner, sets}`` with the stored
+sets of these names. A name without a stored set gives no entry. More than 1000 names give 400.
 
 **Response:** 200 with ``{owner, sets, next}``. A set is ``{name, item_count, first_sequence, last_sequence,
 metadata, source_key, attributes, created_at}``. The last three are those of the set's stored set, or null for a

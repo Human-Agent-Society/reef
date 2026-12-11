@@ -15,7 +15,19 @@ class GitClient:
 
     ``config`` maps Git config keys to values that every command reads, through Git's environment
     (``GIT_CONFIG_COUNT``), so a secret value, such as an authorization header, appears in no command line,
-    config file or error message.
+    config file or error message. ``config`` gives Git configuration only; it cannot set another variable
+    of a command's environment.
+
+    Each command runs with ``GIT_TERMINAL_PROMPT`` set to ``"0"`` by default, so git does not ask a terminal
+    for a credential: a service has no person to answer, and the command would wait without end. A missing
+    credential fails the command instead. The value of the process environment replaces the default, and
+    the environment of one call (``run``'s ``environment``) replaces both; a caller can restore prompting
+    only by naming ``GIT_TERMINAL_PROMPT`` in one of those two places.
+
+    ``run`` returns the stripped standard output of a command that ends well. A command that ends with
+    another status, or that the system cannot start, raises ``ArtifactSourceError`` when the caller reads
+    a source (``source_error``) and ``ArtifactPublicationError`` otherwise. The message names the command
+    and the standard error of the command, or the system error when there is no standard error.
     """
 
     def __init__(self, clone_dir: Path, config: Mapping[str, str] | None = None) -> None:
@@ -38,6 +50,8 @@ class GitClient:
         input_text: str | None = None,
         environment: Mapping[str, str] | None = None,
     ) -> str:
+        git_environment = {"GIT_TERMINAL_PROMPT": "0", **os.environ, **self.config_environment, **(environment or {})}
+        error = ArtifactSourceError if source_error else ArtifactPublicationError
         try:
             return subprocess.run(
                 list(command),
@@ -46,13 +60,9 @@ class GitClient:
                 capture_output=True,
                 text=True,
                 input=input_text,
-                env=(
-                    None
-                    if environment is None and not self.config_environment
-                    else {**os.environ, **self.config_environment, **(environment or {})}
-                ),
+                env=git_environment,
             ).stdout.strip()
-        except (OSError, subprocess.CalledProcessError) as exc:
-            stderr = getattr(exc, "stderr", "") or str(exc)
-            error = ArtifactSourceError if source_error else ArtifactPublicationError
-            raise error(f"command failed: {' '.join(command)}: {stderr.strip()}") from exc
+        except subprocess.CalledProcessError as exc:
+            raise error(f"command failed: {' '.join(command)}: {(exc.stderr or str(exc)).strip()}") from exc
+        except OSError as exc:
+            raise error(f"command failed: {' '.join(command)}: {exc}") from exc

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -1163,6 +1164,33 @@ def test_the_store_lists_the_scenarios_with_record_items(store):
     store.update("acme", ["coding/call-1"], {"scenarios": {"reader": "train"}})
     assert store.scenarios_with_records("acme") == ("coding", "reader")
     assert store.scenarios_with_records("globex") == ()
+
+
+def test_one_call_takes_more_items_than_one_statement_has_variables(tmp_path):
+    """SQLite bounds the variables of one statement (32766 by default): an inserted row takes one for each column,
+    and a list of IDs one for each ID. The store sends the rows and the IDs of one call in bounded lists."""
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
+        # The lower bound keeps the test short. One bounded list of rows still fits in a statement.
+        store.connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 6000)
+        ids = [f"t{index:04d}" for index in range(6100)]
+        created = store.create("acme", [trajectory(item_id) for item_id in ids])
+        assert [item.item_id for item in created] == ids
+        assert [item.sequence for item in created] == sorted(item.sequence for item in created)
+        assert [item.item_id for item in store.read_many("acme", ids)] == ids
+        patch = {"scenarios": {"math": "train"}, "trajectory_sets": ["large"]}
+        assert len(store.update("acme", ids, patch)) == len(ids)
+        assert [(found.value, found.item_count) for found in store.sets("acme", "trajectory_set")] == [("large", 6100)]
+
+
+def test_a_create_bounds_its_statements_by_the_variables_of_a_row(tmp_path):
+    """One inserted row takes one variable for each of its columns: a list of 500 rows would take 5500 variables.
+    The store bounds a statement by the variables of its rows, so a limit of 500 still takes a create of 100."""
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
+        store.connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 500)
+        ids = [f"t{index:04d}" for index in range(100)]
+        assert [item.item_id for item in store.create("acme", [trajectory(item_id) for item_id in ids])] == ids
 
 
 def test_a_create_of_many_records_takes_as_many_statements_as_a_create_of_one(open_durable_store):

@@ -95,7 +95,14 @@ from reef.samples.service import QueuedSampleSets, Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.store import MAX_QUERY_LIMIT
-from reef.storage.scenario.samples import ListedSample, StoredSample, consumed_sample_id, memory_samples
+from reef.storage.data.tasks import TaskStorage
+from reef.storage.scenario.samples import (
+    ListedSample,
+    StoredSample,
+    TrainerSamples,
+    consumed_sample_id,
+    memory_samples,
+)
 from reef.train.jobs import Jobs, NoJobData
 from reef.train.types import JobData, Sample, TrajectorySample
 
@@ -135,6 +142,20 @@ def grouped(stored: StoredSample, sample: Sample) -> Sample:
     return sample
 
 
+@dataclass(frozen=True)
+class PipelineStores:
+    """The stores of one trainer that control opens and writes for its pipeline.
+
+    Values: ``task_storage`` opens the trainer's generated task stores, or is None without a scenario session.
+    ``samples`` is the trainer's samples, or None: the pipeline then keeps its samples in memory.
+    Purpose: ``Trainer.build`` gives them to the pipeline (``TrainingPipeline.use_stores``). The recipe never gets
+    them: its stages read through ``PipelineContext``, and control carries out the decisions that write the stores.
+    """
+
+    task_storage: TaskStorage | None = None
+    samples: TrainerSamples | None = None
+
+
 class TrainingPipeline:
     """Turn a scenario's records into typed job data through a recipe's two stages.
 
@@ -161,7 +182,9 @@ class TrainingPipeline:
     """
 
     @classmethod
-    def of(cls, stages: PipelineSettings, context: PipelineContext) -> TrainingPipeline:
+    def of(
+        cls, stages: PipelineSettings, context: PipelineContext, *, stores: PipelineStores | None = None
+    ) -> TrainingPipeline:
         """The pipeline of one scenario for the recipe's ``stages``: each class from its config, the jobs class with
         the samples class, and the stages' staleness bound. A samples config that still holds the bound under its
         older key gives the bound (``PipelineSettings.with_max_artifact_lag``)."""
@@ -178,6 +201,7 @@ class TrainingPipeline:
             jobs=jobs,
             staleness_rule=staleness_rule(stages),
             max_artifact_lag=stages.max_artifact_lag,
+            stores=stores,
         )
 
     def __init__(
@@ -188,6 +212,7 @@ class TrainingPipeline:
         jobs: Jobs | None = None,
         staleness_rule: str | None = None,
         max_artifact_lag: int | None = 0,
+        stores: PipelineStores | None = None,
     ) -> None:
         self.context = context
         self.scenario = context.scenario
@@ -249,7 +274,11 @@ class TrainingPipeline:
         self.written_request: WrittenRequestJobData | None = None
         self.data_number = 0
         #: The scenario's samples as this trainer reads them; in memory for a trainer without a scenario session.
-        self.store = memory_samples(context.scenario).for_trainer("") if context.samples is None else context.samples
+        #: The stores that control writes for this pipeline (``use_stores``).
+        self.stores = PipelineStores()
+        self.store = memory_samples(context.scenario).for_trainer("")
+        if stores is not None:
+            self.use_stores(stores)
         #: The sequence of the last stored sample that the pipeline read.
         self.store_sequence = 0
         #: Whether the pipeline stored a new sample or read a new training request since ``produce`` returned.
@@ -810,6 +839,13 @@ class TrainingPipeline:
         self.sample_sets = sample_sets
         self.recipe.stage.use_requests(LaterSampleRequests())
 
+    def use_stores(self, stores: PipelineStores) -> None:
+        """Write ``stores`` for this pipeline, in place of the memory samples that a pipeline starts with. Call it
+        before the pipeline gives a record."""
+        self.stores = stores
+        if stores.samples is not None:
+            self.store = stores.samples
+
     def use_generations(self, generations: GenerationRequests) -> None:
         """Run the generation and delivery jobs that the recipe asks for (``GenerateTasks``) with ``generations``,
         such as ``reef.samples.service.QueuedGenerations``. Call it before the pipeline gives a record."""
@@ -819,7 +855,7 @@ class TrainingPipeline:
         """The recipe's generated-task samples class. Raise ``ValueError`` for a recipe without one, or a pipeline
         without the task storage of a scenario session."""
         samples = self.samples
-        if not isinstance(samples, GeneratedTaskSamples) or self.context.task_storage is None:
+        if not isinstance(samples, GeneratedTaskSamples) or self.stores.task_storage is None:
             raise ValueError(
                 f"scenario {self.scenario!r}: only a generated-task samples class with the task storage of a "
                 "scenario session writes a task store"
@@ -832,7 +868,7 @@ class TrainingPipeline:
         it runs the generations itself (``task_generations``)."""
         if self.generation_runner is None:
             samples = self.generated_task_samples()
-            task_storage = self.context.task_storage
+            task_storage = self.stores.task_storage
             if task_storage is None:
                 raise ValueError(f"scenario {self.scenario!r} has no task storage")
             self.generation_runner = samples.generation_runner(

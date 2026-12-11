@@ -13,6 +13,7 @@ import pytest
 import sqlalchemy.exc
 from tests.control.recipe.support import (
     DESCRIPTION,
+    FailingTaskReads,
     InlineGenerations,
     ScriptedGenerator,
     finished_job,
@@ -37,7 +38,7 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
 from reef.control.trainers.job_loop import JobLoop
-from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import JobOutcome, TaskSample
@@ -370,7 +371,9 @@ def test_a_task_joins_the_split_of_its_sources_and_a_task_that_joins_both_splits
     renamed = sourced("train-task", "other-source", port=9104)
     task_generator = ScriptedGenerator([(follower, bridge, renamed)])
     pipeline, _ = rounds(tmp_path, task_generator)
-    store = pipeline.stage.task_store
+    store = pipeline.task_runner().task_store
+    # The stage reads its store before the earlier generation below is written, as a running stage would.
+    assert isinstance(pipeline.stage, GeneratedTaskStage) and pipeline.stage.start()
     # The Designer's record is a source of a train task too; it must not join the follower to the train split.
     earlier = (
         sourced("train-task", "designer-1", "train-source", port=9100, designer_record_id="designer-1"),
@@ -806,7 +809,7 @@ def test_rounds_need_a_description_the_generator_and_task_storage(tmp_path: Path
     with pytest.raises(ValueError, match="task storage"):
         built(description="x", generator_url="http://g:8910")
     # The samples service builds the class with the task storage alone; only the stage needs the samples.
-    context = PipelineContext("tasks", task_storage=task_storage(tmp_path))
+    context = PipelineContext("tasks", task_reads=task_storage(tmp_path))
     sample_settings, _ = stage_settings({"rounds": 1, "description": "x", "generator_url": "http://g:8910"})
     samples = GeneratedTaskSamples(context, sample_settings, task_generator=ScriptedGenerator())
     with pytest.raises(ValueError, match="samples of a scenario session"):
@@ -846,6 +849,7 @@ def replaying_trainer(
     ``records``, as the samples service runs it, with the generated-task stage of ``config``; ``worker`` runs the
     rounds. A second call with the same ``tmp_path`` is a restart."""
     scenario_store, samples = scenario_session(tmp_path)
+    stores = PipelineStores(scenario_store.tasks, samples.for_trainer(""))
     sample_settings, batch_settings = stage_settings(
         {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, "generation_retry_seconds": 0, **config}
     )
@@ -857,7 +861,10 @@ def replaying_trainer(
             task_generator=task_generator,
             generator_client=StandInGenerator(tmp_path / "tasks"),
         )
-        pipeline = TrainingPipeline(context, samples=generation, jobs=job_data_stage(batch_settings, context))
+        # The runner below opens the task store, so the pipeline needs its stores before Trainer.build gives them.
+        pipeline = TrainingPipeline(
+            context, samples=generation, jobs=job_data_stage(batch_settings, context), stores=stores
+        )
         pipeline.use_generations(worker)
         worker.runner = generation_runner(pipeline)
         return pipeline
@@ -868,8 +875,8 @@ def replaying_trainer(
         pipeline_factory=stages,
         job_loop=JobLoop(StubTrainingComponent(), scenario="tasks"),
         root=STUB_ROOT,
-        task_storage=scenario_store.tasks,
-        samples=samples.for_trainer(""),
+        task_storage=stores.task_storage,
+        samples=stores.samples,
     )
     return trainer, scenario_store
 
@@ -1185,8 +1192,11 @@ def test_the_pipeline_section_configures_the_stages_and_the_runner_builds_the_ge
     )
     ScriptedGenerator.built.clear()
     session, samples = scenario_session(tmp_path, "one")
+    trainer_samples = samples.for_trainer("")
     built = TrainingPipeline.of(
-        recipe.stages(), PipelineContext("one", task_storage=session.tasks, samples=samples.for_trainer(""))
+        recipe.stages(),
+        PipelineContext("one", task_reads=session.tasks, sample_listing=trainer_samples.store),
+        stores=PipelineStores(session.tasks, trainer_samples),
     )
     assert isinstance(built.samples, GeneratedTaskSamples)
     # Control builds no generator: the runner that runs the generations builds it, once.
@@ -1796,4 +1806,27 @@ def test_a_retry_wait_that_passed_is_no_longer_due(tmp_path: Path, monkeypatch: 
     advance_stage(p, 1700.0)
     # No round is due until the next collection, so the samples worker has no time to come back for.
     assert stage.next_due() is None
+    p.close()
+
+
+def test_a_stage_whose_store_cannot_be_read_loads_waits_and_starts_when_the_reads_come_back(tmp_path: Path) -> None:
+    session, _ = scenario_session(tmp_path)
+    reads = FailingTaskReads(session.tasks)
+    task_generator = ScriptedGenerator([generated(0, 0, 1)])
+    p, _ = rounds(tmp_path, task_generator, task_reads=reads, rounds=1)
+    # The pipeline is built although the store does not answer; no round starts, and the status says why.
+    assert not looked(p) and task_generator.requests == []
+    status = p.status()["task_generation"]
+    assert "cannot read its task store" in status["last_error"] and p.status()["task_store"] == {}
+    reads.failing[0] = False
+    assert looked(p) and len(task_generator.requests) == 1
+    assert p.status()["task_generation"]["last_error"] == ""
+    # A job end that comes while the store fails again waits, and the next step ends it.
+    names = submit_job(p)
+    reads.failing[0] = True
+    p.job_ended(finished_job("job", dict.fromkeys(names, (1.0, 0.0))))
+    assert unfinished(p) == 2
+    reads.failing[0] = False
+    looked(p)
+    assert unfinished(p) == 0
     p.close()

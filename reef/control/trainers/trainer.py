@@ -20,7 +20,7 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
-from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError
@@ -174,6 +174,9 @@ class Trainer:
         ``job_samples``: the stage config's value, or the stage's own default,
         and the stage checks its own size rules. A trainer that trains with no
         ``job_samples`` is a ``PluginConfigError``.
+        ``pipeline_factory`` builds the pipeline from the context, which holds no store. The trainer then gives the
+        pipeline ``task_storage`` and ``samples`` (``TrainingPipeline.use_stores``), so a factory that opens a store
+        builds its pipeline with the same stores.
         ``task_reads`` opens the reads of the task stores that the stages read, such as the data service's
         (``reef.storage.scenario.data_service.ServiceTaskReads``); None reads them through ``task_storage``.
         ``record_reader`` reads records again for the stages, such as ``reef.samples.service.records.ServiceRecordReader``;
@@ -204,10 +207,9 @@ class Trainer:
                 report_type=report_type,
                 experiment_logger=(experiment_logger if experiment_logger is not None else NullExperimentLogger()),
                 training_mode=training_mode,
-                task_storage=task_storage,
-                task_reads=task_reads,
-                sample_listing=sample_listing,
-                samples=samples,
+                task_reads=task_storage if task_reads is None else task_reads,
+                sample_listing=sample_listing if sample_listing is not None or samples is None else samples.store,
+                trainer="" if samples is None else samples.trainer,
                 # None gives every kind empty parameters: the training component's own defaults.
                 job_parameters={kind: {} for kind in SAMPLE_KINDS} if job_parameters is None else job_parameters,
                 # A stage can read again a record that the trainer gives from these stores (push_retained), instead of
@@ -215,6 +217,8 @@ class Trainer:
                 records=stored_records if record_reader is None or stored_records is None else record_reader,
             )
         )
+        # Control writes the stores; the recipe reads only through the context.
+        pipeline.use_stores(PipelineStores(task_storage, samples))
         if pipeline.training_mode != training_mode:
             pipeline.close()
             raise ValueError("pipeline_factory must preserve the requested training_mode")

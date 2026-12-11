@@ -221,16 +221,37 @@ def test_a_conflict_after_a_config_change_ends_the_attempt_and_the_next_one_star
     assert len(service.started) == 2 and service.started[-1]["spec"] == "terminal-failures@2"
 
 
+def test_a_plain_failure_whose_text_names_a_refusal_does_not_end_the_attempt(tmp_path: Path) -> None:
+    class RefusedInTextOnly(MemoryGenerationService):
+        async def start(self, **body):
+            raise generator_module.GenerationServiceError("POST /runs was refused (409): the proxy refused it")
+
+    generator = traffic_generator(tmp_path, RefusedInTextOnly())
+    with pytest.raises(generator_module.GenerationServiceError, match="was refused"):
+        asyncio.run(generator.generate(request(*session("a", 0.0), generation=2)))
+    # Only a typed refusal ends the attempt: the text of a plain failure does not.
+    assert generator.state.read("attempt/00002") is None
+
+
 @pytest.mark.parametrize(
-    ("failure", "kept"), [("answered 503: the Cell restarts", True), ("was refused (400)", False)]
+    ("failure", "kept"),
+    [
+        (generator_module.GenerationServiceError("POST /runs answered 503: the Cell restarts"), True),
+        # The text of a failure that can pass does not make it a refusal or a full workspace.
+        (
+            generator_module.GenerationServiceError("POST /runs answered 503: the proxy says it was refused (400)"),
+            True,
+        ),
+        (generator_module.GenerationRefusedError("POST", "/runs", 400, "no such spec"), False),
+    ],
 )
 def test_a_pending_start_of_an_earlier_generation_neither_stops_nor_holds_a_later_one(
-    tmp_path: Path, failure: str, kept: bool
+    tmp_path: Path, failure: Exception, kept: bool
 ) -> None:
     class FailingStart(MemoryGenerationService):
         async def start(self, **body):
             if body["sources"][0]["id"] == "generation-00002":
-                raise generator_module.GenerationServiceError(f"POST /runs {failure}")
+                raise failure
             return await super().start(**body)
 
     service = FailingStart(polls_to_end=3)
@@ -436,7 +457,7 @@ def test_a_start_waits_while_the_workspace_has_its_most_runs(tmp_path: Path) -> 
 
     async def start(**request):
         if next(refusals):
-            raise generator_module.GenerationServiceError("POST /runs was refused (429): too many runs")
+            raise generator_module.GenerationRefusedError("POST", "/runs", 429, "too many runs")
         return await started(**request)
 
     service.start = start

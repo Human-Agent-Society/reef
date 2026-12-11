@@ -21,6 +21,7 @@ from dataclasses import replace
 from typing import cast
 
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.scenario import Scenario
 from reef.core.errors import CommitPendingError, InternalError, ReefError, ScenarioNotFoundError
 from reef.core.evaluation import (
     ArtifactEvaluationRequest,
@@ -271,6 +272,16 @@ class EvaluationResults:
         #: The time from which each evaluation needs a settle that no change of its rollouts starts: the end of the
         #: capacity wait of a parked rollout (``settle``). By scenario and evaluation ID; ``read_results`` runs them.
         self.due_settles: dict[tuple[str, str], float] = {}
+        #: The activations that found a training result waiting for its commit (``activate``): the request, the
+        #: tries made, the time of the next try, and the order of the request. By scenario, component and
+        #: evaluated artifact ID; ``read_results`` runs them. ``due_settles_lock`` guards both dicts.
+        self.due_activations: dict[tuple[str, str, str], tuple[ArtifactEvaluationRequest, int, float, int]] = {}
+        #: The count of activation requests made, and the order of the last one that each scenario and component
+        #: activated. A waiting request whose order is below that order is superseded: a later evaluation of the
+        #: component activated first, so the waiting one must not activate its older artifact over it.
+        #: ``due_settles_lock`` guards both values.
+        self.activation_count = 0
+        self.activated_orders: dict[tuple[str, str], int] = {}
         self.due_settles_lock = threading.Lock()
 
     def open(self) -> None:
@@ -348,9 +359,21 @@ class EvaluationResults:
                 due = [key for key, due_at in self.due_settles.items() if due_at <= now]
                 for key in due:
                     self.due_settles.pop(key)
+                activations = {
+                    activation_key: retry for activation_key, retry in self.due_activations.items() if retry[2] <= now
+                }
+                for activation_key in activations:
+                    self.due_activations.pop(activation_key)
             for scenario, evaluation_id in due:
                 if not self.settle_changed(scenario, evaluation_id):
                     self.settle_after(scenario, evaluation_id, now + DUE_SETTLE_RETRY_SECONDS)
+            for activation_key, retry in activations.items():
+                # A failed activation of a waiting request ends no evaluation: the reader goes on with the
+                # other evaluations, and logs the failure as ``settle_changed`` logs a failed settle.
+                try:
+                    self.activate(activation_key[0], retry[0], tries=retry[1], order=retry[3])
+                except Exception:
+                    logger.exception("could not activate artifact %s of %s", retry[0].artifact_id, activation_key[0])
             if not changes:
                 self.stopped.wait(RESULT_POLL_SECONDS)
 
@@ -476,6 +499,7 @@ class EvaluationResults:
         of the evaluation runs in its place. The settle asks ``read_results`` to run again at that time
         (``settle_after``). Queued again, it keeps its deferral count, which ``WorkQueue.retry`` resets, so that its
         next wait for capacity is longer."""
+        activates = False
         with self.dispatcher.locked_scenario(scenario) as current:
             stored = current.store.evaluations.read(evaluation_id)
             if stored is None or stored.state in ("finished", "failed"):
@@ -630,91 +654,137 @@ class EvaluationResults:
                 if stored.state == "queued" and started:
                     current.store.evaluations.begin(evaluation_id)
                 return
-        if cancelled:
-            # The error says again what ended the evaluation: a cancel, or the failure check with its usual prefix.
-            if any(item.error == CANCELLED_ERROR for item in cancelled):
-                error = CANCELLED_ERROR
+            if cancelled:
+                # The error says again what ended the evaluation: a cancel, or the failure check with its usual prefix.
+                if any(item.error == CANCELLED_ERROR for item in cancelled):
+                    end_error: str | None = CANCELLED_ERROR
+                else:
+                    end_error = (
+                        f"{FAILURE_STOP_PREFIX} the stop ended {len(cancelled)} rollouts, which wait for a resume"
+                    )
+                result = None
+            elif unstarted_at_stop:
+                # An older marker was true and kept no count.
+                count = len(missing) if unstarted_at_stop is True else unstarted_at_stop
+                end_error = f"{FAILURE_STOP_PREFIX} {count} unstarted rollouts wait for a resume"
+                result = None
             else:
-                error = f"{FAILURE_STOP_PREFIX} the stop ended {len(cancelled)} rollouts, which wait for a resume"
-            self.end(scenario, evaluation_id, request, result=None, error=error)
-            return
-        if unstarted_at_stop:
-            # An older marker was true and kept no count.
-            count = len(missing) if unstarted_at_stop is True else unstarted_at_stop
-            error = f"{FAILURE_STOP_PREFIX} {count} unstarted rollouts wait for a resume"
-            self.end(scenario, evaluation_id, request, result=None, error=error)
-            return
-        first = rollout_of(seed or items[0])
-        if request.task_names:
-            names = list(dict.fromkeys(request.task_names[item_position(item.id)[1]] for item in items))
-        else:
-            # An evaluation without accepted task names gets them from the retained rollout payloads.
-            names = list(dict.fromkeys(rollout_of(item).task_name for item in items))
-        scores = [rollout_result(item).score if item.state == "finished" else RolloutScore(None) for item in items]
-        result = PolicyEvaluation(first.policy_harness(), first.model, RolloutScores.by_task(names, scores))
-        self.end(scenario, evaluation_id, request, result=result, error=None)
+                first = rollout_of(seed or items[0])
+                if request.task_names:
+                    names = list(dict.fromkeys(request.task_names[item_position(item.id)[1]] for item in items))
+                else:
+                    # An evaluation without accepted task names gets them from the retained rollout payloads.
+                    names = list(dict.fromkeys(rollout_of(item).task_name for item in items))
+                scores = [
+                    rollout_result(item).score if item.state == "finished" else RolloutScore(None) for item in items
+                ]
+                end_error = None
+                result = PolicyEvaluation(first.policy_harness(), first.model, RolloutScores.by_task(names, scores))
+            # The end is stored under the lock that the rollouts were read under: a retry that came between the two
+            # would queue rollouts again, and the evaluation would end with the scores from before the retry.
+            activates = self.end(current, evaluation_id, request, result=result, error=end_error)
+        if activates:
+            self.activate(scenario, request)
 
     def end(
         self,
-        scenario: str,
+        current: Scenario,
         evaluation_id: str,
         request: ArtifactEvaluationRequest,
         *,
         result: PolicyEvaluation | None,
         error: str | None,
-    ) -> None:
-        """Store the end of an evaluation: its ``result``, or its ``error`` when ``result`` is None. A finished one
-        activates its artifact when the scenario's activation rule says so (``activates_evaluated``)."""
+    ) -> bool:
+        """Store the end of an evaluation of ``current``: its ``result``, or its ``error`` when ``result`` is None.
+        Return whether the caller must activate the artifact (``activate``): a finished evaluation activates it
+        when the scenario's activation rule says so (``activates_evaluated``).
+
+        The caller holds the lock of ``current`` since it read the rollouts that gave ``result`` or ``error``, so
+        the end belongs to those rollouts. It activates after it released the lock: an activation can wait for a
+        commit, which needs the lock."""
         activates = False
         try:
-            with self.dispatcher.locked_scenario(scenario) as current:
-                evaluations = current.store.evaluations
-                current_state = evaluations.read(evaluation_id)
-                if current_state is not None and current_state.state == "queued":
-                    evaluations.begin(evaluation_id)
-                if result is not None:
-                    finished = evaluations.finish(evaluation_id, result=result, finished_at=time.time())
-                    self.keep_progress(scenario, evaluations, finished)
-                    # A score with a harness from an item says nothing of the harness that the deployment serves.
-                    if harness_item(request.harness) is None:
-                        rule = current.activation_rule
-                        # Plugin subclasses keep the same evaluation and its rollout mean.
-                        if type(rule) is EvaluatedActivation:
-                            activates = rule.meets_threshold(finished.mean_score)
-                        else:
-                            activates = rule.activates_evaluated(request.artifact_id, result)
-                else:
-                    failed = evaluations.fail(
-                        evaluation_id, error=error or "the evaluation failed", finished_at=time.time()
-                    )
-                    self.keep_progress(scenario, evaluations, failed)
+            evaluations = current.store.evaluations
+            current_state = evaluations.read(evaluation_id)
+            if current_state is not None and current_state.state == "queued":
+                evaluations.begin(evaluation_id)
+            if result is not None:
+                finished = evaluations.finish(evaluation_id, result=result, finished_at=time.time())
+                self.keep_progress(current.name, evaluations, finished)
+                # A score with a harness from an item says nothing of the harness that the deployment serves.
+                if harness_item(request.harness) is None:
+                    rule = current.activation_rule
+                    # Plugin subclasses keep the same evaluation and its rollout mean.
+                    if type(rule) is EvaluatedActivation:
+                        activates = rule.meets_threshold(finished.mean_score)
+                    else:
+                        activates = rule.activates_evaluated(request.artifact_id, result)
+            else:
+                failed = evaluations.fail(
+                    evaluation_id, error=error or "the evaluation failed", finished_at=time.time()
+                )
+                self.keep_progress(current.name, evaluations, failed)
         except InternalError:
             raise
         except (ReefError, ValueError) as exc:
-            # The scenario was deleted, or the evaluation ended already: nothing is left to record it in.
+            # The evaluation ended already: nothing is left to record it in.
             logger.warning("could not store the end of evaluation %s: %s", evaluation_id, exc)
-            return
-        if activates:
-            self.activate(scenario, request)
+            return False
+        return activates
 
-    def activate(self, scenario: str, request: ArtifactEvaluationRequest) -> None:
-        """Activate the evaluated artifact, waiting while a training result waits for its commit."""
-        for attempt in range(ACTIVATION_ATTEMPTS):
-            try:
-                self.dispatcher.serving.activate(scenario, request.artifact_id, request.component)
+    def activate(self, scenario: str, request: ArtifactEvaluationRequest, *, tries: int = 0, order: int = 0) -> None:
+        """Activate the evaluated artifact. While a training result waits for its commit, the activation is refused:
+        ``read_results`` then tries again after ``ACTIVATION_RETRY_SECONDS`` times the tries made, up to
+        ``ACTIVATION_ATTEMPTS`` tries in all. The caller does not wait for those tries, so the thread that ends
+        evaluations goes on with the other evaluations meanwhile. ``tries`` is the number of tries made before,
+        and ``order`` the order of this request among the activation requests of its scenario and component
+        (0 makes a new order). A request that a later request of the same component superseded — the later one
+        activated first — does not activate: its artifact is the older candidate."""
+        component_key = (scenario, request.component)
+        with self.due_settles_lock:
+            if not order:
+                self.activation_count += 1
+                order = self.activation_count
+            if order < self.activated_orders.get(component_key, 0):
+                # A later request of this component activated first: this older one must not replace it.
+                self.due_activations.pop((scenario, request.component, request.artifact_id), None)
                 return
-            except CommitPendingError:
-                time.sleep(ACTIVATION_RETRY_SECONDS * (attempt + 1))
-            except InternalError:
-                raise
-            except (ReefError, ValueError) as exc:
-                logger.warning("could not activate artifact %s of %s: %s", request.artifact_id, scenario, exc)
-                return
-        logger.warning(
-            "artifact %s of %s passed its evaluation but stayed inactive: training kept committing",
-            request.artifact_id,
-            scenario,
-        )
+        try:
+            self.dispatcher.serving.activate(scenario, request.artifact_id, request.component)
+        except CommitPendingError:
+            tries += 1
+            if tries < ACTIVATION_ATTEMPTS:
+                due_at = time.time() + ACTIVATION_RETRY_SECONDS * tries
+                with self.due_settles_lock:
+                    if order >= self.activated_orders.get(component_key, 0):
+                        self.due_activations[(scenario, request.component, request.artifact_id)] = (
+                            request,
+                            tries,
+                            due_at,
+                            order,
+                        )
+            else:
+                logger.warning(
+                    "artifact %s of %s passed its evaluation but stayed inactive: training kept committing",
+                    request.artifact_id,
+                    scenario,
+                )
+        except InternalError:
+            raise
+        except (ReefError, ValueError) as exc:
+            logger.warning("could not activate artifact %s of %s: %s", request.artifact_id, scenario, exc)
+        else:
+            with self.due_settles_lock:
+                self.activated_orders[component_key] = max(order, self.activated_orders.get(component_key, 0))
+                # This activation is the later one for every waiting request of the component that it
+                # supersedes, and it ends the waiting of its own artifact.
+                superseded = [
+                    key
+                    for key, waiting in self.due_activations.items()
+                    if key[0] == scenario and key[1] == request.component and waiting[3] <= order
+                ]
+                for key in superseded:
+                    self.due_activations.pop(key)
 
     def fail_stopped(self) -> None:
         """Fail each queued or running evaluation whose rollouts are not in the queue, with ``STOPPED_ERROR``.

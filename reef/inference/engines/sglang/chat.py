@@ -16,6 +16,7 @@ from reef.inference.chat import (
     CapturedGeneration,
     ChatCall,
     ChatStreamRelay,
+    EngineAnswerError,
     NativeGenerateClient,
     StreamedToolCall,
     StreamingToolParser,
@@ -118,19 +119,22 @@ class SGLangGenerateClient(NativeGenerateClient):
         return native_payload
 
     def parse(self, response: Mapping[str, Any]) -> CapturedGeneration:
-        normalized = normalize_native_response(dict(response))
-        meta = normalized["meta_info"]
-        text = normalized.get("text")
-        if not isinstance(text, str):
-            raise ValueError("SGLang response is missing generated text")
-        output_ids, rollout_log_probs = output_tensors(meta)
-        return CapturedGeneration(
-            output_ids=output_ids,
-            rollout_log_probs=rollout_log_probs,
-            finish_reason=normalize_finish_reason(meta.get("finish_reason")),
-            text=text,
-            public_meta={key: value for key, value in meta.items() if key not in PRIVATE_META_KEYS},
-        )
+        try:
+            normalized = normalize_native_response(dict(response))
+            meta = normalized["meta_info"]
+            text = normalized.get("text")
+            if not isinstance(text, str):
+                raise ValueError("SGLang response is missing generated text")
+            output_ids, rollout_log_probs = output_tensors(meta)
+            return CapturedGeneration(
+                output_ids=output_ids,
+                rollout_log_probs=rollout_log_probs,
+                finish_reason=normalize_finish_reason(meta.get("finish_reason")),
+                text=text,
+                public_meta={key: value for key, value in meta.items() if key not in PRIVATE_META_KEYS},
+            )
+        except ValueError as error:
+            raise EngineAnswerError(str(error)) from error
 
     def tool_parser(self, tools: list[dict[str, Any]], parser_name: str, tokenizer: Any) -> Any:
         """Load the parser shipped with the selected SGLang runtime."""

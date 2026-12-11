@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.serving import serve_payload
+from tests.support.tokenizers import FakeTokenizer
 
 from reef.api.inference.service import (
     ARTIFACT_HEADER,
@@ -21,12 +23,14 @@ from reef.api.inference.service import (
 from reef.core.records_types import RequestType
 from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
 from reef.core.snapshot import SnapshotRef
+from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import (
     EngineClients,
     EngineReplica,
     EngineReplicaLoad,
     EngineReplicas,
+    FixedEngineClients,
     InferenceHandler,
     StartupStep,
     StartupSteps,
@@ -108,6 +112,34 @@ def test_a_request_goes_to_the_served_artifact_and_its_record_joins_the_record_s
     assert item.artifact_id == "artifact-1"
     assert item.payload["metadata"]["tags"] == {"session": "s1"}
     assert item.payload["response"]["model"] == "math-v1"
+
+
+@pytest.mark.unit
+def test_a_request_reads_the_served_models_table_off_the_event_loop(tmp_path: Path) -> None:
+    async def run() -> set[int]:
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        storage.open("math").append_commit(expected_commit_number=0, commit=commit("artifact-1"))
+        coordination = memory_coordination()
+        table = coordination.served_models
+        number = coordination.control_lease.acquire("control-1").number
+        read_sequence, readers = table.changed_sequence, set()
+
+        def changed_sequence() -> int:
+            readers.add(threading.get_ident())
+            return read_sequence()
+
+        table.changed_sequence = changed_sequence
+        async with TestServer(engine_app()) as engine:
+            served = ServedArtifact("artifact-1", str(engine.make_url("/")), "math-v1")
+            table.write(ScenarioModel("math", ACTIVE), served, control_lease_number=number)
+            async with TestClient(TestServer(build_inference_app(table, storage, Engines(), tokens=TOKEN))) as client:
+                body = {"model": "any", "messages": [{"role": "user"}]}
+                assert (await client.post("/v1/chat/completions", headers=HEADERS, json=body)).status == 200
+        assert readers
+        return readers & {threading.get_ident()}
+
+    # A read on the loop's thread holds every stream of the replica for one round trip to the table.
+    assert asyncio.run(run()) == set()
 
 
 @pytest.mark.unit
@@ -925,3 +957,43 @@ def test_a_deployment_replica_waits_the_runtimes_timeout_and_its_proxies_send_th
     finally:
         coordination.close()
         storage.close()
+
+
+@pytest.mark.unit
+def test_the_service_answers_502_for_an_engine_answer_without_the_sample_and_400_for_a_bad_request(tmp_path) -> None:
+    """Through the inference service, the engine's unusable answer is 502 and the caller's bad request is 400."""
+
+    async def run() -> None:
+        async def generate(request):
+            return web.json_response({"text": "The answer is 5."})
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"), model_path="model", tokenizer=FakeTokenizer()
+            )
+            storage = SQLiteScenarioStorage(tmp_path / "records")
+            coordination = memory_coordination()
+            lease = coordination.control_lease.acquire("control")
+            coordination.served_models.write(
+                ScenarioModel("math", ACTIVE),
+                ServedArtifact("artifact", str(server.make_url("/")), "served-model"),
+                control_lease_number=lease.number,
+            )
+            replica = build_inference_app(
+                coordination.served_models, storage, FixedEngineClients(backend), tokens=None
+            )
+            async with TestClient(TestServer(replica)) as client:
+                headers = {"x-reef-scenario": "math"}
+                body = {"model": "served-model", "messages": [{"role": "user", "content": "what is 2+3?"}]}
+                assert (await client.post("/v1/chat/completions", json=body, headers=headers)).status == 502
+                assert (
+                    await client.post("/v1/chat/completions", json={**body, "n": 2}, headers=headers)
+                ).status == 400
+        finally:
+            await server.close()
+
+    asyncio.run(run())

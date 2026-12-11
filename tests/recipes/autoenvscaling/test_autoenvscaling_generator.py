@@ -865,13 +865,13 @@ def test_a_round_of_the_generated_task_recipe_runs_autoenvscaling_end_to_end(tmp
     service = StandInGenerator(tmp_path / "tasks", rewards={"plain": 0.5})
     generator = autoenvscaling(tmp_path, StandInDesigner(), service, count=2)
     session, samples = open_sample_store(tmp_path / "records", "autoenvscaling")
-    context = PipelineContext("autoenvscaling", task_storage=session.tasks, samples=samples.for_trainer(""))
+    context = PipelineContext("autoenvscaling", task_reads=session.tasks, sample_listing=samples.for_trainer("").store)
     generation = GeneratedTaskSamples(
         context,
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    ).generation_runner(context.scenario, context.task_storage.open(TASK_STORE_NAME))
+    ).generation_runner(context.scenario, session.tasks.open(TASK_STORE_NAME))
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
         # The end of the task job saves each task's training rewards, from the training component's rollout.
@@ -891,13 +891,13 @@ def test_an_outage_that_makes_no_task_leaves_the_round_incomplete_so_a_restart_g
     stand_in = StandInDesigner(unreachable=("session-1", "session-2"))
     generator = autoenvscaling(tmp_path, stand_in, service, count=2)
     session, samples = open_sample_store(tmp_path / "records", "autoenvscaling")
-    context = PipelineContext("autoenvscaling", task_storage=session.tasks, samples=samples.for_trainer(""))
+    context = PipelineContext("autoenvscaling", task_reads=session.tasks, sample_listing=samples.for_trainer("").store)
     generation = GeneratedTaskSamples(
         context,
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION, generation_attempts=2),
         task_generator=generator,
         generator_client=service,
-    ).generation_runner(context.scenario, context.task_storage.open(TASK_STORE_NAME))
+    ).generation_runner(context.scenario, session.tasks.open(TASK_STORE_NAME))
     outcome = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     assert not outcome.is_complete and "the sandbox did not start" in outcome.error
     assert [call["source"] for call in stand_in.calls] == ["session-1", "session-2"], "one session for each attempt"
@@ -919,13 +919,13 @@ def test_a_task_whose_calibration_rollouts_cannot_run_leaves_the_generation_comp
     )
     generator = autoenvscaling(tmp_path, StandInDesigner(), service, count=2, calibration=check)
     session, samples = open_sample_store(tmp_path / "records", "autoenvscaling")
-    context = PipelineContext("autoenvscaling", task_storage=session.tasks, samples=samples.for_trainer(""))
+    context = PipelineContext("autoenvscaling", task_reads=session.tasks, sample_listing=samples.for_trainer("").store)
     generation = GeneratedTaskSamples(
         context,
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    ).generation_runner(context.scenario, context.task_storage.open(TASK_STORE_NAME))
+    ).generation_runner(context.scenario, session.tasks.open(TASK_STORE_NAME))
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
         generation.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.5, 0.5)))
