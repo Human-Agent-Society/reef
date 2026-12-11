@@ -68,7 +68,7 @@ from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import LocalTaskFileStore, TaskFileStore
-from reef.storage.scenario.data_service import DataServiceReads
+from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads, StaticDataServiceCredentials
 from reef.storage.scenario.observer import ObservedScenarioStorage
 from reef.storage.scenario.records import RecordRetention
 from reef.storage.scenario.store import ScenarioStorage
@@ -484,6 +484,15 @@ def open_service_coordination(settings: ServiceSettings) -> Coordination:
     )
 
 
+def data_credentials(settings: ServiceSettings, environ: Mapping[str, str]) -> DataServiceCredentials:
+    """The source of the bearer tokens of the data service reads: the plugin that ``data.credentials`` names, else
+    the deployment's first service token (``StaticDataServiceCredentials``)."""
+    if settings.data_credentials is None:
+        return StaticDataServiceCredentials(settings.tokens[0] if settings.tokens else None)
+    reference = DataServiceCredentials.reference(settings.data_credentials, setting="data.credentials")
+    return DataServiceCredentials.referenced_class(reference).from_config(reference.config, environ=environ)
+
+
 def build_task_files(settings: ServiceSettings) -> TaskFileStore:
     """The task file store that ``storage.task_file_backend`` names, in ``storage.task_file_dir``."""
     task_file_directory = Path(settings.task_file_dir)
@@ -586,8 +595,9 @@ def build_dispatcher(
         live = replace(live, served_endpoint=ServedEndpoint(url=served_url, token=evaluation_token))
     if settings.data_url is not None:
         # Recipe code reads the scenarios' stores through the data service, not in this process.
-        token = settings.tokens[0] if settings.tokens else None
-        live = replace(live, data_service=DataServiceReads(url=settings.data_url, token=token))
+        live = replace(
+            live, data_service=DataServiceReads(url=settings.data_url, credentials=data_credentials(settings, env))
+        )
     experiment_tracker = None
     scenario_storage: ScenarioStorage | None = None
     data_store: DataStore | None = None

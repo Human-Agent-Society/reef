@@ -28,6 +28,7 @@ from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeployme
 from reef.storage.data.segments import SegmentStore
 from reef.storage.data.store import JOB_DIRECTORY_TTL_SECONDS, DataStore
 from reef.storage.data.tasks import TaskFileStore
+from reef.storage.scenario.data_service import DataServiceCredentials
 from reef.storage.scenario.records import RecordRetention
 from reef.storage.scenario.store import ScenarioStorage
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
@@ -576,6 +577,15 @@ class ServiceSettings:
             "in the control process. The reads send the first token of reef.tokens."
         ),
     )
+    #: Unset, or a ``DataServiceCredentials`` plugin: ``package.module:ClassName`` or module and config.
+    data_credentials: str | Mapping[str, Any] | None = config_option(
+        None,
+        public_path=("data", "credentials"),
+        help=(
+            "Where the reads of data.url take their bearer token: a DataServiceCredentials plugin reference, which "
+            "gives a credential for each read's scenario. Unset sends the first token of reef.tokens."
+        ),
+    )
     task_import_manifest: str | None = config_option(
         None,
         public_path=("task_import", "manifest"),
@@ -825,6 +835,10 @@ class ServiceSettings:
             if isinstance(self.task_file_backend, str) and ":" not in self.task_file_backend:
                 raise ValueError("storage.task_file_backend must be local or 'package.module:ClassName'")
             TaskFileStore.reference(self.task_file_backend, setting="storage.task_file_backend")
+        if self.data_credentials is not None:
+            if isinstance(self.data_credentials, str) and ":" not in self.data_credentials:
+                raise ValueError("data.credentials must be 'package.module:ClassName' or a module with its config")
+            DataServiceCredentials.reference(self.data_credentials, setting="data.credentials")
         if self.data_url is not None and (not isinstance(self.data_url, str) or not self.data_url.strip()):
             raise ValueError("data.url must be a non-empty URL")
         archive_bytes = self.max_task_archive_bytes
