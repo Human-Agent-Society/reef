@@ -27,10 +27,9 @@ The messages of the queue are in ``reef.evaluation.service.messages``, the harne
 ``reef.evaluation.service.calls``.
 
 A worker that has a sandbox handoff (``reef.execution.sandbox.handoff``) runs a rollout attempt again from the start
-when the sandbox service asks to move the attempt's sandboxes. It keeps their record under the attempt's lease
-(``SANDBOX_STOP_RECORD_METADATA``), stops the trial, stops the sandboxes until the service shows them gone, and hands the
-attempt back: the attempt does not use a retry. A trial that ended first keeps its result. The next
-attempt that finds a record stops those sandboxes before it runs a trial.
+when the sandbox service asks to move its sandboxes. It keeps their record under the attempt's lease, stops the trial
+and the sandboxes, and hands the attempt back without using a retry. A trial that ended first keeps its result. The
+next attempt that finds a record stops those sandboxes before it runs a trial.
 """
 
 from __future__ import annotations
@@ -46,7 +45,7 @@ import uuid
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NoReturn, TypeVar
+from typing import TypeVar
 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ReefError
@@ -117,12 +116,10 @@ TEMPLATE_FIRST_RETRY_S = 1.0
 TEMPLATE_MAX_RETRY_S = 30.0
 #: The seconds between two checks of a running trial's lease.
 LEASE_CHECK_S = 1.0
-#: The metadata of a rollout item that counts the attempts that the evaluation worker handed back because the sandbox
-#: service asked to move their sandboxes (``SandboxHandoff``). Each later attempt gives the count to the handoff.
+#: The metadata key of the number of attempts that the worker handed back at the sandbox service's request
+#: (``sandbox_requeue_metadata``). Each later attempt gives it to the handoff.
 SANDBOX_REQUEUE_COUNT_METADATA = "sandbox_requeue_count"
-#: The metadata of a rollout item whose attempt moves: the record of the attempt's sandboxes
-#: (``AttemptSandboxes.record``), which the worker keeps under the attempt's lease before it stops the trial
-#: (``MovableAttempt``). An attempt that finds it stops those sandboxes first, and runs no trial.
+#: The provider's stop record for the attempt, saved under the rollout lease.
 SANDBOX_STOP_RECORD_METADATA = "sandbox_stop_record"
 #: The first and the longest pause between two tries to show the sandboxes of a moved attempt gone, in seconds.
 HANDOFF_STOP_FIRST_PAUSE_S = 2.0
@@ -177,38 +174,45 @@ EVALUATIONS_CONTRACT = QueueContract(
 )
 
 
-class AttemptMovedError(ReefError):
-    """The sandbox service asked to move the sandboxes of a rollout attempt, the worker stopped the trial, and the
-    service showed the sandboxes gone: the attempt goes back to the queue and runs again (``move_attempt``)."""
-
-
 @dataclass(frozen=True)
 class MovableAttempt:
     """A rollout attempt whose sandboxes the sandbox service can ask to move, with the claim that runs it.
 
     Values: ``sandboxes`` are the attempt's sandboxes (``SandboxHandoff.attempt``); ``queue`` is the queue of ``item``,
     and ``item`` the work item of the claim that runs the attempt.
-    Purpose: ``EvaluationRolloutWorker.run_item`` makes one for each attempt of a worker that has a sandbox handoff.
-    ``run_while_held`` moves the attempt with it, and keeps the record of its sandboxes in the item first
-    (``keep_record``), so that a worker that crashes while it stops them leaves them to the next attempt.
+    Purpose: ``EvaluationRolloutWorker.run_item`` makes one for each attempt of a worker that has a sandbox handoff,
+    and ``run_while_held`` moves the attempt with it.
     """
 
     sandboxes: AttemptSandboxes
     queue: WorkQueue
     item: WorkItem
 
-    def keep_record(self, record: JsonValue) -> None:
-        """Keep ``record`` in the item (``SANDBOX_STOP_RECORD_METADATA``). Raise ``WorkLeaseLostError``, and write nothing,
-        when the claim no longer holds the item."""
-        self.queue.write_metadata(
-            EVALUATIONS_QUEUE, self.item.id, SANDBOX_STOP_RECORD_METADATA, record, lease=self.item
-        )
+    def save_stop_record(self) -> bool:
+        """Save a complete stop record under this lease. If it cannot be saved, the trial must keep running."""
+        record = self.sandboxes.record()
+        if record is None:
+            return False
+        try:
+            self.queue.write_metadata(
+                EVALUATIONS_QUEUE, self.item.id, SANDBOX_STOP_RECORD_METADATA, record, lease=self.item
+            )
+        except self.queue.unavailable_errors:
+            logger.warning("could not save the sandbox stop record; the trial runs on", exc_info=True)
+            return False
+        return True
 
 
 def sandbox_requeue_count(item: WorkItem) -> int:
     """Return the number of provider-requested requeues, or zero if the count is missing or invalid."""
     count = item.metadata.get(SANDBOX_REQUEUE_COUNT_METADATA, 0)
     return count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else 0
+
+
+def sandbox_requeue_metadata(item: WorkItem) -> dict[str, JsonValue]:
+    """The metadata that the hand-back of ``item`` sets once the sandboxes of its attempt are shown gone: no stop
+    record, and one more requeue (``ItemHandedBackError``)."""
+    return {SANDBOX_STOP_RECORD_METADATA: None, SANDBOX_REQUEUE_COUNT_METADATA: sandbox_requeue_count(item) + 1}
 
 
 def agent_calls_kept(item: WorkItem, kept: Mapping[int, int]) -> bool:
@@ -293,12 +297,9 @@ async def run_while_held(
     had already ended when ``stopped`` alone is seen keeps its result. A process that ends with a trial still running
     leaves the trial's sandbox running, so a stopping worker does not wait for the trial.
 
-    With ``movable``, it also waits for the sandbox service to ask to move the attempt's sandboxes
-    (``AttemptSandboxes.move_requested``). Work that ended first keeps its result. Else, when the attempt can move
-    now (``AttemptSandboxes.record``), it keeps the record under the lease (``MovableAttempt.keep_record``) and moves
-    the attempt (``move_attempt``). Nothing waits between the check of ``work`` and its cancel, so the record holds
-    each sandbox that the cancelled work can leave. When the attempt cannot move now, or the store cannot keep the
-    record, the trial runs on and the wait begins again. A lost lease writes no record."""
+    On a move request, completed work keeps its result. Otherwise save the stop record under the lease and cancel
+    the trial before yielding control. Hand the rollout back only after the provider confirms its sandboxes stopped.
+    If the record cannot be saved, the trial keeps running while the worker waits for another request."""
     run = asyncio.ensure_future(work)
     move = None if movable is None else asyncio.ensure_future(movable.sandboxes.move_requested())
     try:
@@ -310,21 +311,26 @@ async def run_while_held(
             if movable is None or move is None or not move.done() or lease_lost.is_set() or stopped.is_set():
                 continue
             move.result()
-            record = movable.sandboxes.record()
-            if record is None:
-                # A sandbox start is in flight or has an unknown outcome: the attempt stays where it is.
-                move = asyncio.ensure_future(movable.sandboxes.move_requested())
-                continue
             try:
-                movable.keep_record(record)
+                saved = movable.save_stop_record()
             except WorkLeaseLostError:
                 lease_lost.set()
                 continue
-            except movable.queue.unavailable_errors:
-                logger.warning("could not keep the record of the moving sandboxes; the trial runs on", exc_info=True)
+            if not saved:
                 move = asyncio.ensure_future(movable.sandboxes.move_requested())
                 continue
-            await move_attempt(run, movable.sandboxes, lease_lost, stopped)
+            # Harbor stops the trial. A result or an error of the cancelled run is not the rollout's.
+            run.cancel()
+            try:
+                await run
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.warning("the cancelled trial of a moved attempt ended with an error", exc_info=True)
+            await stop_sandboxes(movable.sandboxes, lease_lost, stopped)
+            raise ItemHandedBackError(
+                "the sandbox service moved the sandboxes of the attempt", sandbox_requeue_metadata(movable.item)
+            )
         if run.done() and not run.cancelled() and not lease_lost.is_set():
             # The work ended before the stop could cancel it; the queue still fences the result to the lease holder.
             return run.result()
@@ -337,25 +343,6 @@ async def run_while_held(
     finally:
         if move is not None:
             move.cancel()
-
-
-async def move_attempt(
-    run: asyncio.Future[Result], sandboxes: AttemptSandboxes, lease_lost: threading.Event, stopped: threading.Event
-) -> NoReturn:
-    """Stop the attempt of ``run``, whose sandboxes the sandbox service asked to move, so that the rollout runs again.
-
-    Cancel ``run``: Harbor stops the trial. A result or an error of the cancelled run is not the rollout's. Then stop
-    the attempt's sandboxes until the service shows each one gone (``stop_sandboxes``), and raise
-    ``AttemptMovedError``."""
-    run.cancel()
-    try:
-        await run
-    except asyncio.CancelledError:
-        pass
-    except Exception:
-        logger.warning("the cancelled trial of a moved attempt ended with an error", exc_info=True)
-    await stop_sandboxes(sandboxes, lease_lost, stopped)
-    raise AttemptMovedError("the sandbox service moved the sandboxes of the attempt")
 
 
 async def stop_sandboxes(sandboxes: AttemptSandboxes, lease_lost: threading.Event, stopped: threading.Event) -> None:
@@ -507,28 +494,24 @@ class EvaluationRolloutWorker(QueueWorker):
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
         """Score the rollout of ``item`` (``score``).
 
-        With ``sandbox_handoff``, the attempt can move (``run_while_held``): an attempt whose sandboxes the service
-        moved goes back to the queue, incrementing its requeue count. An attempt that finds a record of moving
-        sandboxes (``SANDBOX_STOP_RECORD_METADATA``) runs no trial: it stops those sandboxes until the service shows them
-        gone (``SandboxHandoff.recover``), and goes back to the queue in the same way. When the worker has no handoff,
-        or its handoff cannot stop them (``HandoffRecordError``), the attempt fails and the rollout is retried; a
-        worker whose handoff can stop them runs it then."""
-        requeues = sandbox_requeue_count(item)
-        handed_back = {SANDBOX_STOP_RECORD_METADATA: None, SANDBOX_REQUEUE_COUNT_METADATA: requeues + 1}
+        With ``sandbox_handoff``, the attempt can move (``run_while_held``). An attempt that finds a stop record
+        (``SANDBOX_STOP_RECORD_METADATA``) runs no trial: it stops those sandboxes until the service shows them gone
+        (``SandboxHandoff.recover``), and is handed back as a moved attempt is (``sandbox_requeue_metadata``). When the
+        worker has no handoff, or its handoff cannot stop them (``HandoffRecordError``), the attempt fails and the
+        rollout is retried; a worker whose handoff can stop them runs it then."""
         record = item.metadata.get(SANDBOX_STOP_RECORD_METADATA)
         if record is not None:
             if self.sandbox_handoff is None:
                 raise HandoffRecordError("an earlier attempt left moving sandboxes, and this worker has no handoff")
             asyncio.run(stop_sandboxes(self.sandbox_handoff.recover(record), lease_lost, self.rollouts_cancelled))
-            raise ItemHandedBackError("the sandboxes of the moved attempt are shown gone", handed_back)
+            raise ItemHandedBackError(
+                "the sandboxes of the moved attempt are shown gone", sandbox_requeue_metadata(item)
+            )
         if self.sandbox_handoff is None:
             return self.score(rollout_of(item), lease_lost, item.attempt_count).to_json()
-        with self.sandbox_handoff.attempt(requeues) as sandboxes:
-            try:
-                movable = MovableAttempt(sandboxes, self.queue, item)
-                return self.score(rollout_of(item), lease_lost, item.attempt_count, movable).to_json()
-            except AttemptMovedError as error:
-                raise ItemHandedBackError(str(error), handed_back) from error
+        with self.sandbox_handoff.attempt(sandbox_requeue_count(item)) as sandboxes:
+            movable = MovableAttempt(sandboxes, self.queue, item)
+            return self.score(rollout_of(item), lease_lost, item.attempt_count, movable).to_json()
 
     def defer(self, item: WorkItem, reason: str) -> None:
         """Park ``item``, a rollout that found no capacity, outside the queue, in one change of the queue.
@@ -612,7 +595,7 @@ class EvaluationRolloutWorker(QueueWorker):
         verifier (``verifier_rewards``), the reason of a failed score (None for a scored rollout), the class of the
         error that ended its trial, and the count of its truncated agent calls. ``attempt`` is the
         1-based attempt of the rollout's work item; the rollout's calls are kept under it (``RolloutCalls``).
-        ``movable`` is the attempt whose sandboxes can move, None for none. Raise ``AttemptMovedError`` when the
+        ``movable`` is the attempt whose sandboxes can move, None for none. Raise ``ItemHandedBackError`` when the
         sandbox service moved them (``run_while_held``).
 
         A rollout that requires prepared templates runs only when its task's template item finished, and its trial
@@ -935,15 +918,14 @@ __all__ = [
     "SANDBOX_REQUEUE_COUNT_METADATA",
     "SANDBOX_STOP_RECORD_METADATA",
     "TASK_TEMPLATE_KIND_CONTRACT",
-    "AttemptMovedError",
     "EvaluationRolloutWorker",
     "MovableAttempt",
     "TaskTemplateWorker",
     "agent_calls_kept",
     "check_finish_timeout",
-    "move_attempt",
     "prepared_task_images",
     "rollout_of",
     "sandbox_requeue_count",
+    "sandbox_requeue_metadata",
     "stop_sandboxes",
 ]

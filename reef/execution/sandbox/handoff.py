@@ -14,55 +14,38 @@ from reef.core.values import JsonValue
 
 
 class HandoffRecordError(InternalError):
-    """A ``SandboxHandoff`` cannot stop the sandboxes of a record: the record is not valid, it is of another sandbox
-    service, or it names another deployment of the service than the one that this process uses. The handoff sent
-    nothing to a service."""
+    """The provider rejected an invalid or foreign stop record before contacting a sandbox service."""
 
 
 class AttemptSandboxes(ABC):
-    """The sandboxes of one attempt of restartable work on one sandbox service.
-
-    Purpose: ``SandboxHandoff.attempt`` gives one for a running attempt, and ``SandboxHandoff.recover`` gives one for
-    the record of an earlier attempt. The owner of the work reads it and stops it.
-    """
+    """The sandboxes a provider tracks for one running or recovered attempt."""
 
     @abstractmethod
     async def move_requested(self) -> None:
-        """Return when the service asks to move the attempt's sandboxes, and else wait. Each call reads the service
-        again before it returns. A read that fails asks for nothing, so this raises nothing."""
+        """Wait for a fresh move request from the provider. Keep waiting if the provider cannot be reached."""
 
     @abstractmethod
     def record(self) -> JsonValue | None:
-        """The record of the attempt's sandboxes when the attempt can move now, and else None.
-
-        The attempt can move when it has one sandbox or more, and none of its sandbox starts is in flight or ended with
-        an unknown outcome. ``recover`` of the same handoff stops the same sandboxes from the record, also in another
-        process. This method does not wait, so the work cannot start a sandbox between it and the owner's cancel."""
+        """Return a snapshot another worker can use to stop these sandboxes. Return None for an empty attempt,
+        an outstanding start, or an unknown start outcome. Take the snapshot without yielding to the running trial."""
 
     @abstractmethod
     async def stop(self) -> bool:
-        """Try once to stop each sandbox of the attempt. Return True when the service showed each one gone. A sandbox
-        that the service showed gone leaves the attempt; a later call tries the others again."""
+        """Try to stop the remaining sandboxes. Return True only when the provider confirms all have stopped."""
 
 
 class SandboxHandoff(ABC):
-    """The handoff of one sandbox service: the sandboxes of each attempt of restartable work, and the stop of the
-    sandboxes of a record.
-
-    Purpose: the deployment gives one to the owner of restartable work, such as ``EvaluationRolloutWorker``. An owner
-    without one moves no attempt. Work that starts no sandbox of the service sees no request to move.
-    """
+    """Optional provider interface for tracking a rollout's sandboxes and recovering them after a worker exits."""
 
     @abstractmethod
     def attempt(self, handoffs: int) -> AbstractContextManager[AttemptSandboxes]:
-        """Open the sandboxes of one attempt for the block. Each sandbox of the service that the block's work starts
-        joins them, also in the asyncio tasks and threads that the block starts. ``handoffs`` is the number of earlier
-        attempts of the same work that moved, from 0: the service can place the sandboxes of a moved work apart."""
+        """Track sandboxes started in this scope, including its tasks and threads. ``handoffs`` counts prior
+        provider-requested requeues for the same work, starting at zero."""
 
     @abstractmethod
     def recover(self, record: JsonValue) -> AttemptSandboxes:
-        """The sandboxes of ``record``, a record that ``AttemptSandboxes.record`` gave. Raise ``HandoffRecordError``
-        before any call to a service when this handoff cannot stop them."""
+        """Restore the sandboxes named by ``record``. Raise ``HandoffRecordError`` before any service call
+        if the record is invalid or belongs to another deployment."""
 
 
 __all__ = ["AttemptSandboxes", "HandoffRecordError", "SandboxHandoff"]

@@ -83,9 +83,9 @@ from reef.evaluation.service.worker import (
     TaskTemplateWorker,
     agent_calls_kept,
     check_finish_timeout,
-    move_attempt,
     rollout_of,
     run_while_held,
+    stop_sandboxes,
 )
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
 from reef.execution.sandbox.task_environment import environment_config
@@ -2931,7 +2931,7 @@ class SandboxLab(TaskLab):
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
         self.started += 1
-        # The trial runs in a task of the worker's own event loop; the sandbox joins the attempt that the worker opened.
+        # The trial runs in a task of the worker's event loop; the sandbox joins the attempt that the worker opened.
         self.service.start()
         try:
             while not self.finish.is_set():
@@ -2947,34 +2947,62 @@ class SandboxLab(TaskLab):
         return ""
 
 
-def queued_rollout(queue: WorkQueue) -> EvaluationRollout:
-    value = rollout()
-    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
-    return value
+class HandoffCase:
+    """One queued rollout on a coordination store whose leases last ``lease_seconds``, the fake sandbox service of the
+    test (``service``), and a ``SandboxLab`` on it whose trials end once ``finish`` is set."""
+
+    def __init__(self, root: Path, *, service: str = "service", lease_seconds: float = 60.0) -> None:
+        self.queue = memory_coordination(lease_seconds=lease_seconds).work_queue
+        self.rollout = rollout()
+        add_rollout(self.queue, self.rollout)
+        self.service = FakeSandboxService(service)
+        self.finish = threading.Event()
+        self.lab = SandboxLab(root / "trials", self.service, self.finish)
+        self.endpoints = OpenEndpoints(root / "tasks")
+
+    def worker(self, worker_id: str = "w", *, handoff: bool = True) -> ServedWorker:
+        """A worker of the rollout; with ``handoff``, it has a handoff of ``service`` of its own, as a process has."""
+        return ServedWorker(
+            self.queue,
+            self.endpoints,
+            worker_id=worker_id,
+            lab=self.lab,
+            sandbox_handoff=FakeHandoff(self.service) if handoff else None,
+        )
+
+    def item(self) -> WorkItem:
+        item = self.queue.read(EVALUATIONS_QUEUE, self.rollout.item_id())
+        assert item is not None
+        return item
+
+    def held(self) -> WorkItem:
+        """The rollout's item, taken as a worker takes it."""
+        held = self.queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+        assert held is not None
+        return held
+
+    def wait_for_sandboxes(self, count: int) -> None:
+        wait_until(lambda: self.service.started == count, message="the rollout started no sandbox")
 
 
 @pytest.mark.unit
 def test_a_worker_without_a_handoff_opens_no_attempt_and_moves_no_sandbox(
     quick_handoffs: None, tmp_path: Path
 ) -> None:
-    queue = memory_coordination().work_queue
-    value = queued_rollout(queue)
-    service, finish = FakeSandboxService(), threading.Event()
-    service.moving.set()
-    lab = SandboxLab(tmp_path / "trials", service, finish)
-    worker = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab)
+    case = HandoffCase(tmp_path)
+    case.service.moving.set()
 
     def end_trial() -> None:
-        wait_until(lambda: service.started == 1, message="the rollout started no sandbox")
+        case.wait_for_sandboxes(1)
         time.sleep(0.1)
-        finish.set()
+        case.finish.set()
 
     threading.Thread(target=end_trial, daemon=True).start()
-    assert worker.run_once()
-    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert case.worker(handoff=False).run_once()
+    item = case.item()
     # The trial runs to its end, and its failure counts: nothing moves, and no record is kept.
-    assert (lab.started, lab.cancelled, service.stops, service.sandboxes) == (1, 0, 0, {"sandbox-1"})
-    assert item is not None and (item.attempt_count, item.stopped_attempt_count) == (1, 0)
+    assert (case.lab.started, case.lab.cancelled, case.service.stops) == (1, 0, 0)
+    assert case.service.sandboxes == {"sandbox-1"} and (item.attempt_count, item.stopped_attempt_count) == (1, 0)
     assert not {SANDBOX_REQUEUE_COUNT_METADATA, SANDBOX_STOP_RECORD_METADATA} & set(item.metadata)
 
 
@@ -2982,110 +3010,87 @@ def test_a_worker_without_a_handoff_opens_no_attempt_and_moves_no_sandbox(
 def test_a_requested_move_hands_the_attempt_back_unused_and_the_next_attempt_gets_the_count(
     quick_handoffs: None, tmp_path: Path
 ) -> None:
-    queue = memory_coordination().work_queue
-    value = queued_rollout(queue)
-    service, finish = FakeSandboxService(), threading.Event()
-    lab = SandboxLab(tmp_path / "trials", service, finish)
-    worker = ServedWorker(
-        queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab, sandbox_handoff=FakeHandoff(service)
-    )
+    case = HandoffCase(tmp_path)
+    worker = case.worker()
     # A sandbox that no attempt started, such as an interactive session, stays.
-    interactive = service.start()
+    interactive = case.service.start()
 
     def request_move() -> None:
-        wait_until(lambda: service.started == 2, message="the rollout started no sandbox")
-        service.moving.set()
+        case.wait_for_sandboxes(2)
+        case.service.moving.set()
 
     threading.Thread(target=request_move, daemon=True).start()
     assert worker.run_once()
-    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert item is not None and item.state == "queued" and queue.has_attempts_left(item)
-    assert (
-        item.attempt_count,
-        item.stopped_attempt_count,
-        item.metadata[SANDBOX_REQUEUE_COUNT_METADATA],
-    ) == (1, 1, 1)
+    item = case.item()
+    assert item.state == "queued" and case.queue.has_attempts_left(item)
+    assert (item.attempt_count, item.stopped_attempt_count, item.metadata[SANDBOX_REQUEUE_COUNT_METADATA]) == (1, 1, 1)
     assert item.metadata.get(SANDBOX_STOP_RECORD_METADATA) is None
-    assert (lab.cancelled, service.sandboxes) == (1, {interactive})
+    assert (case.lab.cancelled, case.service.sandboxes) == (1, {interactive})
 
     # The next attempt gets the count. It then ends with no model call, which counts.
-    service.moving.clear()
-    finish.set()
+    case.service.moving.clear()
+    case.finish.set()
     assert worker.run_once()
-    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert service.handoffs == [0, 1]
-    assert item is not None and (item.attempt_count, item.stopped_attempt_count) == (2, 1)
+    item = case.item()
+    assert case.service.handoffs == [0, 1] and (item.attempt_count, item.stopped_attempt_count) == (2, 1)
 
 
 @pytest.mark.unit
 def test_the_next_owner_stops_the_recorded_sandboxes_before_it_runs_a_trial(
     quick_handoffs: None, tmp_path: Path
 ) -> None:
-    queue = memory_coordination().work_queue
-    value = queued_rollout(queue)
-    service, finish = FakeSandboxService(), threading.Event()
-    service.stop_answers = [False]
-    lab = SandboxLab(tmp_path / "trials", service, finish)
-    endpoints = OpenEndpoints(tmp_path / "tasks")
+    case = HandoffCase(tmp_path)
+    case.service.stop_answers = [False]
     # The workers share only the queue and the sandbox service, as two processes do.
-    first, second = (
-        ServedWorker(queue, endpoints, worker_id=name, lab=lab, sandbox_handoff=FakeHandoff(service))
-        for name in ("first", "second")
-    )
+    first, second = case.worker("first"), case.worker("second")
 
     def stop_first_worker() -> None:
-        wait_until(lambda: service.started == 1, message="the rollout started no sandbox")
-        service.moving.set()
-        wait_until(lambda: service.stops > 0, message="the worker did not try to stop the sandbox")
+        case.wait_for_sandboxes(1)
+        case.service.moving.set()
+        wait_until(lambda: case.service.stops > 0, message="the worker did not try to stop the sandbox")
         first.rollouts_cancelled.set()
 
     threading.Thread(target=stop_first_worker, daemon=True).start()
     assert first.run_once()
-    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    item = case.item()
     # The stop stayed unknown when the worker stopped: the record stays, and the attempt does not count.
-    assert item is not None and item.state == "queued" and item.stopped_attempt_count == 1
+    assert item.state == "queued" and item.stopped_attempt_count == 1
     assert item.metadata[SANDBOX_STOP_RECORD_METADATA] == {"service": "service", "sandboxes": ["sandbox-1"]}
     assert SANDBOX_REQUEUE_COUNT_METADATA not in item.metadata
 
-    service.moving.clear()
-    with service.lock:
-        service.stop_answers = [False, True]
+    case.service.moving.clear()
+    with case.service.lock:
+        case.service.stop_answers = [False, True]
     assert second.run_once()
-    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert item is not None and item.state == "queued" and item.metadata.get(SANDBOX_STOP_RECORD_METADATA) is None
-    assert (item.metadata[SANDBOX_REQUEUE_COUNT_METADATA], lab.started, service.sandboxes) == (1, 1, set())
-    finish.set()
+    item = case.item()
+    assert item.state == "queued" and item.metadata.get(SANDBOX_STOP_RECORD_METADATA) is None
+    assert (item.metadata[SANDBOX_REQUEUE_COUNT_METADATA], case.lab.started, case.service.sandboxes) == (1, 1, set())
+    case.finish.set()
     assert second.run_once()
-    assert (lab.started, service.handoffs) == (2, [0, 1])
+    assert (case.lab.started, case.service.handoffs) == (2, [0, 1])
 
 
 @pytest.mark.unit
 def test_a_rollout_cancelled_while_its_stop_is_unknown_is_not_handed_back(
     quick_handoffs: None, tmp_path: Path
 ) -> None:
-    service = FakeSandboxService()
+    case = HandoffCase(tmp_path, lease_seconds=0.3)
     # No stop shows the sandbox gone.
-    service.stop_answers = [False]
-    queue = memory_coordination(lease_seconds=0.3).work_queue
-    value = queued_rollout(queue)
-    lab = SandboxLab(tmp_path, service, threading.Event())
-    worker = ServedWorker(
-        queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab, sandbox_handoff=FakeHandoff(service)
-    )
+    case.service.stop_answers = [False]
 
     def move_then_cancel() -> None:
-        wait_until(lambda: service.started == 1, message="the rollout started no sandbox")
-        service.moving.set()
-        wait_until(lambda: service.stops >= 2, message="the worker did not try to stop the sandbox")
-        queue.cancel(EVALUATIONS_QUEUE, value.item_id(), "the evaluation was cancelled")
+        case.wait_for_sandboxes(1)
+        case.service.moving.set()
+        wait_until(lambda: case.service.stops >= 2, message="the worker did not try to stop the sandbox")
+        case.queue.cancel(EVALUATIONS_QUEUE, case.rollout.item_id(), "the evaluation was cancelled")
 
     threading.Thread(target=move_then_cancel, daemon=True).start()
-    assert worker.run_once()
-    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert item is not None and (item.state, item.error) == ("failed", "the evaluation was cancelled")
+    assert case.worker().run_once()
+    item = case.item()
+    assert (item.state, item.error) == ("failed", "the evaluation was cancelled")
     assert SANDBOX_REQUEUE_COUNT_METADATA not in item.metadata and item.stopped_attempt_count == 0
     # The sandbox can still run, so its record stays for a retry of the rollout.
-    assert "sandbox-1" in service.sandboxes
+    assert "sandbox-1" in case.service.sandboxes
     assert item.metadata[SANDBOX_STOP_RECORD_METADATA] == {"service": "service", "sandboxes": ["sandbox-1"]}
 
 
@@ -3094,22 +3099,17 @@ def test_a_rollout_cancelled_while_its_stop_is_unknown_is_not_handed_back(
 def test_a_record_that_the_worker_cannot_stop_fails_the_attempt_and_runs_no_trial(
     tmp_path: Path, has_handoff: bool
 ) -> None:
-    queue = memory_coordination().work_queue
-    value = queued_rollout(queue)
-    record: JsonValue = {"service": "service", "sandboxes": ["sandbox-1"]}
-    queue.write_metadata(EVALUATIONS_QUEUE, value.item_id(), SANDBOX_STOP_RECORD_METADATA, record)
     # The worker has no handoff, or the handoff of another sandbox service.
-    service = FakeSandboxService("other")
-    lab = SandboxLab(tmp_path, service, threading.Event())
-    handoff = FakeHandoff(service) if has_handoff else None
-    worker = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab, sandbox_handoff=handoff)
-    assert worker.run_once()
-    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    case = HandoffCase(tmp_path, service="other")
+    record: JsonValue = {"service": "service", "sandboxes": ["sandbox-1"]}
+    case.queue.write_metadata(EVALUATIONS_QUEUE, case.rollout.item_id(), SANDBOX_STOP_RECORD_METADATA, record)
+    assert case.worker(handoff=has_handoff).run_once()
+    item = case.item()
     # The attempt counts and the rollout is retried, as on another worker whose handoff can stop the sandboxes. It does
     # not wait for capacity again and again, and no trial runs while the sandboxes can still run.
-    assert item is not None and (item.state, item.attempt_count, item.deferred_attempt_count) == ("queued", 1, 0)
+    assert (item.state, item.attempt_count, item.deferred_attempt_count) == ("queued", 1, 0)
     assert item.error is not None and item.error.startswith("HandoffRecordError")
-    assert (item.metadata[SANDBOX_STOP_RECORD_METADATA], lab.started, service.stops) == (record, 0, 0)
+    assert (item.metadata[SANDBOX_STOP_RECORD_METADATA], case.lab.started, case.service.stops) == (record, 0, 0)
 
 
 class TrialEndingSandboxes(FakeSandboxes):
@@ -3125,13 +3125,10 @@ class TrialEndingSandboxes(FakeSandboxes):
 
 @pytest.mark.unit
 def test_a_trial_that_ends_first_keeps_its_result_and_an_attempt_that_cannot_move_runs_on(
-    quick_handoffs: None,
+    quick_handoffs: None, tmp_path: Path
 ) -> None:
-    queue = memory_coordination().work_queue
-    value = queued_rollout(queue)
-    held = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
-    assert held is not None
-    service = FakeSandboxService()
+    case = HandoffCase(tmp_path)
+    queue, held, service = case.queue, case.held(), case.service
     service.moving.set()
 
     async def runs() -> list[str]:
@@ -3154,8 +3151,7 @@ def test_a_trial_that_ends_first_keeps_its_result_and_an_attempt_that_cannot_mov
         return [first, second]
 
     assert asyncio.run(runs()) == ["scored", "scored again"]
-    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert item is not None and SANDBOX_STOP_RECORD_METADATA not in item.metadata and service.stops == 0
+    assert SANDBOX_STOP_RECORD_METADATA not in case.item().metadata and service.stops == 0
 
 
 @pytest.mark.unit
@@ -3164,42 +3160,37 @@ def test_a_trial_that_ends_first_keeps_its_result_and_an_attempt_that_cannot_mov
     # A stale owner leaves the sandboxes to the lease holder; a stopping worker tries once and claims nothing.
     [("lease_lost", WorkLeaseLostError, 0), ("stopped", WorkerStoppedError, 1)],
 )
-def test_a_move_whose_stop_is_unknown_ends_with_the_lease_or_the_worker(
+def test_a_stop_whose_outcome_stays_unknown_ends_with_the_lease_or_the_worker(
     event: str, error: type[Exception], stops: int
 ) -> None:
     service = FakeSandboxService()
     service.stop_answers = [False]
     events = {"lease_lost": threading.Event(), "stopped": threading.Event()}
     events[event].set()
-
-    async def move() -> None:
-        run = asyncio.ensure_future(asyncio.sleep(3600))
-        await move_attempt(run, FakeSandboxes(service, {"sandbox-1"}), events["lease_lost"], events["stopped"])
-
     with pytest.raises(error):
-        asyncio.run(move())
+        asyncio.run(stop_sandboxes(FakeSandboxes(service, {"sandbox-1"}), events["lease_lost"], events["stopped"]))
     assert service.stops == stops
 
 
 @pytest.mark.unit
-def test_the_handoff_record_is_a_contract_key_that_only_the_lease_holder_writes() -> None:
+def test_the_handoff_record_is_a_contract_key_that_only_the_lease_holder_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     assert {SANDBOX_REQUEUE_COUNT_METADATA, SANDBOX_STOP_RECORD_METADATA} <= set(EVALUATIONS_CONTRACT.metadata)
-    queue = memory_coordination().work_queue
-    value = queued_rollout(queue)
-    held = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
-    assert held is not None
-    sandboxes = FakeSandboxes(FakeSandboxService(), {"sandbox-b", "sandbox-a"})
-    MovableAttempt(sandboxes, queue, held).keep_record(sandboxes.record())
-    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert item is not None
-    assert item.metadata[SANDBOX_STOP_RECORD_METADATA] == {
-        "service": "service",
-        "sandboxes": ["sandbox-a", "sandbox-b"],
-    }
+    case = HandoffCase(tmp_path)
+    sandboxes = FakeSandboxes(case.service, {"sandbox-b", "sandbox-a"})
+    attempt = MovableAttempt(sandboxes, case.queue, case.held())
+    with monkeypatch.context() as storage:
+        storage.setattr(case.queue, "write_metadata", Mock(side_effect=OSError("store unavailable")))
+        assert not attempt.save_stop_record()
+    assert SANDBOX_STOP_RECORD_METADATA not in case.item().metadata
+    assert attempt.save_stop_record()
+    kept = {"service": "service", "sandboxes": ["sandbox-a", "sandbox-b"]}
+    assert case.item().metadata[SANDBOX_STOP_RECORD_METADATA] == kept
 
     # A cancel ends the lease: the stale claim writes nothing.
-    queue.cancel(EVALUATIONS_QUEUE, value.item_id(), "the evaluation was cancelled")
+    case.queue.cancel(EVALUATIONS_QUEUE, case.rollout.item_id(), "the evaluation was cancelled")
+    sandboxes.sandbox_ids = {"sandbox-c"}
     with pytest.raises(WorkLeaseLostError):
-        MovableAttempt(sandboxes, queue, held).keep_record({"service": "service", "sandboxes": ["sandbox-c"]})
-    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert item is not None and item.metadata[SANDBOX_STOP_RECORD_METADATA]["sandboxes"] == ["sandbox-a", "sandbox-b"]
+        attempt.save_stop_record()
+    assert case.item().metadata[SANDBOX_STOP_RECORD_METADATA] == kept
