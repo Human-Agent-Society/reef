@@ -67,6 +67,16 @@ class CapturedGeneration:
             raise ValueError(f"captured finish reason must be stop, length or abort, got {self.finish_reason!r}")
 
 
+class EngineAnswerError(ValueError):
+    """The engine's answer is not usable: it lacks the sample or another field that the handler reads from it.
+
+    Values: the message names the field that the answer lacks or that has the wrong form.
+    Purpose: a ``NativeGenerateClient.parse`` raises it for data that the engine supplied; the handler turns
+    it into an ``UpstreamStatusError`` of 502. A ``ValueError`` from other code is a defect in that code, not
+    an answer of the engine, and keeps its own meaning.
+    """
+
+
 def engine_request_id(meta: Mapping[str, Any]) -> str | None:
     """The engine's ID of a request in its public metadata ``meta`` (``CapturedGeneration.public_meta``): SGLang's
     ``id`` or vLLM's ``request_id``, as a string; None when ``meta`` names neither."""
@@ -99,7 +109,10 @@ class NativeGenerateClient(ABC):
 
     @abstractmethod
     def parse(self, response: Mapping[str, Any]) -> CapturedGeneration:
-        """Validate one buffered native response and read the exact sample out of it."""
+        """Validate one buffered native response and read the exact sample out of it.
+
+        Raise ``EngineAnswerError`` when the answer lacks the sample or another field that the handler
+        reads from it. Raise no other ``ValueError`` for data that the engine supplied."""
 
     @abstractmethod
     def tool_parser(self, tools: list[dict[str, Any]], parser_name: str, tokenizer: Any) -> Any:
@@ -764,8 +777,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         )
         try:
             captured = self._client.parse(native)
-        except ValueError as exc:
-            # The engine answered, but without the sample: its failure, which a 400 would lay on the caller's request.
+        except EngineAnswerError as exc:
+            # The engine answered without a usable sample or another field that the handler reads: its
+            # failure, which a 400 would lay on the caller's request.
             raise UpstreamStatusError(
                 f"the engine's answer is not usable: {exc}", status=502, is_unusable_answer=True
             ) from exc
@@ -1147,6 +1161,7 @@ __all__ = [
     "CapturedGeneration",
     "ChatCall",
     "ChatStreamRelay",
+    "EngineAnswerError",
     "NativeGenerateClient",
     "TokenNativeChatHandler",
     "finite_log_prob",

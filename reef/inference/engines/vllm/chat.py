@@ -13,6 +13,7 @@ from typing import Any
 
 from reef.inference.chat import (
     CapturedGeneration,
+    EngineAnswerError,
     NativeGenerateClient,
     TokenNativeChatHandler,
     finite_log_prob,
@@ -106,6 +107,13 @@ class VLLMGenerateClient(NativeGenerateClient):
         return native_payload
 
     def parse(self, response: Mapping[str, Any]) -> CapturedGeneration:
+        try:
+            return self.captured(response)
+        except ValueError as error:
+            raise EngineAnswerError(str(error)) from error
+
+    def captured(self, response: Mapping[str, Any]) -> CapturedGeneration:
+        """The capture of one vLLM answer; ``parse`` gives its ``ValueError``s the engine-answer form."""
         choices = response.get("choices")
         if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], Mapping):
             raise ValueError("vLLM generate response must carry exactly one choice")
