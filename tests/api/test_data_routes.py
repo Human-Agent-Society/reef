@@ -369,6 +369,11 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         assert found == {"owner": "acme", "sets": [{key: stored[key] for key in stored if key != "owner"}]}
         assert (await (await client.get(f"{sets}?source_key=evaluation:e2", headers=AUTH)).json())["sets"] == []
         assert await (await client.get(f"{sets}/{stored['name']}", headers=AUTH)).json() == stored
+        # A read by names answers the stored sets among them.
+        named = await (await client.get(f"{sets}?name=none&name={stored['name']}", headers=AUTH)).json()
+        assert named == found
+        many = "&".join(f"name=n{index}" for index in range(1001))
+        assert (await client.get(f"{sets}?{many}", headers=AUTH)).status == 400
 
         # The set has no item, so the listing of the sets that have items does not show it. An item joins it by name.
         assert (await (await client.get(sets, headers=AUTH)).json())["sets"] == []
