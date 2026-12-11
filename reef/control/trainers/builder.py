@@ -139,7 +139,7 @@ def build_trainer(
         sample_listing=sample_listing,
         # A stage reads records again through the data service when the deployment names it.
         record_reader=(
-            None if data_service is None else ServiceRecordReader(data_service.url, data_service.token, scenario)
+            None if data_service is None else ServiceRecordReader(data_service.url, data_service.credentials, scenario)
         ),
         samples=samples,
     )
