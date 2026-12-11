@@ -45,7 +45,7 @@ import sys
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import IO, Any, Literal, Self
 
@@ -57,6 +57,7 @@ from reef.control.recipe.interface import (
     RecipeEvent,
     RecipeFacts,
     RecipeProgress,
+    RecordArrived,
     SampleSummary,
     decision_from_json,
     event_from_json,
@@ -69,7 +70,7 @@ from reef.core.records_types import AgentRecord
 from reef.core.reports import Report
 from reef.core.values import JsonValue
 from reef.samples import Samples
-from reef.samples.context import PipelineContext
+from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.tasks import ComponentTaskReads, TaskReads, TaskStoreError
 from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads
@@ -314,8 +315,10 @@ class RecipeChannel(RecipeAlgorithm):
     Values: ``connection`` carries the frames to the recipe (``RecipeConnection``). ``timeout_seconds`` bounds
     the wait for each frame. Operations: each method sends its request and returns the result. While the recipe
     handles a request that reads the scenario (``handle``, ``automatic_job_samples``), the channel answers its queries
-    from ``control``; a query in another request gets an error. A broken protocol raises ``RecipeHostError`` and
-    closes the connection. Purpose: a ``RecipeHost`` gives one to the training pipeline, which uses it as it uses an
+    from ``control``; a query in another request gets an error. ``records`` is the trainer's ``RecordReader``, or
+    None: in any request, the channel reads records again through it for the recipe (``RemoteRecords``), and a
+    ``RecordArrived`` that it gives goes to the recipe marked as given. A broken protocol raises ``RecipeHostError``
+    and closes the connection. Purpose: a ``RecipeHost`` gives one to the training pipeline, which uses it as it uses an
     in-process recipe.
     """
 
@@ -325,10 +328,12 @@ class RecipeChannel(RecipeAlgorithm):
         *,
         timeout_seconds: float = FRAME_TIMEOUT_SECONDS,
         credentials: DataServiceCredentials | None = None,
+        records: RecordReader | None = None,
     ) -> None:
         self.connection = connection
         self.timeout_seconds = timeout_seconds
         self.credentials = credentials
+        self.records = records
         #: One request at a time: control's threads (the record selection, the training cycle, a status read) share
         #: the channel, and the frames of two requests must not interleave. It is re-entrant: while the recipe
         #: handles a request, the answer of its query can ask the recipe again in the same thread, as a recipe in this
@@ -361,6 +366,13 @@ class RecipeChannel(RecipeAlgorithm):
             raise RecipeHostError(f"the recipe process failed: {error}") from error
 
     def answer(self, frame: Mapping[str, Any], control: ControlQueries | None) -> dict[str, Any]:
+        if frame["query"] == "record_reads":
+            # A stage reads again, in any request, the bodies of the records that the trainer gave it.
+            if self.records is None:
+                return {"error": {"type": "ValueError", "message": "the trainer gives no record to read again"}}
+            record_ids = [str(record_id) for record_id in frame.get("arguments", {}).get("record_ids", [])]
+            found = self.records.read_many(record_ids)
+            return {"answer": {record_id: record.to_json() for record_id, record in found.items()}}
         if frame["query"] == "data_credential":
             # The recipe reads its scenario through the data service in any request, with control's credential.
             if self.credentials is None:
@@ -390,13 +402,17 @@ class RecipeChannel(RecipeAlgorithm):
         ``context`` (the ``start`` frame), reading through ``reads`` when one is given. The recipe's refusal of its
         config raises as the recipe raised it, and closes the connection."""
         channel = cls(
-            connection, timeout_seconds=timeout_seconds, credentials=None if reads is None else reads.credentials
+            connection,
+            timeout_seconds=timeout_seconds,
+            credentials=None if reads is None else reads.credentials,
+            records=context.records,
         )
         try:
             start = {
                 "stages": stages_json(stages),
                 "context": context_json(context),
                 "data_url": None if reads is None else reads.url,
+                "records": context.records is not None,
             }
             channel.call({"start": start})
         except Exception:
@@ -415,7 +431,12 @@ class RecipeChannel(RecipeAlgorithm):
         return RecipeFacts.from_json(self.call({"request": "describe"})["facts"])
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
-        result = self.call({"request": "handle", "event": event.to_json()}, control)
+        request: dict[str, Any] = {"request": "handle", "event": event.to_json()}
+        if isinstance(event, RecordArrived) and self.records is not None and self.records.gives(event.record):
+            # The trainer gives the record from its stores (``Trainer``, ``RecordReader.giving``), so a stage of the
+            # recipe can keep only its ID and read it again (``RemoteRecords``).
+            request["given"] = True
+        result = self.call(request, control)
         return tuple(decision_from_json(decision) for decision in result["decisions"])
 
     def automatic_job_samples(self, control: ControlQueries) -> tuple[str, ...]:
@@ -569,6 +590,22 @@ class RemoteControl(ControlQueries):
         return value
 
 
+class RemoteRecords(RecordReader):
+    """The recipe's side of the trainer's ``RecordReader``: ``read_many`` is one ``record_reads`` query to control,
+    which reads through the trainer's reader. ``given`` is set while the recipe handles a ``RecordArrived`` that
+    control marked as given (``answer_request``). Purpose: a stage in a recipe process keeps only the IDs of the
+    records that the trainer gives, as it does in control's process, and not each record's body.
+    """
+
+    def __init__(self, control: RemoteControl) -> None:
+        super().__init__()
+        self.control = control
+
+    def read_many(self, record_ids: Sequence[str]) -> dict[str, AgentRecord]:
+        found = self.control.query("record_reads", record_ids=list(record_ids))
+        return {record_id: AgentRecord.from_json(value) for record_id, value in found.items()}
+
+
 class ChannelCredentials(DataServiceCredentials):
     """The recipe's credentials of its data service reads: each one is a ``data_credential`` query to control, which
     answers with its own credential of the scenario. The recipe holds no credential of its own."""
@@ -590,8 +627,8 @@ class ChannelCredentials(DataServiceCredentials):
 
 def with_service_reads(context: PipelineContext, reads: DataServiceReads) -> PipelineContext:
     """``context`` with the reads of its scenario through the data service ``reads``: the task stores of its trainer
-    and the sample listing, as control gives them to a trainer. Records are not read again: a stage keeps their
-    bodies."""
+    and the sample listing, as control gives them to a trainer. Records are read again through control
+    (``RemoteRecords``)."""
     task_reads: TaskReads = reads.task_reads(context.scenario)
     if context.trainer:
         task_reads = ComponentTaskReads(task_reads, context.trainer)
@@ -602,7 +639,8 @@ class RecipeServer:
     """The recipe's side of the frames: it builds the recipe from the ``start`` frame, then answers each request.
 
     Values: ``stdin`` and ``stdout`` carry the frames; ``recipe`` is the recipe, None until the start;
-    ``control`` is the recipe's ``RemoteControl``. Operations: ``run`` answers requests until control sends ``close``
+    ``control`` is the recipe's ``RemoteControl``; ``records`` is the recipe's ``RemoteRecords`` when control has a
+    trainer's record reader, else None. Operations: ``run`` answers requests until control sends ``close``
     or the stream ends; ``respond`` answers one request, also one that comes while the recipe waits for a query
     answer. Purpose: ``serve`` runs one in a recipe process.
     """
@@ -611,11 +649,15 @@ class RecipeServer:
         self.stdin, self.stdout = stdin, stdout
         self.recipe: RecipeAlgorithm | None = None
         self.control = RemoteControl(self)
+        self.records: RemoteRecords | None = None
 
     def run(self) -> None:
         start = read_frame(self.stdin)["start"]
         try:
             context = context_from_json(start["context"])
+            if start.get("records"):
+                self.records = RemoteRecords(self.control)
+                context = replace(context, records=self.records)
             if start.get("data_url") is not None:
                 reads = DataServiceReads(start["data_url"], ChannelCredentials(self.control))
                 context = with_service_reads(context, reads)
@@ -640,7 +682,7 @@ class RecipeServer:
             write_frame(self.stdout, {"failure": {"type": "ValueError", "message": "the recipe has not started"}})
             return
         try:
-            result = answer_request(self.recipe, request.get("request"), request, self.control)
+            result = answer_request(self.recipe, request.get("request"), request, self.control, self.records)
         except Exception as error:
             write_frame(self.stdout, {"failure": error_json(error)})
             return
@@ -653,13 +695,23 @@ def serve(stdin: FrameStream, stdout: FrameStream) -> None:
 
 
 def answer_request(
-    recipe: RecipeAlgorithm, kind: object, request: Mapping[str, Any], control: ControlQueries
+    recipe: RecipeAlgorithm,
+    kind: object,
+    request: Mapping[str, Any],
+    control: ControlQueries,
+    records: RecordReader | None = None,
 ) -> dict[str, Any]:
-    """The result of the request ``kind`` of ``recipe``. ``ValueError`` for an unknown kind."""
+    """The result of the request ``kind`` of ``recipe``. A ``handle`` of a record that control marked as given runs
+    while ``records`` gives that record. ``ValueError`` for an unknown kind."""
     if kind == "describe":
         return {"facts": recipe.describe().to_json()}
     if kind == "handle":
-        decisions = recipe.handle(event_from_json(request["event"]), control)
+        event = event_from_json(request["event"])
+        if request.get("given") and isinstance(event, RecordArrived) and records is not None:
+            with records.giving(event.record):
+                decisions = recipe.handle(event, control)
+        else:
+            decisions = recipe.handle(event, control)
         return {"decisions": [decision.to_json() for decision in decisions]}
     if kind == "automatic_job_samples":
         return {"sample_ids": list(recipe.automatic_job_samples(control))}
