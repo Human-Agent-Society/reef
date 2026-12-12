@@ -32,6 +32,7 @@ the trainer's worker asks for each job's data. The automatic jobs leave a sample
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections import OrderedDict
@@ -53,6 +54,7 @@ from reef.control.recipe.interface import (
     MakeNamedSample,
     MakeSamples,
     MarkStale,
+    PutState,
     RecipeAlgorithm,
     RecipeDecision,
     RecipeEvent,
@@ -136,6 +138,10 @@ class WrittenRequestJobData:
 
 
 logger = logging.getLogger(__name__)
+
+#: The name of the trainer's store that keeps the recipe's own state (``PutState``), beside the task stores of its
+#: samples class.
+RECIPE_STATE_STORE_NAME = "recipe-state"
 
 #: The most records whose reading task a pipeline remembers (``TrainingPipeline.read_by``).
 MAX_READ_RECORDS = 100_000
@@ -269,6 +275,9 @@ class TrainingPipeline:
         #: Where control keeps the evaluations that the recipe asks for (``StartEvaluation``, ``use_evaluations``);
         #: None in a process that starts no evaluation.
         self.requested_evaluations: RequestedEvaluations | None = None
+        #: The recipe's own state by key (``PutState``), for a pipeline without the task storage of a scenario session:
+        #: such a pipeline keeps the state in memory, as it keeps its samples.
+        self.memory_state: dict[str, JsonValue] = {}
         #: The jobs that ``generations`` refused, because it was closed; ``produce`` gives them back as failed.
         self.refused_jobs: list[str] = []
         #: The runner of the recipe's generated-task samples class on the scenario's task store, which control opens,
@@ -553,6 +562,8 @@ class TrainingPipeline:
           (``GenerationRunner.save_result``).
         - ``StorePublishedTasks``: the sample of each task's use, read from the task store, is stored as
           ``MakeNamedSample`` stores a sample, under ``sample_name``.
+        - ``PutState``: the value is stored under its key in the trainer's recipe state (``write_state``), and a
+          None value removes the key.
         - ``LogMetrics``: the values go to the scenario's experiment logger (``PipelineContext.experiment_logger``).
 
         After new samples, the pipeline reads the store again (``read_store``).
@@ -637,11 +648,42 @@ class TrainingPipeline:
                         named = ((f"{prefix}{sample_name(task)}", task),)
                         stored = self.write_record_samples(None, (), named, stale=False) or stored
                         made = True
+            elif isinstance(decision, PutState):
+                self.write_state(decision.key, decision.value)
             elif isinstance(decision, LogMetrics):
                 self.context.experiment_logger.log(dict(decision.values), namespace=decision.namespace)
         if made:
             self.read_store()
         self.received_input = self.received_input or stored
+
+    def write_state(self, key: str, value: JsonValue) -> None:
+        """Store ``value`` under ``key`` of the recipe's own state, or remove ``key`` when ``value`` is None. With
+        the task storage of a scenario session, the state is a state document of the trainer's store
+        ``RECIPE_STATE_STORE_NAME``, so it is there after a restart; without one, it is in memory."""
+        task_storage = self.stores.task_storage
+        if task_storage is None:
+            if value is None:
+                self.memory_state.pop(key, None)
+            else:
+                self.memory_state[key] = value
+            return
+        self.check_lease()
+        store = task_storage.open(RECIPE_STATE_STORE_NAME)
+        if value is None:
+            store.delete_state_document(key=key)
+        else:
+            store.write_state_document(key=key, document=json.dumps(value, allow_nan=False))
+
+    def read_state(self, key: str) -> JsonValue:
+        """The value that ``write_state`` stored under ``key``, or None when the recipe's state has no such key."""
+        task_storage = self.stores.task_storage
+        if task_storage is None:
+            return self.memory_state.get(key)
+        document = task_storage.open(RECIPE_STATE_STORE_NAME).state_document(key)
+        if document is None:
+            return None
+        value: JsonValue = json.loads(document)
+        return value
 
     @property
     def sample_id_prefix(self) -> str:
@@ -1321,4 +1363,4 @@ class PipelineQueries(ControlQueries):
         return self.pipeline.served
 
     def state(self, key: str) -> JsonValue:
-        return None
+        return self.pipeline.read_state(key)
