@@ -6,6 +6,9 @@ files of every task, which can take minutes. So the pipeline only keeps each req
 (``RequestedEvaluations.submit``). ``reef.control.operations.artifact_evaluations.ArtifactEvaluations`` takes the
 requests on its own thread, starts each evaluation, and gives its end back (``deliver``). The pipeline takes the ends
 at its next step (``take``) and gives each to the recipe as ``CallFinished``.
+
+The module is in this package, not beside the evaluation operations: the pipeline and the scenario's live objects
+hold a ``RequestedEvaluations``, and neither may import ``reef.control.operations``, which imports the dispatcher.
 """
 
 from __future__ import annotations

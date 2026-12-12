@@ -6,6 +6,7 @@ control gave the recipe or what the recipe made: records, samples, artifacts and
 
 from __future__ import annotations
 
+import json
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -369,7 +370,12 @@ class WithdrawSamples(RecipeDecision):
 
 @dataclass(frozen=True)
 class PutState(RecipeDecision):
-    """Store the JSON value ``value`` under the non-empty ``key`` of the recipe's own state; None deletes it."""
+    """Store the JSON value ``value`` under the non-empty ``key`` of the recipe's own state; None deletes it.
+
+    The recipe reads the value back with ``ControlQueries.state(key)``, also after a restart of control. The state
+    belongs to the trainer of the scenario, not to the recipe class: a recipe that replaces another on the scenario
+    reads what the other stored, so a recipe names its keys after itself.
+    """
 
     kind: ClassVar[str] = "put_state"
     key: str
@@ -377,6 +383,10 @@ class PutState(RecipeDecision):
 
     def __post_init__(self) -> None:
         check_name(self.key, "key")
+        try:
+            json.dumps(self.value, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"the value of the state {self.key!r} is a JSON value with finite numbers") from exc
 
     def fields_json(self) -> dict[str, Any]:
         return {"key": self.key, "value": self.value}
