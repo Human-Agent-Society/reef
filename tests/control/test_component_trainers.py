@@ -1129,7 +1129,7 @@ def test_the_samples_service_of_another_process_follows_the_commits_of_control(d
         ended: list[str] = []
         pipeline = samples_process.trainer_for(WEIGHTS).pipeline
         original = pipeline.job_ended
-        pipeline.job_ended = lambda outcome: (ended.append(outcome.event), original(outcome))[1]
+        pipeline.job_ended = lambda outcome, *job: (ended.append(outcome.event), original(outcome, *job))[1]
         stage = pipeline.stage
         control_stage = control.trainer_for(WEIGHTS).pipeline.stage
         _append_records(control, 1)

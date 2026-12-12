@@ -709,9 +709,10 @@ class TrainingPipeline:
         record that no store linked."""
         self.give(RecordArrived(item, link=link))
 
-    def job_ended(self, outcome: JobOutcome) -> None:
-        """Give the recipe the outcome of a job whose end the trainer committed (``JobEnded``)."""
-        self.give(JobEnded(outcome.job_id, outcome))
+    def job_ended(self, outcome: JobOutcome, request_id: str | None = None, artifact_id: str | None = None) -> None:
+        """Give the recipe the outcome of a job whose end the trainer committed (``JobEnded``), with the training
+        request that the job answered and the artifact of its last checkpoint, when the trainer knows them."""
+        self.give(JobEnded(outcome.job_id, outcome, request_id, artifact_id))
 
     def mark_stale(self, served: ServedArtifacts) -> bool:
         """Give the recipe the artifacts that the scenario served (``ServedChanged``) when it must judge the stored

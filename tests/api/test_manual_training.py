@@ -1720,12 +1720,25 @@ def test_a_training_request_that_a_recipe_asks_for_is_filed_once_and_trains(tmp_
     trainer = scenario.trainer.pipeline.store.trainer
     body = {"text": "round 1", "session": "", "artifact_id": "", "samples": list(stored_samples_of(dispatcher, "a"))}
     call = RecipeCall("s", trainer, RequestTraining("round-1", body))
+    ends: list[tuple[str | None, str | None]] = []
+    pipeline = scenario.trainer.pipeline
+    give_end = pipeline.job_ended
+
+    def keep_end(outcome, request_id=None, artifact_id=None):
+        ends.append((request_id, artifact_id))
+        give_end(outcome, request_id, artifact_id)
+
+    pipeline.job_ended = keep_end
 
     runner.make(call)
     runner.make(call)
     accepted = CallFinished("round-1", result={"request_id": call.key, "samples": len(body["samples"])})
     assert calls.take("s", trainer) == [accepted, accepted], "the same call again gets the answer of the first"
     assert became_true(lambda: [job.request_id for job in component.submitted] == [call.key])
+
+    # The recipe gets the job's end with the request that the job answered and the artifact that it made.
+    assert became_true(lambda: bool(ends))
+    assert ends == [(call.key, dispatcher.list_artifacts("s")[0]["artifact_id"])]
 
     runner.make(RecipeCall("s", trainer, RequestTraining("round-2", {**body, "train_from": "no-such-artifact"})))
     [refused] = calls.take("s", trainer)

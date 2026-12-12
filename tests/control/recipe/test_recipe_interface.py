@@ -99,6 +99,7 @@ EVENTS = [
     SampleServiceStarted(),
     ServedChanged(ServedArtifacts(("artifact-1", "artifact-2"), frozenset({"artifact-3"}), 4)),
     JobEnded("job-1", JobOutcome("job-1", "slime", "finished", {"loss": 0.5})),
+    JobEnded("job-2", JobOutcome("job-2", "slime", "finished"), request_id="request-1", artifact_id="artifact-3"),
     ArtifactMade("artifact-2", MadeArtifact("harness", frozenset({"skill"}))),
     ArtifactEvaluated("artifact-2", EVALUATION),
     ArtifactEvaluated("artifact-3", EVALUATION, 0.5),
