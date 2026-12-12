@@ -61,6 +61,51 @@ with the served adapter.
    ``x-reef-artifact-id`` : header
        The artifact that answered.
 
+When the provider sends token usage, its usage chunk comes before the receipt chunk. The receipt chunk has empty
+``choices``, carries ``reef.agent_record_id``, and does not repeat ``usage``; ``[DONE]`` follows it. A client that
+reads only the last JSON chunk must therefore retain the latest non-null ``usage`` value until the terminator:
+
+.. code:: python
+
+   import json
+   import os
+   import urllib.request
+
+   request = urllib.request.Request(
+       "http://127.0.0.1:8900/v1/chat/completions",
+       method="POST",
+       headers={
+           "Authorization": f"Bearer {os.environ['REEF_TOKEN']}",
+           "Content-Type": "application/json",
+           "x-reef-scenario": "hello-reef",
+       },
+       data=json.dumps({
+           "model": "active",
+           "messages": [{"role": "user", "content": "Say hello."}],
+           "stream": True,
+           "stream_options": {"include_usage": True},
+       }).encode(),
+   )
+
+   usage = None
+   receipt = None
+   with urllib.request.urlopen(request) as response:
+       for raw_line in response:
+           line = raw_line.strip()
+           if not line.startswith(b"data:"):
+               continue
+           data = line.removeprefix(b"data:").strip()
+           if data == b"[DONE]":
+               break
+           event = json.loads(data)
+           if event.get("usage") is not None:
+               usage = event["usage"]
+           if event.get("reef"):
+               receipt = event["reef"]["agent_record_id"]
+
+   print(usage)    # Retained from the provider's earlier usage chunk.
+   print(receipt)  # reef.agent_record_id from the later receipt chunk.
+
 **Errors:**
 
 .. container:: errors
