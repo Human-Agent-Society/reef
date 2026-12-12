@@ -2,8 +2,8 @@
 
 A trainer's pipeline carries out a recipe's decisions under the trainer's lock. Some decisions need work that takes
 the scenario's lock or reads many stored items: an evaluation start checks the files of every task
-(``StartEvaluation``), and a training request reads the items of each set that it names (``RequestTraining``). So the
-pipeline only keeps such a decision here (``RecipeCalls.submit``).
+(``StartEvaluation``), a training request reads the items of each set that it names (``RequestTraining``), and a run
+of the trajectory processor takes minutes (``ProcessTrajectories``). So the pipeline only keeps such a decision here (``RecipeCalls.submit``).
 ``reef.control.operations.recipe_calls.RecipeCallRunner`` takes each call on its own thread, does its work, and gives
 its end back (``deliver``). The pipeline takes the ends at its next step (``take``) and gives each to the recipe as
 ``CallFinished``.
@@ -18,7 +18,7 @@ import queue
 import threading
 from dataclasses import dataclass
 
-from reef.control.recipe.interface import CallFinished, RequestTraining, StartEvaluation
+from reef.control.recipe.interface import CallFinished, ProcessTrajectories, RequestTraining, StartEvaluation
 
 
 @dataclass(frozen=True)
@@ -29,8 +29,8 @@ class RecipeCall:
     scenario's sample store: a component name, or ``""`` for the only trainer of a scenario. ``decision`` is the
     recipe's decision, which names the call's ``call_id`` and its request.
 
-    Operations: ``key`` is the ID under which control does the call's work once: the start ID of an evaluation, or
-    the ID of a training request. It is a function of ``trainer`` and the call ID, and two calls of one scenario with
+    Operations: ``key`` is the ID under which control does the call's work once: the start ID of an evaluation, the ID
+    of a training request, or the ID of a run of the trajectory processor. It is a function of ``trainer`` and the call ID, and two calls of one scenario with
     different trainers or call IDs have different keys.
 
     Purpose: a ``TrainingPipeline`` makes one for each such decision, and ``RecipeCallRunner`` carries it out.
@@ -38,15 +38,15 @@ class RecipeCall:
 
     scenario: str
     trainer: str
-    decision: StartEvaluation | RequestTraining
+    decision: StartEvaluation | RequestTraining | ProcessTrajectories
 
     def __post_init__(self) -> None:
         if not isinstance(self.scenario, str) or not self.scenario:
             raise ValueError("a recipe call names a non-empty scenario")
         if not isinstance(self.trainer, str):
             raise TypeError("a recipe call's trainer is a string")
-        if not isinstance(self.decision, (StartEvaluation, RequestTraining)):
-            raise TypeError("a recipe call holds a StartEvaluation or a RequestTraining")
+        if not isinstance(self.decision, (StartEvaluation, RequestTraining, ProcessTrajectories)):
+            raise TypeError("a recipe call holds a StartEvaluation, a RequestTraining or a ProcessTrajectories")
 
     @property
     def key(self) -> str:
