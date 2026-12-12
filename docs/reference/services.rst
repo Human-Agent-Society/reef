@@ -344,6 +344,8 @@ Make the samples of record sets that control formed, with the samples class that
        the recipe's report type, as ``package.module:ClassName``; null for a recipe without one.
    ``sets`` : list of object
        one or more ``SetToMake`` with distinct set IDs.
+   ``source`` : string or null, optional
+       the digest of the recipe source that ``samples`` is a class of (``reef.control.recipe.sources``); null or absent for an installed class. Only a sample worker builds such a class (``SampleMaker``).
 
 **Result**
 

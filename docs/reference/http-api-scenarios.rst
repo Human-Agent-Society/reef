@@ -300,7 +300,9 @@ Read whether control keeps a recipe source
 
    **Served by:** `control <services.rst#control>`__
 
-Says whether control keeps the recipe source ``{sha256}``. Only the service token.
+Says whether control keeps the recipe source ``{sha256}``.
+
+**Request:** no body. Only the service token.
 
 **Response:** 200 with ``{sha256}``.
 
