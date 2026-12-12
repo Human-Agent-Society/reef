@@ -71,3 +71,29 @@ def test_a_pipeline_refuses_a_procedure_that_is_no_procedure_class_or_whose_conf
     refused = stages_with({"module": "tests.support.procedures:ListedSteps", "config": {"rounds": 3}})
     with pytest.raises(PluginConfigError, match="a list of"):
         TrainingPipeline.of(refused, PipelineContext("s"))
+
+
+@pytest.mark.unit
+def test_a_recipe_mounts_the_rounds_procedure_by_its_reference() -> None:
+    config = {
+        "start_artifact_id": "a0",
+        "rollout": {"task_names": ["add"]},
+        "score": {"task_names": ["sum"]},
+        "harness": {"name": "terminus-2"},
+    }
+    stages = stages_with({"module": "reef.control.recipe.rounds:Rounds", "config": config})
+    pipeline = TrainingPipeline.of(stages, PipelineContext("s"))
+    calls = RecipeCalls()
+    pipeline.use_recipe_calls(calls)
+    pipeline.produce()
+    scoring = calls.submitted.get_nowait()
+    assert scoring.decision == StartEvaluation(
+        "step-0-0",
+        {"artifact_id": "a0", "harness": {"name": "terminus-2"}, "task_names": ["sum"], "rollouts_per_task": 1},
+    )
+    assert pipeline.recipe.status()["procedure"]["procedure"]["phase"] == "base"
+    with pytest.raises(PluginConfigError, match="share the tasks add"):
+        bad = {**config, "score": {"task_names": ["add"]}}
+        TrainingPipeline.of(
+            stages_with({"module": "reef.control.recipe.rounds:Rounds", "config": bad}), PipelineContext("s")
+        )

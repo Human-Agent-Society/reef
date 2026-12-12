@@ -23,7 +23,7 @@ from reef.control.recipe.interface import (
     TimePassed,
     TrainingModeChanged,
 )
-from reef.control.recipe.procedure import Finish, Procedure, RunState, Step, StepRunner
+from reef.control.recipe.procedure import Finish, Procedure, RunState, Step, StepRejectedError, StepRunner
 from reef.core.job_data import JobOutcome, Sample, TrajectorySample
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.values import JsonValue
@@ -225,6 +225,33 @@ def test_a_step_that_fails_pauses_the_procedure_until_a_retry_or_a_stop() -> Non
     assert (stopped.status, stopped.reason) == ("stopped", "stopped by a client")
     assert control.give(runner, CallFinished("step-2-1", result={"request_id": "r3"})) == []
     assert run_of(control) == stopped
+
+
+class ScoredOnly(OneRound):
+    """``OneRound`` that goes on only from an evaluation with a score."""
+
+    def next_step(
+        self, state: JsonValue, step: Step | None, result: Mapping[str, JsonValue] | None
+    ) -> tuple[Step | Finish, JsonValue]:
+        if step is not None and step.kind == "evaluate" and (result or {}).get("mean_score") is None:
+            raise StepRejectedError("no rollout of the evaluation has a score")
+        return super().next_step(state, step, result)
+
+
+@pytest.mark.unit
+def test_a_result_that_the_procedure_rejects_pauses_it_at_the_same_step() -> None:
+    control = StateOnly()
+    runner = StepRunner(NoRecipe(), ScoredOnly())
+    control.give(runner, TimePassed(1.0))
+    unscored = {"evaluation_id": "e1", "mean_score": None, "evaluation": {}}
+    assert control.give(runner, CallFinished("step-0-0", result=unscored)) == []
+    paused = run_of(control)
+    assert (paused.status, paused.reason) == ("paused", "no rollout of the evaluation has a score")
+    assert (paused.number, paused.step, paused.procedure) == (0, ROLLOUT, [])
+    assert control.give(runner, CommandGiven("retry")) == [StartEvaluation("step-0-1", ROLLOUT.request)]
+    assert control.give(runner, CallFinished("step-0-1", result=EVALUATED)) == [
+        ProcessTrajectories("step-1-0", PROCESS.request)
+    ]
 
 
 @pytest.mark.unit

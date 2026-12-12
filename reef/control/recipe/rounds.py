@@ -1,0 +1,322 @@
+"""``Rounds``: a procedure that improves one artifact in rounds of rollouts, processing, training and scoring.
+
+Round 0 scores the start artifact. Each later round takes five steps:
+
+1. **rollouts**: an evaluation of the round's artifact on the rollout tasks. Its rollouts are the round's data.
+2. **process**: the deployment's trajectory processor turns the rollouts into a trajectory set.
+3. **train**: a training request trains the set, or the sets of every round, into a new artifact.
+4. **score**: an evaluation of the new artifact on the scoring tasks.
+5. **decide**: the round improved when its score is more than ``min_improvement`` above the best score before it.
+   The procedure then takes the next round, or finishes.
+
+The procedure activates no artifact: a person serves the best one. Its state holds every round and the number of
+the best one, so a client reads the history in the recipe's status.
+
+The procedure asks the trajectory processor with a request of its own shape, and reads two keys of the result:
+
+- The request is the config ``process`` with two more keys: ``evaluation_id``, the evaluation whose rollouts the run
+  reads, and ``set``, the name of the trajectory set that the run writes.
+- The result names that set as ``set`` and the number of trajectories that it kept as ``kept``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from fractions import Fraction
+from typing import Any, Literal, Self, get_args
+
+from reef.control.recipe.procedure import Finish, Procedure, Step, StepRejectedError
+from reef.core.plugins import PluginConfigError
+from reef.core.values import JsonValue
+
+DataPolicy = Literal["all_rounds", "this_round"]
+RolloutArtifact = Literal["best", "newest"]
+
+#: The most rounds that a config can ask for.
+MAX_ROUNDS = 20
+
+
+@dataclass(frozen=True)
+class EvaluatedTasks:
+    """The tasks of one kind of evaluation of the rounds: the rollouts, or the scoring.
+
+    Values: ``task_names`` is a non-empty tuple of distinct non-empty task names of the scenario's evaluation tasks.
+    ``rollouts_per_task`` is a positive int. Purpose: ``RoundsSettings`` holds one for each kind.
+    """
+
+    task_names: tuple[str, ...]
+    rollouts_per_task: int = 1
+
+    @classmethod
+    def from_config(cls, value: object, key: str) -> EvaluatedTasks:
+        if not isinstance(value, Mapping) or not set(value) <= {"task_names", "rollouts_per_task"}:
+            raise PluginConfigError(f"{key} is {{task_names, rollouts_per_task?}}")
+        names, rollouts = value.get("task_names"), value.get("rollouts_per_task", 1)
+        if (
+            not isinstance(names, list)
+            or not names
+            or not all(isinstance(name, str) and name for name in names)
+            or len(set(names)) != len(names)
+        ):
+            raise PluginConfigError(f"{key}.task_names is a non-empty list of distinct task names")
+        if type(rollouts) is not int or rollouts < 1:
+            raise PluginConfigError(f"{key}.rollouts_per_task is a positive integer")
+        return cls(tuple(names), rollouts)
+
+
+@dataclass(frozen=True)
+class RoundsSettings:
+    """The config of ``Rounds``.
+
+    Values:
+
+    - ``start_artifact_id``: the non-empty ID of the artifact that round 0 scores and round 1 starts from.
+    - ``rollout`` and ``score``: the ``EvaluatedTasks`` of the rollouts and of the scoring. They share no task name:
+      a round scores on tasks that it makes no rollouts on.
+    - ``harness``: the ``harness`` of each evaluation request, a JSON object.
+    - ``process``: the keys of each request to the trajectory processor, beside ``evaluation_id`` and ``set``.
+    - ``set_prefix``: the non-empty prefix of each round's set name, ``<set_prefix>-round-<number>``.
+    - ``data_policy``: ``all_rounds`` trains each round from the start artifact on the sets of every round;
+      ``this_round`` trains from the round's artifact on the round's set.
+    - ``rollout_with``: the artifact of a round's rollouts: the ``best`` one so far, or the ``newest``.
+    - ``parameters``: the ``parameters`` of each training request, a JSON object.
+    - ``max_concurrent_rollouts``: the limit of each evaluation, a positive int, or None for the deployment's.
+    - ``max_rounds``: the rounds after round 0, from 1 to ``MAX_ROUNDS``.
+    - ``patience``: the procedure finishes after this many rounds in a row that did not improve; None never does.
+    - ``min_improvement``: a round improved when its score is more than this above the best score before it; from
+      0 to 1.
+    - ``min_samples``: the procedure finishes when a round keeps fewer trajectories; a positive int.
+
+    Purpose: ``Rounds.from_config`` parses a recipe's ``pipeline.procedure.config`` into it.
+    """
+
+    start_artifact_id: str
+    rollout: EvaluatedTasks
+    score: EvaluatedTasks
+    harness: Mapping[str, Any]
+    process: Mapping[str, Any]
+    set_prefix: str = "rounds"
+    data_policy: DataPolicy = "all_rounds"
+    rollout_with: RolloutArtifact = "best"
+    parameters: Mapping[str, Any] | None = None
+    max_concurrent_rollouts: int | None = None
+    max_rounds: int = 3
+    patience: int | None = None
+    min_improvement: float = 0.0
+    min_samples: int = 1
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any]) -> RoundsSettings:
+        """Parse ``config``. Raise ``PluginConfigError`` for an unknown key, a missing ``start_artifact_id``,
+        ``rollout``, ``score`` or ``harness``, a value outside its definition, or task lists that share a name."""
+        known = set(cls.__dataclass_fields__)
+        unknown = sorted(set(config) - known)
+        if unknown:
+            raise PluginConfigError(
+                f"Rounds has unknown key(s) {', '.join(unknown)}; expected {', '.join(sorted(known))}"
+            )
+        start = config.get("start_artifact_id")
+        if not isinstance(start, str) or not start:
+            raise PluginConfigError("start_artifact_id is the non-empty ID of the artifact that the rounds start from")
+        rollout = EvaluatedTasks.from_config(config.get("rollout"), "rollout")
+        score = EvaluatedTasks.from_config(config.get("score"), "score")
+        shared = sorted(set(rollout.task_names) & set(score.task_names))
+        if shared:
+            raise PluginConfigError(
+                f"rollout and score share the tasks {', '.join(shared)}: a round scores on tasks that it makes no "
+                "rollouts on"
+            )
+        harness, process, parameters = config.get("harness"), config.get("process", {}), config.get("parameters")
+        if not isinstance(harness, Mapping) or not harness:
+            raise PluginConfigError("harness is the harness of each evaluation request, a non-empty object")
+        if not isinstance(process, Mapping) or {"evaluation_id", "set"} & set(process):
+            raise PluginConfigError("process is an object without evaluation_id and set, which each round sets")
+        if parameters is not None and not isinstance(parameters, Mapping):
+            raise PluginConfigError("parameters is the parameters of each training request, an object")
+        prefix = config.get("set_prefix", "rounds")
+        if not isinstance(prefix, str) or not prefix:
+            raise PluginConfigError("set_prefix is a non-empty string")
+        policy, rollout_with = config.get("data_policy", "all_rounds"), config.get("rollout_with", "best")
+        if policy not in get_args(DataPolicy):
+            raise PluginConfigError(f"data_policy is one of {', '.join(get_args(DataPolicy))}")
+        if rollout_with not in get_args(RolloutArtifact):
+            raise PluginConfigError(f"rollout_with is one of {', '.join(get_args(RolloutArtifact))}")
+        concurrent, max_rounds = config.get("max_concurrent_rollouts"), config.get("max_rounds", 3)
+        patience, samples = config.get("patience"), config.get("min_samples", 1)
+        improvement = config.get("min_improvement", 0.0)
+        if concurrent is not None and (type(concurrent) is not int or concurrent < 1):
+            raise PluginConfigError("max_concurrent_rollouts is a positive integer")
+        if type(max_rounds) is not int or not 1 <= max_rounds <= MAX_ROUNDS:
+            raise PluginConfigError(f"max_rounds is an integer from 1 to {MAX_ROUNDS}")
+        if patience is not None and (type(patience) is not int or not 1 <= patience <= MAX_ROUNDS):
+            raise PluginConfigError(f"patience is an integer from 1 to {MAX_ROUNDS}")
+        if isinstance(improvement, bool) or not isinstance(improvement, (int, float)) or not 0 <= improvement <= 1:
+            raise PluginConfigError("min_improvement is a number from 0 to 1")
+        if type(samples) is not int or samples < 1:
+            raise PluginConfigError("min_samples is a positive integer")
+        return cls(
+            start_artifact_id=start,
+            rollout=rollout,
+            score=score,
+            harness=dict(harness),
+            process=dict(process),
+            set_prefix=prefix,
+            data_policy=policy,
+            rollout_with=rollout_with,
+            parameters=None if parameters is None else dict(parameters),
+            max_concurrent_rollouts=concurrent,
+            max_rounds=max_rounds,
+            patience=patience,
+            min_improvement=float(improvement),
+            min_samples=samples,
+        )
+
+
+def scored_mean(result: Mapping[str, JsonValue], tasks: EvaluatedTasks, *, every_rollout: bool) -> float:
+    """The mean score of the evaluation ``result`` of ``tasks``. Raise ``StepRejectedError`` when no rollout has a score,
+    and, with ``every_rollout``, when a rollout of ``tasks`` has none: the score of a round counts every rollout."""
+    mean = result.get("mean_score")
+    if isinstance(mean, bool) or not isinstance(mean, (int, float)):
+        raise StepRejectedError("no rollout of the evaluation has a score")
+    if every_rollout:
+        evaluation = result.get("evaluation")
+        scores = evaluation.get("scores") if isinstance(evaluation, Mapping) else None
+        scored = 0
+        for row in scores if isinstance(scores, list) else []:
+            values = row.get("scores") if isinstance(row, Mapping) else None
+            for value in values if isinstance(values, list) else []:
+                scored += not isinstance(value, bool) and isinstance(value, (int, float))
+        scheduled = len(tasks.task_names) * tasks.rollouts_per_task
+        if scored != scheduled:
+            raise StepRejectedError(f"only {scored} of {scheduled} scheduled rollouts have scores")
+    return float(mean)
+
+
+def stored_rounds(state: Mapping[str, JsonValue]) -> tuple[list[dict[str, Any]], str, int]:
+    """The rounds of the procedure's state ``state``, each as a copy, its phase, and the number of its best round,
+    which is 0 while round 0 has no score. Raise ``ValueError`` for a state that ``Rounds`` did not write."""
+    rounds, phase, best = state.get("rounds"), state.get("phase"), state.get("best")
+    if not isinstance(rounds, list) or not rounds or not all(isinstance(item, Mapping) for item in rounds):
+        raise ValueError("the state of Rounds holds its rounds")
+    if not isinstance(phase, str) or (best is not None and type(best) is not int):
+        raise ValueError("the state of Rounds holds its phase and its best round")
+    return [dict(item) for item in rounds if isinstance(item, Mapping)], phase, 0 if best is None else best
+
+
+def stored(rounds: list[dict[str, Any]], phase: str, best: int) -> dict[str, Any]:
+    """The state of ``Rounds`` with ``rounds``, in the step ``phase``, with the best round ``best``."""
+    return {"phase": phase, "rounds": rounds, "best": best}
+
+
+class Rounds(Procedure):
+    """Improves an artifact in rounds (the module docstring gives the steps).
+
+    Values: ``settings`` is the procedure's ``RoundsSettings``.
+
+    State: ``{"phase", "rounds", "best"}``. ``phase`` names the step that runs: ``base`` (the scoring of round 0),
+    ``rollout``, ``process``, ``train`` or ``score``. ``rounds`` holds one object for each round, in order, with what
+    the round made so far: ``number``, ``artifact_id`` (the artifact of its rollouts), ``rollout``
+    (``evaluation_id``, ``mean_score``), ``set`` and ``kept``, ``training`` (``request_id``, ``job_id``),
+    ``new_artifact_id``, ``score`` (``evaluation_id``, ``mean_score``) and ``improved``. Round 0 has only ``number``,
+    ``new_artifact_id``, the start artifact, and ``score``. ``best`` is the number of the round with the highest
+    score, the earlier one among equals, or None before round 0 has its score.
+
+    Purpose: a recipe names it in ``pipeline.procedure``.
+    """
+
+    def __init__(self, settings: RoundsSettings) -> None:
+        self.settings = settings
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any]) -> Self:
+        return cls(RoundsSettings.from_config(config))
+
+    def evaluation(self, artifact_id: str, tasks: EvaluatedTasks) -> Step:
+        request: dict[str, Any] = {
+            "artifact_id": artifact_id,
+            "harness": dict(self.settings.harness),
+            "task_names": list(tasks.task_names),
+            "rollouts_per_task": tasks.rollouts_per_task,
+        }
+        if self.settings.max_concurrent_rollouts is not None:
+            request["max_concurrent_rollouts"] = self.settings.max_concurrent_rollouts
+        return Step("evaluate", request)
+
+    def next_step(
+        self, state: JsonValue, step: Step | None, result: Mapping[str, JsonValue] | None
+    ) -> tuple[Step | Finish, JsonValue]:
+        settings = self.settings
+        if not isinstance(state, Mapping) or result is None:
+            base: dict[str, Any] = {"number": 0, "new_artifact_id": settings.start_artifact_id}
+            first: dict[str, Any] = {"phase": "base", "rounds": [base], "best": None}
+            return self.evaluation(settings.start_artifact_id, settings.score), first
+        rounds, phase, best = stored_rounds(state)
+        current = rounds[-1]
+
+        if phase == "rollout":
+            current["rollout"] = {
+                "evaluation_id": result["evaluation_id"],
+                "mean_score": scored_mean(result, settings.rollout, every_rollout=False),
+            }
+            current["set"] = f"{settings.set_prefix}-round-{current['number']}"
+            request = {**settings.process, "evaluation_id": result["evaluation_id"], "set": current["set"]}
+            return Step("process", request), stored(rounds, "process", best)
+
+        if phase == "process":
+            kept = result.get("kept")
+            if isinstance(kept, bool) or not isinstance(kept, int) or result.get("set") != current["set"]:
+                raise StepRejectedError("the trajectory processor's result names no set and kept count of the round")
+            current["kept"] = kept
+            ended = stored(rounds, "process", best)
+            if kept < settings.min_samples:
+                reason = f"round {current['number']} kept {kept} trajectories, fewer than {settings.min_samples}"
+                return Finish(reason), ended
+            every = settings.data_policy == "all_rounds"
+            sets = [item["set"] for item in rounds if item.get("kept")] if every else [current["set"]]
+            training: dict[str, Any] = {
+                "text": f"{settings.set_prefix} round {current['number']}",
+                "session": "",
+                "artifact_id": "",
+                "sets": [{"name": name} for name in sets],
+                "train_from": settings.start_artifact_id if every else current["artifact_id"],
+            }
+            if settings.parameters:
+                training["parameters"] = dict(settings.parameters)
+            return Step("train", training), stored(rounds, "train", best)
+
+        if phase == "train":
+            new_artifact_id = result.get("artifact_id")
+            if not isinstance(new_artifact_id, str) or not new_artifact_id:
+                raise StepRejectedError("the training step's result names no artifact")
+            current["training"] = {"request_id": result.get("request_id"), "job_id": result.get("job_id")}
+            current["new_artifact_id"] = new_artifact_id
+            return self.evaluation(new_artifact_id, settings.score), stored(rounds, "score", best)
+
+        # A scoring ended: of round 0 (``base``) or of a later round (``score``).
+        mean = scored_mean(result, settings.score, every_rollout=True)
+        current["score"] = {"evaluation_id": result["evaluation_id"], "mean_score": mean}
+        number: int = current["number"]
+        if phase == "score":
+            before = Fraction(str(rounds[best]["score"]["mean_score"]))
+            # Decimal values, so that binary rounding does not turn two equal scores into an improvement.
+            current["improved"] = Fraction(str(mean)) - before > Fraction(str(settings.min_improvement))
+            if Fraction(str(mean)) > before:
+                best = number
+        decided = stored(rounds, phase, best)
+        if number >= settings.max_rounds:
+            return Finish(f"the procedure ran its {settings.max_rounds} rounds"), decided
+        flat = 0
+        for item in reversed(rounds[1:]):
+            if item.get("improved") is not False:
+                break
+            flat += 1
+        if settings.patience is not None and flat >= settings.patience:
+            return Finish(f"the score did not improve in the last {flat} rounds"), decided
+        newest = settings.rollout_with == "newest"
+        artifact_id = current["new_artifact_id"] if newest else rounds[best]["new_artifact_id"]
+        rounds.append({"number": number + 1, "artifact_id": artifact_id})
+        return self.evaluation(artifact_id, settings.rollout), stored(rounds, "rollout", best)
+
+
+__all__ = ["EvaluatedTasks", "Rounds", "RoundsSettings"]
