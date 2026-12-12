@@ -13,6 +13,7 @@ from urllib3.exceptions import NewConnectionError
 
 from reef.inference.engines.process import check_server_owner, ports_in_use
 from reef.inference.engines.sglang.config import SGLangSettings
+from reef.inference.engines.sglang.option_types import coerce_option_values, option_field_types
 from reef.inference.engines.sglang.process import launch_engine, local_gpu_id, node_address_and_port, wait_ready
 from reef.inference.interfaces import InferenceEngine
 
@@ -82,7 +83,8 @@ class ReefSGLangEngine(InferenceEngine):
             options.setdefault("cuda_graph_backend_prefill", "disabled")
             if options["cuda_graph_backend_prefill"] is None:
                 options["cuda_graph_backend_prefill"] = "disabled"
-        return {key: value for key, value in options.items() if key in names}
+        configured = {key: value for key, value in options.items() if key in names}
+        return coerce_option_values(configured, option_field_types(ServerArgs), source="SGLang engine options")
 
     def _register_to_router(self) -> None:
         self._sync_scheduler_runtime_load_id(self.get_runtime_load_id())
