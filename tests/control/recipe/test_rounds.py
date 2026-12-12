@@ -48,7 +48,7 @@ class Run:
     def round(self, number: int, score: float, kept: int = 4) -> Step | Finish:
         """Take one whole round whose rollouts ``kept`` trajectories pass and whose new artifact scores ``score``."""
         self.end(evaluated(f"rollout-{number}", 1.0))
-        self.end({"set": f"rounds-round-{number}", "read": 4, "kept": kept})
+        self.end({"set": f"set-{number}", "read": 4, "kept": kept})
         self.end({"request_id": f"r{number}", "job_id": f"job-{number}", "artifact_id": f"a{number}", "metrics": {}})
         return self.end(evaluated(f"score-{number}", score))
 
@@ -64,15 +64,16 @@ def test_a_round_makes_rollouts_processes_them_trains_and_scores_the_new_artifac
         "evaluate", {"artifact_id": "a0", "harness": HARNESS, "task_names": ["add", "sort"], "rollouts_per_task": 2}
     )
     processing = run.end(evaluated("rollout-1", 1.0, "failed"))
-    assert processing == Step("process", {**CONFIG["process"], "evaluation_id": "rollout-1", "set": "rounds-round-1"})
-    training = run.end({"set": "rounds-round-1", "read": 4, "kept": 3})
+    assert processing == Step("process", {**CONFIG["process"], "evaluation_id": "rollout-1", "name": "rounds round 1"})
+    # The processor names the set that it wrote: the round trains that set.
+    training = run.end({"set": "set-1", "read": 4, "kept": 3})
     assert training == Step(
         "train",
         {
             "text": "rounds round 1",
             "session": "",
             "artifact_id": "",
-            "sets": [{"name": "rounds-round-1"}],
+            "sets": [{"name": "set-1"}],
             "train_from": "a0",
         },
     )
@@ -87,7 +88,7 @@ def test_a_round_makes_rollouts_processes_them_trains_and_scores_the_new_artifac
         "number": 1,
         "artifact_id": "a0",
         "rollout": {"evaluation_id": "rollout-1", "mean_score": 1.0},
-        "set": "rounds-round-1",
+        "set": "set-1",
         "kept": 3,
         "training": {"request_id": "r1", "job_id": "job-1"},
         "new_artifact_id": "a1",
@@ -112,19 +113,19 @@ def test_all_rounds_trains_every_set_from_the_start_and_this_round_trains_its_ow
         run.end(evaluated("score-0", 0.5))
         run.round(1, 0.25)
         run.end(evaluated("rollout-2", 1.0))
-        training = run.end({"set": "rounds-round-2", "read": 4, "kept": 4})
+        training = run.end({"set": "set-2", "read": 4, "kept": 4})
         assert isinstance(training, Step)
         return training.request
 
     every = second_training(parameters={"objective": "sft"})
-    assert every["sets"] == [{"name": "rounds-round-1"}, {"name": "rounds-round-2"}]
+    assert every["sets"] == [{"name": "set-1"}, {"name": "set-2"}]
     assert (every["train_from"], every["parameters"]) == ("a0", {"objective": "sft"})
 
     # Round 1 did not improve: ``best`` keeps the start artifact for the rollouts, and ``newest`` takes round 1's.
     own = second_training(data_policy="this_round")
-    assert (own["sets"], own["train_from"]) == ([{"name": "rounds-round-2"}], "a0")
+    assert (own["sets"], own["train_from"]) == ([{"name": "set-2"}], "a0")
     newest = second_training(data_policy="this_round", rollout_with="newest")
-    assert (newest["sets"], newest["train_from"]) == ([{"name": "rounds-round-2"}], "a1")
+    assert (newest["sets"], newest["train_from"]) == ([{"name": "set-2"}], "a1")
 
 
 @pytest.mark.unit
@@ -139,9 +140,7 @@ def test_the_rounds_end_early_without_improvement_or_with_too_few_trajectories()
     few = Run(min_samples=3)
     few.end(evaluated("score-0", 0.5))
     few.end(evaluated("rollout-1", 1.0))
-    assert few.end({"set": "rounds-round-1", "read": 4, "kept": 2}) == Finish(
-        "round 1 kept 2 trajectories, fewer than 3"
-    )
+    assert few.end({"set": "set-1", "read": 4, "kept": 2}) == Finish("round 1 kept 2 trajectories, fewer than 3")
 
 
 @pytest.mark.unit
@@ -156,8 +155,9 @@ def test_a_result_that_a_round_cannot_use_is_rejected_and_changes_no_state() -> 
     with pytest.raises(StepRejectedError, match="no rollout of the evaluation has a score"):
         run.end(evaluated("rollout-1", "failed"))
     run.end(evaluated("rollout-1", 1.0))
-    with pytest.raises(StepRejectedError, match="names no set and kept count"):
-        run.end({"set": "another", "kept": 4})
+    for unusable in ({"kept": 4}, {"set": "", "kept": 4}, {"set": "set-1"}, {"set": "set-1", "kept": True}):
+        with pytest.raises(StepRejectedError, match="names no set and no kept count"):
+            run.end(unusable)
     assert before["rounds"][-1] == {"number": 1, "artifact_id": "a0"}, "a rejected result changes no earlier state"
 
 
@@ -170,7 +170,7 @@ def test_a_result_that_a_round_cannot_use_is_rejected_and_changes_no_state() -> 
         ({"score": {"task_names": ["sum"], "rollouts_per_task": 0}}, "score.rollouts_per_task"),
         ({"score": {"task_names": ["sort"]}}, "share the tasks sort"),
         ({"harness": {}}, "harness is"),
-        ({"process": {"set": "mine"}}, "without evaluation_id and set"),
+        ({"process": {"name": "mine"}}, "without evaluation_id and name"),
         ({"data_policy": "newest"}, "data_policy is one of"),
         ({"rollout_with": "start"}, "rollout_with is one of"),
         ({"max_rounds": 21}, "max_rounds is an integer from 1 to 20"),
