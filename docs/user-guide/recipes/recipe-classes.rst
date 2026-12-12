@@ -35,6 +35,9 @@ and the classes that Reef has. To learn how the classes fit together, read
      - When training publishes a new version, or when its evaluation finishes
        (`When control asks`_)
 
+A recipe file can also name a ``procedure``: a class that decides the steps that Reef takes for a scenario, one after
+the other (`Procedure`_).
+
 Report
 ------
 
@@ -477,3 +480,88 @@ whose config has defaults. The "Config" column says where each class gets its va
 ``Evaluation`` classes that the ``activation`` section of a recipe file names with a config
 (`the activation section <recipe-file.rst#the-activation-section>`__). For a weight recipe, that section
 replaces the recipe's ``evaluation`` class, and a scenario's ``activation`` setting replaces both.
+
+Procedure
+---------
+
+A procedure decides what a scenario does next: evaluate an artifact, process the trajectories of an evaluation, or
+train. Use one for a method that takes its own steps in a fixed or a changing order, such as rounds of rollouts,
+training and scoring. A recipe without a procedure trains from the records that arrive, as the other sections of this
+page describe. A recipe file names the class in ``pipeline.procedure``
+(`The recipe file <recipe-file.rst#a-procedure>`__).
+
+.. code:: text
+
+   class Procedure:                               # reef/control/recipe/procedure.py
+       @classmethod
+       def from_config(cls, config: Mapping[str, Any]) -> Self
+       def next_step(self, state, step, result) -> tuple[Step | Finish, state]
+
+- ``from_config`` builds the procedure from ``pipeline.procedure.config``. Raise ``PluginConfigError`` for a config
+  that the procedure refuses.
+- Control calls ``next_step`` when the procedure starts and each time a step ends.
+
+  - ``state`` is the state that the last call returned, a JSON value. It is ``None`` at the first call.
+  - ``step`` is the step that just ended, and ``result`` its result. Both are ``None`` at the first call.
+  - The result is the next step, or ``Finish(reason)``, and the new state.
+
+- Keep nothing in the object. The state is all that Reef keeps over a restart of control, so the procedure reads
+  only its arguments.
+- The procedure gets only the steps that ended well. A step that fails pauses the procedure (`A paused procedure`_).
+
+A ``Step`` has a ``kind`` and a ``request``:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 14 43 43
+
+   * - ``kind``
+     - ``request``
+     - ``result``
+   * - ``evaluate``
+     - The body of an evaluation request of the scenario
+       (`Evaluations <../../reference/http-api-evaluation.rst>`__), without ``start_id``.
+     - ``evaluation_id``, ``mean_score`` and ``evaluation``, the score of each rollout.
+   * - ``process``
+     - The request of the deployment's trajectory processor. Reef has no processor of its own: without one in the
+       deployment, the step fails.
+     - The processor's result, such as the name of the trajectory set that it wrote.
+   * - ``train``
+     - The body of a training request (``POST /reef/train``): ``text``, the ``sets`` or ``samples`` to train,
+       ``train_from`` and ``parameters``.
+     - ``request_id``, ``job_id``, ``artifact_id``, the artifact of the job's last checkpoint, and the job's
+       ``metrics``.
+
+This procedure evaluates the artifact of its config once, and then finishes:
+
+.. code:: python
+
+   class EvaluateOnce(Procedure):
+       def __init__(self, artifact_id: str) -> None:
+           self.artifact_id = artifact_id
+
+       @classmethod
+       def from_config(cls, config):
+           return cls(config["artifact_id"])
+
+       def next_step(self, state, step, result):
+           if step is None:
+               request = {"artifact_id": self.artifact_id, "harness": {"name": "terminus-2"}}
+               return Step("evaluate", request), {"scores": []}
+           return Finish("the artifact has its score"), {"scores": [result["mean_score"]]}
+
+A paused procedure
+~~~~~~~~~~~~~~~~~~
+
+Reef stores the procedure's state and its current step with the scenario. After a restart of control, the procedure
+goes on with the same step, and Reef does the step's work once.
+
+The scenario's entry of ``GET /reef/status`` shows the procedure under ``procedure``: its ``status`` (``running``, ``paused``,
+``finished`` or ``stopped``), the ``reason`` when it does not run, the current ``step`` and the procedure's own state.
+
+A step that fails pauses the procedure, with the failure as the reason. A paused procedure takes no step until a
+client gives the recipe a command (`Give the recipe a command
+<../../reference/http-api-scenarios.rst#give-the-recipe-a-command>`__):
+
+- ``retry`` runs the step again, as a new attempt: Reef starts a new evaluation, run or training request.
+- ``stop`` ends the procedure. A stopped or finished procedure does not start again.

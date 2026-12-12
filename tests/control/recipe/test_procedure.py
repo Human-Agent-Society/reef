@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Any, Self
 
 import pytest
 
@@ -20,6 +21,7 @@ from reef.control.recipe.interface import (
     RequestTraining,
     StartEvaluation,
     TimePassed,
+    TrainingModeChanged,
 )
 from reef.control.recipe.procedure import Finish, Procedure, RunState, Step, StepRunner
 from reef.core.job_data import JobOutcome, Sample, TrajectorySample
@@ -35,6 +37,10 @@ SCORE = Step("evaluate", {"artifact_id": "a1", "task_names": ["sort"]})
 
 class OneRound(Procedure):
     """Rollouts, processing, training and scoring, once. Its state is the results of the steps that ended."""
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any]) -> Self:
+        return cls()
 
     def next_step(
         self, state: JsonValue, step: Step | None, result: Mapping[str, JsonValue] | None
@@ -146,13 +152,14 @@ def test_a_runner_takes_a_procedure_through_its_steps_and_finishes() -> None:
     assert runner.describe().commands == {"retry", "stop"}
     assert runner.status() == {"inner": True, "procedure": None}
 
+    assert control.give(runner, TrainingModeChanged("manual")) == [], "a new pipeline cannot make a call yet"
     assert control.give(runner, TimePassed(1.0)) == [StartEvaluation("step-0-0", ROLLOUT.request)]
     assert control.give(runner, TimePassed(2.0)) == [], "the step is asked for once"
-    assert control.give(runner, CallFinished("another", result={})) == [] and len(inner.events) == 3
+    assert control.give(runner, CallFinished("another", result={})) == [] and len(inner.events) == 4
     assert control.give(runner, CallFinished("step-0-0", result=EVALUATED)) == [
         ProcessTrajectories("step-1-0", PROCESS.request)
     ]
-    assert len(inner.events) == 3, "the recipe of the stage classes does not get the end of a step's call"
+    assert len(inner.events) == 4, "the recipe of the stage classes does not get the end of a step's call"
     assert control.give(runner, CallFinished("step-1-0", result=PROCESSED)) == [
         RequestTraining("step-2-0", TRAIN.request)
     ]

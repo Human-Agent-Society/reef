@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from reef.control.recipe.procedure import Procedure
 from reef.control.recipe.sources import RecipeSourceError, check_source_digest
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.samples import NoSamples, Samples
@@ -30,6 +31,8 @@ logger = logging.getLogger(__name__)
 #: The keys of the deployment's ``pipeline`` section, one for each stage: the recipe's samples class and its jobs
 #: class.
 PIPELINE_STAGES = ("samples", "jobs")
+#: The key of a ``pipeline`` section that names the recipe's procedure.
+PROCEDURE_KEY = "procedure"
 #: The key of the ``pipeline`` section that names the recipe source of its stages.
 SOURCE_KEY = "source"
 #: The older place of the staleness bound: a key of the samples class's config (``recipe.samples.max-artifact-lag``,
@@ -92,7 +95,7 @@ class PipelineSpec:
 
 @dataclass(frozen=True)
 class PipelineSettings:
-    """The two stages of a recipe's pipeline: each stage's class and its config.
+    """The two stages of a recipe's pipeline, each stage's class and its config, and the recipe's procedure.
 
     Values: ``samples`` names a ``Samples`` class and ``jobs`` a ``Jobs`` class, each
     with the config that the class parses. ``environ`` is the environment that the stages read.
@@ -118,12 +121,17 @@ class PipelineSettings:
     max_artifact_lag: int | None = 0
     #: The digest of the recipe source whose classes the named stages are; None for a pipeline of installed classes.
     source: str | None = None
+    #: The recipe's ``Procedure`` class with its config (``pipeline.procedure``), an installed class; None for a
+    #: recipe that takes no steps of its own.
+    procedure: PluginReference | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.samples, NamedStage):
             Samples.referenced_class(self.samples)
         if not isinstance(self.jobs, NamedStage):
             Jobs.referenced_class(self.jobs)
+        if self.procedure is not None:
+            Procedure.referenced_class(self.procedure)
         named = isinstance(self.samples, NamedStage) or isinstance(self.jobs, NamedStage)
         if self.source is None and named:
             raise PluginConfigError("a stage named by its module alone needs pipeline.source")
@@ -151,18 +159,25 @@ class PipelineSettings:
         section = pipeline_section(value)
         samples, jobs = section.get("samples"), section.get("jobs")
         source = pipeline_source(section.get(SOURCE_KEY))
+        procedure = (
+            None
+            if section.get(PROCEDURE_KEY) is None
+            else Procedure.reference(section[PROCEDURE_KEY], setting="pipeline.procedure")
+        )
         if source is not None:
             return cls(
                 samples=stage_reference(spec.samples, samples, "samples") or named_stage(samples, "samples"),
                 jobs=stage_reference(spec.jobs, jobs, "jobs") or named_stage(jobs, "jobs"),
                 environ=dict(environ),
                 source=source,
+                procedure=procedure,
             )
         return cls(
             samples=stage_reference(spec.samples, samples, "samples")
             or Samples.reference(samples, setting="pipeline.samples"),
             jobs=stage_reference(spec.jobs, jobs, "jobs") or Jobs.reference(jobs, setting="pipeline.jobs"),
             environ=dict(environ),
+            procedure=procedure,
         )
 
     def with_samples_config(self, config: Mapping[str, Any]) -> PipelineSettings:
@@ -184,11 +199,12 @@ class PipelineSettings:
 def pipeline_section(value: object) -> dict[str, Any]:
     """A copy of the ``pipeline`` section ``value``. ``None`` is an empty section.
 
-    ``PluginConfigError``: the section is not a mapping, or it has a key that names no stage and is not ``source``.
+    ``PluginConfigError``: the section is not a mapping, or it has a key that names no stage and is neither
+    ``procedure`` nor ``source``.
     """
     if value is None:
         return {}
-    keys = (*PIPELINE_STAGES, SOURCE_KEY)
+    keys = (*PIPELINE_STAGES, PROCEDURE_KEY, SOURCE_KEY)
     if not isinstance(value, Mapping):
         raise PluginConfigError(f"pipeline must be a mapping with {', '.join(keys)}")
     unknown = sorted(str(key) for key in value if key not in keys)

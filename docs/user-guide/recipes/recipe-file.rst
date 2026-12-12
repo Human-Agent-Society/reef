@@ -31,8 +31,8 @@ A recipe file has these sections:
 - ``recipe`` (required): the recipe class and its settings (`The recipe section <#the-recipe-section>`__).
 - ``activation`` (optional): the rule that decides whether a new artifact serves (`The activation section
   <#the-activation-section>`__).
-- ``pipeline`` (optional): the classes that replace the recipe's samples class or jobs class (`The pipeline section
-  <#the-pipeline-section>`__).
+- ``pipeline`` (optional): the classes that replace the recipe's samples class or jobs class, and the recipe's
+  procedure (`The pipeline section <#the-pipeline-section>`__).
 - ``model`` (optional): the model that the scenario serves, such as a provider's model name (`The model
   <#the-model>`__).
 
@@ -400,6 +400,27 @@ Omit ``pipeline`` to use the recipe's classes. To replace the samples class or t
 The recipe's algorithm decides which untrained samples are stale, and stale samples do not train
 (``recipe.algorithm.max-artifact-lag``, `Algorithm options`_). Reef refuses a ``max-staleness`` key in
 ``recipe.samples``.
+
+A procedure
+~~~~~~~~~~~
+
+A recipe can take steps of its own for a scenario: evaluate an artifact, process the trajectories of an evaluation,
+train. Name the class that decides the steps in ``pipeline.procedure``, with its config:
+
+.. code-block:: yaml
+
+   pipeline:
+     procedure:
+       module: my_package.procedures:EvaluateOnce
+       config: {artifact_id: "..."}
+
+- The class is installed in Reef: a recipe source cannot hold it.
+- Reef refuses a mount whose class is not a ``Procedure``, and a recipe whose config the class refuses.
+- The procedure starts when the scenario's recipe starts. It keeps its state with the scenario, so a restart of
+  control goes on with the same step.
+- A step that fails pauses the procedure. The commands ``retry`` and ``stop`` act on it.
+
+The contract of the class is in `Recipe classes <recipe-classes.rst#procedure>`__.
 
 Classes from uploaded code
 ~~~~~~~~~~~~~~~~~~~~~~~~~~

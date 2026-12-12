@@ -80,6 +80,7 @@ from reef.control.recipe.interface import (
     WithdrawSamples,
     WriteTaskDocuments,
 )
+from reef.control.recipe.procedure import StepRunner, with_procedure
 from reef.control.recipe.stages import NamedStage, PipelineSettings, staleness_rule
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.job_data import JobOutcome, SampleKind, WrittenSamples
@@ -230,6 +231,15 @@ class TrainingPipeline:
         jobs = Jobs.referenced_class(stages.jobs).from_config(
             stages.jobs.config, context=context, samples=samples, environ=stages.environ
         )
+        if stages.procedure is not None:
+            classic = ClassicRecipe(samples, jobs, context, max_artifact_lag=stages.max_artifact_lag)
+            return cls(
+                context,
+                recipe=with_procedure(classic, stages.procedure),
+                staleness_rule=staleness_rule(stages),
+                max_artifact_lag=stages.max_artifact_lag,
+                stores=stores,
+            )
         return cls(
             context,
             samples=samples,
@@ -360,11 +370,13 @@ class TrainingPipeline:
 
     @property
     def classic_recipe(self) -> ClassicRecipe:
-        """The recipe as an object of this process. ``TypeError``: the recipe runs in another process
+        """The recipe of the stage classes as an object of this process: the recipe itself, or the one that its
+        procedure's runner holds (``StepRunner.inner``). ``TypeError``: the recipe runs in another process
         (``RecipeHost``), and control reaches it only through ``RecipeAlgorithm``."""
-        if not isinstance(self.recipe, ClassicRecipe):
+        recipe = self.recipe.inner if isinstance(self.recipe, StepRunner) else self.recipe
+        if not isinstance(recipe, ClassicRecipe):
             raise TypeError(f"the recipe of scenario {self.scenario!r} runs in another process")
-        return self.recipe
+        return recipe
 
     @property
     def samples(self) -> Samples:
