@@ -118,12 +118,6 @@ class SegmentStore(Plugin, ABC):
     @abstractmethod
     def delete(self, partition: str, segment_id: str) -> None: ...
 
-    def check_readable(self, partition: str, segment_ids: Sequence[str]) -> None:
-        """Raise ``SegmentNotFoundError`` unless each segment of ``segment_ids`` has a readable first byte."""
-        first_bytes = self.read(partition, [SegmentLine(segment_id, 0, 1) for segment_id in segment_ids])
-        if len(first_bytes) != len(segment_ids) or not all(len(data) == 1 for data in first_bytes):
-            raise SegmentNotFoundError(f"a segment of {partition!r} has no readable first byte")
-
     @abstractmethod
     def read_directory_uri(self, key: str) -> str | None: ...
 
@@ -135,6 +129,12 @@ class SegmentStore(Plugin, ABC):
 
     @abstractmethod
     def delete_directory(self, key: str) -> None: ...
+
+    def check_readable(self, partition: str, segment_ids: Sequence[str]) -> None:
+        """Raise ``SegmentNotFoundError`` unless each segment of ``segment_ids`` has a readable first byte."""
+        first_bytes = self.read(partition, [SegmentLine(segment_id, 0, 1) for segment_id in segment_ids])
+        if len(first_bytes) != len(segment_ids) or not all(len(data) == 1 for data in first_bytes):
+            raise SegmentNotFoundError(f"a segment of {partition!r} has no readable first byte")
 
     def close(self) -> None:
         """Release the resources of the store. The default holds none."""
