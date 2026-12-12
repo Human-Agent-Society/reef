@@ -74,8 +74,9 @@ from reef.control.recipe.interface import (
     WithdrawSamples,
     WriteTaskDocuments,
 )
-from reef.control.recipe.stages import PipelineSettings, staleness_rule
+from reef.control.recipe.stages import NamedStage, PipelineSettings, staleness_rule
 from reef.core.job_data import JobOutcome, SampleKind, WrittenSamples
+from reef.core.plugins import PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
@@ -207,6 +208,10 @@ class TrainingPipeline:
                 staleness_rule=staleness_rule(stages),
                 max_artifact_lag=stages.max_artifact_lag,
                 stores=stores,
+            )
+        if stages.source is not None or isinstance(stages.samples, NamedStage) or isinstance(stages.jobs, NamedStage):
+            raise PluginConfigError(
+                "a recipe with pipeline.source runs in a process of its own: the deployment sets reef.recipe_host"
             )
         samples = Samples.referenced_class(stages.samples).from_config(
             stages.samples.config, context=context, environ=stages.environ

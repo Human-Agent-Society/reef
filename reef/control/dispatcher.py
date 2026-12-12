@@ -710,8 +710,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             schemas = {kind: None if component is None else component.parameters_schema(kind) for kind in SAMPLE_KINDS}
             return {
                 "scenario": scenario,
-                # The class name of the recipe's jobs class.
-                "jobs": type(pipeline.jobs).__name__,
+                # The class name of the recipe's jobs class, which the recipe reports: it may run in another process.
+                "jobs": pipeline.facts.jobs_class.rpartition(":")[2].rpartition(".")[2],
                 "training_mode": current.trainer.pipeline.training_mode,
                 "status": dict(current.trainer.pipeline_status()),
                 "required_request_types": sorted(rt.value for rt in pipeline.required_request_types),
@@ -1104,7 +1104,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             except ValueError:
                 effective_serving = current.effective_serving_config(ServingConfig())
             stepping = current.stepping_trainers()[0].trainer
-            job_parameters = stepping.pipeline.jobs.context.job_parameters
+            job_parameters = stepping.pipeline.context.job_parameters
             # The job loop reads the component's defaults again when it submits a job, and they are not part of a
             # job's ID (``reef.control.trainers.job_loop.JobLoop.submit``). Here they tell a client what a job would train with.
             component = None if stepping.job_loop is None else stepping.job_loop.component

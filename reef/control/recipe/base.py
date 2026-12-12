@@ -16,7 +16,7 @@ from reef.artifact.components import AcceptAnyArtifact
 from reef.artifact.repository import DefaultStart
 from reef.control.recipe.config_fields import ConfigReader, config_field, reader_field
 from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.stages import PipelineSettings, PipelineSpec, check_max_artifact_lag
+from reef.control.recipe.stages import NamedStage, PipelineSettings, PipelineSpec, check_max_artifact_lag
 from reef.core.activation import ActivationRule
 from reef.core.config import Settings
 from reef.core.evaluation import Evaluation
@@ -384,9 +384,15 @@ class WeightTrainingRecipe(Recipe):
     @property
     def trains_task_jobs(self) -> bool:
         """Whether every job of the recipe is a task job: the ``task_jobs_only`` of the pipeline's jobs class, the
-        ``pipeline`` section's class or else the recipe's :attr:`jobs`."""
-        jobs = type(self).jobs if self.pipeline_stages is None else Jobs.referenced_class(self.pipeline_stages.jobs)
-        return jobs.task_jobs_only
+        ``pipeline`` section's class or else the recipe's :attr:`jobs`. False for a jobs class of a recipe source
+        (``NamedStage``), which control does not import: the recipe reports it (``RecipeFacts.task_jobs_only``),
+        applies its staleness rule itself (``ClassicRecipe.from_stages``), and the mount check checks it
+        (``reef.control.scenario.live_objects.check_source_recipe``)."""
+        if self.pipeline_stages is None:
+            return type(self).jobs.task_jobs_only
+        if isinstance(self.pipeline_stages.jobs, NamedStage):
+            return False
+        return Jobs.referenced_class(self.pipeline_stages.jobs).task_jobs_only
 
     @property
     def max_artifact_lag(self) -> int | None:
