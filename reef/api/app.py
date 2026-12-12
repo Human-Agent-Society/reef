@@ -15,7 +15,7 @@ from aiohttp import web
 from reef.api.auth import normalize_tokens
 from reef.api.cors import configure_browser_access
 from reef.api.inference.routed_chat import register_routed_chat
-from reef.api.inference.service import deployment_replica
+from reef.api.inference.service import adapter_stream_rewrites, deployment_replica
 from reef.api.lifecycle import (
     LifecycleSettings,
     PendingWrites,
@@ -376,7 +376,7 @@ def create_app(
                     dispatcher.live.runtime,
                     upstream_api_key=upstream_api_key,
                     inference_timeout_s=inference_timeout_s,
-                    for_codex=harness_adapter(dispatcher.live) == "codex",
+                    stream_rewrites=adapter_stream_rewrites(harness_adapter(dispatcher.live)),
                     inference_handler=inference_handler,
                     connection_limit=inference_connection_limit,
                 )

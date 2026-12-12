@@ -49,7 +49,12 @@ from reef.api.assembly.server import (
 )
 from reef.api.auth import evaluation_token_for
 from reef.api.inference.routed import ReplicaRecords, add_replica_routing
-from reef.api.inference.service import ServedModelsCache, add_inference_routes, deployment_replica
+from reef.api.inference.service import (
+    ServedModelsCache,
+    adapter_stream_rewrites,
+    add_inference_routes,
+    deployment_replica,
+)
 from reef.api.web import service_application
 from reef.config.settings import ServiceSettings
 from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, deployment_checks, harness_adapter
@@ -112,7 +117,7 @@ class InferenceApp(ServiceApp):
                 runtime,
                 upstream_api_key=settings.upstream_api_key,
                 inference_timeout_s=settings.inference_timeout_s,
-                for_codex=deployment_adapter(settings) == "codex",
+                stream_rewrites=adapter_stream_rewrites(deployment_adapter(settings)),
                 connection_limit=settings.inference_connection_limit,
             ),
         )

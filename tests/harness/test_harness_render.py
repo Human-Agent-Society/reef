@@ -1202,6 +1202,21 @@ def test_opencodes_install_adds_rg_from_the_static_build_of_the_containers_cpu()
     }
 
 
+def test_a_descriptor_declares_its_stream_rewrites_and_refuses_unknown_names(tmp_path) -> None:
+    assert get_adapter("pi").stream_rewrites == ()
+    assert get_adapter("codex").stream_rewrites == ("openrouter_web_search",)
+
+    custom = descriptor_data("pi")
+    custom["run"] = {**custom["run"], "stream_rewrites": ["openrouter_web_search"]}
+    loaded = load_descriptor(write_descriptor(tmp_path, custom))
+    assert loaded.stream_rewrites == ("openrouter_web_search",)
+
+    invalid = descriptor_data("pi")
+    invalid["run"] = {**invalid["run"], "stream_rewrites": ["unknown_rewrite"]}
+    with pytest.raises(DescriptorError, match="unknown rewrites: unknown_rewrite"):
+        load_descriptor(write_descriptor(tmp_path, invalid))
+
+
 def test_opencode_alone_of_the_bundled_adapters_reads_its_task_from_stdin() -> None:
     assert [name for name in BUILTIN_ADAPTERS if get_adapter(name).task_on_stdin] == ["opencode"]
 
