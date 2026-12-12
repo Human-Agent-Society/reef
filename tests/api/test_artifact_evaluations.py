@@ -83,6 +83,7 @@ from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.worker import (
     AGENT_CALLS_METADATA,
     EVALUATIONS_QUEUE,
+    FAILURE_CAUSES_METADATA,
     RETRY_WAIT_METADATA,
     EvaluationRolloutWorker,
     TaskTemplateWorker,
@@ -794,10 +795,21 @@ def test_filtered_rollout_pages_keep_numeric_repeat_order(tmp_path: Path) -> Non
                         assert row["calls"] == {"count": 1, "failed": 0, "prompt_tokens": 3, "completion_tokens": 2}
                     else:
                         assert row["calls"] is None
+                    # The worker wrote a cause for the last attempt of one rollout. The other has the cause of any
+                    # other failure. A rollout that still runs has none.
+                    failed_cause = "sandbox_lost" if repeat == 99_999 else "harness_error"
+                    assert row["cause"] == (failed_cause if state == "failed" else None)
                 if state == "running":
                     for item in taken:
                         assert item is not None
+                        if item.id.endswith(":99999"):
+                            queue.write_metadata(
+                                EVALUATIONS_QUEUE, item.id, FAILURE_CAUSES_METADATA, {"1": "sandbox_lost"}
+                            )
                         queue.fail(EVALUATIONS_QUEUE, item.id, "w", "the sandbox stopped", retryable=False)
+            status = await (await client.get(f"/reef/scenarios/s/evaluations/{evaluation_id}", headers=AUTH)).json()
+            assert status["progress"]["failed"] == 2
+            assert status["progress"]["failed_by_cause"] == {"harness_error": 1, "sandbox_lost": 1}
 
     asyncio.run(run())
 
@@ -1381,11 +1393,12 @@ def test_an_evaluation_on_a_collection_runs_its_eval_tasks_and_scores_each_bench
             queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
             running = (await (await client.get(route, headers=AUTH)).json())["progress"]
             ended = {"ended": 1, "scored": 1, "failed": 0, "cancelled": 0, "running": 0, "mean_score": 1.0}
+            ended |= {"failed_by_cause": {}}
             # The result has no trial-end keys, as one that an older Reef stored: no trial end is known.
             ended |= {"trial_end_known": 0, "timed_out": 0, "truncated": 0}
             assert running["benchmarks"] == [
-                {"benchmark": "lite", "total": 2, **ended},
-                {"benchmark": "full", "total": 4, **ended},
+                {"benchmark": "lite", "total": 2, "scored_share": 0.5, **ended},
+                {"benchmark": "full", "total": 4, "scored_share": 0.25, **ended},
             ]
             for _ in range(3):
                 item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
@@ -1477,14 +1490,14 @@ def test_collection_average_controls_progress_and_activation(
                 # Earlier versions kept the mean of the scored benchmarks after the evaluation ended, and no
                 # trial-end counts.
                 trial_ends = ("trial_end_known", "timed_out", "truncated")
+                newer = (*trial_ends, "failed_by_cause", "scored_share")
                 with dispatcher.locked_scenario("s") as current:
                     store = current.store.evaluations
                     stored = store.read(evaluation_id)
                     kept = store.ended_progress([evaluation_id])[evaluation_id]
-                    older = {key: value for key, value in kept.items() if key not in trial_ends}
+                    older = {key: value for key, value in kept.items() if key not in newer}
                     older["benchmarks"] = [
-                        {key: value for key, value in row.items() if key not in trial_ends}
-                        for row in kept["benchmarks"]
+                        {key: value for key, value in row.items() if key not in newer} for row in kept["benchmarks"]
                     ]
                     store.keep_ended_progress(evaluation_id, stored.finished_at, {**older, "mean_score": 1.0})
                 later = EvaluationReads(dispatcher, EvaluationResults(dispatcher))
@@ -1492,6 +1505,11 @@ def test_collection_average_controls_progress_and_activation(
                 assert progress["mean_score"] is None
                 for counts in (progress, *progress["benchmarks"]):
                     assert [counts[key] for key in trial_ends] == [0, 0, 0]
+                    # Older progress has no causes: each failed rollout has the cause of any other failure.
+                    assert counts["failed_by_cause"] == (
+                        {"harness_error": counts["failed"]} if counts["failed"] else {}
+                    )
+                    assert counts["scored_share"] == counts["scored"] / counts["total"]
                 assert later.summaries_json("s")[0]["progress"]["mean_score"] is None
 
     asyncio.run(run())
@@ -3349,7 +3367,8 @@ def test_an_evaluation_stops_when_too_many_of_its_ended_rollouts_fail_and_report
             await end(0.5, truncated_calls=1)
             await end(0.0, truncated_calls=0)
             await end(None, trial_exception="AgentTimeoutError", truncated_calls=1)
-            for _ in range(5):
+            await end(None, trial_exception="VerifierTimeoutError", truncated_calls=0)
+            for _ in range(4):
                 await end(None)
             answer = await status(client, route, 9)
             assert answer["state"] == "running"
@@ -3370,6 +3389,10 @@ def test_an_evaluation_stops_when_too_many_of_its_ended_rollouts_fail_and_report
             ) == [("AgentTimeoutError", 3)]
             assert progress["eta_seconds"] is not None and progress["eta_seconds"] > 0
             assert progress["benchmarks"] == []
+            # The verifier's error has its cause. An error that the list does not name is a harness error.
+            assert progress["failed_by_cause"] == {"harness_error": 5, "verifier_failed": 1}
+            # 3 of the 12 rollouts of the evaluation have a score.
+            assert progress["scored_share"] == 0.25
             listed = (await (await client.get("/reef/scenarios/s/evaluations", headers=AUTH)).json())["evaluations"]
             assert listed[0]["progress"] == progress | {"eta_seconds": listed[0]["progress"]["eta_seconds"]}
 
@@ -3388,6 +3411,7 @@ def test_an_evaluation_stops_when_too_many_of_its_ended_rollouts_fail_and_report
             page = await (await client.get(f"{route}/rollouts?limit=12&state=failed&calls=false", headers=AUTH)).json()
             assert page["total"] == 7
             assert all(row["error"] != FAILURES_ERROR for row in page["rollouts"])
+            assert sorted(row["cause"] for row in page["rollouts"]) == ["harness_error"] * 6 + ["verifier_failed"]
             progress = (await (await client.get(f"{route}?score_levels=true", headers=AUTH)).json())["progress"]
             assert progress["score_levels"] == {
                 "full": 1,

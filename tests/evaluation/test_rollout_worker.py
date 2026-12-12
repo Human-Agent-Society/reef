@@ -74,6 +74,7 @@ from reef.evaluation.service.worker import (
     CAPACITY_WAIT_ERROR,
     EVALUATIONS_CONTRACT,
     EVALUATIONS_QUEUE,
+    FAILURE_CAUSES_METADATA,
     RETRY_WAIT_METADATA,
     SANDBOX_REQUEUE_COUNT_METADATA,
     SANDBOX_STOP_RECORD_METADATA,
@@ -622,6 +623,9 @@ def test_a_rollout_whose_verifier_sandbox_was_refused_gets_no_score(
     # The agent called the model, but the rollout gets no score of 0.
     assert (item.state, item.result, item.error) == (state, None, error.format(reason=reason))
     assert (item.attempt_count, item.stopped_attempt_count, item.deferred_attempt_count) == (1, given_back, given_back)
+    # A refused request is a failure with a cause. A rollout that waits for capacity has no cause.
+    causes = {"1": "sandbox_start_failed"} if exception_type == "SandboxRequestError" else None
+    assert item.metadata.get(FAILURE_CAUSES_METADATA) == causes
 
 
 def turn(path: str, status: int, response: dict[str, object] | None) -> CapturedTurn:
@@ -1160,6 +1164,7 @@ def test_a_refused_last_call_fails_the_rollout_even_without_an_agent_error(tmp_p
     assert len(bodies) == len(replies)
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert (item.state, item.attempt_count, item.result, item.error) == ("failed", 1, None, PAYMENT_ERROR)
+    assert item.metadata[FAILURE_CAUSES_METADATA] == {"1": "provider_credit"}
 
 
 @pytest.mark.unit
@@ -1183,6 +1188,8 @@ def test_a_refusal_that_reached_the_agent_fails_the_rollout_once_whatever_calls_
     assert lab.statuses == [status for status, _, _ in replies] and len(bodies) == len(replies)
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert (item.state, item.attempt_count, item.result, item.error) == ("failed", 1, None, error)
+    cause = "provider_credit" if error == PAYMENT_ERROR else "provider_access"
+    assert item.metadata[FAILURE_CAUSES_METADATA] == {"1": cause}
 
 
 @pytest.mark.unit
@@ -3194,3 +3201,21 @@ def test_the_handoff_record_is_a_contract_key_that_only_the_lease_holder_writes(
     with pytest.raises(WorkLeaseLostError):
         attempt.save_stop_record()
     assert case.item().metadata[SANDBOX_STOP_RECORD_METADATA] == kept
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("status", "response", "cause"),
+    [
+        (402, {"error": {"message": "no credit"}}, "provider_credit"),
+        (401, {"error": {"message": "invalid key"}}, "provider_access"),
+        (429, {"error": {"message": "busy"}}, "provider_throttled"),
+    ],
+)
+def test_rollout_calls_name_the_cause_of_a_refusal_that_leaves_no_score(status, response, cause):
+    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
+    assert (calls.refusal(trial_failed=True), calls.refusal_cause(trial_failed=True)) == (None, None)
+    calls.call_captured(turn("/v1/chat/completions", status, response))
+    calls.close()
+    assert calls.refusal(trial_failed=False) is not None
+    assert calls.refusal_cause(trial_failed=False) == cause

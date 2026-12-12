@@ -276,6 +276,14 @@ class ModelCallRefusal:
         return text
 
 
+#: The failure cause of a rollout that a provider's limit left with no score (``ROLLOUT_FAILURE_CAUSES``).
+REFUSAL_CAUSES = {
+    UpstreamLimit.PAYMENT: "provider_credit",
+    UpstreamLimit.ACCESS: "provider_access",
+    UpstreamLimit.RATE: "provider_throttled",
+}
+
+
 class CallRefusals:
     """The refusals of one kind of a rollout's calls that leave the rollout with no score.
 
@@ -314,6 +322,10 @@ class CallRefusals:
     def error(self) -> str | None:
         """The error of a rollout that these refusals leave with no score, or None."""
         return None if self.last is None else self.last.reason(self.lasting + self.rate)
+
+    def cause(self) -> str | None:
+        """The failure cause of a rollout that these refusals leave with no score (``REFUSAL_CAUSES``), or None."""
+        return None if self.last is None else REFUSAL_CAUSES[self.last.limit]
 
 
 class PendingCalls:
@@ -414,6 +426,15 @@ class RolloutCalls(CaptureObserver):
             if error is None and trial_failed and self.last_call_refusal is not None:
                 error = self.last_call_refusal.reason(1)
         return error
+
+    def refusal_cause(self, trial_failed: bool) -> str | None:
+        """The failure cause of the refusal that ``refusal`` reports, a name of ``ROLLOUT_FAILURE_CAUSES``, or None
+        exactly when ``refusal`` gives None."""
+        with self.lock:
+            cause = (self.tool_refusals if self.tool_calls_seen else self.all_refusals).cause()
+            if cause is None and trial_failed and self.last_call_refusal is not None:
+                cause = REFUSAL_CAUSES[self.last_call_refusal.limit]
+        return cause
 
     def call_captured(self, turn: CapturedTurn) -> None:
         # The proxy keeps whatever JSON the endpoint answered; only an object can name a refusal.
