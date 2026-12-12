@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypedDict, cast
@@ -194,7 +195,34 @@ def _evaluate(answers: Mapping[str, str], task: str, result: TaskResult) -> floa
     if result.exit_code != 0 or result.residue:
         return 0.0
     response = final_assistant_text(result.trajectory) or result.stdout
-    return 1.0 if _answer_for(answers, task) in response else 0.0
+    gold = _answer_for(answers, task)
+    return 1.0 if _matches_answer(gold, response) else 0.0
+
+
+#: The answer line the skill seed asks for: the final value after ``###``.
+_ANSWER_LINE = re.compile(r"###\s*(\S[^\n]*)")
+
+
+def _matches_answer(gold: str, response: str) -> bool:
+    """Compare a ``### <answer>`` gold against the model's response.
+
+    AIME answers are integers 0-999, so both sides compare numerically once
+    the ``###`` marker is stripped: the pinned train split stores 20 of its
+    90 answers zero-padded to three digits (``033``, ``004``, ...), and raw
+    substring containment scored a numerically-correct ``### 72`` as 0.0
+    against a zero-padded ``### 072`` gold while letting a stray ``### 0335``
+    score 1.0 against ``### 033`` (#1477). Non-integer replies fall back to
+    containment so unusual formats keep the old behaviour.
+    """
+    gold_value = gold.removeprefix("###").strip()
+    matches = _ANSWER_LINE.findall(response)
+    if not matches:
+        return False
+    response_value = matches[-1].strip()
+    try:
+        return int(gold_value) == int(response_value)
+    except ValueError:
+        return gold_value in response_value
 
 
 def feedback(task: str, output: str, score: float) -> str:
