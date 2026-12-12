@@ -289,6 +289,30 @@ class StartEvaluation(RecipeDecision):
 
 
 @dataclass(frozen=True)
+class ProcessTrajectories(RecipeDecision):
+    """Ask the deployment's trajectory processor for one run; its end arrives as ``CallFinished(call_id)``.
+
+    Values: ``call_id`` is a non-empty ID that the recipe chooses. ``request`` is the processor's JSON request, such
+    as the evaluation whose trajectories the run reads and the steps that it applies. Control does not read it. A
+    ``call_id`` starts at most one run, and a decision that repeats a ``call_id`` gets the end of the first one.
+
+    The ``result`` of the ``CallFinished`` of a run that finished is the processor's JSON result, such as the name of
+    the trajectory set that the run wrote and its counts. Its ``error`` says why the processor refused the request,
+    why the run failed, or that the deployment has no trajectory processor.
+    """
+
+    kind: ClassVar[str] = "process_trajectories"
+    call_id: str
+    request: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        check_name(self.call_id, "call_id")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"call_id": self.call_id, "request": dict(self.request)}
+
+
+@dataclass(frozen=True)
 class RequestTraining(RecipeDecision):
     """File a training request of the recipe's scenario; control answers with ``CallFinished(call_id)``.
 
@@ -464,6 +488,8 @@ def decision_from_json(value: Mapping[str, Any]) -> RecipeDecision:
         return RequestSamples(tuple(SetToMake.from_json(entry) for entry in value["sets"]))
     if kind == GenerateTasks.kind:
         return GenerateTasks(value["call_id"], dict(value["request"]))
+    if kind == ProcessTrajectories.kind:
+        return ProcessTrajectories(value["call_id"], dict(value["request"]))
     if kind == RequestTraining.kind:
         return RequestTraining(value["call_id"], dict(value["request"]))
     if kind == StartEvaluation.kind:

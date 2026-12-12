@@ -55,6 +55,7 @@ from reef.control.recipe.interface import (
     MakeNamedSample,
     MakeSamples,
     MarkStale,
+    ProcessTrajectories,
     PutState,
     RecipeAlgorithm,
     RecipeDecision,
@@ -275,7 +276,7 @@ class TrainingPipeline:
         #: the first such job, which then runs in this process (``LocalGenerations``).
         self.generations: GenerationRequests | None = None
         #: Where control keeps the calls that it makes for the recipe outside the trainer's lock (``StartEvaluation``,
-        #: ``RequestTraining``; ``use_recipe_calls``); None in a process that makes none.
+        #: ``RequestTraining``, ``ProcessTrajectories``; ``use_recipe_calls``); None in a process that makes none.
         self.recipe_calls: RecipeCalls | None = None
         #: The recipe's own state by key (``PutState``), for a pipeline without the task storage of a scenario session:
         #: such a pipeline keeps the state in memory, as it keeps its samples.
@@ -565,7 +566,8 @@ class TrainingPipeline:
         - ``RequestSamples``: the sets wait for the next ``produce``, which queues them (``use_sample_queue``).
         - ``GenerateTasks``: the job runs (``task_generations``); ``produce`` gives back how it ended. The results
           whose save failed are saved again first.
-        - ``StartEvaluation``, ``RequestTraining``: the call waits for the object that makes it (``use_recipe_calls``);
+        - ``StartEvaluation``, ``RequestTraining``, ``ProcessTrajectories``: the call waits for the object that makes
+          it (``use_recipe_calls``);
           ``produce`` gives back how it ended.
         - ``WriteTaskDocuments``: each document is written to the trainer's task store, once.
         - ``WithdrawSamples``: each named sample that is the trainer's own and that no job of the trainer trained is
@@ -619,7 +621,7 @@ class TrainingPipeline:
                     self.generation_runner.save_unsaved_results()
                 if not self.task_generations().submit(job):
                     self.refused_jobs.append(decision.call_id)
-            elif isinstance(decision, (StartEvaluation, RequestTraining)):
+            elif isinstance(decision, (StartEvaluation, RequestTraining, ProcessTrajectories)):
                 if self.recipe_calls is None:
                     raise ValueError(
                         f"scenario {self.scenario!r}: the recipe asks control for a call ({decision.kind}), and this "
@@ -947,8 +949,8 @@ class TrainingPipeline:
         self.generations = generations
 
     def use_recipe_calls(self, recipe_calls: RecipeCalls) -> None:
-        """Make the calls that the recipe asks control for (``StartEvaluation``, ``RequestTraining``) through
-        ``recipe_calls``."""
+        """Make the calls that the recipe asks control for (``StartEvaluation``, ``RequestTraining``,
+        ``ProcessTrajectories``) through ``recipe_calls``."""
         self.recipe_calls = recipe_calls
 
     def generated_task_samples(self) -> GeneratedTaskSamples:

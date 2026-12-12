@@ -53,8 +53,16 @@ DATA_STORE_MAINTENANCE_SECONDS = 300.0
 REQUEST_HANDLING_KEY = web.AppKey("reef_request_handling", RequestHandling)
 #: The private lifecycle application of a managed child; ``serve_managed`` serves it on the control socket.
 CONTROL_APPLICATION = web.AppKey("reef_control_application", web.Application)
+#: The runner of the recipes' calls, in an app that makes them (``get_recipe_calls``).
+RECIPE_CALLS_KEY = web.AppKey("reef_recipe_calls", RecipeCallRunner)
 #: The only public routes of a routed deployment: chat completions, feedback, and liveness.
 ROUTED_PUBLIC_ROUTES = frozenset({("POST", "/v1/chat/completions"), ("POST", "/reef/report"), ("GET", "/healthz")})
+
+
+def get_recipe_calls(app: web.Application) -> RecipeCallRunner | None:
+    """The runner of the recipes' calls of a Reef app, or None for an app that makes none. A deployment gives it its
+    trajectory processor before the app starts (``RecipeCallRunner.use_processor``)."""
+    return app.get(RECIPE_CALLS_KEY)
 
 
 def get_dispatcher(app: web.Application) -> Dispatcher:
@@ -425,6 +433,7 @@ def create_app(
 
     app.cleanup_ctx.append(evaluate_new_artifacts)
     if recipe_calls is not None:
+        app[RECIPE_CALLS_KEY] = recipe_calls
 
         async def make_recipe_calls(app: web.Application):
             recipe_calls.open()
