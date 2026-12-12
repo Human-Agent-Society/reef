@@ -24,7 +24,7 @@ from reef.control.recipe.composite import component_recipes
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.host import InProcessHost, ProcessHost, RecipeHost
-from reef.control.trainers.requested_evaluations import RequestedEvaluations
+from reef.control.trainers.recipe_calls import RecipeCalls
 from reef.core.errors import ConfigError, ReefError
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.runs.harness_models import HarnessModels
@@ -90,8 +90,8 @@ class LiveObjects:
     - ``sample_queue`` is the work queue to which the trainers send the record sets whose samples the samples
       service makes (``reef.samples.service.QueuedSampleSets``), or ``None`` when the trainers make all samples
       in this process. Only the value that the dispatcher gives its scenarios has it.
-    - ``requested_evaluations`` is where the trainers keep the evaluations that a recipe asks for
-      (``reef.control.trainers.requested_evaluations.RequestedEvaluations``), or ``None`` in a process that starts none.
+    - ``recipe_calls`` is where the trainers keep the calls that control makes for a recipe outside the trainer's
+      lock (``reef.control.trainers.recipe_calls.RecipeCalls``), or ``None`` in a process that makes none.
     - ``data_service`` is where recipe code reads a scenario's stores, the data service
       (``reef.storage.scenario.data_service.DataServiceReads``), or ``None`` to read them in this process.
     - ``recipe_host`` is where each trainer's recipe runs (``reef.control.recipe.host.RecipeHost``, the deployment's
@@ -121,7 +121,7 @@ class LiveObjects:
     harness_models: HarnessModels | None = None
     sample_queue: WorkQueue | None = None
     samples_in_process: bool = False
-    requested_evaluations: RequestedEvaluations | None = None
+    recipe_calls: RecipeCalls | None = None
     data_service: DataServiceReads | None = None
     recipe_host: RecipeHost = field(default_factory=InProcessHost)
 

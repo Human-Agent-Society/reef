@@ -49,14 +49,18 @@ from reef.api.app import create_app
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.recipe import Recipe
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.interface import CallFinished, RequestTraining
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
@@ -1696,3 +1700,36 @@ def test_a_client_cancels_a_queued_request_and_the_job_of_a_request(tmp_path, op
     ), component.submitted
     # A second cancel changes nothing.
     assert asyncio.run(cancel("two")) == (200, {"scenario": "s", "request_id": "two", "queued": False, "job": None})
+
+
+def test_a_training_request_that_a_recipe_asks_for_is_filed_once_and_trains(tmp_path, open_dispatcher):
+    component = StubTrainingComponent(tmp_path / "checkpoints")
+    dispatcher = open_dispatcher(_RequestJobRecipe(training_mode="manual"), live_objects(component))
+    scenario = dispatcher.get_or_create_scenario("s")
+    dispatcher.accept_record(
+        AgentRecord.create(
+            scenario="s",
+            request_type=RequestType.INFERENCE,
+            payload={"response": {"training": {}}},
+            agent_record_id="a",
+        )
+    )
+    dispatcher.accept_record(report("a"))
+    calls = RecipeCalls()
+    runner = RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher))
+    trainer = scenario.trainer.pipeline.store.trainer
+    body = {"text": "round 1", "session": "", "artifact_id": "", "samples": list(stored_samples_of(dispatcher, "a"))}
+    call = RecipeCall("s", trainer, RequestTraining("round-1", body))
+
+    runner.make(call)
+    runner.make(call)
+    accepted = CallFinished("round-1", result={"request_id": call.key, "samples": len(body["samples"])})
+    assert calls.take("s", trainer) == [accepted, accepted], "the same call again gets the answer of the first"
+    assert became_true(lambda: [job.request_id for job in component.submitted] == [call.key])
+
+    runner.make(RecipeCall("s", trainer, RequestTraining("round-2", {**body, "train_from": "no-such-artifact"})))
+    [refused] = calls.take("s", trainer)
+    assert refused.call_id == "round-2" and "train_from names no artifact of the scenario" in refused.error
+    runner.make(RecipeCall("none", trainer, RequestTraining("round-3", body)))
+    [unknown] = calls.take("none", trainer)
+    assert "unknown scenario" in unknown.error

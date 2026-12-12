@@ -53,10 +53,8 @@ from reef.control.operations.evaluation_results import (
     rollout_work,
     template_work,
 )
-from reef.control.recipe.interface import CallFinished
 from reef.control.scenario.scenario import Scenario
-from reef.control.trainers.requested_evaluations import RequestedEvaluation, RequestedEvaluations
-from reef.core.errors import ReefError, ScenarioNotFoundError
+from reef.core.errors import ReefError
 from reef.core.evaluation import (
     ArtifactEvaluationRequest,
     ArtifactEvaluationSettings,
@@ -93,8 +91,6 @@ logger = logging.getLogger(__name__)
 
 #: The owner that every evaluation of the work queue stores: any service instance reads its rollouts.
 QUEUE_OWNER = "evaluations-queue"
-#: How long the reader of the recipes' requested evaluations waits for one before it reads the open requests again.
-REQUEST_POLL_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -190,18 +186,15 @@ class ArtifactEvaluations:
     ``requires_prepared_templates`` is the deployment's ``evaluation.require_prepared_templates``: each new evaluation
     on e2b runs a trial only from its task's prepared templates (``EvaluationRollout.requires_prepared_templates``).
     If ``pin_task_files`` is true, Reef stores the task files digests when it accepts an evaluation.
-    ``requested_evaluations`` holds the evaluations that the recipes of the trainers ask for, or is None for a process
-    whose recipes start none. ``open_requests`` holds each such request whose evaluation has not ended, by scenario
-    and evaluation ID.
     ``results`` ends each evaluation as its rollouts end. ``reader`` is the thread that reads ``new_artifacts`` while
-    the object is open, else None, and ``request_reader`` the thread that reads ``requested_evaluations``.
+    the object is open, else None.
 
     Purpose: the evaluation write routes call ``supports_keyed_start``, ``start``, ``cancel``, ``retry`` and
     ``resume``, and the scenario update route calls ``configure``. The app gives ``results`` to the
     ``EvaluationReads`` of the evaluation read routes. ``open`` starts ``results`` and the reader of
     ``new_artifacts``; ``close`` stops them. No method reads through ``EvaluationReads``.
     The methods that change evaluations or their settings are ``start``, ``cancel``, ``retry``, ``resume``,
-    ``run_again``, ``configure``, ``accept``, ``evaluate_new``, ``read_new_artifacts`` and ``read_requested_evaluations``.
+    ``run_again``, ``configure``, ``accept``, ``evaluate_new`` and ``read_new_artifacts``.
     """
 
     def __init__(
@@ -210,7 +203,6 @@ class ArtifactEvaluations:
         *,
         task_sandbox_provider: str = "docker",
         new_artifacts: NewArtifacts | None = None,
-        requested_evaluations: RequestedEvaluations | None = None,
         sources: ArtifactSources | None = None,
         requires_prepared_templates: bool = False,
         pin_task_files: bool = False,
@@ -223,9 +215,6 @@ class ArtifactEvaluations:
         self.task_sandbox_provider = task_sandbox_provider
         self.sources = ArtifactSources.from_setting(()) if sources is None else sources
         self.new_artifacts = new_artifacts
-        self.requested_evaluations = requested_evaluations
-        self.open_requests: dict[tuple[str, str], RequestedEvaluation] = {}
-        self.request_reader: threading.Thread | None = None
         self.requires_prepared_templates = requires_prepared_templates
         self.pin_task_files = pin_task_files
         self.queue = dispatcher.queue
@@ -238,18 +227,9 @@ class ArtifactEvaluations:
         if self.new_artifacts is not None and self.reader is None:
             self.reader = threading.Thread(target=self.read_new_artifacts, name="reef-new-artifacts", daemon=True)
             self.reader.start()
-        if self.requested_evaluations is not None and self.request_reader is None:
-            self.request_reader = threading.Thread(
-                target=self.read_requested_evaluations, name="reef-requested-evaluations", daemon=True
-            )
-            self.request_reader.start()
 
     def close(self) -> None:
-        """Stop the readers and ``results``."""
-        if self.requested_evaluations is not None and self.request_reader is not None:
-            self.requested_evaluations.close()
-            self.request_reader.join(timeout=5)
-            self.request_reader = None
+        """Stop the reader and ``results``."""
         if self.new_artifacts is not None and self.reader is not None:
             self.new_artifacts.queue.put(None)
             self.reader.join(timeout=5)
@@ -265,72 +245,6 @@ class ArtifactEvaluations:
                 self.evaluate_new(new)
             except Exception:
                 logger.exception("could not queue the evaluation of artifact %s of %s", new.artifact_id, new.scenario)
-
-    def read_requested_evaluations(self) -> None:
-        """Start each evaluation that ``requested_evaluations`` holds, until it holds None. After each one, and each
-        ``REQUEST_POLL_SECONDS`` without one, give back the end of each open request whose evaluation ended."""
-        if self.requested_evaluations is None:
-            return
-        while True:
-            try:
-                requested = self.requested_evaluations.submitted.get(timeout=REQUEST_POLL_SECONDS)
-            except queue.Empty:
-                submitted: tuple[RequestedEvaluation, ...] = ()
-            else:
-                if requested is None:
-                    return
-                submitted = (requested,)
-            try:
-                for request in submitted:
-                    self.start_requested(request)
-                self.end_requested()
-            except Exception:
-                logger.exception("could not serve the evaluations that the recipes asked for")
-
-    def start_requested(self, requested: RequestedEvaluation) -> None:
-        """Start the evaluation of ``requested`` with its start ID, so a request that comes again starts no second
-        one. Give back a request that the scenario refuses as the call's error, and keep each other request open
-        until its evaluation ends."""
-        if self.requested_evaluations is None:
-            return
-        try:
-            stored = self.start(requested.scenario, {**requested.request, "start_id": requested.start_id})
-        except (ReefError, ValueError, NotImplementedError) as exc:
-            error = str(exc) or type(exc).__name__
-            self.requested_evaluations.deliver(requested, CallFinished(requested.call_id, error=error))
-            return
-        self.open_requests[(requested.scenario, stored.evaluation_id)] = requested
-
-    def end_requested(self) -> None:
-        """Give back the end of each open request whose evaluation ended (``RequestedEvaluations.deliver``): the
-        result of one that finished, and the error of one that failed or that the scenario no longer holds."""
-        if self.requested_evaluations is None:
-            return
-        for (scenario, evaluation_id), requested in list(self.open_requests.items()):
-            try:
-                with self.dispatcher.locked_scenario(scenario) as current:
-                    stored = current.store.evaluations.read(evaluation_id)
-            except ScenarioNotFoundError:
-                stored = None
-            if stored is None:
-                finished = CallFinished(
-                    requested.call_id, error=f"scenario {scenario!r} holds no evaluation {evaluation_id}"
-                )
-            elif stored.result is not None:
-                finished = CallFinished(
-                    requested.call_id,
-                    result={
-                        "evaluation_id": evaluation_id,
-                        "mean_score": stored.mean_score,
-                        "evaluation": stored.result.to_json(),
-                    },
-                )
-            elif stored.error is not None:
-                finished = CallFinished(requested.call_id, error=stored.error)
-            else:
-                continue
-            self.requested_evaluations.deliver(requested, finished)
-            self.open_requests.pop((scenario, evaluation_id))
 
     def evaluate_new(self, new: NewArtifact) -> StoredEvaluation | None:
         """Queue the evaluation of ``new`` with its scenario's settings.

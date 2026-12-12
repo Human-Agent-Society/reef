@@ -289,6 +289,31 @@ class StartEvaluation(RecipeDecision):
 
 
 @dataclass(frozen=True)
+class RequestTraining(RecipeDecision):
+    """File a training request of the recipe's scenario; control answers with ``CallFinished(call_id)``.
+
+    Values: ``call_id`` is a non-empty ID that the recipe chooses. ``request`` is the JSON body of a training request
+    (``POST /reef/train``): its ``text``, the ``sets`` and ``samples`` that its job trains, ``train_from`` and
+    ``parameters``. Control makes the request's ID from ``call_id``. So a ``call_id`` files at most one request, and
+    a decision that repeats a ``call_id`` gets the answer of the first one.
+
+    The ``result`` of the ``CallFinished`` of a request that control queued is ``{"request_id": <ID>, "samples":
+    <count>}``. Its ``error`` says why control refused the request. The request then trains as one that a client
+    filed: the recipe plans its job (``TrainingRequested``) and gets the job's end (``JobEnded``).
+    """
+
+    kind: ClassVar[str] = "request_training"
+    call_id: str
+    request: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        check_name(self.call_id, "call_id")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"call_id": self.call_id, "request": dict(self.request)}
+
+
+@dataclass(frozen=True)
 class SaveTaskResults(RecipeDecision):
     """Save the first rollout result of each train task of ``results`` in the trainer's generated-task store.
 
@@ -439,6 +464,8 @@ def decision_from_json(value: Mapping[str, Any]) -> RecipeDecision:
         return RequestSamples(tuple(SetToMake.from_json(entry) for entry in value["sets"]))
     if kind == GenerateTasks.kind:
         return GenerateTasks(value["call_id"], dict(value["request"]))
+    if kind == RequestTraining.kind:
+        return RequestTraining(value["call_id"], dict(value["request"]))
     if kind == StartEvaluation.kind:
         return StartEvaluation(value["call_id"], dict(value["request"]))
     if kind == SaveTaskResults.kind:

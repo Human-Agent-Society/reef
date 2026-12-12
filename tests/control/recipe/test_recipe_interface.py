@@ -33,6 +33,7 @@ from reef.control.recipe.interface import (
     RecordArrived,
     RecordsConsumed,
     RequestSamples,
+    RequestTraining,
     SamplePatch,
     SampleServiceStarted,
     SampleSet,
@@ -125,6 +126,7 @@ DECISIONS = [
     CallModel("call-9", "judge", {"messages": [{"role": "user", "content": "rate it"}]}),
     RequestSamples((SetToMake("call-3", "trajectory", ("call-2", "call-3"), "call-4"),)),
     GenerateTasks("call-10", {"round": 1}),
+    RequestTraining("call-12", {"text": "round 1", "sets": [{"name": "round-1"}], "train_from": "artifact-1"}),
     StartEvaluation("call-11", {"artifact_id": "artifact-2", "harness": {"name": "terminus-2"}}),
     SaveTaskResults(
         (

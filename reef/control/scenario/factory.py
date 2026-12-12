@@ -321,7 +321,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
         data_store=live.data_store,
         sample_queue=live.sample_queue,
         samples_in_process=live.samples_in_process,
-        requested_evaluations=live.requested_evaluations,
+        recipe_calls=live.recipe_calls,
         recipe_host=live.recipe_host,
     )
 
