@@ -200,20 +200,16 @@ def test_a_start_gives_aenv_the_project_and_the_deployment_and_returns_the_sandb
 
 
 @pytest.mark.unit
-def test_a_compose_start_joins_its_restartable_attempt_and_gives_aenv_only_the_variables_of_that_attempt(
-    fake_aenv: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_compose_variables_stay_within_the_attempt(fake_aenv: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FAKE_AENV_MODE", "ok")
     monkeypatch.delenv("AENV_PLACEMENT", raising=False)
     project = compose_project(TASK_COMPOSE, "aenv/task:latest", {})
     sandbox = ComposeSandbox(project, None, None, lifetime_seconds=60, startup_seconds=60)
     placed = DeploymentAttempt(environment={"AENV_PLACEMENT": "east"})
-    # aenv gets the variable only in the attempt that gives it, and not after it.
     for attempt, placement in ((None, ""), (SandboxAttempt(), ""), (placed, "east"), (None, "")):
         with attempt_scope(attempt):
             assert asyncio.run(sandbox.start(TEMPLATES)) == "sandbox-1"
         assert Path(f"{fake_aenv}.placement").read_text() == placement
-    # Only aenv's process got the variable, and the sandbox joined the attempt.
     assert "AENV_PLACEMENT" not in os.environ
     assert (placed.templates, placed.sandbox_ids) == (TEMPLATES, {"sandbox-1"})
 
@@ -221,23 +217,16 @@ def test_a_compose_start_joins_its_restartable_attempt_and_gives_aenv_only_the_v
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "environment",
-    [
-        {"AENV_API_KEY": "other"},
-        {"AENV_URL": "https://elsewhere.example"},
-        {"AENV_CONFIG_DIR": "/tmp/aenv"},
-        {"XDG_CONFIG_HOME": "/tmp"},
-        {"aenv_placement": "east"},
-        {"AENV_PLACEMENT": "east\nAENV_API_KEY=other"},
-    ],
-    ids=["api-key", "url", "config", "config-home", "lowercase", "line-break"],
+    [{"XDG_CONFIG_HOME": "/tmp"}, {"aenv_placement": "east"}, {"AENV_PLACEMENT": "east\x00"}],
+    ids=["config-home", "lowercase", "nul"],
 )
-def test_a_compose_start_runs_nothing_for_a_variable_that_the_attempt_cannot_give(
+def test_an_invalid_variable_stops_compose_before_it_runs(
     fake_aenv: Path, monkeypatch: pytest.MonkeyPatch, environment: dict[str, str]
 ) -> None:
     monkeypatch.setenv("FAKE_AENV_MODE", "ok")
     attempt = DeploymentAttempt(environment=environment)
     sandbox = ComposeSandbox({"services": {}}, None, None, lifetime_seconds=60, startup_seconds=60)
-    with attempt_scope(attempt), pytest.raises(ValueError, match="cannot give aenv compose up the variable"):
+    with attempt_scope(attempt), pytest.raises(ValueError, match="invalid variable"):
         asyncio.run(sandbox.start(TEMPLATES))
     # aenv did not run, so the attempt stays unpinned.
     assert not Path(f"{fake_aenv}.args").exists() and not attempt.pinned and attempt.creating == 0

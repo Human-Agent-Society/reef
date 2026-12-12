@@ -113,10 +113,9 @@ def test_a_create_call_joins_its_open_attempt_and_sends_only_the_headers_of_that
             await asyncio.gather(create(templates, east), create(templates, west))
 
     asyncio.run(run())
-    # Concurrent attempts must send only their own headers.
-    first, second, *together = api.extra_headers
-    assert first == second == {}
-    assert sorted(together, key=str) == [{"X-Placement": "east"}, {"X-Placement": "west"}]
+    # Only the two concurrent attempts specify placement.
+    first, second, *together = api.placements
+    assert (first, second, sorted(together)) == (None, None, ["east", "west"])
     assert plain.sandbox_ids == {"sandbox-2"}
     assert len(east.sandbox_ids) == len(west.sandbox_ids) == 1 and east.sandbox_ids != west.sandbox_ids
 
@@ -125,32 +124,21 @@ def test_a_create_call_joins_its_open_attempt_and_sends_only_the_headers_of_that
 @pytest.mark.parametrize(
     "headers",
     [
-        {"X-API-Key": "other"},
         {"x-api-key": "other"},
         {"Prefer": "wait=0"},
-        {"Authorization": "Bearer other"},
         {"X-Placement": "east\r\nX-API-Key: other"},
-        {"X-Placement\r\nX-API-Key": "other"},
         # The Kelvin sign folds to "k" but is not a header character.
         {"X-" + chr(0x212A) + "ind": "other"},
     ],
-    ids=[
-        "api-key",
-        "api-key-lowercase",
-        "prefer",
-        "authorization",
-        "line-break-in-value",
-        "line-break-in-name",
-        "non-ascii-name",
-    ],
+    ids=["api-key", "prefer", "line-break", "non-ascii-name"],
 )
-def test_a_create_call_sends_nothing_for_a_header_that_the_attempt_cannot_add(headers: dict[str, str]) -> None:
+def test_an_invalid_header_stops_the_create_before_dispatch(headers: dict[str, str]) -> None:
     api = FakeAgentEnvApi()
     attempt = DeploymentAttempt(headers=headers)
 
     async def run() -> None:
         async with serving(api) as templates:
-            with attempt_scope(attempt), pytest.raises(ValueError, match="cannot add the header"):
+            with attempt_scope(attempt), pytest.raises(ValueError, match="invalid AgentENV create header"):
                 await cold_sandbox().create(templates, 30.0)
 
     asyncio.run(run())

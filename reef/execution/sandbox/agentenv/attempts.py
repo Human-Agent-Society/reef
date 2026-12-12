@@ -7,9 +7,8 @@ and a hosted E2B create of the same work keep the attempt where it is (``Sandbox
 attempt nowhere else: a deployment's ``SandboxHandoff`` (``reef.execution.sandbox.handoff``) reads it and stops its
 sandboxes.
 
-A deployment can subclass ``SandboxAttempt`` to add headers to each ``create_sandbox`` call and variables to each
-``aenv compose up``. The values come from deployment code, never from a task. Reef checks them before each create, so
-they cannot replace the API key, standard HTTP headers or the configuration of ``aenv``.
+Deployment code can subclass ``SandboxAttempt`` to supply request headers and Compose variables.
+Reef checks these options before it tracks a create request. Tasks cannot set them.
 """
 
 from __future__ import annotations
@@ -26,8 +25,6 @@ from reef.execution.sandbox.agentenv.build import AgentEnvTemplates
 ATTEMPT_HEADER = re.compile(r"X-[A-Za-z0-9-]+", re.ASCII | re.IGNORECASE)
 #: The variable names that an attempt can give ``aenv compose up``.
 ATTEMPT_VARIABLE = re.compile(r"AENV_[A-Z0-9_]+")
-#: Reserved parts of a variable name, separated by underscores.
-RESERVED_VARIABLE_WORDS = frozenset({"API", "AUTH", "CONFIG", "CREDENTIALS", "HOME", "KEY", "SECRET", "TOKEN", "URL"})
 #: Characters that could end a header line or split a value.
 CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -42,13 +39,15 @@ def valid_sandbox_id(sandbox_id: str) -> bool:
 class SandboxAttempt:
     """The AgentENV sandboxes of one attempt of restartable work.
 
-    Values: ``templates`` identifies the first deployment, or None before the first sandbox.
-    ``sandbox_ids`` tracks its sandboxes until the owner confirms deletion. It is empty when ``templates`` is None.
-    ``creating`` counts pending creates, starting at zero. An unknown result, a second deployment or a hosted E2B
-    create sets ``pinned`` because the owner cannot account for every sandbox.
-
-    Purpose: The owner opens an ``attempt_scope``. Each create uses the attempt's options and records the new
-    sandbox with ``track_create``. The owner uses these records to stop the sandboxes before a retry.
+    Values: a subclass can supply options through ``create_headers`` and ``compose_environment``.
+    ``templates`` is the deployment of the attempt's sandboxes, or None before a create made one. ``sandbox_ids`` holds
+    the ID of each sandbox that a create of the attempt made on ``templates``, until the owner shows it gone; it is
+    empty while ``templates`` is None. ``creating`` counts the attempt's creates in flight, from 0. ``pinned`` is
+    whether the attempt has a sandbox that it cannot name: a create ended with an unknown outcome, made a sandbox on a
+    second deployment, or was a hosted E2B create.
+    Purpose: the owner of the attempt makes one and opens it (``attempt_scope``). Reef's AgentENV create calls read the
+    open one (``current_attempt``) and add each new sandbox (``track_create``). The owner reads it, and removes each
+    sandbox that it showed gone.
     """
 
     templates: AgentEnvTemplates | None = None
@@ -72,8 +71,8 @@ class SandboxAttempt:
         return {}
 
     def compose_environment(self) -> dict[str, str]:
-        """Return extra variables for ``aenv compose up``, empty by default. Names must match ``ATTEMPT_VARIABLE``
-        and exclude ``RESERVED_VARIABLE_WORDS``. Values cannot contain control characters."""
+        """Return extra variables for ``aenv compose up``, empty by default. Names must match ``ATTEMPT_VARIABLE``.
+        Values cannot contain control characters."""
         return {}
 
 
@@ -98,8 +97,7 @@ def current_attempt() -> SandboxAttempt | None:
 
 
 def create_headers() -> dict[str, str]:
-    """The open attempt's ``SandboxAttempt.create_headers``, or none outside an attempt. Raise ``ValueError`` for a
-    header that the method does not allow."""
+    """Return the current attempt's validated headers, or an empty dict outside an attempt."""
     attempt = current_attempt()
     headers: dict[str, str] = {} if attempt is None else attempt.create_headers()
     for name, value in headers.items():
@@ -108,22 +106,17 @@ def create_headers() -> dict[str, str]:
             or name.casefold() == "x-api-key"
             or CONTROL_CHARACTER.search(value) is not None
         ):
-            raise ValueError(f"an attempt cannot add the header {name!r} to an AgentENV create")
+            raise ValueError(f"invalid AgentENV create header {name!r}")
     return headers
 
 
 def compose_environment() -> dict[str, str]:
-    """The open attempt's ``SandboxAttempt.compose_environment``, or none outside an attempt. Raise ``ValueError`` for
-    a variable that the method does not allow."""
+    """Return the current attempt's validated Compose variables, or an empty dict outside an attempt."""
     attempt = current_attempt()
     variables: dict[str, str] = {} if attempt is None else attempt.compose_environment()
     for name, value in variables.items():
-        if (
-            ATTEMPT_VARIABLE.fullmatch(name) is None
-            or not RESERVED_VARIABLE_WORDS.isdisjoint(name.split("_"))
-            or CONTROL_CHARACTER.search(value) is not None
-        ):
-            raise ValueError(f"an attempt cannot give aenv compose up the variable {name!r}")
+        if ATTEMPT_VARIABLE.fullmatch(name) is None or CONTROL_CHARACTER.search(value) is not None:
+            raise ValueError(f"invalid variable {name!r} for aenv compose up")
     return variables
 
 

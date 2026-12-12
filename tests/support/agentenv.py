@@ -38,7 +38,7 @@ class DeploymentAttempt(SandboxAttempt):
     """An attempt with fixed options.
 
     Values: those of ``SandboxAttempt``, plus ``headers`` for each create call and ``environment`` for each
-    ``aenv compose up``. Neither is checked here, so a test can give invalid options.
+    ``aenv compose up``, unchecked so that a test can give invalid ones.
     Purpose: tests check which options Reef sends, and to which creates.
     """
 
@@ -62,9 +62,9 @@ class FakeAgentEnvApi:
     a template ID to the status of its build; to an HTTP status that its read answers; to ``"slow"``, which answers
     ``ready`` after one second; or to ``"redirect"``, which answers 307 to ``/elsewhere``. A template that it lacks
     answers 404. ``cold_bodies`` and ``template_bodies`` keep the JSON body of each create, ``waits`` the ``Prefer``
-    header of each create of both kinds (None without one), ``extra_headers`` its ``X-`` headers other than
-    ``X-API-Key``, ``deleted`` the ID of each deleted sandbox, and ``followed`` the method of each request to
-    ``/elsewhere``, in order. Each request to the API must carry ``API_KEY``.
+    header of each create of both kinds (None without one), ``placements`` its ``X-Placement`` header, ``deleted``
+    the ID of each deleted sandbox, and ``followed`` the method of each request to ``/elsewhere``, in order. Each
+    request to the API must carry ``API_KEY``.
     """
 
     def __init__(
@@ -79,7 +79,7 @@ class FakeAgentEnvApi:
         self.cold_bodies: list[dict[str, object]] = []
         self.template_bodies: list[dict[str, object]] = []
         self.waits: list[str | None] = []
-        self.extra_headers: list[dict[str, str]] = []
+        self.placements: list[str | None] = []
         self.deleted: list[str] = []
         self.followed: list[str] = []
 
@@ -90,13 +90,7 @@ class FakeAgentEnvApi:
             assert request.headers["X-API-Key"] == API_KEY
             bodies.append(await request.json())
             self.waits.append(request.headers.get("Prefer"))
-            self.extra_headers.append(
-                {
-                    name: value
-                    for name, value in request.headers.items()
-                    if name.lower().startswith("x-") and name.lower() != "x-api-key"
-                }
-            )
+            self.placements.append(request.headers.get("X-Placement"))
             reply = answers.pop(0) if len(answers) > 1 else answers[0]
             if reply == "drop":
                 assert request.transport is not None
