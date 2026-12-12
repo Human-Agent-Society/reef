@@ -20,7 +20,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, get_args
+from typing import Any, Literal, Self, get_args
 
 from reef.control.recipe.interface import (
     CallFinished,
@@ -36,8 +36,10 @@ from reef.control.recipe.interface import (
     RecipeProgress,
     RequestTraining,
     StartEvaluation,
+    TimePassed,
 )
 from reef.core.job_data import TrajectorySample
+from reef.core.plugins import Plugin, PluginReference
 from reef.core.values import JsonValue
 
 StepKind = Literal["evaluate", "process", "train"]
@@ -94,8 +96,11 @@ class Finish:
             raise ValueError("a procedure finishes with a non-empty reason")
 
 
-class Procedure(ABC):
+class Procedure(Plugin, ABC):
     """Decides the steps of one scenario, one at a time.
+
+    A recipe names the class in ``pipeline.procedure``, as ``{module, config}``. Reef calls ``from_config`` with
+    that config once for each trainer of a scenario that mounts the recipe.
 
     Operations: ``next_step(state, step, result)`` returns the step to take now, or ``Finish``, and the procedure's
     new state. ``state`` is the state that the last call returned, a JSON value, and None at the first call.
@@ -107,6 +112,12 @@ class Procedure(ABC):
 
     Purpose: a recipe names one, and ``StepRunner`` runs it.
     """
+
+    @classmethod
+    @abstractmethod
+    def from_config(cls, config: Mapping[str, Any]) -> Self:
+        """Build the procedure from the ``config`` of ``pipeline.procedure``. Raise ``PluginConfigError`` for a
+        config that the procedure refuses."""
 
     @abstractmethod
     def next_step(
@@ -185,12 +196,13 @@ class StepRunner(RecipeAlgorithm):
 
     Values: ``inner`` handles every event but the ends of the runner's own calls and the commands. ``procedure``
     decides the steps. ``run`` is the procedure's ``RunState`` as the runner last stored it, or None before the
-    first event since the runner was built: the runner then reads it from the recipe's state.
+    procedure started since the runner was built: the runner then reads it from the recipe's state.
 
     Operations (``handle``):
 
-    - The first event starts the procedure: its first step when the recipe's state holds none, else the stored step
-      again, when it runs.
+    - The first ``TimePassed`` or command starts the procedure: its first step when the recipe's state holds none,
+      else the stored step again, when it runs. Control gives a new pipeline other events before the pipeline can
+      make a call, so the procedure waits for the first step of the record selection.
     - The end of the current step's call (``CallFinished``): an error pauses the procedure. The result of an
       ``evaluate`` or a ``process`` step ends the step. The answer of a ``train`` step names the queued request,
       and the step waits for the request's job.
@@ -218,11 +230,12 @@ class StepRunner(RecipeAlgorithm):
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         decisions: list[RecipeDecision] = []
-        if self.run is None:
+        if self.run is None and isinstance(event, (TimePassed, CommandGiven)):
             decisions.extend(self.begin(control))
         run = self.run
         if run is None:
-            raise RuntimeError("the procedure has no state after it began")
+            # Control builds a pipeline and gives it events before it can make a call: the procedure waits.
+            return self.inner.handle(event, control)
         if isinstance(event, CommandGiven):
             decisions.extend(self.command(run, event.command))
         elif isinstance(event, CallFinished) and event.call_id == run.call_id:
@@ -331,4 +344,12 @@ class StepRunner(RecipeAlgorithm):
         return {**self.inner.status(), STATE_KEY: None if self.run is None else self.run.to_json()}
 
 
-__all__ = ["Finish", "Procedure", "RunState", "Step", "StepRunner"]
+def with_procedure(inner: RecipeAlgorithm, reference: PluginReference | None) -> RecipeAlgorithm:
+    """``inner`` when ``reference`` is None, else a ``StepRunner`` around ``inner`` that runs the procedure that
+    ``reference`` names, built from its config."""
+    if reference is None:
+        return inner
+    return StepRunner(inner, Procedure.referenced_class(reference).from_config(reference.config))
+
+
+__all__ = ["Finish", "Procedure", "RunState", "Step", "StepRunner", "with_procedure"]

@@ -713,6 +713,7 @@ Where to go next
 - `Recipe classes <../user-guide/recipes/recipe-classes.rst>`__: the full contract of each class, and the classes that Reef has.
 - `Write an algorithm <write-an-algorithm.rst>`__: every member of an algorithm on Slime and Tinker.
 - `Recipes <../user-guide/recipes.rst>`__: the recipes and the algorithms that come with Reef.
-- Less common parts: a recipe for each component (``CompositeRecipe``), a task generator
+- Less common parts: a recipe that takes its own steps, such as rounds of rollouts, training and scoring
+  (`Procedure <../user-guide/recipes/recipe-classes.rst#procedure>`__), a recipe for each component (``CompositeRecipe``), a task generator
   (`Generated tasks <../user-guide/recipes/generated-tasks.rst>`__), and the task scorer and collector of a
   harness recipe (`The recipe file <../user-guide/recipes/recipe-file.rst>`__).

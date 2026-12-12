@@ -1,0 +1,73 @@
+"""A recipe names its procedure in ``pipeline.procedure``, and control runs it in the trainer's pipeline."""
+
+import pytest
+from tests.support.procedures import ListedSteps
+
+from reef.control.recipe.host import stages_from_json, stages_json
+from reef.control.recipe.interface import CallFinished, ProcessTrajectories, StartEvaluation
+from reef.control.recipe.procedure import StepRunner
+from reef.control.recipe.stages import PipelineSettings, PipelineSpec
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
+from reef.core.plugins import PluginConfigError
+from reef.samples.context import PipelineContext
+
+EVALUATE = {"kind": "evaluate", "request": {"artifact_id": "a0", "task_names": ["add"]}}
+PROCESS = {"kind": "process", "request": {"evaluation_id": "e1", "steps": []}}
+PROCEDURE = {"module": "tests.support.procedures:ListedSteps", "config": {"steps": [EVALUATE, PROCESS]}}
+
+
+def stages_with(procedure: object) -> PipelineSettings:
+    return PipelineSettings.from_setting({"procedure": procedure}, spec=PipelineSpec(), environ={})
+
+
+@pytest.mark.unit
+def test_a_pipeline_runs_the_procedure_that_its_recipe_names() -> None:
+    pipeline = TrainingPipeline.of(stages_with(PROCEDURE), PipelineContext("s"))
+    assert isinstance(pipeline.recipe, StepRunner) and isinstance(pipeline.recipe.procedure, ListedSteps)
+    assert pipeline.facts.commands == {"retry", "stop"}
+    assert pipeline.samples is pipeline.recipe.inner.samples, "control still reads the stage classes of the recipe"
+    calls = RecipeCalls()
+    pipeline.use_recipe_calls(calls)
+
+    pipeline.produce()
+    evaluation = calls.submitted.get_nowait()
+    assert evaluation == RecipeCall("s", "", StartEvaluation("step-0-0", EVALUATE["request"]))
+    calls.deliver(evaluation, CallFinished("step-0-0", result={"evaluation_id": "e1", "mean_score": 1.0}))
+    pipeline.produce()
+    processing = calls.submitted.get_nowait()
+    assert processing == RecipeCall("s", "", ProcessTrajectories("step-1-0", PROCESS["request"]))
+    calls.deliver(processing, CallFinished("step-1-0", error="this deployment has no trajectory processor"))
+    pipeline.produce()
+
+    status = pipeline.recipe.status()["procedure"]
+    assert (status["status"], status["reason"]) == ("paused", "this deployment has no trajectory processor")
+    assert pipeline.queries.state("procedure") == status, "the procedure's state is the recipe's stored state"
+    pipeline.give_command("stop", {})
+    assert pipeline.queries.state("procedure")["status"] == "stopped"
+    assert calls.submitted.empty()
+
+
+@pytest.mark.unit
+def test_a_pipeline_without_a_procedure_runs_the_recipe_of_its_stage_classes() -> None:
+    pipeline = TrainingPipeline.of(stages_with(None), PipelineContext("s"))
+    assert not isinstance(pipeline.recipe, StepRunner) and pipeline.facts.commands == frozenset()
+
+
+@pytest.mark.unit
+def test_the_procedure_goes_to_a_recipe_in_its_own_process_with_the_stages() -> None:
+    stages = stages_with(PROCEDURE)
+    read = stages_from_json(stages_json(stages))
+    assert read.procedure == stages.procedure and read.procedure is not None
+    assert stages_from_json(stages_json(stages_with(None))).procedure is None
+
+
+@pytest.mark.unit
+def test_a_pipeline_refuses_a_procedure_that_is_no_procedure_class_or_whose_config_it_refuses() -> None:
+    with pytest.raises(PluginConfigError, match=r"pipeline\.procedure"):
+        stages_with({"module": "reef.samples:NoSamples"})
+    with pytest.raises(PluginConfigError, match="unknown key"):
+        PipelineSettings.from_setting({"procedures": PROCEDURE}, spec=PipelineSpec(), environ={})
+    refused = stages_with({"module": "tests.support.procedures:ListedSteps", "config": {"rounds": 3}})
+    with pytest.raises(PluginConfigError, match="a list of"):
+        TrainingPipeline.of(refused, PipelineContext("s"))
