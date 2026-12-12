@@ -43,9 +43,12 @@ SECOND_REQUEST = [*FIRST_REQUEST, {"role": "assistant", "content": "make"}, {"ro
 HINTED_TASK = f"{TASK}\n\n" + DEFAULT_HINT_TEMPLATE.replace("{context}", HINT)
 
 
-def inference_record(agent_record_id: str, messages: list[dict[str, Any]], reply: str) -> AgentRecord:
+def inference_record(
+    agent_record_id: str, messages: list[dict[str, Any]], reply: str, finish_reason: str = "stop"
+) -> AgentRecord:
     """A served call: the request and the reply, with no training tensors."""
-    payload = {"messages": messages, "response": {"choices": [{"message": {"role": "assistant", "content": reply}}]}}
+    choice = {"message": {"role": "assistant", "content": reply}, "finish_reason": finish_reason}
+    payload = {"messages": messages, "response": {"choices": [choice]}}
     return AgentRecord.create(
         scenario="terminal",
         request_type=RequestType.INFERENCE,
@@ -162,6 +165,38 @@ def test_a_failed_attempt_without_a_hint_stays_in_its_job_without_a_target() -> 
     (sample,) = batch.samples
     assert sample.metadata["teacher"]["messages"] is None
     assert sample.training["distill_sample_weight"] == 0.0
+
+
+@pytest.mark.unit
+def test_the_hint_goes_before_the_text_that_insert_before_names() -> None:
+    request = [{"role": "user", "content": "Solve: fix the build.\n\nRules of the agent: one command at a time."}]
+    block = DEFAULT_HINT_TEMPLATE.replace("{context}", HINT)
+
+    def teacher_message(insert_before: str) -> str:
+        processor = opsd_pipeline(insert_before=insert_before)
+        processor.push(inference_record("i1", request, "make"))
+        processor.push(report_record(("i1",), 0.0))
+        (sample,) = processor.build_job_data(1).samples
+        return sample.metadata["teacher"]["messages"][0]["content"]
+
+    # The hint follows the task, and the agent's own rules follow the hint.
+    assert teacher_message("Rules of the agent") == (
+        f"Solve: fix the build.\n\n{block}\n\nRules of the agent: one command at a time."
+    )
+    # Without the setting, and with a text that the message does not hold, the hint ends the message.
+    for absent in ("", "no such text"):
+        assert teacher_message(absent) == f"{request[0]['content']}\n\n{block}"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("score", [0.0, 1.0])
+def test_an_attempt_whose_only_reply_the_token_limit_cut_makes_no_sample(score: float) -> None:
+    processor = opsd_pipeline()
+    processor.push(inference_record("i1", FIRST_REQUEST, "make", finish_reason="length"))
+    processor.push(report_record(("i1",), score))
+
+    assert processor.ready(1) is False
+    assert processor.holds_job_data(1) is False
 
 
 @pytest.mark.unit

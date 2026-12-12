@@ -8,7 +8,7 @@ of solved attempts of each step.
 
 Run it against ``serve.yaml`` beside this file, once the scenario ``opsd-quickstart`` mounts ``recipe.yaml``
 (``reef scenario mount``). ``OPSD_HINTS`` names the hint file, ``work/hints.json`` by default, and ``OPSD_STEPS``
-sets the number of steps. Each step saves a checkpoint of about 13 GB.
+sets the number of steps. Each step saves a checkpoint; the deployment keeps the latest ones.
 """
 
 import json
@@ -33,16 +33,18 @@ def wait_until_the_model_serves() -> None:
         time.sleep(5)
 
 
-def attempt(question: str) -> tuple[str, str]:
-    """One model call through Reef, without a hint; return the answer and the call's receipt."""
+def attempt(question: str) -> tuple[str, str, bool]:
+    """One model call through Reef, without a hint; return the answer, the call's receipt, and whether the reply
+    ended by itself."""
     request = {
         "model": "active",
         "messages": [{"role": "user", "content": question}],
-        "max_tokens": 256,
+        "max_tokens": 512,
         "temperature": 1.0,
     }
     body, receipt = client.inference_with_record(SCENARIO, "/v1/chat/completions", request)
-    return body["choices"][0]["message"]["content"], receipt
+    choice = body["choices"][0]
+    return choice["message"]["content"] or "", receipt, choice.get("finish_reason") == "stop"
 
 
 def report_attempt(receipt: str, reward: float, hint: str) -> None:
@@ -66,17 +68,25 @@ client.post("/reef/scenarios", SCENARIO, {"name": SCENARIO})
 wait_until_the_model_serves()
 
 commit_number = 0
+attempts = 0
 for step in range(STEPS):
     solved = 0.0
-    for index in range(REPORTS_PER_STEP):
-        task = TASKS[(step * REPORTS_PER_STEP + index) % len(TASKS)]
+    reported = 0
+    while reported < REPORTS_PER_STEP:
+        task = TASKS[attempts % len(TASKS)]
+        attempts += 1
         # 1. The served model attempts the task on its own. The receipt names this call.
-        answer, receipt = attempt(task["question"])
+        answer, receipt, complete = attempt(task["question"])
+        # A reply that the token limit cut trains nothing, and Reef makes no sample of it: the next task takes
+        # its place in the step.
+        if not complete:
+            continue
         # 2. The client scores the attempt. A task that the stronger model did not solve has no hint.
         reward = score(answer, task["answer"])
         solved += reward
         # 3. The report gives the score and the hint. The hint reaches the teacher of a failed attempt only.
         report_attempt(receipt, reward, HINTS.get(task["name"], ""))
+        reported += 1
     # 4. Reef trains one step on the eight reports and serves the new version.
     while (commit := new_version(commit_number)) is None:
         time.sleep(10)

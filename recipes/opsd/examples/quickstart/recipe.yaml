@@ -3,7 +3,7 @@
 #   reef scenario mount opsd-quickstart recipes/opsd/examples/quickstart/recipe.yaml
 # The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
 # training host.
-model: ~/models/Qwen2.5-1.5B-Instruct
+model: ~/models/Qwen3.5-9B
 recipe:
   implementation: reef.control.recipe:WeightTrainingRecipe
   # A report holds one attempt at a task, its score, and the hint of the task as metadata.teacher_context.
@@ -18,7 +18,7 @@ recipe:
         rollout-batch-size: 8
         global-batch-size: 8
         n-samples-per-prompt: 1
-        rollout-max-response-len: 256
+        rollout-max-response-len: 512
         optimizer: adam
         lr: 1e-5
         lr-decay-style: constant

@@ -32,6 +32,7 @@ from reef.config.layout import deployment_config_arguments, public_name, transla
 from reef.config.settings import recipe_config_arguments, service_config_arguments
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.deploy.generator import GeneratorSettings
+from reef.deploy.hinter import HinterSettings
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.executor.config import ExecutorSettings, WorkerResources
 from reef.inference.http import InferenceProxySettings
@@ -217,6 +218,12 @@ DEPLOYMENT_FILE_SECTIONS = (
         ("generator",),
         "The generator process, which writes, checks and runs Harbor tasks.",
         (Table("generator", GeneratorSettings),),
+    ),
+    Section(
+        "Hinter",
+        ("hinter",),
+        "The hinter engines: a frozen model that a recipe's script asks for hints. No training job reads them.",
+        (Table("hinter", HinterSettings),),
     ),
     Section(
         "Executors",

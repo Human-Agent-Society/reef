@@ -37,9 +37,9 @@ class OpsdSettings(DistillAlgorithmSettings):
     The defaults are the ones of the terminal agent runs that the method comes from: the forward KL on the
     teacher's 64 highest ids with one bucket for the rest of the vocabulary, no importance weight, and a
     self-teacher that moves toward the policy by 0.01 after every step. ``anchor_checkpoint`` names the weights
-    that score the solved attempts. Empty keeps a copy of the weights that the worker starts with, which is the
-    base model on a fresh start. A run that restarts from a trained checkpoint names the base model here, because
-    a worker does not keep the copy across a restart.
+    that score the solved attempts. Empty selects the model of the scenario, which every job's workers can load:
+    a job's workers start from the checkpoint of the job before, so their own weights are not the weights of the
+    start.
     """
 
     teacher: str = "self"
@@ -50,7 +50,7 @@ class OpsdSettings(DistillAlgorithmSettings):
     teacher_update_rate: float = 0.01
     importance_sampling_cap: float = 0.0
     skip_response_tokens: int = 0
-    #: The checkpoint of the weights that score the solved attempts; empty keeps the weights of the worker's start.
+    #: The checkpoint of the weights that score the solved attempts; empty selects the model of the scenario.
     anchor_checkpoint: str = ""
 
     def __post_init__(self) -> None:

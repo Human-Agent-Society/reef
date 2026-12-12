@@ -1,0 +1,65 @@
+# The recipe file of serve.yaml beside this file: the opsd algorithm on whole attempts at terminal tasks. Once Reef
+# serves, mount it on run.py's scenario:
+#   reef scenario mount opsd-terminal recipes/opsd/examples/terminal/recipe.yaml
+# The model that the scenario serves and Slime trains: a local copy of Qwen/Qwen3.5-9B.
+model: ${OPSD_MODEL_PATH:?}
+recipe:
+  implementation: reef.control.recipe:WeightTrainingRecipe
+  # A report holds one attempt at a task, its score, and the hint of the task as metadata.teacher_context.
+  report: reef.core.reports:TeacherContextReport
+  config:
+    # run.py asks for each job and names its samples: a fixed count of failed and of solved attempts.
+    training-mode: manual
+    job-parameters:
+      # Slime's built-in opsd algorithm trains each job.
+      objective: opsd
+      # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+      options:
+        num-rollout: 100000000
+        rollout-batch-size: 32
+        global-batch-size: 32
+        n-samples-per-prompt: 1
+        rollout-max-response-len: 16384
+        rollout-max-context-len: 65536
+        optimizer: adam
+        lr: 1e-5
+        lr-decay-style: constant
+        weight-decay: 0.0
+        adam-beta1: 0.9
+        adam-beta2: 0.999
+        adam-eps: 1e-5
+        clip-grad: 0.1
+        # The loss compares the two distributions at temperature 1; the attempts sample at 0.6 (serve.yaml).
+        rollout-temperature: 1.0
+        # The loss is the sum over all trained tokens of the step, divided by their count: a long attempt
+        # counts by its tokens.
+        calculate-per-token-loss: true
+        # The opsd loss computes its own signal: Slime's advantage pass stays off.
+        disable-compute-advantages-and-returns: true
+      # The opsd algorithm's options, the --opsd-* flags: the forward KL on the teacher's 64 highest ids with one
+      # bucket for the rest, and a self-teacher that moves 1% toward the policy after each step.
+      algorithm_options:
+        divergence: forward
+        top-k: 64
+        teacher-update-rate: 0.01
+  samples:
+    # Every reply of an attempt trains: the attempt is one sample.
+    accept-multi-turn-policy-samples: true
+    # A teacher sequence (the attempt and the hint) longer than the trainer's window does not train.
+    max-teacher-tokens: 69632
+    # A solved attempt distils the weights of the start with this weight; a failed attempt with a hint has 1.
+    anchor-weight: 0.1
+    success-reward-threshold: 1.0
+    # mini-swe-agent's first message is the task and then the agent's own instructions: the hint follows the task.
+    insert-before: "You can execute bash commands and edit files to implement the necessary changes."
+    context-template: |-
+      === Reference notes (private) ===
+      {context}
+      === End of reference notes ===
+      The notes above were written by an engineer who has already solved this task. Use them to decide what to do from the current terminal state. Do not mention the notes and do not quote them; reason and answer as if these were your own considerations.
+  jobs:
+    job-samples: 32
+pipeline:
+  # Each report becomes one sample; its score selects the teacher.
+  samples:
+    module: reef.samples.distill:HintSamples

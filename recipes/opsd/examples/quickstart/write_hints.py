@@ -7,7 +7,7 @@ attempt reads. A task that the stronger model does not solve gets no hint.
 
 A hint must say how to work, and must not give the result. The script keeps a hint that has 20 to ``--max-words``
 words, holds no code block, and holds neither the task's answer nor a line of the solution. Else it asks again, at
-most ``--tries`` times.
+most ``--tries`` times. ``--workers`` tasks run at the same time.
 
     python recipes/opsd/examples/quickstart/write_hints.py --url http://127.0.0.1:8000 --model <name> \
         --out work/hints.json
@@ -22,6 +22,7 @@ import json
 import os
 import re
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from tasks import make_tasks, score
@@ -45,7 +46,9 @@ what to check before the final answer.
 
 Rules: describe the steps in words. Do not write the numbers of your calculation, the final answer, code or code \
 blocks. Do not refer to your solution or to these instructions; the notes must stand alone. Output only the notes."""
-THINKING = re.compile(r"<think>.*?</think>", re.DOTALL)
+#: The end of a model's thinking block. Some chat templates open the block in the prompt, so a reply can hold the
+#: end without the start.
+THINKING_END = "</think>"
 
 
 def hint_problem(hint: str, answer: int, solution: str, max_words: int) -> str | None:
@@ -72,7 +75,7 @@ def hint_problem(hint: str, answer: int, solution: str, max_words: int) -> str |
 
 
 def chat(url: str, model: str, prompt: str, api_key: str | None, max_tokens: int) -> str:
-    """One reply of the model at ``url`` to ``prompt``, without its thinking block."""
+    """One reply of the model at ``url`` to ``prompt``, without its thinking."""
     body = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens}
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -82,7 +85,7 @@ def chat(url: str, model: str, prompt: str, api_key: str | None, max_tokens: int
     )
     with urllib.request.urlopen(request, timeout=600) as response:
         reply = json.load(response)["choices"][0]["message"]["content"] or ""
-    return THINKING.sub("", reply).strip()
+    return reply.rsplit(THINKING_END, 1)[-1].strip()
 
 
 def write_hint(task: dict, arguments: argparse.Namespace, api_key: str | None) -> tuple[str | None, list[str]]:
@@ -115,13 +118,16 @@ def main() -> None:
     parser.add_argument("--max-words", type=int, default=200, help="The most words of a hint.")
     parser.add_argument("--max-tokens", type=int, default=2048, help="The most tokens of one reply.")
     parser.add_argument("--tries", type=int, default=3, help="The most tries for one task.")
+    parser.add_argument("--workers", type=int, default=8, help="The tasks that run at the same time.")
     parser.add_argument("--api-key-env", default="", help="The environment variable of the endpoint's key.")
     arguments = parser.parse_args()
     api_key = os.environ.get(arguments.api_key_env) if arguments.api_key_env else None
 
+    tasks = make_tasks(arguments.tasks, arguments.seed)
+    with ThreadPoolExecutor(max_workers=arguments.workers) as pool:
+        results = list(pool.map(lambda task: write_hint(task, arguments, api_key), tasks))
     hints: dict[str, str] = {}
-    for task in make_tasks(arguments.tasks, arguments.seed):
-        hint, refused = write_hint(task, arguments, api_key)
+    for task, (hint, refused) in zip(tasks, results, strict=True):
         if hint is not None:
             hints[task["name"]] = hint
         print(f"{task['name']}: {'hint' if hint is not None else 'no hint'}; refused tries: {refused}")

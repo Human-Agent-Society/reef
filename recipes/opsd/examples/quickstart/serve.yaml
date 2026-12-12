@@ -1,4 +1,4 @@
-# OPSD on two GPUs: Qwen2.5-1.5B-Instruct, one GPU trains and one GPU serves. See client.py beside this file.
+# OPSD on two GPUs: Qwen3.5-9B with all its weights, one GPU trains and one GPU serves. See client.py beside this file.
 # Start it, then mount the recipe file beside it on the client's scenario:
 #   reef serve -c recipes/opsd/examples/quickstart/serve.yaml
 #   reef scenario mount opsd-quickstart recipes/opsd/examples/quickstart/recipe.yaml
@@ -13,14 +13,30 @@ inference:
   tensor-parallel-size: 1
   options:
     router-port: 30000
+    context-length: 4096
+  handler-factory: reef.inference.engines.sglang.chat:SGLangInferenceHandler
+  handler-config:
+    # Thinking off, so a reply fits the client's token limit. The trainer renders with the same setting below.
+    chat_template_kwargs:
+      enable_thinking: false
 
 # Slime: where it saves, the batch, the model's architecture, the optimizer.
 training:
   backend: slime
+  ready-timeout: 3600
   config:
     checkpoint_dir: work/checkpoints
+    # Keep only the latest Megatron checkpoints: one holds the weights and the optimizer state.
+    checkpoint_retention:
+      max_storage_fraction: 0.8
+      min_free_space_fraction: 0.1
+      policy: latest
   options:
+    reef-checkpoint-max-storage-fraction: ${training.config.checkpoint_retention.max_storage_fraction}
+    reef-checkpoint-min-free-space-fraction: ${training.config.checkpoint_retention.min_free_space_fraction}
+    reef-checkpoint-policy: ${training.config.checkpoint_retention.policy}
     megatron-to-hf-mode: bridge
+    apply-chat-template-kwargs: '{"enable_thinking": false}'
     load: ${training.config.checkpoint_dir}/megatron
     save: ${training.config.checkpoint_dir}/megatron
     save-interval: 1
@@ -31,14 +47,34 @@ training:
     num-gpus-per-node: 2
     tensor-model-parallel-size: 1
     pipeline-model-parallel-size: 1
+    # The distillation loss and the teachers' passes support context parallel size 1 only.
+    context-parallel-size: 1
     seq-length: 2048
-    # Qwen2.5 architecture flags beyond the sizes that Reef reads from the model's config.
-    padded-vocab-size: 151936
-    position-embedding-type: rope
-    swiglu: true
+    attention-softmax-in-fp32: true
+    accumulate-allreduce-grads-in-fp32: true
+    attention-backend: flash
+    recompute-granularity: full
+    recompute-method: uniform
+    recompute-num-layers: 1
+    # The optimizer state stays in host memory, so all the weights of the 9B model train on one GPU.
+    use-distributed-optimizer: true
+    optimizer-cpu-offload: true
+    overlap-cpu-optimizer-d2h-h2d: true
+    use-precision-aware-optimizer: true
+    # Qwen3.5 architecture flags beyond the sizes that Reef reads from the model's config.
+    spec:
+      - slime_plugins.models.qwen3_5
+      - get_qwen3_5_spec
     disable-bias-linear: true
-    add-qkv-bias: true
+    qk-layernorm: true
+    use-gated-attention: true
+    attention-output-gate: true
     normalization: RMSNorm
+    apply-layernorm-1p: true
+    position-embedding-type: rope
+    rotary-percent: 0.25
+    swiglu: true
+    vocab-size: 248320
 storage:
   artifact-repository: work/artifacts.git
   artifact-work-dir: work/artifact-work

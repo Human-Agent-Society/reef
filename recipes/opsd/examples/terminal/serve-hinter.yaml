@@ -1,0 +1,44 @@
+# The hinter of OPSD on terminal tasks: OPSD_HINTER_GPUS engines of the hint model, one GPU each, and nothing else.
+# hint_tasks.py beside this file asks them for the hints of the tasks, before any training:
+#   reef serve -c recipes/opsd/examples/terminal/serve-hinter.yaml
+#   python recipes/opsd/examples/terminal/hint_tasks.py --hinter-url http://127.0.0.1:30100 ...
+# Stop it before serve.yaml starts: the two files use the same GPUs.
+reef:
+  host: 127.0.0.1
+  port: 8900
+  token: ${REEF_TOKEN}
+  run-dir: ${OPSD_RUN_DIR:?}/hinter-stack
+  ready-timeout: 3600
+# No scenario serves or trains here: the engines of the hinter are the only model of the deployment.
+inference:
+  backend: none
+# No job runs on this deployment. The Slime component still wants a place for its checkpoints when it starts.
+training:
+  backend: slime
+  options:
+    load: ${OPSD_RUN_DIR:?}/hinter-stack/megatron
+    save: ${OPSD_RUN_DIR:?}/hinter-stack/megatron
+    save-interval: 1
+    save-hf: ${OPSD_RUN_DIR:?}/hinter-stack/hf/{rollout_id}
+hinter:
+  model-path: ${OPSD_HINTER_MODEL:?}
+  num-gpus: ${OPSD_HINTER_GPUS:?}
+  tensor-parallel-size: 1
+  port: 30100
+  ready-timeout: 3600
+  options:
+    # The hinter attempts each task as the student does, with 65536 tokens of context, and answers tool calls.
+    context-length: 65536
+    mem-fraction-static: 0.85
+    reasoning-parser: qwen3
+    tool-call-parser: qwen3_coder
+storage:
+  artifact-repository: ${OPSD_RUN_DIR:?}/hinter-stack/artifacts.git
+  artifact-work-dir: ${OPSD_RUN_DIR:?}/hinter-stack/artifact-work
+  artifact-cache-dir: ${OPSD_RUN_DIR:?}/hinter-stack/artifact-cache
+  agent-record-dir: ${OPSD_RUN_DIR:?}/hinter-stack/agent-record
+execution:
+  training: ray
+observability:
+  wandb:
+    enabled: false

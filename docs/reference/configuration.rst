@@ -78,6 +78,8 @@ A deployment file can have these sections:
      - The Harbor tasks that Reef imports.
    * - ``generator``
      - The generator process, which writes, checks and runs Harbor tasks (`The generator section`_).
+   * - ``hinter``
+     - Frozen model engines that a recipe's script asks for hints (`The hinter section`_).
    * - ``execution`` and ``executors``
      - Where each kind of worker runs, and named executor profiles.
    * - ``sandbox``
@@ -128,6 +130,35 @@ Install Harbor and the sandbox provider on the generator host. With Tinker, inst
      - ``reef-infra[modal]``, ``MODAL_TOKEN_ID`` and ``MODAL_TOKEN_SECRET``
 
 The `settings reference <configuration-settings.rst#generator>`__ lists the keys of the section.
+
+The ``hinter`` section
+----------------------
+
+The ``hinter`` section starts frozen SGLang engines of one model beside the Reef server, on Ray, with their own
+GPUs. Reef starts one engine for every ``hinter.tensor-parallel-size`` GPUs of ``hinter.num-gpus``. Engine ``N`` is the
+process ``hinter-N``. It listens on ``hinter.port + N`` and answers OpenAI chat requests under ``/v1``. The engines
+stop with the deployment.
+
+A hinter is not the ``teacher`` section:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Section
+     - Who calls it
+     - What a training job gets
+   * - ``teacher``
+     - Every distillation job of the deployment, which asks it for the token scores of its samples.
+     - The engine's address.
+   * - ``hinter``
+     - A recipe's own script, which asks it for text such as a hint.
+     - Nothing. A hint reaches a job only as the metadata of a sample.
+
+The Reef server does not wait for the engines and records none of their calls. A script that needs them waits for
+``/health`` of each one. A deployment with ``inference.backend: none`` can hold the section: the engines serve the
+model of the section, not a scenario's.
+
+The `settings reference <configuration-settings.rst#hinter>`__ lists the keys of the section.
 
 How Reef reads values
 ---------------------

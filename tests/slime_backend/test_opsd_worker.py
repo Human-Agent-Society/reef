@@ -8,14 +8,17 @@ replaced by plain ones, and compare them with the library's functions.
 
 from __future__ import annotations
 
+import sys
 from argparse import Namespace
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
 
 torch = pytest.importorskip("torch")
 
-from tests.support.distill_cpu import install_cpu_batch_adapters
+from tests.support.distill_cpu import FakeActor, install_cpu_batch_adapters
 from tests.support.distill_worker_cpu import (
     assert_same_loss,
     loss_and_gradient,
@@ -53,8 +56,28 @@ def solved_batch() -> dict[str, Any]:
 
 
 def fresh_worker(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A fresh worker process has kept no anchor."""
+    """A fresh worker process has built no anchor and no self-teacher."""
     monkeypatch.setattr(worker, "PROCESS_ANCHORS", {})
+    monkeypatch.setattr(worker, "PROCESS_SELF_TEACHERS", [])
+    monkeypatch.setattr(worker, "LOGITS_DTYPE_KEPT", [])
+
+
+class JobActor(FakeActor):
+    """The actor of one job's worker: it starts from the weights and the count of trained samples of a checkpoint,
+    as a worker that Reef starts for a job does."""
+
+    def __init__(self, weight: float, trained_samples: int) -> None:
+        super().__init__()
+        self.model["w"].fill_(weight)
+        self.opt_param_scheduler.num_steps = trained_samples
+
+
+def teacher_weight(copy: worker.KeptCopy, actor: FakeActor) -> float:
+    """The weight that a pass on the self-teacher runs on; the model holds the trained weights afterwards."""
+    copy.switch_in(actor)
+    weight = float(actor.model["w"][0])
+    copy.switch_out(actor)
+    return weight
 
 
 # --- the teachers' passes ----------------------------------------------------
@@ -164,6 +187,54 @@ def test_a_named_checkpoint_is_the_anchor(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 @pytest.mark.unit
+def test_the_model_of_the_scenario_is_the_anchor_when_no_checkpoint_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A job's worker starts from the checkpoint of the job before: its own weights are not the weights of the start.
+    assert worker.anchor_checkpoint(Namespace(distill_anchor_checkpoint="", hf_checkpoint="/models/base")) == (
+        "/models/base"
+    )
+    assert worker.anchor_checkpoint(Namespace(distill_anchor_checkpoint=" /models/other ", hf_checkpoint="/m")) == (
+        "/models/other"
+    )
+    assert worker.anchor_checkpoint(Namespace(distill_anchor_checkpoint="", hf_checkpoint=None)) == ""
+
+
+@pytest.mark.unit
+def test_the_self_teacher_of_the_next_job_goes_on_from_the_kept_copy(tmp_path) -> None:
+    path = tmp_path / "opsd-self-teacher" / "rank-0.pt"
+    # The first job: the copy starts from the weights of the start, 1.0, and the job trains them to 2.0.
+    first_job = JobActor(weight=1.0, trained_samples=0)
+    assert teacher_weight(worker.KeptCopy(0.5, path), first_job) == 1.0
+
+    # The second job has a new worker, which starts from the trained weights. The copy moves from the kept 1.0
+    # half of the way to 2.0. A copy that only the worker's memory holds would be 2.0.
+    second_job = JobActor(weight=2.0, trained_samples=8)
+    assert teacher_weight(worker.KeptCopy(0.5, path), second_job) == 1.5
+    assert float(second_job.model["w"][0]) == 2.0
+    assert teacher_weight(worker.KeptCopy(0.5, None), JobActor(weight=2.0, trained_samples=8)) == 2.0
+
+    # The second job runs again, from the same checkpoint: the copy does not move a second time.
+    assert teacher_weight(worker.KeptCopy(0.5, path), JobActor(weight=2.0, trained_samples=8)) == 1.5
+    # The third job moves it again.
+    assert teacher_weight(worker.KeptCopy(0.5, path), JobActor(weight=3.0, trained_samples=16)) == 2.25
+
+
+@pytest.mark.unit
+def test_a_kept_copy_of_later_weights_is_left_out(tmp_path) -> None:
+    path = tmp_path / "rank-0.pt"
+    assert teacher_weight(worker.KeptCopy(0.5, path), JobActor(weight=4.0, trained_samples=24)) == 4.0
+    # The scenario went back to an earlier checkpoint: the kept copy followed weights that this run does not have.
+    assert teacher_weight(worker.KeptCopy(0.5, path), JobActor(weight=2.0, trained_samples=8)) == 2.0
+
+
+@pytest.mark.unit
+def test_the_kept_copy_is_a_file_beside_the_checkpoints() -> None:
+    assert worker.kept_copy_path(Namespace(save="/run/checkpoints/scenario/megatron")) == Path(
+        "/run/checkpoints/scenario/opsd-self-teacher/rank-0.pt"
+    )
+    assert worker.kept_copy_path(Namespace(save=None)) is None
+
+
+@pytest.mark.unit
 def test_the_whole_distribution_of_each_teacher_is_kept_with_top_k_zero(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = OpsdSettings(top_k=0)
 
@@ -207,7 +278,10 @@ def test_the_loss_is_the_library_loss_with_the_two_kinds_of_sample_apart(
     loss, metrics, gradient = loss_and_gradient(worker.opsd_loss, args, batch)
 
     library_metrics = {name: value for name, value in metrics.items() if name not in OPSD_METRICS}
-    assert_same_loss((loss, library_metrics, gradient), expected)
+    # The loss and the metrics are the library's bit for bit. OPSD computes the gradient of each block of rows by
+    # itself and then multiplies by the weight of the row, so its last bits can differ from one backward pass.
+    assert_same_loss((loss, library_metrics, expected[2]), expected)
+    torch.testing.assert_close(gradient, expected[2], rtol=1e-12, atol=1e-15)
     assert set(metrics) - set(library_metrics) == set(OPSD_METRICS)
     hinted, anchor = metrics["opsd_hinted_divergence"], metrics["opsd_anchor_divergence"]
     # The two terms are the divergence of every sample, and with their weights they are the loss.
@@ -217,6 +291,82 @@ def test_the_loss_is_the_library_loss_with_the_two_kinds_of_sample_apart(
     assert metrics["opsd_anchor_share"].item() == 1.0
     # OPSD's default sets no importance weight.
     assert "distill_is_weight" not in metrics
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("chunk_size", [0, 1, 2, 64])
+def test_the_loss_does_not_depend_on_the_size_of_a_block_of_rows(
+    monkeypatch: pytest.MonkeyPatch, chunk_size: int
+) -> None:
+    install_cpu_batch_adapters(monkeypatch)
+    args, batch = top_k_loss_inputs(
+        OpsdAlgorithm(), OpsdSettings(top_k=4), sample_weights=[1.0, 0.1], rollout_log_probs=False
+    )
+    batch["opsd_anchor_samples"] = [0.0, 1.0]
+    expected = loss_and_gradient(objective.distill_loss, args, batch)
+
+    args.log_probs_chunk_size = chunk_size
+    loss, _metrics, gradient = loss_and_gradient(worker.opsd_loss, args, batch)
+
+    torch.testing.assert_close(loss, expected[0], rtol=1e-12, atol=1e-15)
+    torch.testing.assert_close(gradient, expected[2], rtol=1e-12, atol=1e-15)
+    # A token whose loss mask is 0 trains nothing: the second token of the first sample.
+    assert torch.count_nonzero(gradient[1]) == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("block_size", [1, 2, 16])
+def test_half_precision_logits_give_the_values_of_their_float32_rows(block_size: int) -> None:
+    torch.manual_seed(0)
+    logits = torch.randn(1, 6, 9).to(torch.bfloat16).requires_grad_(True)
+    rows = torch.tensor([0, 2, 3, 5])
+    row_weights = torch.tensor([1.0, 0.5, 0.1, 2.0])
+
+    def first_id_surprisal(block: torch.Tensor, _positions: slice) -> torch.Tensor:
+        return -block.log_softmax(-1)[:, 0]
+
+    values = worker.RowBlocks.apply(logits, rows, first_id_surprisal, block_size)
+    (values * row_weights).sum().backward()
+
+    reference = logits.detach().float().requires_grad_(True)
+    reference_values = first_id_surprisal(reference.view(-1, 9)[rows], slice(None))
+    (reference_values * row_weights).sum().backward()
+    # Each block is float32, so the values are those of the float32 rows; the gradient has the logits' dtype.
+    assert values.dtype == torch.float32
+    torch.testing.assert_close(values, reference_values, rtol=1e-6, atol=1e-7)
+    assert logits.grad.dtype == torch.bfloat16
+    torch.testing.assert_close(logits.grad.float(), reference.grad, rtol=1e-2, atol=1e-6)
+    # The rows that the function was not given train nothing.
+    assert torch.count_nonzero(logits.grad[0, [1, 4]]) == 0
+
+
+class HalfPrecisionWrapper(torch.nn.Module):
+    """Megatron's ``Float16Module`` for a test: the output is float32 unless the caller asks otherwise."""
+
+    def forward(self, rows: torch.Tensor, fp32_output: bool = True) -> torch.Tensor:
+        return rows.float() if fp32_output else rows
+
+
+@pytest.mark.unit
+def test_the_wrapped_model_hands_out_its_logits_in_the_dtype_of_the_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    fresh_worker(monkeypatch)
+    monkeypatch.setitem(sys.modules, "megatron.core.transformer", ModuleType("megatron.core.transformer"))
+    monkeypatch.setitem(
+        sys.modules, "megatron.core.transformer.module", SimpleNamespace(Float16Module=HalfPrecisionWrapper)
+    )
+    wrapper = HalfPrecisionWrapper()
+    actor = SimpleNamespace(model=[torch.nn.Sequential(wrapper)])
+    rows = torch.ones(2, 3, dtype=torch.bfloat16)
+    assert wrapper(rows).dtype == torch.float32
+
+    # A second job of the same process finds the model already set.
+    worker.keep_logits_dtype(actor)
+    worker.keep_logits_dtype(actor)
+
+    assert wrapper(rows).dtype == torch.bfloat16
+    assert len(worker.LOGITS_DTYPE_KEPT) == 1
+    # A model that is no Megatron module, as in the CPU tests of the passes, is left as it is.
+    worker.keep_logits_dtype(FakeActor())
 
 
 @pytest.mark.unit

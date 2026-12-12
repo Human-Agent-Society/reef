@@ -18,6 +18,10 @@ Two sets of weights score the teacher sequences, and the teacher sequence of a s
   moves toward the trained weights after every step, and it reads the hint;
 - the anchor scores each sequence that is the student's own. It is the weights of the start, which do not move.
 
+Reef starts new workers for each job, from the checkpoint of the job before. So neither set can be a copy that
+only the worker's memory holds: the anchor loads the base model, and the self-teacher's copy is kept in a file
+beside the checkpoints (``KeptCopy``).
+
 So a failed attempt moves the student toward what the model does with the hint, and a solved attempt holds the
 student at what the model did before training. The weight of each sample comes with its row: 1 for a failed
 attempt, the anchor weight for a solved one.
@@ -28,8 +32,12 @@ details. For score centering, which is outside the method, the loss calls the li
 
 from __future__ import annotations
 
+import functools
+import logging
+import os
 from argparse import Namespace
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -52,11 +60,14 @@ from reef.train.slime_backend.objectives.distill.objective import (
 )
 from reef.train.slime_backend.objectives.distill.teacher import (
     ACTOR_TAG,
-    MovingCopy,
+    TEACHER_TAG,
+    CurrentWeights,
     TeacherWeights,
     compute_teacher_rows,
-    process_teacher_weights,
+    mix_teacher_weights,
 )
+
+logger = logging.getLogger(__name__)
 
 #: The actor's backup tag of the anchor's weights, beside ``ACTOR_TAG`` and the self-teacher's ``TEACHER_TAG``.
 ANCHOR_TAG = "opsd_anchor"
@@ -64,13 +75,15 @@ ANCHOR_TAG = "opsd_anchor"
 ANCHOR_SAMPLES_KEY = "opsd_anchor_samples"
 #: The sample columns that one teacher pass reads.
 PASS_KEYS = ("tokens", "teacher_tokens", "response_lengths", "loss_masks")
+#: The directory of the self-teacher's kept copy, beside the directory of the Megatron checkpoints (``--save``).
+KEPT_COPY_DIRECTORY = "opsd-self-teacher"
 
 
 class StartingWeights(TeacherWeights):
-    """The weights that score the solved attempts: the weights of the worker's start, or a named checkpoint.
+    """The weights that score the solved attempts: a named checkpoint, or the weights of the worker's start.
 
     Values: ``checkpoint`` is a path string; empty selects the weights that the model holds at the first call of
-    ``keep``.
+    ``keep``, which are the weights of the start only in the first job of a scenario.
     Purpose: ``opsd_actor_pre_train`` calls ``keep`` before each step and switches the weights in for the anchor's
     pass. The weights live in the actor's backups under ``ANCHOR_TAG`` and never move. A named checkpoint must
     fit the actor's model and parallel layout, as the checkpoint of a separate teacher must.
@@ -114,6 +127,114 @@ def process_anchor_weights(checkpoint: str) -> StartingWeights:
     return PROCESS_ANCHORS[checkpoint]
 
 
+def anchor_checkpoint(args: Namespace) -> str:
+    """The checkpoint of the anchor: the one that ``anchor-checkpoint`` names, else the model of the scenario.
+
+    The model of the scenario (``--hf-checkpoint``) holds the weights before any job, and every job's workers can
+    load it. Empty, without either: the anchor is the weights that the worker starts with.
+    """
+    return args.distill_anchor_checkpoint.strip() or args.hf_checkpoint or ""
+
+
+class KeptCopy(TeacherWeights):
+    """The self-teacher: a copy of the weights that moves toward the policy, kept from one job to the next.
+
+    Values: ``update_rate`` is a number in [0, 1); ``path`` is the file of the kept copy, or None to keep it in
+    the worker's memory only.
+    Purpose: ``opsd_actor_pre_train`` switches it in for the pass over the hinted samples. Before the pass the
+    copy moves toward the model's weights by ``update_rate``, once for each count of trained samples: a job that
+    runs again does not move it twice. The copy is a float32 accumulator, so a small move does not vanish in
+    bfloat16 rounding. The worker writes it to ``path`` after each move, and the worker of the next job reads it
+    there. Without a kept copy, the copy starts from the model's weights at the first pass.
+    """
+
+    def __init__(self, update_rate: float, path: Path | None) -> None:
+        if not 0 <= update_rate < 1:
+            raise ValueError(f"the kept copy needs an update rate in [0, 1), got {update_rate}")
+        self.update_rate = update_rate
+        self.path = path
+        self.weights: dict[str, torch.Tensor] = {}
+        #: The count of trained samples of the model's weights that the copy last moved toward.
+        self.moved_at: int | None = None
+
+    def read_kept(self, trained_samples: int) -> bool:
+        """Load the kept copy when it belongs to this run: a copy of weights that trained no more samples."""
+        if self.path is None or not self.path.is_file():
+            return False
+        kept = torch.load(self.path, map_location="cpu", weights_only=True)
+        if kept["moved_at"] > trained_samples:
+            logger.warning(
+                "opsd: the kept self-teacher at %s moved at %d trained samples, and the model holds %d: "
+                "the copy starts again from the model's weights",
+                self.path,
+                kept["moved_at"],
+                trained_samples,
+            )
+            return False
+        self.weights, self.moved_at = kept["weights"], kept["moved_at"]
+        logger.info("opsd: the self-teacher goes on from %s, moved at %d trained samples", self.path, self.moved_at)
+        return True
+
+    def write_kept(self) -> None:
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # The file appears whole or not at all: a worker that dies while it writes leaves the copy of the job before.
+        partial = self.path.with_name(self.path.name + ".partial")
+        torch.save({"moved_at": self.moved_at, "weights": self.weights}, partial)
+        os.replace(partial, self.path)
+
+    def switch_in(self, actor: Any) -> None:
+        backuper = actor.weights_backuper
+        trained_samples = int(actor.opt_param_scheduler.num_steps)
+        if TEACHER_TAG not in backuper.backup_tags:
+            backuper.backup(TEACHER_TAG)
+            if not self.read_kept(trained_samples):
+                self.weights = {
+                    name: tensor.float() if tensor.is_floating_point() else tensor.clone()
+                    for name, tensor in backuper.get(TEACHER_TAG).items()
+                }
+        backuper.backup(ACTOR_TAG)
+        if self.moved_at != trained_samples:
+            is_first_copy = self.moved_at is None
+            mix_teacher_weights(self.weights, backuper.get(ACTOR_TAG), self.update_rate)
+            self.moved_at = trained_samples
+            # A copy that does not move is written once.
+            if self.update_rate > 0.0 or is_first_copy:
+                self.write_kept()
+        teacher_backup = backuper.get(TEACHER_TAG)
+        for name, weights in self.weights.items():
+            teacher_backup[name].copy_(weights)
+        actor._switch_model(TEACHER_TAG)
+
+    def switch_out(self, actor: Any) -> None:
+        actor._switch_model(ACTOR_TAG)
+
+
+#: The self-teacher of this process: ``process_self_teacher`` builds it at its first call.
+PROCESS_SELF_TEACHERS: list[TeacherWeights] = []
+
+
+def kept_copy_path(args: Namespace) -> Path | None:
+    """The file of this worker's kept copy: beside the Megatron checkpoints, one for each rank. None without
+    ``--save``."""
+    if not args.save:
+        return None
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    return Path(args.save).parent / KEPT_COPY_DIRECTORY / f"rank-{rank}.pt"
+
+
+def process_self_teacher(args: Namespace, settings: DistillAlgorithmSettings) -> TeacherWeights:
+    """The self-teacher of this worker process, built at the first call and the same object afterwards: the
+    model's current weights with ``teacher_update_rate`` 1, else a kept copy."""
+    if not PROCESS_SELF_TEACHERS:
+        if settings.teacher_update_rate >= 1.0:
+            PROCESS_SELF_TEACHERS.append(CurrentWeights())
+        else:
+            PROCESS_SELF_TEACHERS.append(KeptCopy(settings.teacher_update_rate, kept_copy_path(args)))
+    return PROCESS_SELF_TEACHERS[0]
+
+
 def anchor_samples(rollout_data: dict[str, Any]) -> list[bool]:
     """For each sample, whether the anchor scores it: its teacher sequence is the student's own sequence.
 
@@ -152,6 +273,32 @@ def score_samples(
             column[index] = row
 
 
+#: The half-precision wrappers of this process whose forward pass hands out the logits in the dtype of the weights.
+LOGITS_DTYPE_KEPT: list[Any] = []
+
+
+def keep_logits_dtype(actor: Any) -> None:
+    """Let the model of ``actor`` hand out its logits in the dtype of the weights, for all later forward passes.
+
+    Megatron's half-precision wrapper (``Float16Module``) converts the output of the last stage to float32. For
+    one attempt at a terminal task that is a tensor of tens of thousands of rows times 250 thousand ids: 60 GB
+    for 64 thousand tokens, beside the half-precision tensor that it copies, and as much again for its gradient.
+    The top-K teacher pass and the top-K loss read the logits in blocks of ``log_probs_chunk_size`` rows and
+    convert each block to float32, so their values are the same and the whole tensor is never float32. A model
+    that is not wrapped, such as a float32 model, keeps its output.
+    """
+    chunks = [chunk for chunk in actor.model if isinstance(chunk, torch.nn.Module)]
+    if not chunks:
+        return
+    from megatron.core.transformer.module import Float16Module
+
+    for chunk in chunks:
+        for module in chunk.modules():
+            if isinstance(module, Float16Module) and not any(module is kept for kept in LOGITS_DTYPE_KEPT):
+                module.forward = functools.partial(module.forward, fp32_output=False)  # type: ignore[method-assign]
+                LOGITS_DTYPE_KEPT.append(module)
+
+
 def opsd_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
     """Before the worker trains the samples of a job: each sample's teacher scores the student's replies.
 
@@ -165,15 +312,19 @@ def opsd_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
     from slime.observability.timer import timer
 
     settings = settings_from_args(actor.args)
+    # The top-K passes and the top-K loss read the logits in blocks, so the whole tensor stays half precision.
+    if not settings.exact and not bool(actor.args.score_centering):
+        keep_logits_dtype(actor)
 
-    # 1. The anchor is a copy of the weights that the worker starts with, or the checkpoint that
-    #    ``anchor-checkpoint`` names. The worker takes the copy before its first optimizer step.
-    anchor = process_anchor_weights(actor.args.distill_anchor_checkpoint)
+    # 1. The anchor is the checkpoint that ``anchor-checkpoint`` names, else the model of the scenario. Without
+    #    either it is a copy of the weights that the worker starts with, taken before its first optimizer step.
+    anchor = process_anchor_weights(anchor_checkpoint(actor.args))
     anchor.keep(actor)
 
     # 2. The self-teacher is a second copy of the weights. Before each pass it moves toward the trained weights by
-    #    ``teacher_update_rate``: 0 keeps the weights of the start, and 1 is the trained model itself.
-    self_teacher = process_teacher_weights(settings)
+    #    ``teacher_update_rate``: 0 keeps the weights of the start, and 1 is the trained model itself. The copy
+    #    is kept in a file, so the worker of the next job goes on from it.
+    self_teacher = process_self_teacher(actor.args, settings)
 
     # 3. The samples whose teacher sequence is the student's own are the solved attempts: the anchor scores them.
     #    The self-teacher scores the other samples, whose teacher sequence holds the hint.
@@ -188,7 +339,7 @@ def opsd_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
     with timer("distill_teacher"):
         if hinted_indices:
             score_samples(actor, rollout_data, hinted_indices, self_teacher, settings)
-        elif isinstance(self_teacher, MovingCopy):
+        elif isinstance(self_teacher, KeptCopy):
             self_teacher.switch_in(actor)
             self_teacher.switch_out(actor)
 
@@ -196,6 +347,131 @@ def opsd_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
     #    model holds the trained weights again.
     with timer("opsd_anchor"):
         score_samples(actor, rollout_data, anchor_indices, anchor, settings)
+
+    # 6. The passes hand their cached blocks back to the device: the training step of a long attempt needs them.
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+class RowBlocks(torch.autograd.Function):
+    """``values[i] = row_values(logits[rows[i]])`` for a function of single rows, computed in blocks of rows.
+
+    Values: ``logits`` is the training pass's tensor, ``[..., V]``, in float32 or in the dtype of the weights;
+    ``rows`` holds indices into its rows, ``[N]``; ``row_values(block, positions)`` returns one value for each row
+    of ``block``, the float32 rows at ``rows[positions]`` (float64 rows stay float64), and reads nothing else that
+    changes between two calls; ``block_size`` is the count of rows of one block.
+    Purpose: ``block_top_k_divergences`` calls it. An attempt at a terminal task is one sample of tens of
+    thousands of tokens, and the vocabulary has 250 thousand ids. A loss that slices the rows out of the logits
+    and takes their softmax keeps several tensors of the size of the logits for the backward pass, which do not
+    fit on one GPU. Here a row's value depends on that row only, so the forward pass computes the values block by
+    block and keeps nothing. The backward pass computes each block again with its gradient and writes the
+    gradient rows into one tensor of the shape and dtype of the logits. Beside the logits the memory is that
+    tensor and one block.
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        logits: torch.Tensor,
+        rows: torch.Tensor,
+        row_values: Callable[[torch.Tensor, slice], torch.Tensor],
+        block_size: int,
+    ) -> torch.Tensor:
+        flat = logits.reshape(-1, logits.size(-1))
+        block_dtype = torch.promote_types(logits.dtype, torch.float32)
+        values: list[torch.Tensor] = []
+        for start in range(0, rows.numel(), block_size):
+            positions = slice(start, start + block_size)
+            values.append(row_values(flat[rows[positions]].to(block_dtype), positions))
+        ctx.save_for_backward(logits)
+        ctx.rows, ctx.row_values, ctx.block_size, ctx.block_dtype = rows, row_values, block_size, block_dtype
+        return torch.cat(values) if values else flat.new_zeros(0, dtype=block_dtype)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:  # type: ignore[override]
+        (logits,) = ctx.saved_tensors
+        flat = logits.reshape(-1, logits.size(-1))
+        gradient = torch.zeros(logits.shape, dtype=logits.dtype, device=logits.device)
+        flat_gradient = gradient.view(-1, gradient.size(-1))
+        for start in range(0, ctx.rows.numel(), ctx.block_size):
+            positions = slice(start, start + ctx.block_size)
+            with torch.enable_grad():
+                block = flat[ctx.rows[positions]].detach().to(ctx.block_dtype).requires_grad_(True)
+                (block_gradient,) = torch.autograd.grad(ctx.row_values(block, positions).sum(), block)
+            flat_gradient[ctx.rows[positions]] = (block_gradient * grad_output[positions, None]).to(gradient.dtype)
+        return gradient, None, None, None
+
+
+def block_top_k_divergences(
+    args: Namespace, settings: DistillAlgorithmSettings, batch: dict[str, Any], logits: torch.Tensor
+) -> list[torch.Tensor]:
+    """Per sample, the divergence on the teacher's K ids at each trained token, ``[R]``; zero at the other tokens.
+
+    The values are those of ``top_k_divergences`` on the student's rows of ``student_response_rows``, at the
+    tokens whose loss mask is above 0. They are computed in blocks of ``log_probs_chunk_size`` rows
+    (``RowBlocks``), so the memory beside the logits is one block and the gradient of the logits. The logits can
+    be in the dtype of the weights (``keep_logits_dtype``): each block is float32. A chunk size of 0 or less takes
+    all rows as one block. ``NotImplementedError``: the context parallel size is above 1.
+    """
+    from megatron.core import mpu
+    from slime.backends.megatron_utils.loss import get_responses
+
+    if mpu.get_context_parallel_world_size() > 1:
+        raise NotImplementedError("the opsd loss supports context parallel = 1 only")
+    device = logits.device
+    # 1. Which row of the logits predicts each response token: the same slicing as the logits', on row numbers.
+    row_count = logits.numel() // logits.size(-1)
+    row_numbers = torch.arange(row_count, dtype=torch.float32, device=device).view(*logits.shape[:-1], 1)
+    response_rows = [
+        numbers[:, 0].long()
+        for numbers, _tokens in get_responses(
+            row_numbers,
+            args=args,
+            unconcat_tokens=batch["unconcat_tokens"],
+            total_lengths=batch["total_lengths"],
+            response_lengths=batch["response_lengths"],
+            apply_temperature=False,
+        )
+    ]
+    # 2. The trained tokens of each sample, with the teacher's rows and the sampled ids at the same positions.
+    kept = [
+        torch.nonzero(mask.to(device).reshape(-1)[: rows.numel()] > 0).squeeze(1)
+        for mask, rows in zip(batch["loss_masks"], response_rows, strict=True)
+    ]
+    rows = torch.cat([sample_rows[keep] for sample_rows, keep in zip(response_rows, kept, strict=True)])
+    sampled = torch.cat(
+        [
+            tokens.to(device)[-sample_rows.numel() :][keep] if sample_rows.numel() else tokens.to(device)[:0]
+            for tokens, sample_rows, keep in zip(batch["unconcat_tokens"], response_rows, kept, strict=True)
+        ]
+    )
+    teacher_keys = ("distill_teacher_topk_ids", "distill_teacher_topk_log_probs", "distill_teacher_sampled_log_probs")
+    for key in teacher_keys:
+        if batch.get(key) is None:
+            raise RuntimeError(f"{key} is missing: the pre-train hook did not score this batch")
+    teacher = {
+        key: torch.cat([sample.to(device)[keep] for sample, keep in zip(batch[key], kept, strict=True)])
+        for key in teacher_keys
+    }
+    temperature = float(args.rollout_temperature)
+
+    def row_values(block: torch.Tensor, positions: slice) -> torch.Tensor:
+        student = block if temperature == 1.0 else block / temperature
+        block_batch = {key: [values[positions]] for key, values in teacher.items()}
+        return top_k_divergences(settings, block_batch, [(student, sampled[positions])])[0]
+
+    # 3. The divergence of each trained token, block by block, back at its place in its sample.
+    chunk_size = int(args.log_probs_chunk_size)
+    values = RowBlocks.apply(logits, rows, row_values, chunk_size if chunk_size > 0 else max(rows.numel(), 1))
+    per_sample: list[torch.Tensor] = []
+    offset = 0
+    for sample_rows, keep in zip(response_rows, kept, strict=True):
+        sample_values = values[offset : offset + keep.numel()]
+        per_sample.append(
+            torch.zeros(sample_rows.numel(), dtype=values.dtype, device=device).index_put((keep,), sample_values)
+        )
+        offset += keep.numel()
+    return per_sample
 
 
 def opsd_loss(
@@ -221,18 +497,22 @@ def opsd_loss(
     if bool(args.score_centering):
         return distill_loss(args, batch, logits, sum_of_sample_mean)
 
-    # 1. The student's logits at each token of its replies.
-    student_rows = student_response_rows(args, batch, logits)
-
-    # 2. The divergence between the sample's teacher and the student, at each token. The ``divergence`` setting
-    #    names it: ``forward``, OPSD's default, is KL(teacher || student). By default each distribution is its
-    #    probabilities at the K ids that the teacher ranks highest, plus one bucket for all other ids.
+    # 1. The divergence between the sample's teacher and the student, at each token of the student's replies. The
+    #    ``divergence`` setting names it: ``forward``, OPSD's default, is KL(teacher || student). By default each
+    #    distribution is its probabilities at the K ids that the teacher ranks highest, plus one bucket for all
+    #    other ids.
+    # 2. The top-K values are computed in blocks of rows, at the trained tokens only: a whole attempt is one long
+    #    sample. The exact representation keeps the teacher's whole rows, so it is for short samples.
     if settings.exact:
         divergences = full_vocabulary_divergences(
-            args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
+            args,
+            batch,
+            student_response_rows(args, batch, logits),
+            divergence=settings.divergence,
+            jsd_beta=settings.jsd_beta,
         )
     else:
-        divergences = top_k_divergences(settings, batch, student_rows)
+        divergences = block_top_k_divergences(args, settings, batch, logits)
 
     # 3. The first ``skip_response_tokens`` tokens of each sample are left out of the loss. OPSD trains every
     #    token by default.

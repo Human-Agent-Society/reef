@@ -36,6 +36,13 @@ def example_paths():
         # The paths that the continual-environments Slime example reads from the shell.
         "REEF_CONTINUAL_ENVS_MODEL_PATH": os.environ.get("REEF_CONTINUAL_ENVS_MODEL_PATH") or "/tmp/reef-model",
         "REEF_CONTINUAL_ENVS_STATE_DIR": os.environ.get("REEF_CONTINUAL_ENVS_STATE_DIR") or "/tmp/reef-ce",
+        # The paths and GPU counts that the OPSD terminal example reads from the shell.
+        "OPSD_MODEL_PATH": os.environ.get("OPSD_MODEL_PATH") or "/tmp/reef-model",
+        "OPSD_RUN_DIR": os.environ.get("OPSD_RUN_DIR") or "/tmp/reef-opsd",
+        "OPSD_ROLLOUT_GPUS": os.environ.get("OPSD_ROLLOUT_GPUS") or "1",
+        "OPSD_GPUS": os.environ.get("OPSD_GPUS") or "2",
+        "OPSD_HINTER_MODEL": os.environ.get("OPSD_HINTER_MODEL") or "/tmp/reef-hinter-model",
+        "OPSD_HINTER_GPUS": os.environ.get("OPSD_HINTER_GPUS") or "1",
     }
 
 

@@ -21,13 +21,15 @@ Three samples classes of this module make one sample of each report:
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from reef.core.config import config_option
 from reef.core.job_data import TrajectorySample
 from reef.core.reports import TeacherContextReport
-from reef.core.trajectory.atif import atif_messages, make_trajectory
+from reef.core.trajectory.atif import atif_messages, make_trajectory, step_finish_reason
+from reef.core.trajectory.payloads import ABNORMAL_FINISH_REASONS
 from reef.core.trajectory.rendering import (
     TeacherRequest,
     flatten_content,
@@ -36,7 +38,7 @@ from reef.core.trajectory.rendering import (
     trajectory_tools,
 )
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
-from reef.samples.reports import ReportContext, ReportSamples
+from reef.samples.reports import ReportContext, ReportSamples, SkippedReport
 
 
 @dataclass(frozen=True)
@@ -142,7 +144,7 @@ class DistillSamples(ReportSamples):
         """
         return messages, tools
 
-    def make_sample(self, context: ReportContext) -> TrajectorySample:
+    def make_sample(self, context: ReportContext) -> TrajectorySample | SkippedReport:
         parsed = context.parsed_report
         if not isinstance(parsed, TeacherContextReport):
             raise ValueError(f"{type(self).__name__} requires the TeacherContextReport schema")
@@ -271,13 +273,21 @@ class HintSettings(DistillSamplesSettings):
     """The settings of ``HintSamples``, which a recipe file sets under ``recipe.samples``.
 
     Values: the keys of ``DistillSamplesSettings``; ``context_template`` is a text that contains ``{context}``;
-    ``success_reward_threshold`` is a finite number; ``anchor_weight`` is a finite number, 0 or more. The
-    constructor refuses other values.
+    ``insert_before`` is a text, empty for the end of the message; ``success_reward_threshold`` is a finite
+    number; ``anchor_weight`` is a finite number, 0 or more. The constructor refuses other values.
     Purpose: ``HintSamples`` parses its config with it and reads it as ``self.settings``.
     """
 
     context_template: str = config_option(
         DEFAULT_HINT_TEMPLATE, help="The text added to the first user message; {context} marks the hint."
+    )
+    insert_before: str = config_option(
+        "",
+        help=(
+            "A text of the first user message: the hint block goes before its first occurrence, so the hint "
+            "follows the task when an agent's own instructions come after it. Empty, or a message without the "
+            "text: the block goes to the end of the message."
+        ),
     )
     success_reward_threshold: float = config_option(1.0, help="An attempt at or above this score is solved.")
     anchor_weight: float = config_option(
@@ -292,10 +302,33 @@ class HintSettings(DistillSamplesSettings):
         super().__post_init__()
         if CONTEXT_PLACEHOLDER not in self.context_template:
             raise ValueError(f"context_template must contain {CONTEXT_PLACEHOLDER}")
+        if not isinstance(self.insert_before, str):
+            raise ValueError("insert_before must be a string")
         if not math.isfinite(self.success_reward_threshold):
             raise ValueError("success_reward_threshold must be finite")
         if not math.isfinite(self.anchor_weight) or self.anchor_weight < 0:
             raise ValueError("anchor_weight must be a finite number, 0 or more")
+
+
+def trains_a_reply(trajectory: Mapping[str, Any]) -> bool:
+    """Whether a reply of ``trajectory`` trains, by the rule of ``trained_turns``: an agent step that is no copied
+    context and whose call ended normally."""
+    return any(
+        step["source"] == "agent"
+        and step.get("is_copied_context") is not True
+        and step_finish_reason(step) not in ABNORMAL_FINISH_REASONS
+        for step in trajectory.get("steps") or []
+    )
+
+
+def hinted_message(message: str, block: str, insert_before: str) -> str:
+    """``message`` with the hint ``block``: before the first occurrence of ``insert_before``, with one blank line
+    on each side of the block, or at the end of the message when ``insert_before`` is empty or absent."""
+    position = message.find(insert_before) if insert_before else -1
+    if position < 0:
+        return f"{message}\n\n{block}" if message else block
+    before, after = message[:position].rstrip("\n"), message[position:].lstrip("\n")
+    return f"{before}\n\n{block}\n\n{after}" if before else f"{block}\n\n{after}"
 
 
 class HintSamples(DistillSamples):
@@ -308,7 +341,8 @@ class HintSamples(DistillSamples):
     metadata and ``distill_sample_weight`` in its training fields:
 
     - a failed attempt with a hint: the teacher reads the conversation before the first trained reply, with the
-      hint in the ``context_template`` block at the end of its first user message. The weight is 1.
+      hint in the ``context_template`` block in its first user message: at the end, or before the text that
+      ``insert_before`` names. The weight is 1.
     - a solved attempt: the teacher reads the student's own sequence, and the weight is ``anchor_weight``. The
       ``opsd`` algorithm scores such a sample with the weights of the start.
     - a failed attempt without a hint: the teacher reads the student's own sequence, and the weight is 0. The
@@ -316,16 +350,17 @@ class HintSamples(DistillSamples):
 
     With ``accept_multi_turn_policy_samples`` every reply of the trajectory trains, and else its last reply. The
     hint goes to the first user message in both cases, so the teacher sequence is the student's sequence with the
-    hint after the task. ``make_sample`` raises ``ValueError`` for a report that is no ``TeacherContextReport``,
-    for one without a finite score, for a trajectory that trains no reply, and for a failed attempt with a hint
-    whose conversation has no user message before the first trained reply. Each report trains by itself and owns
-    its inference records.
+    hint after the task. An attempt that trains no reply makes no sample (``SkippedReport``): one whose only
+    reply the token limit cut, for example. ``make_sample`` raises ``ValueError`` for a report that is no
+    ``TeacherContextReport``, for one without a finite score, and for a failed attempt with a hint whose
+    conversation has no user message before the first trained reply. Each report trains by itself and owns its
+    inference records.
     """
 
     settings_type = HintSettings
     settings: HintSettings
 
-    def make_sample(self, context: ReportContext) -> TrajectorySample:
+    def make_sample(self, context: ReportContext) -> TrajectorySample | SkippedReport:
         report = context.parsed_report
         if not isinstance(report, TeacherContextReport):
             raise ValueError(f"{type(self).__name__} requires the TeacherContextReport schema")
@@ -337,6 +372,8 @@ class HintSamples(DistillSamples):
         # 2. The student's sample is the report's trajectory: the requests that the served model read, and its
         #    own replies.
         sample = self.assembly.build(context, score)
+        if not trains_a_reply(sample.trajectory):
+            return SkippedReport("no reply of the attempt trains: each call ended abnormally or is copied context")
         hint = report.teacher_context.strip()
 
         # 3. A solved attempt, and a failed attempt without a hint: the teacher's request names no messages, so
@@ -356,7 +393,7 @@ class HintSamples(DistillSamples):
             raise ValueError(f"{type(self).__name__}: the hint needs a user message before the first trained reply")
         block = self.settings.context_template.replace(CONTEXT_PLACEHOLDER, hint)
         task = str(messages[user_positions[0]].get("content") or "")
-        messages[user_positions[0]]["content"] = f"{task}\n\n{block}" if task else block
+        messages[user_positions[0]]["content"] = hinted_message(task, block, self.settings.insert_before)
         teacher = TeacherRequest(
             messages, trajectory_tools(sample.trajectory), max_tokens=self.settings.max_teacher_tokens
         )
