@@ -718,10 +718,14 @@ class DataStore(Plugin, JobDataReader, ABC):
     * ``release(owner, scenario, kind, name, split)`` ends the hold in ``split`` and its uses, and returns True, or
       returns False when the scenario does not hold the set in that split.
     * ``holds(owner, scenario)`` returns the holds of ``scenario``, in the order of their kinds and names.
-    * ``sets(owner, kind, scenario, before, limit)`` returns the sets of ``kind`` (a key of ``HOLD_ITEM_KINDS``) that
-      have an item of ``owner``, as ``ItemGroup`` with the set's name as ``value``: newest first by
-      ``first_sequence``, only those with ``first_sequence < before`` when ``before`` is given, at most ``limit``.
-      With ``scenario``, a set has only the items that the scenario uses, and a set without one is left out.
+    * ``sets(owner, kind, scenario, before, before_name, limit)`` returns the sets of ``kind`` (a key of
+      ``HOLD_ITEM_KINDS``) that have an item of ``owner``, as ``ItemGroup`` with the set's name as ``value``, at most
+      ``limit``. The order is newest first by ``first_sequence``, then by name in code point order: an item in
+      several sets is the first item of each of them. With ``before``, it returns only the sets with
+      ``first_sequence < before``. With ``before_name`` too, it also returns the sets with ``first_sequence ==
+      before`` whose name follows ``before_name``. A caller that gives the ``first_sequence`` and the name of the last
+      set of each page as ``before`` and ``before_name`` gets each set once. With ``scenario``, a set has only the
+      items that the scenario uses, and a set without one is left out.
     * ``create_set(owner, kind, name, source_key, attributes)`` makes the stored set (``StoredSet``, RFC #2047)
       and returns it with True. ``name`` None gives the set a new UUID as its name. When the owner has a set of
       ``kind`` with ``source_key`` already, or with ``name``, the store writes nothing and returns that set with
@@ -1119,11 +1123,12 @@ class DataStore(Plugin, JobDataReader, ABC):
         *,
         scenario: str | None = None,
         before: int | None = None,
+        before_name: str | None = None,
         limit: int = MAX_QUERY_LIMIT,
     ) -> tuple[ItemGroup, ...]:
         """The sets of ``kind`` that have an item of ``owner`` (see the class). The default reads every page of
         ``query`` of the set's item kind without content; a store can read the sets at once."""
-        check_sets(owner, kind, scenario, before, limit)
+        check_sets(owner, kind, scenario, before, before_name, limit)
         found: dict[str, ItemGroup] = {}
         after = 0
         while page := self.query(owner, kind=HOLD_ITEM_KINDS[kind], scenario=scenario, after=after, content=False):
@@ -1136,8 +1141,14 @@ class DataStore(Plugin, JobDataReader, ABC):
                         else replace(group, item_count=group.item_count + 1, last_sequence=item.sequence)
                     )
             after = page[-1].sequence
-        newest = sorted(found.values(), key=lambda group: group.first_sequence, reverse=True)
-        return tuple(group for group in newest if before is None or group.first_sequence < before)[:limit]
+        in_order = sorted(found.items(), key=lambda named: (-named[1].first_sequence, named[0]))
+        return tuple(
+            group
+            for name, group in in_order
+            if before is None
+            or group.first_sequence < before
+            or (before_name is not None and group.first_sequence == before and name > before_name)
+        )[:limit]
 
     def maintain(self) -> None:
         """Do the store's periodic work: delete the job data directories that no job used for the time to live, and
@@ -1300,13 +1311,15 @@ def in_set(metadata: Mapping[str, Any], set_kind: str, name: str) -> bool:
     return found is not None and found[0] == set_kind and name in found[1]
 
 
-def check_sets(owner: str, kind: object, scenario: object, before: object, limit: object) -> None:
+def check_sets(owner: str, kind: object, scenario: object, before: object, before_name: object, limit: object) -> None:
     """Raise ``ValueError`` unless the arguments of ``DataStore.sets`` are valid."""
     check_filters(owner, None, scenario, None, None, 0)
     if kind not in HOLD_ITEM_KINDS:
         raise ValueError(f"a set kind is one of {', '.join(HOLD_ITEM_KINDS)}, got {kind!r}")
     if before is not None and (isinstance(before, bool) or not isinstance(before, int) or before < 1):
         raise ValueError("before must be a positive int")
+    if before_name is not None and (before is None or not isinstance(before_name, str) or not before_name):
+        raise ValueError("before_name must be a non-empty string, and it needs before")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_QUERY_LIMIT:
         raise ValueError(f"limit must be an int from 1 to {MAX_QUERY_LIMIT}")
 

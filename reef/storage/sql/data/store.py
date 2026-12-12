@@ -180,9 +180,10 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         *,
         scenario: str | None = None,
         before: int | None = None,
+        before_name: str | None = None,
         limit: int = MAX_QUERY_LIMIT,
     ) -> tuple[ItemGroup, ...]:
-        return self.item_sets.sets(owner, kind, scenario=scenario, before=before, limit=limit)
+        return self.item_sets.sets(owner, kind, scenario=scenario, before=before, before_name=before_name, limit=limit)
 
     def create(self, owner: str, items: Sequence[NewItem], *, generation: str | None = None) -> tuple[StoredItem, ...]:
         return self.item_writes.create(owner, items, generation=generation)

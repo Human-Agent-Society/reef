@@ -316,6 +316,20 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
         listed = await (await client.get(f"{base}/sets/trajectory_set", headers=AUTH)).json()
         assert [(found["name"], found["item_count"]) for found in listed["sets"]] == [("day-2", 1), ("day-1", 2)]
         assert listed["next"] is None
+        assert listed["next_name"] is None
+        # t2 is the first item of day-2 and of day-3. A page of one set splits the two, and the next page has day-3.
+        tied = {"ids": ["t2"], "patch": {"trajectory_sets": ["day-1", "day-2", "day-3"]}}
+        assert (await client.post(f"{base}/metadata", headers=AUTH, json=tied)).status == 200
+        names, page_query = [], ""
+        while True:
+            page = await (await client.get(f"{base}/sets/trajectory_set?limit=1{page_query}", headers=AUTH)).json()
+            names += [found["name"] for found in page["sets"]]
+            if page["next"] is None:
+                break
+            page_query = f"&before={page['next']}&before_name={page['next_name']}"
+        assert names == ["day-2", "day-3", "day-1"]
+        assert (await client.get(f"{base}/sets/trajectory_set?before_name=day-2", headers=AUTH)).status == 400
+        assert (await client.post(f"{base}/metadata", headers=AUTH, json=joined)).status == 200
         members = await (await client.get(f"{base}?trajectory_set=day-1", headers=AUTH)).json()
         assert [item["id"] for item in members["items"]] == ["t1", "t2"]
         # The trajectory before t2 in the set, and the items of an ID prefix.
