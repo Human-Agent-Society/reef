@@ -251,7 +251,8 @@ class SQLDataDatabase(ABC):
         """Keep each staged file available until its publication commits.
 
         Cleanup can unlink a file and then lose its database transaction. Its catalog entry survives that rollback.
-        Check one byte of each file while holding the row locks that exclude cleanup.
+        Check one byte of each file while holding the row locks that exclude cleanup. The segment store checks the
+        place that keeps the files (``SegmentStore.check_readable``), so a cached byte does not pass.
         """
         segment = self.segment_table
         for batch in batches(sorted(set(segment_ids))):
@@ -266,7 +267,7 @@ class SQLDataDatabase(ABC):
                 raise SegmentNotFoundError(f"segment {min(missing)!r} of {owner!r} was reclaimed before publication")
             if self.segments is None:
                 raise ReefError("a segment pointer needs a segment store")
-            self.segments.read(owner, [SegmentLine(segment_id, 0, 1) for segment_id in batch])
+            self.segments.check_readable(owner, batch)
 
     def write_segment(self, partition: SegmentPartition, lines: Sequence[str]) -> tuple[SegmentLine, ...]:
         """Write ``lines`` as a new segment of ``partition``, and return the place of each line.
