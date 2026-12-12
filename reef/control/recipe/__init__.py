@@ -30,6 +30,8 @@ weights or the harness*. This package holds everything a method binds to:
 - ``procedure`` — ``Procedure``, the class that decides the steps that control takes for a scenario (an
   evaluation, a processing of trajectories, a training), and ``StepRunner``, which runs one around the recipe of
   the stage classes.
+- ``rounds`` — ``Rounds``, the procedure that improves an artifact in rounds of rollouts, processing, training and
+  scoring.
 - ``host`` — a recipe in its own process: the frames between control and the recipe, the recipe's server,
   control's ``RecipeChannel`` and the ``SubprocessHost`` that starts one.
 - ``interface`` — the decision interface of RFC #1861: the events that control gives a recipe, the decisions

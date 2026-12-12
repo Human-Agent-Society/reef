@@ -38,6 +38,7 @@ from reef.control.recipe.interface import (
     StartEvaluation,
     TimePassed,
 )
+from reef.core.errors import ReefError
 from reef.core.job_data import TrajectorySample
 from reef.core.plugins import Plugin, PluginReference
 from reef.core.values import JsonValue
@@ -96,6 +97,12 @@ class Finish:
             raise ValueError("a procedure finishes with a non-empty reason")
 
 
+class StepRejectedError(ReefError):
+    """A procedure cannot go on from the result of the step that just ended, for the reason in its message, such as
+    an evaluation with rollouts that have no score. ``Procedure.next_step`` raises it, and the runner pauses the
+    procedure with that reason: a retry runs the step again."""
+
+
 class Procedure(Plugin, ABC):
     """Decides the steps of one scenario, one at a time.
 
@@ -108,7 +115,8 @@ class Procedure(Plugin, ABC):
     method reads nothing else and keeps nothing in the object: the state is all that a restart of control keeps.
 
     The procedure sees only the steps that ended well. A step that fails pauses the procedure, and a person retries
-    it or stops the procedure.
+    it or stops the procedure. ``next_step`` raises ``StepRejectedError`` for a result that it cannot go on from, which
+    pauses the procedure in the same way.
 
     Purpose: a recipe names one, and ``StepRunner`` runs it.
     """
@@ -123,7 +131,8 @@ class Procedure(Plugin, ABC):
     def next_step(
         self, state: JsonValue, step: Step | None, result: Mapping[str, JsonValue] | None
     ) -> tuple[Step | Finish, JsonValue]:
-        """The next step, or the end, and the new state."""
+        """The next step, or the end, and the new state. Raise ``StepRejectedError`` for a ``result`` that the procedure
+        cannot go on from; the first call does not raise it."""
 
 
 @dataclass(frozen=True)
@@ -209,6 +218,7 @@ class StepRunner(RecipeAlgorithm):
     - The end of that job (``JobEnded``): a job that failed, or that made no artifact, pauses the procedure. Else
       the step ends.
     - A step that ends gives the procedure its result, and the runner asks control for the next step, or finishes.
+      A result that the procedure rejects (``StepRejectedError``) pauses the procedure.
     - ``retry`` runs the step of a paused procedure again, as a new attempt. ``stop`` ends a procedure that runs or
       is paused. Each is refused with ``ValueError`` in any other status.
 
@@ -293,7 +303,7 @@ class StepRunner(RecipeAlgorithm):
         if event.result is None:
             return self.pause(run, event.error or "the step failed")
         if step.kind != "train":
-            return self.advance(run.procedure, run.number + 1, step, event.result)
+            return self.ended(run, step, event.result)
         request_id = event.result.get("request_id")
         if not isinstance(request_id, str) or not request_id:
             return self.pause(run, "control queued a training request and named no request_id")
@@ -314,7 +324,14 @@ class StepRunner(RecipeAlgorithm):
             "artifact_id": event.artifact_id,
             "metrics": dict(outcome.metrics),
         }
-        return self.advance(run.procedure, run.number + 1, step, result)
+        return self.ended(run, step, result)
+
+    def ended(self, run: RunState, step: Step, result: Mapping[str, JsonValue]) -> tuple[RecipeDecision, ...]:
+        """Go on to the next step after ``step`` ended with ``result``, or pause when the procedure rejects it."""
+        try:
+            return self.advance(run.procedure, run.number + 1, step, result)
+        except StepRejectedError as rejected:
+            return self.pause(run, str(rejected) or "the procedure rejected the step's result")
 
     def command(self, run: RunState, command: str) -> tuple[RecipeDecision, ...]:
         if command == RETRY:
@@ -352,4 +369,4 @@ def with_procedure(inner: RecipeAlgorithm, reference: PluginReference | None) ->
     return StepRunner(inner, Procedure.referenced_class(reference).from_config(reference.config))
 
 
-__all__ = ["Finish", "Procedure", "RunState", "Step", "StepRunner", "with_procedure"]
+__all__ = ["Finish", "Procedure", "RunState", "Step", "StepRejectedError", "StepRunner", "with_procedure"]

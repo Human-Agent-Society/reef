@@ -550,6 +550,78 @@ This procedure evaluates the artifact of its config once, and then finishes:
                return Step("evaluate", request), {"scores": []}
            return Finish("the artifact has its score"), {"scores": [result["mean_score"]]}
 
+- ``next_step`` raises ``StepRejectedError`` for a result that the procedure cannot go on from, such as an evaluation
+  whose rollouts have no score. The procedure then pauses, and a retry runs the step again.
+
+Rounds
+~~~~~~
+
+Reef has one procedure, ``reef.control.recipe.rounds:Rounds``. It improves an artifact in rounds:
+
+#. Round 0 scores the start artifact on the scoring tasks.
+#. Each later round evaluates its artifact on the rollout tasks. The rollouts are the round's data.
+#. The deployment's trajectory processor turns the rollouts into a trajectory set.
+#. A training request trains a new artifact.
+#. An evaluation scores the new artifact on the scoring tasks. The round improved when its score is more than
+   ``min_improvement`` above the best score before it.
+
+The procedure serves no artifact: a person serves the best one. Its state, in the recipe's status, holds each round
+(its evaluations, its set, its training request and job, its new artifact, its score) and ``best``, the number of the
+round with the highest score.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 58 16
+
+   * - Config key
+     - Meaning
+     - Default
+   * - ``start_artifact_id``
+     - The artifact that round 0 scores and round 1 starts from.
+     - required
+   * - ``rollout``, ``score``
+     - ``{task_names, rollouts_per_task}``: the tasks of the rollouts and of the scoring, among the scenario's
+       evaluation tasks. The two lists share no task.
+     - required; 1 rollout for each task
+   * - ``harness``
+     - The ``harness`` of each evaluation request.
+     - required
+   * - ``process``
+     - The keys of each request to the trajectory processor. The round adds ``evaluation_id`` and ``set``, the name
+       of the set that the run writes. The processor's result names ``set`` and ``kept``, the number of
+       trajectories that it kept.
+     - ``{}``
+   * - ``set_prefix``
+     - Each round's set is ``<set_prefix>-round-<number>``.
+     - ``rounds``
+   * - ``data_policy``
+     - ``all_rounds`` trains each round from the start artifact on the sets of every round. ``this_round`` trains
+       from the round's artifact on the round's set.
+     - ``all_rounds``
+   * - ``rollout_with``
+     - The artifact of a round's rollouts: the ``best`` one so far, or the ``newest``.
+     - ``best``
+   * - ``parameters``
+     - The ``parameters`` of each training request.
+     - none
+   * - ``max_concurrent_rollouts``
+     - The limit of each evaluation.
+     - the deployment's
+   * - ``max_rounds``
+     - The rounds after round 0, from 1 to 20.
+     - 3
+   * - ``patience``
+     - The procedure finishes after this many rounds in a row without improvement.
+     - never
+   * - ``min_improvement``
+     - From 0 to 1.
+     - 0
+   * - ``min_samples``
+     - The procedure finishes when a round keeps fewer trajectories.
+     - 1
+
+A score counts only when every scheduled rollout of the scoring has a score. Otherwise the procedure pauses.
+
 A paused procedure
 ~~~~~~~~~~~~~~~~~~
 
