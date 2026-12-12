@@ -583,8 +583,9 @@ round with the highest score.
      - required
    * - ``rollout``, ``score``
      - ``{task_names, rollouts_per_task}``: the tasks of the rollouts and of the scoring, among the scenario's
-       evaluation tasks. The two lists share no task.
-     - required; 1 rollout for each task
+       evaluation tasks. The two lists share no task. Without ``score``, the rounds score on the rollout tasks
+       (below).
+     - ``rollout`` required; 1 rollout for each task
    * - ``harness``
      - The ``harness`` of each evaluation request.
      - required
@@ -621,8 +622,18 @@ round with the highest score.
    * - ``min_samples``
      - The procedure finishes when a round keeps fewer trajectories.
      - 1
+   * - ``min_scored_fraction``
+     - The fraction of an evaluation's scheduled rollouts that must have a score for the evaluation to score an
+       artifact; above 0, at most 1.
+     - 1
 
-A score counts only when every scheduled rollout of the scoring has a score. Otherwise the procedure pauses.
+An evaluation scores an artifact only when at least ``min_scored_fraction`` of its scheduled rollouts has a score.
+Otherwise the procedure pauses: the rollouts without a score are failures of the infrastructure, not results.
+
+**Rounds on one set of tasks.** Leave ``score`` out, and set ``rollout_with: newest``, to raise the score on the
+rollout tasks themselves. The rollouts of a round then also score the artifact that made them, so a round has one
+evaluation: round 1 makes its rollouts with the start artifact, which gives the score of round 0, and each later
+round makes them with the artifact of the round before. The score of such rounds says nothing of other tasks.
 
 A paused procedure
 ~~~~~~~~~~~~~~~~~~

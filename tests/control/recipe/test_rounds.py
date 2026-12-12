@@ -179,8 +179,70 @@ def test_a_result_that_a_round_cannot_use_is_rejected_and_changes_no_state() -> 
         ({"min_samples": 0}, "min_samples is a positive integer"),
         ({"max_concurrent_rollouts": True}, "max_concurrent_rollouts is a positive integer"),
         ({"rounds": 3}, "unknown key"),
+        ({"score": None}, "rollout_with is newest"),
+        ({"min_scored_fraction": 0}, "min_scored_fraction is a number above 0 and at most 1"),
+        ({"min_scored_fraction": 1.5}, "min_scored_fraction is a number above 0 and at most 1"),
     ],
 )
 def test_rounds_refuses_a_config_outside_its_definition(change: Mapping[str, Any], message: str) -> None:
     with pytest.raises(PluginConfigError, match=message):
         Rounds.from_config({**CONFIG, **change})
+
+
+def rolled(evaluation_id: str, *scores: float | str) -> dict[str, JsonValue]:
+    """The result of an evaluation of the rollout tasks ``add`` and ``sort``, two rollouts each, with ``scores``."""
+    numbers = [score for score in scores if not isinstance(score, str)]
+    rows = [{"task": "add", "scores": list(scores[:2])}, {"task": "sort", "scores": list(scores[2:])}]
+    return {
+        "evaluation_id": evaluation_id,
+        "mean_score": sum(numbers) / len(numbers) if numbers else None,
+        "evaluation": {"scores": rows},
+    }
+
+
+@pytest.mark.unit
+def test_without_score_the_rollouts_of_a_round_score_the_artifact_that_made_them() -> None:
+    run = Run(score=None, rollout_with="newest", max_rounds=2)
+    rollout_tasks = {"harness": HARNESS, "task_names": ["add", "sort"], "rollouts_per_task": 2}
+    assert run.step == Step("evaluate", {"artifact_id": "a0", **rollout_tasks})
+
+    # The rollouts of round 1 give round 0, the start artifact, its score, and are the data of round 1.
+    assert run.end(rolled("rollout-1", 1.0, 0.0, 0.0, 0.0)) == Step(
+        "process", {**CONFIG["process"], "evaluation_id": "rollout-1", "name": "rounds round 1"}
+    )
+    assert run.state["rounds"][0]["score"] == {"evaluation_id": "rollout-1", "mean_score": 0.25}
+    assert run.state["best"] == 0
+    training = run.end({"set": "set-1", "read": 4, "kept": 1})
+    assert isinstance(training, Step) and training.request["train_from"] == "a0"
+    assert run.end({"request_id": "r1", "job_id": "job-1", "artifact_id": "a1", "metrics": {}}) == Step(
+        "evaluate", {"artifact_id": "a1", **rollout_tasks}
+    ), "one evaluation for each round: no scoring on other tasks"
+
+    # The rollouts of round 2, made with a1, score round 1.
+    assert isinstance(run.end(rolled("rollout-2", 1.0, 1.0, 0.0, 0.0)), Step)
+    first = run.state["rounds"][1]
+    assert (first["score"], first["improved"]) == ({"evaluation_id": "rollout-2", "mean_score": 0.5}, True)
+    assert run.state["best"] == 1
+    run.end({"set": "set-2", "read": 4, "kept": 2})
+    assert run.end({"request_id": "r2", "job_id": "job-2", "artifact_id": "a2", "metrics": {}}) == Step(
+        "evaluate", {"artifact_id": "a2", **rollout_tasks}
+    )
+
+    # The last evaluation scores round 2 and ends the procedure: no round trains its rollouts.
+    assert run.end(rolled("rollout-3", 1.0, 0.0, 0.0, 0.0)) == Finish("the procedure ran its 2 rounds")
+    assert [item["number"] for item in run.state["rounds"]] == [0, 1, 2]
+    assert run.state["rounds"][2]["improved"] is False and run.state["best"] == 1
+
+
+@pytest.mark.unit
+def test_an_evaluation_scores_an_artifact_when_enough_of_its_rollouts_have_a_score() -> None:
+    strict = Run(score=None, rollout_with="newest")
+    with pytest.raises(StepRejectedError, match="only 3 of 4 scheduled rollouts have scores"):
+        strict.end(rolled("rollout-1", 1.0, "failed", 0.0, 0.0))
+    tolerant = Run(score=None, rollout_with="newest", min_scored_fraction=0.75)
+    assert isinstance(tolerant.end(rolled("rollout-1", 1.0, "failed", 0.0, 0.0)), Step)
+    assert tolerant.state["rounds"][0]["score"]["mean_score"] == pytest.approx(1 / 3)
+    with pytest.raises(StepRejectedError, match="only 2 of 4 scheduled rollouts have scores"):
+        Run(score=None, rollout_with="newest", min_scored_fraction=0.75).end(
+            rolled("rollout-1", 1.0, "failed", "failed", 0.0)
+        )

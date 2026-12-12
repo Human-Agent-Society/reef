@@ -9,6 +9,11 @@ Round 0 scores the start artifact. Each later round takes five steps:
 5. **decide**: the round improved when its score is more than ``min_improvement`` above the best score before it.
    The procedure then takes the next round, or finishes.
 
+Without the config ``score``, the rounds score on the rollout tasks themselves: the rollouts of a round also score
+the artifact that made them, so a round has one evaluation. Round 1 makes its rollouts with the start artifact, which
+gives the score of round 0, and each later round makes them with the artifact of the round before. Use it to raise
+the score on one fixed set of tasks; the score then says nothing of other tasks.
+
 The procedure activates no artifact: a person serves the best one. Its state holds every round and the number of
 the best one, so a client reads the history in the recipe's status.
 
@@ -75,7 +80,8 @@ class RoundsSettings:
 
     - ``start_artifact_id``: the non-empty ID of the artifact that round 0 scores and round 1 starts from.
     - ``rollout`` and ``score``: the ``EvaluatedTasks`` of the rollouts and of the scoring. They share no task name:
-      a round scores on tasks that it makes no rollouts on.
+      a round scores on tasks that it makes no rollouts on. ``score`` is None for rounds that score an artifact
+      with the rollouts that it makes (the module docstring): ``rollout_with`` is then ``newest``.
     - ``harness``: the ``harness`` of each evaluation request, a JSON object.
     - ``process``: the keys of each request to the trajectory processor, beside ``evaluation_id`` and ``name``.
     - ``set_prefix``: the non-empty prefix of the name of each round's set, ``<set_prefix> round <number>``.
@@ -89,13 +95,15 @@ class RoundsSettings:
     - ``min_improvement``: a round improved when its score is more than this above the best score before it; from
       0 to 1.
     - ``min_samples``: the procedure finishes when a round keeps fewer trajectories; a positive int.
+    - ``min_scored_fraction``: an evaluation scores an artifact only when at least this fraction of its scheduled
+      rollouts has a score; above 0, at most 1. The rollouts without a score are failures of the infrastructure.
 
     Purpose: ``Rounds.from_config`` parses a recipe's ``pipeline.procedure.config`` into it.
     """
 
     start_artifact_id: str
     rollout: EvaluatedTasks
-    score: EvaluatedTasks
+    score: EvaluatedTasks | None
     harness: Mapping[str, Any]
     process: Mapping[str, Any]
     set_prefix: str = "rounds"
@@ -107,6 +115,7 @@ class RoundsSettings:
     patience: int | None = None
     min_improvement: float = 0.0
     min_samples: int = 1
+    min_scored_fraction: float = 1.0
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> RoundsSettings:
@@ -122,8 +131,8 @@ class RoundsSettings:
         if not isinstance(start, str) or not start:
             raise PluginConfigError("start_artifact_id is the non-empty ID of the artifact that the rounds start from")
         rollout = EvaluatedTasks.from_config(config.get("rollout"), "rollout")
-        score = EvaluatedTasks.from_config(config.get("score"), "score")
-        shared = sorted(set(rollout.task_names) & set(score.task_names))
+        score = None if config.get("score") is None else EvaluatedTasks.from_config(config["score"], "score")
+        shared = [] if score is None else sorted(set(rollout.task_names) & set(score.task_names))
         if shared:
             raise PluginConfigError(
                 f"rollout and score share the tasks {', '.join(shared)}: a round scores on tasks that it makes no "
@@ -144,6 +153,13 @@ class RoundsSettings:
             raise PluginConfigError(f"data_policy is one of {', '.join(get_args(DataPolicy))}")
         if rollout_with not in get_args(RolloutArtifact):
             raise PluginConfigError(f"rollout_with is one of {', '.join(get_args(RolloutArtifact))}")
+        if score is None and rollout_with != "newest":
+            raise PluginConfigError(
+                "without score, the rollouts of a round score its artifact, so rollout_with is newest"
+            )
+        fraction = config.get("min_scored_fraction", 1.0)
+        if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0 < fraction <= 1:
+            raise PluginConfigError("min_scored_fraction is a number above 0 and at most 1")
         concurrent, max_rounds = config.get("max_concurrent_rollouts"), config.get("max_rounds", 3)
         patience, samples = config.get("patience"), config.get("min_samples", 1)
         improvement = config.get("min_improvement", 0.0)
@@ -172,16 +188,18 @@ class RoundsSettings:
             patience=patience,
             min_improvement=float(improvement),
             min_samples=samples,
+            min_scored_fraction=float(fraction),
         )
 
 
-def scored_mean(result: Mapping[str, JsonValue], tasks: EvaluatedTasks, *, every_rollout: bool) -> float:
-    """The mean score of the evaluation ``result`` of ``tasks``. Raise ``StepRejectedError`` when no rollout has a score,
-    and, with ``every_rollout``, when a rollout of ``tasks`` has none: the score of a round counts every rollout."""
+def scored_mean(result: Mapping[str, JsonValue], tasks: EvaluatedTasks, min_scored_fraction: float | None) -> float:
+    """The mean score of the evaluation ``result`` of ``tasks``. Raise ``StepRejectedError`` when no rollout has a
+    score, and, with ``min_scored_fraction``, when fewer than that fraction of the scheduled rollouts of ``tasks``
+    has one: such an evaluation does not score an artifact."""
     mean = result.get("mean_score")
     if isinstance(mean, bool) or not isinstance(mean, (int, float)):
         raise StepRejectedError("no rollout of the evaluation has a score")
-    if every_rollout:
+    if min_scored_fraction is not None:
         evaluation = result.get("evaluation")
         scores = evaluation.get("scores") if isinstance(evaluation, Mapping) else None
         scored = 0
@@ -190,7 +208,7 @@ def scored_mean(result: Mapping[str, JsonValue], tasks: EvaluatedTasks, *, every
             for value in values if isinstance(values, list) else []:
                 scored += not isinstance(value, bool) and isinstance(value, (int, float))
         scheduled = len(tasks.task_names) * tasks.rollouts_per_task
-        if scored != scheduled:
+        if scored < min_scored_fraction * scheduled:
             raise StepRejectedError(f"only {scored} of {scheduled} scheduled rollouts have scores")
     return float(mean)
 
@@ -245,22 +263,64 @@ class Rounds(Procedure):
             request["max_concurrent_rollouts"] = self.settings.max_concurrent_rollouts
         return Step("evaluate", request)
 
+    def decide(
+        self, rounds: list[dict[str, Any]], scored: dict[str, Any], evaluation_id: JsonValue, mean: float, best: int
+    ) -> tuple[Finish | None, int]:
+        """Give the round ``scored`` of ``rounds`` its score ``mean`` of the evaluation ``evaluation_id``, and say
+        whether it improved on the best round ``best``. Return the end of the procedure, or None to go on, and the
+        best round now."""
+        settings = self.settings
+        scored["score"] = {"evaluation_id": evaluation_id, "mean_score": mean}
+        number: int = scored["number"]
+        if number == 0:
+            best = 0
+        else:
+            before = Fraction(str(rounds[best]["score"]["mean_score"]))
+            # Decimal values, so that binary rounding does not turn two equal scores into an improvement.
+            scored["improved"] = Fraction(str(mean)) - before > Fraction(str(settings.min_improvement))
+            if Fraction(str(mean)) > before:
+                best = number
+        if number >= settings.max_rounds:
+            return Finish(f"the procedure ran its {settings.max_rounds} rounds"), best
+        flat = 0
+        for item in reversed(rounds[1 : number + 1]):
+            if item.get("improved") is not False:
+                break
+            flat += 1
+        if settings.patience is not None and flat >= settings.patience:
+            return Finish(f"the score did not improve in the last {flat} rounds"), best
+        return None, best
+
     def next_step(
         self, state: JsonValue, step: Step | None, result: Mapping[str, JsonValue] | None
     ) -> tuple[Step | Finish, JsonValue]:
         settings = self.settings
+        start = settings.start_artifact_id
         if not isinstance(state, Mapping) or result is None:
-            base: dict[str, Any] = {"number": 0, "new_artifact_id": settings.start_artifact_id}
+            base: dict[str, Any] = {"number": 0, "new_artifact_id": start}
+            if settings.score is None:
+                # The rollouts of round 1 score the start artifact.
+                opened: dict[str, Any] = {
+                    "phase": "rollout",
+                    "rounds": [base, {"number": 1, "artifact_id": start}],
+                    "best": None,
+                }
+                return self.evaluation(start, settings.rollout), opened
             first: dict[str, Any] = {"phase": "base", "rounds": [base], "best": None}
-            return self.evaluation(settings.start_artifact_id, settings.score), first
+            return self.evaluation(start, settings.score), first
         rounds, phase, best = stored_rounds(state)
         current = rounds[-1]
 
         if phase == "rollout":
-            current["rollout"] = {
-                "evaluation_id": result["evaluation_id"],
-                "mean_score": scored_mean(result, settings.rollout, every_rollout=False),
-            }
+            if settings.score is None:
+                mean = scored_mean(result, settings.rollout, settings.min_scored_fraction)
+                finish, best = self.decide(rounds, rounds[-2], result["evaluation_id"], mean, best)
+                if finish is not None:
+                    # The rollouts scored the last artifact: no round trains them.
+                    return finish, stored(rounds[:-1], "rollout", best)
+            else:
+                mean = scored_mean(result, settings.rollout, None)
+            current["rollout"] = {"evaluation_id": result["evaluation_id"], "mean_score": mean}
             name = f"{settings.set_prefix} round {current['number']}"
             request = {**settings.process, "evaluation_id": result["evaluation_id"], "name": name}
             return Step("process", request), stored(rounds, "process", best)
@@ -270,10 +330,9 @@ class Rounds(Procedure):
             if isinstance(kept, bool) or not isinstance(kept, int) or not isinstance(written, str) or not written:
                 raise StepRejectedError("the trajectory processor's result names no set and no kept count")
             current["set"], current["kept"] = written, kept
-            ended = stored(rounds, "process", best)
             if kept < settings.min_samples:
                 reason = f"round {current['number']} kept {kept} trajectories, fewer than {settings.min_samples}"
-                return Finish(reason), ended
+                return Finish(reason), stored(rounds, "process", best)
             every = settings.data_policy == "all_rounds"
             sets = [item["set"] for item in rounds if item.get("kept")] if every else [current["set"]]
             training: dict[str, Any] = {
@@ -281,7 +340,7 @@ class Rounds(Procedure):
                 "session": "",
                 "artifact_id": "",
                 "sets": [{"name": name} for name in sets],
-                "train_from": settings.start_artifact_id if every else current["artifact_id"],
+                "train_from": start if every else current["artifact_id"],
             }
             if settings.parameters:
                 training["parameters"] = dict(settings.parameters)
@@ -293,31 +352,21 @@ class Rounds(Procedure):
                 raise StepRejectedError("the training step's result names no artifact")
             current["training"] = {"request_id": result.get("request_id"), "job_id": result.get("job_id")}
             current["new_artifact_id"] = new_artifact_id
+            if settings.score is None:
+                rounds.append({"number": current["number"] + 1, "artifact_id": new_artifact_id})
+                return self.evaluation(new_artifact_id, settings.rollout), stored(rounds, "rollout", best)
             return self.evaluation(new_artifact_id, settings.score), stored(rounds, "score", best)
 
-        # A scoring ended: of round 0 (``base``) or of a later round (``score``).
-        mean = scored_mean(result, settings.score, every_rollout=True)
-        current["score"] = {"evaluation_id": result["evaluation_id"], "mean_score": mean}
-        number: int = current["number"]
-        if phase == "score":
-            before = Fraction(str(rounds[best]["score"]["mean_score"]))
-            # Decimal values, so that binary rounding does not turn two equal scores into an improvement.
-            current["improved"] = Fraction(str(mean)) - before > Fraction(str(settings.min_improvement))
-            if Fraction(str(mean)) > before:
-                best = number
-        decided = stored(rounds, phase, best)
-        if number >= settings.max_rounds:
-            return Finish(f"the procedure ran its {settings.max_rounds} rounds"), decided
-        flat = 0
-        for item in reversed(rounds[1:]):
-            if item.get("improved") is not False:
-                break
-            flat += 1
-        if settings.patience is not None and flat >= settings.patience:
-            return Finish(f"the score did not improve in the last {flat} rounds"), decided
+        # A scoring on the scoring tasks ended: of round 0 (``base``) or of a later round (``score``).
+        if settings.score is None:
+            raise ValueError(f"the state of Rounds without score has no phase {phase!r}")
+        mean = scored_mean(result, settings.score, settings.min_scored_fraction)
+        finish, best = self.decide(rounds, current, result["evaluation_id"], mean, best)
+        if finish is not None:
+            return finish, stored(rounds, phase, best)
         newest = settings.rollout_with == "newest"
         artifact_id = current["new_artifact_id"] if newest else rounds[best]["new_artifact_id"]
-        rounds.append({"number": number + 1, "artifact_id": artifact_id})
+        rounds.append({"number": current["number"] + 1, "artifact_id": artifact_id})
         return self.evaluation(artifact_id, settings.rollout), stored(rounds, "rollout", best)
 
 
