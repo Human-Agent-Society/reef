@@ -11,6 +11,8 @@ reads the request, calls one operation, and writes the response.
   as their rollouts end, and ``evaluation_trajectories`` reads the model calls of their rollouts as trajectories.
 - ``recipe_calls`` makes the calls that a recipe asks control for outside the trainer's lock: an evaluation start
   and a training request.
+- ``scored_rollouts`` is Reef's own trajectory processor: it writes the scored rollouts of an evaluation into a
+  trajectory set.
 - ``artifact_imports`` imports an artifact into a scenario.
 - ``scenario_files`` reads a scenario's artifact files.
 - ``samples`` and ``sample_processing`` read a scenario's training samples and the work that makes them.

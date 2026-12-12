@@ -51,6 +51,7 @@ from reef.control.operations.evaluation_results import (
     rollout_work,
 )
 from reef.control.operations.recipe_calls import RecipeCallRunner
+from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
 from reef.control.recipe import Recipe
 from reef.control.recipe.interface import CallFinished, StartEvaluation
 from reef.control.scenario.snapshots import ScenarioSnapshots
@@ -4204,5 +4205,54 @@ def test_an_evaluation_that_a_recipe_asks_for_starts_once_and_gives_its_end_back
             assert refused.call_id == "round-2" and refused.error is not None and "artifact_id" in refused.error
             assert runner.open_evaluations == {}
             await asyncio.to_thread(runner.close)
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_set(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+
+    async def run() -> None:
+        server, evaluations = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0, "sort": 0.0}))
+        processor = ScoredRolloutProcessor(dispatcher, EvaluationReads(dispatcher, evaluations.results))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
+            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
+            evaluation_id = accepted["evaluation_id"]
+            request = {"evaluation_id": evaluation_id, "name": "rounds round 1", "min_score": 0.5}
+            with pytest.raises(ValueError, match="is running"):
+                await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
+            assert (await finished(client, evaluation_id))["state"] == "finished"
+
+            for _ in range(2):
+                await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
+            result = processor.end("s", "s", "run-1")
+            assert result == {"set": result["set"], "read": 2, "kept": 1}
+            store = dispatcher.data_store
+            (written,) = store.stored_sets("s", "trajectory_set", source_key="recipe-run:s:run-1")
+            assert (written.name, written.attributes["title"]) == (result["set"], "rounds round 1")
+            items = store.query("s", kind="trajectory", trajectory_set=result["set"])
+            assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add"]
+            assert len(items) == 1, "a second start of the run writes no second item"
+
+            # Without min_score, every scored rollout stays; another run writes another set.
+            await asyncio.to_thread(
+                processor.start, "s", "s", "run-2", {"evaluation_id": evaluation_id, "name": "all"}
+            )
+            everything = processor.end("s", "s", "run-2")
+            assert (everything["read"], everything["kept"]) == (2, 2) and everything["set"] != result["set"]
+
+            for refused, message in (
+                ({"evaluation_id": "none", "name": "x"}, "has no evaluation 'none'"),
+                ({"evaluation_id": evaluation_id}, "name is the non-empty title"),
+                ({"evaluation_id": evaluation_id, "name": "x", "min_score": "high"}, "min_score is a number"),
+                ({"evaluation_id": evaluation_id, "name": "x", "steps": []}, "is {evaluation_id, name, min_score"),
+            ):
+                with pytest.raises(ValueError, match=message):
+                    processor.start("s", "s", "run-3", refused)
+            with pytest.raises(ReefError, match="ran in this process"):
+                processor.end("s", "s", "run-3")
 
     asyncio.run(run())

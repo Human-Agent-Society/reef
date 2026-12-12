@@ -7,7 +7,8 @@ its own thread, and gives the recipe the end of each one:
   evaluation ends, whichever way it ends.
 - ``RequestTraining``: it files the training request (``Dispatcher.accept_request``) and gives the answer at once.
 - ``ProcessTrajectories``: it starts a run of the deployment's ``TrajectoryProcessor`` and gives the run's end when
-  it ends. Reef ships no processor: a deployment gives the runner one (``RecipeCallRunner.use_processor``).
+  it ends. A Reef service uses Reef's own processor (``reef.control.operations.scored_rollouts``), and a deployment
+  can give the runner another one (``RecipeCallRunner.use_processor``).
 
 Each call does its work under the call's key (``RecipeCall.key``): the start ID of the evaluation, the ID of the
 training request, or the ID of the processor's run. So a call that comes again, such as after a restart of control,

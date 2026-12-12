@@ -35,8 +35,10 @@ from reef.control.operations.artifact_evaluations import ArtifactEvaluations, Ne
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.data_service import DataWorker, data_jobs
 from reef.control.operations.data_transfer import ArchiveWriters
+from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.harness_imports import HarnessSyncWorker
 from reef.control.operations.recipe_calls import RecipeCallRunner
+from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
 from reef.control.recipe import Recipe, WeightTrainingRecipe
 from reef.control.recipe.base import ALGORITHM_SECTION
 from reef.control.recipe.config_fields import resolve_config_field_values
@@ -823,6 +825,11 @@ def build_app(
         requires_prepared_templates=settings.evaluation_require_prepared_templates,
         pin_task_files=settings.evaluation_pin_task_files,
     )
+    # Reef's own trajectory processor; a deployment can give the runner another one before the app starts.
+    recipe_call_runner = RecipeCallRunner(dispatcher, recipe_calls, evaluations)
+    recipe_call_runner.use_processor(
+        ScoredRolloutProcessor(dispatcher, EvaluationReads(dispatcher, evaluations.results))
+    )
     # No tokens (e.g. REEF_TOKEN="" in the environment) means no auth,
     # not auth with the empty string.
     try:
@@ -840,7 +847,7 @@ def build_app(
             preview=preview,
             inference_retry_policy=retry_policy,
             evaluations=evaluations,
-            recipe_calls=RecipeCallRunner(dispatcher, recipe_calls, evaluations),
+            recipe_calls=recipe_call_runner,
             artifact_imports=ArtifactImports(
                 ArtifactSources.from_setting(settings.artifact_sources),
                 Path(settings.artifact_cache_dir) / "imports",
