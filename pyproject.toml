@@ -41,9 +41,9 @@ sglang = ["requests", "ray[default]", "sglang-router>=0.3.2", "psutil>=5.9"]
 # Python-side vLLM adapter; install native vLLM in its GPU environment.
 vllm = ["requests", "ray[default]", "psutil>=5.9"]
 tinker = [
-    "tinker==0.39.2",
+    "tinker==0.41.0",
     # Converts Tinker checkpoints into PEFT adapters for a local engine (pulls torch).
-    "tinker-cookbook==0.7.0",
+    "tinker-cookbook==0.7.1",
     "jinja2>=3.1.0",
 ]
 postgres = ["psycopg[binary]>=3.1,<4"]
