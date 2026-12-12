@@ -6,6 +6,7 @@ control gave the recipe or what the recipe made: records, samples, artifacts and
 
 from __future__ import annotations
 
+import json
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -261,6 +262,33 @@ class GenerateTasks(RecipeDecision):
 
 
 @dataclass(frozen=True)
+class StartEvaluation(RecipeDecision):
+    """Start an evaluation of an artifact of the recipe's scenario; its end arrives as ``CallFinished(call_id)``.
+
+    Values: ``call_id`` is a non-empty ID that the recipe chooses. ``request`` is the JSON body of an evaluation
+    request of the scenario, ``artifact_id`` and the evaluation's settings, without ``start_id``: control makes the
+    start ID from ``call_id``. So a ``call_id`` starts at most one evaluation, and a decision that repeats a
+    ``call_id`` with the same ``request`` gets the end of the first one.
+
+    The ``result`` of the ``CallFinished`` of an evaluation that finished is ``{"evaluation_id": <ID>,
+    "mean_score": <number or null>, "evaluation": <PolicyEvaluation JSON>}``. Its ``error`` says why control refused
+    the request, or why the evaluation failed.
+    """
+
+    kind: ClassVar[str] = "start_evaluation"
+    call_id: str
+    request: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        check_name(self.call_id, "call_id")
+        if "start_id" in self.request:
+            raise ValueError("the request of StartEvaluation names no start_id: control makes it from call_id")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"call_id": self.call_id, "request": dict(self.request)}
+
+
+@dataclass(frozen=True)
 class SaveTaskResults(RecipeDecision):
     """Save the first rollout result of each train task of ``results`` in the trainer's generated-task store.
 
@@ -342,7 +370,12 @@ class WithdrawSamples(RecipeDecision):
 
 @dataclass(frozen=True)
 class PutState(RecipeDecision):
-    """Store the JSON value ``value`` under the non-empty ``key`` of the recipe's own state; None deletes it."""
+    """Store the JSON value ``value`` under the non-empty ``key`` of the recipe's own state; None deletes it.
+
+    The recipe reads the value back with ``ControlQueries.state(key)``, also after a restart of control. The state
+    belongs to the trainer of the scenario, not to the recipe class: a recipe that replaces another on the scenario
+    reads what the other stored, so a recipe names its keys after itself.
+    """
 
     kind: ClassVar[str] = "put_state"
     key: str
@@ -350,6 +383,10 @@ class PutState(RecipeDecision):
 
     def __post_init__(self) -> None:
         check_name(self.key, "key")
+        try:
+            json.dumps(self.value, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"the value of the state {self.key!r} is a JSON value with finite numbers") from exc
 
     def fields_json(self) -> dict[str, Any]:
         return {"key": self.key, "value": self.value}
@@ -402,6 +439,8 @@ def decision_from_json(value: Mapping[str, Any]) -> RecipeDecision:
         return RequestSamples(tuple(SetToMake.from_json(entry) for entry in value["sets"]))
     if kind == GenerateTasks.kind:
         return GenerateTasks(value["call_id"], dict(value["request"]))
+    if kind == StartEvaluation.kind:
+        return StartEvaluation(value["call_id"], dict(value["request"]))
     if kind == SaveTaskResults.kind:
         return SaveTaskResults(tuple(TaskRolloutResult.from_document(result) for result in value["results"]))
     if kind == StorePublishedTasks.kind:

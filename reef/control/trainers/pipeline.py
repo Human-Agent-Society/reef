@@ -32,6 +32,7 @@ the trainer's worker asks for each job's data. The automatic jobs leave a sample
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections import OrderedDict
@@ -53,6 +54,7 @@ from reef.control.recipe.interface import (
     MakeNamedSample,
     MakeSamples,
     MarkStale,
+    PutState,
     RecipeAlgorithm,
     RecipeDecision,
     RecipeEvent,
@@ -66,6 +68,7 @@ from reef.control.recipe.interface import (
     SaveTaskResults,
     ServedChanged,
     SkipRecords,
+    StartEvaluation,
     StartJob,
     StorePublishedTasks,
     TimePassed,
@@ -75,6 +78,7 @@ from reef.control.recipe.interface import (
     WriteTaskDocuments,
 )
 from reef.control.recipe.stages import NamedStage, PipelineSettings, staleness_rule
+from reef.control.trainers.requested_evaluations import RequestedEvaluation, RequestedEvaluations
 from reef.core.job_data import JobOutcome, SampleKind, WrittenSamples
 from reef.core.plugins import PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
@@ -134,6 +138,10 @@ class WrittenRequestJobData:
 
 
 logger = logging.getLogger(__name__)
+
+#: The name of the trainer's store that keeps the recipe's own state (``PutState``), beside the task stores of its
+#: samples class.
+RECIPE_STATE_STORE_NAME = "recipe-state"
 
 #: The most records whose reading task a pipeline remembers (``TrainingPipeline.read_by``).
 MAX_READ_RECORDS = 100_000
@@ -264,6 +272,12 @@ class TrainingPipeline:
         #: Runs the generation and delivery jobs of the recipe's ``GenerateTasks`` (``use_generations``); None until
         #: the first such job, which then runs in this process (``LocalGenerations``).
         self.generations: GenerationRequests | None = None
+        #: Where control keeps the evaluations that the recipe asks for (``StartEvaluation``, ``use_evaluations``);
+        #: None in a process that starts no evaluation.
+        self.requested_evaluations: RequestedEvaluations | None = None
+        #: The recipe's own state by key (``PutState``), for a pipeline without the task storage of a scenario session:
+        #: such a pipeline keeps the state in memory, as it keeps its samples.
+        self.memory_state: dict[str, JsonValue] = {}
         #: The jobs that ``generations`` refused, because it was closed; ``produce`` gives them back as failed.
         self.refused_jobs: list[str] = []
         #: The runner of the recipe's generated-task samples class on the scenario's task store, which control opens,
@@ -539,6 +553,8 @@ class TrainingPipeline:
         - ``RequestSamples``: the sets wait for the next ``produce``, which queues them (``use_sample_queue``).
         - ``GenerateTasks``: the job runs (``task_generations``); ``produce`` gives back how it ended. The results
           whose save failed are saved again first.
+        - ``StartEvaluation``: the request waits for the object that starts evaluations (``use_evaluations``);
+          ``produce`` gives back how it ended.
         - ``WriteTaskDocuments``: each document is written to the trainer's task store, once.
         - ``WithdrawSamples``: each named sample that is the trainer's own and that no job of the trainer trained is
           removed (``TrainerSamples.delete_samples``).
@@ -546,6 +562,8 @@ class TrainingPipeline:
           (``GenerationRunner.save_result``).
         - ``StorePublishedTasks``: the sample of each task's use, read from the task store, is stored as
           ``MakeNamedSample`` stores a sample, under ``sample_name``.
+        - ``PutState``: the value is stored under its key in the trainer's recipe state (``write_state``), and a
+          None value removes the key.
         - ``LogMetrics``: the values go to the scenario's experiment logger (``PipelineContext.experiment_logger``).
 
         After new samples, the pipeline reads the store again (``read_store``).
@@ -589,6 +607,14 @@ class TrainingPipeline:
                     self.generation_runner.save_unsaved_results()
                 if not self.task_generations().submit(job):
                     self.refused_jobs.append(decision.call_id)
+            elif isinstance(decision, StartEvaluation):
+                if self.requested_evaluations is None:
+                    raise ValueError(
+                        f"scenario {self.scenario!r}: the recipe asks for an evaluation, and this process starts none"
+                    )
+                self.requested_evaluations.submit(
+                    RequestedEvaluation(self.scenario, self.store.trainer, decision.call_id, decision.request)
+                )
             elif isinstance(decision, WriteTaskDocuments):
                 task_store = self.task_runner().task_store
                 if task_store is None:
@@ -622,11 +648,42 @@ class TrainingPipeline:
                         named = ((f"{prefix}{sample_name(task)}", task),)
                         stored = self.write_record_samples(None, (), named, stale=False) or stored
                         made = True
+            elif isinstance(decision, PutState):
+                self.write_state(decision.key, decision.value)
             elif isinstance(decision, LogMetrics):
                 self.context.experiment_logger.log(dict(decision.values), namespace=decision.namespace)
         if made:
             self.read_store()
         self.received_input = self.received_input or stored
+
+    def write_state(self, key: str, value: JsonValue) -> None:
+        """Store ``value`` under ``key`` of the recipe's own state, or remove ``key`` when ``value`` is None. With
+        the task storage of a scenario session, the state is a state document of the trainer's store
+        ``RECIPE_STATE_STORE_NAME``, so it is there after a restart; without one, it is in memory."""
+        task_storage = self.stores.task_storage
+        if task_storage is None:
+            if value is None:
+                self.memory_state.pop(key, None)
+            else:
+                self.memory_state[key] = value
+            return
+        self.check_lease()
+        store = task_storage.open(RECIPE_STATE_STORE_NAME)
+        if value is None:
+            store.delete_state_document(key=key)
+        else:
+            store.write_state_document(key=key, document=json.dumps(value, allow_nan=False))
+
+    def read_state(self, key: str) -> JsonValue:
+        """The value that ``write_state`` stored under ``key``, or None when the recipe's state has no such key."""
+        task_storage = self.stores.task_storage
+        if task_storage is None:
+            return self.memory_state.get(key)
+        document = task_storage.open(RECIPE_STATE_STORE_NAME).state_document(key)
+        if document is None:
+            return None
+        value: JsonValue = json.loads(document)
+        return value
 
     @property
     def sample_id_prefix(self) -> str:
@@ -878,6 +935,10 @@ class TrainingPipeline:
         such as ``reef.samples.service.QueuedGenerations``. Call it before the pipeline gives a record."""
         self.generations = generations
 
+    def use_evaluations(self, requested_evaluations: RequestedEvaluations) -> None:
+        """Start the evaluations that the recipe asks for (``StartEvaluation``) through ``requested_evaluations``."""
+        self.requested_evaluations = requested_evaluations
+
     def generated_task_samples(self) -> GeneratedTaskSamples:
         """The recipe's generated-task samples class. Raise ``ValueError`` for a recipe without one, or a pipeline
         without the task storage of a scenario session."""
@@ -917,7 +978,7 @@ class TrainingPipeline:
 
     def produce(self) -> bool:
         """Give the recipe the samples that the samples service made since the last call (``SamplesMade``), and how
-        each generation job that ended since the last call ended (``CallFinished``), then the time (``TimePassed``): the stage takes in background work and the samples that came, forms the sets that are
+        each generation job and each evaluation that ended since the last call ended (``CallFinished``), then the time (``TimePassed``): the stage takes in background work and the samples that came, forms the sets that are
         due, and the pipeline stores what it made. Then the pipeline queues the sets that the recipe asked for in this
         step together (``QueuedSampleSets.flush``). Return whether the trainer received new input since the last
         call: a sample stored here or by ``push``, or a training request that the pipeline read.
@@ -937,6 +998,9 @@ class TrainingPipeline:
                 )
             else:
                 self.give(CallFinished(outcome.receipt, result=outcome_to_json(outcome)))
+        if self.requested_evaluations is not None:
+            for finished in self.requested_evaluations.take(self.scenario, self.store.trainer):
+                self.give(finished)
         self.give(TimePassed(time.time()))
         if self.sample_sets is not None:
             self.sample_sets.flush()
@@ -1299,4 +1363,4 @@ class PipelineQueries(ControlQueries):
         return self.pipeline.served
 
     def state(self, key: str) -> JsonValue:
-        return None
+        return self.pipeline.read_state(key)

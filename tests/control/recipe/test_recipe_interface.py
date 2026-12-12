@@ -40,6 +40,7 @@ from reef.control.recipe.interface import (
     SaveTaskResults,
     ServedChanged,
     SkipRecords,
+    StartEvaluation,
     StartJob,
     StorePublishedTasks,
     TimePassed,
@@ -121,6 +122,7 @@ DECISIONS = [
     CallModel("call-9", "judge", {"messages": [{"role": "user", "content": "rate it"}]}),
     RequestSamples((SetToMake("call-3", "trajectory", ("call-2", "call-3"), "call-4"),)),
     GenerateTasks("call-10", {"round": 1}),
+    StartEvaluation("call-11", {"artifact_id": "artifact-2", "harness": {"name": "terminus-2"}}),
     SaveTaskResults(
         (
             TaskRolloutResult("task-a", (1.0, 0.0)),
@@ -308,3 +310,11 @@ def test_the_scenario_activation_answers_each_artifact_event_as_its_rule_decides
     assert evaluated.handle(ArtifactEvaluated("a1", EVALUATION, None)) == KeepInactive("a1")
     with pytest.raises(ValueError, match="mean_score is a finite number or None"):
         ArtifactEvaluated("a1", EVALUATION, float("nan"))
+
+
+@pytest.mark.unit
+def test_an_evaluation_request_of_a_recipe_names_no_start_id() -> None:
+    with pytest.raises(ValueError, match="names no start_id"):
+        StartEvaluation("call-1", {"artifact_id": "artifact-1", "start_id": "mine"})
+    with pytest.raises(ValueError, match="call_id"):
+        StartEvaluation("", {"artifact_id": "artifact-1"})
