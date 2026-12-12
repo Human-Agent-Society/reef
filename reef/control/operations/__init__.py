@@ -9,6 +9,8 @@ reads the request, calls one operation, and writes the response.
 - ``artifact_evaluations`` handles the evaluations of an artifact that a client asks for.
   ``evaluation_reads`` reads them, their rollouts and the calls of their rollouts. ``evaluation_results`` ends them
   as their rollouts end, and ``evaluation_trajectories`` reads the model calls of their rollouts as trajectories.
+- ``recipe_calls`` makes the calls that a recipe asks control for outside the trainer's lock: an evaluation start
+  and a training request.
 - ``artifact_imports`` imports an artifact into a scenario.
 - ``scenario_files`` reads a scenario's artifact files.
 - ``samples`` and ``sample_processing`` read a scenario's training samples and the work that makes them.

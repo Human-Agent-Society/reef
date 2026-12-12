@@ -38,6 +38,7 @@ from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.harness_imports import QueuedImports
+from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.scenario.live_objects import harness_adapter
 from reef.inference.interfaces import InferenceHandler
@@ -253,6 +254,7 @@ def create_app(
     lifecycle: LifecycleSettings | None = None,
     preview: PreviewSettings | None = None,
     evaluations: ArtifactEvaluations | None = None,
+    recipe_calls: RecipeCallRunner | None = None,
     artifact_imports: ArtifactImports | None = None,
     harness_inference_url: str | None = None,
     max_task_archive_bytes: int = DEFAULT_MAX_TASK_ARCHIVE_BYTES,
@@ -281,6 +283,7 @@ def create_app(
     with reef-eval's Harbor lab and evaluates no new artifact. The evaluation
     read routes read through an ``EvaluationReads`` that the app makes with the
     ``results`` of ``evaluations``.
+    ``recipe_calls`` makes the calls that the recipes ask control for while the app runs; None makes none.
     ``artifact_imports`` reads and holds artifact imports; None reads the
     built-in sources into the system's temporary directory.
     ``harness_inference_url`` is ``harness.inference_url``: where a client's harness layer sends its model calls.
@@ -421,6 +424,16 @@ def create_app(
             await asyncio.to_thread(artifact_evaluations.close)
 
     app.cleanup_ctx.append(evaluate_new_artifacts)
+    if recipe_calls is not None:
+
+        async def make_recipe_calls(app: web.Application):
+            recipe_calls.open()
+            try:
+                yield
+            finally:
+                await asyncio.to_thread(recipe_calls.close)
+
+        app.cleanup_ctx.append(make_recipe_calls)
     maintain_data_store(app, request_handling.dispatcher)
     if record_retention is not None:
 

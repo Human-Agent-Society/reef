@@ -17,7 +17,7 @@ from reef.control.recipe.host import RecipeHost
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.job_loop import JobLoop
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.control.trainers.requested_evaluations import RequestedEvaluations
+from reef.control.trainers.recipe_calls import RecipeCalls
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.core.components import RECORDS_COMPONENT
 from reef.core.job_data import SampleKind
@@ -66,8 +66,8 @@ class TrainerSpec:
     data_store: DataStore | None = None
     sample_queue: WorkQueue | None = None
     samples_in_process: bool = False
-    #: Where the trainer keeps the evaluations that its recipe asks for; None in a process that starts none.
-    requested_evaluations: RequestedEvaluations | None = None
+    #: Where the trainer keeps the calls that control makes for its recipe; None in a process that makes none.
+    recipe_calls: RecipeCalls | None = None
     #: Where the trainer's recipe runs; None runs it in this process.
     recipe_host: RecipeHost | None = None
 
@@ -260,7 +260,7 @@ def build_trainers(
 def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: str, trainer_key: str) -> None:
     """Have the stage of ``trainer``, the trainer ``trainer_key`` of ``component`` in ``scenario``, send its work to
     the samples service through ``spec.sample_queue``. Without a queue, the stage does all of it itself. The pipeline
-    also gets ``spec.requested_evaluations``, where it keeps the evaluations that the recipe asks for.
+    also gets ``spec.recipe_calls``, where it keeps the calls that control makes for the recipe.
 
     - Its record sets (``TrainingPipeline.use_sample_queue``): the recipe asks for their samples, and the pipeline
       queues them (``QueuedSampleSets``). In a process that runs the samples service, only when its class calls a
@@ -269,8 +269,8 @@ def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: 
       always: the recipe asks for them, and the pipeline queues them, so the stage owns no thread and no queue.
     """
     pipeline = trainer.pipeline
-    if spec.requested_evaluations is not None:
-        pipeline.use_evaluations(spec.requested_evaluations)
+    if spec.recipe_calls is not None:
+        pipeline.use_recipe_calls(spec.recipe_calls)
     queue = spec.sample_queue
     if queue is None:
         return

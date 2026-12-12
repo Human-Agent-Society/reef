@@ -1,4 +1,4 @@
-"""A trainer's pipeline keeps the evaluations that its recipe asks for, and gives the recipe each end."""
+"""A trainer's pipeline keeps the calls that its recipe asks control for, and gives the recipe each end."""
 
 from collections.abc import Mapping
 
@@ -13,9 +13,10 @@ from reef.control.recipe.interface import (
     RecipeEvent,
     RecipeFacts,
     RecipeProgress,
+    RequestTraining,
     StartEvaluation,
 )
-from reef.control.trainers.requested_evaluations import RequestedEvaluation, RequestedEvaluations
+from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.job_data import TrajectorySample
 from reef.core.values import JsonValue
 from reef.samples.context import PipelineContext
@@ -65,20 +66,19 @@ def test_a_pipeline_keeps_the_evaluation_that_its_recipe_asks_for_and_gives_the_
     pipeline = threshold_pipeline(PipelineContext("s"))
     recipe = EvaluatingRecipe(pipeline.recipe)
     pipeline.recipe = recipe
-    calls = RequestedEvaluations()
-    pipeline.use_evaluations(calls)
+    calls = RecipeCalls()
+    pipeline.use_recipe_calls(calls)
 
     pipeline.produce()
     call = calls.submitted.get_nowait()
-    assert call == RequestedEvaluation("s", "", "round-1", REQUEST)
-    assert call.start_id == "recipe:0::round-1"
+    assert call == RecipeCall("s", "", StartEvaluation("round-1", REQUEST))
+    assert call.key == "recipe:0::round-1"
     assert calls.submitted.empty() and recipe.finished == []
 
     ended = CallFinished("round-1", result={"evaluation_id": "e1", "mean_score": 0.5, "evaluation": {}})
     calls.deliver(call, ended)
-    calls.deliver(
-        RequestedEvaluation("s", "harness", "round-1", REQUEST), CallFinished("round-1", error="another trainer")
-    )
+    other = RecipeCall("s", "harness", RequestTraining("round-1", {"text": "round 1"}))
+    calls.deliver(other, CallFinished("round-1", error="another trainer"))
     pipeline.produce()
     assert recipe.finished == [ended], "a trainer takes only the ends of its own calls"
     pipeline.produce()
@@ -89,16 +89,16 @@ def test_a_pipeline_keeps_the_evaluation_that_its_recipe_asks_for_and_gives_the_
 def test_a_pipeline_of_a_process_that_starts_no_evaluation_refuses_the_decision() -> None:
     pipeline = threshold_pipeline(PipelineContext("s"))
     pipeline.recipe = EvaluatingRecipe(pipeline.recipe)
-    with pytest.raises(ValueError, match="this process starts none"):
+    with pytest.raises(ValueError, match="this process makes none"):
         pipeline.produce()
 
 
 @pytest.mark.unit
-def test_the_start_ids_of_two_calls_differ_when_their_trainers_or_call_ids_differ() -> None:
-    start_ids = {
-        RequestedEvaluation("s", trainer, call_id, REQUEST).start_id
+def test_the_keys_of_two_calls_differ_when_their_trainers_or_call_ids_differ() -> None:
+    keys = {
+        RecipeCall("s", trainer, StartEvaluation(call_id, REQUEST)).key
         for trainer, call_id in (("", "a:b"), ("a", "b"), ("a:b", "c"), ("", "a"), ("a", "a"))
     }
-    assert len(start_ids) == 5
-    with pytest.raises(ValueError, match="call_id"):
-        RequestedEvaluation("s", "", "", REQUEST)
+    assert len(keys) == 5
+    with pytest.raises(ValueError, match="scenario"):
+        RecipeCall("", "", StartEvaluation("a", REQUEST))

@@ -50,10 +50,11 @@ from reef.control.operations.evaluation_results import (
     EvaluationResults,
     rollout_work,
 )
+from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.recipe import Recipe
-from reef.control.recipe.interface import CallFinished
+from reef.control.recipe.interface import CallFinished, StartEvaluation
 from reef.control.scenario.snapshots import ScenarioSnapshots
-from reef.control.trainers.requested_evaluations import RequestedEvaluation, RequestedEvaluations
+from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.workers import work_retention
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import CommitPendingError, InternalError, ReefError, UpstreamLimit, UpstreamStatusError
@@ -4162,9 +4163,9 @@ async def until(client: TestClient, done) -> list[dict[str, Any]]:
 def test_an_evaluation_that_a_recipe_asks_for_starts_once_and_gives_its_end_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("reef.control.operations.artifact_evaluations.REQUEST_POLL_SECONDS", 0.05)
+    monkeypatch.setattr("reef.control.operations.recipe_calls.POLL_SECONDS", 0.05)
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    calls = RequestedEvaluations()
+    calls = RecipeCalls()
 
     async def ended(trainer: str = "") -> CallFinished:
         for _ in range(600):
@@ -4176,13 +4177,13 @@ def test_an_evaluation_that_a_recipe_asks_for_starts_once_and_gives_its_end_back
         raise AssertionError("the call did not end")
 
     async def run() -> None:
-        server, evaluations = evaluating_server(
-            dispatcher, ModelCallingLab({"add": 1.0, "sort": 0.0}), requested_evaluations=calls
-        )
+        server, evaluations = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0, "sort": 0.0}))
+        runner = RecipeCallRunner(dispatcher, calls, evaluations)
         async with TestClient(server) as client:
+            runner.open()
             artifact_id = await created(client, tmp_path, "add", "sort")
             request = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
-            call = RequestedEvaluation("s", "", "round-1", request)
+            call = RecipeCall("s", "", StartEvaluation("round-1", request))
             calls.submit(call)
             first = await ended()
             assert first.call_id == "round-1" and first.error is None and first.result is not None
@@ -4198,9 +4199,10 @@ def test_an_evaluation_that_a_recipe_asks_for_starts_once_and_gives_its_end_back
             assert [row["evaluation_id"] for row in listed["evaluations"]] == [first.result["evaluation_id"]]
 
             # Control gives a request that it refuses back as the call's error, to the trainer that asked.
-            calls.submit(RequestedEvaluation("s", "weights", "round-2", {"harness": {"name": "terminus-2"}}))
+            calls.submit(RecipeCall("s", "weights", StartEvaluation("round-2", {"harness": {"name": "terminus-2"}})))
             refused = await ended("weights")
             assert refused.call_id == "round-2" and refused.error is not None and "artifact_id" in refused.error
-            assert evaluations.open_requests == {}
+            assert runner.open_evaluations == {}
+            await asyncio.to_thread(runner.close)
 
     asyncio.run(run())

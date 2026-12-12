@@ -36,6 +36,7 @@ from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.data_service import DataWorker, data_jobs
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.harness_imports import HarnessSyncWorker
+from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.recipe import Recipe, WeightTrainingRecipe
 from reef.control.recipe.base import ALGORITHM_SECTION
 from reef.control.recipe.config_fields import resolve_config_field_values
@@ -51,7 +52,7 @@ from reef.control.scenario.live_objects import (
     harness_adapter,
     harness_models,
 )
-from reef.control.trainers.requested_evaluations import RequestedEvaluations
+from reef.control.trainers.recipe_calls import RecipeCalls
 from reef.control.workers.served_models import wait_for_control_lease
 from reef.core.errors import ConfigError
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
@@ -565,14 +566,14 @@ def build_dispatcher(
     hold_local_cycles: bool = False,
     evaluation_token: str | None = None,
     new_artifacts: NewArtifacts | None = None,
-    requested_evaluations: RequestedEvaluations | None = None,
+    recipe_calls: RecipeCalls | None = None,
     components: frozenset[str] = frozenset(SERVICE_NAMES),
 ) -> Dispatcher:
     """Build the dispatcher of a service.
 
     ``new_artifacts`` observes the scenario storage's commits, so the service
-    evaluates each new artifact with its scenario's settings. ``requested_evaluations`` is where the trainers keep the
-    evaluations that a recipe asks for, for the object that starts them; None is a process that starts none.
+    evaluates each new artifact with its scenario's settings. ``recipe_calls`` is where the trainers keep the
+    calls that control makes for a recipe outside the trainer's lock; None is a process that makes none.
 
     The evaluation calls of a deployment of several components (``composes_components``) come back to this
     service, so a candidate of one component is evaluated against the snapshot the others serve;
@@ -598,7 +599,7 @@ def build_dispatcher(
         served_url = settings.served_url or default_served_url(settings.host, settings.port)
         live = replace(live, served_endpoint=ServedEndpoint(url=served_url, token=evaluation_token))
     # Where each trainer's recipe runs (``reef.recipe_host``).
-    live = replace(live, recipe_host=recipe_host(settings.recipe_host), requested_evaluations=requested_evaluations)
+    live = replace(live, recipe_host=recipe_host(settings.recipe_host), recipe_calls=recipe_calls)
     if settings.data_url is not None:
         # Recipe code reads the scenarios' stores through the data service, not in this process.
         live = replace(
@@ -804,21 +805,20 @@ def build_app(
     # never a service token. Every process derives the same one from the service tokens.
     evaluation_token = evaluation_token_for(settings.tokens)
     new_artifacts = NewArtifacts()
-    requested_evaluations = RequestedEvaluations()
+    recipe_calls = RecipeCalls()
     dispatcher = build_dispatcher(
         settings,
         environ=environ,
         hold_local_cycles=True,
         evaluation_token=evaluation_token,
         new_artifacts=new_artifacts,
-        requested_evaluations=requested_evaluations,
+        recipe_calls=recipe_calls,
         components=components,
     )
     evaluations = ArtifactEvaluations(
         dispatcher,
         task_sandbox_provider=settings.task_sandbox_provider,
         new_artifacts=new_artifacts,
-        requested_evaluations=requested_evaluations,
         sources=ArtifactSources.from_setting(settings.artifact_sources),
         requires_prepared_templates=settings.evaluation_require_prepared_templates,
         pin_task_files=settings.evaluation_pin_task_files,
@@ -840,6 +840,7 @@ def build_app(
             preview=preview,
             inference_retry_policy=retry_policy,
             evaluations=evaluations,
+            recipe_calls=RecipeCallRunner(dispatcher, recipe_calls, evaluations),
             artifact_imports=ArtifactImports(
                 ArtifactSources.from_setting(settings.artifact_sources),
                 Path(settings.artifact_cache_dir) / "imports",
