@@ -122,6 +122,45 @@ class PendingTrainingResult:
 
 
 @dataclass(frozen=True)
+class CommittedJob:
+    """What a trainer's commits say of one of its jobs.
+
+    Values: ``request_id`` is the non-empty ID of the training request whose data the job trained, or None for an
+    automatic job. ``artifact_id`` is the non-empty ID of the artifact that the job's newest committed checkpoint
+    published, or None while the job published none.
+
+    Purpose: ``committed_jobs`` reads them from a trainer's commit records, and the trainer gives the recipe the
+    values of a job with the job's end (``JobEnded``).
+    """
+
+    request_id: str | None = None
+    artifact_id: str | None = None
+
+
+def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
+    """The ``CommittedJob`` of each job that ``records`` name, by job ID. ``records`` are the training commits of one
+    trainer in commit number order. A commit names its job's request in ``metrics["training_request"]``, and a
+    commit that saved a checkpoint names the artifact of its trainer's component."""
+    jobs: dict[str, CommittedJob] = {}
+    for record in records:
+        job_id = record.training_job_id
+        if job_id is None:
+            continue
+        known = jobs.get(job_id, CommittedJob())
+        request = (record.metrics or {}).get("training_request")
+        request_id = request.get("id") if isinstance(request, Mapping) else None
+        artifact_ids = record.artifact_ids if record.checkpoint else None
+        artifact_id = None
+        if artifact_ids:
+            artifact_id = artifact_ids[record.component] if record.component else next(iter(artifact_ids.values()))
+        jobs[job_id] = CommittedJob(
+            request_id if isinstance(request_id, str) and request_id else known.request_id,
+            artifact_id or known.artifact_id,
+        )
+    return jobs
+
+
+@dataclass(frozen=True)
 class ComponentTrainer:
     """One trainer and the snapshot component it evolves."""
 
@@ -297,6 +336,9 @@ class Trainer:
         #: durable commit of a job's end and the pipeline reading it, so a new pipeline with no running job reads the
         #: last end again.
         self.job_ends_read = 0
+        #: What the trainer's commit history says of its jobs, as the record selection last read it
+        #: (``read_commits``); empty before the first read.
+        self.committed_jobs: Mapping[str, CommittedJob] = {}
         if job_loop is not None:
             restored = JobLoopState.from_dict(self._state)
             self.job_ends_read = restored.finished_jobs - (not restored.jobs and restored.last_job is not None)
@@ -630,11 +672,14 @@ class Trainer:
                 record_sequences=None if first_sequence is None else (first_sequence, self._data_sequence),
             )
 
-    def read_commits(self, records: Iterable[CommitRecord]) -> None:
+    def read_commits(self, records: Iterable[CommitRecord], jobs: Mapping[str, CommittedJob] | None = None) -> None:
         """Read ``records``, this trainer's newer training commits in commit number order: give the pipeline each job end that
-        it has not read, and hold the record IDs that they name. The record selection calls it
-        (``Scenario.produce_samples``)."""
+        it has not read, and hold the record IDs that they name. ``jobs`` is what the trainer's whole commit history
+        says of its jobs (``committed_jobs``): the pipeline gets the request and the artifact of each job with its
+        end. The record selection calls it (``Scenario.produce_samples``)."""
         with self._lock:
+            if jobs is not None:
+                self.committed_jobs = jobs
             for record in records:
                 self.read_job_end(JobLoopState.from_dict(record.algorithm_state or {}))
                 self.consumed_record_ids.update(record.consumed_ids)
@@ -644,7 +689,8 @@ class Trainer:
         """Give the pipeline ``state``'s last job end unless it has read that end. The caller holds the lock."""
         if state.finished_jobs > self.job_ends_read and state.last_job is not None:
             self.job_ends_read = state.finished_jobs
-            self._pipeline.job_ended(state.last_job)
+            job = self.committed_jobs.get(state.last_job.job_id, CommittedJob())
+            self._pipeline.job_ended(state.last_job, job.request_id, job.artifact_id)
 
     def read_new_records(self) -> None:
         """Move the record cursor of a trainer that trains nothing past the new records, which its pipeline ends. The

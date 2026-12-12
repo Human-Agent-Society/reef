@@ -119,18 +119,34 @@ class ServedChanged(RecipeEvent):
 
 @dataclass(frozen=True)
 class JobEnded(RecipeEvent):
-    """A job of the scenario ended: ``job_id`` is its non-empty ID and ``outcome`` its ``JobOutcome``."""
+    """A job of the scenario ended.
+
+    Values: ``job_id`` is the job's non-empty ID and ``outcome`` its ``JobOutcome``. ``request_id`` is the non-empty
+    ID of the training request that the job answered, or None for an automatic job. ``artifact_id`` is the non-empty
+    ID of the artifact of the job's last checkpoint, or None for a job that published none. Both come from the
+    scenario's commit history, and both are None when the history does not hold the job's commits.
+    """
 
     kind: ClassVar[str] = "job_ended"
     job_id: str
     outcome: JobOutcome
+    request_id: str | None = None
+    artifact_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.job_id, str) or not self.job_id:
             raise ValueError("job_id is a non-empty string")
+        for name, value in (("request_id", self.request_id), ("artifact_id", self.artifact_id)):
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError(f"{name} is a non-empty string or None")
 
     def fields_json(self) -> dict[str, Any]:
-        return {"job_id": self.job_id, "outcome": self.outcome.to_dict()}
+        return {
+            "job_id": self.job_id,
+            "outcome": self.outcome.to_dict(),
+            "request_id": self.request_id,
+            "artifact_id": self.artifact_id,
+        }
 
 
 @dataclass(frozen=True)
@@ -334,7 +350,9 @@ def event_from_json(value: Mapping[str, Any]) -> RecipeEvent:
     if kind == ServedChanged.kind:
         return ServedChanged(ServedArtifacts.from_json(value["served"]))
     if kind == JobEnded.kind:
-        return JobEnded(value["job_id"], JobOutcome.from_dict(value["outcome"]))
+        return JobEnded(
+            value["job_id"], JobOutcome.from_dict(value["outcome"]), value["request_id"], value["artifact_id"]
+        )
     if kind == ArtifactMade.kind:
         return ArtifactMade(value["artifact_id"], MadeArtifact.from_json(value["made"]))
     if kind == ArtifactEvaluated.kind:

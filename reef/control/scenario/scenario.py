@@ -15,7 +15,7 @@ from reef.control.recipe.activation import ScenarioActivation
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.committer import ComponentArtifact, ScenarioCommitter
 from reef.control.scenario.live_objects import root_model
-from reef.control.trainers.trainer import ComponentTrainer, Trainer
+from reef.control.trainers.trainer import ComponentTrainer, Trainer, committed_jobs
 from reef.core.activation import ActivationRule
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import RECORDS_COMPONENT
@@ -333,12 +333,9 @@ class Scenario:
         read_commit_number = self.job_ends_read_commit_number.get(
             component_trainer.component, self.loaded_commit_number
         )
-        new = [
-            record
-            for record in records
-            if record.commit_number > read_commit_number and self._committer.own_record(record, name)
-        ]
-        component_trainer.trainer.read_commits(new)
+        own = [record for record in records if self._committer.own_record(record, name)]
+        new = [record for record in own if record.commit_number > read_commit_number]
+        component_trainer.trainer.read_commits(new, committed_jobs(own))
         if new:
             self.job_ends_read_commit_number[component_trainer.component] = new[-1].commit_number
         return component_trainer.trainer.produce_samples(selection, self.served_artifacts())
