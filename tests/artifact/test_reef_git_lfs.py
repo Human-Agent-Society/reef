@@ -1419,3 +1419,30 @@ def test_an_archived_scenario_id_stays_known_to_every_later_process(tmp_path: Pa
     later = factory("later")
     assert later.has_archived_registration("math") and not later.has_registration("math")
     assert not later.has_archived_registration("code")
+
+
+@pytest.mark.integration
+def test_stale_git_index_locks_are_removed_and_logged_before_publication(
+    tmp_path: Path, fake_git_lfs: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    work_dir = tmp_path / "work"
+    backend = GitLFSRepositoryBackend(
+        "math", tmp_path / "artifacts.git", work_dir=work_dir, cache_dir=tmp_path / "cache"
+    )
+    parent = backend.register(root_tree(tmp_path / "root", {"rules.md": "old\n"}), metadata={})
+
+    (work_dir / "content-index.lock").write_text("stale", encoding="utf-8")
+    (work_dir / "publish-index.lock").write_text("stale", encoding="utf-8")
+
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    (candidate / "rules.md").write_text("new\n")
+
+    with caplog.at_level("WARNING"):
+        backend.store_content("job:1", candidate)
+        published = backend.publish(Artifact.local(candidate), expected_parent=parent)
+
+    assert published.parent_revision == parent.revision
+    assert not (work_dir / "content-index.lock").exists()
+    assert not (work_dir / "publish-index.lock").exists()
+    assert "removing stale git index lock" in caplog.text
