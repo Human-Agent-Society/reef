@@ -140,13 +140,14 @@ async def create_sandbox(templates: AgentEnvTemplates, path: str, body: Mapping[
     ``SandboxRequestError`` for HTTP 400; AgentENV made no sandbox for either. Raise ``SandboxCreateError`` for every
     other answer, also a redirect or a 201 without a sandbox ID, and when no answer could be read by ``deadline``.
 
-    In an open attempt (``reef.execution.sandbox.agentenv.attempts``), the new sandbox joins the attempt, and with
-    ``current_workers_only`` the call asks for a worker of the current release.
+    In an open attempt (``reef.execution.sandbox.agentenv.attempts``), the call sends the attempt's headers and the
+    new sandbox joins the attempt. An invalid header raises ``ValueError`` before anything is sent.
     """
     seconds_left = deadline - time.monotonic()
     if seconds_left <= 0:
         raise TimeoutError(f"the deadline of AgentENV's POST {path} passed before it was sent")
     hold_seconds = max(math.floor(seconds_left - ANSWER_MARGIN_SECONDS), 0)
+    headers = {"X-API-Key": templates.api_key, "Prefer": f"wait={hold_seconds}", **create_headers()}
 
     def refused(error: BaseException) -> bool:
         return isinstance(error, (SandboxRequestError, SandboxCapacityError)) or (
@@ -155,16 +156,16 @@ async def create_sandbox(templates: AgentEnvTemplates, path: str, body: Mapping[
             and is_missing_snapshot(error.status, error.detail, template)
         )
 
-    return await track_create(templates, _post_sandbox(templates, path, body, seconds_left, hold_seconds), refused)
+    return await track_create(templates, _post_sandbox(templates, path, body, seconds_left, headers), refused)
 
 
 async def _post_sandbox(
-    templates: AgentEnvTemplates, path: str, body: Mapping[str, object], seconds_left: float, hold_seconds: int
+    templates: AgentEnvTemplates, path: str, body: Mapping[str, object], seconds_left: float, headers: dict[str, str]
 ) -> str:
     try:
         async with (
             aiohttp.ClientSession(
-                headers={"X-API-Key": templates.api_key, "Prefer": f"wait={hold_seconds}", **create_headers()},
+                headers=headers,
                 timeout=aiohttp.ClientTimeout(total=seconds_left),
             ) as session,
             session.post(f"{templates.api_url}{path}", json=dict(body), allow_redirects=False) as response,

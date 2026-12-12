@@ -16,6 +16,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from tests.support.agentenv import DeploymentAttempt
 
 from reef.execution.sandbox.agentenv.attempts import SandboxAttempt, attempt_scope
 from reef.execution.sandbox.agentenv.build import AgentEnvTemplates
@@ -53,11 +54,11 @@ networks:
   agent_network: null
 """
 
-#: A fake ``aenv``: it records its arguments, its standard input and the credentials that it reads, then acts as
-#: FAKE_AENV_MODE says. Like the real one, it interpolates only the values of ``--env``.
+#: A fake ``aenv``: it records its arguments, the variable AENV_PLACEMENT, its standard input and the credentials that
+#: it reads, then acts as FAKE_AENV_MODE says. Like the real one, it interpolates only the values of ``--env``.
 FAKE_AENV = """#!/bin/sh
 printf '%s\\n' "$@" > "$FAKE_AENV_LOG.args"
-printf '%s' "$AENV_WORKERS" > "$FAKE_AENV_LOG.workers"
+printf '%s' "$AENV_PLACEMENT" > "$FAKE_AENV_LOG.placement"
 cat > "$FAKE_AENV_LOG.input"
 cp "$XDG_CONFIG_HOME/aenv/credentials" "$FAKE_AENV_LOG.credentials"
 echo 'Starting Compose sandbox; waiting for services to become ready...' >&2
@@ -199,22 +200,36 @@ def test_a_start_gives_aenv_the_project_and_the_deployment_and_returns_the_sandb
 
 
 @pytest.mark.unit
-def test_a_compose_start_joins_its_restartable_attempt(fake_aenv: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_compose_variables_stay_within_the_attempt(fake_aenv: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FAKE_AENV_MODE", "ok")
-    monkeypatch.delenv("AENV_WORKERS", raising=False)
+    monkeypatch.delenv("AENV_PLACEMENT", raising=False)
     project = compose_project(TASK_COMPOSE, "aenv/task:latest", {})
     sandbox = ComposeSandbox(project, None, None, lifetime_seconds=60, startup_seconds=60)
-    # Outside an attempt, and in an attempt without current_workers_only, the start asks for any worker.
-    for attempt in (None, SandboxAttempt()):
+    placed = DeploymentAttempt(environment={"AENV_PLACEMENT": "east"})
+    for attempt, placement in ((None, ""), (SandboxAttempt(), ""), (placed, "east"), (None, "")):
         with attempt_scope(attempt):
             assert asyncio.run(sandbox.start(TEMPLATES)) == "sandbox-1"
-        assert Path(f"{fake_aenv}.workers").read_text() == ""
-    # An attempt with current_workers_only asks for a worker of the current release; its sandbox joins the attempt.
-    current = SandboxAttempt(current_workers_only=True)
-    with attempt_scope(current):
+        assert Path(f"{fake_aenv}.placement").read_text() == placement
+    assert "AENV_PLACEMENT" not in os.environ
+    assert (placed.templates, placed.sandbox_ids) == (TEMPLATES, {"sandbox-1"})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "environment",
+    [{"XDG_CONFIG_HOME": "/tmp"}, {"aenv_placement": "east"}, {"AENV_PLACEMENT": "east\x00"}],
+    ids=["config-home", "lowercase", "nul"],
+)
+def test_an_invalid_variable_stops_compose_before_it_runs(
+    fake_aenv: Path, monkeypatch: pytest.MonkeyPatch, environment: dict[str, str]
+) -> None:
+    monkeypatch.setenv("FAKE_AENV_MODE", "ok")
+    attempt = DeploymentAttempt(environment=environment)
+    sandbox = ComposeSandbox({"services": {}}, None, None, lifetime_seconds=60, startup_seconds=60)
+    with attempt_scope(attempt), pytest.raises(ValueError, match="invalid variable"):
         asyncio.run(sandbox.start(TEMPLATES))
-    assert Path(f"{fake_aenv}.workers").read_text() == "current"
-    assert (current.templates, current.sandbox_ids) == (TEMPLATES, {"sandbox-1"})
+    # aenv did not run, so the attempt stays unpinned.
+    assert not Path(f"{fake_aenv}.args").exists() and not attempt.pinned and attempt.creating == 0
 
 
 @pytest.mark.unit

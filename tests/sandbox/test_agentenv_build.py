@@ -19,7 +19,7 @@ from aiohttp.test_utils import TestServer
 
 from reef.execution.sandbox.agentenv import build as build_module
 from reef.execution.sandbox.agentenv.build import (
-    LAYER_CAPACITY_REFUSAL,
+    DEFERRED_EXIT_CODE,
     AgentEnvBuildError,
     AgentEnvTemplates,
     DockerfileBuild,
@@ -32,8 +32,8 @@ from reef.execution.sandbox.agentenv.build import (
 )
 
 #: A fake ``aenv``: it records its arguments, the credentials that it reads and each run, then acts as FAKE_AENV_MODE
-#: says. ``flaky`` fails its first run on an overloaded API and passes the next. A run of ``flaky`` or of a failing
-#: build first reports the template FAKE_AENV_CREATED as made, when the variable is set.
+#: says. ``flaky`` fails its first run with FAKE_AENV_ERROR and exit status FAKE_AENV_EXIT (default 1), then passes.
+#: A run of ``flaky`` or of a failing build first reports the template FAKE_AENV_CREATED as made, when it is set.
 FAKE_AENV = """#!/bin/sh
 printf '%s\\n' "$@" > "$FAKE_AENV_LOG.args"
 cp "$XDG_CONFIG_HOME/aenv/credentials" "$FAKE_AENV_LOG.credentials"
@@ -46,7 +46,7 @@ case "$FAKE_AENV_MODE" in
     if [ "$(wc -l < "$FAKE_AENV_LOG.runs")" -eq 1 ]; then
       created
       printf '%s\\n' "$FAKE_AENV_ERROR"
-      exit 1
+      exit "${FAKE_AENV_EXIT:-1}"
     fi
     echo "Template ready." ;;
   *)
@@ -376,19 +376,27 @@ def test_a_500_of_the_agentenv_api_itself_is_not_tried_again(
 @pytest.mark.unit
 @pytest.mark.parametrize("image", [False, True], ids=["template", "image"])
 @pytest.mark.parametrize(
-    ("error", "is_deferred"),
+    ("exit_code", "error", "is_deferred"),
     [
-        # The proxy's answer while the deployment's layer storage is full. Nginx ends the body with a newline.
-        pytest.param(f"Error: HTTP 503: {LAYER_CAPACITY_REFUSAL}\n", True, id="deferred"),
-        pytest.param("Error: HTTP 503: try later", False, id="other-503"),
+        pytest.param(DEFERRED_EXIT_CODE, "Error: HTTP 503: try later", True, id="deferred"),
+        # A 503 with exit status 1, or the deferred exit status with a 502, builds again.
+        pytest.param(1, "Error: HTTP 503: try later", False, id="other-503"),
+        pytest.param(DEFERRED_EXIT_CODE, "Error: HTTP 502: Bad Gateway", False, id="deferred-exit-other-status"),
     ],
 )
-def test_a_build_that_the_deployment_defers_fails_at_once_and_another_503_is_built_again(
-    tmp_path: Path, fake_aenv: Path, monkeypatch: pytest.MonkeyPatch, image: bool, error: str, is_deferred: bool
+def test_a_build_that_the_deployment_defers_fails_at_once_and_another_transient_failure_is_built_again(
+    tmp_path: Path,
+    fake_aenv: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    image: bool,
+    exit_code: int,
+    error: str,
+    is_deferred: bool,
 ) -> None:
     monkeypatch.setenv("FAKE_AENV_MODE", "flaky")
     monkeypatch.setenv("FAKE_AENV_CREATED", "t1")
     monkeypatch.setenv("FAKE_AENV_ERROR", error)
+    monkeypatch.setenv("FAKE_AENV_EXIT", str(exit_code))
     # A build again must not wait until the waiting template counts as an orphan.
     monkeypatch.setattr(build_module, "ORPHAN_WAITING_S", 3600.0)
     # The deadline is far: a deferred build that waited for it would not end in this test.
