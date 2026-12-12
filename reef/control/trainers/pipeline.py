@@ -45,6 +45,7 @@ from reef.control.recipe.classic import REQUEST_BATCH_SAMPLES, ClassicRecipe
 from reef.control.recipe.host import InProcessHost, RecipeHost
 from reef.control.recipe.interface import (
     CallFinished,
+    CommandGiven,
     ControlQueries,
     GenerateTasks,
     JobEnded,
@@ -423,6 +424,16 @@ class TrainingPipeline:
             self.held.clear()
             self.store_sequence = 0
         self.give(TrainingModeChanged(training_mode))
+
+    def give_command(self, command: str, arguments: Mapping[str, JsonValue]) -> None:
+        """Give the recipe a client's ``command`` with its ``arguments`` (``CommandGiven``), and carry out what the
+        recipe decides. Raise ``ValueError`` for a command that the recipe does not name (``RecipeFacts.commands``)."""
+        if command not in self.facts.commands:
+            names = ", ".join(sorted(self.facts.commands)) or "none"
+            raise ValueError(
+                f"scenario {self.scenario!r}: the recipe takes no command {command!r}; its commands are: {names}"
+            )
+        self.give(CommandGiven(command, arguments))
 
     # ------------------------------------------------------------ requests
 

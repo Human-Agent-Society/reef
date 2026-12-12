@@ -47,7 +47,7 @@ from reef.core.served_models import CACHE_SECONDS
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import ItemIdentity
 from reef.core.trajectory.atif import has_image_content
-from reef.core.values import deep_merge
+from reef.core.values import JsonValue, deep_merge
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration, request_selection
@@ -472,6 +472,17 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             current = self.registry.set_training_mode(scenario, training_mode)
             self.local_workers.wake(current)
             return {"scenario": scenario, "training_mode": current.training_mode}
+
+    def give_recipe_command(
+        self, scenario: str, command: str, arguments: Mapping[str, JsonValue], component: str | None = None
+    ) -> dict[str, Any]:
+        """Give the recipe of ``scenario`` a client's command (``Scenario.give_recipe_command``), wake the scenario's
+        workers, and return ``{scenario, status}`` with the recipe's status after the command."""
+        with self.registry.lock_for(scenario):
+            current = self.registry.require(scenario)
+            status = current.give_recipe_command(command, arguments, component)
+            self.local_workers.wake(current)
+            return {"scenario": scenario, "status": dict(status)}
 
     def list_scenarios(self) -> tuple[dict[str, Any], ...]:
         return self.registry.list()

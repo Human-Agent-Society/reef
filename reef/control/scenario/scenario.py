@@ -308,6 +308,17 @@ class Scenario:
         for component_trainer in stepping:
             component_trainer.trainer.set_training_mode(training_mode)
 
+    def give_recipe_command(
+        self, command: str, arguments: Mapping[str, JsonValue], component: str | None = None
+    ) -> Mapping[str, JsonValue]:
+        """Give the recipe of ``component``'s trainer a client's ``command`` with its ``arguments``, and return the
+        recipe's status after it (``RecipeAlgorithm.status``). ``component`` may be None for a scenario with one
+        trainer. Raise ``ValueError`` for a command that the recipe does not name, or for no ``component`` in a
+        scenario with several trainers, and ``ReefError`` for a component without a trainer."""
+        if component is None and len(self.trainers) > 1:
+            raise ValueError(f"scenario {self.name!r} has several trainers: name the component of the command")
+        return self.trainer_for(component).give_command(command, arguments)
+
     def produce_samples(self, component: str | None = None, selection: Selection | None = None) -> ProducedSamples:
         """Do the record selection's step for ``component``'s trainer: read its newer commits, then make the samples of
         the new records and judge the stored samples against the artifacts that the scenario served

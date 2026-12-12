@@ -334,6 +334,44 @@ Replaces the scenario's serving request and starts its engines again, with the s
 
 **Response:** 200 with ``{scenario}``.
 
+Give the recipe a command
+-------------------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/recipe/commands``
+
+   **Served by:** `control <services.rst#control>`__
+
+Gives the scenario's recipe a command, such as a retry of a step that the recipe waits on. A recipe names its own
+commands. A recipe that names none refuses every command.
+
+**Request:**
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Field
+     - Meaning
+   * - ``command``
+     - Required. One of the recipe's command names.
+   * - ``arguments``
+     - Optional object. The recipe defines its keys. Default: ``{}``.
+   * - ``component``
+     - The component whose recipe gets the command. Required when the scenario trains more than one component.
+
+**Response:** 200 with ``{scenario, status}``. ``status`` is the recipe's status after the command.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       The recipe does not name the command, or the scenario trains several components and ``component`` is absent.
+   404
+       Unknown scenario.
+
 Archive a scenario
 ------------------
 

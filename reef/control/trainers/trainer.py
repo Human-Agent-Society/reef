@@ -28,6 +28,7 @@ from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import Report
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
+from reef.core.values import JsonValue
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
 from reef.samples.context import PipelineContext, RecordReader
@@ -357,6 +358,13 @@ class Trainer:
         """Serialize mode selection with record push and job data reservation (``TrainingPipeline.set_training_mode``)."""
         with self._lock:
             self._pipeline.set_training_mode(training_mode)
+
+    def give_command(self, command: str, arguments: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+        """Give the recipe a client's command, in order with the record push and the job data reservation
+        (``TrainingPipeline.give_command``), and return the recipe's status after it (``RecipeAlgorithm.status``)."""
+        with self._lock:
+            self._pipeline.give_command(command, arguments)
+            return self._pipeline.recipe.status()
 
     def consumed_among(self, ids: Iterable[str]) -> frozenset[str]:
         """The IDs among ``ids`` that a commit of this trainer consumed, or that its recovery read as consumed."""

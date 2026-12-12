@@ -7,7 +7,7 @@ recipe in control's process.
 
 - ``events``: ``RecipeEvent`` and its kinds: a record, time, the training mode, the start of the samples service, the served artifacts, a job's end, a made or evaluated
   artifact, a training request, the records that a commit consumed, a free job slot, the samples that the samples
-  service made, a finished call.
+  service made, a finished call, a client's command.
 - ``decisions``: ``RecipeDecision`` and its kinds: samples of record sets, a named sample, skipped records, stale
   samples, a request for the samples service, the results, published tasks, documents and withdrawn samples of a generated-task stage, a job, an activation, a model call, a generation round, an evaluation, the recipe's
   state, metrics.
@@ -50,6 +50,7 @@ from reef.control.recipe.interface.events import (
     ArtifactEvaluated,
     ArtifactMade,
     CallFinished,
+    CommandGiven,
     JobEnded,
     JobSlotFree,
     RecipeEvent,
@@ -71,6 +72,7 @@ __all__ = [
     "ArtifactMade",
     "CallFinished",
     "CallModel",
+    "CommandGiven",
     "ControlQueries",
     "GenerateTasks",
     "JobEnded",

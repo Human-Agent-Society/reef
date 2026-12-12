@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from reef.core.activation import MadeArtifact
@@ -267,6 +267,28 @@ class CallFinished(RecipeEvent):
 
 
 @dataclass(frozen=True)
+class CommandGiven(RecipeEvent):
+    """A client gave the recipe a command, such as a retry of a step that the recipe waits on.
+
+    Values: ``command`` is one of the recipe's own command names (``RecipeFacts.commands``). ``arguments`` is the
+    JSON object that the client sent with it; the recipe defines its keys, and control does not read them.
+    """
+
+    kind: ClassVar[str] = "command"
+    command: str
+    arguments: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.command, str) or not self.command:
+            raise ValueError("command is a non-empty string")
+        if not isinstance(self.arguments, Mapping):
+            raise ValueError("arguments is a JSON object")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"command": self.command, "arguments": dict(self.arguments)}
+
+
+@dataclass(frozen=True)
 class SamplesMade(RecipeEvent):
     """The samples service made the samples of record sets that the recipe asked for (``RequestSamples``).
 
@@ -330,6 +352,8 @@ def event_from_json(value: Mapping[str, Any]) -> RecipeEvent:
             tuple(SetToMake.from_json(entry) for entry in value["sets"]),
             tuple(MadeSet.from_json(entry) for entry in value["made"]),
         )
+    if kind == CommandGiven.kind:
+        return CommandGiven(value["command"], dict(value["arguments"]))
     if kind == CallFinished.kind:
         return CallFinished(value["call_id"], value["result"], value["error"])
     raise ValueError(f"unknown recipe event kind {kind!r}")
