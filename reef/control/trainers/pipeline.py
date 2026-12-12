@@ -66,6 +66,7 @@ from reef.control.recipe.interface import (
     SaveTaskResults,
     ServedChanged,
     SkipRecords,
+    StartEvaluation,
     StartJob,
     StorePublishedTasks,
     TimePassed,
@@ -75,6 +76,7 @@ from reef.control.recipe.interface import (
     WriteTaskDocuments,
 )
 from reef.control.recipe.stages import NamedStage, PipelineSettings, staleness_rule
+from reef.control.trainers.requested_evaluations import RequestedEvaluation, RequestedEvaluations
 from reef.core.job_data import JobOutcome, SampleKind, WrittenSamples
 from reef.core.plugins import PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
@@ -264,6 +266,9 @@ class TrainingPipeline:
         #: Runs the generation and delivery jobs of the recipe's ``GenerateTasks`` (``use_generations``); None until
         #: the first such job, which then runs in this process (``LocalGenerations``).
         self.generations: GenerationRequests | None = None
+        #: Where control keeps the evaluations that the recipe asks for (``StartEvaluation``, ``use_evaluations``);
+        #: None in a process that starts no evaluation.
+        self.requested_evaluations: RequestedEvaluations | None = None
         #: The jobs that ``generations`` refused, because it was closed; ``produce`` gives them back as failed.
         self.refused_jobs: list[str] = []
         #: The runner of the recipe's generated-task samples class on the scenario's task store, which control opens,
@@ -539,6 +544,8 @@ class TrainingPipeline:
         - ``RequestSamples``: the sets wait for the next ``produce``, which queues them (``use_sample_queue``).
         - ``GenerateTasks``: the job runs (``task_generations``); ``produce`` gives back how it ended. The results
           whose save failed are saved again first.
+        - ``StartEvaluation``: the request waits for the object that starts evaluations (``use_evaluations``);
+          ``produce`` gives back how it ended.
         - ``WriteTaskDocuments``: each document is written to the trainer's task store, once.
         - ``WithdrawSamples``: each named sample that is the trainer's own and that no job of the trainer trained is
           removed (``TrainerSamples.delete_samples``).
@@ -589,6 +596,14 @@ class TrainingPipeline:
                     self.generation_runner.save_unsaved_results()
                 if not self.task_generations().submit(job):
                     self.refused_jobs.append(decision.call_id)
+            elif isinstance(decision, StartEvaluation):
+                if self.requested_evaluations is None:
+                    raise ValueError(
+                        f"scenario {self.scenario!r}: the recipe asks for an evaluation, and this process starts none"
+                    )
+                self.requested_evaluations.submit(
+                    RequestedEvaluation(self.scenario, self.store.trainer, decision.call_id, decision.request)
+                )
             elif isinstance(decision, WriteTaskDocuments):
                 task_store = self.task_runner().task_store
                 if task_store is None:
@@ -878,6 +893,10 @@ class TrainingPipeline:
         such as ``reef.samples.service.QueuedGenerations``. Call it before the pipeline gives a record."""
         self.generations = generations
 
+    def use_evaluations(self, requested_evaluations: RequestedEvaluations) -> None:
+        """Start the evaluations that the recipe asks for (``StartEvaluation``) through ``requested_evaluations``."""
+        self.requested_evaluations = requested_evaluations
+
     def generated_task_samples(self) -> GeneratedTaskSamples:
         """The recipe's generated-task samples class. Raise ``ValueError`` for a recipe without one, or a pipeline
         without the task storage of a scenario session."""
@@ -917,7 +936,7 @@ class TrainingPipeline:
 
     def produce(self) -> bool:
         """Give the recipe the samples that the samples service made since the last call (``SamplesMade``), and how
-        each generation job that ended since the last call ended (``CallFinished``), then the time (``TimePassed``): the stage takes in background work and the samples that came, forms the sets that are
+        each generation job and each evaluation that ended since the last call ended (``CallFinished``), then the time (``TimePassed``): the stage takes in background work and the samples that came, forms the sets that are
         due, and the pipeline stores what it made. Then the pipeline queues the sets that the recipe asked for in this
         step together (``QueuedSampleSets.flush``). Return whether the trainer received new input since the last
         call: a sample stored here or by ``push``, or a training request that the pipeline read.
@@ -937,6 +956,9 @@ class TrainingPipeline:
                 )
             else:
                 self.give(CallFinished(outcome.receipt, result=outcome_to_json(outcome)))
+        if self.requested_evaluations is not None:
+            for finished in self.requested_evaluations.take(self.scenario, self.store.trainer):
+                self.give(finished)
         self.give(TimePassed(time.time()))
         if self.sample_sets is not None:
             self.sample_sets.flush()
