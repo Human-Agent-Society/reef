@@ -152,9 +152,11 @@ def test_a_runner_takes_a_procedure_through_its_steps_and_finishes() -> None:
     assert runner.describe().commands == {"retry", "stop"}
     assert runner.status() == {"inner": True, "procedure": None}
 
+    assert runner.progress().background_work, "control gives a procedure that has not started the time"
     assert control.give(runner, TrainingModeChanged("manual")) == [], "a new pipeline cannot make a call yet"
     assert control.give(runner, TimePassed(1.0)) == [StartEvaluation("step-0-0", ROLLOUT.request)]
     assert control.give(runner, TimePassed(2.0)) == [], "the step is asked for once"
+    assert runner.progress().background_work, "the end of a step's call comes without a new record"
     assert control.give(runner, CallFinished("another", result={})) == [] and len(inner.events) == 4
     assert control.give(runner, CallFinished("step-0-0", result=EVALUATED)) == [
         ProcessTrajectories("step-1-0", PROCESS.request)
@@ -184,6 +186,7 @@ def test_a_runner_takes_a_procedure_through_its_steps_and_finishes() -> None:
     trained = {"request_id": "r1", "job_id": "job-1", "artifact_id": "a1", "metrics": {"loss": 0.25}}
     assert finished.procedure == [EVALUATED, PROCESSED, trained, EVALUATED]
     assert runner.status() == {"inner": True, "procedure": finished.to_json()}
+    assert not runner.progress().background_work, "a finished procedure waits for nothing"
     assert control.give(runner, TimePassed(3.0)) == [], "a finished procedure takes no step"
     with pytest.raises(ValueError, match="finished already"):
         control.give(runner, CommandGiven("stop"))
@@ -202,6 +205,7 @@ def test_a_step_that_fails_pauses_the_procedure_until_a_retry_or_a_stop() -> Non
     assert control.give(runner, CallFinished("step-0-0", error="the evaluation failed: no sandbox")) == []
     paused = run_of(control)
     assert (paused.status, paused.reason, paused.step) == ("paused", "the evaluation failed: no sandbox", ROLLOUT)
+    assert not runner.progress().background_work, "a paused procedure waits for a person"
     assert control.give(runner, TimePassed(2.0)) == [], "a paused procedure takes no step"
 
     # A retry is a new attempt, with a call ID of its own: control starts the step's work again.
