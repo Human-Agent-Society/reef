@@ -1,0 +1,334 @@
+"""A recipe's procedure: the steps that control takes for a scenario, one after the other (RFC #2088).
+
+A recipe's samples class and jobs class say what a record becomes and which samples a job trains. A ``Procedure`` says
+what the scenario does next: evaluate an artifact, process the trajectories of an evaluation into a set, or train a
+set. It decides one step at a time, from its own state and the result of the step that just ended. So one procedure
+is rounds of rollouts, training and scoring, and another makes its next tasks from each evaluation.
+
+``StepRunner`` runs a procedure through the decision interface. It is a recipe around the recipe of the samples class
+and the jobs class, which still handles every record, sample and job. The runner adds what every procedure needs:
+
+- It keeps the procedure's state and the step that runs in the recipe's state (``PutState``), so a restart of control
+  goes on with the same step. It asks for the step again then, and control does a step's work once for its call ID.
+- A step that fails pauses the procedure with the reason. The command ``retry`` runs the step again as a new attempt,
+  and the command ``stop`` ends the procedure. A paused, stopped or finished procedure takes no step.
+- A training step ends when the job of its request ends, with the artifact that the job made.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal, get_args
+
+from reef.control.recipe.interface import (
+    CallFinished,
+    CommandGiven,
+    ControlQueries,
+    JobEnded,
+    ProcessTrajectories,
+    PutState,
+    RecipeAlgorithm,
+    RecipeDecision,
+    RecipeEvent,
+    RecipeFacts,
+    RecipeProgress,
+    RequestTraining,
+    StartEvaluation,
+)
+from reef.core.job_data import TrajectorySample
+from reef.core.values import JsonValue
+
+StepKind = Literal["evaluate", "process", "train"]
+ProcedureStatus = Literal["running", "paused", "finished", "stopped"]
+
+#: The key of the recipe's state under which the runner keeps the procedure.
+STATE_KEY = "procedure"
+#: The commands that a client gives a recipe with a procedure.
+RETRY, STOP = "retry", "stop"
+
+
+@dataclass(frozen=True)
+class Step:
+    """One step of a procedure.
+
+    Values: ``kind`` is ``evaluate``, ``process`` or ``train``. ``request`` is the JSON request of the step:
+
+    - ``evaluate``: the body of an evaluation request of the scenario (``StartEvaluation``). Its result is
+      ``{"evaluation_id", "mean_score", "evaluation"}``.
+    - ``process``: the request of the deployment's trajectory processor (``ProcessTrajectories``). Its result is the
+      processor's result.
+    - ``train``: the body of a training request of the scenario (``RequestTraining``). Its result is
+      ``{"request_id", "job_id", "artifact_id", "metrics"}``: the request, its job, the artifact of the job's last
+      checkpoint and the job's metrics.
+
+    Purpose: a ``Procedure`` returns it, and ``StepRunner`` asks control for its work.
+    """
+
+    kind: StepKind
+    request: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.kind not in get_args(StepKind):
+            raise ValueError(f"a step's kind is one of {get_args(StepKind)}, not {self.kind!r}")
+        if not isinstance(self.request, Mapping):
+            raise ValueError("a step's request is a JSON object")
+
+    def to_json(self) -> dict[str, Any]:
+        return {"kind": self.kind, "request": dict(self.request)}
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> Step:
+        return cls(value["kind"], dict(value["request"]))
+
+
+@dataclass(frozen=True)
+class Finish:
+    """The end of a procedure, for the non-empty ``reason``. A ``Procedure`` returns it in place of a next step."""
+
+    reason: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reason, str) or not self.reason:
+            raise ValueError("a procedure finishes with a non-empty reason")
+
+
+class Procedure(ABC):
+    """Decides the steps of one scenario, one at a time.
+
+    Operations: ``next_step(state, step, result)`` returns the step to take now, or ``Finish``, and the procedure's
+    new state. ``state`` is the state that the last call returned, a JSON value, and None at the first call.
+    ``step`` is the step that just ended and ``result`` its result (``Step``); both are None at the first call. The
+    method reads nothing else and keeps nothing in the object: the state is all that a restart of control keeps.
+
+    The procedure sees only the steps that ended well. A step that fails pauses the procedure, and a person retries
+    it or stops the procedure.
+
+    Purpose: a recipe names one, and ``StepRunner`` runs it.
+    """
+
+    @abstractmethod
+    def next_step(
+        self, state: JsonValue, step: Step | None, result: Mapping[str, JsonValue] | None
+    ) -> tuple[Step | Finish, JsonValue]:
+        """The next step, or the end, and the new state."""
+
+
+@dataclass(frozen=True)
+class RunState:
+    """What the runner keeps of a procedure, in the recipe's state under ``STATE_KEY``.
+
+    Values: ``status`` is ``running``, ``paused``, ``finished`` or ``stopped``. ``reason`` is a non-empty string
+    exactly when the status is not ``running``: why the procedure paused, finished or stopped. ``number`` is the
+    non-negative number of the current step, counted from 0. ``attempt`` is the non-negative number of the retries
+    of that step. ``step`` is the current step, or None once the procedure finished. ``request_id`` is the ID of the
+    training request of a ``train`` step that control queued, or None. ``procedure`` is the procedure's own state.
+
+    Operations: ``call_id`` names the call of the current attempt of the current step. Two attempts, and two steps,
+    have different call IDs.
+
+    Purpose: ``StepRunner`` makes it, stores its JSON form and reports it as the recipe's status.
+    """
+
+    status: ProcedureStatus
+    number: int
+    step: Step | None
+    procedure: JsonValue
+    attempt: int = 0
+    reason: str | None = None
+    request_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.status not in get_args(ProcedureStatus):
+            raise ValueError(f"a procedure's status is one of {get_args(ProcedureStatus)}, not {self.status!r}")
+        if (self.reason is None) == (self.status != "running"):
+            raise ValueError("a procedure has a reason exactly when it does not run")
+        for name in ("number", "attempt"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} is a non-negative integer")
+        if self.step is None and self.status != "finished":
+            raise ValueError("only a finished procedure has no step")
+
+    @property
+    def call_id(self) -> str:
+        return f"step-{self.number}-{self.attempt}"
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "reason": self.reason,
+            "number": self.number,
+            "attempt": self.attempt,
+            "step": None if self.step is None else self.step.to_json(),
+            "request_id": self.request_id,
+            "procedure": self.procedure,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> RunState:
+        step = value["step"]
+        return cls(
+            status=value["status"],
+            number=value["number"],
+            step=None if step is None else Step.from_json(step),
+            procedure=value["procedure"],
+            attempt=value["attempt"],
+            reason=value["reason"],
+            request_id=value["request_id"],
+        )
+
+
+class StepRunner(RecipeAlgorithm):
+    """Runs a ``Procedure`` around the recipe ``inner`` of a scenario's samples class and jobs class.
+
+    Values: ``inner`` handles every event but the ends of the runner's own calls and the commands. ``procedure``
+    decides the steps. ``run`` is the procedure's ``RunState`` as the runner last stored it, or None before the
+    first event since the runner was built: the runner then reads it from the recipe's state.
+
+    Operations (``handle``):
+
+    - The first event starts the procedure: its first step when the recipe's state holds none, else the stored step
+      again, when it runs.
+    - The end of the current step's call (``CallFinished``): an error pauses the procedure. The result of an
+      ``evaluate`` or a ``process`` step ends the step. The answer of a ``train`` step names the queued request,
+      and the step waits for the request's job.
+    - The end of that job (``JobEnded``): a job that failed, or that made no artifact, pauses the procedure. Else
+      the step ends.
+    - A step that ends gives the procedure its result, and the runner asks control for the next step, or finishes.
+    - ``retry`` runs the step of a paused procedure again, as a new attempt. ``stop`` ends a procedure that runs or
+      is paused. Each is refused with ``ValueError`` in any other status.
+
+    Each change stores the ``RunState`` (``PutState``) before the decision that it leads to. ``status`` adds the
+    stored state to the status of ``inner``, under ``procedure``. ``describe`` adds the two commands to the facts of
+    ``inner``.
+
+    Purpose: control builds one for a recipe that names a procedure.
+    """
+
+    def __init__(self, inner: RecipeAlgorithm, procedure: Procedure) -> None:
+        self.inner = inner
+        self.procedure = procedure
+        self.run: RunState | None = None
+
+    def describe(self) -> RecipeFacts:
+        facts = self.inner.describe()
+        return replace(facts, commands=facts.commands | {RETRY, STOP})
+
+    def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
+        decisions: list[RecipeDecision] = []
+        if self.run is None:
+            decisions.extend(self.begin(control))
+        run = self.run
+        if run is None:
+            raise RuntimeError("the procedure has no state after it began")
+        if isinstance(event, CommandGiven):
+            decisions.extend(self.command(run, event.command))
+        elif isinstance(event, CallFinished) and event.call_id == run.call_id:
+            if run.status == "running":
+                decisions.extend(self.call_finished(run, event))
+        else:
+            decisions.extend(self.inner.handle(event, control))
+            waited_for = run.status == "running" and run.request_id is not None
+            if isinstance(event, JobEnded) and waited_for and event.request_id == run.request_id:
+                decisions.extend(self.job_ended(run, event))
+        return tuple(decisions)
+
+    def begin(self, control: ControlQueries) -> tuple[RecipeDecision, ...]:
+        """Read the stored ``RunState``, or start the procedure when the recipe's state holds none. Ask control for
+        the current step of a procedure that runs: control did its work once, and answers the call again."""
+        stored = control.state(STATE_KEY)
+        if stored is None:
+            return self.advance(None, 0, None, None)
+        if not isinstance(stored, Mapping):
+            raise ValueError(f"the recipe's state {STATE_KEY!r} is not a procedure's state")
+        self.run = RunState.from_json(stored)
+        if self.run.status != "running" or self.run.step is None:
+            return ()
+        return (self.asked(self.run, self.run.step),)
+
+    def advance(
+        self, state: JsonValue, number: int, step: Step | None, result: Mapping[str, JsonValue] | None
+    ) -> tuple[RecipeDecision, ...]:
+        """Ask the procedure for the step ``number``, after ``step`` ended with ``result``, and ask control for it."""
+        following, state = self.procedure.next_step(state, step, result)
+        if isinstance(following, Finish):
+            return self.store(RunState("finished", number, None, state, reason=following.reason))
+        run = RunState("running", number, following, state)
+        return (*self.store(run), self.asked(run, following))
+
+    def store(self, run: RunState) -> tuple[RecipeDecision, ...]:
+        self.run = run
+        return (PutState(STATE_KEY, run.to_json()),)
+
+    def asked(self, run: RunState, step: Step) -> RecipeDecision:
+        """The decision that asks control for the work of ``step``, under the call ID of ``run``."""
+        if step.kind == "evaluate":
+            return StartEvaluation(run.call_id, step.request)
+        if step.kind == "process":
+            return ProcessTrajectories(run.call_id, step.request)
+        return RequestTraining(run.call_id, step.request)
+
+    def pause(self, run: RunState, reason: str) -> tuple[RecipeDecision, ...]:
+        return self.store(replace(run, status="paused", reason=reason, request_id=None))
+
+    def call_finished(self, run: RunState, event: CallFinished) -> tuple[RecipeDecision, ...]:
+        step = run.step
+        if step is None:
+            return ()
+        if event.result is None:
+            return self.pause(run, event.error or "the step failed")
+        if step.kind != "train":
+            return self.advance(run.procedure, run.number + 1, step, event.result)
+        request_id = event.result.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            return self.pause(run, "control queued a training request and named no request_id")
+        return self.store(replace(run, request_id=request_id))
+
+    def job_ended(self, run: RunState, event: JobEnded) -> tuple[RecipeDecision, ...]:
+        step = run.step
+        if step is None:
+            return ()
+        outcome = event.outcome
+        if outcome.error is not None:
+            return self.pause(run, f"the training job {event.job_id} failed: {outcome.error}")
+        if event.artifact_id is None:
+            return self.pause(run, f"the training job {event.job_id} made no artifact")
+        result: dict[str, JsonValue] = {
+            "request_id": event.request_id,
+            "job_id": event.job_id,
+            "artifact_id": event.artifact_id,
+            "metrics": dict(outcome.metrics),
+        }
+        return self.advance(run.procedure, run.number + 1, step, result)
+
+    def command(self, run: RunState, command: str) -> tuple[RecipeDecision, ...]:
+        if command == RETRY:
+            if run.status != "paused" or run.step is None:
+                raise ValueError(f"only a paused procedure retries its step; this one is {run.status}")
+            retried = replace(run, status="running", reason=None, attempt=run.attempt + 1)
+            return (*self.store(retried), self.asked(retried, run.step))
+        if command == STOP:
+            if run.status not in ("running", "paused"):
+                raise ValueError(f"the procedure is {run.status} already")
+            return self.store(replace(run, status="stopped", reason="stopped by a client", request_id=None))
+        raise ValueError(f"a procedure takes the commands {RETRY} and {STOP}, not {command!r}")
+
+    def automatic_job_samples(self, control: ControlQueries) -> tuple[str, ...]:
+        return self.inner.automatic_job_samples(control)
+
+    def trains_upload(self, sample_id: str, sample: TrajectorySample) -> bool:
+        return self.inner.trains_upload(sample_id, sample)
+
+    def progress(self) -> RecipeProgress:
+        return self.inner.progress()
+
+    def close(self) -> None:
+        self.inner.close()
+
+    def status(self) -> Mapping[str, JsonValue]:
+        return {**self.inner.status(), STATE_KEY: None if self.run is None else self.run.to_json()}
+
+
+__all__ = ["Finish", "Procedure", "RunState", "Step", "StepRunner"]

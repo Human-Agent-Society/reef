@@ -27,6 +27,9 @@ weights or the harness*. This package holds everything a method binds to:
 - ``activation`` — ``ScenarioActivation``: the activation of a scenario's recipe, which answers ``ArtifactMade``
   and ``ArtifactEvaluated`` with ``Activate`` or ``KeepInactive``. The committer and the evaluation results act on
   its answer.
+- ``procedure`` — ``Procedure``, the class that decides the steps that control takes for a scenario (an
+  evaluation, a processing of trajectories, a training), and ``StepRunner``, which runs one around the recipe of
+  the stage classes.
 - ``host`` — a recipe in its own process: the frames between control and the recipe, the recipe's server,
   control's ``RecipeChannel`` and the ``SubprocessHost`` that starts one.
 - ``interface`` — the decision interface of RFC #1861: the events that control gives a recipe, the decisions
