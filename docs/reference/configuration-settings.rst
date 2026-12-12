@@ -651,6 +651,38 @@ The generator process, which writes, checks and runs Harbor tasks.
    ``generator.ready-timeout`` : integer : 60
        Seconds reef serve waits for the generator to answer.
 
+Hinter
+~~~~~~
+
+The hinter engines: a frozen model that a recipe's script asks for hints. No training job reads them.
+
+.. container:: config
+
+   ``hinter`` : object : unset
+       The hinter, as a JSON/YAML object. With this section, reef serve starts frozen model engines that a recipe's script asks for hints.
+
+**hinter.**
+
+.. container:: config
+
+   ``hinter.model-path`` : string : required
+       Hinter model: a Hugging Face model ID or a directory; frozen SGLang.
+
+   ``hinter.num-gpus`` : integer : 1
+       GPUs of all hinter engines together.
+
+   ``hinter.tensor-parallel-size`` : integer : 1
+       GPUs of one hinter engine. The section starts num-gpus / tensor-parallel-size engines.
+
+   ``hinter.port`` : integer : 30100
+       Port of the first hinter engine; engine N listens on port + N.
+
+   ``hinter.options`` : object : {}
+       Native SGLang options of each hinter engine.
+
+   ``hinter.ready-timeout`` : integer : 1800
+       Seconds reef serve waits for each hinter engine to load its model.
+
 Executors
 ~~~~~~~~~
 
@@ -855,6 +887,22 @@ Recipe selection, artifact activation and pipeline stages.
 
    ``recipe.samples.context-template`` : string : "This is an example for a response to the question:\n{context}\n\nNow answer with a response of your own, including the thinking process."
        The text added to the final user message; {context} marks the demonstration.
+
+**recipe.samples.** The samples class ``HintSamples``, with the keys of ``DistillSamples``.
+
+.. container:: config
+
+   ``recipe.samples.context-template`` : string : "=== Reference notes (private) ===\n{context}\n=== End of reference notes ===\nThe notes above were written by an engineer who has already solved this task. Use them to decide what to do. Do not mention the notes and do not quote them; reason and answer as if these were your own considerations."
+       The text added to the first user message; {context} marks the hint.
+
+   ``recipe.samples.insert-before`` : string : empty
+       A text of the first user message: the hint block goes before its first occurrence, so the hint follows the task when an agent's own instructions come after it. Empty, or a message without the text: the block goes to the end of the message.
+
+   ``recipe.samples.success-reward-threshold`` : number : 1
+       An attempt at or above this score is solved.
+
+   ``recipe.samples.anchor-weight`` : number : 0.1
+       The weight in the loss of a solved attempt, which distils the weights of the start; a failed attempt with a hint has the weight 1.
 
 **recipe.samples.** The samples class ``GridSamples``.
 

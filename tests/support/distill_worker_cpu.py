@@ -46,7 +46,9 @@ def top_k_loss_inputs(
     that the actor computes with the weights of the job's start.
     """
     student, teacher_rows = student_and_teacher_rows(seed=SEED)
-    args = Namespace(score_centering=False, calculate_per_token_loss=False, log_probs_chunk_size=2)
+    args = Namespace(
+        score_centering=False, calculate_per_token_loss=False, log_probs_chunk_size=2, rollout_temperature=1.0
+    )
     algorithm.apply_driver_options(args, settings)
     ids = native_topk_ids(student if settings.top_k_source == "student" else teacher_rows, settings.top_k, None, 1, 0)
     batch: dict[str, Any] = {
@@ -115,8 +117,11 @@ def two_step_teacher_passes(
     hook: Callable[[Any, dict[str, Any]], None],
     algorithm: DistillAlgorithm,
     settings: DistillAlgorithmSettings,
+    batches: tuple[dict[str, Any], dict[str, Any]] | None = None,
 ) -> SimpleNamespace:
     """Two optimizer steps of a fresh worker: the hook, one training step, and the hook again.
+
+    ``batches`` holds the samples of the two steps, which the hook changes; None gives ``step_batch`` for each.
 
     The plain forward pass scales its logits by the model's weight, so the kept values show which weights a pass
     ran on. The result holds the two batches after their hook (``first``, ``second``), the model's weights after
@@ -171,11 +176,18 @@ def two_step_teacher_passes(
 
     actor = FakeActor()
     actor.args = Namespace(
-        seq_length=32, max_tokens_per_gpu=6, rollout_temperature=1.0, log_probs_chunk_size=1, score_centering=False
+        seq_length=32,
+        max_tokens_per_gpu=6,
+        rollout_temperature=1.0,
+        log_probs_chunk_size=1,
+        score_centering=False,
+        # A worker without a model directory and without a directory of checkpoints.
+        hf_checkpoint=None,
+        save=None,
     )
     algorithm.apply_driver_options(actor.args, settings)
 
-    first, second = step_batch(), step_batch()
+    first, second = (step_batch(), step_batch()) if batches is None else batches
     hook(actor, first)
     actor.train_step(1.0)
     hook(actor, second)

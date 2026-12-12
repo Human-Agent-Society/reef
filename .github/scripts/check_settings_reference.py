@@ -32,6 +32,7 @@ from reef.config.layout import deployment_config_arguments, public_name, transla
 from reef.config.settings import recipe_config_arguments, service_config_arguments
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.deploy.generator import GeneratorSettings
+from reef.deploy.hinter import HinterSettings
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.executor.config import ExecutorSettings, WorkerResources
 from reef.inference.http import InferenceProxySettings
@@ -41,7 +42,7 @@ from reef.inference.tinker import TinkerInferenceSettings
 from reef.observability.tracing import TracingSettings
 from reef.observability.wandb import WandbSettings
 from reef.routing.managed.settings import RoutingDeploymentSettings
-from reef.samples.distill import DemonstrationSettings, DistillSamplesSettings
+from reef.samples.distill import DemonstrationSettings, DistillSamplesSettings, HintSettings
 from reef.samples.generated_tasks.samples import GeneratedTaskSettings
 from reef.samples.grid import GridSettings
 from reef.samples.sft import SFTSettings
@@ -219,6 +220,12 @@ DEPLOYMENT_FILE_SECTIONS = (
         (Table("generator", GeneratorSettings),),
     ),
     Section(
+        "Hinter",
+        ("hinter",),
+        "The hinter engines: a frozen model that a recipe's script asks for hints. No training job reads them.",
+        (Table("hinter", HinterSettings),),
+    ),
+    Section(
         "Executors",
         (),
         "``execution.<role>`` selects a worker executor:\n\n"
@@ -276,6 +283,12 @@ RECIPE_FILE_SECTIONS = (
                 "recipe.samples",
                 DemonstrationSettings,
                 "The samples class ``DemonstrationSamples``, with the keys of ``DistillSamples``.",
+                own_fields_only=True,
+            ),
+            Table(
+                "recipe.samples",
+                HintSettings,
+                "The samples class ``HintSamples``, with the keys of ``DistillSamples``.",
                 own_fields_only=True,
             ),
             Table("recipe.samples", GridSettings, "The samples class ``GridSamples``."),

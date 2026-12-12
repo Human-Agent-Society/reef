@@ -57,6 +57,8 @@ class FakeActor:
         self.weights_backuper = FakeBackuper(self.model)
         self.active = ACTOR_TAG
         self.loaded: list[tuple[str, str]] = []
+        # Megatron's scheduler counts the trained samples; a checkpoint restores the count.
+        self.opt_param_scheduler = SimpleNamespace(num_steps=0)
 
     def _switch_model(self, tag: str) -> None:
         self.weights_backuper.restore(tag)
@@ -71,6 +73,7 @@ class FakeActor:
     def train_step(self, delta: float) -> None:
         self.model["w"].add_(delta)
         self.model["steps"].add_(1)
+        self.opt_param_scheduler.num_steps += 1
 
 
 def install_cpu_batch_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -79,7 +82,7 @@ def install_cpu_batch_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
     ``logits`` of a batch are then the response rows of its samples, end to end: ``[sum of R, V]``.
     """
 
-    def _responses(logits, *, args, unconcat_tokens, total_lengths, response_lengths):
+    def _responses(logits, *, args, unconcat_tokens, total_lengths, response_lengths, apply_temperature=True):
         rows = logits.split(response_lengths)
         return [
             (row, tokens[-length:])

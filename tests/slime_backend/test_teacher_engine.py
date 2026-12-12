@@ -287,7 +287,7 @@ def test_engine_columns_match_native_actor_columns_on_identical_logits(monkeypat
     parsed = parse_teacher_scores({"meta_info": meta}, tokens, 2, 2, 6)
     _, native = gather_teacher_topk(
         logits,
-        args=SimpleNamespace(rollout_temperature=1.0, distill_top_k=2),
+        args=SimpleNamespace(rollout_temperature=1.0, distill_top_k=2, log_probs_chunk_size=1),
         unconcat_tokens=[torch.tensor(tokens)],
         total_lengths=[4],
         response_lengths=[2],

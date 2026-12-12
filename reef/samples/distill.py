@@ -8,30 +8,37 @@ the teacher sequence is the teacher's request followed by the student's reply to
 context comes from other samples of the same job data, as a correct sibling's reply does
 (``reef.train.jobs.grid``), the jobs class writes the request in ``make_job_data``.
 
-Two samples classes of this module make one sample of each report:
+Three samples classes of this module make one sample of each report:
 
 - ``DemonstrationSamples``: the teacher reads the student's request with the report's demonstration added. The
   ``sdft`` algorithm trains its samples.
 - ``StudentSequenceSamples``: the teacher reads the student's own sequence. The ``opd`` algorithm trains its samples.
+- ``HintSamples``: the report's score selects the teacher. The teacher of a failed attempt reads the task with the
+  report's hint added, and the teacher of a solved attempt reads the student's own sequence. The ``opsd``
+  algorithm trains its samples.
 """
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from reef.core.config import config_option
 from reef.core.job_data import TrajectorySample
 from reef.core.reports import TeacherContextReport
-from reef.core.trajectory.atif import atif_messages, make_trajectory
+from reef.core.trajectory.atif import atif_messages, make_trajectory, step_finish_reason
+from reef.core.trajectory.payloads import ABNORMAL_FINISH_REASONS
 from reef.core.trajectory.rendering import (
     TeacherRequest,
     flatten_content,
     normalize_messages_for_template,
+    trained_turns,
     trajectory_tools,
 )
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
-from reef.samples.reports import ReportContext, ReportSamples
+from reef.samples.reports import ReportContext, ReportSamples, SkippedReport
 
 
 @dataclass(frozen=True)
@@ -137,7 +144,7 @@ class DistillSamples(ReportSamples):
         """
         return messages, tools
 
-    def make_sample(self, context: ReportContext) -> TrajectorySample:
+    def make_sample(self, context: ReportContext) -> TrajectorySample | SkippedReport:
         parsed = context.parsed_report
         if not isinstance(parsed, TeacherContextReport):
             raise ValueError(f"{type(self).__name__} requires the TeacherContextReport schema")
@@ -253,13 +260,156 @@ class StudentSequenceSamples(DistillSamples):
         return sample.with_metadata(teacher=teacher.as_json())
 
 
+#: The hint block of the terminal agent runs that the ``opsd`` algorithm comes from.
+DEFAULT_HINT_TEMPLATE = (
+    "=== Reference notes (private) ===\n{context}\n=== End of reference notes ===\n"
+    "The notes above were written by an engineer who has already solved this task. Use them to decide what to do. "
+    "Do not mention the notes and do not quote them; reason and answer as if these were your own considerations."
+)
+
+
+@dataclass(frozen=True)
+class HintSettings(DistillSamplesSettings):
+    """The settings of ``HintSamples``, which a recipe file sets under ``recipe.samples``.
+
+    Values: the keys of ``DistillSamplesSettings``; ``context_template`` is a text that contains ``{context}``;
+    ``insert_before`` is a text, empty for the end of the message; ``success_reward_threshold`` is a finite
+    number; ``anchor_weight`` is a finite number, 0 or more. The constructor refuses other values.
+    Purpose: ``HintSamples`` parses its config with it and reads it as ``self.settings``.
+    """
+
+    context_template: str = config_option(
+        DEFAULT_HINT_TEMPLATE, help="The text added to the first user message; {context} marks the hint."
+    )
+    insert_before: str = config_option(
+        "",
+        help=(
+            "A text of the first user message: the hint block goes before its first occurrence, so the hint "
+            "follows the task when an agent's own instructions come after it. Empty, or a message without the "
+            "text: the block goes to the end of the message."
+        ),
+    )
+    success_reward_threshold: float = config_option(1.0, help="An attempt at or above this score is solved.")
+    anchor_weight: float = config_option(
+        0.1,
+        help=(
+            "The weight in the loss of a solved attempt, which distils the weights of the start; a failed attempt "
+            "with a hint has the weight 1."
+        ),
+    )
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if CONTEXT_PLACEHOLDER not in self.context_template:
+            raise ValueError(f"context_template must contain {CONTEXT_PLACEHOLDER}")
+        if not isinstance(self.insert_before, str):
+            raise ValueError("insert_before must be a string")
+        if not math.isfinite(self.success_reward_threshold):
+            raise ValueError("success_reward_threshold must be finite")
+        if not math.isfinite(self.anchor_weight) or self.anchor_weight < 0:
+            raise ValueError("anchor_weight must be a finite number, 0 or more")
+
+
+def trains_a_reply(trajectory: Mapping[str, Any]) -> bool:
+    """Whether a reply of ``trajectory`` trains, by the rule of ``trained_turns``: an agent step that is no copied
+    context and whose call ended normally."""
+    return any(
+        step["source"] == "agent"
+        and step.get("is_copied_context") is not True
+        and step_finish_reason(step) not in ABNORMAL_FINISH_REASONS
+        for step in trajectory.get("steps") or []
+    )
+
+
+def hinted_message(message: str, block: str, insert_before: str) -> str:
+    """``message`` with the hint ``block``: before the first occurrence of ``insert_before``, with one blank line
+    on each side of the block, or at the end of the message when ``insert_before`` is empty or absent."""
+    position = message.find(insert_before) if insert_before else -1
+    if position < 0:
+        return f"{message}\n\n{block}" if message else block
+    before, after = message[:position].rstrip("\n"), message[position:].lstrip("\n")
+    return f"{before}\n\n{block}\n\n{after}" if before else f"{block}\n\n{after}"
+
+
+class HintSamples(DistillSamples):
+    """One scored report with its hint becomes one distillation sample, and the score selects its teacher.
+
+    Values: the fields of ``DistillSamples``; ``settings`` is a ``HintSettings``.
+    Purpose: a recipe file names it in ``pipeline.samples``, for the ``opsd`` algorithm. A report holds the hint
+    of its task as ``teacher_context``: a text that a stronger model wrote before training. ``make_sample``
+    returns the report's trajectory as a trajectory sample, with the teacher's request (``TeacherRequest``) in its
+    metadata and ``distill_sample_weight`` in its training fields:
+
+    - a failed attempt with a hint: the teacher reads the conversation before the first trained reply, with the
+      hint in the ``context_template`` block in its first user message: at the end, or before the text that
+      ``insert_before`` names. The weight is 1.
+    - a solved attempt: the teacher reads the student's own sequence, and the weight is ``anchor_weight``. The
+      ``opsd`` algorithm scores such a sample with the weights of the start.
+    - a failed attempt without a hint: the teacher reads the student's own sequence, and the weight is 0. The
+      sample stays in its job without a target.
+
+    With ``accept_multi_turn_policy_samples`` every reply of the trajectory trains, and else its last reply. The
+    hint goes to the first user message in both cases, so the teacher sequence is the student's sequence with the
+    hint after the task. An attempt that trains no reply makes no sample (``SkippedReport``): one whose only
+    reply the token limit cut, for example. ``make_sample`` raises ``ValueError`` for a report that is no
+    ``TeacherContextReport``, for one without a finite score, and for a failed attempt with a hint whose
+    conversation has no user message before the first trained reply. Each report trains by itself and owns its
+    inference records.
+    """
+
+    settings_type = HintSettings
+    settings: HintSettings
+
+    def make_sample(self, context: ReportContext) -> TrajectorySample | SkippedReport:
+        report = context.parsed_report
+        if not isinstance(report, TeacherContextReport):
+            raise ValueError(f"{type(self).__name__} requires the TeacherContextReport schema")
+
+        # 1. The outcome of the attempt selects its teacher, so the report needs a score.
+        score = context.require_score()
+        solved = score >= self.settings.success_reward_threshold
+
+        # 2. The student's sample is the report's trajectory: the requests that the served model read, and its
+        #    own replies.
+        sample = self.assembly.build(context, score)
+        if not trains_a_reply(sample.trajectory):
+            return SkippedReport("no reply of the attempt trains: each call ended abnormally or is copied context")
+        hint = report.teacher_context.strip()
+
+        # 3. A solved attempt, and a failed attempt without a hint: the teacher's request names no messages, so
+        #    the training service gives the teacher the student's rendered sequence, token for token.
+        if solved or not hint:
+            teacher = TeacherRequest(max_tokens=self.settings.max_teacher_tokens)
+            weight = self.settings.anchor_weight if solved else 0.0
+            return sample.with_metadata(teacher=teacher.as_json()).with_training(distill_sample_weight=weight)
+
+        # 4. A failed attempt with a hint: the teacher's request is the conversation before the first trained
+        #    reply, with the hint block at the end of its first user message. The training service renders it
+        #    and puts the student's tokens from the first trained reply after it.
+        conversation, trained = trained_turns(sample.trajectory)
+        messages = [dict(message) for message in conversation[: trained[0]]]
+        user_positions = [index for index, message in enumerate(messages) if message.get("role") == "user"]
+        if not user_positions:
+            raise ValueError(f"{type(self).__name__}: the hint needs a user message before the first trained reply")
+        block = self.settings.context_template.replace(CONTEXT_PLACEHOLDER, hint)
+        task = str(messages[user_positions[0]].get("content") or "")
+        messages[user_positions[0]]["content"] = hinted_message(task, block, self.settings.insert_before)
+        teacher = TeacherRequest(
+            messages, trajectory_tools(sample.trajectory), max_tokens=self.settings.max_teacher_tokens
+        )
+        return sample.with_metadata(teacher=teacher.as_json()).with_training(distill_sample_weight=1.0)
+
+
 __all__ = [
     "CONTEXT_PLACEHOLDER",
     "DEFAULT_CONTEXT_TEMPLATE",
+    "DEFAULT_HINT_TEMPLATE",
     "DemonstrationSamples",
     "DemonstrationSettings",
     "DistillSamples",
     "DistillSamplesSettings",
+    "HintSamples",
+    "HintSettings",
     "StudentCall",
     "StudentSequenceSamples",
     "student_call",

@@ -65,6 +65,7 @@ from reef.deploy.cli import (
 from reef.deploy.diagnostics import startup_report
 from reef.deploy.execution import process_executor_config, process_executor_selection, validate_processes
 from reef.deploy.generator import attach_generator_process
+from reef.deploy.hinter import attach_hinter_processes
 from reef.deploy.inference import assemble_provider_processes, command_line_config, resolve_model_paths
 from reef.deploy.process import DEFAULT_GRACE_TIMEOUT_SECONDS, log_status
 from reef.deploy.training import apply_configured_model, assemble_training_processes, local_model_required
@@ -557,6 +558,7 @@ def assemble_processes(resolved: ResolvedConfig, source: str | Path) -> None:
         else:
             assemble_provider_processes(resolved.config)
         attach_generator_process(resolved.config)
+        attach_hinter_processes(resolved.config)
     except DeployConfigError:
         raise
     except ValueError as exc:

@@ -1,0 +1,105 @@
+# OPSD on terminal tasks: Qwen3.5-9B with all its weights. One GPU trains, and OPSD_ROLLOUT_GPUS GPUs serve the
+# attempts of run.py beside this file. Start it, then mount the recipe file beside it on run.py's scenario:
+#   reef serve -c recipes/opsd/examples/terminal/serve.yaml
+#   reef scenario mount opsd-terminal recipes/opsd/examples/terminal/recipe.yaml
+# OPSD_RUN_DIR is the directory of the run's state. OPSD_GPUS is all the GPUs of the run: OPSD_ROLLOUT_GPUS plus 1.
+reef:
+  host: 127.0.0.1
+  port: 8900
+  token: ${REEF_TOKEN}
+  run-dir: ${OPSD_RUN_DIR:?}/stack
+  ready-timeout: 3600
+inference:
+  # One reply can hold 16384 tokens, and waits behind the other attempts.
+  timeout-s: 3600
+  num-gpus: ${OPSD_ROLLOUT_GPUS:?}
+  tensor-parallel-size: 1
+  options:
+    router-port: 30000
+    # An attempt holds at most 65536 tokens. A reply may be 16384 tokens, so SGLang refuses a call whose history
+    # passes 49152 tokens, and the attempt ends there.
+    context-length: 65536
+    mem-fraction-static: 0.8
+    reasoning-parser: qwen3
+    tool-call-parser: qwen3_coder
+  handler-factory: reef.inference.engines.sglang.chat:SGLangInferenceHandler
+  handler-config:
+    tool_call_parser: qwen3_coder
+    # The agent sends no sampling parameters: these apply to every call of an attempt.
+    sampling_defaults:
+      temperature: 0.6
+      top_p: 0.95
+      top_k: 20
+      max_new_tokens: 16384
+
+# Slime: where it saves, the batch, the model's architecture, the optimizer.
+training:
+  backend: slime
+  ready-timeout: 3600
+  timeout-s: 14400
+  config:
+    checkpoint_dir: ${OPSD_RUN_DIR:?}/checkpoints
+    # Keep only the latest Megatron checkpoints: one holds the weights and the optimizer state.
+    checkpoint_retention:
+      max_storage_fraction: 0.8
+      min_free_space_fraction: 0.1
+      policy: latest
+  options:
+    reef-checkpoint-max-storage-fraction: ${training.config.checkpoint_retention.max_storage_fraction}
+    reef-checkpoint-min-free-space-fraction: ${training.config.checkpoint_retention.min_free_space_fraction}
+    reef-checkpoint-policy: ${training.config.checkpoint_retention.policy}
+    megatron-to-hf-mode: bridge
+    load: ${training.config.checkpoint_dir}/megatron
+    save: ${training.config.checkpoint_dir}/megatron
+    save-interval: 1
+    save-hf: ${training.config.checkpoint_dir}/hf/{rollout_id}
+    actor-num-nodes: 1
+    actor-num-gpus-per-node: 1
+    num-gpus-per-node: ${OPSD_GPUS:?}
+    tensor-model-parallel-size: 1
+    pipeline-model-parallel-size: 1
+    # The distillation loss and the teachers' passes support context parallel size 1 only.
+    context-parallel-size: 1
+    # The longest sequence that trains: an attempt of 65536 tokens and the hint of its teacher.
+    seq-length: 69632
+    # An attempt is one sample. A step packs its samples into micro-batches of at most this many tokens; a longer
+    # sample is a micro-batch of its own.
+    use-dynamic-batch-size: true
+    max-tokens-per-gpu: 24000
+    log-probs-chunk-size: 1024
+    attention-softmax-in-fp32: true
+    accumulate-allreduce-grads-in-fp32: true
+    attention-backend: flash
+    recompute-granularity: full
+    recompute-method: uniform
+    recompute-num-layers: 1
+    # The optimizer state stays in host memory, so all the weights of the 9B model train on one GPU.
+    use-distributed-optimizer: true
+    optimizer-cpu-offload: true
+    overlap-cpu-optimizer-d2h-h2d: true
+    use-precision-aware-optimizer: true
+    # Qwen3.5 architecture flags beyond the sizes that Reef reads from the model's config.
+    spec:
+      - slime_plugins.models.qwen3_5
+      - get_qwen3_5_spec
+    disable-bias-linear: true
+    qk-layernorm: true
+    use-gated-attention: true
+    attention-output-gate: true
+    normalization: RMSNorm
+    apply-layernorm-1p: true
+    position-embedding-type: rope
+    rotary-percent: 0.25
+    swiglu: true
+    vocab-size: 248320
+storage:
+  artifact-repository: ${OPSD_RUN_DIR:?}/artifacts.git
+  artifact-work-dir: ${OPSD_RUN_DIR:?}/artifact-work
+  artifact-cache-dir: ${OPSD_RUN_DIR:?}/artifact-cache
+  agent-record-dir: ${OPSD_RUN_DIR:?}/agent-record
+execution:
+  training: ray
+  rollout: ray
+observability:
+  wandb:
+    enabled: false

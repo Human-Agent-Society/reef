@@ -121,6 +121,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "../recipes/sdft/README.md",
       "../recipes/sdpo/README.md",
       "../recipes/opd/README.md",
+      "../recipes/opsd/README.md",
       "../recipes/gepa/README.md",
       "../recipes/meta_harness/README.md",
       "../recipes/ace/README.md",

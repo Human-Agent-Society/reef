@@ -1,0 +1,54 @@
+# The recipe file of serve.yaml beside this file: the opsd algorithm and the stages that feed it. Once Reef serves,
+# mount it on the client's scenario:
+#   reef scenario mount opsd-quickstart recipes/opsd/examples/quickstart/recipe.yaml
+# The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
+# training host.
+model: ~/models/Qwen3.5-9B
+recipe:
+  implementation: reef.control.recipe:WeightTrainingRecipe
+  # A report holds one attempt at a task, its score, and the hint of the task as metadata.teacher_context.
+  report: reef.core.reports:TeacherContextReport
+  config:
+    job-parameters:
+      # Slime's built-in opsd algorithm trains each job.
+      objective: opsd
+      # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+      options:
+        num-rollout: 100000000
+        rollout-batch-size: 8
+        global-batch-size: 8
+        n-samples-per-prompt: 1
+        rollout-max-response-len: 512
+        optimizer: adam
+        lr: 1e-5
+        lr-decay-style: constant
+        weight-decay: 0.0
+        clip-grad: 0.1
+        # The loss compares the two distributions at temperature 1, whatever temperature the client samples at.
+        rollout-temperature: 1.0
+        # The loss is the sum over all trained tokens of the step, divided by their count: a long attempt
+        # counts by its tokens.
+        calculate-per-token-loss: true
+        # The opsd loss computes its own signal: Slime's advantage pass stays off.
+        disable-compute-advantages-and-returns: true
+      # The opsd algorithm's options, the --opsd-* flags: the forward KL on the teacher's 64 highest ids with one
+      # bucket for the rest, and a self-teacher that moves 1% toward the policy after each step.
+      algorithm_options:
+        divergence: forward
+        top-k: 64
+        teacher-update-rate: 0.01
+  samples:
+    # A teacher sequence (the request, the hint and the response) longer than the trainer's window does not
+    # train.
+    max-teacher-tokens: 2048
+    # A solved attempt distils the weights of the start with this weight; a failed attempt with a hint has 1.
+    anchor-weight: 0.1
+    # An attempt at or above this score is solved.
+    success-reward-threshold: 1.0
+  jobs:
+    # A job starts when eight reports wait: one optimizer step of global-batch-size above.
+    job-samples: 8
+pipeline:
+  # Each report becomes one sample; its score selects the teacher.
+  samples:
+    module: reef.samples.distill:HintSamples

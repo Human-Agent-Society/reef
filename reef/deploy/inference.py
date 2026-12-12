@@ -419,9 +419,16 @@ def resolve_hf_snapshot(repo_id: str) -> str:
 def resolve_model_paths(config: dict[str, Any]) -> None:
     """Download HF repo IDs for model paths and replace them with local snapshot paths.
 
-    Handles ``reef.teacher_model_path`` and ``training.megatron_checkpoint_path``. Each scenario's model downloads
-    where it loads.
+    Handles ``reef.teacher_model_path``, ``hinter.model_path`` and ``training.megatron_checkpoint_path``. Each
+    scenario's model downloads where it loads.
     """
+    # ``attach_hinter_processes`` rewrote the section with its field names.
+    hinter_section = config.get("hinter")
+    if isinstance(hinter_section, dict) and isinstance(hinter_section.get("model_path"), str):
+        resolved = resolve_hf_snapshot(hinter_section["model_path"])
+        if resolved != hinter_section["model_path"]:
+            log_status(f"downloaded HF model {hinter_section['model_path']} -> {resolved}")
+            hinter_section["model_path"] = resolved
     reef_section = config.get("reef")
     if isinstance(reef_section, dict) and isinstance(reef_section.get("teacher_model_path"), str):
         resolved = resolve_hf_snapshot(reef_section["teacher_model_path"])

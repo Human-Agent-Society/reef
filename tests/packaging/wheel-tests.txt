@@ -181,6 +181,7 @@ tests/slime_backend/test_distill_score_centering.py
 tests/slime_backend/test_opd_pipeline.py
 tests/slime_backend/test_openclawrl_algorithm.py
 tests/slime_backend/test_openclawrl_worker.py
+tests/slime_backend/test_opsd_pipeline.py
 tests/slime_backend/test_sao_job_preparation.py
 tests/slime_backend/test_sao_reference.py
 tests/slime_backend/test_score_centering.py

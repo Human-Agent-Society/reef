@@ -711,6 +711,17 @@ class ServiceSettings:
             path=("generator",),
         ),
     )
+    #: The hinter engines ``reef serve`` starts beside the Reef server; ``reef.deploy.hinter`` parses it.
+    hinter_settings: Mapping[str, Any] | None = field(
+        default=None,
+        metadata=config_metadata(
+            (
+                "The hinter, as a JSON/YAML object. With this section, reef serve starts frozen model "
+                "engines that a recipe's script asks for hints."
+            ),
+            path=("hinter",),
+        ),
+    )
     #: The deployment's ``harness`` section without ``inference_url``: what every harness job of the process runs
     #: with. ``reef.train.harness_backend.settings.HarnessDeploymentSettings`` parses it.
     harness_settings: Mapping[str, Any] | None = field(
@@ -973,7 +984,14 @@ SERVICE_CONFIG_ALIASES: Mapping[str, str] = {"token": "tokens"}
 
 def service_owned_keys() -> frozenset[str]:
     """Every ``reef.*`` key the Reef server consumes."""
-    non_reef_fields = {"generator_settings", "harness_settings", "tracing_config", "training_settings", "wandb_config"}
+    non_reef_fields = {
+        "generator_settings",
+        "harness_settings",
+        "hinter_settings",
+        "tracing_config",
+        "training_settings",
+        "wandb_config",
+    }
     return frozenset(
         settings_field.name
         for settings_field in dataclasses.fields(ServiceSettings)

@@ -299,8 +299,9 @@ class DistillAlgorithm(SlimeAlgorithm):
         "distill_teacher_topk_log_probs": "float32",
         "distill_teacher_sampled_log_probs": "float32",
     }
-    external_batch_keys = ("distill_sample_weights", *TEACHER_BATCH_KEYS)
-    rollout_log_skip_keys = ("teacher_tokens", "distill_sample_weights", *TEACHER_BATCH_KEYS)
+    # The two tuples have an open length, so a distillation algorithm with a batch key of its own extends them.
+    external_batch_keys: tuple[str, ...] = ("distill_sample_weights", *TEACHER_BATCH_KEYS)
+    rollout_log_skip_keys: tuple[str, ...] = ("teacher_tokens", "distill_sample_weights", *TEACHER_BATCH_KEYS)
     # A distillation recipe names both: the teacher's pass before training, and the loss that reads it.
     required_worker_functions = ("loss", "before_train")
     #: The recipe's settings type, with its defaults.
