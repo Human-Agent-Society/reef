@@ -737,6 +737,10 @@ class DataStore(Plugin, JobDataReader, ABC):
     * ``last_use_sequence(owner, scenario)`` returns the sequence of the newest use by ``scenario``, or 0.
     * ``scenarios_with_records(owner)`` returns each scenario that uses a record item of ``owner``. A durable reader of record items keeps one cursor for each: a
       ``sequence`` orders the items of one scenario, and it does not order the items of several (RFC #1219).
+    * ``record_watermarks(owner)`` maps each scenario of ``scenarios_with_records(owner)`` to the largest item
+      ``sequence`` of the record items that it uses: the ``last_sequence(owner, kind="record", scenario=...)`` of each,
+      in one read. A reader that keeps a cursor for each scenario queries only the scenarios whose watermark is past
+      its cursor (RFC #1842).
     * ``update(owner, item_ids, patch)`` applies one JSON merge patch to the metadata of each item, all or none
       (``patched_metadata``). An unknown ID is an ``ItemNotFoundError``. It returns the updated items, without content.
     * ``replace_task(owner, item_id, files)`` gives the task item ``item_id`` new files. ``files`` is a task
@@ -1010,6 +1014,9 @@ class DataStore(Plugin, JobDataReader, ABC):
 
     @abstractmethod
     def scenarios_with_records(self, owner: str) -> tuple[str, ...]: ...
+
+    @abstractmethod
+    def record_watermarks(self, owner: str) -> dict[str, int]: ...
 
     @abstractmethod
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]: ...
@@ -1825,6 +1832,15 @@ class MemoryDataStore(DataStore):
                 }
             )
         )
+
+    def record_watermarks(self, owner: str) -> dict[str, int]:
+        check_owner(owner)
+        stored = self.items.get(owner, {})
+        watermarks: dict[str, int] = {}
+        for use_owner, item_id, use_scenario, _, _ in self.uses:
+            if use_owner == owner and stored[item_id].kind == "record":
+                watermarks[use_scenario] = max(watermarks.get(use_scenario, 0), stored[item_id].sequence)
+        return dict(sorted(watermarks.items()))
 
     def last_use_sequence(self, owner: str, scenario: str) -> int:
         return max(

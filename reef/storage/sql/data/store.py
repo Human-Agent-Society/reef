@@ -320,6 +320,9 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def scenarios_with_records(self, owner: str) -> tuple[str, ...]:
         return self.item_uses.scenarios_with_records(owner)
 
+    def record_watermarks(self, owner: str) -> dict[str, int]:
+        return self.item_uses.record_watermarks(owner)
+
     def last_use_sequence(self, owner: str, scenario: str) -> int:
         return self.item_uses.last_use_sequence(owner, scenario)
 
