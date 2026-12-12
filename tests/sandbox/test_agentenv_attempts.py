@@ -28,6 +28,13 @@ def refused(error: BaseException) -> bool:
 
 
 @pytest.mark.unit
+def test_an_attempt_takes_its_fields_only_by_keyword() -> None:
+    # A positional value cannot become the attempt's deployment.
+    with pytest.raises(TypeError, match="positional"):
+        SandboxAttempt(True)  # type: ignore[misc]
+
+
+@pytest.mark.unit
 def test_a_create_joins_only_the_open_attempt_and_a_refusal_keeps_it_movable() -> None:
     attempt = SandboxAttempt()
 

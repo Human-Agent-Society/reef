@@ -1,15 +1,18 @@
 """A local stand-in for the AgentENV API that a trial on AgentENV calls: the status of a template, the create of a
-sandbox from a template or from an image (cold), and the deletion of a sandbox."""
+sandbox from a template or from an image (cold), and the deletion of a sandbox. Also an attempt with fixed options."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import override
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from reef.execution.sandbox.agentenv.attempts import SandboxAttempt
 from reef.execution.sandbox.agentenv.build import AgentEnvTemplates
 
 #: The answer of the stand-in to one create call: ``(status, body)``, with a JSON body for a mapping and an HTML page
@@ -30,6 +33,27 @@ TEMPLATE_SANDBOX = {
 CAPACITY_REFUSAL = (503, '{"code":503,"message":"no nodes available","error_code":"sandbox_capacity_unavailable"}\n')
 
 
+@dataclass(kw_only=True)
+class DeploymentAttempt(SandboxAttempt):
+    """An attempt with fixed options.
+
+    Values: those of ``SandboxAttempt``, plus ``headers`` for each create call and ``environment`` for each
+    ``aenv compose up``. Neither is checked here, so a test can give invalid options.
+    Purpose: tests check which options Reef sends, and to which creates.
+    """
+
+    headers: dict[str, str] = field(default_factory=dict)
+    environment: dict[str, str] = field(default_factory=dict)
+
+    @override
+    def create_headers(self) -> dict[str, str]:
+        return dict(self.headers)
+
+    @override
+    def compose_environment(self) -> dict[str, str]:
+        return dict(self.environment)
+
+
 class FakeAgentEnvApi:
     """The AgentENV API of one test.
 
@@ -38,9 +62,9 @@ class FakeAgentEnvApi:
     a template ID to the status of its build; to an HTTP status that its read answers; to ``"slow"``, which answers
     ``ready`` after one second; or to ``"redirect"``, which answers 307 to ``/elsewhere``. A template that it lacks
     answers 404. ``cold_bodies`` and ``template_bodies`` keep the JSON body of each create, ``waits`` the ``Prefer``
-    header of each create of both kinds (None without one), ``workers`` its ``X-Agentenv-Workers`` header, ``deleted``
-    the ID of each deleted sandbox, and ``followed`` the method of each request to ``/elsewhere``, in order. Each
-    request to the API must carry ``API_KEY``.
+    header of each create of both kinds (None without one), ``extra_headers`` its ``X-`` headers other than
+    ``X-API-Key``, ``deleted`` the ID of each deleted sandbox, and ``followed`` the method of each request to
+    ``/elsewhere``, in order. Each request to the API must carry ``API_KEY``.
     """
 
     def __init__(
@@ -55,7 +79,7 @@ class FakeAgentEnvApi:
         self.cold_bodies: list[dict[str, object]] = []
         self.template_bodies: list[dict[str, object]] = []
         self.waits: list[str | None] = []
-        self.workers: list[str | None] = []
+        self.extra_headers: list[dict[str, str]] = []
         self.deleted: list[str] = []
         self.followed: list[str] = []
 
@@ -66,7 +90,13 @@ class FakeAgentEnvApi:
             assert request.headers["X-API-Key"] == API_KEY
             bodies.append(await request.json())
             self.waits.append(request.headers.get("Prefer"))
-            self.workers.append(request.headers.get("X-Agentenv-Workers"))
+            self.extra_headers.append(
+                {
+                    name: value
+                    for name, value in request.headers.items()
+                    if name.lower().startswith("x-") and name.lower() != "x-api-key"
+                }
+            )
             reply = answers.pop(0) if len(answers) > 1 else answers[0]
             if reply == "drop":
                 assert request.transport is not None
@@ -143,6 +173,7 @@ __all__ = [
     "CAPACITY_REFUSAL",
     "TEMPLATE_SANDBOX",
     "ColdAnswer",
+    "DeploymentAttempt",
     "FakeAgentEnvApi",
     "serving",
 ]

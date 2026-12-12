@@ -7,12 +7,14 @@ and a hosted E2B create of the same work keep the attempt where it is (``Sandbox
 attempt nowhere else: a deployment's ``SandboxHandoff`` (``reef.execution.sandbox.handoff``) reads it and stops its
 sandboxes.
 
-With ``current_workers_only``, each create of the attempt asks AgentENV for a worker of the current release
-(``WORKERS_HEADER``, and ``WORKERS_ENVIRONMENT`` for ``aenv``). The owner chooses the value.
+A deployment can subclass ``SandboxAttempt`` to add headers to each ``create_sandbox`` call and variables to each
+``aenv compose up``. The values come from deployment code, never from a task. Reef checks them before each create, so
+they cannot replace the API key, standard HTTP headers or the configuration of ``aenv``.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -20,10 +22,14 @@ from dataclasses import dataclass, field
 
 from reef.execution.sandbox.agentenv.build import AgentEnvTemplates
 
-#: The header of a create that asks for a worker of the current release only; its value is ``current``.
-WORKERS_HEADER = "X-Agentenv-Workers"
-#: The variable that makes ``aenv compose up`` send ``WORKERS_HEADER``; its value is ``current``.
-WORKERS_ENVIRONMENT = "AENV_WORKERS"
+#: An attempt can add ASCII extension headers except ``X-API-Key``.
+ATTEMPT_HEADER = re.compile(r"X-[A-Za-z0-9-]+", re.ASCII | re.IGNORECASE)
+#: The variable names that an attempt can give ``aenv compose up``.
+ATTEMPT_VARIABLE = re.compile(r"AENV_[A-Z0-9_]+")
+#: Reserved parts of a variable name, separated by underscores.
+RESERVED_VARIABLE_WORDS = frozenset({"API", "AUTH", "CONFIG", "CREDENTIALS", "HOME", "KEY", "SECRET", "TOKEN", "URL"})
+#: Characters that could end a header line or split a value.
+CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def valid_sandbox_id(sandbox_id: str) -> bool:
@@ -32,22 +38,19 @@ def valid_sandbox_id(sandbox_id: str) -> bool:
     return bool(sandbox_id) and "/" not in sandbox_id and sandbox_id not in (".", "..")
 
 
-@dataclass
+@dataclass(kw_only=True)
 class SandboxAttempt:
     """The AgentENV sandboxes of one attempt of restartable work.
 
-    Values: ``current_workers_only`` is whether each create of the attempt asks for a worker of the current release.
-    ``templates`` is the deployment of the attempt's sandboxes, or None before a create made one. ``sandbox_ids`` holds
-    the ID of each sandbox that a create of the attempt made on ``templates``, until the owner shows it gone; it is
-    empty while ``templates`` is None. ``creating`` counts the attempt's creates in flight, from 0. ``pinned`` is
-    whether the attempt has a sandbox that it cannot name: a create ended with an unknown outcome, made a sandbox on a
-    second deployment, or was a hosted E2B create.
-    Purpose: the owner of the attempt makes one and opens it (``attempt_scope``). Reef's AgentENV create calls read the
-    open one (``current_attempt``) and add each new sandbox (``track_create``). The owner reads it, and removes each
-    sandbox that it showed gone.
+    Values: ``templates`` identifies the first deployment, or None before the first sandbox.
+    ``sandbox_ids`` tracks its sandboxes until the owner confirms deletion. It is empty when ``templates`` is None.
+    ``creating`` counts pending creates, starting at zero. An unknown result, a second deployment or a hosted E2B
+    create sets ``pinned`` because the owner cannot account for every sandbox.
+
+    Purpose: The owner opens an ``attempt_scope``. Each create uses the attempt's options and records the new
+    sandbox with ``track_create``. The owner uses these records to stop the sandboxes before a retry.
     """
 
-    current_workers_only: bool = False
     templates: AgentEnvTemplates | None = None
     sandbox_ids: set[str] = field(default_factory=set)
     creating: int = 0
@@ -62,6 +65,16 @@ class SandboxAttempt:
         """Whether ``sandbox_ids`` names each sandbox that the attempt can have: one sandbox or more, no create in
         flight, and not ``pinned``."""
         return self.creating == 0 and not self.pinned and bool(self.sandbox_ids)
+
+    def create_headers(self) -> dict[str, str]:
+        """Return extra headers for ``create_sandbox``, empty by default. Names must match ``ATTEMPT_HEADER``
+        and exclude ``X-API-Key``. Values cannot contain control characters."""
+        return {}
+
+    def compose_environment(self) -> dict[str, str]:
+        """Return extra variables for ``aenv compose up``, empty by default. Names must match ``ATTEMPT_VARIABLE``
+        and exclude ``RESERVED_VARIABLE_WORDS``. Values cannot contain control characters."""
+        return {}
 
 
 #: The attempt that the running code belongs to. An asyncio task, and a thread of ``asyncio.to_thread``, starts with
@@ -85,9 +98,33 @@ def current_attempt() -> SandboxAttempt | None:
 
 
 def create_headers() -> dict[str, str]:
-    """The headers that a create of the open attempt adds: ``WORKERS_HEADER`` when it asks for current workers."""
+    """The open attempt's ``SandboxAttempt.create_headers``, or none outside an attempt. Raise ``ValueError`` for a
+    header that the method does not allow."""
     attempt = current_attempt()
-    return {WORKERS_HEADER: "current"} if attempt is not None and attempt.current_workers_only else {}
+    headers: dict[str, str] = {} if attempt is None else attempt.create_headers()
+    for name, value in headers.items():
+        if (
+            ATTEMPT_HEADER.fullmatch(name) is None
+            or name.casefold() == "x-api-key"
+            or CONTROL_CHARACTER.search(value) is not None
+        ):
+            raise ValueError(f"an attempt cannot add the header {name!r} to an AgentENV create")
+    return headers
+
+
+def compose_environment() -> dict[str, str]:
+    """The open attempt's ``SandboxAttempt.compose_environment``, or none outside an attempt. Raise ``ValueError`` for
+    a variable that the method does not allow."""
+    attempt = current_attempt()
+    variables: dict[str, str] = {} if attempt is None else attempt.compose_environment()
+    for name, value in variables.items():
+        if (
+            ATTEMPT_VARIABLE.fullmatch(name) is None
+            or not RESERVED_VARIABLE_WORDS.isdisjoint(name.split("_"))
+            or CONTROL_CHARACTER.search(value) is not None
+        ):
+            raise ValueError(f"an attempt cannot give aenv compose up the variable {name!r}")
+    return variables
 
 
 async def track_create(
@@ -124,10 +161,9 @@ async def track_create(
 
 
 __all__ = [
-    "WORKERS_ENVIRONMENT",
-    "WORKERS_HEADER",
     "SandboxAttempt",
     "attempt_scope",
+    "compose_environment",
     "create_headers",
     "current_attempt",
     "track_create",

@@ -830,8 +830,8 @@ def test_a_cancelled_template_build_ends_and_is_not_built_again(
 def test_a_template_build_that_agentenv_defers_is_not_built_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """While its layer storage is full, AgentENV starts no new template build. The trial fails at once, as a trial
-    that builds no template does."""
+    """A trial whose AgentENV deployment defers new template builds fails at once, as a trial that builds no template
+    does."""
     pytest.importorskip("e2b")
     from reef.execution.sandbox import e2b as reef_e2b
     from reef.execution.sandbox.agentenv.build import AgentEnvTemplates, DockerfileBuild, TemplateBuildDeferredError

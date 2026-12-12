@@ -52,7 +52,7 @@ from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.dind_compose import DinDComposeOps
 
 from reef.core.errors import InternalError
-from reef.execution.sandbox.agentenv.attempts import WORKERS_ENVIRONMENT, current_attempt, track_create
+from reef.execution.sandbox.agentenv.attempts import compose_environment, track_create
 from reef.execution.sandbox.agentenv.build import BUILD_OUTPUT_TAIL_CHARS, AgentEnvTemplates
 from reef.execution.sandbox.process import SandboxCapacityError, SandboxRequestError
 
@@ -289,21 +289,20 @@ class ComposeSandbox:
         ``ImageNotFoundError`` when the deployment has no image under a name of its own repository,
         ``SandboxRequestError`` for HTTP 400, ``TransientStartError`` for an explicit capacity refusal,
         and ``ComposeStartError`` for other failures. ``aenv`` deletes the sandbox of a start that fails. In an open
-        attempt the sandbox joins it, as in ``create_sandbox``."""
+        attempt, ``aenv`` gets the attempt's variables and the sandbox joins the attempt, as in ``create_sandbox``. An
+        invalid variable raises ``ValueError`` before ``aenv`` runs."""
         return await track_create(
             templates,
-            self._start(templates),
+            self._start(templates, compose_environment()),
             lambda error: isinstance(error, (ImageNotFoundError, SandboxRequestError, TransientStartError)),
         )
 
-    async def _start(self, templates: AgentEnvTemplates) -> str:
-        attempt = current_attempt()
-        current = attempt is not None and attempt.current_workers_only
+    async def _start(self, templates: AgentEnvTemplates, variables: Mapping[str, str]) -> str:
         code, output, errors = await run_aenv(
             self.arguments(self.interpolation()),
             templates,
             json.dumps(self.project).encode(),
-            {WORKERS_ENVIRONMENT: "current"} if current else None,
+            variables,
         )
         logger.debug("aenv compose up:\n%s", errors)
         if code == 0:
