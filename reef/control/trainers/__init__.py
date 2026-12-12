@@ -10,6 +10,8 @@
   data of each job that the recipe plans.
 - ``job_loop`` holds ``JobLoop``: it submits each job of one trainer to its training component, and turns each
   saved checkpoint and each job end into a commit. ``JobLoopState`` is the state of its jobs.
+- ``requested_evaluations`` holds ``RequestedEvaluations``: the evaluations that a trainer's recipe asks for
+  (``StartEvaluation``), which the pipeline keeps for the object that starts them, and their ends.
 - ``builder`` builds the trainers of one scenario from the recipe's values and the live objects of their holders.
 
 The scenario (``reef.control.scenario``) owns its trainers and runs them one step at a time.

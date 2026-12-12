@@ -51,7 +51,9 @@ from reef.control.operations.evaluation_results import (
     rollout_work,
 )
 from reef.control.recipe import Recipe
+from reef.control.recipe.interface import CallFinished
 from reef.control.scenario.snapshots import ScenarioSnapshots
+from reef.control.trainers.requested_evaluations import RequestedEvaluation, RequestedEvaluations
 from reef.control.workers import work_retention
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import CommitPendingError, InternalError, ReefError, UpstreamLimit, UpstreamStatusError
@@ -4154,3 +4156,51 @@ async def until(client: TestClient, done) -> list[dict[str, Any]]:
             return listing
         await asyncio.sleep(0.05)
     raise AssertionError("the evaluations did not reach the expected state")
+
+
+@pytest.mark.integration
+def test_an_evaluation_that_a_recipe_asks_for_starts_once_and_gives_its_end_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("reef.control.operations.artifact_evaluations.REQUEST_POLL_SECONDS", 0.05)
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+    calls = RequestedEvaluations()
+
+    async def ended(trainer: str = "") -> CallFinished:
+        for _ in range(600):
+            taken = calls.take("s", trainer)
+            if taken:
+                (finished_call,) = taken
+                return finished_call
+            await asyncio.sleep(0.05)
+        raise AssertionError("the call did not end")
+
+    async def run() -> None:
+        server, evaluations = evaluating_server(
+            dispatcher, ModelCallingLab({"add": 1.0, "sort": 0.0}), requested_evaluations=calls
+        )
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            request = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
+            call = RequestedEvaluation("s", "", "round-1", request)
+            calls.submit(call)
+            first = await ended()
+            assert first.call_id == "round-1" and first.error is None and first.result is not None
+            assert first.result["mean_score"] == 0.5
+            assert [task["task"] for task in first.result["evaluation"]["scores"]] == ["add", "sort"]
+            stored = await finished(client, first.result["evaluation_id"])
+            assert stored["state"] == "finished" and stored["mean_score"] == 0.5
+
+            # The same call again, as after a restart of control, reads the first evaluation and starts no other.
+            calls.submit(call)
+            assert await ended() == first
+            listed = await (await client.get("/reef/scenarios/s/evaluations", headers=AUTH)).json()
+            assert [row["evaluation_id"] for row in listed["evaluations"]] == [first.result["evaluation_id"]]
+
+            # Control gives a request that it refuses back as the call's error, to the trainer that asked.
+            calls.submit(RequestedEvaluation("s", "weights", "round-2", {"harness": {"name": "terminus-2"}}))
+            refused = await ended("weights")
+            assert refused.call_id == "round-2" and refused.error is not None and "artifact_id" in refused.error
+            assert evaluations.open_requests == {}
+
+    asyncio.run(run())
