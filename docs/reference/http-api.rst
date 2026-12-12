@@ -26,7 +26,7 @@ its request, response, errors and an example. ``reef serve`` runs every `service
      - Reports about earlier calls, stored records and the operation history.
      - control, data
    * - `Scenarios <http-api-scenarios.rst>`__
-     - Create and list scenarios; read and update their settings; restore, redeploy and archive them.
+     - Create and list scenarios; read and update their settings; restore, redeploy and archive them; give a recipe a command.
      - control, data
    * - `Artifacts <http-api-artifacts.rst>`__
      - List artifacts, read their files and import new ones.

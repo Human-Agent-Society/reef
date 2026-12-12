@@ -86,6 +86,8 @@ class RecipeFacts:
     ``generation`` is the settings of the recipe's generation runner (``GenerationSettings``), or None for a recipe
     that generates no tasks (``GenerateTasks``). ``task_jobs_only`` says whether every job of the recipe is a task job
     (``Jobs.task_jobs_only``); control reads it of a jobs class that it does not import, one of a recipe source.
+    ``commands`` is the set of the non-empty names of the commands that a client can give the recipe
+    (``CommandGiven``); control refuses every other command.
     Purpose: ``RecipeAlgorithm.describe`` gives it, so that control reads no object of the recipe (RFC #1861
     step 2).
     """
@@ -104,6 +106,7 @@ class RecipeFacts:
     generation: GenerationSettings | None
     jobs_class: str
     task_jobs_only: bool
+    commands: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if not self.training_modes or not self.training_modes <= set(TRAINING_MODES):
@@ -131,6 +134,8 @@ class RecipeFacts:
                 raise ValueError(f"{name} is a package.module:ClassName")
         if self.generation is not None and not isinstance(self.generation, GenerationSettings):
             raise ValueError("generation is GenerationSettings or None")
+        if not all(isinstance(command, str) and command for command in self.commands):
+            raise ValueError("commands is a set of non-empty strings")
 
     def to_json(self) -> dict[str, Any]:
         """These facts as a JSON object, which ``from_json`` reads back. The sets are sorted lists."""
@@ -149,6 +154,7 @@ class RecipeFacts:
             "generation": None if self.generation is None else self.generation.to_json(),
             "jobs_class": self.jobs_class,
             "task_jobs_only": self.task_jobs_only,
+            "commands": sorted(self.commands),
         }
 
     @classmethod
@@ -169,6 +175,7 @@ class RecipeFacts:
             generation=None if value["generation"] is None else GenerationSettings.from_json(value["generation"]),
             jobs_class=value["jobs_class"],
             task_jobs_only=value["task_jobs_only"],
+            commands=frozenset(value["commands"]),
         )
 
 

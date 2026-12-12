@@ -16,6 +16,7 @@ from reef.control.recipe.interface import (
     ArtifactMade,
     CallFinished,
     CallModel,
+    CommandGiven,
     GenerateTasks,
     JobEnded,
     JobPlan,
@@ -109,6 +110,8 @@ EVENTS = [
     ),
     CallFinished("call-9", result={"choices": []}),
     CallFinished("call-9", error="the model refused the request"),
+    CommandGiven("stop"),
+    CommandGiven("retry", {"restart": True}),
 ]
 DECISIONS = [
     MakeSamples(("call-1", "report-1"), (SampleSet("report-1", (recorded_trajectory("call-1", {}, 1.0),)),)),
@@ -235,6 +238,10 @@ def test_recipe_facts_read_back_from_their_json_and_refuse_what_their_definition
     assert RecipeFacts.from_json(json.loads(json.dumps(FACTS.to_json()))) == FACTS
     generating = replace(FACTS, generation=GENERATION)
     assert RecipeFacts.from_json(json.loads(json.dumps(generating.to_json()))) == generating
+    commanded = replace(FACTS, commands=frozenset({"retry", "stop"}))
+    assert RecipeFacts.from_json(json.loads(json.dumps(commanded.to_json()))) == commanded
+    with pytest.raises(ValueError, match="commands is a set of non-empty strings"):
+        replace(FACTS, commands=frozenset({""}))
     for change, message in (
         ({"training_modes": frozenset()}, "training_modes is a non-empty subset"),
         ({"training_modes": frozenset({"nightly"})}, "training_modes is a non-empty subset"),
