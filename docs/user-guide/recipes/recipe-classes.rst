@@ -523,8 +523,10 @@ A ``Step`` has a ``kind`` and a ``request``:
        (`Evaluations <../../reference/http-api-evaluation.rst>`__), without ``start_id``.
      - ``evaluation_id``, ``mean_score`` and ``evaluation``, the score of each rollout.
    * - ``process``
-     - The request of the deployment's trajectory processor. Reef has no processor of its own: without one in the
-       deployment, the step fails.
+     - The request of the deployment's trajectory processor. Reef's own processor takes ``evaluation_id``, an ended
+       evaluation of the scenario, ``name``, the title of the trajectory set that it writes, and optionally
+       ``min_score``. It keeps the scored rollouts with at least that score, or every scored rollout. A deployment
+       can have another processor, with a request of its own.
      - The processor's result, such as the name of the trajectory set that it wrote.
    * - ``train``
      - The body of a training request (``POST /reef/train``): ``text``, the ``sets`` or ``samples`` to train,
