@@ -279,6 +279,7 @@ def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: 
                 samples_class=pipeline.facts.samples_class,
                 samples_config=samples_config,
                 report_type=spec.report_type,
+                source=spec.stages.source,
             )
         )
     task_storage = pipeline.stores.task_storage

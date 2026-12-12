@@ -33,7 +33,7 @@ from reef.artifact.repository import (
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.scenario.admission import LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader, ScenarioFactory
-from reef.control.scenario.live_objects import LiveObjects, harness_adapter
+from reef.control.scenario.live_objects import LiveObjects, check_source_recipes, harness_adapter
 from reef.control.scenario.scenario import Scenario
 from reef.core.activation import ActivationRule
 from reef.core.errors import ReefError, ScenarioCapacityFullError, ScenarioNotFoundError
@@ -442,10 +442,12 @@ class ScenarioRegistry:
 
     def check_recipe(self, scenario: str, recipe: Mapping[str, Any]) -> None:
         """Check that ``scenario`` can mount ``recipe`` as its ``ScenarioSettings.recipe``
-        (``ScenarioFactory.mounted_recipe``); the scenario need not exist. Raise ``ValueError`` for a recipe of
-        another shape, or one that the checks refuse."""
+        (``ScenarioFactory.mounted_recipe``), and a recipe of a recipe source starts once in a recipe process
+        (``check_source_recipes``); the scenario need not exist. Raise ``ValueError`` for a recipe of another shape,
+        or one that the checks refuse."""
         try:
-            self._scenario_factory.mounted_recipe(scenario, checked_recipe(recipe))
+            mounted = self._scenario_factory.mounted_recipe(scenario, checked_recipe(recipe))
+            check_source_recipes(mounted, self._scenario_factory.live, scenario)
         except RecipeConfigError as exc:
             raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
 

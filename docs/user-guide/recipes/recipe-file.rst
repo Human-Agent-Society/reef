@@ -401,5 +401,35 @@ The recipe's algorithm decides which untrained samples are stale, and stale samp
 (``recipe.algorithm.max-artifact-lag``, `Algorithm options`_). Reef refuses a ``max-staleness`` key in
 ``recipe.samples``.
 
+Classes from uploaded code
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The samples class and the jobs class can come from a package that is not installed in Reef: a **recipe source**. A
+recipe source is a ``tar.gz`` of a Python package, at most 5 MiB, named by the SHA-256 of its bytes. Send it to
+control first, with the service token, then name it in ``pipeline.source``:
+
+.. code-block:: console
+
+   $ curl -X PUT --data-binary @my_recipe.tar.gz -H "Authorization: Bearer $REEF_TOKEN" \
+       http://localhost:8000/reef/recipe-sources/$(sha256sum my_recipe.tar.gz | cut -c1-64)
+
+.. code-block:: yaml
+
+   pipeline:
+     source: {sha256: 9f2c...}
+     samples: {module: my_recipe.samples:MySamples}
+     jobs: {module: my_recipe.jobs:MyJobs}
+
+- Each stage that names a ``module`` comes from the source. A stage without one stays the recipe's own class.
+- Control never imports the source. It keeps the bytes, and the recipe runs in a process of its own, which unpacks
+  them and imports from there. The package can import Reef and the packages installed with it, and cannot replace
+  one of them. So the deployment sets ``reef.recipe-host`` to a host other than ``in_process``, with a store of
+  sources (``reef.recipe-host.config.sources``).
+- Only a weight recipe names a source, and only for these two classes. The implementation, the report type, the
+  activation rule and the objective are the deployment's own.
+- A mount starts the recipe once and checks what it reports: the classes import and take their config, a jobs class
+  whose every job is a task job has ``task`` in ``job_parameter_kinds``, and the samples class generates no tasks.
+  A refused mount answers 400 with the recipe's error.
+
 See also `job size <recipe-classes.rst#jobs>`__ and
 `per-scenario overrides <../../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.

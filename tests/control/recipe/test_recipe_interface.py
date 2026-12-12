@@ -223,6 +223,8 @@ FACTS = RecipeFacts(
     model_call_concurrency=0,
     samples_class="reef.samples:Samples",
     generation=None,
+    jobs_class="reef.train.jobs:NoJobData",
+    task_jobs_only=False,
 )
 
 
@@ -240,6 +242,8 @@ def test_recipe_facts_read_back_from_their_json_and_refuse_what_their_definition
         ({"job_samples": True}, "job_samples is a positive integer or None"),
         ({"model_call_concurrency": -1}, "model_call_concurrency is a non-negative integer"),
         ({"samples_class": "Samples"}, "samples_class is a package.module:ClassName"),
+        ({"jobs_class": "Jobs"}, "jobs_class is a package.module:ClassName"),
+        ({"task_jobs_only": 1}, "task_jobs_only is a bool"),
         ({"generation": {}}, "generation is GenerationSettings or None"),
     ):
         with pytest.raises(ValueError, match=message):

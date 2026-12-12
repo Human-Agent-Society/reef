@@ -34,7 +34,7 @@ from reef.core.messages import (
     read_texts,
     stored_object,
 )
-from reef.core.plugins import import_plugin_class
+from reef.core.plugins import PluginConfigError, import_plugin_class
 from reef.core.records_types import AgentRecord
 from reef.core.reports import Report
 from reef.samples.base import Samples
@@ -135,6 +135,9 @@ class SampleWork(Message):
     - ``report_type`` (string or null): the recipe's report type, as ``package.module:ClassName``; null for a recipe
       without one.
     - ``sets`` (list of object): one or more ``SetToMake`` with distinct set IDs.
+    - ``source`` (string or null, optional): the digest of the recipe source that ``samples`` is a class of
+      (``reef.control.recipe.sources``); null or absent for an installed class. Only a sample worker builds such a
+      class (``SampleMaker``).
 
     Purpose: control writes it for a page of the record sets that a trainer's stage formed; the samples service's
     ``SampleMaker`` reads it.
@@ -146,6 +149,7 @@ class SampleWork(Message):
     samples_config: Mapping[str, JsonValue]
     report_type: str | None
     sets: tuple[SetToMake, ...]
+    source: str | None = None
 
     def __post_init__(self) -> None:
         if not self.component or not self.samples:
@@ -166,6 +170,7 @@ class SampleWork(Message):
             "samples_config": dict(self.samples_config),
             "report_type": self.report_type,
             "sets": [record_set.to_json() for record_set in self.sets],
+            **({} if self.source is None else {"source": self.source}),
         }
 
     @classmethod
@@ -180,6 +185,7 @@ class SampleWork(Message):
             read_object(value, "samples_config"),
             read_optional_text(value, "report_type"),
             tuple(SetToMake.from_json(stored_object(record_set, "a set")) for record_set in sets),
+            read_optional_text(value, "source"),
         )
 
 
@@ -330,7 +336,8 @@ class SampleMaker:
         The class is built for the trainer of ``work``, with the trainer's task stores and samples. A set whose
         records, or next record, the scenario no longer holds is ``missing``. A class with a positive
         ``model_call_concurrency`` makes that many sets at once. A class that raises fails the item. With ``workers``,
-        this process reads the records of the sets, and the workers make the samples.
+        this process reads the records of the sets, and the workers make the samples. Without them, an item of a
+        recipe source fails: this process never imports uploaded code.
         """
         if self.workers is not None:
             with self.sources.opened(scenario) as stores:
@@ -338,6 +345,11 @@ class SampleMaker:
                     stores, trainer_context(scenario, stores, work.trainer, None), work_records(work)
                 )
             return self.workers.make(scenario, work, records)
+        if work.source is not None:
+            raise PluginConfigError(
+                f"{work.samples} is a class of recipe source {work.source}, and this samples service makes samples in "
+                "its own process: the deployment sets reef.recipe_host"
+            )
         samples_class = import_plugin_class(work.samples, Samples, setting="make_samples samples")
         report_type = (
             None
@@ -457,7 +469,7 @@ class QueuedSampleSets:
 
     Values: ``queue`` holds the items. ``scenario``, ``component`` and ``trainer`` name the trainer, as
     ``SampleWork`` does. ``samples_class`` is the ``package.module:ClassName`` of the trainer's samples class, which
-    the service builds from ``samples_config`` for the trainer;
+    the service builds from ``samples_config`` for the trainer, from the recipe source ``source`` when it is not None;
     ``report_type`` is the trainer's report contract, or None. ``unsent`` holds the sets that ``keep`` took, in the
     order of ``keep``. ``sent`` holds the sets of each item that control queued and has not read, by item ID.
 
@@ -483,6 +495,7 @@ class QueuedSampleSets:
         samples_class: str,
         samples_config: Mapping[str, JsonValue],
         report_type: type[Report] | None,
+        source: str | None = None,
     ) -> None:
         self.queue = queue
         self.scenario = scenario
@@ -491,6 +504,7 @@ class QueuedSampleSets:
         self.samples_class = samples_class
         self.samples_config = dict(samples_config)
         self.report_type = report_type
+        self.source = source
         self.unsent: list[SetToMake] = []
         self.sent: dict[str, tuple[SetToMake, ...]] = {}
 
@@ -510,6 +524,7 @@ class QueuedSampleSets:
                 self.samples_config,
                 None if self.report_type is None else class_reference(self.report_type),
                 sets,
+                self.source,
             )
             item_id = f"{MAKE_SAMPLES_KIND}:{self.scenario}:{self.component}:{uuid.uuid4().hex}"
             self.queue.append(

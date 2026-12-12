@@ -2,8 +2,10 @@
 control's channel to it, and the hosts that start one.
 
 **Frames.** Each frame is one JSON object: four bytes of its length (big-endian), then its UTF-8 text. Control sends
-the first frame, ``{"start": {"stages": ..., "context": ..., "data_url": ...}}``, and the recipe answers ``{"result": {}}`` once it
-built its classes. Then control sends one request at a time, ``{"request": <kind>, ...}``, one for each method of
+the first frame, ``{"start": {"stages": ..., "context": ..., "data_url": ..., "source": ...}}``, and the recipe answers
+``{"result": {}}`` once it built its classes. ``source`` is null, or the base64 of the recipe source whose classes the
+stages name (``reef.control.recipe.sources``): the recipe unpacks it into a directory of its own and imports from
+there, after the installed packages, so a source cannot shadow one. Then control sends one request at a time, ``{"request": <kind>, ...}``, one for each method of
 ``RecipeAlgorithm``:
 
 - ``describe`` → ``{"facts": RecipeFacts}``; ``progress`` → ``{"progress": RecipeProgress}``; ``status`` →
@@ -33,6 +35,7 @@ installed recipes. A deployment plugs in a stronger host for code that a workspa
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import io
 import json
@@ -42,11 +45,13 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from pathlib import Path
 from typing import IO, Any, Literal, Self
 
 from reef.control.recipe.classic import ClassicRecipe
@@ -62,7 +67,8 @@ from reef.control.recipe.interface import (
     decision_from_json,
     event_from_json,
 )
-from reef.control.recipe.stages import PipelineSettings
+from reef.control.recipe.sources import RecipeSources, recipe_sources, unpack_source
+from reef.control.recipe.stages import PipelineSettings, stage_class_name
 from reef.core.errors import InternalError, ReefError
 from reef.core.job_data import TrajectorySample, sample_from_dict, sample_to_dict
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError, import_plugin_class
@@ -152,11 +158,11 @@ def raised(error: Mapping[str, Any]) -> Exception:
 def stages_json(stages: PipelineSettings) -> dict[str, Any]:
     """``stages`` as JSON: each class reference with its config, and the staleness bound. The environment stays in
     control: it holds the deployment's credentials, and control expanded the config's references to it when it
-    loaded the recipe (``reef.control.recipe.loading``)."""
+    loaded the recipe (``reef.control.recipe.loading``). A stage of a recipe source goes by its name, which the recipe
+    imports from the source."""
 
     def reference(stage: Any) -> dict[str, Any]:
-        plugin_class = stage.plugin_class
-        return {"module": f"{plugin_class.__module__}:{plugin_class.__qualname__}", "config": dict(stage.config)}
+        return {"module": stage_class_name(stage), "config": dict(stage.config)}
 
     return {
         "samples": reference(stages.samples),
@@ -166,12 +172,28 @@ def stages_json(stages: PipelineSettings) -> dict[str, Any]:
 
 
 def stages_from_json(value: Mapping[str, Any]) -> PipelineSettings:
-    """The stages that ``stages_json`` wrote, with an empty environment."""
+    """The stages that ``stages_json`` wrote, with an empty environment. It imports each class: in a recipe of a
+    source, after ``use_source`` put the source on the import path."""
     return PipelineSettings(
         samples=Samples.reference(value["samples"], setting="pipeline.samples"),
         jobs=Jobs.reference(value["jobs"], setting="pipeline.jobs"),
         max_artifact_lag=value["max_artifact_lag"],
     )
+
+
+def source_json(source: bytes | None) -> str | None:
+    """A recipe source in a start frame: the base64 of its bytes, or None."""
+    return None if source is None else base64.b64encode(source).decode("ascii")
+
+
+def use_source(value: str | None) -> None:
+    """Unpack the source of a start frame (``source_json``) into a new directory, and import from it after the
+    installed packages. None does nothing. ``RecipeSourceError`` for a source that does not unpack."""
+    if value is None:
+        return
+    directory = Path(tempfile.mkdtemp(prefix="reef-recipe-source-"))
+    unpack_source(base64.b64decode(value, validate=True), directory)
+    sys.path.append(str(directory))
 
 
 def class_name(value: type | None) -> str | None:
@@ -397,11 +419,13 @@ class RecipeChannel(RecipeAlgorithm):
         context: PipelineContext,
         reads: DataServiceReads | None,
         *,
+        source: bytes | None = None,
         timeout_seconds: float = FRAME_TIMEOUT_SECONDS,
     ) -> RecipeChannel:
         """The channel to the recipe at the end of ``connection``, after it built the recipe of ``stages`` for
-        ``context`` (the ``start`` frame), reading through ``reads`` when one is given. The recipe's refusal of its
-        config raises as the recipe raised it, and closes the connection."""
+        ``context`` (the ``start`` frame), reading through ``reads`` when one is given, with the classes of the recipe
+        source ``source`` when the stages have one. The recipe's refusal of its config raises as the recipe raised
+        it, and closes the connection."""
         channel = cls(
             connection,
             timeout_seconds=timeout_seconds,
@@ -414,6 +438,7 @@ class RecipeChannel(RecipeAlgorithm):
                 "context": context_json(context),
                 "data_url": None if reads is None else reads.url,
                 "records": context.records is not None,
+                "source": source_json(source),
             }
             channel.call({"start": start})
         except Exception:
@@ -488,24 +513,32 @@ class RecipeHost(Plugin, ABC):
 
 
 class InProcessHost(RecipeHost):
-    """Runs each recipe in control's process (``ClassicRecipe.from_stages``): the default."""
+    """Runs each recipe in control's process (``ClassicRecipe.from_stages``): the default. It runs no recipe of a
+    source: control never imports uploaded code."""
 
     def start(
         self, stages: PipelineSettings, context: PipelineContext, reads: DataServiceReads | None = None
     ) -> ClassicRecipe:
+        if stages.source is not None:
+            raise PluginConfigError(
+                "a recipe with pipeline.source runs in a process of its own: the deployment sets reef.recipe_host"
+            )
         return ClassicRecipe.from_stages(stages, context)
 
 
 class ProcessHost(RecipeHost):
     """A host that runs each recipe in a process of its own, which it reaches through a ``RecipeConnection``.
 
-    Values: ``timeout_seconds`` bounds the wait for each frame. Operations: ``connect(context)`` starts a new recipe
-    process for the trainer of ``context`` and gives the connection to it, before its start frame; ``start`` sends the
-    recipe's start frame on a new connection (``RecipeChannel.started``). Purpose: control starts each trainer's
-    recipe with one, and the samples service starts its sample workers with it (``HostedSampleWorkers``).
+    Values: ``timeout_seconds`` bounds the wait for each frame. ``sources`` keeps the recipe sources that its
+    recipes run, or is None for a host that runs installed classes only. Operations: ``connect(context)`` starts a new
+    recipe process for the trainer of ``context`` and gives the connection to it, before its start frame; ``start``
+    sends the recipe's start frame on a new connection (``RecipeChannel.started``), with the bytes of the stages'
+    source; ``source(digest)`` gives those bytes. Purpose: control starts each trainer's recipe with one, and the
+    samples service starts its sample workers with it (``HostedSampleWorkers``).
     """
 
     timeout_seconds: float
+    sources: RecipeSources | None = None
 
     @abstractmethod
     def connect(self, context: PipelineContext) -> RecipeConnection:
@@ -517,9 +550,20 @@ class ProcessHost(RecipeHost):
     ) -> RecipeChannel:
         """The channel to a new recipe process of ``stages`` for ``context``. ``RecipeHostError`` when the process does
         not start; the recipe's own refusal of its config raises as the recipe raised it."""
+        source = None if stages.source is None else self.source(stages.source)
         return RecipeChannel.started(
-            self.connect(context), stages, context, reads, timeout_seconds=self.timeout_seconds
+            self.connect(context), stages, context, reads, source=source, timeout_seconds=self.timeout_seconds
         )
+
+    def source(self, digest: str) -> bytes:
+        """The bytes of the recipe source ``digest``. ``PluginConfigError`` for a host that keeps no sources, and
+        ``RecipeSourceNotFoundError`` for a source that it does not keep."""
+        if self.sources is None:
+            raise PluginConfigError(
+                f"the recipe host keeps no recipe sources, so it runs no recipe of source {digest}: set "
+                "reef.recipe_host.config.sources"
+            )
+        return self.sources.get(digest)
 
 
 class SubprocessHost(ProcessHost):
@@ -527,17 +571,24 @@ class SubprocessHost(ProcessHost):
     (``CHILD_VARIABLES``) and the frames on its stdin and stdout. It isolates a recipe's failure, not its access.
     Purpose: a deployment of installed recipes runs each recipe out of the control process with it."""
 
-    def __init__(self, *, timeout_seconds: float = FRAME_TIMEOUT_SECONDS) -> None:
+    def __init__(
+        self, *, timeout_seconds: float = FRAME_TIMEOUT_SECONDS, sources: RecipeSources | None = None
+    ) -> None:
         self.timeout_seconds = timeout_seconds
+        self.sources = sources
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> Self:
-        """The host of ``config``: ``timeout_seconds``, the seconds that control waits for one frame, or none."""
-        unknown = sorted(set(config) - {"timeout_seconds"})
+        """The host of ``config``: ``timeout_seconds``, the seconds that control waits for one frame, and
+        ``sources``, the store of recipe sources (``reef.control.recipe.sources.recipe_sources``); each is optional."""
+        unknown = sorted(set(config) - {"timeout_seconds", "sources"})
         timeout = config.get("timeout_seconds", FRAME_TIMEOUT_SECONDS)
         if unknown or isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
-            raise PluginConfigError("reef.recipe_host.config takes timeout_seconds, a positive number")
-        return cls(timeout_seconds=float(timeout))
+            raise PluginConfigError(
+                "reef.recipe_host.config takes timeout_seconds, a positive number, and sources, a store of recipe "
+                "sources"
+            )
+        return cls(timeout_seconds=float(timeout), sources=recipe_sources(config.get("sources")))
 
     @staticmethod
     def child_environment() -> dict[str, str]:
@@ -580,9 +631,16 @@ class SampleWorker:
 
     @classmethod
     def started(
-        cls, connection: RecipeConnection, scenario: str, work: SampleWork, *, timeout_seconds: float
+        cls,
+        connection: RecipeConnection,
+        scenario: str,
+        work: SampleWork,
+        *,
+        timeout_seconds: float,
+        source: bytes | None = None,
     ) -> SampleWorker:
-        """The worker at the end of ``connection``, after it built the samples class of ``work`` for ``scenario``."""
+        """The worker at the end of ``connection``, after it built the samples class of ``work`` for ``scenario``,
+        with the classes of the recipe source ``source`` when ``work`` names one."""
         channel = RecipeChannel(connection, timeout_seconds=timeout_seconds)
         try:
             start = {
@@ -591,6 +649,7 @@ class SampleWorker:
                 "samples": work.samples,
                 "config": dict(work.samples_config),
                 "report_type": work.report_type,
+                "source": source_json(source),
             }
             channel.call({"start": {"samples_worker": start}})
         except Exception:
@@ -642,12 +701,16 @@ class HostedSampleWorkers(SampleWorkers):
             work.samples,
             json.dumps(work.samples_config, sort_keys=True),
             str(work.report_type),
+            str(work.source),
         )
         with self.lock:
             kept = self.idle.pop(key, None)
         if kept is None:
+            source = None if work.source is None else self.host.source(work.source)
             connection = self.host.connect(PipelineContext(scenario, trainer=work.trainer))
-            worker = SampleWorker.started(connection, scenario, work, timeout_seconds=self.host.timeout_seconds)
+            worker = SampleWorker.started(
+                connection, scenario, work, timeout_seconds=self.host.timeout_seconds, source=source
+            )
         else:
             worker = kept[0]
         try:
@@ -796,7 +859,9 @@ class ServedSamples:
 
     @classmethod
     def from_start(cls, start: Mapping[str, Any]) -> ServedSamples:
-        """The class that the start frame ``start`` of a ``SampleWorker`` names, built."""
+        """The class that the start frame ``start`` of a ``SampleWorker`` names, built, from its recipe source when it
+        has one."""
+        use_source(start.get("source"))
         name = start["report_type"]
         report_type = None if name is None else import_plugin_class(name, Report, setting="make_samples report_type")
         context = PipelineContext(start["scenario"], report_type, trainer=start["trainer"])
@@ -856,7 +921,8 @@ class RecipeServer:
                 return
 
     def start_recipe(self, start: Mapping[str, Any]) -> None:
-        """Build the recipe that the start frame ``start`` names."""
+        """Build the recipe that the start frame ``start`` names, with the classes of its source when it has one."""
+        use_source(start.get("source"))
         context = context_from_json(start["context"])
         if start.get("records"):
             self.records = RemoteRecords(self.control)

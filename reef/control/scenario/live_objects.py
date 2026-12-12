@@ -23,12 +23,13 @@ from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe, WeightTrainingRe
 from reef.control.recipe.composite import component_recipes
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.control.recipe.host import InProcessHost, RecipeHost
+from reef.control.recipe.host import InProcessHost, ProcessHost, RecipeHost
 from reef.core.errors import ConfigError, ReefError
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding
 from reef.inference.interfaces import InferenceRuntime
+from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.data_service import DataServiceReads
@@ -258,6 +259,64 @@ def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
                     f"{type(one).__name__} trains task jobs, whose recipe.config.job_parameters name the "
                     f"objective, the rollouts of each task and the agent that runs them: {exc}"
                 ) from exc
+
+
+def check_source_recipes(recipe: Recipe, live: LiveObjects, scenario: str) -> None:
+    """Check each recipe of ``recipe`` (``component_recipes``) whose stages come from a recipe source
+    (``PipelineSettings.source``), by starting it once in a recipe process for ``scenario`` and reading what it
+    reports (``RecipeAlgorithm.describe``).
+
+    Control never imports a source's classes, so this is the check that they import, inherit their bases and take
+    their config. The recipe must be a weight recipe, ``live.recipe_host`` a ``ProcessHost`` that keeps the source,
+    a jobs class whose every job is a task job (``RecipeFacts.task_jobs_only``) needs ``task`` in the recipe's
+    ``job_parameter_kinds``, and a source's samples class generates no tasks (``RecipeFacts.generation``): the samples
+    service builds a task generator in its own process. Raise ``RecipeConfigError`` otherwise, with what the recipe
+    raised. Purpose: a mount (``ScenarioRegistry.check_recipe``) runs it, not each load of a stored recipe: a trainer
+    starts the recipe anyway, and a failure there stops the recipe with its error.
+    """
+    for _, one in component_recipes(recipe):
+        stages = one.stages()
+        if stages.source is None:
+            continue
+        source = stages.source
+        if not isinstance(one, WeightTrainingRecipe):
+            raise RecipeConfigError(f"{type(one).__name__} names recipe source {source}; only a weight recipe does")
+        host = live.recipe_host
+        if not isinstance(host, ProcessHost):
+            raise RecipeConfigError(
+                f"the recipe names recipe source {source}, and this deployment runs recipes in the control process: "
+                "a recipe of a source runs in a process of its own (reef.recipe_host)"
+            )
+        if host.sources is None or not host.sources.contains(source):
+            raise RecipeConfigError(
+                f"control keeps no recipe source {source}: PUT /reef/recipe-sources/{source} before the mount"
+            )
+        backend = None if live.training_facts is None else live.training_facts.algorithm_backend
+        context = PipelineContext(
+            scenario,
+            one.report_type,
+            training_mode=one.training_mode,
+            job_parameters=one.parameters_by_kind(backend),
+        )
+        try:
+            started = host.start(stages, context)
+            try:
+                facts = started.describe()
+            finally:
+                started.close()
+        except ReefError as exc:
+            raise RecipeConfigError(f"the recipe of source {source} does not start: {exc}") from exc
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RecipeConfigError(f"the recipe of source {source} does not start: {exc}") from exc
+        if facts.task_jobs_only and "task" not in one.job_parameter_kinds:
+            raise RecipeConfigError(
+                "every job of the recipe's jobs class is a task job, so job_parameter_kinds must name task"
+            )
+        if facts.generation is not None:
+            raise RecipeConfigError(
+                f"the samples class {facts.samples_class} of recipe source {source} generates tasks; a recipe source "
+                "has no task generator"
+            )
 
 
 def check_harness_objects(recipe: Recipe, live: LiveObjects) -> None:
@@ -528,6 +587,7 @@ __all__ = [
     "check_recipe_components",
     "check_recipe_objects",
     "check_root_start",
+    "check_source_recipes",
     "close_runtimes",
     "component_facts",
     "default_start",

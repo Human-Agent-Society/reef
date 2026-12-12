@@ -258,6 +258,67 @@ stay. Reef adds a ``restore`` row and makes no artifact.
    409
        A training commit waits.
 
+Keep a recipe source
+--------------------
+
+.. container:: endpoint
+
+   ``PUT /reef/recipe-sources/{sha256}``
+
+   **Served by:** `control <services.rst#control>`__
+
+Keeps a recipe source, the ``tar.gz`` of a package whose classes a recipe's ``pipeline.source`` names
+(`Classes from uploaded code <../user-guide/recipes/recipe-file.rst#classes-from-uploaded-code>`__). ``{sha256}`` is
+the SHA-256 of its bytes, as 64 lowercase hex digits. A source never changes, so a second ``PUT`` of the same bytes
+does nothing.
+
+**Request:** the bytes of the source as the body, at most 5 MiB. Only the service token.
+
+**Response:** 200 with ``{sha256, size}``.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       ``{sha256}`` is not 64 lowercase hex digits.
+   403
+       Another token.
+   413
+       A body over 5 MiB.
+   422
+       Bytes whose SHA-256 is not ``{sha256}``.
+   501
+       The deployment keeps no recipe sources: its recipe host has no ``sources``.
+
+Read whether control keeps a recipe source
+------------------------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/recipe-sources/{sha256}``
+
+   **Served by:** `control <services.rst#control>`__
+
+Says whether control keeps the recipe source ``{sha256}``.
+
+**Request:** no body. Only the service token.
+
+**Response:** 200 with ``{sha256}``.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       ``{sha256}`` is not 64 lowercase hex digits.
+   403
+       Another token.
+   404
+       Control does not keep the source.
+   501
+       The deployment keeps no recipe sources.
+
 Redeploy serving
 ----------------
 
