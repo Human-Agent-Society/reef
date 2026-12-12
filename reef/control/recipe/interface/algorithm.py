@@ -81,9 +81,12 @@ class RecipeFacts:
     ``builds_job_data_in_batches`` says whether the recipe builds a job's data in several answers.
     ``model_call_concurrency`` is the non-negative number of sample sets whose samples the samples service makes at
     once. ``samples_class`` is the non-empty ``package.module:ClassName`` of the samples class, which the samples
-    service builds to make samples, and which names the staleness rule when the stages name none.
+    service builds to make samples, and which names the staleness rule when the stages name none; ``jobs_class`` is
+    that of the jobs class.
     ``generation`` is the settings of the recipe's generation runner (``GenerationSettings``), or None for a recipe
-    that generates no tasks (``GenerateTasks``). Purpose: ``RecipeAlgorithm.describe`` gives it, so that control reads no object of the recipe (RFC #1861
+    that generates no tasks (``GenerateTasks``). ``task_jobs_only`` says whether every job of the recipe is a task job
+    (``Jobs.task_jobs_only``); control reads it of a jobs class that it does not import, one of a recipe source.
+    Purpose: ``RecipeAlgorithm.describe`` gives it, so that control reads no object of the recipe (RFC #1861
     step 2).
     """
 
@@ -99,13 +102,21 @@ class RecipeFacts:
     model_call_concurrency: int
     samples_class: str
     generation: GenerationSettings | None
+    jobs_class: str
+    task_jobs_only: bool
 
     def __post_init__(self) -> None:
         if not self.training_modes or not self.training_modes <= set(TRAINING_MODES):
             raise ValueError(f"training_modes is a non-empty subset of {TRAINING_MODES}")
         if not self.request_types or not all(isinstance(kind, RequestType) for kind in self.request_types):
             raise ValueError("request_types is a non-empty set of RequestType")
-        for name in ("accepts_trajectories", "accepts_imported_tasks", "reads_requests", "builds_job_data_in_batches"):
+        for name in (
+            "accepts_trajectories",
+            "accepts_imported_tasks",
+            "reads_requests",
+            "builds_job_data_in_batches",
+            "task_jobs_only",
+        ):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} is a bool")
         for name in ("buffer_size", "job_samples", "max_job_samples"):
@@ -115,8 +126,9 @@ class RecipeFacts:
         concurrency = self.model_call_concurrency
         if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 0:
             raise ValueError("model_call_concurrency is a non-negative integer")
-        if not isinstance(self.samples_class, str) or ":" not in self.samples_class:
-            raise ValueError("samples_class is a package.module:ClassName")
+        for name in ("samples_class", "jobs_class"):
+            if not isinstance(getattr(self, name), str) or ":" not in getattr(self, name):
+                raise ValueError(f"{name} is a package.module:ClassName")
         if self.generation is not None and not isinstance(self.generation, GenerationSettings):
             raise ValueError("generation is GenerationSettings or None")
 
@@ -135,6 +147,8 @@ class RecipeFacts:
             "model_call_concurrency": self.model_call_concurrency,
             "samples_class": self.samples_class,
             "generation": None if self.generation is None else self.generation.to_json(),
+            "jobs_class": self.jobs_class,
+            "task_jobs_only": self.task_jobs_only,
         }
 
     @classmethod
@@ -153,6 +167,8 @@ class RecipeFacts:
             model_call_concurrency=value["model_call_concurrency"],
             samples_class=value["samples_class"],
             generation=None if value["generation"] is None else GenerationSettings.from_json(value["generation"]),
+            jobs_class=value["jobs_class"],
+            task_jobs_only=value["task_jobs_only"],
         )
 
 

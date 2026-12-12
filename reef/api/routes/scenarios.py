@@ -11,6 +11,8 @@ from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
+from reef.control.recipe.host import ProcessHost
+from reef.control.recipe.sources import MAX_SOURCE_BYTES, RecipeSourceError, RecipeSources, check_source_digest
 from reef.control.scenario.factory import ModelStart
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.records_types import RequestType
@@ -309,6 +311,39 @@ def register_scenario_writes(
             {"scenario": scenario, "component": start.component, "artifact_id": start.artifact_id}
         )
 
+    def kept_sources(digest: str) -> tuple[str, RecipeSources]:
+        try:
+            check_source_digest(digest)
+        except RecipeSourceError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        host = request_handling.dispatcher.live.recipe_host
+        if not isinstance(host, ProcessHost) or host.sources is None:
+            raise web.HTTPNotImplemented(
+                text="this deployment keeps no recipe sources: its recipe host (reef.recipe_host) sets sources"
+            )
+        return digest, host.sources
+
+    async def put_recipe_source(request: web.Request) -> web.Response:
+        if not holds_service_token(request):
+            raise web.HTTPForbidden(text="only the service token puts a recipe source: it is code that a recipe runs")
+        digest, sources = kept_sources(request.match_info["sha256"])
+        data = await request.clone(client_max_size=MAX_SOURCE_BYTES).read()
+        try:
+            await asyncio.to_thread(sources.put, digest, data)
+        except RecipeSourceError as exc:
+            raise web.HTTPUnprocessableEntity(text=str(exc)) from exc
+        return web.json_response({"sha256": digest, "size": len(data)})
+
+    async def read_recipe_source(request: web.Request) -> web.Response:
+        if not holds_service_token(request):
+            raise web.HTTPForbidden(text="only the service token reads the recipe sources")
+        digest, sources = kept_sources(request.match_info["sha256"])
+        if not await asyncio.to_thread(sources.contains, digest):
+            raise web.HTTPNotFound(text=f"no recipe source {digest}")
+        return web.json_response({"sha256": digest})
+
+    app.router.add_put("/reef/recipe-sources/{sha256}", put_recipe_source)
+    app.router.add_get("/reef/recipe-sources/{sha256}", read_recipe_source)
     app.router.add_post("/reef/scenarios", create_scenario)
     app.router.add_post("/reef/scenarios/{scenario}/update", update_scenario)
     app.router.add_delete("/reef/scenarios/{scenario}", delete_scenario)

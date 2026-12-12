@@ -57,9 +57,10 @@ from reef.control.recipe.interface import (
     WithdrawSamples,
     WriteTaskDocuments,
 )
-from reef.control.recipe.stages import PipelineSettings
+from reef.control.recipe.stages import NamedStage, PipelineSettings
 from reef.core.activation import ActivationRule
 from reef.core.job_data import SAMPLE_KINDS, JobData, Sample, TaskSample, TrajectorySample, WrittenSamples
+from reef.core.plugins import PluginConfigError
 from reef.core.training_request import TrainingRequest
 from reef.core.values import JsonValue
 from reef.execution.jobs import Failed
@@ -155,14 +156,20 @@ class ClassicRecipe(RecipeAlgorithm):
         cls, stages: PipelineSettings, context: PipelineContext, rule: ActivationRule | None = None
     ) -> ClassicRecipe:
         """The classic recipe of ``stages``: each class from its config, built for ``context``, the jobs class with
-        the samples class, and the stages' staleness bound."""
+        the samples class, and the stages' staleness bound. A jobs class whose every job is a task job
+        (``Jobs.task_jobs_only``) judges no sample stale: a task rolls out with the weights that train it. Control
+        applies that rule when it loads a recipe (``WeightTrainingRecipe.max_artifact_lag``), except to a jobs class
+        of a recipe source, which it does not import; so the recipe applies it here too."""
+        if isinstance(stages.samples, NamedStage) or isinstance(stages.jobs, NamedStage):
+            raise PluginConfigError("a stage of a recipe source builds only in a recipe process, from the source")
         samples = Samples.referenced_class(stages.samples).from_config(
             stages.samples.config, context=context, environ=stages.environ
         )
         jobs = Jobs.referenced_class(stages.jobs).from_config(
             stages.jobs.config, context=context, samples=samples, environ=stages.environ
         )
-        return cls(samples, jobs, context, rule, max_artifact_lag=stages.max_artifact_lag)
+        lag = None if jobs.task_jobs_only else stages.max_artifact_lag
+        return cls(samples, jobs, context, rule, max_artifact_lag=lag)
 
     def describe(self) -> RecipeFacts:
         """The facts of the jobs class and the samples class."""
@@ -182,6 +189,8 @@ class ClassicRecipe(RecipeAlgorithm):
             generation=(
                 self.samples.generation_settings() if isinstance(self.samples, GeneratedTaskSamples) else None
             ),
+            jobs_class=f"{type(jobs).__module__}:{type(jobs).__qualname__}",
+            task_jobs_only=jobs.task_jobs_only,
         )
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:

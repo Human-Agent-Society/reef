@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -15,6 +16,7 @@ import yaml
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import evolution_config
 from tests.support.recipe_files import SFT_MOUNT, WEIGHT_TRAINING_RECIPE
+from tests.support.recipe_sources import tar_gz
 
 from reef.api.app import get_dispatcher
 from reef.api.assembly import server as assembly
@@ -23,6 +25,7 @@ from reef.artifact import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.control.recipe import WeightTrainingRecipe
+from reef.control.recipe.sources import source_digest
 from reef.core.values import deep_merge
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.train.jobs.sft import SFTJobData
@@ -454,3 +457,88 @@ def test_a_stored_mode_that_the_recipe_does_not_implement_is_replaced_by_the_rec
         assert dispatcher.stored_settings("math").training_mode == "manual"
     finally:
         dispatcher.close()
+
+
+#: The package of an uploaded recipe source: SFT stages of its own. The test process never imports it.
+UPLOADED = "uploaded_sft_recipe_pkg"
+UPLOADED_STAGES = b'''
+from reef.samples.sft import SFTSamples
+from reef.train.jobs.sft import SFTJobData
+
+
+class UploadedSamples(SFTSamples):
+    """SFT samples of an uploaded recipe."""
+
+
+class UploadedJobs(SFTJobData):
+    """SFT jobs of an uploaded recipe."""
+
+
+class UploadedTaskJobs(SFTJobData):
+    """SFT jobs of an uploaded recipe that says each of its jobs is a task job."""
+
+    task_jobs_only = True
+'''
+
+
+def uploaded_recipe(digest: str, jobs: str = "UploadedJobs") -> dict[str, Any]:
+    """SFT with its samples and jobs classes from the recipe source ``digest``."""
+    return deep_merge(
+        SFT_MOUNT,
+        {
+            "jobs": {"job_samples": 1},
+            "pipeline": {
+                "source": {"sha256": digest},
+                "samples": {"module": f"{UPLOADED}.stages:UploadedSamples"},
+                "jobs": {"module": f"{UPLOADED}.stages:{jobs}"},
+            },
+        },
+    )
+
+
+@pytest.mark.unit
+def test_a_scenario_mounts_a_recipe_of_a_source_that_control_keeps_and_never_imports(tmp_path: Path) -> None:
+    source = tar_gz({f"{UPLOADED}/__init__.py": b"", f"{UPLOADED}/stages.py": UPLOADED_STAGES})
+    digest = source_digest(source)
+    host = {"module": "subprocess", "config": {"sources": {"module": "directory", "config": {"path": str(tmp_path)}}}}
+    app = assembly.build_app(replace(deployment(tmp_path), recipe_host=host), environ={})
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            refused = await client.post(
+                "/reef/scenarios", headers=AUTH, json={"name": "a", "recipe": uploaded_recipe(digest)}
+            )
+            assert refused.status == 400 and "keeps no recipe source" in await refused.text()
+            assert (await client.get(f"/reef/recipe-sources/{digest}", headers=AUTH)).status == 404
+            wrong = await client.put(f"/reef/recipe-sources/{source_digest(b'x')}", headers=AUTH, data=source)
+            assert wrong.status == 422
+            assert (await client.put("/reef/recipe-sources/not-a-digest", headers=AUTH, data=source)).status == 400
+            put = await client.put(f"/reef/recipe-sources/{digest}", headers=AUTH, data=source)
+            assert put.status == 200, await put.text()
+            assert (await client.get(f"/reef/recipe-sources/{digest}", headers=AUTH)).status == 200
+
+            created = await client.post(
+                "/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": uploaded_recipe(digest)}
+            )
+            assert created.status == 201, await created.text()
+            settings = await settings_of(client, "math")
+            assert settings["recipe"]["pipeline"]["source"] == {"sha256": digest}
+            # Control reads the recipe's facts, not its classes, which run in the recipe's process.
+            contract = await client.get("/reef/scenarios/math/contract", headers=AUTH)
+            assert contract.status == 200, await contract.text()
+            assert (await contract.json())["jobs"] == "UploadedJobs"
+
+            # The recipe process reports that every job is a task job: the recipe must keep task parameters.
+            tasks = await client.post(
+                "/reef/scenarios",
+                headers=AUTH,
+                json={"name": "tasks", "recipe": uploaded_recipe(digest, "UploadedTaskJobs")},
+            )
+            assert tasks.status == 400 and "job_parameter_kinds must name task" in await tasks.text()
+            missing = await client.post(
+                "/reef/scenarios", headers=AUTH, json={"name": "b", "recipe": uploaded_recipe(digest, "Missing")}
+            )
+            assert missing.status == 400 and "does not start" in await missing.text()
+
+    asyncio.run(run())
+    assert UPLOADED not in sys.modules
