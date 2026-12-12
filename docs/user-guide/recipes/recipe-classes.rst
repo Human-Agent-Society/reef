@@ -587,12 +587,12 @@ round with the highest score.
      - The ``harness`` of each evaluation request.
      - required
    * - ``process``
-     - The keys of each request to the trajectory processor. The round adds ``evaluation_id`` and ``set``, the name
-       of the set that the run writes. The processor's result names ``set`` and ``kept``, the number of
-       trajectories that it kept.
+     - The keys of each request to the trajectory processor. The round adds ``evaluation_id`` and ``name``, a name
+       for the set that the run writes. The processor's result holds ``set``, the name by which a training request
+       names that set, and ``kept``, the number of trajectories that it kept.
      - ``{}``
    * - ``set_prefix``
-     - Each round's set is ``<set_prefix>-round-<number>``.
+     - The name that a round gives its set is ``<set_prefix> round <number>``.
      - ``rounds``
    * - ``data_policy``
      - ``all_rounds`` trains each round from the start artifact on the sets of every round. ``this_round`` trains

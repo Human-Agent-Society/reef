@@ -15,8 +15,10 @@ the best one, so a client reads the history in the recipe's status.
 The procedure asks the trajectory processor with a request of its own shape, and reads two keys of the result:
 
 - The request is the config ``process`` with two more keys: ``evaluation_id``, the evaluation whose rollouts the run
-  reads, and ``set``, the name of the trajectory set that the run writes.
-- The result names that set as ``set`` and the number of trajectories that it kept as ``kept``.
+  reads, and ``name``, a name for the trajectory set that the run writes, ``<set_prefix> round <number>``.
+- The result holds ``set``, the name by which a training request names the set that the run wrote (``sets``), and
+  ``kept``, the number of trajectories that the run kept. The processor chooses ``set``: a deployment can keep its
+  sets by an ID of its own.
 """
 
 from __future__ import annotations
@@ -75,8 +77,8 @@ class RoundsSettings:
     - ``rollout`` and ``score``: the ``EvaluatedTasks`` of the rollouts and of the scoring. They share no task name:
       a round scores on tasks that it makes no rollouts on.
     - ``harness``: the ``harness`` of each evaluation request, a JSON object.
-    - ``process``: the keys of each request to the trajectory processor, beside ``evaluation_id`` and ``set``.
-    - ``set_prefix``: the non-empty prefix of each round's set name, ``<set_prefix>-round-<number>``.
+    - ``process``: the keys of each request to the trajectory processor, beside ``evaluation_id`` and ``name``.
+    - ``set_prefix``: the non-empty prefix of the name of each round's set, ``<set_prefix> round <number>``.
     - ``data_policy``: ``all_rounds`` trains each round from the start artifact on the sets of every round;
       ``this_round`` trains from the round's artifact on the round's set.
     - ``rollout_with``: the artifact of a round's rollouts: the ``best`` one so far, or the ``newest``.
@@ -130,8 +132,8 @@ class RoundsSettings:
         harness, process, parameters = config.get("harness"), config.get("process", {}), config.get("parameters")
         if not isinstance(harness, Mapping) or not harness:
             raise PluginConfigError("harness is the harness of each evaluation request, a non-empty object")
-        if not isinstance(process, Mapping) or {"evaluation_id", "set"} & set(process):
-            raise PluginConfigError("process is an object without evaluation_id and set, which each round sets")
+        if not isinstance(process, Mapping) or {"evaluation_id", "name"} & set(process):
+            raise PluginConfigError("process is an object without evaluation_id and name, which each round sets")
         if parameters is not None and not isinstance(parameters, Mapping):
             raise PluginConfigError("parameters is the parameters of each training request, an object")
         prefix = config.get("set_prefix", "rounds")
@@ -259,15 +261,15 @@ class Rounds(Procedure):
                 "evaluation_id": result["evaluation_id"],
                 "mean_score": scored_mean(result, settings.rollout, every_rollout=False),
             }
-            current["set"] = f"{settings.set_prefix}-round-{current['number']}"
-            request = {**settings.process, "evaluation_id": result["evaluation_id"], "set": current["set"]}
+            name = f"{settings.set_prefix} round {current['number']}"
+            request = {**settings.process, "evaluation_id": result["evaluation_id"], "name": name}
             return Step("process", request), stored(rounds, "process", best)
 
         if phase == "process":
-            kept = result.get("kept")
-            if isinstance(kept, bool) or not isinstance(kept, int) or result.get("set") != current["set"]:
-                raise StepRejectedError("the trajectory processor's result names no set and kept count of the round")
-            current["kept"] = kept
+            kept, written = result.get("kept"), result.get("set")
+            if isinstance(kept, bool) or not isinstance(kept, int) or not isinstance(written, str) or not written:
+                raise StepRejectedError("the trajectory processor's result names no set and no kept count")
+            current["set"], current["kept"] = written, kept
             ended = stored(rounds, "process", best)
             if kept < settings.min_samples:
                 reason = f"round {current['number']} kept {kept} trajectories, fewer than {settings.min_samples}"
