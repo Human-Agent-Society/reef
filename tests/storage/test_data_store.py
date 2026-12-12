@@ -1166,6 +1166,23 @@ def test_the_store_lists_the_scenarios_with_record_items(store):
     assert store.scenarios_with_records("globex") == ()
 
 
+def test_the_record_watermarks_are_the_last_record_sequence_of_each_scenario(store):
+    assert store.record_watermarks("acme") == {}
+    first, second = store.create("acme", calls(1, 2))
+    store.create("acme", [NewItem("t", ATIF, {"kind": "trajectory", "scenarios": {"coding": "train"}})])
+    assert store.record_watermarks("acme") == {"coding": second.sequence}
+    # A new use of an older item moves no watermark past the item: ``query`` pages by item sequence.
+    store.update("acme", ["coding/call-1"], {"scenarios": {"reader": "train"}})
+    watermarks = store.record_watermarks("acme")
+    assert watermarks == {"coding": second.sequence, "reader": first.sequence}
+    assert watermarks == {
+        scenario: store.last_sequence("acme", kind="record", scenario=scenario)
+        for scenario in store.scenarios_with_records("acme")
+    }
+    assert store.query("acme", kind="record", scenario="reader", after=watermarks["reader"]) == ()
+    assert store.record_watermarks("globex") == {}
+
+
 def test_one_call_takes_more_items_than_one_statement_has_variables(tmp_path):
     """SQLite bounds the variables of one statement (32766 by default): an inserted row takes one for each column,
     and a list of IDs one for each ID. The store sends the rows and the IDs of one call in bounded lists."""

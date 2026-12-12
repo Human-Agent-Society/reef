@@ -90,6 +90,20 @@ class ItemUses:
         with self.database.transaction(read_only=True) as connection:
             return tuple(connection.execute(statement).scalars())
 
+    def record_watermarks(self, owner: str) -> dict[str, int]:
+        check_owner(owner)
+        items, uses = self.database.items_table, self.database.uses_table
+        # The item sequence, not the use sequence: it is the cursor of ``query`` with a scenario.
+        statement = (
+            select(uses.c.scenario, func.max(uses.c.item_sequence))
+            .join(items, items.c.sequence == uses.c.item_sequence)
+            .where(uses.c.owner == owner, items.c.owner == owner, items.c.kind == "record")
+            .group_by(uses.c.scenario)
+            .order_by(uses.c.scenario)
+        )
+        with self.database.transaction(read_only=True) as connection:
+            return {scenario: int(sequence) for scenario, sequence in connection.execute(statement)}
+
     def last_use_sequence(self, owner: str, scenario: str) -> int:
         check_owner(owner)
         uses = self.database.uses_table
