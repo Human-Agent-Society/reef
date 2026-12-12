@@ -31,6 +31,7 @@ def test_a_pipeline_runs_the_procedure_that_its_recipe_names() -> None:
     pipeline.use_recipe_calls(calls)
 
     pipeline.produce()
+    assert pipeline.background_jobs_running(), "control comes back for the end of the step without a new record"
     evaluation = calls.submitted.get_nowait()
     assert evaluation == RecipeCall("s", "", StartEvaluation("step-0-0", EVALUATE["request"]))
     calls.deliver(evaluation, CallFinished("step-0-0", result={"evaluation_id": "e1", "mean_score": 1.0}))
@@ -45,6 +46,7 @@ def test_a_pipeline_runs_the_procedure_that_its_recipe_names() -> None:
     assert pipeline.queries.state("procedure") == status, "the procedure's state is the recipe's stored state"
     pipeline.give_command("stop", {})
     assert pipeline.queries.state("procedure")["status"] == "stopped"
+    assert not pipeline.background_jobs_running()
     assert calls.submitted.empty()
 
 

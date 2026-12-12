@@ -222,6 +222,9 @@ class StepRunner(RecipeAlgorithm):
     - ``retry`` runs the step of a paused procedure again, as a new attempt. ``stop`` ends a procedure that runs or
       is paused. Each is refused with ``ValueError`` in any other status.
 
+    ``progress`` reports background work while the procedure runs or has not started, so control gives the recipe
+    the time, and with it the end of each call, without a new record.
+
     Each change stores the ``RunState`` (``PutState``) before the decision that it leads to. ``status`` adds the
     stored state to the status of ``inner``, under ``procedure``. ``describe`` adds the two commands to the facts of
     ``inner``.
@@ -352,7 +355,12 @@ class StepRunner(RecipeAlgorithm):
         return self.inner.trains_upload(sample_id, sample)
 
     def progress(self) -> RecipeProgress:
-        return self.inner.progress()
+        """The progress of ``inner``, with background work while the procedure runs or has not started: the end of
+        the current step's call, and the first step, come without a new record, so control keeps giving the recipe
+        the time."""
+        progress = self.inner.progress()
+        waits = self.run is None or self.run.status == "running"
+        return replace(progress, background_work=progress.background_work or waits)
 
     def close(self) -> None:
         self.inner.close()
