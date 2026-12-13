@@ -524,7 +524,11 @@ def set_listing(
     begins with the same item as the last set of the page.
     """
     store = data.require_store()
-    found = store.sets(owner, kind, scenario=scenario, before=before, before_name=before_name, limit=limit)
+    if before_name is None:
+        # A store that overrides ``sets`` without ``before_name`` still serves each listing that does not use it.
+        found = store.sets(owner, kind, scenario=scenario, before=before, limit=limit)
+    else:
+        found = store.sets(owner, kind, scenario=scenario, before=before, before_name=before_name, limit=limit)
     names = [group.value for group in found if group.value is not None]
     stored = {each.name: each for each in store.stored_sets(owner, kind, names=names)} if names else {}
     no_object: dict[str, Any] = {"source_key": None, "attributes": None, "created_at": None}

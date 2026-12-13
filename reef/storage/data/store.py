@@ -725,7 +725,8 @@ class DataStore(Plugin, JobDataReader, ABC):
       ``first_sequence < before``. With ``before_name`` too, it also returns the sets with ``first_sequence ==
       before`` whose name follows ``before_name``. A caller that gives the ``first_sequence`` and the name of the last
       set of each page as ``before`` and ``before_name`` gets each set once. With ``scenario``, a set has only the
-      items that the scenario uses, and a set without one is left out.
+      items that the scenario uses, and a set without one is left out. The set listing route gives ``before_name``
+      only when its client sends it, so an override of ``sets`` without it serves each other listing.
     * ``create_set(owner, kind, name, source_key, attributes)`` makes the stored set (``StoredSet``, RFC #2047)
       and returns it with True. ``name`` None gives the set a new UUID as its name. When the owner has a set of
       ``kind`` with ``source_key`` already, or with ``name``, the store writes nothing and returns that set with
