@@ -411,8 +411,10 @@ def test_a_rollout_that_its_worker_lost_is_not_parked(tmp_path):
         # Modal's own error, which comes from after the sandbox's creation, such as from a command of the agent: an
         # ordinary failed attempt, retried as any other.
         ("ResourceExhaustedError", "queued", "ReefError: the rollout reached no model: {reason}", 0),
+        # A sandbox that did not start in time: also an ordinary failed attempt, with the cause of a failed start.
+        ("EnvironmentStartTimeoutError", "queued", "ReefError: the rollout reached no model: {reason}", 0),
     ],
-    ids=["capacity", "compose-capacity", "invalid-request", "other-provider-error"],
+    ids=["capacity", "compose-capacity", "invalid-request", "other-provider-error", "start-timeout"],
 )
 def test_the_error_that_ended_a_trial_decides_whether_its_rollout_waits_fails_or_retries(
     tmp_path, exception_type, state, error, given_back
@@ -431,6 +433,32 @@ def test_the_error_that_ended_a_trial_decides_whether_its_rollout_waits_fails_or
     # The trial observer learns whether the attempt was given back for want of capacity, so its logs can show it.
     [(trial, _)] = observer.trials
     assert trial.deferred == bool(given_back)
+    # A request that the service refused and a start that timed out have a cause. A wait for capacity is no failure,
+    # and an error that the list does not name leaves the cause to the reader.
+    causes = {"SandboxRequestError": "sandbox_start_failed", "EnvironmentStartTimeoutError": "sandbox_start_failed"}
+    expected = {"1": causes[exception_type]} if exception_type in causes else None
+    assert item.metadata.get(FAILURE_CAUSES_METADATA) == expected
+
+
+@pytest.mark.unit
+def test_an_attempt_that_lost_its_claim_does_not_change_the_failure_causes(tmp_path):
+    queue = memory_coordination().work_queue
+    value = rollout()
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
+    first = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="first")
+    second = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="second")
+    assert queue.take(EVALUATIONS_QUEUE, "first", [EVALUATION_ROLLOUT_KIND]) is not None
+    first.write_failure_cause(value, 1, "provider_unavailable")
+    queue.fail(EVALUATIONS_QUEUE, value.item_id(), "first", "the service failed", retryable=True)
+    retried = queue.take(EVALUATIONS_QUEUE, "second", [EVALUATION_ROLLOUT_KIND])
+    assert retried is not None and retried.attempt_count == 2
+    second.write_failure_cause(value, 2, "sandbox_lost")
+    expected = {"1": "provider_unavailable", "2": "sandbox_lost"}
+    assert queue.read(EVALUATIONS_QUEUE, value.item_id()).metadata[FAILURE_CAUSES_METADATA] == expected
+    # The first attempt resumes late. It holds no claim, so its write changes nothing.
+    first.write_failure_cause(value, 1, "provider_credit")
+    first.write_failure_cause(value, 2, "provider_credit")
+    assert queue.read(EVALUATIONS_QUEUE, value.item_id()).metadata[FAILURE_CAUSES_METADATA] == expected
 
 
 class AnsweringEndpoints(OpenEndpoints):

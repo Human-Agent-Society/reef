@@ -49,7 +49,7 @@ from typing import TypeVar
 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ReefError
-from reef.core.evaluation import OTHER_FAILURE_CAUSE, RolloutRequest
+from reef.core.evaluation import OTHER_FAILURE_CAUSE, TRIAL_EXCEPTION_CAUSES, RolloutRequest
 from reef.core.messages import EmptyMessage
 from reef.core.served_models import ServedArtifact
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls, verifier_output, verifier_rewards
@@ -740,6 +740,8 @@ class EvaluationRolloutWorker(QueueWorker):
                     # A verifier can write a reward with no call, so that reward says nothing of the candidate's model. A
                     # trial whose sandbox did not start makes no call either, so the attempt fails with the reason, and
                     # the rollout is retried as any other failed attempt.
+                    if exception_type in TRIAL_EXCEPTION_CAUSES:
+                        self.write_failure_cause(rollout, attempt, TRIAL_EXCEPTION_CAUSES[exception_type])
                     raise ReefError(f"the rollout reached no model: {result.error or 'the agent made no model call'}")
                 score = runner.rollout_score(result)
                 if score.is_failed:
@@ -767,8 +769,9 @@ class EvaluationRolloutWorker(QueueWorker):
 
     def write_failure_cause(self, rollout: EvaluationRollout, attempt: int, cause: str) -> None:
         """Write that attempt ``attempt`` of ``rollout`` ends with no score for ``cause``, a name of
-        ``ROLLOUT_FAILURE_CAUSES`` (``FAILURE_CAUSES_METADATA``), before the attempt fails. It writes with no lease,
-        as ``write_agent_calls`` does. A failed write is logged; a reader then takes ``OTHER_FAILURE_CAUSE``."""
+        ``ROLLOUT_FAILURE_CAUSES`` (``FAILURE_CAUSES_METADATA``), before the attempt fails. The write needs the
+        claim of this attempt, so an attempt that lost its claim cannot replace the causes of a later attempt. A
+        refused or failed write is logged; a reader then takes ``OTHER_FAILURE_CAUSE``."""
         try:
             found = self.queue.read_items(EVALUATIONS_QUEUE, [rollout.item_id()], payload=False)
             if not found:
@@ -777,7 +780,11 @@ class EvaluationRolloutWorker(QueueWorker):
             stored = item.metadata.get(FAILURE_CAUSES_METADATA)
             causes = dict(stored) if isinstance(stored, Mapping) else {}
             causes[str(attempt)] = cause
-            self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, FAILURE_CAUSES_METADATA, causes)
+            self.queue.write_metadata(
+                EVALUATIONS_QUEUE, item.id, FAILURE_CAUSES_METADATA, causes, lease=(self.worker_id, attempt)
+            )
+        except WorkLeaseLostError:
+            logger.info("attempt %d of rollout %s lost its claim; its failure cause is not kept", attempt, item.id)
         except Exception:
             logger.exception(
                 "could not write the failure cause of attempt %d of rollout %s", attempt, rollout.item_id()

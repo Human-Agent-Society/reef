@@ -27,6 +27,7 @@ from reef.core.errors import CommitPendingError, InternalError, ReefError, Scena
 from reef.core.evaluation import (
     OTHER_FAILURE_CAUSE,
     ROLLOUT_FAILURE_CAUSES,
+    TRIAL_EXCEPTION_CAUSES,
     ArtifactEvaluationRequest,
     PolicyEvaluation,
     RolloutScore,
@@ -75,14 +76,6 @@ FAILURE_STOP_PREFIX = "too many rollouts failed:"
 FAILURE_CHECK_ROLLOUTS = 10
 #: The ``trial_exception`` of a rollout whose agent ran out of the task's time (``RolloutResult``).
 AGENT_TIMEOUT_EXCEPTION = "AgentTimeoutError"
-#: The failure cause of a rollout that finished with no score, by the ``trial_exception`` of its result: the class
-#: name of the Harbor error that ended the trial. Each other name has ``OTHER_FAILURE_CAUSE``.
-TRIAL_EXCEPTION_CAUSES = {
-    "VerifierTimeoutError": "verifier_failed",
-    "RewardFileNotFoundError": "verifier_failed",
-    "SandboxBuildFailedError": "sandbox_start_failed",
-    "EnvironmentStartTimeoutError": "sandbox_start_failed",
-}
 #: The last seconds whose ended rollouts give the rate of an evaluation's time left.
 ETA_WINDOW_SECONDS = 1200.0
 #: How many of a scenario's newest evaluations ``fail_stopped`` reads.

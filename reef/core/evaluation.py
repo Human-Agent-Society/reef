@@ -42,6 +42,14 @@ ROLLOUT_FAILURE_CAUSES = (
     "worker_lost",
     OTHER_FAILURE_CAUSE,
 )
+#: The failure cause of a trial that ended with no score, by the class name of the Harbor error that ended it. Each
+#: other name has ``OTHER_FAILURE_CAUSE``. The evaluation worker and the reader of a rollout's result both use it.
+TRIAL_EXCEPTION_CAUSES = {
+    "VerifierTimeoutError": "verifier_failed",
+    "RewardFileNotFoundError": "verifier_failed",
+    "SandboxBuildFailedError": "sandbox_start_failed",
+    "EnvironmentStartTimeoutError": "sandbox_start_failed",
+}
 
 
 @dataclass(frozen=True)
