@@ -306,11 +306,14 @@ def register_scenario_writes(
 
     async def read_recipe_run(request: web.Request) -> web.Response:
         # A trainer can keep its state in memory, so only control answers this read.
+        if len(request.query.getall("request_id", [])) > 1:
+            raise ValueError("request_id must appear only once")
         summary = await asyncio.to_thread(
             request_handling.dispatcher.read_recipe_run,
             request.match_info["scenario"],
-            request.match_info["run_id"],
+            request.match_info.get("run_id"),
             request.query.get("component"),
+            request_id=request.query.get("request_id"),
         )
         headers = {"Cache-Control": "no-store"}
         if summary is None:
@@ -384,6 +387,7 @@ def register_scenario_writes(
     app.router.add_post("/reef/scenarios/{scenario}/train-from", train_from_artifact)
     app.router.add_post("/reef/scenarios/{scenario}/redeploy", redeploy_scenario)
     app.router.add_post("/reef/scenarios/{scenario}/recipe/commands", give_recipe_command)
+    app.router.add_get("/reef/scenarios/{scenario}/recipe/runs", read_recipe_run)
     app.router.add_get("/reef/scenarios/{scenario}/recipe/runs/{run_id}", read_recipe_run)
     app.router.add_post("/reef/scenarios/{scenario}/jobs/{job_id}/cancel", cancel_job)
     app.router.add_post("/reef/scenarios/{scenario}/requests/{request_id}/cancel", cancel_request)

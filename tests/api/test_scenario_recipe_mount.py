@@ -4,6 +4,8 @@ every service runs it after a reload. A scenario without a mount runs the record
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import sys
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -243,6 +245,47 @@ def test_named_and_direct_mounts_keep_their_public_form_and_accept_the_same_comm
                 response = await client.post(route, headers=AUTH, json=finish)
                 assert response.status == 200, await response.text()
                 assert (await response.json())["status"]["procedure"]["procedure"]["runs"][0]["status"] == "finished"
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_a_guarded_start_checks_the_mounted_recipe_before_it_uses_the_request_id(tmp_path: Path) -> None:
+    app = assembly.build_app(deployment(tmp_path), environ={})
+    recipe = {
+        **MOUNTED,
+        "recipes": {"研究": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}},
+    }
+    # The same named call and policy, but a change to the trainer that Python dict equality would miss.
+    original = deep_merge(recipe, {"config": {"job_parameters": {"marker": True}}})
+    changed = deep_merge(recipe, {"config": {"job_parameters": {"marker": 1}}})
+
+    def digest(mount: dict[str, Any]) -> str:
+        return hashlib.sha256(json.dumps(mount, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": original})
+            assert created.status == 201, await created.text()
+            updated = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": changed})
+            assert updated.status == 200, await updated.text()
+            route = "/reef/scenarios/math/recipe/commands"
+            arguments = {"request_id": "trial", "name": "研究"}
+            for stale in (digest(original), None, "invalid"):
+                start = {"command": "run", "arguments": {**arguments, "expected_recipe_sha256": stale}}
+                refused = await client.post(route, headers=AUTH, json=start)
+                assert refused.status == 400 and "expected_recipe_sha256" in await refused.text()
+            start = {
+                "command": "run",
+                "arguments": {**arguments, "inputs": {"attempt": 2}, "expected_recipe_sha256": digest(changed)},
+            }
+            accepted = await client.post(route, headers=AUTH, json=start)
+            assert accepted.status == 200, await accepted.text()
+            assert (await accepted.json())["status"]["procedure"]["procedure"]["runs"][0]["name"] == "研究"
+            unmounted = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": None})
+            assert unmounted.status == 200, await unmounted.text()
+            refused = await client.post(route, headers=AUTH, json=start)
+            assert refused.status == 400 and "expected_recipe_sha256" in await refused.text()
 
     asyncio.run(run())
 

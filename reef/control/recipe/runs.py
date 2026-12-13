@@ -7,6 +7,7 @@ and call IDs. Named calls share a policy and keep independent results under thei
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
@@ -350,11 +351,74 @@ class RunSettings:
             raise PluginConfigError(f"invalid recipe runs: {exc}") from exc
 
 
+def manual_request_id(value: object) -> str:
+    request_id = require_text(value, "request_id")
+    if len(request_id) > 256:
+        raise ValueError("request_id must not exceed 256 characters")
+    return request_id
+
+
 def receipt_key(request_id: str) -> str:
     return f"recipe_run_{digest(request_id)}"
 
 
+def request_root_key(request_id: str) -> str:
+    return f"recipe_request_{digest(request_id)}"
+
+
 RECENT_RUNS = 10
+
+
+def archived_summary(control: ControlQueries, root_id: str, run_id: str) -> dict[str, JsonValue] | None:
+    """Return the archived tree only if it contains the requested call and only public fields."""
+    summary = control.state(f"recipe_history_{root_id}")
+    if not isinstance(summary, dict) or summary.keys() != {"request_id", "source", "actions", "runs"}:
+        return None
+    rows = summary["runs"]
+    fields = {"run_id", "parent_run_id", "name", "status", "result", "error"}
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict) or rows[0].get("run_id") != root_id:
+        return None
+    found = False
+    for row in rows:
+        if not isinstance(row, dict) or row.keys() != fields:
+            return None
+        if row["run_id"] == run_id:
+            found = True
+    return summary if found else None
+
+
+def read_run_summary(
+    control: ControlQueries, run_id: str | None = None, *, request_id: str | None = None
+) -> dict[str, JsonValue] | None:
+    """Read a tree by invocation ID or by the request ID of a manual start on this trainer."""
+    if (run_id is None) == (request_id is None):
+        raise ValueError("supply exactly one of run_id and request_id")
+    if run_id is not None and not re.fullmatch(r"[0-9a-f]{64}(?:\.[1-9][0-9]{0,2})?", run_id):
+        return None
+    stored = control.state(RUNS_KEY)
+    tree = RunTree.read(RunState.from_json(stored).procedure) if isinstance(stored, dict) else None
+    if run_id is not None:
+        root_id = run_id.partition(".")[0]
+        if tree and tree.runs and tree.runs[0].run_id == root_id:
+            return tree.summary() if any(row.run_id == run_id for row in tree.runs) else None
+        return archived_summary(control, root_id, run_id)
+
+    request_id = manual_request_id(request_id)
+    if tree and tree.runs and tree.source == "manual" and tree.request_id == request_id:
+        return tree.summary()
+    indexed = control.state(request_root_key(request_id))
+    if isinstance(indexed, str):
+        candidates = [indexed]
+    elif indexed is None and tree and isinstance(control.state(receipt_key(request_id)), str):
+        # Older receipts contain only the payload digest. Bound this fallback while holding the trainer lock.
+        candidates = tree.recent[-RECENT_RUNS:]
+    else:
+        return None
+    for candidate in candidates:
+        summary = archived_summary(control, candidate, candidate)
+        if summary and summary["source"] == "manual" and summary["request_id"] == request_id:
+            return summary
+    return None
 
 
 class StepRunner(RecipeAlgorithm):
@@ -671,11 +735,12 @@ class StepRunner(RecipeAlgorithm):
             following.recent = [*tree.recent, previous_id][-RECENT_RUNS:]
         following.snapshot()
         if previous_id is not None:
-            if tree.source == "manual":
-                decisions.append(PutState(receipt_key(tree.request_id), tree.request_digest))
             summary = tree.summary()
             self.history = [*self.history, summary][-RECENT_RUNS:]
             decisions.append(PutState(f"recipe_history_{previous_id}", summary))
+            if tree.source == "manual":
+                decisions.append(PutState(receipt_key(tree.request_id), tree.request_digest))
+                decisions.append(PutState(request_root_key(tree.request_id), previous_id))
         self.ready = True
         decisions.extend(self.drive(following, run.number + 1))
         return tuple(decisions)
@@ -686,9 +751,7 @@ class StepRunner(RecipeAlgorithm):
         if set(arguments) - {"name", "request_id", "inputs"}:
             raise ValueError("run takes name, request_id and optional inputs")
         name = require_text(arguments.get("name"), "recipe name")
-        request_id = require_text(arguments.get("request_id"), "request_id")
-        if len(request_id) > 256:
-            raise ValueError("request_id must not exceed 256 characters")
+        request_id = manual_request_id(arguments.get("request_id"))
         inputs = object_copy(arguments.get("inputs", {}))
         tree = self.tree(run)
         previous: JsonValue
@@ -711,10 +774,11 @@ class StepRunner(RecipeAlgorithm):
         tree = self.tree(run)
         active = tree.active
         args = dict(arguments)
-        if "expected_run_id" in args and (
-            policy is None or active is None or args.pop("expected_run_id") != active.run_id
-        ):
-            raise ValueError("expected_run_id must match the active run")
+        if "expected_run_id" in args:
+            if policy is None or active is None or args.pop("expected_run_id") != active.run_id:
+                raise ValueError("expected_run_id must match the active run")
+            if command == STOP and active.parent_run_id is not None:
+                raise ValueError("stop applies to the entire recipe tree and cannot target a child run")
         if "expected_step" in args and (policy is not None or command == "step"):
             expected = args.pop("expected_step")
             if type(expected) is not int or expected != run.number:

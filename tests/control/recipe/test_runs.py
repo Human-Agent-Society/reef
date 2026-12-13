@@ -17,7 +17,7 @@ from reef.control.recipe.interface import (
     StartEvaluation,
     TimePassed,
 )
-from reef.control.recipe.runs import MAX_STATE_BYTES, RunSettings, StepRunner
+from reef.control.recipe.runs import MAX_STATE_BYTES, RunSettings, StepRunner, read_run_summary, request_root_key
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
 
@@ -299,6 +299,13 @@ def test_bounded_run_history_survives_restart_and_eviction_preserves_request_id_
     assert control.give(restored, start("r0")) == []
     assert tree(restored)["request_id"] == "r11"
 
+    # Older archived requests have only a digest receipt. Only the recent summaries can be searched by request.
+    first = control.stored.pop(request_root_key("r0"))
+    control.stored.pop(request_root_key("r1"))
+    assert read_run_summary(control, request_id="r1") == history[0]
+    assert read_run_summary(control, request_id="r0") is None
+    assert read_run_summary(control, first)["request_id"] == "r0"
+
 
 def test_restart_between_saving_the_summary_and_the_new_run_never_duplicates_history() -> None:
     recipe = runner()
@@ -464,6 +471,23 @@ def test_a_replayed_commit_waits_for_the_first_tick_to_dispatch_its_followup(ack
     assert durable.give(restored, TimePassed(6)) == []
 
 
+def test_a_child_cannot_stop_the_tree_and_the_resumed_root_can() -> None:
+    recipe = runner(recipes={"study": sequence(CHILD, PROCESS), "child": DIRECTED})
+    control = StateOnly()
+    assert control.give(recipe, start()) == []
+    root, child = runs(recipe)
+    before = recipe.status()
+    guard = {"expected_run_id": child["run_id"], "expected_step": before["procedure"]["number"]}
+    with pytest.raises(ValueError, match="child"):
+        control.give(recipe, CommandGiven("stop", guard))
+    assert recipe.status() == before
+    [pending] = control.give(recipe, CommandGiven("finish", {**guard, "reason": "Ready."}))
+    assert isinstance(pending, ProcessTrajectories)
+    assert tree(recipe)["active_run_id"] == root["run_id"]
+    assert control.give(recipe, CommandGiven("stop", {"expected_run_id": root["run_id"]})) == []
+    assert [row["status"] for row in runs(recipe)] == ["stopped", "finished"]
+
+
 def test_stop_prevents_late_delivery_and_restart_rearms_the_waiting_entrypoint() -> None:
     recipe = runner()
     control = StateOnly()
@@ -529,9 +553,12 @@ def test_interval_keeps_its_cursor_across_manual_runs_and_restarts() -> None:
     recipe = runner(trigger=trigger)
     control = StateOnly()
     [first] = control.give(recipe, TimePassed(1))
+    triggered = tree(recipe)["request_id"]
+    assert read_run_summary(control, request_id=triggered) is None
     assert control.give(recipe, TimePassed(2)) == []
     control.give(recipe, CallFinished(first.call_id, result={"mean_score": 1.0}))
     [manual] = control.give(recipe, start("manual"))
+    assert read_run_summary(control, request_id=triggered) is None
     control.give(recipe, CallFinished(manual.call_id, result={"mean_score": 0.5}))
     restored = runner(trigger=trigger)
     assert control.give(restored, TimePassed(8)) == []

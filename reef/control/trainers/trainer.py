@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import logging
 import math
-import re
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -21,7 +20,7 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact
 from reef.control.recipe.interface import CallFinished
-from reef.control.recipe.runs import RUNS_KEY, RunState, RunTree, call_id_for, training_end
+from reef.control.recipe.runs import RunState, call_id_for, read_run_summary, training_end
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
@@ -411,38 +410,12 @@ class Trainer:
             self._pipeline.give_command(command, arguments)
             return self._pipeline.recipe.status()
 
-    def read_recipe_run(self, run_id: str) -> dict[str, JsonValue] | None:
-        """Return the public summary containing this root or child ID, if stored on this trainer."""
-        match = re.fullmatch(r"([0-9a-f]{64})(?:\.[1-9][0-9]{0,2})?", run_id)
-        if match is None:
-            return None
-        root_id = match[1]
+    def read_recipe_run(
+        self, run_id: str | None = None, *, request_id: str | None = None
+    ) -> dict[str, JsonValue] | None:
+        """Return the public tree matching the invocation ID or manual request ID on this trainer."""
         with self._lock:
-            stored = self._pipeline.read_state(RUNS_KEY)
-            if isinstance(stored, dict):
-                tree = RunTree.read(RunState.from_json(stored).procedure)
-                if tree.runs and tree.runs[0].run_id == root_id:
-                    return tree.summary() if any(row.run_id == run_id for row in tree.runs) else None
-
-            summary = self._pipeline.read_state(f"recipe_history_{root_id}")
-            if not isinstance(summary, dict) or summary.keys() != {"request_id", "source", "actions", "runs"}:
-                return None
-            rows = summary["runs"]
-            fields = {"run_id", "parent_run_id", "name", "status", "result", "error"}
-            if (
-                not isinstance(rows, list)
-                or not rows
-                or not isinstance(rows[0], dict)
-                or rows[0].get("run_id") != root_id
-            ):
-                return None
-            found = False
-            for row in rows:
-                if not isinstance(row, dict) or row.keys() != fields:
-                    return None
-                if row["run_id"] == run_id:
-                    found = True
-            return summary if found else None
+            return read_run_summary(self._pipeline.queries, run_id, request_id=request_id)
 
     def consumed_among(self, ids: Iterable[str]) -> frozenset[str]:
         """The IDs among ``ids`` that a commit of this trainer consumed, or that its recovery read as consumed."""

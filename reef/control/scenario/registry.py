@@ -42,7 +42,7 @@ from reef.evaluation.activation import activation_setting, scenario_activation_r
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import ExperimentReportQueue
 from reef.storage.coordination.served_models import ServedModels
-from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, checked_recipe
+from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, checked_recipe, recipe_sha256
 from reef.train.training_requests import TrainingRequestQueue
 
 logger = logging.getLogger(__name__)
@@ -465,7 +465,7 @@ class ScenarioRegistry:
             settings = self._storage.read_settings(scenario)
             changed = replace(settings, recipe=recipe)
             current = self.get_optional(scenario)
-            if current is not None and changed.recipe == current.recipe_setting:
+            if current is not None and recipe_sha256(changed.recipe) == current.recipe_sha256:
                 return current
             self._storage.write_settings(scenario, changed)
             try:
@@ -811,7 +811,7 @@ class CommitFollower:
         """
         history = current.store.history()
         behind = bool(history) and history[-1].commit_number > current.commit_number
-        if not behind and self.registry.stored_settings(current.name).recipe == current.recipe_setting:
+        if not behind and recipe_sha256(self.registry.stored_settings(current.name).recipe) == current.recipe_sha256:
             return None
         with self.lock:
             if self.closed:

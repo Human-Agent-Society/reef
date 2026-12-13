@@ -396,9 +396,15 @@ The example assumes the `isolated SFT recipe <../user-guide/recipes/recipe-file.
      "name": "fit", "request_id": "fit-1", "inputs": {"start": "M0", "samples": ["sample-1"]}
    }}
 
-If the response is lost, resend the same command. The same ID, name and inputs return the current status
-without starting another run. A different name or different inputs with that ID fail. To read the original
-result after another start, use the ``run_id`` from the status with `Read a recipe run`_.
+If the response is lost, see `Find a run by request ID`_ or resend the same command. The same ID, name
+and inputs return the current status without starting another run. A different name or different inputs
+with that ID fail.
+
+To start only on a specific mount, include ``arguments.expected_recipe_sha256``. Compute it from the full
+``recipe`` object in the scenario settings. In Python, use
+``hashlib.sha256(json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode()).hexdigest()``.
+Reef checks the digest and starts the run under the same scenario lock. A different or missing mount
+returns 400 without using the request ID.
 
 For other commands on named recipes, guard the request with ``arguments.expected_run_id`` for the active
 call and ``arguments.expected_step`` for its step number. Read the current values from
@@ -408,7 +414,9 @@ Omit ``expected_run_id`` when there is no active call. A delayed command with a 
 - ``step`` gives a waiting ``Directed`` call its next ``kind`` and ``request``, with an optional ``note``.
   ``finish`` ends that call with a required ``reason``. A waiting parent then resumes.
 - ``retry`` makes a new attempt at a paused step and uses one more action. It can start a new job.
-- ``stop`` stops the entire tree. Cancel work already in progress separately.
+- ``stop`` stops the entire tree. If you supply ``expected_run_id``, the root must be active and the
+  ID must match it. A child ID is refused. To stop the whole tree while a child is active, omit
+  ``expected_run_id``. Cancel work already in progress separately.
 - ``restart`` makes a stopped runner wait for a new start. It keeps the last tree and trigger cursor.
   A trigger can start a new run on the next poll.
 
@@ -456,9 +464,38 @@ Each entry of ``runs`` gives ``run_id``, ``parent_run_id`` (null for the root), 
 .. container:: errors
 
    400
-       The component has no trainer or the scenario has several trainers and ``component`` is absent.
+       The component has no trainer, the scenario has several trainers and ``component`` is absent, or the
+       request includes both a run ID and ``request_id``.
    404
        Unknown scenario or run ID on the selected trainer.
+
+Find a run by request ID
+------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/recipe/runs``
+
+   **Served by:** `control <services.rst#control>`__
+
+Recover a manual start by its original ``request_id``, even after the run leaves the ten recent summaries.
+For runs archived before request lookup was available, only those ten summaries can be searched by
+request ID. Use `Read a recipe run`_ for older runs or runs started by a trigger.
+
+**Request:** No body. Supply one ``request_id`` query parameter, for example
+``/reef/scenarios/math/recipe/runs?request_id=fit-1``. Include ``component`` when the scenario has
+several trainers.
+
+**Response:** 200 with the same tree as `Read a recipe run`_.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       Missing, repeated or invalid ``request_id``, or a missing or invalid trainer selection.
+   404
+       Unknown scenario or no matching manual run on the selected trainer.
 
 Archive a scenario
 ------------------

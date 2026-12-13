@@ -87,7 +87,7 @@ def test_a_client_reads_the_step_limits_and_can_correct_a_refused_command(tmp_pa
 
 
 @pytest.mark.integration
-def test_lookup_by_child_or_root_id_returns_the_public_tree_even_after_it_leaves_recent_history(
+def test_lookup_by_request_or_run_id_returns_the_public_tree_even_after_it_leaves_recent_history(
     tmp_path: Path,
 ) -> None:
     recipes = {
@@ -110,8 +110,11 @@ def test_lookup_by_child_or_root_id_returns_the_public_tree_even_after_it_leaves
             assert started.status == 200, await started.text()
             waiting = (await started.json())["status"]["procedure"]["procedure"]
             root, child = (row["run_id"] for row in waiting["runs"])
-            for run_id in (root, child):
-                response = await client.get(f"{RUNS}/{run_id}", headers=AUTH)
+            stop = {"command": "stop", "arguments": {"expected_run_id": child}}
+            refused = await client.post(ROUTE, headers=AUTH, json=stop)
+            assert refused.status == 400 and "child" in await refused.text()
+            for route in (f"{RUNS}/{root}", f"{RUNS}/{child}", f"{RUNS}?request_id=r0"):
+                response = await client.get(route, headers=AUTH)
                 assert response.status == 200, await response.text()
                 assert response.headers["Cache-Control"] == "no-store"
                 summary = await response.json()
@@ -119,9 +122,16 @@ def test_lookup_by_child_or_root_id_returns_the_public_tree_even_after_it_leaves
                 fields = {"run_id", "parent_run_id", "name", "status", "result", "error"}
                 assert all(row.keys() == fields for row in summary["runs"])
             assert (await client.get(f"{RUNS}/{root}")).status == 401
+            assert (await client.get(f"{RUNS}?request_id=r0")).status == 401
+            for query in ("", "?request_id=", "?request_id=r0&request_id=r1", f"?request_id={'x' * 257}"):
+                assert (await client.get(RUNS + query, headers=AUTH)).status == 400
+            assert (await client.get(f"{RUNS}/{root}?request_id=r0", headers=AUTH)).status == 400
+            assert (await client.get(f"{RUNS}?request_id=missing", headers=AUTH)).status == 404
             assert (await client.get(f"{RUNS}/{root}?component=unknown", headers=AUTH)).status == 400
             for name in ("other", "missing"):
                 response = await client.get(f"/reef/scenarios/{name}/recipe/runs/{root}", headers=AUTH)
+                assert response.status == 404
+                response = await client.get(f"/reef/scenarios/{name}/recipe/runs?request_id=r0", headers=AUTH)
                 assert response.status == 404
             for unknown in ("recipe_runs", "0" * 64, root + ".0", root + ".01", root + ".2", child + ".1"):
                 assert (await client.get(f"{RUNS}/{unknown}", headers=AUTH)).status == 404
@@ -137,8 +147,9 @@ def test_lookup_by_child_or_root_id_returns_the_public_tree_even_after_it_leaves
                 assert ended.status == 200, await ended.text()
             recent = (await ended.json())["status"]["procedure"]["procedure"]["history"]
             assert len(recent) == 10 and all(row["request_id"] != "r0" for row in recent)
-            for run_id in (root, child):
-                response = await client.get(f"{RUNS}/{run_id}?component=weights", headers=AUTH)
+            dispatcher.registry.reload("s")
+            for route in (f"{RUNS}/{root}", f"{RUNS}/{child}", f"{RUNS}?request_id=r0"):
+                response = await client.get(route, params={"component": "weights"}, headers=AUTH)
                 assert response.status == 200, await response.text()
                 assert await response.json() == {
                     "request_id": "r0",

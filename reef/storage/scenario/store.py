@@ -11,6 +11,7 @@ import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Self
 
@@ -149,6 +150,17 @@ class ScenarioSettings:
         object.__setattr__(self, "samples_config", copied)
         if self.recipe is not None:
             object.__setattr__(self, "recipe", checked_recipe(self.recipe))
+
+
+def recipe_sha256(recipe: Mapping[str, Any] | None) -> str | None:
+    """Identify the public mount before resolving defaults. No mount has no digest.
+
+    Use ASCII escapes and compact, sorted JSON. This preserves distinctions that mapping equality misses,
+    such as ``true`` and ``1``.
+    """
+    if recipe is None:
+        return None
+    return sha256(json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def checked_recipe(recipe: object) -> dict[str, Any]:
@@ -322,4 +334,11 @@ class ScenarioStorage(Plugin, ABC):
         """Release shared storage resources; repeated closes are harmless."""
 
 
-__all__ = ["ScenarioSettings", "ScenarioStorage", "ScenarioStore", "ScenarioStoreConflictError", "checked_recipe"]
+__all__ = [
+    "ScenarioSettings",
+    "ScenarioStorage",
+    "ScenarioStore",
+    "ScenarioStoreConflictError",
+    "checked_recipe",
+    "recipe_sha256",
+]
