@@ -31,7 +31,7 @@ from typing import Any, Literal, Self, get_args
 
 from reef.core.errors import ReefError
 from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTotals
-from reef.core.job_data import JobData, Sample, TaskFiles
+from reef.core.job_data import JobData, TaskFiles
 from reef.core.plugins import Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType, stored_record_artifact_id
 from reef.core.trajectory.index import RecordLink, TrajectoryIndex, declared_parent
@@ -41,11 +41,12 @@ from reef.storage.data.job_data import (
     JOB_DATA_PREFIX,
     JobDataReader,
     JobDataRef,
+    SampleBatches,
     job_data_key,
     job_data_kind,
     job_task_files,
     write_job_data,
-    write_job_data_rows,
+    write_job_data_batches,
 )
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
 from reef.storage.data.task_collections import TaskCollection, check_names
@@ -64,6 +65,9 @@ MAX_QUERY_LIMIT = 1000
 #: The task directories that a data store reads from the task file store at the same time. A remote store downloads
 #: each directory, and one download at a time takes minutes for some thousand tasks.
 TASK_PATH_READERS = 8
+#: The batches of a job's samples that a data store reads at the same time (``write_job_directory_batches``). Each
+#: holds its batch in memory until it is written.
+JOB_DATA_WRITERS = 4
 
 
 logger = logging.getLogger(__name__)
@@ -826,8 +830,9 @@ class DataStore(Plugin, JobDataReader, ABC):
 
     * ``write_job_directory(data)`` writes the directory of ``data`` if the store does not hold it, records its use,
       and returns its reference.
-    * ``write_job_directory_rows(data_id, rows)`` does the same for the samples of ``rows``, which it reads once and
-      one at a time. The caller gives an iterator when the job's samples do not fit in memory together.
+    * ``write_job_directory_batches(data_id, batches, workers)`` does the same for the samples of ``batches``, which
+      ``workers`` threads read at once, one batch each. The caller gives batches when the job's samples do not fit
+      in memory together.
     * ``open_job_directory(value)`` gives the reference that ``JobDataRef.to_dict`` wrote, and records its use. It
       reads and copies no file.
     * The store is the ``JobDataReader`` of these references. ``job_directory(uri)`` gives the local copy of a
@@ -1198,19 +1203,21 @@ class DataStore(Plugin, JobDataReader, ABC):
                     uri = self.job_directories.write_directory(name, directory)
         return JobDataRef(uri, key, data.data_id, data.sample_count, job_data_kind(data), self)
 
-    def write_job_directory_rows(self, data_id: str, rows: Iterable[Sample]) -> JobDataRef:
-        """The reference of the job data directory of ``rows``, under the data ID ``data_id``.
+    def write_job_directory_batches(
+        self, data_id: str, batches: SampleBatches, workers: int = JOB_DATA_WRITERS
+    ) -> JobDataRef:
+        """The reference of the job data directory of ``batches``, under the data ID ``data_id``.
 
-        The samples of ``rows`` are read once, in job order, and one at a time, so the call holds no more of them
-        than its caller does. Their key is known only after the last row, so the call always writes a local
+        ``workers`` threads read the batches at once (``write_job_data_batches``), so the call holds at most
+        ``workers`` batches. The key is known only after the last batch, so the call always writes a local
         directory, and keeps it in the segment store only when the store does not hold that key yet
         (``job_directory_use``).
 
-        It raises what ``write_job_data_rows`` raises, and then writes nothing to the segment store.
+        It raises what ``write_job_data_batches`` raises, and then writes nothing to the segment store.
         """
         with tempfile.TemporaryDirectory() as staging:
             directory = Path(staging) / "job-data"
-            written = write_job_data_rows(rows, directory)
+            written = write_job_data_batches(batches, directory, workers)
             name = f"{JOB_DATA_PREFIX}/{written.key}"
             with self.job_directory_use(written.key):
                 uri = self.job_directories.read_directory_uri(name)
