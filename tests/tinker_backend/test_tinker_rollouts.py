@@ -135,9 +135,9 @@ def test_a_rollout_samples_each_task_on_the_start_sampler_and_groups_its_samples
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("limit", "fails"), [(None, False), (0.5, False), (0.25, True)])
+@pytest.mark.parametrize(("limit", "fails"), [(None, False), (0.5, False), (1 / 3, False), (0.25, True)])
 def test_a_task_job_fails_when_more_rollouts_fail_than_its_limit_allows(tmp_path, limit, fails):
-    # The sandbox of "broken" does not start, so 2 of the 6 rollouts fail: a third.
+    # The sandbox of "broken" does not start, so 2 of the 6 rollouts fail: a third, which a limit of a third allows.
     tasks = tuple(harbor_task(tmp_path, name) for name in ("add", "sort", "broken"))
     settings = rollout_settings({"rollout": {**ROLLOUT, "max_failed_fraction": limit}})
     lab = AgentLab({"add": 1.0, "sort": 0.0}, failing=frozenset({"broken"}))

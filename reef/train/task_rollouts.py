@@ -479,7 +479,7 @@ def run_train_tasks(
     )
     limit = settings.max_failed_fraction
     failed = scores.failed_count()
-    if limit is not None and failed > limit * len(rollouts):
+    if limit is not None and failed / len(rollouts) > limit:
         first = next((rollout.error for rollout in rollouts if rollout.error), "no rollout gave an error")
         raise TooManyRolloutsFailedError(
             f"too many rollouts failed: {failed} of {len(rollouts)} ({failed / len(rollouts):.0%}), "
