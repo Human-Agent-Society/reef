@@ -28,13 +28,13 @@ from typing import Any
 from reef_client.sse import synthesize_sse_events
 
 from reef.core import AgentRecord, RequestType
-from reef.core.errors import InternalError
 from reef.core.evaluation import LEGACY_SANDBOX_KEY, RolloutRequest, RolloutScores
 from reef.core.job_data import TaskSample, TrajectorySample
 from reef.execution.sandbox.task_environment import task_images_from_environ
 from reef.harness.harbor.rollouts import TaskLab, TaskRollout, TaskRolloutRunner
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.samples import recorded_training
+from reef.train.component import JobFailedWithMetricsError
 
 logger = logging.getLogger(__name__)
 
@@ -155,10 +155,12 @@ class RolloutSettings(HarborSettings):
         super().__post_init__()
 
 
-class TooManyRolloutsFailedError(InternalError):
+class TooManyRolloutsFailedError(JobFailedWithMetricsError):
     """More of a task job's rollouts failed than its ``max_failed_fraction`` allows: the job trains nothing.
 
-    Purpose: ``run_train_tasks`` raises it, and the job fails with its message.
+    Values: ``metrics`` is ``TaskJobRollouts.metrics`` of the job's rollouts, so ``rollout_rewards`` names each task
+    of the job with the rewards that its rollouts earned.
+    Purpose: ``run_train_tasks`` raises it, and the job fails with its message and these metrics.
     """
 
 
@@ -410,9 +412,9 @@ def run_train_tasks(
     ``lab`` runs each rollout; None is reef-eval's Harbor lab under ``work_dir``. ``max_tokens`` is the most tokens a
     sample's targets, every token but the first, may have, or None for no bound: a longer sample is left out before
     its task's group forms. The result counts the tokens of each rollout that ran (``RolloutTokens``). When more than
-    ``settings.max_failed_fraction`` of the rollouts have no score, raise ``TooManyRolloutsFailedError``. The rollouts
-    start the prepared images that the deployment names for the tasks, when it names them
-    (``task_images_from_environ``).
+    ``settings.max_failed_fraction`` of the rollouts have no score, raise ``TooManyRolloutsFailedError`` with the
+    result's metrics. The rollouts start the prepared images that the deployment names for the tasks, when it names
+    them (``task_images_from_environ``).
     """
     assembly = rollout_assembly(settings)
     task_images = task_images_from_environ(settings.sandbox, os.environ)
@@ -477,12 +479,14 @@ def run_train_tasks(
     scores = RolloutScores.by_task(
         [task_name(task) for task in tasks], [runner.rollout_score(rollout) for rollout in rollouts]
     )
+    result = TaskJobRollouts(tuple(samples), scores, tuple(tokens), left_out)
     limit = settings.max_failed_fraction
     failed = scores.failed_count()
     if limit is not None and failed / len(rollouts) > limit:
         first = next((rollout.error for rollout in rollouts if rollout.error), "no rollout gave an error")
         raise TooManyRolloutsFailedError(
             f"too many rollouts failed: {failed} of {len(rollouts)} ({failed / len(rollouts):.0%}), "
-            f"over the limit of {limit:.0%}; the first error: {first}"
+            f"over the limit of {limit:.0%}; the first error: {first}",
+            result.metrics(),
         )
-    return TaskJobRollouts(tuple(samples), scores, tuple(tokens), left_out)
+    return result

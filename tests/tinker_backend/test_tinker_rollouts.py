@@ -151,8 +151,10 @@ def test_a_task_job_fails_when_more_rollouts_fail_than_its_limit_allows(tmp_path
             "too many rollouts failed: 2 of 6 (33%), over the limit of 25%; "
             "the first error: the sandbox did not start"
         )
-        with pytest.raises(TooManyRolloutsFailedError, match=re.escape(error)):
+        with pytest.raises(TooManyRolloutsFailedError, match=re.escape(error)) as refused:
             run()
+        # The job reports each task's rewards, so the tasks whose rollouts have a score keep them.
+        assert refused.value.metrics["rollout_rewards"] == {"add": [1.0, 1.0], "sort": [0.0, 0.0], "broken": []}
     else:
         assert run().metrics()["failed_rollouts"] == 2
 

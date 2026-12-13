@@ -286,6 +286,23 @@ class JobStatus:
             raise ValueError("JobStatus.checkpoints must be in increasing step order")
 
 
+class JobFailedWithMetricsError(InternalError):
+    """A job fails, and reports metrics with its error.
+
+    Values: the message is the reason the job fails; ``metrics`` is a mapping that encodes as JSON, the job's
+    metrics (``JobStatus.metrics``). The constructor refuses other metrics.
+    Purpose: a component's job raises it when the job ran far enough to measure something, such as the rewards of
+    its rollouts; ``LocalJobComponent`` reports the metrics in the failed job's status.
+    """
+
+    def __init__(self, message: str, metrics: Mapping[str, Any]) -> None:
+        if not isinstance(metrics, Mapping):
+            raise TypeError("JobFailedWithMetricsError.metrics must be a mapping")
+        json.dumps(dict(metrics), allow_nan=False)
+        super().__init__(message)
+        self.metrics = dict(metrics)
+
+
 @dataclass(frozen=True)
 class ScenarioRoot:
     """A scenario's root snapshot, as one trainer's component sees it, and where the root came from.

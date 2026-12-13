@@ -215,6 +215,27 @@ def test_a_failed_job_returns_its_tasks_with_uses_that_have_no_rewards(tmp_path:
 
 
 @pytest.mark.unit
+def test_a_job_that_failed_after_its_rollouts_keeps_their_rewards_and_leaves_a_later_jobs_tasks(
+    tmp_path: Path,
+) -> None:
+    stages = pool_pipeline(
+        tmp_path, ScriptedGenerator([generated(0, 0, 1, 2)]), job_samples=1, pool_capacity=3, review_interval=0
+    )
+    # The trainer submits job-2 before the samples service reads the end of job-1, which refused to train.
+    assert submit(stages) == [TASK_A] and submit(stages) == [TASK_B]
+    metrics = {"rollout_rewards": {TASK_A: [1.0, 0.0]}, "failed_rollouts": 3}
+    stages.job_ended(JobOutcome("job-1", "tinker", "failed", metrics, error="too many rollouts failed"))
+    store = task_store(stages)
+    uses = task_uses(store.documents())
+    assert {name: [(use.job_id, use.rewards) for use in found] for name, found in uses.items()} == {
+        TASK_A: [("job-1", (1.0, 0.0))],
+    }
+    result = rollout_results(store)[TASK_A]
+    assert (result.rollout_rewards, result.error) == ((1.0, 0.0), "")
+    assert waiting(stages) == [TASK_C, TASK_A], "task B still trains in job-2"
+
+
+@pytest.mark.unit
 def test_a_job_end_returns_a_cancelled_jobs_tasks_and_leaves_a_later_jobs_tasks(tmp_path: Path) -> None:
     stages = pool_pipeline(
         tmp_path, ScriptedGenerator([generated(0, 0, 1, 2)]), job_samples=1, pool_capacity=3, review_interval=0
