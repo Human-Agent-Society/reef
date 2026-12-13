@@ -3242,8 +3242,9 @@ def test_the_handoff_record_is_a_contract_key_that_only_the_lease_holder_writes(
 )
 def test_rollout_calls_name_the_cause_of_a_refusal_that_leaves_no_score(status, response, cause):
     calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
-    assert (calls.refusal(trial_failed=True), calls.refusal_cause(trial_failed=True)) == (None, None)
+    assert calls.refusal_and_cause(trial_failed=True) == (None, None)
     calls.call_captured(turn("/v1/chat/completions", status, response))
     calls.close()
-    assert calls.refusal(trial_failed=False) is not None
-    assert calls.refusal_cause(trial_failed=False) == cause
+    error, named = calls.refusal_and_cause(trial_failed=False)
+    assert error is not None and error == calls.refusal(trial_failed=False)
+    assert named == cause

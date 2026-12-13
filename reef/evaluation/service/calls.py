@@ -421,20 +421,19 @@ class RolloutCalls(CaptureObserver):
         refusal reached the agent. A payment or access refusal counts whatever calls came after it; a rate limit
         counts only when no later call answered (``CallRefusals``). When the rollout made a tool-bearing call, only
         tool-bearing calls count. When none counts and ``trial_failed`` is True, a refusal of the last call counts."""
+        return self.refusal_and_cause(trial_failed)[0]
+
+    def refusal_and_cause(self, trial_failed: bool) -> tuple[str | None, str | None]:
+        """The error that ``refusal`` reports with its failure cause, a name of ``ROLLOUT_FAILURE_CAUSES``. The two
+        come from one read of the calls, so they name the same refusal. The cause is None exactly when the error
+        is None."""
         with self.lock:
-            error = (self.tool_refusals if self.tool_calls_seen else self.all_refusals).error()
+            refusals = self.tool_refusals if self.tool_calls_seen else self.all_refusals
+            error, cause = refusals.error(), refusals.cause()
             if error is None and trial_failed and self.last_call_refusal is not None:
                 error = self.last_call_refusal.reason(1)
-        return error
-
-    def refusal_cause(self, trial_failed: bool) -> str | None:
-        """The failure cause of the refusal that ``refusal`` reports, a name of ``ROLLOUT_FAILURE_CAUSES``, or None
-        exactly when ``refusal`` gives None."""
-        with self.lock:
-            cause = (self.tool_refusals if self.tool_calls_seen else self.all_refusals).cause()
-            if cause is None and trial_failed and self.last_call_refusal is not None:
                 cause = REFUSAL_CAUSES[self.last_call_refusal.limit]
-        return cause
+        return error, cause
 
     def call_captured(self, turn: CapturedTurn) -> None:
         # The proxy keeps whatever JSON the endpoint answered; only an object can name a refusal.

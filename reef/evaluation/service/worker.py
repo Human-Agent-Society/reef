@@ -722,13 +722,11 @@ class EvaluationRolloutWorker(QueueWorker):
                     raise ItemFailedError(f"the sandbox service refused the sandbox: {result.error}")
                 # A required tool-less agent step (such as a native sub-agent with ``tools: []``) fails the trial
                 # with ``result.error``, so a refusal of the last call counts then.
-                refusal = calls.refusal(trial_failed=bool(result.error))
+                refusal, refusal_cause = calls.refusal_and_cause(trial_failed=bool(result.error))
                 if refusal is not None:
                     # The agent met a provider refusal, so a score, 0 above all, would judge the provider, and a new
                     # sandbox at once would meet the same refusal.
-                    self.write_failure_cause(
-                        rollout, attempt, calls.refusal_cause(trial_failed=bool(result.error)) or OTHER_FAILURE_CAUSE
-                    )
+                    self.write_failure_cause(rollout, attempt, refusal_cause or OTHER_FAILURE_CAUSE)
                     raise ItemFailedError(refusal)
                 service_failure = calls.service_failure()
                 if service_failure is not None:
