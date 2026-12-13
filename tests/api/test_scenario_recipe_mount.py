@@ -4,7 +4,6 @@ every service runs it after a reload. A scenario without a mount runs the record
 from __future__ import annotations
 
 import asyncio
-import logging
 import sys
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -120,8 +119,8 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
             assert settings["training_mode"] == "manual"
             assert settings["effective_activation"] == {"module": "never", "config": {}}
 
-            # An update replaces the recipe, and null unmounts it. The scenario keeps its training mode: the new
-            # recipe's mode (``auto``) applies only to a scenario that has none.
+            # An update replaces the recipe, and null unmounts it. The scenario runs the new recipe's mode, the
+            # default ``auto``.
             replaced = {
                 **MOUNTED,
                 "config": deep_merge(SFT_MOUNT["config"], {"job_parameters": {"marker": "replaced"}}),
@@ -131,7 +130,7 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
             assert (await response.json())["recipe"]["config"] == replaced["config"]
             settings = await settings_of(client, "math")
             assert settings["job_parameters"]["trajectory"]["marker"] == "replaced"
-            assert settings["training_mode"] == "manual"
+            assert settings["training_mode"] == "auto"
             response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": None})
             assert response.status == 200 and (await response.json())["recipe"] is None
             settings = await settings_of(client, "math")
@@ -139,8 +138,6 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
             assert settings["recipe"] is None
             assert settings["job_parameters"] == {"trajectory": {}, "task": {}}
             assert settings["effective_activation"] == {"module": "always", "config": {}}
-            # The record-only recipe trains nothing; the stored mode stays for the next recipe that trains.
-            assert get_dispatcher(app).stored_settings("math").training_mode == "manual"
 
             # Only the service token mounts a recipe: an evaluation token does not open the route.
             evaluation = {"Authorization": f"Bearer {evaluation_token_for((TOKEN,))}"}
@@ -152,30 +149,63 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
 
 
 @pytest.mark.unit
-def test_a_recipe_that_does_not_implement_the_scenarios_training_mode_is_refused(tmp_path: Path) -> None:
+def test_the_training_mode_follows_each_mount_and_an_update_cannot_set_it(tmp_path: Path) -> None:
     app = assembly.build_app(deployment(tmp_path), environ={})
-    sft = {**SFT_MOUNT, "jobs": {"job_samples": 1}}
+    auto = {**SFT_MOUNT, "jobs": {"job_samples": 1}}
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
-            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": sft})
+            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": auto})
             assert created.status == 201, await created.text()
-            assert get_dispatcher(app).stored_settings("math").training_mode == "auto"
+            assert (await settings_of(client, "math"))["training_mode"] == "auto"
 
-            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": MANUAL_ONLY})
+            # A recipe in another mode changes the mode, in both directions. Settings and status give one mode.
+            for recipe, mode in ((MANUAL_ONLY, "manual"), (auto, "auto"), (MANUAL_ONLY, "manual")):
+                response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": recipe})
+                assert response.status == 200, await response.text()
+                assert (await settings_of(client, "math"))["training_mode"] == mode
+                status = await (await client.get("/reef/status", headers=AUTH)).json()
+                assert status["scenarios"]["math"]["training_mode"] == mode
+
+            # The recipe is the one source of the mode: an update refuses it, and changes nothing.
+            for mode in ("auto", "manual", "hybrid"):
+                response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"training_mode": mode})
+                assert response.status == 400
+                assert "mount a recipe with config.training_mode" in await response.text()
+            assert (await settings_of(client, "math"))["training_mode"] == "manual"
+            assert get_dispatcher(app).stored_settings("math").training_mode is None
+
+            # A recipe that does not implement its own mode does not mount.
+            refused = deep_merge(MANUAL_ONLY, {"config": {"training_mode": "auto"}})
+            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": refused})
             assert response.status == 400
-            assert "select a training_mode that the recipe implements first" in await response.text()
-            settings = await settings_of(client, "math")
-            assert settings["recipe"]["implementation"] == SFT and settings["training_mode"] == "auto"
+            assert "does not implement training_mode='auto'" in await response.text()
+            assert (await settings_of(client, "math"))["recipe"] == MANUAL_ONLY
 
-            # After the scenario selects a mode that the recipe implements, the recipe mounts.
-            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"training_mode": "manual"})
-            assert response.status == 200, await response.text()
-            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": MANUAL_ONLY})
-            assert response.status == 200, await response.text()
+    asyncio.run(run())
+
+
+#: A procedure that takes no step: it finishes at once.
+NO_STEPS = {"module": "tests.support.procedures:ListedSteps", "config": {"steps": []}}
+
+
+@pytest.mark.unit
+def test_a_recipe_with_a_procedure_runs_manual_and_refuses_auto(tmp_path: Path) -> None:
+    app = assembly.build_app(deployment(tmp_path), environ={})
+    procedure = deep_merge(SFT_MOUNT, {"jobs": {"job_samples": 1}, "pipeline": {"procedure": NO_STEPS}})
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": procedure})
+            assert created.status == 201, await created.text()
+            assert (await settings_of(client, "math"))["training_mode"] == "manual"
+
+            auto = deep_merge(procedure, {"config": {"training_mode": "auto"}})
+            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": auto})
+            assert response.status == 400
+            assert "pipeline.procedure runs training_mode manual" in await response.text()
             settings = await settings_of(client, "math")
-            assert settings["recipe"]["pipeline"] == MANUAL_ONLY["pipeline"]
-            assert settings["training_mode"] == "manual"
+            assert settings["recipe"] == procedure and settings["training_mode"] == "manual"
 
     asyncio.run(run())
 
@@ -397,66 +427,44 @@ def test_another_process_runs_the_mounted_recipe_after_control_mounts_it(
         assert after["recipe"] == control.stored_settings("math").recipe
         assert after["job_parameters"]["trajectory"]["marker"] == "mounted"
         assert after["effective_activation"] == {"module": "never", "config": {}}
+        assert after["training_mode"] == "manual"
         with data.locked_scenario("math") as current:
             assert current.recipe_setting == after["recipe"]
             assert current.trainer.pipeline.training_mode == "manual"
 
-        # A mode that control selects reaches the other process at its next load.
-        control.set_training_mode("math", "auto")
-        data.registry.reload("math")
-        with data.locked_scenario("math") as current:
-            assert current.trainer.pipeline.training_mode == "auto"
+        # A mount in another mode reaches the other process at its next read.
+        control.set_recipe("math", deep_merge(MOUNTED, {"config": {"training_mode": "auto"}}))
+        assert data.scenario_settings("math")["training_mode"] == "auto"
     finally:
         data.close()
         control.close()
 
 
 @pytest.mark.unit
-def test_control_stores_the_training_mode_of_a_scenario_that_stores_none(
+def test_a_restart_runs_the_recipes_mode_and_ignores_a_stored_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     monkeypatch.setattr(assembly, "build_artifact_backend", lambda settings: repository)
-    control = assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))
-    data = assembly.build_dispatcher(settings, environ={}, components=frozenset({"data"}))
-    try:
-        # A scenario that loaded with no recipe trains nothing, so it stores no mode: the recipe that it mounts
-        # later gives the mode.
-        control.create_scenario("math")
-        assert control.stored_settings("math").training_mode is None
-        control.set_recipe("math", MOUNTED)
-        assert control.stored_settings("math").training_mode == "manual"
-
-        # A scenario stored before modes were stored has none. Another process runs the recipe's mode and writes
-        # nothing; control stores the mode when it loads the scenario.
-        control.storage.write_settings("math", replace(control.stored_settings("math"), training_mode=None))
-        data.registry.reload("math")
-        assert data.stored_settings("math").training_mode is None
-        control.registry.reload("math")
-        assert control.stored_settings("math").training_mode == "manual"
-    finally:
-        data.close()
-        control.close()
-
-
-@pytest.mark.unit
-def test_a_stored_mode_that_the_recipe_does_not_implement_is_replaced_by_the_recipes_mode_at_load(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    dispatcher = assembly.build_dispatcher(deployment(tmp_path), environ={})
+    dispatcher = assembly.build_dispatcher(settings, environ={})
     try:
         dispatcher.create_scenario("math", recipe=MANUAL_ONLY)
-        # A mode stored before the recipe changed, as a deployment's recipe can change under a scenario.
-        dispatcher.storage.write_settings("math", replace(dispatcher.stored_settings("math"), training_mode="auto"))
-        with caplog.at_level(logging.WARNING, logger="reef.control.scenario.registry"):
-            reloaded = dispatcher.registry.reload("math")
-        assert reloaded.trainer.pipeline.training_mode == "manual"
-        assert "the stored mode 'auto' is not supported" in caplog.text
-        # The stored mode is the mode that runs again.
-        assert dispatcher.stored_settings("math").training_mode == "manual"
+        # A mode that a release before RFC #2117 stored. Reef ignores it, and writes no mode of its own.
+        stored = replace(dispatcher.stored_settings("math"), training_mode="auto")
+        dispatcher.storage.write_settings("math", stored)
+        assert dispatcher.registry.reload("math").trainer.pipeline.training_mode == "manual"
+        assert dispatcher.scenario_settings("math")["training_mode"] == "manual"
+        assert dispatcher.stored_settings("math") == stored
     finally:
         dispatcher.close()
+    restarted = assembly.build_dispatcher(settings, environ={})
+    try:
+        assert restarted.scenario_settings("math")["training_mode"] == "manual"
+        with restarted.locked_scenario("math") as current:
+            assert current.trainer.pipeline.training_mode == "manual"
+    finally:
+        restarted.close()
 
 
 #: The package of an uploaded recipe source: SFT stages of its own. The test process never imports it.

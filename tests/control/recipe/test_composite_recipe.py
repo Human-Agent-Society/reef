@@ -1081,10 +1081,11 @@ def test_status_and_contract_speak_of_the_trainer_that_steps(tmp_path: Path) -> 
     """A component listed first that runs no step does not lend its mode and processor to the whole scenario: the
     weights component builds no batch, so the harness alone decides whether training requests are taken."""
     recipe, live = _trained_composite(tmp_path, config_first=True)
+    components = {name: replace(component, training_mode="manual") for name, component in recipe.components.items()}
+    recipe = replace(recipe, components=components, training_mode="manual")
     with closing(_serve(recipe, tmp_path, live=live)) as dispatcher:
         scenario = dispatcher.get_or_create_scenario("agent")
         assert scenario is not None
-        assert dispatcher.set_training_mode("agent", "manual") == {"scenario": "agent", "training_mode": "manual"}
         assert scenario.training_mode == "manual"
         assert scenario.trainer_for("weights").pipeline.training_mode == "auto"
         harness = scenario.trainer_for("harness")

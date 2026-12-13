@@ -121,7 +121,8 @@ Reads the settings of a scenario.
 
 **Request:** no body.
 
-**Response:** 200 with ``Cache-Control: no-store``: ``scenario``; the stored ``training_mode``,
+**Response:** 200 with ``Cache-Control: no-store``: ``scenario``; ``training_mode``, the mode of the recipe that the
+scenario runs (the same value as in `GET /reef/status <http-api-status.rst#get-reef-status>`__); the stored
 ``artifact_evaluation``, ``activation``, ``serving_config``, ``samples_config`` and
 ``recipe`` (null when the scenario mounts none); ``model``, the model that the scenario named when it was created
 (null for the deployment's);
@@ -172,10 +173,9 @@ Changes one or more settings.
        and the scenario keeps its records and trains nothing. A running job goes on. The trainers reload and replay the
        records that no job consumed; the training start stays. Only the service token sets it.
 
-   ``training_mode`` : string
-       ``auto`` starts jobs on waiting samples and on training requests; ``manual`` on requests only. Running and
-       reserved jobs go on. The scenario keeps the mode across restarts and new recipes. A scenario that has never
-       set one takes its recipe's ``recipe.config.training-mode`` the first time it loads with a recipe that trains.
+       The scenario runs the recipe's training mode, ``recipe.config.training-mode``. To change the mode, mount the
+       recipe with the other mode. Running and reserved jobs go on. In ``manual``, no job starts from the samples that
+       wait.
 
    ``artifact_evaluation`` : object or null
        Evaluate each published checkpoint with the fields of `POST .../evaluations
@@ -213,7 +213,7 @@ Changes one or more settings.
        The component of ``served``; needed with several, not allowed with ``{}``.
 
 **Response:** 200 with ``scenario`` and each changed setting (``serving_config`` also with
-``effective_serving_config``). Reef applies ``recipe``, then ``training_mode``, ``artifact_evaluation`` and
+``effective_serving_config``). Reef applies ``recipe``, then ``artifact_evaluation`` and
 ``activation``, ``serving_config``, ``samples_config`` and ``served``; a failed key keeps the keys before it.
 
 **Errors:**
@@ -221,17 +221,17 @@ Changes one or more settings.
 .. container:: errors
 
    400
-       An empty body, an unknown key, an invalid value, a refused ``recipe`` (also a recipe that does not implement the
-       scenario's ``training_mode``), a component without a trainer, a field that the runtime refuses, ``served`` that
-       the runtime cannot hold or whose bytes are missing, or a service without control.
+       An empty body, an unknown key, an invalid value, ``training_mode`` (mount a recipe with
+       ``config.training_mode`` instead), a refused ``recipe`` (also a recipe whose stages do not implement its
+       training mode, or a recipe with ``pipeline.procedure`` and ``training_mode: auto``), a component without a
+       trainer, a field that the runtime refuses, ``served`` that the runtime cannot hold or whose bytes are missing,
+       or a service without control.
    403
        ``recipe`` without the service token.
    404
        An unknown artifact in ``served``.
    409
        ``served`` while a training commit waits.
-   501
-       A training mode that the pipeline does not support.
 
 Restore a commit
 ----------------

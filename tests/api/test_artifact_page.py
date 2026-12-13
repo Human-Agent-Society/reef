@@ -101,6 +101,12 @@ def _chain(tmp_path: Path) -> Dispatcher:
     scenario = dispatcher.get_or_create_scenario(SCENARIO)
     assert scenario is not None
 
+    def select_mode(training_mode: str) -> None:
+        # The pipeline's own switch, as a mount of a recipe with another mode gives the new instance.
+        with dispatcher.registry.lock_for(SCENARIO):
+            scenario.trainer.set_training_mode(training_mode)
+        dispatcher.local_workers.wake(scenario)
+
     async def run() -> None:
         client = TestClient(TestServer(create_app(dispatcher)))
         await client.start_server()
@@ -111,11 +117,11 @@ def _chain(tmp_path: Path) -> Dispatcher:
                 response = await client.post("/reef/train", headers=headers, json=body)
                 assert response.status == 200, await response.text()
                 await wait_for_rows(scenario, count)
-            dispatcher.set_training_mode(SCENARIO, "auto")
+            select_mode("auto")
             for record in report_records(SCENARIO, "3"):
                 dispatcher.accept_record(record)
             await wait_for_rows(scenario, 4)
-            dispatcher.set_training_mode(SCENARIO, "manual")
+            select_mode("manual")
             body = train_request(FOURTH, session="s4", artifact_id="rel-1")
             response = await client.post("/reef/train", headers=headers, json=body)
             assert response.status == 200, await response.text()

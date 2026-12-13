@@ -3,8 +3,11 @@
 import pytest
 from tests.support.procedures import ListedSteps
 
+from reef.control.recipe import Recipe
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.host import stages_from_json, stages_json
 from reef.control.recipe.interface import CallFinished, ProcessTrajectories, StartEvaluation
+from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.procedure import StepRunner
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -99,3 +102,19 @@ def test_a_recipe_mounts_the_rounds_procedure_by_its_reference() -> None:
         TrainingPipeline.of(
             stages_with({"module": "reef.control.recipe.rounds:Rounds", "config": bad}), PipelineContext("s")
         )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("data", [{}, {"training_mode": "manual"}, {"training-mode": "manual"}])
+def test_a_recipe_with_a_procedure_runs_manual(data: dict[str, str]) -> None:
+    recipe = load_recipe(Recipe, {"data": data, "pipeline": {"procedure": PROCEDURE}}, {})
+    assert recipe.training_mode == "manual"
+    assert load_recipe(Recipe, {"data": data}, {}).training_mode == ("manual" if data else "auto")
+
+
+@pytest.mark.unit
+def test_a_recipe_with_a_procedure_refuses_auto() -> None:
+    with pytest.raises(RecipeConfigError, match=r"pipeline\.procedure runs training_mode manual"):
+        load_recipe(Recipe, {"data": {"training_mode": "auto"}, "pipeline": {"procedure": PROCEDURE}}, {})
+    with pytest.raises(ValueError, match=r"pipeline\.procedure runs training_mode manual"):
+        Recipe(pipeline_stages=stages_with(PROCEDURE))

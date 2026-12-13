@@ -290,7 +290,6 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             served_models=coordination.served_models,
             training_requests=TrainingRequestQueue(self.queue),
             recipes=recipes,
-            runs_control=self.services.runs_control,
         )
         #: The loads of newer scenario instances, in a process that does not run control (``locked_scenario``).
         self.commit_follower = CommitFollower(self.registry)
@@ -466,12 +465,6 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         if current is None:
             raise RuntimeError("scenario creation returned no scenario")
         return current, created
-
-    def set_training_mode(self, scenario: str, training_mode: str) -> dict[str, Any]:
-        with self.registry.lock_for(scenario):
-            current = self.registry.set_training_mode(scenario, training_mode)
-            self.local_workers.wake(current)
-            return {"scenario": scenario, "training_mode": current.training_mode}
 
     def give_recipe_command(
         self, scenario: str, command: str, arguments: Mapping[str, JsonValue], component: str | None = None
@@ -1092,8 +1085,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
     def scenario_settings(self, scenario: str) -> dict[str, Any]:
         """The settings of an existing scenario as JSON, for ``GET /reef/scenarios/{scenario}/settings``.
 
-        ``training_mode`` is the stored mode, which control may have changed after this process loaded the
-        scenario, else the mode that the loaded scenario runs. ``artifact_evaluation`` and
+        ``training_mode`` is the mode of the recipe that the scenario runs (``Scenario.training_mode``), the mode
+        that ``/reef/status`` gives. ``artifact_evaluation`` and
         ``activation`` are the stored settings, or None. ``effective_activation`` is the rule that applies: the
         scenario's ``activation``, else the deployment's. ``serving_config`` is the stored serving config, and
         ``effective_serving_config`` the serving fields of each component with the values that the scenario serves
@@ -1121,9 +1114,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             component = None if stepping.job_loop is None else stepping.job_loop.component
             return {
                 "scenario": scenario,
-                "training_mode": (
-                    settings.training_mode if settings.training_mode in ("auto", "manual") else current.training_mode
-                ),
+                "training_mode": current.training_mode,
                 "artifact_evaluation": settings.artifact_evaluation,
                 "activation": settings.activation,
                 "effective_activation": self.registry.effective_activation(scenario, settings),

@@ -86,10 +86,9 @@ OLDER_BUILTIN_RECIPES: Mapping[str, OlderBuiltinRecipe] = {
 class ScenarioSettings:
     """The settings of one scenario, kept with its records and commits.
 
-    ``training_mode`` is the scenario's mode, ``auto`` or ``manual``. It is
-    ``None`` until the scenario first loads with a recipe that trains: control
-    then stores the recipe's mode, and the scenario keeps it until an update
-    selects another (``ScenarioRegistry.apply_stored_settings``). ``artifact_evaluation`` is the
+    ``training_mode`` is a string or ``None``, which Reef ignores since RFC #2117: a scenario runs the training
+    mode of the recipe that it mounts. The field stays so that stored settings still parse, and so that a write
+    keeps the stored value. Reef sets no new value. A later release removes the field. ``artifact_evaluation`` is the
     ``ArtifactEvaluationSettings`` as JSON that Reef evaluates each new
     artifact with (``None`` evaluates none). ``activation`` is the scenario's
     own activation rule as JSON: ``{"module": <built-in rule>, "config": {...}}``.

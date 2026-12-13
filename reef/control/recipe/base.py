@@ -114,9 +114,9 @@ class Recipe:
         "auto",
         help=(
             "auto starts a job when job_samples untrained samples wait; manual starts a job only for a "
-            "POST /reef/train request. A request trains in both modes. A scenario with no mode yet takes this mode "
-            "when it first loads with a recipe that trains, and keeps it: a scenario update (training_mode) "
-            "changes it, a new recipe does not."
+            "POST /reef/train request. A request trains in both modes. A scenario runs the mode of the recipe that "
+            "it mounts: mount a recipe with another mode to change it. A recipe with pipeline.procedure runs manual, "
+            "and refuses auto."
         ),
     )
     #: The deployment's ``pipeline`` section over :meth:`pipeline_spec`; None is the recipe's stages with no config.
@@ -127,9 +127,19 @@ class Recipe:
     configured_report: type[Report] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Check ``training_mode`` and the stage classes. A subclass that defines ``__post_init__`` calls this one."""
+        """Check ``training_mode`` and the stage classes. A subclass that defines ``__post_init__`` calls this one.
+
+        A recipe with a procedure (``PipelineSettings.procedure``) runs ``manual``: the procedure starts each job
+        with a ``train`` step, so a second source of jobs is refused.
+        """
         if self.training_mode not in ("auto", "manual"):
             raise ValueError("training_mode must be 'auto' or 'manual'")
+        procedure = None if self.pipeline_stages is None else self.pipeline_stages.procedure
+        if self.training_mode == "auto" and procedure is not None:
+            raise ValueError(
+                "a recipe with pipeline.procedure runs training_mode manual: its procedure starts each job. "
+                "Remove training_mode auto, or set it to manual"
+            )
         # The stages' classes fail the deployment here, not the first scenario.
         self.stages()
 

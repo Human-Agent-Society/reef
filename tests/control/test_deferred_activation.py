@@ -121,7 +121,7 @@ def test_a_request_trains_while_the_selected_artifact_does_not_serve(deferred_fa
     """A request names its samples, so it does not wait for inference, also when no artifact serves."""
     factory, runtime, _ = deferred_factory
     with closing(factory.load_or_create("math")) as scenario:
-        scenario.set_training_mode("manual")
+        scenario.trainer.set_training_mode("manual")
         for record in _records(1, scenario.serving_artifact_id(), "math"):
             scenario.records.append(record)
         make_samples(scenario)
