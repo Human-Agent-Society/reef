@@ -151,6 +151,17 @@ training_mode, status, parameters_schema, report_schema}``. ``jobs`` names the r
 <http-api-records.rst#post-reef-report>`__ body that the recipe's report type takes, or null when the recipe has no
 report type. Reef can still refuse a valid body, for a rule between fields or for a reference.
 
+For a scenario with ``Directed``, read ``status.procedure`` after the procedure starts.
+
+- ``available_commands`` lists the commands that the current status allows.
+- While ``status`` is ``waiting``, ``number`` is the next step number. Use it as ``expected_step`` when you
+  `give the recipe a command`_.
+- While waiting, ``step_options`` gives the available ``kinds``, ``remaining_steps``, ``remaining_trainings``
+  and ``max_concurrent_rollouts``. A null limit means the procedure sets no such limit. Check ``kinds`` first.
+  For example, after the last training, the client can still evaluate the new artifact if the procedure allows it.
+- ``procedure.steps`` holds the history of the current run. See
+  `A procedure that a client drives <../user-guide/recipes/recipe-classes.rst#a-procedure-that-a-client-drives>`__.
+
 Update settings
 ---------------
 
@@ -361,6 +372,11 @@ commands. A recipe that names none refuses every command.
    * - ``component``
      - The component whose recipe gets the command. Required when the scenario trains more than one component.
 
+For a ``Directed`` step, you can set ``arguments.expected_step`` to the integer ``number`` from the
+waiting procedure. If a response is lost, repeat the command with the same number. A later step cannot accept
+it. To choose a new step, `read the client contract`_ again. Without this guard, the same command can start
+another step when the procedure next waits.
+
 **Response:** 200 with ``{scenario, status}``. ``status`` is the recipe's status after the command.
 
 **Errors:**
@@ -368,7 +384,8 @@ commands. A recipe that names none refuses every command.
 .. container:: errors
 
    400
-       The recipe does not name the command, or the scenario trains several components and ``component`` is absent.
+       The recipe refuses the command or its arguments, or the scenario trains several components and ``component``
+       is absent. A stale ``expected_step`` leaves the procedure unchanged.
    404
        Unknown scenario.
 

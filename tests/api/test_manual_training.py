@@ -23,6 +23,7 @@ from tests.support.harness_jobs import (
 )
 from tests.support.harness_service import (
     catalog,
+    drive_job,
     drive_trainer_job,
     harness_dispatcher,
     job_backend,
@@ -41,6 +42,7 @@ from tests.support.runtime_stubs import (
     live_objects,
 )
 from tests.support.samples_service import make_samples as produce_samples
+from tests.support.samples_service import without_samples_worker
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples, threshold_pipeline
 from tests.support.trainers import give_requests
@@ -55,7 +57,7 @@ from reef.control.recipe import Recipe
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.interface import CallFinished, RequestTraining
-from reef.control.recipe.stages import PipelineSpec
+from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
@@ -1745,3 +1747,82 @@ def test_a_training_request_that_a_recipe_asks_for_is_filed_once_and_trains(tmp_
     runner.make(RecipeCall("none", trainer, RequestTraining("round-3", body)))
     [unknown] = calls.take("none", trainer)
     assert "unknown scenario" in unknown.error
+
+
+def test_replaying_a_training_call_reuses_an_old_request_only_in_its_scenario(tmp_path):
+    recipe, live = recipe_in("manual", tmp_path, lambda workspace, services: None)
+    with closing(harness_dispatcher(tmp_path, recipe, live, hold_local_cycles=True)) as dispatcher:
+        first = dispatcher.get_or_create_scenario("first")
+        second = dispatcher.get_or_create_scenario("second")
+        calls = RecipeCalls()
+        runner = RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher))
+        decision = RequestTraining("step-0-0", train_body("train"))
+        old_id = "recipe:0::step-0-0"
+        dispatcher.accept_request(first.name, decision.request, request_id=old_id)
+
+        for scenario in (first, second):
+            call = RecipeCall(scenario.name, "", decision)
+            runner.make(call)
+            runner.make(call)
+            request_id = old_id if scenario is first else call.key
+            accepted = CallFinished(decision.call_id, result={"request_id": request_id, "samples": 0})
+            assert calls.take(scenario.name, "") == [accepted, accepted]
+            assert [queued.id for queued in scenario.training_requests.queued()] == [request_id]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("case", ["late_ack", "reload", "reject", "cancel"])
+def test_directed_observes_the_end_of_a_training_request_once(tmp_path, case):
+    def method(workspace, services):
+        # The harness scorer gives one point for the marker. Without it both trees score zero.
+        rules = "other rules\n" if case == "reject" else "marker rules\n"
+        workspace.write_tree(workspace.tree().apply(TreePatch(changed_rules(rules))))
+        workspace.write_output("changed rules", {})
+
+    recipe, live = recipe_in("manual", tmp_path, method, evaluation={"policy": "compare", "statistic": "mean"})
+    procedure = {"module": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}
+    stages = PipelineSettings.from_setting({"procedure": procedure}, spec=recipe.pipeline_spec(), environ={})
+    recipe, live = rebuilt_recipe(recipe, live, pipeline_stages=stages)
+    calls = RecipeCalls()
+    dispatcher = harness_dispatcher(tmp_path, recipe, replace(live, recipe_calls=calls), hold_local_cycles=True)
+    with closing(without_samples_worker(dispatcher)):
+        scenario = dispatcher.get_or_create_scenario("s")
+        pipeline = scenario.trainer.pipeline
+        produce_samples(scenario)
+        dispatcher.give_recipe_command("s", "step", {"kind": "train", "request": train_body("train")})
+        call = calls.submitted.get_nowait()
+        RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher)).make(call)
+        # For late_ack the pipeline reads the request ID only after the job ends.
+        if case != "late_ack":
+            produce_samples(scenario)
+        assert pipeline.read_state("procedure")["request_id"] == (None if case == "late_ack" else call.key)
+        if case == "cancel":
+            cancelled = dispatcher.cancel_request("s", call.key)
+            assert cancelled.queued and cancelled.job is None
+            scenario.commit(scenario.next_commit())
+        else:
+            drive_job(scenario)
+
+        if case == "reload":
+            # The new pipeline starts with the acknowledged step and sees no new commits.
+            scenario = dispatcher.registry.reload("s")
+            assert scenario.trainer.pipeline is not pipeline
+            pipeline = scenario.trainer.pipeline
+        produce_samples(scenario)
+        state = pipeline.read_state("procedure")
+        produce_samples(scenario)
+        assert pipeline.read_state("procedure") == state and calls.submitted.empty()
+        [step] = state["procedure"]["steps"]
+        if case == "cancel":
+            assert state["status"] == "paused" and "cancelled by request" in state["reason"]
+            assert job_events(dispatcher) == []
+            return
+        assert state["status"] == "waiting"
+        result = step["result"]
+        assert result["request_id"] == call.key and result["job_id"]
+        assert job_events(dispatcher).count(("train", "submitted")) == 1
+        if case == "reject":
+            assert result["artifact_id"] is None and result["outcome"] == "rejected"
+            assert "0.0000 against 0.0000" in result["reason"]
+        else:
+            assert result["artifact_id"] == dispatcher.list_artifacts("s")[0]["artifact_id"]

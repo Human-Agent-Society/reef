@@ -164,11 +164,16 @@ def test_a_result_that_the_procedure_rejects_pauses_it_at_the_same_step() -> Non
 def test_a_new_runner_goes_on_with_the_stored_step_after_a_restart() -> None:
     control = StateOnly()
     first = StepRunner(NoRecipe(), OneRound())
-    control.give(first, TimePassed(1.0))
+    with pytest.raises(ValueError, match="only a paused procedure retries"):
+        control.give(first, CommandGiven("retry"))
+    assert first.run is None
+    assert control.give(first, TimePassed(1.0)) == [StartEvaluation("step-0-0", ROLLOUT.request)]
     control.give(first, CallFinished("step-0-0", result=EVALUATED))
 
     # Control asks for the stored step again, with the same call ID, and does its work once.
     second = StepRunner(NoRecipe(), OneRound())
+    with pytest.raises(ValueError, match="only a paused procedure retries"):
+        control.give(second, CommandGiven("retry"))
     assert control.give(second, TimePassed(2.0)) == [ProcessTrajectories("step-1-0", PROCESS.request)]
     assert control.give(second, CallFinished("step-1-0", result=PROCESSED)) == [
         RequestTraining("step-2-0", TRAIN.request)
@@ -232,7 +237,9 @@ def test_a_waiting_procedure_takes_its_next_step_from_a_command_of_its_own() -> 
         control.give(runner, CommandGiven("retry"))
     with pytest.raises(ValueError, match="no such step"):
         control.give(runner, CommandGiven("go", {"kind": "generate", "request": {}}))
-    assert run_of(control) == waiting, "a refused command changes nothing"
+    with pytest.raises(ValueError, match="start_id"):
+        control.give(runner, CommandGiven("go", {"kind": "evaluate", "request": {"start_id": "mine"}}))
+    assert runner.run == run_of(control) == waiting, "a refused command changes nothing"
 
     # The step takes the number that the procedure waited with, and runs as the step of any procedure.
     assert control.give(runner, CommandGiven("go", ROLLOUT.to_json())) == [

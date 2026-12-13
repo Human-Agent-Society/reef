@@ -30,7 +30,7 @@ from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.errors import ReefError, ScenarioNotFoundError
 from reef.core.values import JsonValue
 from reef.storage.scenario.evaluations import EvaluationRecipeCall
-from reef.train.training_requests import request_of
+from reef.train.training_requests import ScenarioTrainingRequests, request_of
 
 logger = logging.getLogger(__name__)
 
@@ -135,7 +135,10 @@ class RecipeCallRunner:
                 )
                 self.open_evaluations[(call.scenario, stored.evaluation_id)] = call
             elif isinstance(decision, RequestTraining):
-                item = self.dispatcher.accept_request(call.scenario, decision.request, request_id=call.key)
+                # A restart can replay a request that an earlier version filed under the scenario-local ID.
+                previous = ScenarioTrainingRequests(self.dispatcher.queue, call.scenario).get(call.local_key)
+                request_id = call.key if previous is None else previous.id
+                item = self.dispatcher.accept_request(call.scenario, decision.request, request_id=request_id)
                 result = {"request_id": item.id, "samples": len(request_of(item).samples)}
                 self.calls.deliver(call, CallFinished(decision.call_id, result=result))
             else:

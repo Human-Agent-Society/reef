@@ -4237,16 +4237,22 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
                 await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
             assert (await finished(client, evaluation_id))["state"] == "finished"
 
+            # A subagent's conversation is a second trajectory of the same scored rollout.
+            summary = EvaluationCallSummary(0, 0, 1, 1, "/v1/chat/completions", 200, 5.0, 0.1, 3, 1, "stop", 0)
+            question = {"messages": [{"role": "user", "content": "check the sum"}]}
+            reply = {"choices": [{"message": {"role": "assistant", "content": "correct"}}]}
+            call = EvaluationCall(summary, question, reply)
+            dispatcher.candidates.add_evaluation_call("s", evaluation_id, artifact_id, call)
             for _ in range(2):
                 await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
             result = processor.end("s", "s", "run-1")
-            assert result == {"set": result["set"], "read": 2, "kept": 1}
+            assert result == {"set": result["set"], "read": 2, "kept": 1, "trajectory_count": 2}
             store = dispatcher.data_store
             (written,) = store.stored_sets("s", "trajectory_set", source_key="recipe-run:s:run-1")
             assert (written.name, written.attributes["title"]) == (result["set"], "rounds round 1")
             items = store.query("s", kind="trajectory", trajectory_set=result["set"])
-            assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add"]
-            assert len(items) == 1, "a second start of the run writes no second item"
+            assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add", "add"]
+            assert len(items) == result["trajectory_count"], "a second start of the run writes no duplicate items"
 
             # Without min_score, every scored rollout stays; another run writes another set.
             await asyncio.to_thread(
@@ -4254,6 +4260,7 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             )
             everything = processor.end("s", "s", "run-2")
             assert (everything["read"], everything["kept"]) == (2, 2) and everything["set"] != result["set"]
+            assert everything["trajectory_count"] == 3
 
             for refused, message in (
                 ({"evaluation_id": "none", "name": "x"}, "has no evaluation 'none'"),

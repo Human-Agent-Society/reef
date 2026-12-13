@@ -17,13 +17,13 @@ the score on one fixed set of tasks; the score then says nothing of other tasks.
 The procedure activates no artifact: a person serves the best one. Its state holds every round and the number of
 the best one, so a client reads the history in the recipe's status.
 
-The procedure asks the trajectory processor with a request of its own shape, and reads two keys of the result:
+The procedure asks the trajectory processor for a set and reads its counts:
 
 - The request is the config ``process`` with two more keys: ``evaluation_id``, the evaluation whose rollouts the run
   reads, and ``name``, a name for the trajectory set that the run writes, ``<set_prefix> round <number>``.
-- The result holds ``set``, the name by which a training request names the set that the run wrote (``sets``), and
-  ``kept``, the number of trajectories that the run kept. The processor chooses ``set``: a deployment can keep its
-  sets by an ID of its own.
+- The result holds ``set``, the name by which a training request names the set, and ``kept``, the number of
+  rollouts kept. ``min_samples`` uses ``trajectory_count``, the number of trajectories in the set. A processor that
+  omits ``trajectory_count`` gives the trajectory count in ``kept``.
 """
 
 from __future__ import annotations
@@ -237,10 +237,10 @@ class Rounds(Procedure):
     State: ``{"phase", "rounds", "best"}``. ``phase`` names the step that runs: ``base`` (the scoring of round 0),
     ``rollout``, ``process``, ``train`` or ``score``. ``rounds`` holds one object for each round, in order, with what
     the round made so far: ``number``, ``artifact_id`` (the artifact of its rollouts), ``rollout``
-    (``evaluation_id``, ``mean_score``), ``set`` and ``kept``, ``training`` (``request_id``, ``job_id``),
-    ``new_artifact_id``, ``score`` (``evaluation_id``, ``mean_score``) and ``improved``. Round 0 has only ``number``,
-    ``new_artifact_id``, the start artifact, and ``score``. ``best`` is the number of the round with the highest
-    score, the earlier one among equals, or None before round 0 has its score.
+    (``evaluation_id``, ``mean_score``), ``set``, ``kept`` and any ``trajectory_count``, ``training`` (``request_id``,
+    ``job_id``), ``new_artifact_id``, ``score`` (``evaluation_id``, ``mean_score``) and ``improved``. Round 0 has only
+    ``number``, ``new_artifact_id`` (the start artifact) and ``score``. ``best`` is the number of the first round
+    to reach the highest score, or None before round 0 has its score.
 
     Purpose: a recipe names it in ``pipeline.procedure``.
     """
@@ -327,14 +327,22 @@ class Rounds(Procedure):
 
         if phase == "process":
             kept, written = result.get("kept"), result.get("set")
-            if isinstance(kept, bool) or not isinstance(kept, int) or not isinstance(written, str) or not written:
+            if type(kept) is not int or kept < 0 or not isinstance(written, str) or not written:
                 raise StepRejectedError("the trajectory processor's result names no set and no kept count")
+            trajectory_count = result.get("trajectory_count", kept)
+            if type(trajectory_count) is not int or trajectory_count < 0:
+                raise StepRejectedError("the trajectory processor's trajectory_count must be a non-negative integer")
             current["set"], current["kept"] = written, kept
-            if kept < settings.min_samples:
-                reason = f"round {current['number']} kept {kept} trajectories, fewer than {settings.min_samples}"
+            if "trajectory_count" in result:
+                current["trajectory_count"] = trajectory_count
+            if trajectory_count < settings.min_samples:
+                reason = (
+                    f"round {current['number']} kept {trajectory_count} trajectories, "
+                    f"fewer than {settings.min_samples}"
+                )
                 return Finish(reason), stored(rounds, "process", best)
             every = settings.data_policy == "all_rounds"
-            sets = [item["set"] for item in rounds if item.get("kept")] if every else [current["set"]]
+            sets = [item["set"] for item in rounds if "set" in item] if every else [current["set"]]
             training: dict[str, Any] = {
                 "text": f"{settings.set_prefix} round {current['number']}",
                 "session": "",

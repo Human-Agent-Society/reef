@@ -16,8 +16,13 @@ from reef.control.recipe.procedure import RunState, StepRunner
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
 
-EVALUATE = {"artifact_id": "a0", "task_names": ["add", "sort"], "rollouts_per_task": 4}
-TRAIN = {"text": "round 1", "sets": [{"name": "kept"}], "train_from": "a0"}
+EVALUATE = {
+    "artifact_id": "a0",
+    "harness": {"name": "terminus-2"},
+    "task_names": ["add", "sort"],
+    "rollouts_per_task": 4,
+}
+TRAIN = {"text": "round 1", "session": "", "artifact_id": "", "sets": [{"name": "kept"}], "train_from": "a0"}
 
 
 @pytest.mark.unit
@@ -45,6 +50,7 @@ def test_a_client_gives_each_step_and_the_state_keeps_its_note_and_its_result() 
                 "note": "Baseline before training.",
                 "request": {
                     "artifact_id": "a0",
+                    "harness": {"name": "terminus-2"},
                     "rollouts_per_task": 4,
                     "max_concurrent_rollouts": 16,
                     "task_count": 2,
@@ -70,7 +76,13 @@ def test_a_client_gives_each_step_and_the_state_keeps_its_note_and_its_result() 
     ("arguments", "message"),
     [
         ({"kind": "process", "request": {}}, "kind is one of \\['evaluate', 'train'\\], not 'process'"),
+        ({"kind": ["train"], "request": TRAIN}, "kind is one of"),
         ({"kind": "evaluate", "request": {**EVALUATE, "max_concurrent_rollouts": 64}}, "from 1 to 16"),
+        ({"kind": "evaluate", "request": {**EVALUATE, "start_id": "mine"}}, "start_id"),
+        ({"kind": "evaluate", "request": {**EVALUATE, "artifact_id": ""}}, "non-empty artifact_id"),
+        ({"kind": "evaluate", "request": {"artifact_id": "a0"}}, "exactly one of harness and model"),
+        ({"kind": "train", "request": {"text": "round 1"}}, "session must be a string"),
+        ({"kind": "train", "request": {**TRAIN, "sets": []}}, "sets must be a non-empty list"),
         ({"kind": "evaluate", "request": []}, "request is a JSON object"),
         ({"kind": "evaluate", "request": EVALUATE, "note": ""}, "note is a non-empty string"),
         ({"kind": "evaluate", "request": EVALUATE, "why": "x"}, "unknown keys \\['why'\\]"),
@@ -84,7 +96,10 @@ def test_a_step_that_breaks_a_limit_is_refused_and_the_procedure_waits_on(argume
     before = run_of(control)
     with pytest.raises(ValueError, match=message):
         control.give(runner, CommandGiven("step", arguments))
-    assert run_of(control) == before
+    assert run_of(control) == runner.run == before
+    assert control.give(runner, CommandGiven("step", {"kind": "train", "request": TRAIN})) == [
+        RequestTraining("step-0-0", TRAIN)
+    ]
 
 
 @pytest.mark.unit
@@ -106,7 +121,9 @@ def test_a_client_finishes_the_procedure_with_a_reason() -> None:
         ({"max_iterations": 0}, "max_iterations is a positive integer"),
         ({"max_steps": 0}, "max_steps is a positive integer"),
         ({"max_steps": 2, "kinds": []}, "kinds is a non-empty list"),
+        ({"max_steps": 2, "kinds": [[]]}, "kinds is a non-empty list"),
         ({"max_steps": 2, "kinds": ["generate"]}, "kinds is a non-empty list"),
+        ({"max_iterations": 2, "kinds": ["evaluate"]}, "max_steps is required"),
         ({"max_steps": 2, "max_concurrent_rollouts": 0}, "max_concurrent_rollouts is a positive integer"),
         ({"max_steps": 2, "proposal": "x"}, "unknown keys \\['proposal'\\]"),
     ],
@@ -137,8 +154,11 @@ def test_the_steps_fall_into_iterations_and_the_last_iteration_ends_the_procedur
     runner = StepRunner(NoRecipe(), Directed.from_config({"max_iterations": 2}))
     control.give(runner, TimePassed(1.0))
     # Iteration 1: a baseline, rollouts, processing, a training, and the score of the new artifact.
-    for number, kind in enumerate(["evaluate", "evaluate", "process", "train", "evaluate"]):
-        ended_step(control, runner, kind, TRAIN if kind == "train" else EVALUATE if kind == "evaluate" else {}, number)
+    ended_step(control, runner, "evaluate", EVALUATE, 0)
+    ended_step(control, runner, "evaluate", EVALUATE, 1)
+    ended_step(control, runner, "process", {}, 2)
+    ended_step(control, runner, "train", TRAIN, 3)
+    ended_step(control, runner, "evaluate", {**EVALUATE, "artifact_id": "a3"}, 4)
     # Iteration 2: its training is the last one the procedure takes.
     ended_step(control, runner, "evaluate", EVALUATE, 5)
     ended_step(control, runner, "train", TRAIN, 6)
@@ -146,7 +166,7 @@ def test_the_steps_fall_into_iterations_and_the_last_iteration_ends_the_procedur
         control.give(runner, CommandGiven("step", {"kind": "train", "request": TRAIN}))
     ended_step(control, runner, "process", {}, 7)
     assert run_of(control).status == "waiting"
-    ended_step(control, runner, "evaluate", EVALUATE, 8)
+    ended_step(control, runner, "evaluate", {**EVALUATE, "artifact_id": "a6"}, 8)
     finished = run_of(control)
     assert (finished.status, finished.reason) == ("finished", "the procedure ran its 2 iterations")
     assert [step["iteration"] for step in finished.procedure["steps"]] == [1, 1, 1, 1, 1, 2, 2, 2, 2]
@@ -172,7 +192,90 @@ def test_two_trainings_in_a_row_are_two_iterations_and_the_last_score_ends_the_p
     ended_step(control, runner, "train", TRAIN, 0)
     ended_step(control, runner, "train", TRAIN, 1)
     assert run_of(control).status == "waiting"
+    assert runner.status()["procedure"]["step_options"] == {
+        "kinds": ["evaluate", "process"],
+        "remaining_steps": None,
+        "remaining_trainings": 0,
+        "max_concurrent_rollouts": None,
+    }
+    # Scoring the previous artifact or getting no score for the new one leaves the last iteration open.
     ended_step(control, runner, "evaluate", EVALUATE, 2)
+    score_new = CommandGiven("step", {"kind": "evaluate", "request": {**EVALUATE, "artifact_id": "a1"}})
+    control.give(runner, score_new)
+    control.give(runner, CallFinished("step-3-0", result={"evaluation_id": "e3", "mean_score": None}))
+    assert run_of(control).status == "waiting"
+    control.give(runner, score_new)
+    control.give(runner, CallFinished("step-4-0", result={"evaluation_id": "e4", "mean_score": 0.0}))
     finished = run_of(control)
     assert (finished.status, finished.reason) == ("finished", "the procedure ran its 2 iterations")
-    assert [step["iteration"] for step in finished.procedure["steps"]] == [1, 2, 2]
+    assert [step["iteration"] for step in finished.procedure["steps"]] == [1, 2, 2, 2, 2]
+
+
+@pytest.mark.unit
+def test_expected_step_guards_against_delayed_commands_even_after_a_restart() -> None:
+    control = StateOnly()
+    runner = StepRunner(NoRecipe(), Directed.from_config({"max_steps": 3}))
+    control.give(runner, TimePassed(1.0))
+    step = {"kind": "evaluate", "request": EVALUATE}
+    first = CommandGiven("step", {**step, "expected_step": 0})
+    assert control.give(runner, first) == [StartEvaluation("step-0-0", EVALUATE)]
+    control.give(runner, CallFinished("step-0-0", result={"evaluation_id": "e0", "mean_score": 0.5}))
+    with pytest.raises(ValueError, match="expected_step"):
+        control.give(runner, first)
+    control.give(runner, CommandGiven("restart", {}))
+    before = run_of(control)
+    for stale in (0, 1, 2.0, True, None):
+        with pytest.raises(ValueError, match="expected_step"):
+            control.give(runner, CommandGiven("step", {**step, "expected_step": stale}))
+        assert run_of(control) == runner.run == before
+    assert control.give(runner, CommandGiven("step", {**step, "expected_step": 2})) == [
+        StartEvaluation("step-2-0", EVALUATE)
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("metrics", "outcome"),
+    [
+        ({"selection": {"selected": False, "reason": "score tied"}}, "rejected"),
+        ({"skipped": "no change"}, "skipped"),
+        ({}, None),
+    ],
+)
+def test_a_restored_training_waits_for_the_same_request_and_accounts_for_no_artifact(metrics, outcome) -> None:
+    control = StateOnly()
+    procedure = Directed.from_config({"max_iterations": 1})
+    first = StepRunner(NoRecipe(), procedure)
+    control.give(first, CommandGiven("step", {"kind": "train", "request": TRAIN}))
+    control.give(first, CallFinished("step-0-0", result={"request_id": "r1"}))
+
+    runner = StepRunner(NoRecipe(), procedure)
+    assert control.give(runner, TimePassed(1.0)) == [], "the training request is already queued"
+    job = JobOutcome("job-1", "harness", "finished", metrics)
+    assert control.give(runner, JobEnded("job-1", job, "r1", None)) == []
+    run = run_of(control)
+    if outcome is None:
+        assert run.status == "paused" and "made no artifact" in run.reason
+        assert runner.status()["procedure"]["available_commands"] == ["restart", "retry", "stop"]
+    else:
+        assert run.status == "finished"
+        result = run.procedure["steps"][0]["result"]
+        assert result["outcome"] == outcome and result["reason"] in ("score tied", "no change")
+        assert result["artifact_id"] is None
+
+
+@pytest.mark.unit
+def test_a_lower_step_limit_applies_to_a_waiting_procedure_after_reload() -> None:
+    control = StateOnly()
+    runner = StepRunner(NoRecipe(), Directed.from_config({"max_steps": 3}))
+    ended_step(control, runner, "evaluate", EVALUATE, 0)
+    runner = StepRunner(NoRecipe(), Directed.from_config({"max_steps": 1}))
+    control.give(runner, TimePassed(1.0))
+    waiting = runner.status()["procedure"]
+    assert waiting["step_options"]["remaining_steps"] == 0 and waiting["step_options"]["kinds"] == []
+    assert waiting["available_commands"] == ["finish", "restart", "stop"]
+    with pytest.raises(ValueError, match="reached its limit"):
+        control.give(runner, CommandGiven("step", {"kind": "evaluate", "request": EVALUATE}))
+    assert runner.status()["procedure"] == waiting
+    control.give(runner, CommandGiven("finish", {"reason": "budget used"}))
+    assert run_of(control).status == "finished"

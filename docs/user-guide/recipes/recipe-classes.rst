@@ -494,9 +494,11 @@ page describe. A recipe file names the class in ``pipeline.procedure``
 
    class Procedure:                               # reef/control/recipe/procedure.py
        commands: frozenset[str] = frozenset()
+       accepts_unpublished_training: bool = False
        @classmethod
        def from_config(cls, config: Mapping[str, Any]) -> Self
        def next_step(self, state, step, result) -> tuple[Step | Finish | Await, state]
+       def step_options(self, state) -> dict[str, JsonValue] | None
        def command(self, state, name, arguments) -> tuple[Step | Finish | Await, state]
 
 - ``from_config`` builds the procedure from ``pipeline.procedure.config``. Raise ``PluginConfigError`` for a config
@@ -514,6 +516,8 @@ page describe. A recipe file names the class in ``pipeline.procedure``
   Reef calls ``command`` with the command's name and its ``arguments``. ``command`` returns what ``next_step``
   returns. It raises ``ValueError`` for a command that it refuses, and the client gets the message
   (`A procedure that a client drives`_).
+- For a ``step`` command, ``step_options`` can return a JSON object describing the options while the procedure
+  waits. Reef then checks and removes any ``expected_step`` before calling ``command``. The default returns ``None``.
 
 A ``Step`` has a ``kind`` and a ``request``:
 
@@ -526,19 +530,27 @@ A ``Step`` has a ``kind`` and a ``request``:
      - ``result``
    * - ``evaluate``
      - The body of an evaluation request of the scenario
-       (`Evaluations <../../reference/http-api-evaluation.rst>`__), without ``start_id``.
+       (`Evaluations <../../reference/http-api-evaluation.rst>`__). Name the ``artifact_id`` and exactly one of
+       ``harness`` and ``model``. Omit ``start_id``.
      - ``evaluation_id``, ``mean_score`` and ``evaluation``, the score of each rollout.
    * - ``process``
      - The request of the deployment's trajectory processor. Reef's own processor takes ``evaluation_id``, an ended
        evaluation of the scenario, ``name``, the title of the trajectory set that it writes, and optionally
        ``min_score``. It keeps the scored rollouts with at least that score, or every scored rollout. A deployment
        can have another processor, with a request of its own.
-     - The processor's result, such as the name of the trajectory set that it wrote.
+     - Reef's processor returns the set name (``set``), scored rollouts read (``read``) and kept (``kept``), and
+       trajectories written (``trajectory_count``). One rollout can have several scored conversations.
    * - ``train``
-     - The body of a training request (``POST /reef/train``): ``text``, the ``sets`` or ``samples`` to train,
-       ``train_from`` and ``parameters``.
+     - The body of a `training request <../../reference/http-api-training.rst#request-training>`__.
+       Include ``text``, ``session`` and ``artifact_id``. The last two can be empty strings. Use ``train_from`` to
+       choose the starting artifact.
      - ``request_id``, ``job_id``, ``artifact_id``, the artifact of the job's last checkpoint, and the job's
        ``metrics``.
+
+By default, a job that produces no artifact pauses the procedure. Set ``accepts_unpublished_training = True``
+to receive a result when selection rejects the candidate or the job skips training. The result has a null
+``artifact_id``, an ``outcome`` of ``rejected`` or ``skipped``, and a ``reason``. A failed job always pauses the
+procedure.
 
 This procedure evaluates the artifact of its config once, and then finishes:
 
@@ -573,7 +585,7 @@ Rounds
 #. An evaluation scores the new artifact on the scoring tasks. The round improved when its score is more than
    ``min_improvement`` above the best score before it.
 
-The procedure serves no artifact: a person serves the best one. Its state, in the recipe's status, holds each round
+To let a person serve the best artifact, set ``activation.module`` to ``never``. The procedure's state holds each round
 (its evaluations, its set, its training request and job, its new artifact, its score) and ``best``, the number of the
 round with the highest score.
 
@@ -597,8 +609,7 @@ round with the highest score.
      - required
    * - ``process``
      - The keys of each request to the trajectory processor. The round adds ``evaluation_id`` and ``name``, a name
-       for the set that the run writes. The processor's result holds ``set``, the name by which a training request
-       names that set, and ``kept``, the number of trajectories that it kept.
+       for the set that the run writes. The processor must return ``set`` and ``kept``.
      - ``{}``
    * - ``set_prefix``
      - The name that a round gives its set is ``<set_prefix> round <number>``.
@@ -626,7 +637,8 @@ round with the highest score.
      - From 0 to 1.
      - 0
    * - ``min_samples``
-     - The procedure finishes when a round keeps fewer trajectories.
+     - Finish when ``trajectory_count`` is below this number. A custom processor that omits ``trajectory_count``
+       must give the trajectory count in ``kept``.
      - 1
    * - ``min_scored_fraction``
      - The fraction of an evaluation's scheduled rollouts that must have a score for the evaluation to score an
@@ -644,19 +656,41 @@ round makes them with the artifact of the round before. The score of such rounds
 A procedure that a client drives
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-``reef.control.recipe.directed:Directed`` takes the steps that a client gives, such as an agent that reads the
-results and the trajectories and decides the next step. It waits at its start and after each step. The client then
-gives the recipe one of two commands (`Give the recipe a command
-<../../reference/http-api-scenarios.rst#give-the-recipe-a-command>`__):
+``reef.control.recipe.directed:Directed`` lets a client, such as an agent, read each result and choose the next
+step. Check ``pipeline.procedure`` in the scenario's entry of ``GET /reef/status``. When its ``status`` is
+``waiting``, `give the recipe a command
+<../../reference/http-api-scenarios.rst#give-the-recipe-a-command>`__.
 
-- ``step`` with ``{kind, request, note?}``: take a step of ``kind`` with ``request``, as in the table of steps above.
-  ``note`` is the client's reason for the step, at most 4,000 characters.
-- ``finish`` with ``{reason}``: end the procedure.
+- ``step`` takes ``kind`` and ``request`` as in the table above. Optionally give a ``note`` explaining the step.
+- ``finish`` ends the procedure with a required ``reason``. Both ``note`` and ``reason`` take 1 to 4,000 characters.
+
+The optional integer ``arguments.expected_step`` guards against a delayed or repeated ``step``. It must match the
+waiting procedure's ``number``. Read the number again after ``restart``. It advances even though the step history
+starts over.
+
+For example, evaluate artifact ``a0`` on task ``add``. Replace the example IDs and task name with your own.
 
 .. code:: json
 
-   {"command": "step", "arguments": {"kind": "evaluate", "note": "Baseline before training.",
-     "request": {"artifact_id": "artifact:...", "task_names": ["..."], "rollouts_per_task": 1}}}
+   {"command": "step", "arguments": {"kind": "evaluate", "expected_step": 0,
+     "request": {"artifact_id": "a0", "harness": {"name": "terminus-2"}, "task_names": ["add"]}}}
+
+Check the status after each step. Once the procedure waits again, pass the evaluation's ``evaluation_id`` to
+Reef's processor.
+
+.. code:: json
+
+   {"command": "step", "arguments": {"kind": "process", "expected_step": 1,
+     "request": {"evaluation_id": "e1", "name": "add rollouts"}}}
+
+If ``trajectory_count`` is positive, train on the returned ``set`` (here ``s1``). Then evaluate the new ``artifact_id``
+if the job made one.
+
+.. code:: json
+
+   {"command": "step", "arguments": {"kind": "train", "expected_step": 2,
+     "request": {"text": "Train on add", "session": "", "artifact_id": "", "sets": [{"name": "s1"}],
+       "train_from": "a0"}}}
 
 .. list-table::
    :header-rows: 1
@@ -666,10 +700,10 @@ gives the recipe one of two commands (`Give the recipe a command
      - Meaning
      - Default
    * - ``max_steps``
-     - The procedure finishes when this many steps ended.
+     - Finish after this many steps, even if the last artifact has no score.
      - none
    * - ``max_iterations``
-     - The procedure takes at most this many trainings, and finishes when its last iteration ended.
+     - Take at most this many training steps. Finish when the last iteration ends.
      - none
    * - ``kinds``
      - The step kinds that a client can give.
@@ -678,16 +712,22 @@ gives the recipe one of two commands (`Give the recipe a command
      - The highest limit of an evaluation step. A step that names no limit gets this one.
      - none
 
-A config has ``max_steps``, ``max_iterations`` or both. The steps fall into iterations, as the rounds of
-``Rounds``: an iteration ends with the first evaluation after its training, which scores the new artifact, and the
-next step starts the next iteration. A second training in one iteration also starts the next iteration. Without
-the ``evaluate`` kind, an iteration ends with its training.
+Set ``max_steps``, ``max_iterations`` or both to positive integers. Only ``max_steps`` bounds the total number of
+steps. It is required if ``kinds`` excludes ``train``. A retry is another attempt at the same step. If a new
+recipe lowers ``max_steps`` to the number of steps already taken or below, finish or restart the waiting run.
 
-Reef refuses a command that breaks a limit, or that comes while a step runs, and the procedure waits on. Reef runs a
-step that it takes as a step of any procedure: a step that fails pauses the procedure, and ``retry`` runs it again.
-The state holds each step with its ``iteration`` (from 1), its ``note``, its request without ``task_names`` (``task_count`` in its place) and
-its result: ``evaluation_id`` and ``mean_score``, ``set`` and ``kept``, or ``request_id``, ``job_id`` and
-``artifact_id``.
+Each iteration has at most one training step. It ends when an evaluation of the new artifact returns a
+non-null ``mean_score``, including zero. Scoring another artifact leaves the iteration open. Starting another
+training step starts the next iteration, even if the previous artifact has no score. When ``kinds`` excludes
+``evaluate``, the training step ends the iteration.
+
+``Directed`` counts a rejected candidate or a skipped job as a completed training step. Either ends the
+iteration immediately. A failed step or a cancelled training request pauses the procedure. A command refused
+before the step starts leaves the procedure waiting. For example, if an evaluation request lacks both
+``harness`` and ``model``, correct it and send it again.
+
+The procedure's ``steps`` history gives each step's ``iteration`` (from 1), ``note``, request and result summary.
+It replaces ``task_names`` with ``task_count``. Read the full evaluation or job by the ID in the result.
 
 A paused procedure
 ~~~~~~~~~~~~~~~~~~
@@ -695,8 +735,9 @@ A paused procedure
 Reef stores the procedure's state and its current step with the scenario. After a restart of control, the procedure
 goes on with the same step, and Reef does the step's work once.
 
-The scenario's entry of ``GET /reef/status`` shows the procedure under ``procedure``: its ``status`` (``running``, ``waiting``,
-``paused``, ``finished`` or ``stopped``), the ``reason`` when it does not run, the current ``step`` and the procedure's own state.
+In the scenario's entry of ``GET /reef/status``, read ``pipeline.procedure`` or, for a composite,
+``components.<name>.pipeline.procedure``. It holds the ``status`` (``running``, ``waiting``, ``paused``, ``finished``
+or ``stopped``), the ``reason`` when it does not run, the current ``step``, its ``number`` and the procedure's state.
 
 A step that fails pauses the procedure, with the failure as the reason. A paused procedure takes no step until a
 client gives the recipe a command (`Give the recipe a command

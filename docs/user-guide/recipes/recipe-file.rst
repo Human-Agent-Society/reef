@@ -283,7 +283,9 @@ Use ``reef.control.recipe.composite:CompositeRecipe`` to train both components i
 - or the record-only ``recipe``, whose trainer only reads records.
 
 Put an entry's ``pipeline`` inside that component's ``config``, and its ``report`` beside its ``implementation``.
-All components share a model and a training mode.
+Reef refuses a top-level ``pipeline.procedure`` on a composite. For example, put a weight procedure in
+``recipe.config.components.weights.config.pipeline.procedure``. All components share a model and a training mode.
+If one has a procedure, set ``recipe.config.training-mode: manual`` for the composite.
 
 Harness evolution
 -----------------
@@ -405,15 +407,18 @@ The recipe's algorithm decides which untrained samples are stale, and stale samp
 A procedure
 ~~~~~~~~~~~
 
-A recipe can take steps of its own for a scenario: evaluate an artifact, process the trajectories of an evaluation,
-train. Name the class that decides the steps in ``pipeline.procedure``, with its config:
+A recipe can evaluate an artifact, process the trajectories of an evaluation and train. Name the class that
+decides the steps in ``pipeline.procedure``. For example, add these sections to a weight recipe to let a client
+choose up to four steps, including at most one training step. The activation rule keeps new artifacts inactive.
 
 .. code-block:: yaml
 
    pipeline:
      procedure:
-       module: my_package.procedures:EvaluateOnce
-       config: {artifact_id: "..."}
+       module: reef.control.recipe.directed:Directed
+       config: {max_steps: 4, max_iterations: 1}
+   activation:
+     module: never
 
 - The class is installed in Reef: a recipe source cannot hold it.
 - Reef refuses a mount whose class is not a ``Procedure``, and a recipe whose config the class refuses.
@@ -423,7 +428,8 @@ train. Name the class that decides the steps in ``pipeline.procedure``, with its
   control goes on with the same step.
 - A step that fails pauses the procedure. The commands ``retry`` and ``stop`` act on it. A new recipe keeps the
   procedure's state: the command ``restart`` starts the procedure again.
-- A procedure that waits for a client takes commands of its own, such as ``step`` of ``Directed``.
+- A procedure that waits for a client takes commands of its own. See the
+  `example commands for Directed <recipe-classes.rst#a-procedure-that-a-client-drives>`__.
 
 The contract of the class is in `Recipe classes <recipe-classes.rst#procedure>`__.
 

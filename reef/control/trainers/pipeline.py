@@ -246,6 +246,7 @@ class TrainingPipeline:
             return cls(
                 context,
                 recipe=host.start(stages, context, data_service),
+                has_procedure=stages.procedure is not None,
                 staleness_rule=staleness_rule(stages),
                 max_artifact_lag=stages.max_artifact_lag,
                 stores=stores,
@@ -265,6 +266,7 @@ class TrainingPipeline:
             return cls(
                 context,
                 recipe=with_procedure(classic, stages.procedure),
+                has_procedure=True,
                 staleness_rule=staleness_rule(stages),
                 max_artifact_lag=stages.max_artifact_lag,
                 stores=stores,
@@ -288,6 +290,7 @@ class TrainingPipeline:
         max_artifact_lag: int | None = 0,
         stores: PipelineStores | None = None,
         recipe: RecipeAlgorithm | None = None,
+        has_procedure: bool = False,
     ) -> None:
         self.context = context
         self.scenario = context.scenario
@@ -306,6 +309,8 @@ class TrainingPipeline:
             if recipe is None
             else recipe
         )
+        #: Whether this recipe runs a procedure, including when a recipe host runs it in another process.
+        self.has_procedure = has_procedure
         #: The reads that the pipeline answers for its recipe.
         self.queries = PipelineQueries(self)
         #: Where control queues the record sets of the recipe's ``RequestSamples`` for the samples service
