@@ -162,3 +162,17 @@ def test_without_evaluations_an_iteration_ends_with_its_training() -> None:
     finished = run_of(control)
     assert (finished.status, finished.reason) == ("finished", "the procedure ran its 1 iterations")
     assert [step["iteration"] for step in finished.procedure["steps"]] == [1, 1]
+
+
+@pytest.mark.unit
+def test_two_trainings_in_a_row_are_two_iterations_and_the_last_score_ends_the_procedure() -> None:
+    control = StateOnly()
+    runner = StepRunner(NoRecipe(), Directed.from_config({"max_iterations": 2}))
+    control.give(runner, TimePassed(1.0))
+    ended_step(control, runner, "train", TRAIN, 0)
+    ended_step(control, runner, "train", TRAIN, 1)
+    assert run_of(control).status == "waiting"
+    ended_step(control, runner, "evaluate", EVALUATE, 2)
+    finished = run_of(control)
+    assert (finished.status, finished.reason) == ("finished", "the procedure ran its 2 iterations")
+    assert [step["iteration"] for step in finished.procedure["steps"]] == [1, 2, 2]

@@ -12,7 +12,8 @@ runs the step as the step of any procedure: a step that fails pauses the procedu
 
 The steps fall into iterations, as the iterations of a fixed loop (``Rounds``): an iteration ends with the first
 evaluation after its training, which scores the new artifact (with no ``evaluate`` kind, with its training). The next
-step starts the next iteration. ``max_iterations`` is thus the most trainings that the procedure takes.
+step starts the next iteration, and so does a second training in one iteration. ``max_iterations`` is thus the most
+trainings that the procedure takes.
 
 The state holds each step that the procedure took, in order, so a client reads the history in the recipe's status.
 """
@@ -101,16 +102,23 @@ def stored_steps(state: JsonValue) -> list[dict[str, Any]]:
     return [dict(item) for item in steps if isinstance(item, Mapping)]
 
 
-def ended_iterations(steps: list[dict[str, Any]], kinds: frozenset[StepKind]) -> int:
-    """How many iterations ``steps`` ended: an iteration ends with the first ``evaluate`` step after its ``train``
-    step, or with its ``train`` step when ``kinds`` has no ``evaluate``. The next step is in iteration this + 1."""
+def iterations(kinds: list[str], evaluates: bool) -> tuple[list[int], int]:
+    """The iteration (from 1) of each step of the step kinds ``kinds``, and how many iterations ended.
+
+    Each ``train`` step is in an iteration of its own. An iteration ends with the first ``evaluate`` step after its
+    training, which scores the new artifact; without the ``evaluate`` kind (``evaluates`` False), with its training.
+    A training in an iteration that trained already ends that iteration without a score and starts the next one."""
+    numbers: list[int] = []
     ended, trained = 0, False
-    for item in steps:
-        if item.get("kind") == "train":
-            trained = True
-        if trained and (item.get("kind") == "evaluate" or "evaluate" not in kinds):
+    for kind in kinds:
+        if kind == "train" and trained:
             ended, trained = ended + 1, False
-    return ended
+        numbers.append(ended + 1)
+        if kind == "train":
+            trained = True
+        if trained and (kind == "evaluate" or not evaluates):
+            ended, trained = ended + 1, False
+    return numbers, ended
 
 
 def trainings(steps: list[dict[str, Any]]) -> int:
@@ -152,7 +160,8 @@ class Directed(Procedure):
         steps = stored_steps(state)
         steps[-1]["result"] = {key: result[key] for key in RESULT_KEYS if key in result}
         max_steps, max_iterations = self.settings.max_steps, self.settings.max_iterations
-        if max_iterations is not None and ended_iterations(steps, self.settings.kinds) >= max_iterations:
+        evaluates = "evaluate" in self.settings.kinds
+        if max_iterations is not None and iterations([item["kind"] for item in steps], evaluates)[1] >= max_iterations:
             return Finish(f"the procedure ran its {max_iterations} iterations"), stored(steps)
         if max_steps is not None and len(steps) >= max_steps:
             return Finish(f"the procedure took its {max_steps} steps"), stored(steps)
@@ -187,7 +196,7 @@ class Directed(Procedure):
         if kind == "train" and max_iterations is not None and trainings(steps) >= max_iterations:
             raise ValueError(f"the procedure took its {max_iterations} trainings: score the last artifact or finish")
         taken = Step(kind, request)
-        iteration = ended_iterations(steps, self.settings.kinds) + 1
+        iteration = iterations([*(item["kind"] for item in steps), kind], "evaluate" in self.settings.kinds)[0][-1]
         entry = {
             "number": len(steps),
             "iteration": iteration,

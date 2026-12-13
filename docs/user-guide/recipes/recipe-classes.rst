@@ -680,7 +680,8 @@ gives the recipe one of two commands (`Give the recipe a command
 
 A config has ``max_steps``, ``max_iterations`` or both. The steps fall into iterations, as the rounds of
 ``Rounds``: an iteration ends with the first evaluation after its training, which scores the new artifact, and the
-next step starts the next iteration. Without the ``evaluate`` kind, an iteration ends with its training.
+next step starts the next iteration. A second training in one iteration also starts the next iteration. Without
+the ``evaluate`` kind, an iteration ends with its training.
 
 Reef refuses a command that breaks a limit, or that comes while a step runs, and the procedure waits on. Reef runs a
 step that it takes as a step of any procedure: a step that fails pauses the procedure, and ``retry`` runs it again.
