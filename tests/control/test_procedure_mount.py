@@ -25,7 +25,7 @@ def stages_with(procedure: object) -> PipelineSettings:
 def test_a_pipeline_runs_the_procedure_that_its_recipe_names() -> None:
     pipeline = TrainingPipeline.of(stages_with(PROCEDURE), PipelineContext("s"))
     assert isinstance(pipeline.recipe, StepRunner) and isinstance(pipeline.recipe.procedure, ListedSteps)
-    assert pipeline.facts.commands == {"retry", "stop"}
+    assert pipeline.facts.commands == {"retry", "stop", "restart"}
     assert pipeline.samples is pipeline.recipe.inner.samples, "control still reads the stage classes of the recipe"
     calls = RecipeCalls()
     pipeline.use_recipe_calls(calls)

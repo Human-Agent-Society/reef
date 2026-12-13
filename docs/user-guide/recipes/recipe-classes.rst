@@ -493,9 +493,11 @@ page describe. A recipe file names the class in ``pipeline.procedure``
 .. code:: text
 
    class Procedure:                               # reef/control/recipe/procedure.py
+       commands: frozenset[str] = frozenset()
        @classmethod
        def from_config(cls, config: Mapping[str, Any]) -> Self
-       def next_step(self, state, step, result) -> tuple[Step | Finish, state]
+       def next_step(self, state, step, result) -> tuple[Step | Finish | Await, state]
+       def command(self, state, name, arguments) -> tuple[Step | Finish | Await, state]
 
 - ``from_config`` builds the procedure from ``pipeline.procedure.config``. Raise ``PluginConfigError`` for a config
   that the procedure refuses.
@@ -503,11 +505,15 @@ page describe. A recipe file names the class in ``pipeline.procedure``
 
   - ``state`` is the state that the last call returned, a JSON value. It is ``None`` at the first call.
   - ``step`` is the step that just ended, and ``result`` its result. Both are ``None`` at the first call.
-  - The result is the next step, or ``Finish(reason)``, and the new state.
+  - The result is the next step, ``Finish(reason)`` or ``Await(reason)``, and the new state.
 
 - Keep nothing in the object. The state is all that Reef keeps over a restart of control, so the procedure reads
   only its arguments.
 - The procedure gets only the steps that ended well. A step that fails pauses the procedure (`A paused procedure`_).
+- ``Await(reason)`` makes the procedure wait for a client. ``commands`` names the commands that it then takes, and
+  Reef calls ``command`` with the command's name and its ``arguments``. ``command`` returns what ``next_step``
+  returns. It raises ``ValueError`` for a command that it refuses, and the client gets the message
+  (`A procedure that a client drives`_).
 
 A ``Step`` has a ``kind`` and a ``request``:
 
@@ -558,7 +564,7 @@ This procedure evaluates the artifact of its config once, and then finishes:
 Rounds
 ~~~~~~
 
-Reef has one procedure, ``reef.control.recipe.rounds:Rounds``. It improves an artifact in rounds:
+``reef.control.recipe.rounds:Rounds`` improves an artifact in rounds:
 
 #. Round 0 scores the start artifact on the scoring tasks.
 #. Each later round evaluates its artifact on the rollout tasks. The rollouts are the round's data.
@@ -635,18 +641,61 @@ rollout tasks themselves. The rollouts of a round then also score the artifact t
 evaluation: round 1 makes its rollouts with the start artifact, which gives the score of round 0, and each later
 round makes them with the artifact of the round before. The score of such rounds says nothing of other tasks.
 
+A procedure that a client drives
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``reef.control.recipe.directed:Directed`` takes the steps that a client gives, such as an agent that reads the
+results and the trajectories and decides the next step. It waits at its start and after each step. The client then
+gives the recipe one of two commands (`Give the recipe a command
+<../../reference/http-api-scenarios.rst#give-the-recipe-a-command>`__):
+
+- ``step`` with ``{kind, request, note?}``: take a step of ``kind`` with ``request``, as in the table of steps above.
+  ``note`` is the client's reason for the step, at most 4,000 characters.
+- ``finish`` with ``{reason}``: end the procedure.
+
+.. code:: json
+
+   {"command": "step", "arguments": {"kind": "evaluate", "note": "Baseline before training.",
+     "request": {"artifact_id": "artifact:...", "task_names": ["..."], "rollouts_per_task": 1}}}
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 58 16
+
+   * - Config key
+     - Meaning
+     - Default
+   * - ``max_steps``
+     - The procedure finishes when this many steps ended.
+     - required
+   * - ``kinds``
+     - The step kinds that a client can give.
+     - all three
+   * - ``max_concurrent_rollouts``
+     - The highest limit of an evaluation step. A step that names no limit gets this one.
+     - none
+
+Reef refuses a command that breaks a limit, or that comes while a step runs, and the procedure waits on. Reef runs a
+step that it takes as a step of any procedure: a step that fails pauses the procedure, and ``retry`` runs it again.
+The state holds each step with its ``note``, its request without ``task_names`` (``task_count`` in its place) and
+its result: ``evaluation_id`` and ``mean_score``, ``set`` and ``kept``, or ``request_id``, ``job_id`` and
+``artifact_id``.
+
 A paused procedure
 ~~~~~~~~~~~~~~~~~~
 
 Reef stores the procedure's state and its current step with the scenario. After a restart of control, the procedure
 goes on with the same step, and Reef does the step's work once.
 
-The scenario's entry of ``GET /reef/status`` shows the procedure under ``procedure``: its ``status`` (``running``, ``paused``,
-``finished`` or ``stopped``), the ``reason`` when it does not run, the current ``step`` and the procedure's own state.
+The scenario's entry of ``GET /reef/status`` shows the procedure under ``procedure``: its ``status`` (``running``, ``waiting``,
+``paused``, ``finished`` or ``stopped``), the ``reason`` when it does not run, the current ``step`` and the procedure's own state.
 
 A step that fails pauses the procedure, with the failure as the reason. A paused procedure takes no step until a
 client gives the recipe a command (`Give the recipe a command
 <../../reference/http-api-scenarios.rst#give-the-recipe-a-command>`__):
 
 - ``retry`` runs the step again, as a new attempt: Reef starts a new evaluation, run or training request.
-- ``stop`` ends the procedure. A stopped or finished procedure does not start again.
+- ``stop`` ends the procedure, also a waiting one.
+- ``restart`` starts the procedure again from its first step, with no state, when no step runs: after a new recipe
+  changed the procedure or its config, or to run it once more. Reef gives the new steps new call IDs, so it does
+  their work again.

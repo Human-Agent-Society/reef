@@ -1,33 +1,24 @@
 """A step runner takes a procedure through its steps, pauses it when a step fails, and goes on after a restart."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
 from typing import Any, Self
 
 import pytest
+from tests.support.procedures import NoRecipe, StateOnly, run_of
 
 from reef.control.recipe.interface import (
     CallFinished,
     CommandGiven,
-    ControlQueries,
     JobEnded,
     ProcessTrajectories,
-    PutState,
-    RecipeAlgorithm,
-    RecipeDecision,
-    RecipeEvent,
-    RecipeFacts,
-    RecipeProgress,
     RequestTraining,
     StartEvaluation,
     TimePassed,
     TrainingModeChanged,
 )
-from reef.control.recipe.procedure import Finish, Procedure, RunState, Step, StepRejectedError, StepRunner
-from reef.core.job_data import JobOutcome, Sample, TrajectorySample
-from reef.core.records_types import AgentRecord, RequestType
+from reef.control.recipe.procedure import Await, Finish, Procedure, RunState, Step, StepRejectedError, StepRunner
+from reef.core.job_data import JobOutcome
 from reef.core.values import JsonValue
-from reef.samples.staleness import ServedArtifacts
 
 ROLLOUT = Step("evaluate", {"artifact_id": "a0", "task_names": ["add"]})
 PROCESS = Step("process", {"evaluation_id": "e1", "steps": [{"operator": "score"}]})
@@ -52,95 +43,6 @@ class OneRound(Procedure):
         return steps[len(results)], results
 
 
-class NoRecipe(RecipeAlgorithm):
-    """A recipe that decides nothing and keeps each event that it gets."""
-
-    def __init__(self) -> None:
-        self.events: list[RecipeEvent] = []
-
-    def describe(self) -> RecipeFacts:
-        return RecipeFacts(
-            training_modes=frozenset({"manual"}),
-            request_types=frozenset({RequestType.INFERENCE}),
-            accepts_trajectories=True,
-            accepts_imported_tasks=False,
-            reads_requests=False,
-            buffer_size=None,
-            job_samples=None,
-            max_job_samples=None,
-            builds_job_data_in_batches=False,
-            model_call_concurrency=0,
-            samples_class="reef.samples:NoSamples",
-            generation=None,
-            jobs_class="reef.train.jobs:NoJobData",
-            task_jobs_only=False,
-        )
-
-    def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
-        self.events.append(event)
-        return ()
-
-    def automatic_job_samples(self, control: ControlQueries) -> tuple[str, ...]:
-        return ()
-
-    def trains_upload(self, sample_id: str, sample: TrajectorySample) -> bool:
-        return False
-
-    def progress(self) -> RecipeProgress:
-        return RecipeProgress(due_in_seconds=None, background_work=False, metrics={})
-
-    def close(self) -> None:
-        return
-
-    def status(self) -> Mapping[str, JsonValue]:
-        return {"inner": True}
-
-
-@dataclass
-class StateOnly(ControlQueries):
-    """Control's reads for a recipe that reads only its own state, which ``give`` writes from ``PutState``."""
-
-    stored: dict[str, JsonValue] = field(default_factory=dict)
-
-    def give(self, recipe: RecipeAlgorithm, event: RecipeEvent) -> list[RecipeDecision]:
-        """Give ``recipe`` the event, store its state, and return its other decisions."""
-        asked = []
-        for decision in recipe.handle(event, self):
-            if isinstance(decision, PutState):
-                self.stored[decision.key] = decision.value
-            else:
-                asked.append(decision)
-        return asked
-
-    def state(self, key: str) -> JsonValue:
-        return self.stored.get(key)
-
-    def records(self, record_ids: tuple[str, ...]) -> tuple[AgentRecord, ...]:
-        raise NotImplementedError
-
-    def samples(self, sample_ids: tuple[str, ...]) -> tuple[Sample, ...]:
-        raise NotImplementedError
-
-    def untrained_samples(self, limit: int, after: str | None = None) -> tuple:
-        raise NotImplementedError
-
-    def sample_summaries(self, sample_ids: tuple[str, ...]) -> tuple:
-        raise NotImplementedError
-
-    def imported_tasks(self, split: str) -> tuple:
-        raise NotImplementedError
-
-    def running_job_ids(self) -> tuple[str, ...]:
-        return ()
-
-    def served(self) -> ServedArtifacts:
-        return ServedArtifacts()
-
-
-def run_of(control: StateOnly) -> RunState:
-    return RunState.from_json(control.stored["procedure"])
-
-
 EVALUATED = {"evaluation_id": "e1", "mean_score": 0.5, "evaluation": {}}
 PROCESSED = {"set": "round-1", "read": 8, "kept": 5}
 
@@ -149,7 +51,7 @@ PROCESSED = {"set": "round-1", "read": 8, "kept": 5}
 def test_a_runner_takes_a_procedure_through_its_steps_and_finishes() -> None:
     control, inner = StateOnly(), NoRecipe()
     runner = StepRunner(inner, OneRound())
-    assert runner.describe().commands == {"retry", "stop"}
+    assert runner.describe().commands == {"retry", "stop", "restart"}
     assert runner.status() == {"inner": True, "procedure": None}
 
     assert runner.progress().background_work, "control gives a procedure that has not started the time"
@@ -199,7 +101,7 @@ def test_a_step_that_fails_pauses_the_procedure_until_a_retry_or_a_stop() -> Non
     control.give(runner, TimePassed(1.0))
     with pytest.raises(ValueError, match="only a paused procedure retries"):
         control.give(runner, CommandGiven("retry"))
-    with pytest.raises(ValueError, match="takes the commands retry and stop"):
+    with pytest.raises(ValueError, match="takes the commands restart, retry, stop, not"):
         control.give(runner, CommandGiven("resume"))
 
     assert control.give(runner, CallFinished("step-0-0", error="the evaluation failed: no sandbox")) == []
@@ -286,7 +188,110 @@ def test_a_step_and_a_run_state_refuse_what_their_definitions_exclude() -> None:
         Finish("")
     with pytest.raises(ValueError, match="a reason exactly when it does not run"):
         RunState("paused", 0, ROLLOUT, None)
-    with pytest.raises(ValueError, match="only a finished procedure has no step"):
+    with pytest.raises(ValueError, match="a running or a paused procedure has a step"):
         RunState("running", 0, None, None)
     run = RunState("paused", 2, TRAIN, [1], attempt=1, reason="it failed")
     assert RunState.from_json(run.to_json()) == run and run.call_id == "step-2-1"
+
+
+class Asked(Procedure):
+    """Waits for a client at its start and after each step. The command ``go`` takes the step of its arguments, and
+    ``end`` finishes. Its state is the number of steps that ended."""
+
+    commands = frozenset({"go", "end"})
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any]) -> Self:
+        return cls()
+
+    def next_step(
+        self, state: JsonValue, step: Step | None, result: Mapping[str, JsonValue] | None
+    ) -> tuple[Step | Finish | Await, JsonValue]:
+        return Await("waits for a client"), 0 if state is None else state + 1  # type: ignore[operator]
+
+    def command(
+        self, state: JsonValue, name: str, arguments: Mapping[str, Any]
+    ) -> tuple[Step | Finish | Await, JsonValue]:
+        if name == "end":
+            return Finish("the client ended it"), state
+        if arguments.get("kind") == "generate":
+            raise ValueError("no such step")
+        return Step.from_json(arguments), state
+
+
+@pytest.mark.unit
+def test_a_waiting_procedure_takes_its_next_step_from_a_command_of_its_own() -> None:
+    control = StateOnly()
+    runner = StepRunner(NoRecipe(), Asked())
+    assert runner.describe().commands == {"retry", "stop", "restart", "go", "end"}
+    assert control.give(runner, TimePassed(1.0)) == [], "the procedure waits for its first step"
+    waiting = run_of(control)
+    assert (waiting.status, waiting.reason, waiting.step, waiting.number) == ("waiting", "waits for a client", None, 0)
+    assert not runner.progress().background_work, "a waiting procedure needs no time"
+    with pytest.raises(ValueError, match="only a paused procedure retries"):
+        control.give(runner, CommandGiven("retry"))
+    with pytest.raises(ValueError, match="no such step"):
+        control.give(runner, CommandGiven("go", {"kind": "generate", "request": {}}))
+    assert run_of(control) == waiting, "a refused command changes nothing"
+
+    # The step takes the number that the procedure waited with, and runs as the step of any procedure.
+    assert control.give(runner, CommandGiven("go", ROLLOUT.to_json())) == [
+        StartEvaluation("step-0-0", ROLLOUT.request)
+    ]
+    with pytest.raises(ValueError, match="takes 'go' only while it waits; it is running"):
+        control.give(runner, CommandGiven("go", PROCESS.to_json()))
+    assert control.give(runner, CallFinished("step-0-0", error="no sandbox")) == []
+    assert control.give(runner, CommandGiven("retry")) == [StartEvaluation("step-0-1", ROLLOUT.request)]
+    assert control.give(runner, CallFinished("step-0-1", result=EVALUATED)) == []
+    assert (run_of(control).status, run_of(control).number, run_of(control).procedure) == ("waiting", 1, 1)
+    assert control.give(runner, CommandGiven("go", PROCESS.to_json())) == [
+        ProcessTrajectories("step-1-0", PROCESS.request)
+    ]
+
+    # A restart keeps the wait, and a stop ends a waiting procedure.
+    control.give(runner, CallFinished("step-1-0", result=PROCESSED))
+    restarted = StepRunner(NoRecipe(), Asked())
+    assert control.give(restarted, TimePassed(2.0)) == []
+    assert control.give(restarted, CommandGiven("stop")) == []
+    stopped = run_of(control)
+    assert (stopped.status, stopped.step, stopped.number) == ("stopped", None, 2)
+    with pytest.raises(ValueError, match="takes 'end' only while it waits; it is stopped"):
+        control.give(restarted, CommandGiven("end"))
+
+
+@pytest.mark.unit
+def test_a_procedure_ends_from_a_command_and_cannot_take_the_runner_s_command_names() -> None:
+    control = StateOnly()
+    runner = StepRunner(NoRecipe(), Asked())
+    control.give(runner, TimePassed(1.0))
+    assert control.give(runner, CommandGiven("end")) == []
+    assert (run_of(control).status, run_of(control).reason) == ("finished", "the client ended it")
+
+    class TakesRetry(Asked):
+        commands = frozenset({"retry"})
+
+    with pytest.raises(ValueError, match="cannot be retry, stop or restart"):
+        StepRunner(NoRecipe(), TakesRetry())
+    with pytest.raises(ValueError, match="a waiting procedure has no step"):
+        RunState("waiting", 0, ROLLOUT, None, reason="waits")
+    with pytest.raises(ValueError, match="non-empty reason"):
+        Await("")
+
+
+@pytest.mark.unit
+def test_a_restart_starts_the_procedure_again_with_new_call_ids_once_no_step_runs() -> None:
+    control = StateOnly()
+    runner = StepRunner(NoRecipe(), OneRound())
+    control.give(runner, TimePassed(1.0))
+    with pytest.raises(ValueError, match="a running procedure restarts only after a stop"):
+        control.give(runner, CommandGiven("restart"))
+    control.give(runner, CallFinished("step-0-0", result=EVALUATED))
+    control.give(runner, CallFinished("step-1-0", error="the processor failed"))
+    assert run_of(control).status == "paused"
+
+    # The first step again, as step 2: control does the work of a new call, not the answer of step 0.
+    assert control.give(runner, CommandGiven("restart")) == [StartEvaluation("step-2-0", ROLLOUT.request)]
+    restarted = run_of(control)
+    assert (restarted.status, restarted.number, restarted.procedure) == ("running", 2, [])
+    control.give(runner, CommandGiven("stop"))
+    assert control.give(runner, CommandGiven("restart")) == [StartEvaluation("step-3-0", ROLLOUT.request)]
