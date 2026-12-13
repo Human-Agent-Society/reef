@@ -151,12 +151,16 @@ training_mode, status, parameters_schema, report_schema}``. ``jobs`` names the r
 <http-api-records.rst#post-reef-report>`__ body that the recipe's report type takes, or null when the recipe has no
 report type. Reef can still refuse a valid body, for a rule between fields or for a reference.
 
-For a scenario with ``Directed``, read ``status.procedure`` after the procedure starts.
+For a scenario with ``Directed``, read ``status.procedure`` after the procedure starts. The contract reports
+the first trainer that trains. For a composite, read ``components.<name>.pipeline.procedure`` in the scenario's
+entry of ``GET /reef/status`` for each component.
 
 - ``available_commands`` lists the commands that the current status allows.
 - While ``status`` is ``waiting``, ``number`` is the next step number. Use it as ``expected_step`` when you
   `give the recipe a command`_.
-- While waiting, ``step_options`` gives the available ``kinds``, ``remaining_steps``, ``remaining_trainings``
+- If a newly mounted procedure cannot use the previous state, only ``restart`` and ``stop`` are available
+  while waiting. Use ``restart`` to start the new procedure.
+- When a step can be configured, ``step_options`` gives the available ``kinds``, ``remaining_steps``, ``remaining_trainings``
   and ``max_concurrent_rollouts``. A null limit means the procedure sets no such limit. Check ``kinds`` first.
   For example, after the last training, the client can still evaluate the new artifact if the procedure allows it.
 - ``procedure.steps`` holds the history of the current run. See

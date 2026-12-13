@@ -279,3 +279,35 @@ def test_a_lower_step_limit_applies_to_a_waiting_procedure_after_reload() -> Non
     assert runner.status()["procedure"] == waiting
     control.give(runner, CommandGiven("finish", {"reason": "budget used"}))
     assert run_of(control).status == "finished"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("state", [0, {"steps": [{"kind": "train"}]}])
+def test_a_waiting_state_from_another_procedure_remains_readable_until_restart(state) -> None:
+    previous = RunState("waiting", 4, None, state, reason="waiting for a command")
+    control = StateOnly({"procedure": previous.to_json()})
+    runner = StepRunner(NoRecipe(), Directed.from_config({"max_iterations": 1}))
+    control.give(runner, TimePassed(1.0))
+    status = runner.status()["procedure"]
+    assert status["available_commands"] == ["restart", "stop"]
+    assert "step_options" not in status and run_of(control) == previous
+    control.give(runner, CommandGiven("restart"))
+    assert runner.status()["procedure"]["step_options"]["remaining_trainings"] == 1
+    assert run_of(control).number == 5
+
+
+@pytest.mark.unit
+def test_a_lower_iteration_limit_still_allows_scoring_the_last_artifact_after_reload() -> None:
+    control = StateOnly()
+    runner = StepRunner(NoRecipe(), Directed.from_config({"max_iterations": 3}))
+    ended_step(control, runner, "train", TRAIN, 0)
+    limited = StepRunner(NoRecipe(), Directed.from_config({"max_iterations": 1}))
+    control.give(limited, TimePassed(1.0))
+    assert limited.status()["procedure"]["step_options"]["kinds"] == ["evaluate", "process"]
+
+    ended_step(control, runner, "evaluate", EVALUATE, 1)
+    limited = StepRunner(NoRecipe(), Directed.from_config({"max_iterations": 1}))
+    control.give(limited, TimePassed(2.0))
+    assert limited.status()["procedure"]["available_commands"] == ["finish", "restart", "stop"]
+    with pytest.raises(ValueError, match="iteration limit of 1"):
+        control.give(limited, CommandGiven("step", {"kind": "evaluate", "request": EVALUATE}))

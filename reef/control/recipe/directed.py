@@ -123,7 +123,11 @@ def stored_steps(state: JsonValue) -> list[dict[str, Any]]:
         raise ValueError("the state of Directed holds its steps")
     entries: list[dict[str, Any]] = []
     for step in steps:
-        if not isinstance(step, dict):
+        if (
+            not isinstance(step, dict)
+            or step.get("kind") not in get_args(StepKind)
+            or not isinstance(step.get("request"), dict)
+        ):
             raise ValueError("the state of Directed holds its steps")
         entries.append(step)
     return entries
@@ -137,6 +141,8 @@ def iteration_counts(steps: list[dict[str, Any]], evaluates: bool) -> tuple[int,
     trainings = 0
     pending_artifact = None
     for step in steps:
+        if not isinstance(step.get("result"), dict):
+            raise ValueError("a completed step of Directed holds its result")
         if step["kind"] == "train":
             trainings += 1
             pending_artifact = step["result"].get("artifact_id") if evaluates else None
@@ -196,11 +202,13 @@ class Directed(Procedure):
         """The kinds and limits for the next step. A null limit leaves that count unrestricted."""
         steps = stored_steps(state)
         kinds = self.settings.kinds
-        remaining = self.settings.max_iterations
-        if remaining is not None:
-            remaining = max(0, remaining - sum(step["kind"] == "train" for step in steps))
-            if remaining == 0:
-                kinds = kinds - {"train"}
+        trainings, ended = iteration_counts(steps, "evaluate" in kinds)
+        max_iterations = self.settings.max_iterations
+        remaining = None if max_iterations is None else max(0, max_iterations - trainings)
+        if max_iterations is not None and ended >= max_iterations:
+            kinds = frozenset()
+        elif remaining == 0:
+            kinds = kinds - {"train"}
         limit = self.settings.max_steps
         available = None if limit is None else max(0, limit - len(steps))
         return {
@@ -234,6 +242,9 @@ class Directed(Procedure):
         note = None if arguments.get("note") is None else text_of(arguments, "note")
         request = dict(request)
         trainings, ended = iteration_counts(steps, "evaluate" in self.settings.kinds)
+        max_iterations = self.settings.max_iterations
+        if max_iterations is not None and ended >= max_iterations:
+            raise ValueError(f"the procedure reached its iteration limit of {max_iterations}")
         if kind == "evaluate":
             limit = self.settings.max_concurrent_rollouts
             if limit is not None:
@@ -242,7 +253,6 @@ class Directed(Procedure):
                     raise ValueError(f"max_concurrent_rollouts is an integer from 1 to {limit}")
             request_settings(request)
         elif kind == "train":
-            max_iterations = self.settings.max_iterations
             if max_iterations is not None and trainings >= max_iterations:
                 raise ValueError(
                     f"the procedure took its {max_iterations} trainings: score the last artifact or finish"

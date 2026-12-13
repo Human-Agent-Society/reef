@@ -714,7 +714,7 @@ if the job made one.
 
 Set ``max_steps``, ``max_iterations`` or both to positive integers. Only ``max_steps`` bounds the total number of
 steps. It is required if ``kinds`` excludes ``train``. A retry is another attempt at the same step. If a new
-recipe lowers ``max_steps`` to the number of steps already taken or below, finish or restart the waiting run.
+recipe lowers a limit to or below the number of completed steps or iterations, finish or restart the waiting run.
 
 Each iteration has at most one training step. It ends when an evaluation of the new artifact returns a
 non-null ``mean_score``, including zero. Scoring another artifact leaves the iteration open. Starting another

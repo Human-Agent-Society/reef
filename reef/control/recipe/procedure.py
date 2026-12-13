@@ -165,7 +165,8 @@ class Procedure(Plugin, ABC):
 
     def step_options(self, state: JsonValue) -> dict[str, JsonValue] | None:
         """Options for a guarded ``step`` command while waiting, or None without such a command.
-        An empty ``kinds`` list means no step is available. The runner checks and removes ``expected_step``."""
+        An empty ``kinds`` list means no step is available. The runner checks and removes ``expected_step``.
+        Raise ``ValueError`` if the stored state belongs to an incompatible procedure."""
         return None
 
     def command(
@@ -477,7 +478,12 @@ class StepRunner(RecipeAlgorithm):
             }
             available = commands[run.status]
             if run.status == "waiting":
-                options = self.procedure.step_options(run.procedure)
+                try:
+                    options = self.procedure.step_options(run.procedure)
+                except ValueError:
+                    # A remount keeps the previous procedure's state until the client restarts it.
+                    available = {STOP, RESTART}
+                    options = None
                 if options is not None:
                     status["step_options"] = options
                     if options.get("kinds") == []:
