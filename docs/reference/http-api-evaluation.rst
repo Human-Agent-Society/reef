@@ -180,7 +180,7 @@ Reads one evaluation.
 
        ``failed_by_cause`` counts the failed rollouts by `failure cause <#failure-causes>`__; its counts add up to
        ``failed``. ``scored_share`` is ``scored`` divided by ``total``, or null when ``total`` is 0. Each benchmark
-       has both. Progress that an older Reef kept counts each failed rollout as ``harness_error``.
+       has both. In progress that an older Reef kept, ``failed_by_cause`` is null: that Reef did not count causes.
 
 List rollouts
 -------------
@@ -200,7 +200,8 @@ first).
 **Response:** 200 with ``{scenario, evaluation_id, rollouts}``, plus ``total`` and ``offset`` with ``limit``, and
 ``task_means`` of a filtered or score-sorted page. A rollout has its task, index, repeat, ``state`` (also
 ``waiting``), attempt counts, times, ``score`` (null until it ends, ``"failed"`` when scoring failed), ``rewards``,
-``error``, ``cause`` (the `failure cause <#failure-causes>`__ of a rollout that ended with no score, else null),
+``error``, ``cause`` (the `failure cause <#failure-causes>`__ of a rollout that ended with no score, else null; also
+null for a rollout that a cancel or a failure stop ended),
 ``trial_exception`` (the class of the error that ended the trial, such as ``AgentTimeoutError``),
 ``truncated_calls`` (null for an older result or a rollout with no result), and ``calls`` and ``verifier_calls``
 as ``{count, failed, prompt_tokens, completion_tokens}``.

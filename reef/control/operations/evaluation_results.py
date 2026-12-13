@@ -50,7 +50,7 @@ from reef.evaluation.service.worker import (
     CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
-    FAILURE_CAUSES_METADATA,
+    FAILURE_CAUSE_METADATA,
     RETRY_STOP_METADATA,
     RETRY_WAIT_METADATA,
     TASK_TEMPLATE_KIND_CONTRACT,
@@ -112,17 +112,20 @@ def rollout_failure_cause(item: WorkItem) -> str | None:
     """Why ``item``, a final rollout, has no score: a name of ``ROLLOUT_FAILURE_CAUSES``, or None for a scored one.
 
     A rollout that finished with a failed score has the cause of the error that ended its trial
-    (``TRIAL_EXCEPTION_CAUSES``). A rollout whose item failed has the cause that the worker wrote for its last attempt
-    (``FAILURE_CAUSES_METADATA``). Each other one has ``OTHER_FAILURE_CAUSE``: a result of an older Reef, an attempt
-    whose worker stopped before it wrote a cause, and a name outside the list.
+    (``TRIAL_EXCEPTION_CAUSES``). A rollout whose item failed has the cause that the change that failed its last
+    attempt recorded (``FAILURE_CAUSE_METADATA``). Each other one has ``OTHER_FAILURE_CAUSE``: a result of an older
+    Reef, a last attempt that failed with no record, such as one whose lease expired, and a name outside the list. A
+    caller does not ask for a rollout that a cancel or a stop ended (``rollout_cancelled``): its work did not fail.
     """
     if item.state == "finished":
         result = rollout_result(item)
         if not result.score.is_failed:
             return None
         return TRIAL_EXCEPTION_CAUSES.get(result.trial_exception or "", OTHER_FAILURE_CAUSE)
-    causes = item.metadata.get(FAILURE_CAUSES_METADATA)
-    cause = causes.get(str(item.attempt_count)) if isinstance(causes, dict) else None
+    record = item.metadata.get(FAILURE_CAUSE_METADATA)
+    if not isinstance(record, dict) or record.get("attempt") != item.attempt_count:
+        return OTHER_FAILURE_CAUSE
+    cause = record.get("cause")
     return cause if cause in ROLLOUT_FAILURE_CAUSES else OTHER_FAILURE_CAUSE
 
 

@@ -49,7 +49,7 @@ from typing import TypeVar
 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ReefError
-from reef.core.evaluation import OTHER_FAILURE_CAUSE, TRIAL_EXCEPTION_CAUSES, RolloutRequest
+from reef.core.evaluation import TRIAL_EXCEPTION_CAUSES, RolloutRequest
 from reef.core.messages import EmptyMessage
 from reef.core.served_models import ServedArtifact
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls, verifier_output, verifier_rewards
@@ -68,6 +68,7 @@ from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError,
 from reef.execution.sandbox.prepared_images import PreparedImage, TaskImages, prepared_images_from_json
 from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
 from reef.execution.workers import (
+    ItemAttemptFailedError,
     ItemDeferredError,
     ItemFailedError,
     ItemHandedBackError,
@@ -94,10 +95,11 @@ EVALUATIONS_QUEUE = "evaluations"
 #: number of agent calls that its worker captured (``RolloutCalls``). The worker writes it before the attempt ends; the
 #: calls can still be on their way to the data store then (``agent_calls_kept``).
 AGENT_CALLS_METADATA = "agent_calls"
-#: The metadata of a rollout item that names why an attempt ended with no score: the attempt, as a decimal string, to
-#: a cause of ``ROLLOUT_FAILURE_CAUSES``. The worker writes it before it fails the attempt. An attempt without an
-#: entry has the cause ``OTHER_FAILURE_CAUSE``.
-FAILURE_CAUSES_METADATA = "failure_causes"
+#: The metadata of a rollout item that names why its last failed attempt with a known cause has no score:
+#: ``{"attempt": the attempt, from 1, "cause": a name of ROLLOUT_FAILURE_CAUSES}``. The change that fails the attempt
+#: sets it (``failed_attempt``), so it holds only when that attempt ended the item. A failed rollout whose last
+#: attempt is not ``attempt`` has the cause ``OTHER_FAILURE_CAUSE`` (``reef.core.evaluation``).
+FAILURE_CAUSE_METADATA = "failure_cause"
 #: The metadata of a final rollout item that runs again once ``max_concurrent_rollouts`` lets it: a retry or a
 #: resume chose it, or the worker parked it for want of capacity (``CAPACITY_WAIT_ERROR``).
 RETRY_WAIT_METADATA = "waits_for_retry"
@@ -167,9 +169,9 @@ EVALUATIONS_CONTRACT = QueueContract(
         RETRY_STOP_METADATA: "on the first rollout item and each rollout item that a retry of a failure stop ran "
         "again, the number of rollouts that the stop left unstarted, which wait for a resume; false or missing "
         "otherwise. Control writes it, reads it, and sets it to false on a resume.",
-        FAILURE_CAUSES_METADATA: "an object of each attempt that ended with no score, as a decimal string, to the "
-        "cause, a name of ROLLOUT_FAILURE_CAUSES; the evaluation worker writes it before it fails the attempt, and "
-        "control reads the entry of the last attempt of a failed rollout.",
+        FAILURE_CAUSE_METADATA: "{attempt, cause}: the last attempt, from 1, that failed with a known cause, and the "
+        "cause, a name of ROLLOUT_FAILURE_CAUSES; the evaluation worker sets it in the change that fails the "
+        "attempt, and control reads it for a failed rollout whose last attempt is that attempt.",
         AGENT_CALLS_METADATA: "an object of each attempt, as a decimal string, to the number of agent calls that "
         "it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls "
         "check them against it (agent_calls_kept).",
@@ -208,6 +210,13 @@ class MovableAttempt:
             logger.warning("could not save the sandbox stop record; the trial runs on", exc_info=True)
             return False
         return True
+
+
+def failed_attempt(error: Exception, attempt: int, cause: str) -> ItemAttemptFailedError:
+    """``error``, which fails attempt ``attempt`` of a rollout, with the record that the attempt has no score for
+    ``cause``, a name of ``ROLLOUT_FAILURE_CAUSES`` (``FAILURE_CAUSE_METADATA``). The change that fails the attempt
+    sets the record, so an attempt that does not end the item records nothing."""
+    return ItemAttemptFailedError(error, {FAILURE_CAUSE_METADATA: {"attempt": attempt, "cause": cause}})
 
 
 def sandbox_requeue_count(item: WorkItem) -> int:
@@ -718,29 +727,34 @@ class EvaluationRolloutWorker(QueueWorker):
                 if exception_type in SANDBOX_CAPACITY_ERRORS:
                     raise ItemDeferredError(f"waiting for sandbox capacity: {result.error}")
                 if exception_type in SANDBOX_REQUEST_ERRORS:
-                    self.write_failure_cause(rollout, attempt, "sandbox_start_failed")
-                    raise ItemFailedError(f"the sandbox service refused the sandbox: {result.error}")
+                    raise failed_attempt(
+                        ItemFailedError(f"the sandbox service refused the sandbox: {result.error}"),
+                        attempt,
+                        "sandbox_start_failed",
+                    )
                 # A required tool-less agent step (such as a native sub-agent with ``tools: []``) fails the trial
                 # with ``result.error``, so a refusal of the last call counts then.
-                refusal, refusal_cause = calls.refusal_and_cause(trial_failed=bool(result.error))
+                refusal = calls.refusal_and_cause(trial_failed=bool(result.error))
                 if refusal is not None:
                     # The agent met a provider refusal, so a score, 0 above all, would judge the provider, and a new
                     # sandbox at once would meet the same refusal.
-                    self.write_failure_cause(rollout, attempt, refusal_cause or OTHER_FAILURE_CAUSE)
-                    raise ItemFailedError(refusal)
+                    refusal_error, refusal_cause = refusal
+                    raise failed_attempt(ItemFailedError(refusal_error), attempt, refusal_cause)
                 service_failure = calls.service_failure()
                 if service_failure is not None:
                     # The agent stopped on a failed call or lost much of its time to them, so a score, 0 above all, would
                     # judge the service. Another attempt can find the service well again.
-                    self.write_failure_cause(rollout, attempt, "provider_unavailable")
-                    raise ReefError(service_failure)
+                    raise failed_attempt(ReefError(service_failure), attempt, "provider_unavailable")
                 if not calls.answered:
                     # A verifier can write a reward with no call, so that reward says nothing of the candidate's model. A
                     # trial whose sandbox did not start makes no call either, so the attempt fails with the reason, and
                     # the rollout is retried as any other failed attempt.
+                    no_model = ReefError(
+                        f"the rollout reached no model: {result.error or 'the agent made no model call'}"
+                    )
                     if exception_type in TRIAL_EXCEPTION_CAUSES:
-                        self.write_failure_cause(rollout, attempt, TRIAL_EXCEPTION_CAUSES[exception_type])
-                    raise ReefError(f"the rollout reached no model: {result.error or 'the agent made no model call'}")
+                        raise failed_attempt(no_model, attempt, TRIAL_EXCEPTION_CAUSES[exception_type])
+                    raise no_model
                 score = runner.rollout_score(result)
                 if score.is_failed:
                     # The rollout's item finishes with this score, so the item has no error; keep the reason in the result.
@@ -764,29 +778,6 @@ class EvaluationRolloutWorker(QueueWorker):
             self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, AGENT_CALLS_METADATA, counts)
         except Exception:
             logger.exception("could not count the agent calls of attempt %d of rollout %s", attempt, rollout.item_id())
-
-    def write_failure_cause(self, rollout: EvaluationRollout, attempt: int, cause: str) -> None:
-        """Write that attempt ``attempt`` of ``rollout`` ends with no score for ``cause``, a name of
-        ``ROLLOUT_FAILURE_CAUSES`` (``FAILURE_CAUSES_METADATA``), before the attempt fails. The write needs the
-        claim of this attempt, so an attempt that lost its claim cannot replace the causes of a later attempt. A
-        refused or failed write is logged; a reader then takes ``OTHER_FAILURE_CAUSE``."""
-        try:
-            found = self.queue.read_items(EVALUATIONS_QUEUE, [rollout.item_id()], payload=False)
-            if not found:
-                return
-            item = found[0]
-            stored = item.metadata.get(FAILURE_CAUSES_METADATA)
-            causes = dict(stored) if isinstance(stored, Mapping) else {}
-            causes[str(attempt)] = cause
-            self.queue.write_metadata(
-                EVALUATIONS_QUEUE, item.id, FAILURE_CAUSES_METADATA, causes, lease=(self.worker_id, attempt)
-            )
-        except WorkLeaseLostError:
-            logger.info("attempt %d of rollout %s lost its claim; its failure cause is not kept", attempt, item.id)
-        except Exception:
-            logger.exception(
-                "could not write the failure cause of attempt %d of rollout %s", attempt, rollout.item_id()
-            )
 
     def observe_trial(self, rollout: EvaluationRollout, trial: EvaluationTrial) -> None:
         """Give ``trial`` of ``rollout`` to the trial observer, when there is one. Its failure is logged, and the

@@ -1324,6 +1324,7 @@ class SQLWorkQueue(WorkQueue):
         now: float | None = None,
         attempt: int | None = None,
         claim: WorkItem | None = None,
+        metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem:
         require_text(error, "error")
         moment = clock(now)
@@ -1340,6 +1341,7 @@ class SQLWorkQueue(WorkQueue):
                 worker_id=None,
                 lease_expires_at=None,
                 ended_at=None if again else moment,
+                metadata_json=canonical_json({**item.metadata, **(metadata or {})}),
             )
 
     def give_back(

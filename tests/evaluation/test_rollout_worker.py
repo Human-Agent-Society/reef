@@ -29,6 +29,7 @@ from tests.support.provider_streams import STREAMS, folded
 
 from reef.artifact.artifact import Artifact
 from reef.control.candidates import ScenarioCandidates
+from reef.control.operations.evaluation_results import rollout_failure_cause
 from reef.core.errors import ReefError, UpstreamLimit
 from reef.core.evaluation import FAILED, EvaluationCall, EvaluationTrajectory, PolicyModel, RolloutScore
 from reef.core.messages import MessageError
@@ -74,7 +75,7 @@ from reef.evaluation.service.worker import (
     CAPACITY_WAIT_ERROR,
     EVALUATIONS_CONTRACT,
     EVALUATIONS_QUEUE,
-    FAILURE_CAUSES_METADATA,
+    FAILURE_CAUSE_METADATA,
     RETRY_WAIT_METADATA,
     SANDBOX_REQUEUE_COUNT_METADATA,
     SANDBOX_STOP_RECORD_METADATA,
@@ -84,6 +85,7 @@ from reef.evaluation.service.worker import (
     TaskTemplateWorker,
     agent_calls_kept,
     check_finish_timeout,
+    failed_attempt,
     rollout_of,
     run_while_held,
     stop_sandboxes,
@@ -436,29 +438,35 @@ def test_the_error_that_ended_a_trial_decides_whether_its_rollout_waits_fails_or
     # A request that the service refused and a start that timed out have a cause. A wait for capacity is no failure,
     # and an error that the list does not name leaves the cause to the reader.
     causes = {"SandboxRequestError": "sandbox_start_failed", "EnvironmentStartTimeoutError": "sandbox_start_failed"}
-    expected = {"1": causes[exception_type]} if exception_type in causes else None
-    assert item.metadata.get(FAILURE_CAUSES_METADATA) == expected
+    expected = {"attempt": 1, "cause": causes[exception_type]} if exception_type in causes else None
+    assert item.metadata.get(FAILURE_CAUSE_METADATA) == expected
 
 
 @pytest.mark.unit
-def test_an_attempt_that_lost_its_claim_does_not_change_the_failure_causes(tmp_path):
+def test_a_failure_cause_holds_only_when_its_attempt_ends_the_rollout(tmp_path):
     queue = memory_coordination().work_queue
     value = rollout()
     queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
-    first = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="first")
-    second = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="second")
-    assert queue.take(EVALUATIONS_QUEUE, "first", [EVALUATION_ROLLOUT_KIND]) is not None
-    first.write_failure_cause(value, 1, "provider_unavailable")
-    queue.fail(EVALUATIONS_QUEUE, value.item_id(), "first", "the service failed", retryable=True)
-    retried = queue.take(EVALUATIONS_QUEUE, "second", [EVALUATION_ROLLOUT_KIND])
-    assert retried is not None and retried.attempt_count == 2
-    second.write_failure_cause(value, 2, "sandbox_lost")
-    expected = {"1": "provider_unavailable", "2": "sandbox_lost"}
-    assert queue.read(EVALUATIONS_QUEUE, value.item_id()).metadata[FAILURE_CAUSES_METADATA] == expected
-    # The first attempt resumes late. It holds no claim, so its write changes nothing.
-    first.write_failure_cause(value, 1, "provider_credit")
-    first.write_failure_cause(value, 2, "provider_credit")
-    assert queue.read(EVALUATIONS_QUEUE, value.item_id()).metadata[FAILURE_CAUSES_METADATA] == expected
+    workers = [ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id=name) for name in ("a", "b", "c")]
+    first = queue.take(EVALUATIONS_QUEUE, "a", [EVALUATION_ROLLOUT_KIND])
+    failure = failed_attempt(ReefError("the service failed"), 1, "provider_unavailable")
+    workers[0].fail_attempt(first, failure.error, failure.metadata)
+    record = {"attempt": 1, "cause": "provider_unavailable"}
+    assert queue.read(EVALUATIONS_QUEUE, value.item_id()).metadata[FAILURE_CAUSE_METADATA] == record
+    second = queue.take(EVALUATIONS_QUEUE, "b", [EVALUATION_ROLLOUT_KIND])
+    workers[1].fail_attempt(second, ReefError("the sandbox stopped"), {})
+    # The lease of the last attempt expires before its worker fails it: the queue ends the rollout, so the worker's
+    # late failure and its cause change nothing.
+    last = queue.take(EVALUATIONS_QUEUE, "c", [EVALUATION_ROLLOUT_KIND])
+    assert last is not None and last.attempt_count == 3
+    queue.requeue_expired(now=time.time() + 3600)
+    failure = failed_attempt(ItemFailedError("no credit"), 3, "provider_credit")
+    workers[2].fail_attempt(last, failure.error, failure.metadata)
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert (item.state, item.error) == ("failed", "the worker's lease expired")
+    assert item.metadata[FAILURE_CAUSE_METADATA] == record
+    # The record names an earlier attempt, so the rollout has the cause of any other failure.
+    assert rollout_failure_cause(item) == "harness_error"
 
 
 class AnsweringEndpoints(OpenEndpoints):
@@ -652,8 +660,8 @@ def test_a_rollout_whose_verifier_sandbox_was_refused_gets_no_score(
     assert (item.state, item.result, item.error) == (state, None, error.format(reason=reason))
     assert (item.attempt_count, item.stopped_attempt_count, item.deferred_attempt_count) == (1, given_back, given_back)
     # A refused request is a failure with a cause. A rollout that waits for capacity has no cause.
-    causes = {"1": "sandbox_start_failed"} if exception_type == "SandboxRequestError" else None
-    assert item.metadata.get(FAILURE_CAUSES_METADATA) == causes
+    cause = {"attempt": 1, "cause": "sandbox_start_failed"} if exception_type == "SandboxRequestError" else None
+    assert item.metadata.get(FAILURE_CAUSE_METADATA) == cause
 
 
 def turn(path: str, status: int, response: dict[str, object] | None) -> CapturedTurn:
@@ -1192,7 +1200,7 @@ def test_a_refused_last_call_fails_the_rollout_even_without_an_agent_error(tmp_p
     assert len(bodies) == len(replies)
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert (item.state, item.attempt_count, item.result, item.error) == ("failed", 1, None, PAYMENT_ERROR)
-    assert item.metadata[FAILURE_CAUSES_METADATA] == {"1": "provider_credit"}
+    assert item.metadata[FAILURE_CAUSE_METADATA] == {"attempt": 1, "cause": "provider_credit"}
 
 
 @pytest.mark.unit
@@ -1217,7 +1225,7 @@ def test_a_refusal_that_reached_the_agent_fails_the_rollout_once_whatever_calls_
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert (item.state, item.attempt_count, item.result, item.error) == ("failed", 1, None, error)
     cause = "provider_credit" if error == PAYMENT_ERROR else "provider_access"
-    assert item.metadata[FAILURE_CAUSES_METADATA] == {"1": cause}
+    assert item.metadata[FAILURE_CAUSE_METADATA] == {"attempt": 1, "cause": cause}
 
 
 @pytest.mark.unit
@@ -3242,9 +3250,7 @@ def test_the_handoff_record_is_a_contract_key_that_only_the_lease_holder_writes(
 )
 def test_rollout_calls_name_the_cause_of_a_refusal_that_leaves_no_score(status, response, cause):
     calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
-    assert calls.refusal_and_cause(trial_failed=True) == (None, None)
+    assert calls.refusal_and_cause(trial_failed=True) is None
     calls.call_captured(turn("/v1/chat/completions", status, response))
     calls.close()
-    error, named = calls.refusal_and_cause(trial_failed=False)
-    assert error is not None and error == calls.refusal(trial_failed=False)
-    assert named == cause
+    assert calls.refusal_and_cause(trial_failed=False) == (calls.refusal(trial_failed=False), cause)

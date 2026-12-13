@@ -83,7 +83,7 @@ from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.worker import (
     AGENT_CALLS_METADATA,
     EVALUATIONS_QUEUE,
-    FAILURE_CAUSES_METADATA,
+    FAILURE_CAUSE_METADATA,
     RETRY_WAIT_METADATA,
     EvaluationRolloutWorker,
     TaskTemplateWorker,
@@ -795,18 +795,22 @@ def test_filtered_rollout_pages_keep_numeric_repeat_order(tmp_path: Path) -> Non
                         assert row["calls"] == {"count": 1, "failed": 0, "prompt_tokens": 3, "completion_tokens": 2}
                     else:
                         assert row["calls"] is None
-                    # The worker wrote a cause for the last attempt of one rollout. The other has the cause of any
+                    # The change that failed the last attempt of one rollout recorded a cause. The other has the cause of any
                     # other failure. A rollout that still runs has none.
                     failed_cause = "sandbox_lost" if repeat == 99_999 else "harness_error"
                     assert row["cause"] == (failed_cause if state == "failed" else None)
                 if state == "running":
                     for item in taken:
                         assert item is not None
-                        if item.id.endswith(":99999"):
-                            queue.write_metadata(
-                                EVALUATIONS_QUEUE, item.id, FAILURE_CAUSES_METADATA, {"1": "sandbox_lost"}
-                            )
-                        queue.fail(EVALUATIONS_QUEUE, item.id, "w", "the sandbox stopped", retryable=False)
+                        record = {"attempt": 1, "cause": "sandbox_lost"} if item.id.endswith(":99999") else None
+                        queue.fail(
+                            EVALUATIONS_QUEUE,
+                            item.id,
+                            "w",
+                            "the sandbox stopped",
+                            retryable=False,
+                            metadata={} if record is None else {FAILURE_CAUSE_METADATA: record},
+                        )
             status = await (await client.get(f"/reef/scenarios/s/evaluations/{evaluation_id}", headers=AUTH)).json()
             assert status["progress"]["failed"] == 2
             assert status["progress"]["failed_by_cause"] == {"harness_error": 1, "sandbox_lost": 1}
@@ -1505,10 +1509,8 @@ def test_collection_average_controls_progress_and_activation(
                 assert progress["mean_score"] is None
                 for counts in (progress, *progress["benchmarks"]):
                     assert [counts[key] for key in trial_ends] == [0, 0, 0]
-                    # Older progress has no causes: each failed rollout has the cause of any other failure.
-                    assert counts["failed_by_cause"] == (
-                        {"harness_error": counts["failed"]} if counts["failed"] else {}
-                    )
+                    # Older progress did not count causes, so their counts are unknown.
+                    assert counts["failed_by_cause"] is None
                     assert counts["scored_share"] == counts["scored"] / counts["total"]
                 assert later.summaries_json("s")[0]["progress"]["mean_score"] is None
 
@@ -1758,6 +1760,8 @@ def test_a_cancelled_evaluation_fails_with_its_rollouts_and_starts_no_waiting_ro
             ]
             listed = (await (await client.get(f"{route}/rollouts", headers=AUTH)).json())["rollouts"]
             assert [row["state"] for row in listed] == ["failed", "waiting", "waiting", "waiting"]
+            # The cancel ended the failed rollout, and its work did not fail: it has no cause, as in the progress.
+            assert [row["cause"] for row in listed] == [None] * 4
             # A second cancel changes nothing; an unknown evaluation is 404.
             again = await (await client.post(f"{route}/cancel", headers=AUTH)).json()
             assert again == answer

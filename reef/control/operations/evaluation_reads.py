@@ -35,7 +35,6 @@ from reef.control.operations.evaluation_trajectories import (
     verifier_trajectory,
 )
 from reef.core.evaluation import (
-    OTHER_FAILURE_CAUSE,
     Caller,
     EvaluationCall,
     EvaluationCallTotals,
@@ -328,7 +327,10 @@ class EvaluationReads:
                 # A rollout that finished with a failed score keeps its reason in its result. A rollout that
                 # waits for a retry shows no result of its last attempt.
                 "error": None if waits else (item.error if result is None else result.error),
-                "cause": rollout_failure_cause(item) if rollout_ended(item) and not waits else None,
+                # A cancel or a stop ended a rollout whose work did not fail, so it has no cause, as in the progress.
+                "cause": (
+                    rollout_failure_cause(item) if rollout_ended(item) and not rollout_cancelled(item) else None
+                ),
                 "trial_exception": None if result is None else result.trial_exception,
                 "truncated_calls": None if result is None else result.truncated_calls,
             }
@@ -674,13 +676,13 @@ class EvaluationReads:
                         ],
                     }
                 if progress is not None and "failed_by_cause" not in progress:
-                    # Progress that an older Reef kept has no causes: each failed rollout has the cause of any other
-                    # failure, as a rollout result without a cause has.
+                    # Progress that an older Reef kept did not count causes. Its rollouts can still name theirs, so a
+                    # count of each as a harness error could disagree with them: the counts are unknown.
                     rows = [progress, *cast(list[dict[str, JsonValue]], progress["benchmarks"])]
                     with_causes: list[dict[str, JsonValue]] = [
                         {
                             **row,
-                            "failed_by_cause": {OTHER_FAILURE_CAUSE: row["failed"]} if row["failed"] else {},
+                            "failed_by_cause": None,
                             "scored_share": (
                                 cast(int, row["scored"]) / cast(int, row["total"]) if row["total"] else None
                             ),

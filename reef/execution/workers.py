@@ -138,6 +138,29 @@ class ItemHandedBackError(InternalError):
         self.metadata = dict(metadata)
 
 
+class ItemAttemptFailedError(InternalError):
+    """``run_item`` failed with ``error``, and the change that ends the attempt also sets the keys of ``metadata``
+    (``WorkQueue.fail``), so that the keys hold only when this attempt ends the item.
+
+    Values: ``error`` is an ``ItemFailedError``, which fails the item for good, or an error that ``QueueWorker`` fails
+    as any other error of ``run_item``. ``error`` is not an ``ItemAttemptFailedError``, nor an error that ends the
+    attempt without a failure (``WorkerStoppedError``, ``ItemHandedBackError``, ``ItemDeferredError`` and
+    ``WorkLeaseLostError``): the constructor raises ``TypeError`` for those. The message is the message of ``error``.
+    ``metadata`` holds JSON values by key.
+
+    Purpose: a worker raises it in ``run_item`` to record why the attempt failed, and ``QueueWorker`` reads it."""
+
+    def __init__(self, error: Exception, metadata: Mapping[str, JsonValue]) -> None:
+        if isinstance(
+            error,
+            (ItemAttemptFailedError, WorkerStoppedError, ItemHandedBackError, ItemDeferredError, WorkLeaseLostError),
+        ):
+            raise TypeError(f"{type(error).__name__} does not fail the attempt")
+        super().__init__(str(error))
+        self.error = error
+        self.metadata = dict(metadata)
+
+
 class QueueWorker(ServiceWorker):
     """A worker that takes the items of some kinds from one queue and runs each one, until it stops.
 
@@ -155,6 +178,8 @@ class QueueWorker(ServiceWorker):
     errors end the item as follows:
 
     - ``ItemFailedError``: the item fails for good, with the error's message;
+    - ``ItemAttemptFailedError``: the attempt fails as its ``error`` alone fails it, and the same change sets its
+      ``metadata``;
     - one of ``permanent_errors``: the item fails for good, except a ``ConfigError`` that is no
       ``PluginConfigError``, which fails as retryable;
     - ``WorkerStoppedError``: the item goes back to the queue at once, and the attempt does not count
@@ -325,22 +350,31 @@ class QueueWorker(ServiceWorker):
             except WorkLeaseLostError:
                 logger.warning("worker %s lost %s", self.worker_id, item.id)
             return
-        except ItemFailedError as exc:
-            self.fail(item, str(exc), retryable=False)
+        except ItemAttemptFailedError as exc:
+            self.fail_attempt(item, exc.error, exc.metadata)
             return
         except ItemDeferredError as exc:
             self.defer(item, str(exc))
             return
         except Exception as exc:
-            logger.exception("worker %s could not run %s", self.worker_id, item.id)
-            # A bad deployment, runtime or recipe configuration is not the item's input: a retry can pass after
-            # a correction. A plugin's config error stays permanent.
-            retryable = not isinstance(exc, self.permanent_errors) or (
-                isinstance(exc, ConfigError) and not isinstance(exc, PluginConfigError)
-            )
-            self.fail(item, f"{type(exc).__name__}: {exc}", retryable=retryable)
+            self.fail_attempt(item, exc, {})
             return
         self.item_finished(item, result)
+
+    def fail_attempt(self, item: WorkItem, error: Exception, metadata: Mapping[str, JsonValue]) -> None:
+        """Fail the attempt of ``item`` that ``run_item`` ended with ``error``, and set ``metadata`` in the same
+        change: an ``ItemFailedError`` fails the item for good with its message, and another error fails it with
+        its class and message, as retryable or not as the class docstring says."""
+        if isinstance(error, ItemFailedError):
+            self.fail(item, str(error), retryable=False, metadata=metadata)
+            return
+        logger.error("worker %s could not run %s", self.worker_id, item.id, exc_info=error)
+        # A bad deployment, runtime or recipe configuration is not the item's input: a retry can pass after
+        # a correction. A plugin's config error stays permanent.
+        retryable = not isinstance(error, self.permanent_errors) or (
+            isinstance(error, ConfigError) and not isinstance(error, PluginConfigError)
+        )
+        self.fail(item, f"{type(error).__name__}: {error}", retryable=retryable, metadata=metadata)
 
     def defer(self, item: WorkItem, reason: str) -> None:
         """Give ``item`` back with ``reason``, to wait as ``ItemDeferredError`` says. ``item`` is the item as this
@@ -372,13 +406,18 @@ class QueueWorker(ServiceWorker):
         doublings = min(item.deferred_attempt_count, 32)
         return min(self.first_deferral_seconds * 2**doublings, self.max_deferral_seconds)
 
-    def fail(self, item: WorkItem, error: str, *, retryable: bool) -> None:
-        """Fail ``item`` with ``error`` (``WorkQueue.fail``) and log a warning when it failed for good; nothing
-        happens when another worker holds it now. The queue refuses an error text with surrounding spaces or none,
-        and an exception's message can have them, so the worker strips ``error`` first."""
+    def fail(
+        self, item: WorkItem, error: str, *, retryable: bool, metadata: Mapping[str, JsonValue] | None = None
+    ) -> None:
+        """Fail ``item`` with ``error`` and set ``metadata`` in the same change (``WorkQueue.fail``), and log a
+        warning when it failed for good; nothing happens when another worker holds it now. The queue refuses an
+        error text with surrounding spaces or none, and an exception's message can have them, so the worker strips
+        ``error`` first."""
         error = error.strip() or "the work item failed"
         try:
-            failed = self.queue.fail(self.queue_name, item.id, self.worker_id, error, retryable=retryable, claim=item)
+            failed = self.queue.fail(
+                self.queue_name, item.id, self.worker_id, error, retryable=retryable, claim=item, metadata=metadata
+            )
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
             return
@@ -455,6 +494,7 @@ class ServiceWorkers:
 
 __all__ = [
     "SERVICE_NAMES",
+    "ItemAttemptFailedError",
     "ItemDeferredError",
     "ItemFailedError",
     "ItemHandedBackError",
