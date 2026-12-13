@@ -695,4 +695,7 @@ client gives the recipe a command (`Give the recipe a command
 <../../reference/http-api-scenarios.rst#give-the-recipe-a-command>`__):
 
 - ``retry`` runs the step again, as a new attempt: Reef starts a new evaluation, run or training request.
-- ``stop`` ends the procedure, also a waiting one. A stopped or finished procedure does not start again.
+- ``stop`` ends the procedure, also a waiting one.
+- ``restart`` starts the procedure again from its first step, with no state, when no step runs: after a new recipe
+  changed the procedure or its config, or to run it once more. Reef gives the new steps new call IDs, so it does
+  their work again.

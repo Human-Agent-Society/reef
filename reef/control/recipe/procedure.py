@@ -15,6 +15,8 @@ and the jobs class, which still handles every record, sample and job. The runner
 - A training step ends when the job of its request ends, with the artifact that the job made.
 - A procedure can wait for a client in place of a next step (``Await``, RFC #2111). A command of the procedure's own
   then gives the next step: so a client, such as an agent, decides the steps and Reef runs them.
+- The command ``restart`` starts the procedure again from its first step, with no state, when no step runs: after a
+  new recipe changed the procedure or its config, or to run it again.
 """
 
 from __future__ import annotations
@@ -51,7 +53,7 @@ ProcedureStatus = Literal["running", "waiting", "paused", "finished", "stopped"]
 #: The key of the recipe's state under which the runner keeps the procedure.
 STATE_KEY = "procedure"
 #: The commands that a client gives a recipe with a procedure.
-RETRY, STOP = "retry", "stop"
+RETRY, STOP, RESTART = "retry", "stop", "restart"
 
 
 @dataclass(frozen=True)
@@ -253,6 +255,9 @@ class StepRunner(RecipeAlgorithm):
       A result that the procedure rejects (``StepRejectedError``) pauses the procedure.
     - ``retry`` runs the step of a paused procedure again, as a new attempt. ``stop`` ends a procedure that runs,
       waits or is paused. Each is refused with ``ValueError`` in any other status.
+    - ``restart`` asks the procedure for its first step again, with no state, when it waits, is paused, finished or
+      stopped. The step gets the number after the stored one, so its call ID is new and control does its work. It is
+      refused with ``ValueError`` while a step runs.
     - A procedure that returns ``Await`` waits. A command of the procedure's ``commands`` goes to its ``command``
       while it waits, and gives the next step, which takes the number that the procedure waited with. Such a command
       is refused with ``ValueError`` in any other status.
@@ -261,22 +266,22 @@ class StepRunner(RecipeAlgorithm):
     the time, and with it the end of each call, without a new record.
 
     Each change stores the ``RunState`` (``PutState``) before the decision that it leads to. ``status`` adds the
-    stored state to the status of ``inner``, under ``procedure``. ``describe`` adds ``retry``, ``stop`` and the
-    procedure's own commands to the facts of ``inner``.
+    stored state to the status of ``inner``, under ``procedure``. ``describe`` adds ``retry``, ``stop``, ``restart``
+    and the procedure's own commands to the facts of ``inner``.
 
     Purpose: control builds one for a recipe that names a procedure.
     """
 
     def __init__(self, inner: RecipeAlgorithm, procedure: Procedure) -> None:
-        if procedure.commands & {RETRY, STOP}:
-            raise ValueError(f"a procedure's own commands cannot be {RETRY} or {STOP}")
+        if procedure.commands & {RETRY, STOP, RESTART}:
+            raise ValueError(f"a procedure's own commands cannot be {RETRY}, {STOP} or {RESTART}")
         self.inner = inner
         self.procedure = procedure
         self.run: RunState | None = None
 
     def describe(self) -> RecipeFacts:
         facts = self.inner.describe()
-        return replace(facts, commands=facts.commands | {RETRY, STOP} | self.procedure.commands)
+        return replace(facts, commands=facts.commands | {RETRY, STOP, RESTART} | self.procedure.commands)
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         decisions: list[RecipeDecision] = []
@@ -388,11 +393,15 @@ class StepRunner(RecipeAlgorithm):
             if run.status not in ("running", "waiting", "paused"):
                 raise ValueError(f"the procedure is {run.status} already")
             return self.store(replace(run, status="stopped", reason="stopped by a client", request_id=None))
+        if command == RESTART:
+            if run.status == "running":
+                raise ValueError("a running procedure restarts only after a stop, or while it waits or is paused")
+            return self.advance(None, run.number + 1, None, None)
         if command in self.procedure.commands:
             if run.status != "waiting":
                 raise ValueError(f"the procedure takes {command!r} only while it waits; it is {run.status}")
             return self.take(*self.procedure.command(run.procedure, command, arguments), run.number)
-        names = ", ".join(sorted({RETRY, STOP} | self.procedure.commands))
+        names = ", ".join(sorted({RETRY, STOP, RESTART} | self.procedure.commands))
         raise ValueError(f"a procedure takes the commands {names}, not {command!r}")
 
     def automatic_job_samples(self, control: ControlQueries) -> tuple[str, ...]:

@@ -418,7 +418,8 @@ train. Name the class that decides the steps in ``pipeline.procedure``, with its
 - Reef refuses a mount whose class is not a ``Procedure``, and a recipe whose config the class refuses.
 - The procedure starts when the scenario's recipe starts. It keeps its state with the scenario, so a restart of
   control goes on with the same step.
-- A step that fails pauses the procedure. The commands ``retry`` and ``stop`` act on it.
+- A step that fails pauses the procedure. The commands ``retry`` and ``stop`` act on it. A new recipe keeps the
+  procedure's state: the command ``restart`` starts the procedure again.
 - A procedure that waits for a client takes commands of its own, such as ``step`` of ``Directed``.
 
 The contract of the class is in `Recipe classes <recipe-classes.rst#procedure>`__.

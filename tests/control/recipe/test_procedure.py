@@ -51,7 +51,7 @@ PROCESSED = {"set": "round-1", "read": 8, "kept": 5}
 def test_a_runner_takes_a_procedure_through_its_steps_and_finishes() -> None:
     control, inner = StateOnly(), NoRecipe()
     runner = StepRunner(inner, OneRound())
-    assert runner.describe().commands == {"retry", "stop"}
+    assert runner.describe().commands == {"retry", "stop", "restart"}
     assert runner.status() == {"inner": True, "procedure": None}
 
     assert runner.progress().background_work, "control gives a procedure that has not started the time"
@@ -101,7 +101,7 @@ def test_a_step_that_fails_pauses_the_procedure_until_a_retry_or_a_stop() -> Non
     control.give(runner, TimePassed(1.0))
     with pytest.raises(ValueError, match="only a paused procedure retries"):
         control.give(runner, CommandGiven("retry"))
-    with pytest.raises(ValueError, match="takes the commands retry, stop, not"):
+    with pytest.raises(ValueError, match="takes the commands restart, retry, stop, not"):
         control.give(runner, CommandGiven("resume"))
 
     assert control.give(runner, CallFinished("step-0-0", error="the evaluation failed: no sandbox")) == []
@@ -223,7 +223,7 @@ class Asked(Procedure):
 def test_a_waiting_procedure_takes_its_next_step_from_a_command_of_its_own() -> None:
     control = StateOnly()
     runner = StepRunner(NoRecipe(), Asked())
-    assert runner.describe().commands == {"retry", "stop", "go", "end"}
+    assert runner.describe().commands == {"retry", "stop", "restart", "go", "end"}
     assert control.give(runner, TimePassed(1.0)) == [], "the procedure waits for its first step"
     waiting = run_of(control)
     assert (waiting.status, waiting.reason, waiting.step, waiting.number) == ("waiting", "waits for a client", None, 0)
@@ -270,9 +270,28 @@ def test_a_procedure_ends_from_a_command_and_cannot_take_the_runner_s_command_na
     class TakesRetry(Asked):
         commands = frozenset({"retry"})
 
-    with pytest.raises(ValueError, match="cannot be retry or stop"):
+    with pytest.raises(ValueError, match="cannot be retry, stop or restart"):
         StepRunner(NoRecipe(), TakesRetry())
     with pytest.raises(ValueError, match="a waiting procedure has no step"):
         RunState("waiting", 0, ROLLOUT, None, reason="waits")
     with pytest.raises(ValueError, match="non-empty reason"):
         Await("")
+
+
+@pytest.mark.unit
+def test_a_restart_starts_the_procedure_again_with_new_call_ids_once_no_step_runs() -> None:
+    control = StateOnly()
+    runner = StepRunner(NoRecipe(), OneRound())
+    control.give(runner, TimePassed(1.0))
+    with pytest.raises(ValueError, match="a running procedure restarts only after a stop"):
+        control.give(runner, CommandGiven("restart"))
+    control.give(runner, CallFinished("step-0-0", result=EVALUATED))
+    control.give(runner, CallFinished("step-1-0", error="the processor failed"))
+    assert run_of(control).status == "paused"
+
+    # The first step again, as step 2: control does the work of a new call, not the answer of step 0.
+    assert control.give(runner, CommandGiven("restart")) == [StartEvaluation("step-2-0", ROLLOUT.request)]
+    restarted = run_of(control)
+    assert (restarted.status, restarted.number, restarted.procedure) == ("running", 2, [])
+    control.give(runner, CommandGiven("stop"))
+    assert control.give(runner, CommandGiven("restart")) == [StartEvaluation("step-3-0", ROLLOUT.request)]
