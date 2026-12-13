@@ -667,7 +667,10 @@ gives the recipe one of two commands (`Give the recipe a command
      - Default
    * - ``max_steps``
      - The procedure finishes when this many steps ended.
-     - required
+     - none
+   * - ``max_iterations``
+     - The procedure takes at most this many trainings, and finishes when its last iteration ended.
+     - none
    * - ``kinds``
      - The step kinds that a client can give.
      - all three
@@ -675,9 +678,14 @@ gives the recipe one of two commands (`Give the recipe a command
      - The highest limit of an evaluation step. A step that names no limit gets this one.
      - none
 
+A config has ``max_steps``, ``max_iterations`` or both. The steps fall into iterations, as the rounds of
+``Rounds``: an iteration ends with the first evaluation after its training, which scores the new artifact, and the
+next step starts the next iteration. A second training in one iteration also starts the next iteration. Without
+the ``evaluate`` kind, an iteration ends with its training.
+
 Reef refuses a command that breaks a limit, or that comes while a step runs, and the procedure waits on. Reef runs a
 step that it takes as a step of any procedure: a step that fails pauses the procedure, and ``retry`` runs it again.
-The state holds each step with its ``note``, its request without ``task_names`` (``task_count`` in its place) and
+The state holds each step with its ``iteration`` (from 1), its ``note``, its request without ``task_names`` (``task_count`` in its place) and
 its result: ``evaluation_id`` and ``mean_score``, ``set`` and ``kept``, or ``request_id``, ``job_id`` and
 ``artifact_id``.
 
