@@ -161,6 +161,15 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "contributing/development.rst",
     ],
   },
+  {
+    title: "Proposed Service Protocol",
+    files: [
+      "reference/data-service-rest/overview.rst",
+      "reference/data-service-rest/walkthrough.rst",
+      "reference/data-service-rest/messages.rst",
+      "reference/data-service-rest/resources.rst",
+    ],
+  },
 ];
 
 // The site loads only the files listed above, so a page missing from the list

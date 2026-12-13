@@ -1,0 +1,4039 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Reef Data Service REST proposal: existing typed work messages",
+  "description": "Design only. Canonical current Message.to_json forms for all 11 QueueContracts and 18 WorkKind families. This does not add runtime REST routes. Historical parser defaults and cross-message invariants are documented in messages.rst. Select TaskMessage, ResultMessage or ProgressMessage through its $defs reference.",
+  "x-queue-contracts": [
+    {
+      "queue": "serving",
+      "producers": [
+        "control",
+        "inference",
+        "evaluation"
+      ],
+      "consumers": [
+        "inference"
+      ],
+      "kinds": [
+        {
+          "kind": "serve",
+          "payload": "ServePayload",
+          "result": "ServeResult",
+          "progress": "StartupReport"
+        },
+        {
+          "kind": "stop_serving",
+          "payload": "ScheduledStop",
+          "result": "EmptyMessage",
+          "progress": "EmptyMessage"
+        },
+        {
+          "kind": "serve_artifact",
+          "payload": "ServeArtifactRequest",
+          "result": "ServeArtifactResult",
+          "progress": "EmptyMessage"
+        }
+      ]
+    },
+    {
+      "queue": "inference-owner",
+      "producers": [
+        "inference"
+      ],
+      "consumers": [
+        "inference"
+      ],
+      "kinds": [
+        {
+          "kind": "inference-owner",
+          "payload": "EmptyMessage",
+          "result": "EmptyMessage",
+          "progress": "EmptyMessage"
+        }
+      ]
+    },
+    {
+      "queue": "samples",
+      "producers": [
+        "control",
+        "samples"
+      ],
+      "consumers": [
+        "control",
+        "samples"
+      ],
+      "kinds": [
+        {
+          "kind": "record_selection",
+          "payload": "RecordSelection",
+          "result": "ProducedSamples",
+          "progress": "EmptyMessage"
+        },
+        {
+          "kind": "make_samples",
+          "payload": "SampleWork",
+          "result": "MadeSamples",
+          "progress": "EmptyMessage"
+        },
+        {
+          "kind": "generate_tasks",
+          "payload": "TaskWork",
+          "result": "GeneratedTasks",
+          "progress": "EmptyMessage"
+        }
+      ]
+    },
+    {
+      "queue": "training_requests",
+      "producers": [
+        "control"
+      ],
+      "consumers": [
+        "control"
+      ],
+      "kinds": [
+        {
+          "kind": "training_request:{scenario}",
+          "payload": "TrainingRequest",
+          "result": "RequestConsumed",
+          "progress": "EmptyMessage"
+        }
+      ]
+    },
+    {
+      "queue": "jobs",
+      "producers": [
+        "control"
+      ],
+      "consumers": [
+        "training"
+      ],
+      "kinds": [
+        {
+          "kind": "training_job:{component}",
+          "payload": "JobPayload",
+          "result": "JobResult",
+          "progress": "StoredCheckpoint"
+        }
+      ]
+    },
+    {
+      "queue": "training_checks",
+      "producers": [
+        "control"
+      ],
+      "consumers": [
+        "training"
+      ],
+      "kinds": [
+        {
+          "kind": "training_check:{component}",
+          "payload": "CheckPayload",
+          "result": "CheckResult",
+          "progress": "EmptyMessage"
+        }
+      ]
+    },
+    {
+      "queue": "evaluations",
+      "producers": [
+        "control"
+      ],
+      "consumers": [
+        "evaluation"
+      ],
+      "kinds": [
+        {
+          "kind": "evaluation_rollout",
+          "payload": "EvaluationRollout",
+          "result": "RolloutResult",
+          "progress": "EmptyMessage"
+        },
+        {
+          "kind": "evaluation_task_template",
+          "payload": "EvaluationRollout",
+          "result": "TaskTemplateResult",
+          "progress": "EmptyMessage"
+        }
+      ]
+    },
+    {
+      "queue": "data",
+      "producers": [
+        "control",
+        "data"
+      ],
+      "consumers": [
+        "data"
+      ],
+      "kinds": [
+        {
+          "kind": "artifact_copy",
+          "payload": "EmptyMessage",
+          "result": "ItemCount",
+          "progress": "EmptyMessage"
+        },
+        {
+          "kind": "data_import",
+          "payload": "DataImportRequest",
+          "result": "ItemCount",
+          "progress": "ItemCount"
+        },
+        {
+          "kind": "data_export",
+          "payload": "DataExportRequest",
+          "result": "ExportResult",
+          "progress": "EmptyMessage"
+        }
+      ]
+    },
+    {
+      "queue": "data_sync",
+      "producers": [
+        "data"
+      ],
+      "consumers": [
+        "control"
+      ],
+      "kinds": [
+        {
+          "kind": "data_sync",
+          "payload": "DataSyncRequest",
+          "result": "EmptyMessage",
+          "progress": "EmptyMessage"
+        }
+      ]
+    },
+    {
+      "queue": "harness_sync",
+      "producers": [
+        "harness"
+      ],
+      "consumers": [
+        "control"
+      ],
+      "kinds": [
+        {
+          "kind": "harness_sync",
+          "payload": "HarnessSyncRequest",
+          "result": "HarnessSyncResult",
+          "progress": "EmptyMessage"
+        }
+      ]
+    },
+    {
+      "queue": "scenario_deletes",
+      "producers": [
+        "control"
+      ],
+      "consumers": [
+        "control"
+      ],
+      "kinds": [
+        {
+          "kind": "scenario_delete",
+          "payload": "EmptyMessage",
+          "result": "ScenarioCleanupResult",
+          "progress": "EmptyMessage"
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "JsonValue": {
+      "description": "A JSON value. Numbers must be finite; reject non-JSON NaN and infinity at decoding.",
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JsonValue"
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          }
+        }
+      ]
+    },
+    "JsonObject": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonValue"
+      }
+    },
+    "StringMap": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "NonemptyStringMap": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      },
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "EmptyMessage": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false,
+      "x-source": "reef/core/messages.py#L63"
+    },
+    "ArtifactSelection": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minProperties": 1,
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[^.\\/\\\\][^/\\\\]*$"
+      },
+      "description": "ArtifactSelection: nonempty component-to-artifact map. Component names are plain directory names."
+    },
+    "ServedArtifact": {
+      "type": "object",
+      "properties": {
+        "artifact_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model_name": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "artifact_id",
+        "url",
+        "model_name"
+      ],
+      "additionalProperties": false
+    },
+    "ServedBesideArtifact": {
+      "type": "object",
+      "properties": {
+        "selection": {
+          "$ref": "#/$defs/ArtifactSelection"
+        },
+        "component": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "selection",
+        "component"
+      ],
+      "additionalProperties": false,
+      "description": "The enclosing map key must equal selection[component]; checked by ServedBesideArtifact."
+    },
+    "ServeRequest": {
+      "type": "object",
+      "properties": {
+        "artifact_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "selection": {
+          "$ref": "#/$defs/ArtifactSelection"
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "beside": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ServedBesideArtifact"
+          },
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "serving_config": {
+          "$ref": "#/$defs/JsonObject"
+        },
+        "redeploy": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "artifact_id",
+        "selection",
+        "aliases",
+        "beside",
+        "serving_config"
+      ],
+      "additionalProperties": false,
+      "description": "Current ServeRequest.to_json output. redeploy and model are absent when unset; they are not null."
+    },
+    "ServePayload": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/EmptyMessage"
+        },
+        {
+          "$ref": "#/$defs/ServeRequest"
+        }
+      ],
+      "description": "A serving request, or exactly {} to withdraw every route of the scenario.",
+      "x-source": "reef/storage/coordination/served_models.py#L190"
+    },
+    "ServeResult": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ServedArtifact"
+      },
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Published routes by model name. {} is a withdrawal or replaced request that published no route.",
+      "x-source": "reef/storage/coordination/served_models.py#L244"
+    },
+    "ScheduledStop": {
+      "type": "object",
+      "properties": {
+        "served": {
+          "$ref": "#/$defs/ServedArtifact"
+        },
+        "stop_after": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "served",
+        "stop_after"
+      ],
+      "additionalProperties": false,
+      "x-source": "reef/core/served_models.py#L127"
+    },
+    "StartupReport": {
+      "type": "object",
+      "properties": {
+        "startup": {
+          "type": "object",
+          "properties": {
+            "artifact_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "phase": {
+              "enum": [
+                "prepare",
+                "start",
+                "load"
+              ]
+            },
+            "detail": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "estimate_seconds": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "at": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "artifact_id",
+            "phase",
+            "detail",
+            "estimate_seconds",
+            "at"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "startup"
+      ],
+      "additionalProperties": false,
+      "description": "Startup report. at is epoch seconds. The source accepts any finite estimate_seconds, including negative values.",
+      "x-source": "reef/storage/coordination/served_models.py#L277"
+    },
+    "ServeArtifactRequest": {
+      "type": "object",
+      "properties": {
+        "selection": {
+          "$ref": "#/$defs/ArtifactSelection"
+        },
+        "component": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "selection",
+        "component"
+      ],
+      "additionalProperties": false,
+      "x-source": "reef/storage/coordination/served_models.py#L338"
+    },
+    "ServeArtifactResult": {
+      "type": "object",
+      "properties": {
+        "served": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServedArtifact"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "served"
+      ],
+      "additionalProperties": false,
+      "x-source": "reef/storage/coordination/served_models.py#L369"
+    },
+    "RecordSelection": {
+      "type": "object",
+      "properties": {
+        "scenario": {
+          "type": "string",
+          "minLength": 1
+        },
+        "component": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "scenario",
+        "component"
+      ],
+      "additionalProperties": false,
+      "description": "The payload scenario is retained, but readers use the enclosing task scenario.",
+      "x-source": "reef/samples/service/worker.py#L91"
+    },
+    "SelectionProgress": {
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "records_read": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "samples_created": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "at": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "attempt",
+        "records_read",
+        "samples_created",
+        "at"
+      ],
+      "additionalProperties": false,
+      "description": "metadata[\"progress\"] of record_selection, NOT its registered progress-entry type. Counts belong to this attempt.",
+      "examples": [
+        {
+          "attempt": 1,
+          "records_read": 10,
+          "samples_created": 2,
+          "at": 1735689600
+        }
+      ]
+    },
+    "ProducedSamples": {
+      "type": "object",
+      "properties": {
+        "changed": {
+          "type": "boolean"
+        },
+        "background": {
+          "type": "boolean"
+        },
+        "records_read": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "samples_created": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "due_in_seconds": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "record_sequences": {
+          "anyOf": [
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              ],
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "changed",
+        "background",
+        "records_read",
+        "samples_created",
+        "due_in_seconds",
+        "record_sequences"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "samples_created": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "changed": {
+                "const": true
+              }
+            }
+          }
+        }
+      ],
+      "description": "Final counts for this attempt. If record_sequences is nonnull its first value must not exceed its last.",
+      "x-source": "reef/samples/service/worker.py#L262"
+    },
+    "SetToMake": {
+      "type": "object",
+      "properties": {
+        "set_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "record",
+            "report",
+            "trajectory"
+          ]
+        },
+        "record_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "next_record_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "set_id",
+        "kind",
+        "record_ids",
+        "next_record_id"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "record"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "record_ids": {
+                "maxItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "not": {
+                  "const": "trajectory"
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "next_record_id": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ],
+      "description": "set_id equals the last record_id. A nonnull next_record_id is not in record_ids. These relational checks remain required."
+    },
+    "SampleWork": {
+      "type": "object",
+      "properties": {
+        "component": {
+          "type": "string",
+          "minLength": 1
+        },
+        "trainer": {
+          "type": "string"
+        },
+        "samples": {
+          "type": "string",
+          "minLength": 1
+        },
+        "samples_config": {
+          "$ref": "#/$defs/JsonObject"
+        },
+        "report_type": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SetToMake"
+          },
+          "minItems": 1
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "component",
+        "trainer",
+        "samples",
+        "samples_config",
+        "report_type",
+        "sets"
+      ],
+      "additionalProperties": false,
+      "description": "trainer is empty or equals component. Set IDs are distinct. source is omitted when unset; it names uploaded recipe source. samples and report_type name package.module:ClassName. The producer pages sets in groups of 32; the message class imposes no maximum.",
+      "x-source": "reef/samples/service/making.py#L123"
+    },
+    "TaskFiles": {
+      "type": "object",
+      "properties": {
+        "partition": {
+          "type": "string",
+          "minLength": 1
+        },
+        "digest": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "partition",
+        "digest"
+      ],
+      "additionalProperties": false
+    },
+    "TrajectoryDocument": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "pattern": "^ATIF-v"
+        },
+        "agent": {
+          "$ref": "#/$defs/JsonObject"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "agent",
+        "steps"
+      ],
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonValue"
+      },
+      "description": "Minimal TrajectorySample structure. The consumer validates full ATIF and algorithm-specific fields."
+    },
+    "Sample": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "trajectory"
+            },
+            "trajectory": {
+              "$ref": "#/$defs/TrajectoryDocument"
+            },
+            "group_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source_agent_record_ids": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "trajectory",
+            "group_id",
+            "source_agent_record_ids"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "task"
+            },
+            "task_path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "source_agent_record_ids": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "metadata": {
+              "$ref": "#/$defs/JsonObject"
+            },
+            "files": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TaskFiles"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "task_path",
+            "source_agent_record_ids",
+            "metadata",
+            "files"
+          ],
+          "additionalProperties": false
+        }
+      ],
+      "description": "Exact sample_to_dict fields. Task files are a store reference; task_path is resolved in the consumer environment."
+    },
+    "MadeSet": {
+      "type": "object",
+      "properties": {
+        "set_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "enum": [
+            "ready",
+            "skipped",
+            "missing"
+          ]
+        },
+        "samples": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Sample"
+          }
+        }
+      },
+      "required": [
+        "set_id",
+        "status",
+        "samples"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "ready"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "samples": {
+                "minItems": 1
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "samples": {
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "MadeSamples": {
+      "type": "object",
+      "properties": {
+        "sets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MadeSet"
+          }
+        }
+      },
+      "required": [
+        "sets"
+      ],
+      "additionalProperties": false,
+      "description": "One MadeSet per requested set, in request order. Compare against the original SampleWork at completion.",
+      "x-source": "reef/samples/service/making.py#L239"
+    },
+    "TaskWork": {
+      "type": "object",
+      "properties": {
+        "component": {
+          "type": "string",
+          "minLength": 1
+        },
+        "trainer": {
+          "type": "string"
+        },
+        "samples": {
+          "type": "string",
+          "minLength": 1
+        },
+        "samples_config": {
+          "$ref": "#/$defs/JsonObject"
+        },
+        "report_type": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "generation": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source_record_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "generation_settings": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonObject"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "component",
+        "trainer",
+        "samples",
+        "samples_config",
+        "report_type",
+        "generation",
+        "source_record_ids",
+        "generation_settings"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "generation": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source_record_ids": {
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ],
+      "description": "trainer is empty or equals component. A null generation sends outstanding results only. GenerationSettings is a recipe-owned JSON object.",
+      "x-source": "reef/samples/service/generating.py#L76"
+    },
+    "GeneratedTasks": {
+      "type": "object",
+      "properties": {
+        "generation": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "is_complete": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "generation",
+        "is_complete",
+        "error"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "generation": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "is_complete": {
+                "const": true
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "is_complete": {
+                "const": false
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "error": {
+                "minLength": 1
+              }
+            }
+          }
+        }
+      ],
+      "description": "Completed tasks are in the task store, not this result. error can be nonempty even when is_complete is true.",
+      "x-source": "reef/samples/service/generating.py#L147"
+    },
+    "Requirement": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "kind": {
+          "enum": [
+            "permission",
+            "env",
+            "service",
+            "binary"
+          ]
+        },
+        "check": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "name",
+        "kind"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "env"
+              }
+            }
+          },
+          "then": {
+            "if": {
+              "required": [
+                "check"
+              ]
+            },
+            "then": {
+              "properties": {
+                "check": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "name": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "description": "parse_requires output. prompt is stripped and omitted when blank."
+    },
+    "ClientReport": {
+      "type": "object",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._+\\- ()]{1,64}$"
+        },
+        "arch": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._+\\- ()]{1,64}$"
+        },
+        "release": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._+\\- ()]{1,64}$"
+        },
+        "commands": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "boolean"
+          },
+          "minProperties": 1,
+          "maxProperties": 64,
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._+\\-]{1,40}$"
+          }
+        }
+      },
+      "required": [],
+      "additionalProperties": false,
+      "minProperties": 1,
+      "description": "Advisory client report after parse_client normalization; never commands to execute."
+    },
+    "TrainingRequest": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 4000,
+          "pattern": "\\S"
+        },
+        "session": {
+          "type": "string"
+        },
+        "artifact_id": {
+          "type": "string"
+        },
+        "requires": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Requirement"
+          },
+          "maxItems": 8
+        },
+        "client": {
+          "$ref": "#/$defs/ClientReport"
+        },
+        "parameters": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          }
+        },
+        "samples": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "train_from": {
+          "type": "string",
+          "minLength": 1
+        },
+        "isolated": {
+          "const": true
+        }
+      },
+      "required": [
+        "text",
+        "session",
+        "artifact_id",
+        "requires"
+      ],
+      "additionalProperties": false,
+      "dependentRequired": {
+        "isolated": [
+          "train_from"
+        ]
+      },
+      "description": "Queued TrainingRequest.to_json, without id or input-only sets. Nonempty parameters must encode to at most 16384 UTF-8 bytes under the source compact JSON encoding. Optional empty fields are omitted. isolated is emitted only when true.",
+      "x-source": "reef/core/training_request.py#L115"
+    },
+    "RequestConsumed": {
+      "type": "object",
+      "properties": {
+        "consumed": {
+          "const": true
+        }
+      },
+      "required": [
+        "consumed"
+      ],
+      "additionalProperties": false,
+      "x-source": "reef/train/training_requests.py#L46"
+    },
+    "JobRequestSummary": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string"
+        },
+        "parameters": {
+          "$ref": "#/$defs/JsonObject"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "parameters"
+      ],
+      "additionalProperties": false
+    },
+    "JobDataRef": {
+      "type": "object",
+      "properties": {
+        "data_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "uri": {
+          "type": "string",
+          "minLength": 1
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sample_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kind": {
+          "enum": [
+            "trajectory",
+            "task",
+            null
+          ]
+        }
+      },
+      "required": [
+        "data_id",
+        "uri",
+        "key",
+        "sample_count",
+        "kind"
+      ],
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonValue"
+      },
+      "description": "JobPayload preserves this map. JobDataRef.to_dict emits these five fields; content lives in the data store."
+    },
+    "JobPayload": {
+      "type": "object",
+      "properties": {
+        "backend": {
+          "type": "string",
+          "minLength": 1
+        },
+        "start": {
+          "type": "string",
+          "minLength": 1
+        },
+        "data": {
+          "$ref": "#/$defs/JobDataRef"
+        },
+        "parameters": {
+          "$ref": "#/$defs/JsonObject"
+        },
+        "request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JobRequestSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "component": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "previous_job_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "train_from_artifact_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "backend",
+        "start",
+        "data",
+        "parameters",
+        "request",
+        "component",
+        "previous_job_id",
+        "train_from_artifact_id",
+        "model"
+      ],
+      "additionalProperties": false,
+      "description": "Training job. start remains the existing backend-native or SnapshotStart.to_text string. Job/previous-job/request/artifact IDs remain distinct.",
+      "x-source": "reef/train/service/messages.py#L70"
+    },
+    "StoredCheckpoint": {
+      "type": "object",
+      "properties": {
+        "step": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1
+        },
+        "metrics": {
+          "$ref": "#/$defs/JsonObject"
+        },
+        "changed_parts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "step",
+        "path",
+        "content",
+        "metrics",
+        "changed_parts"
+      ],
+      "additionalProperties": false,
+      "description": "Files have been stored before this checkpoint is appended. content is the shared artifact-store content name; path is training-component local. changed_parts is sorted. No artifact_path substitute is accepted.",
+      "x-source": "reef/train/service/messages.py#L206"
+    },
+    "JobResult": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "const": "finished"
+        },
+        "metrics": {
+          "$ref": "#/$defs/JsonObject"
+        }
+      },
+      "required": [
+        "state",
+        "metrics"
+      ],
+      "additionalProperties": false,
+      "x-source": "reef/train/service/messages.py#L256"
+    },
+    "JobCheckPayload": {
+      "type": "object",
+      "properties": {
+        "check": {
+          "const": "job"
+        },
+        "job_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "job": {
+          "$ref": "#/$defs/JobPayload"
+        }
+      },
+      "required": [
+        "check",
+        "job_id",
+        "job"
+      ],
+      "additionalProperties": false,
+      "description": "Control emits the job with request=null. The source reader accepts any JobPayload."
+    },
+    "ArtifactCheckPayload": {
+      "type": "object",
+      "properties": {
+        "check": {
+          "const": "artifact"
+        },
+        "names": {
+          "$ref": "#/$defs/JsonObject"
+        }
+      },
+      "required": [
+        "check",
+        "names"
+      ],
+      "additionalProperties": false
+    },
+    "ArchiveCheckPayload": {
+      "type": "object",
+      "properties": {
+        "check": {
+          "const": "archive"
+        }
+      },
+      "required": [
+        "check"
+      ],
+      "additionalProperties": false
+    },
+    "CheckPayload": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/JobCheckPayload"
+        },
+        {
+          "$ref": "#/$defs/ArtifactCheckPayload"
+        },
+        {
+          "$ref": "#/$defs/ArchiveCheckPayload"
+        }
+      ],
+      "x-source": "reef/train/service/messages.py#L391"
+    },
+    "CheckResult": {
+      "type": "object",
+      "properties": {
+        "refusal": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "refusal"
+      ],
+      "additionalProperties": false,
+      "description": "A nonnull refusal is a successful check with a negative domain answer; it is not a retryable transport failure. Archive answers null.",
+      "x-source": "reef/train/service/messages.py#L430"
+    },
+    "PolicyModel": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "adapter": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "adapter"
+      ],
+      "additionalProperties": false
+    },
+    "TreeHarness": {
+      "type": "object",
+      "properties": {
+        "adapter": {
+          "type": "string",
+          "minLength": 1
+        },
+        "api": {
+          "type": "string",
+          "minLength": 1
+        },
+        "files": {
+          "$ref": "#/$defs/StringMap"
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "minProperties": 1,
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "adapter",
+        "api",
+        "files"
+      ],
+      "additionalProperties": false,
+      "description": "env is omitted when empty. Token limits and REEF_AGENT_TIMEOUT_SECONDS / REEF_AGENT_TIMEOUT_MULTIPLIER must pass the source numeric validation."
+    },
+    "EvaluationRollout": {
+      "type": "object",
+      "properties": {
+        "scenario": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evaluation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "artifact_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "component": {
+          "type": "string",
+          "minLength": 1
+        },
+        "task_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "task_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "repeat": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "model": {
+          "$ref": "#/$defs/PolicyModel"
+        },
+        "agent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonObject"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sandbox": {
+          "type": "string",
+          "minLength": 1
+        },
+        "selection": {
+          "$ref": "#/$defs/StringMap"
+        },
+        "tree": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TreeHarness"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "log_probs": {
+          "type": "boolean"
+        },
+        "owner": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "requires_prepared_templates": {
+          "type": "boolean"
+        },
+        "task_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "scenario",
+        "evaluation_id",
+        "artifact_id",
+        "component",
+        "task_index",
+        "task_name",
+        "repeat",
+        "model",
+        "agent",
+        "sandbox",
+        "selection",
+        "tree",
+        "log_probs",
+        "owner",
+        "requires_prepared_templates"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "oneOf": [
+            {
+              "properties": {
+                "agent": {
+                  "type": "object"
+                },
+                "tree": {
+                  "type": "null"
+                }
+              }
+            },
+            {
+              "properties": {
+                "agent": {
+                  "type": "null"
+                },
+                "tree": {
+                  "type": "object"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "if": {
+            "properties": {
+              "requires_prepared_templates": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "sandbox": {
+                "const": "e2b"
+              }
+            }
+          }
+        }
+      ],
+      "description": "Shared payload for rollout and template work; template repeat is 0. Exactly one of agent/tree is nonnull. The parent evaluation owns task order, concurrency and failure limits. selection values are artifact IDs; workers resolve scope through the parent and scenario.",
+      "x-source": "reef/evaluation/service/messages.py#L47"
+    },
+    "RolloutResult": {
+      "type": "object",
+      "properties": {
+        "score": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "const": "failed"
+            }
+          ]
+        },
+        "rewards": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonObject"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "trial_exception": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "truncated_calls": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "score",
+        "rewards",
+        "error",
+        "trial_exception",
+        "truncated_calls"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "truncated_calls": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "trial_exception": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ],
+      "description": "A failed score is a finished rollout without a score, not transport failure. Rewards values remain unconstrained JSON because the source reader checks only the object.",
+      "x-source": "reef/evaluation/service/messages.py#L227"
+    },
+    "PreparedImage": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "type": "string",
+          "pattern": "^(?!\\.{1,2}(?:/|$))[^/]+(?:/(?!\\.{1,2}(?:/|$))[^/]+)*$"
+        },
+        "source_image": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "image": {
+          "type": "string",
+          "pattern": "^(?:(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+|localhost)(?::[0-9]+)?|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?:[0-9]+)(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+@sha256:[0-9a-f]{64}$"
+        },
+        "template_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "start": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ready": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "directory",
+        "source_image",
+        "image",
+        "template_id",
+        "start",
+        "ready"
+      ],
+      "additionalProperties": false
+    },
+    "TaskTemplateResult": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/EmptyMessage"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "prepared_images": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/PreparedImage"
+              }
+            },
+            "task_digest": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "prepared_images",
+            "task_digest"
+          ],
+          "additionalProperties": false
+        }
+      ],
+      "description": "No images is {}. Otherwise both keys are emitted; task_digest here is a nonempty string or null, not restricted to SHA-256 by the source. Image (directory, source_image) pairs must be unique.",
+      "x-source": "reef/evaluation/service/messages.py#L304"
+    },
+    "ItemCount": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "additionalProperties": false,
+      "x-source": "reef/storage/data/queue.py#L65"
+    },
+    "DataImportRequest": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "uri": {
+          "type": "string",
+          "pattern": "://"
+        },
+        "metadata": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "task",
+                "trajectory"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          }
+        }
+      },
+      "required": [
+        "owner",
+        "uri",
+        "metadata"
+      ],
+      "additionalProperties": false,
+      "description": "The enclosing scenario holds owner for a transfer. URI scheme allowlists and accessible destinations are service policy, not implied by the current :// parser.",
+      "x-source": "reef/storage/data/queue.py#L92"
+    },
+    "DataExportRequest": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "uri": {
+          "type": "string",
+          "pattern": "://"
+        },
+        "ids": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1,
+              "maxItems": 1000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "enum": [
+            "trajectory",
+            "task",
+            "record",
+            "artifact",
+            null
+          ]
+        },
+        "scenario": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "owner",
+        "uri"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "ids"
+            ],
+            "properties": {
+              "ids": {
+                "type": "array"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "kind"
+                  ]
+                },
+                {
+                  "required": [
+                    "scenario"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "description": "Non-null ids exclude kind and scenario even when those keys would be null. Otherwise query fields can be absent or null. Explicit null optional keys are preserved. Duplicate IDs are not forbidden by the source.",
+      "x-source": "reef/storage/data/queue.py#L154"
+    },
+    "ExportResult": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "items",
+        "bytes"
+      ],
+      "additionalProperties": false,
+      "x-source": "reef/storage/data/queue.py#L258"
+    },
+    "DataSyncRequest": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "owner"
+      ],
+      "additionalProperties": false,
+      "x-source": "reef/storage/data/queue.py#L286"
+    },
+    "HarnessSyncRequest": {
+      "type": "object",
+      "properties": {
+        "files": {
+          "$ref": "#/$defs/StringMap"
+        },
+        "base_artifact_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "files"
+      ],
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonValue"
+      },
+      "description": "Preserve every client key: the deduplication hash covers the complete body. Control refuses a missing/null base after resolving the scenario; the message itself admits it.",
+      "x-source": "reef/control/operations/harness_imports.py#L45"
+    },
+    "HarnessImportAnswer": {
+      "type": "object",
+      "properties": {
+        "parent_artifact_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "merged": {
+          "type": "boolean"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "ignored": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "artifact_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "changed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "parent_artifact_id",
+        "merged",
+        "files",
+        "ignored",
+        "artifact_id",
+        "changed"
+      ],
+      "additionalProperties": false,
+      "description": "files and ignored are sorted. If changed is false, artifact_id equals parent_artifact_id."
+    },
+    "ImportRefusal": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "conflict",
+            "not_found",
+            "invalid"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "message"
+      ],
+      "additionalProperties": false
+    },
+    "HarnessSyncResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "$ref": "#/$defs/HarnessImportAnswer"
+            }
+          },
+          "required": [
+            "answer"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "refused": {
+              "$ref": "#/$defs/ImportRefusal"
+            }
+          },
+          "required": [
+            "refused"
+          ],
+          "additionalProperties": false
+        }
+      ],
+      "x-source": "reef/control/operations/harness_imports.py#L132"
+    },
+    "ScenarioCleanupResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "deleted": {
+              "const": false
+            }
+          },
+          "required": [
+            "deleted"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "deleted": {
+              "const": true
+            },
+            "archived": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "required": [
+            "deleted",
+            "archived"
+          ],
+          "additionalProperties": false
+        }
+      ],
+      "x-source": "reef/control/workers/scenario_deletes.py#L49"
+    },
+    "TaskMessage": {
+      "description": "Typed message fragment. Transport fields can be composed with this wrapper; the endpoint defines their allowed names. Queue-kind agreement and authorization are mandatory. EmptyMessage progress is a type declaration, not a requirement to append empty events.",
+      "oneOf": [
+        {
+          "title": "serve",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "serve"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/ServePayload"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "serving",
+          "x-message-type": "ServePayload"
+        },
+        {
+          "title": "stop_serving",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "stop_serving"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/ScheduledStop"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "serving",
+          "x-message-type": "ScheduledStop"
+        },
+        {
+          "title": "serve_artifact",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "serve_artifact"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/ServeArtifactRequest"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "serving",
+          "x-message-type": "ServeArtifactRequest"
+        },
+        {
+          "title": "inference-owner",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "inference-owner"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "inference-owner",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "record_selection",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "record_selection"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/RecordSelection"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "samples",
+          "x-message-type": "RecordSelection"
+        },
+        {
+          "title": "make_samples",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "make_samples"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/SampleWork"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "samples",
+          "x-message-type": "SampleWork"
+        },
+        {
+          "title": "generate_tasks",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "generate_tasks"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/TaskWork"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "samples",
+          "x-message-type": "TaskWork"
+        },
+        {
+          "title": "training_request:{scenario}",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "pattern": "^training_request:[\\s\\S]+$"
+            },
+            "payload": {
+              "$ref": "#/$defs/TrainingRequest"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "training_requests",
+          "x-message-type": "TrainingRequest"
+        },
+        {
+          "title": "training_job:{component}",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "pattern": "^training_job:[\\s\\S]+$"
+            },
+            "payload": {
+              "$ref": "#/$defs/JobPayload"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "jobs",
+          "x-message-type": "JobPayload"
+        },
+        {
+          "title": "training_check:{component}",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "pattern": "^training_check:[\\s\\S]+$"
+            },
+            "payload": {
+              "$ref": "#/$defs/CheckPayload"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "training_checks",
+          "x-message-type": "CheckPayload"
+        },
+        {
+          "title": "evaluation_rollout",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "evaluation_rollout"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/EvaluationRollout"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "evaluations",
+          "x-message-type": "EvaluationRollout"
+        },
+        {
+          "title": "evaluation_task_template",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "evaluation_task_template"
+              ]
+            },
+            "payload": {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/EvaluationRollout"
+                },
+                {
+                  "properties": {
+                    "repeat": {
+                      "const": 0
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "evaluations",
+          "x-message-type": "EvaluationRollout"
+        },
+        {
+          "title": "artifact_copy",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "artifact_copy"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "data",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "data_import",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "data_import"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/DataImportRequest"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "data",
+          "x-message-type": "DataImportRequest"
+        },
+        {
+          "title": "data_export",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "data_export"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/DataExportRequest"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "data",
+          "x-message-type": "DataExportRequest"
+        },
+        {
+          "title": "data_sync",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "data_sync"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/DataSyncRequest"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "data_sync",
+          "x-message-type": "DataSyncRequest"
+        },
+        {
+          "title": "harness_sync",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "harness_sync"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/HarnessSyncRequest"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "harness_sync",
+          "x-message-type": "HarnessSyncRequest"
+        },
+        {
+          "title": "scenario_delete",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "scenario_delete"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "scenario_deletes",
+          "x-message-type": "EmptyMessage"
+        }
+      ],
+      "examples": [
+        {
+          "kind": "serve",
+          "payload": {
+            "artifact_id": "artifact-a1",
+            "selection": {
+              "weights": "artifact-a1"
+            },
+            "aliases": [],
+            "beside": {},
+            "serving_config": {}
+          }
+        },
+        {
+          "kind": "stop_serving",
+          "payload": {
+            "served": {
+              "artifact_id": "artifact-a1",
+              "url": "http://inference:8000",
+              "model_name": "demo"
+            },
+            "stop_after": 1735689600
+          }
+        },
+        {
+          "kind": "serve_artifact",
+          "payload": {
+            "selection": {
+              "weights": "artifact-a1"
+            },
+            "component": "weights"
+          }
+        },
+        {
+          "kind": "inference-owner",
+          "payload": {}
+        },
+        {
+          "kind": "record_selection",
+          "payload": {
+            "scenario": "demo",
+            "component": "weights"
+          }
+        },
+        {
+          "kind": "make_samples",
+          "payload": {
+            "component": "weights",
+            "trainer": "",
+            "samples": "reef.samples.traces:InferenceSamples",
+            "samples_config": {},
+            "report_type": null,
+            "sets": [
+              {
+                "set_id": "record-1",
+                "kind": "trajectory",
+                "record_ids": [
+                  "record-1"
+                ],
+                "next_record_id": null
+              }
+            ]
+          }
+        },
+        {
+          "kind": "generate_tasks",
+          "payload": {
+            "component": "weights",
+            "trainer": "",
+            "samples": "reef.samples.generated_tasks.samples:GeneratedTaskSamples",
+            "samples_config": {},
+            "report_type": null,
+            "generation": 0,
+            "source_record_ids": [],
+            "generation_settings": null
+          }
+        },
+        {
+          "kind": "training_request:demo",
+          "payload": {
+            "text": "Improve the explanation.",
+            "session": "",
+            "artifact_id": "artifact-a1",
+            "requires": []
+          }
+        },
+        {
+          "kind": "training_job:tinker",
+          "payload": {
+            "backend": "tinker",
+            "start": "snapshot:{\"revision\":\"artifact-a1\",\"root\":null}",
+            "data": {
+              "data_id": "demo:data:1",
+              "uri": "s3://reef-example/job-data",
+              "key": "demo/data/1",
+              "sample_count": 1,
+              "kind": "trajectory"
+            },
+            "parameters": {},
+            "request": null,
+            "component": "weights",
+            "previous_job_id": null,
+            "train_from_artifact_id": "artifact-a1",
+            "model": null
+          }
+        },
+        {
+          "kind": "training_check:tinker",
+          "payload": {
+            "check": "job",
+            "job_id": "job-1",
+            "job": {
+              "backend": "tinker",
+              "start": "snapshot:{\"revision\":\"artifact-a1\",\"root\":null}",
+              "data": {
+                "data_id": "demo:data:1",
+                "uri": "s3://reef-example/job-data",
+                "key": "demo/data/1",
+                "sample_count": 1,
+                "kind": "trajectory"
+              },
+              "parameters": {},
+              "request": null,
+              "component": "weights",
+              "previous_job_id": null,
+              "train_from_artifact_id": "artifact-a1",
+              "model": null
+            }
+          }
+        },
+        {
+          "kind": "evaluation_rollout",
+          "payload": {
+            "scenario": "demo",
+            "evaluation_id": "eval-1",
+            "artifact_id": "artifact-a1",
+            "component": "weights",
+            "task_index": 0,
+            "task_name": "example-task",
+            "repeat": 0,
+            "model": {
+              "name": "demo",
+              "adapter": null
+            },
+            "agent": {
+              "name": "example-agent"
+            },
+            "sandbox": "docker",
+            "selection": {
+              "weights": "artifact-a1"
+            },
+            "tree": null,
+            "log_probs": false,
+            "owner": null,
+            "requires_prepared_templates": false
+          }
+        },
+        {
+          "kind": "evaluation_task_template",
+          "payload": {
+            "scenario": "demo",
+            "evaluation_id": "eval-1",
+            "artifact_id": "artifact-a1",
+            "component": "weights",
+            "task_index": 0,
+            "task_name": "example-task",
+            "repeat": 0,
+            "model": {
+              "name": "demo",
+              "adapter": null
+            },
+            "agent": {
+              "name": "example-agent"
+            },
+            "sandbox": "e2b",
+            "selection": {
+              "weights": "artifact-a1"
+            },
+            "tree": null,
+            "log_probs": false,
+            "owner": "example",
+            "requires_prepared_templates": true
+          }
+        },
+        {
+          "kind": "artifact_copy",
+          "payload": {}
+        },
+        {
+          "kind": "data_import",
+          "payload": {
+            "owner": "example",
+            "uri": "s3://reef-example/trajectories",
+            "metadata": {
+              "kind": "trajectory"
+            }
+          }
+        },
+        {
+          "kind": "data_export",
+          "payload": {
+            "owner": "example",
+            "uri": "s3://reef-example/export.tar.gz",
+            "ids": [
+              "item-1"
+            ]
+          }
+        },
+        {
+          "kind": "data_sync",
+          "payload": {
+            "owner": "example"
+          }
+        },
+        {
+          "kind": "harness_sync",
+          "payload": {
+            "files": {
+              "rules.md": "Use concise answers."
+            },
+            "base_artifact_id": "artifact-h1"
+          }
+        },
+        {
+          "kind": "scenario_delete",
+          "payload": {}
+        },
+        {
+          "kind": "serve",
+          "payload": {}
+        },
+        {
+          "kind": "training_check:tinker",
+          "payload": {
+            "check": "artifact",
+            "names": {
+              "model": "example/model"
+            }
+          }
+        },
+        {
+          "kind": "training_check:tinker",
+          "payload": {
+            "check": "archive"
+          }
+        },
+        {
+          "kind": "generate_tasks",
+          "payload": {
+            "component": "weights",
+            "trainer": "",
+            "samples": "reef.samples.generated_tasks.samples:GeneratedTaskSamples",
+            "samples_config": {},
+            "report_type": null,
+            "generation": null,
+            "source_record_ids": [],
+            "generation_settings": null
+          }
+        }
+      ]
+    },
+    "ResultMessage": {
+      "description": "Typed message fragment. Transport fields can be composed with this wrapper; the endpoint defines their allowed names. Queue-kind agreement and authorization are mandatory. EmptyMessage progress is a type declaration, not a requirement to append empty events.",
+      "oneOf": [
+        {
+          "title": "serve",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "serve"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/ServeResult"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "serving",
+          "x-message-type": "ServeResult"
+        },
+        {
+          "title": "stop_serving",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "stop_serving"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "serving",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "serve_artifact",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "serve_artifact"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/ServeArtifactResult"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "serving",
+          "x-message-type": "ServeArtifactResult"
+        },
+        {
+          "title": "inference-owner",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "inference-owner"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "inference-owner",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "record_selection",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "record_selection"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/ProducedSamples"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "samples",
+          "x-message-type": "ProducedSamples"
+        },
+        {
+          "title": "make_samples",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "make_samples"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/MadeSamples"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "samples",
+          "x-message-type": "MadeSamples"
+        },
+        {
+          "title": "generate_tasks",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "generate_tasks"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/GeneratedTasks"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "samples",
+          "x-message-type": "GeneratedTasks"
+        },
+        {
+          "title": "training_request:{scenario}",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "pattern": "^training_request:[\\s\\S]+$"
+            },
+            "result": {
+              "$ref": "#/$defs/RequestConsumed"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "training_requests",
+          "x-message-type": "RequestConsumed"
+        },
+        {
+          "title": "training_job:{component}",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "pattern": "^training_job:[\\s\\S]+$"
+            },
+            "result": {
+              "$ref": "#/$defs/JobResult"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "jobs",
+          "x-message-type": "JobResult"
+        },
+        {
+          "title": "training_check:{component}",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "pattern": "^training_check:[\\s\\S]+$"
+            },
+            "result": {
+              "$ref": "#/$defs/CheckResult"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "training_checks",
+          "x-message-type": "CheckResult"
+        },
+        {
+          "title": "evaluation_rollout",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "evaluation_rollout"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/RolloutResult"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "evaluations",
+          "x-message-type": "RolloutResult"
+        },
+        {
+          "title": "evaluation_task_template",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "evaluation_task_template"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/TaskTemplateResult"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "evaluations",
+          "x-message-type": "TaskTemplateResult"
+        },
+        {
+          "title": "artifact_copy",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "artifact_copy"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/ItemCount"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "data",
+          "x-message-type": "ItemCount"
+        },
+        {
+          "title": "data_import",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "data_import"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/ItemCount"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "data",
+          "x-message-type": "ItemCount"
+        },
+        {
+          "title": "data_export",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "data_export"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/ExportResult"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "data",
+          "x-message-type": "ExportResult"
+        },
+        {
+          "title": "data_sync",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "data_sync"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "data_sync",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "harness_sync",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "harness_sync"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/HarnessSyncResult"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "harness_sync",
+          "x-message-type": "HarnessSyncResult"
+        },
+        {
+          "title": "scenario_delete",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "scenario_delete"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/ScenarioCleanupResult"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "scenario_deletes",
+          "x-message-type": "ScenarioCleanupResult"
+        }
+      ],
+      "examples": [
+        {
+          "kind": "serve",
+          "result": {
+            "active": {
+              "artifact_id": "artifact-a1",
+              "url": "http://inference:8000",
+              "model_name": "demo"
+            }
+          }
+        },
+        {
+          "kind": "stop_serving",
+          "result": {}
+        },
+        {
+          "kind": "serve_artifact",
+          "result": {
+            "served": {
+              "artifact_id": "artifact-a1",
+              "url": "http://inference:8000",
+              "model_name": "demo"
+            }
+          }
+        },
+        {
+          "kind": "inference-owner",
+          "result": {}
+        },
+        {
+          "kind": "record_selection",
+          "result": {
+            "changed": true,
+            "background": false,
+            "records_read": 1,
+            "samples_created": 1,
+            "due_in_seconds": null,
+            "record_sequences": [
+              1,
+              1
+            ]
+          }
+        },
+        {
+          "kind": "make_samples",
+          "result": {
+            "sets": [
+              {
+                "set_id": "record-1",
+                "status": "ready",
+                "samples": [
+                  {
+                    "kind": "trajectory",
+                    "trajectory": {
+                      "schema_version": "ATIF-v1.0",
+                      "agent": {},
+                      "steps": [
+                        {
+                          "step_id": 1
+                        }
+                      ]
+                    },
+                    "group_id": null,
+                    "source_agent_record_ids": [
+                      "record-1"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "kind": "generate_tasks",
+          "result": {
+            "generation": 0,
+            "is_complete": true,
+            "error": ""
+          }
+        },
+        {
+          "kind": "training_request:demo",
+          "result": {
+            "consumed": true
+          }
+        },
+        {
+          "kind": "training_job:tinker",
+          "result": {
+            "state": "finished",
+            "metrics": {
+              "loss": 0.25
+            }
+          }
+        },
+        {
+          "kind": "training_check:tinker",
+          "result": {
+            "refusal": null
+          }
+        },
+        {
+          "kind": "evaluation_rollout",
+          "result": {
+            "score": 1.0,
+            "rewards": {
+              "accuracy": 1.0
+            },
+            "error": null,
+            "trial_exception": null,
+            "truncated_calls": 0
+          }
+        },
+        {
+          "kind": "evaluation_task_template",
+          "result": {
+            "prepared_images": [
+              {
+                "directory": "environment",
+                "source_image": null,
+                "image": "registry.example.com/reef/task@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "template_id": "template-1",
+                "start": null,
+                "ready": null
+              }
+            ],
+            "task_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        },
+        {
+          "kind": "artifact_copy",
+          "result": {
+            "items": 1
+          }
+        },
+        {
+          "kind": "data_import",
+          "result": {
+            "items": 1
+          }
+        },
+        {
+          "kind": "data_export",
+          "result": {
+            "items": 1,
+            "bytes": 1024
+          }
+        },
+        {
+          "kind": "data_sync",
+          "result": {}
+        },
+        {
+          "kind": "harness_sync",
+          "result": {
+            "answer": {
+              "parent_artifact_id": "artifact-h1",
+              "merged": false,
+              "files": [
+                "rules.md"
+              ],
+              "ignored": [],
+              "artifact_id": "artifact-h2",
+              "changed": true
+            }
+          }
+        },
+        {
+          "kind": "scenario_delete",
+          "result": {
+            "deleted": true,
+            "archived": [
+              "s3://reef-example/archive/demo"
+            ]
+          }
+        },
+        {
+          "kind": "training_check:tinker",
+          "result": {
+            "refusal": "This backend cannot train the requested sample kind."
+          }
+        },
+        {
+          "kind": "evaluation_rollout",
+          "result": {
+            "score": "failed",
+            "rewards": null,
+            "error": "No verifier score.",
+            "trial_exception": null,
+            "truncated_calls": 0
+          }
+        },
+        {
+          "kind": "evaluation_task_template",
+          "result": {}
+        },
+        {
+          "kind": "make_samples",
+          "result": {
+            "sets": [
+              {
+                "set_id": "record-1",
+                "status": "missing",
+                "samples": []
+              }
+            ]
+          }
+        },
+        {
+          "kind": "harness_sync",
+          "result": {
+            "refused": {
+              "kind": "conflict",
+              "message": "rules.md changed on both sides."
+            }
+          }
+        },
+        {
+          "kind": "scenario_delete",
+          "result": {
+            "deleted": false
+          }
+        }
+      ]
+    },
+    "ProgressMessage": {
+      "description": "Typed message fragment. Transport fields can be composed with this wrapper; the endpoint defines their allowed names. Queue-kind agreement and authorization are mandatory. EmptyMessage progress is a type declaration, not a requirement to append empty events.",
+      "oneOf": [
+        {
+          "title": "serve",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "serve"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/StartupReport"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "serving",
+          "x-message-type": "StartupReport"
+        },
+        {
+          "title": "stop_serving",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "stop_serving"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "serving",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "serve_artifact",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "serve_artifact"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "serving",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "inference-owner",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "inference-owner"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "inference-owner",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "record_selection",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "record_selection"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "samples",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "make_samples",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "make_samples"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "samples",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "generate_tasks",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "generate_tasks"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "samples",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "training_request:{scenario}",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "pattern": "^training_request:[\\s\\S]+$"
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "training_requests",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "training_job:{component}",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "pattern": "^training_job:[\\s\\S]+$"
+            },
+            "progress": {
+              "$ref": "#/$defs/StoredCheckpoint"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "jobs",
+          "x-message-type": "StoredCheckpoint"
+        },
+        {
+          "title": "training_check:{component}",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "pattern": "^training_check:[\\s\\S]+$"
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "training_checks",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "evaluation_rollout",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "evaluation_rollout"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "evaluations",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "evaluation_task_template",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "evaluation_task_template"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "evaluations",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "artifact_copy",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "artifact_copy"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "data",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "data_import",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "data_import"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/ItemCount"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "data",
+          "x-message-type": "ItemCount"
+        },
+        {
+          "title": "data_export",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "data_export"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "data",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "data_sync",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "data_sync"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "data_sync",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "harness_sync",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "harness_sync"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "harness_sync",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "scenario_delete",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "scenario_delete"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "scenario_deletes",
+          "x-message-type": "EmptyMessage"
+        }
+      ],
+      "examples": [
+        {
+          "kind": "serve",
+          "progress": {
+            "startup": {
+              "artifact_id": "artifact-a1",
+              "phase": "load",
+              "detail": null,
+              "estimate_seconds": 20,
+              "at": 1735689600
+            }
+          }
+        },
+        {
+          "kind": "stop_serving",
+          "progress": {}
+        },
+        {
+          "kind": "serve_artifact",
+          "progress": {}
+        },
+        {
+          "kind": "inference-owner",
+          "progress": {}
+        },
+        {
+          "kind": "record_selection",
+          "progress": {}
+        },
+        {
+          "kind": "make_samples",
+          "progress": {}
+        },
+        {
+          "kind": "generate_tasks",
+          "progress": {}
+        },
+        {
+          "kind": "training_request:demo",
+          "progress": {}
+        },
+        {
+          "kind": "training_job:tinker",
+          "progress": {
+            "step": 1,
+            "path": "/training/checkpoints/1",
+            "content": "checkpoint-content-1",
+            "metrics": {
+              "loss": 0.25
+            },
+            "changed_parts": [
+              "weights"
+            ]
+          }
+        },
+        {
+          "kind": "training_check:tinker",
+          "progress": {}
+        },
+        {
+          "kind": "evaluation_rollout",
+          "progress": {}
+        },
+        {
+          "kind": "evaluation_task_template",
+          "progress": {}
+        },
+        {
+          "kind": "artifact_copy",
+          "progress": {}
+        },
+        {
+          "kind": "data_import",
+          "progress": {
+            "items": 1
+          }
+        },
+        {
+          "kind": "data_export",
+          "progress": {}
+        },
+        {
+          "kind": "data_sync",
+          "progress": {}
+        },
+        {
+          "kind": "harness_sync",
+          "progress": {}
+        },
+        {
+          "kind": "scenario_delete",
+          "progress": {}
+        }
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/TaskMessage"
+    },
+    {
+      "$ref": "#/$defs/ResultMessage"
+    },
+    {
+      "$ref": "#/$defs/ProgressMessage"
+    }
+  ]
+}
