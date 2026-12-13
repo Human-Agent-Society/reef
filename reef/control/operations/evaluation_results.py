@@ -712,7 +712,9 @@ class EvaluationResults:
                 finished = evaluations.finish(evaluation_id, result=result, finished_at=time.time())
                 self.keep_progress(current.name, evaluations, finished)
                 # A score with a harness from an item says nothing of the harness that the deployment serves.
-                if harness_item(request.harness) is None:
+                # A candidate's publishing commit keeps it out of automatic activation, even after a restart
+                # or a change to the scenario's activation rule. Explicit evaluations still keep their scores.
+                if harness_item(request.harness) is None and not current.isolated_artifact(request.artifact_id):
                     evaluated = ArtifactEvaluated(request.artifact_id, result, finished.mean_score)
                     activates = isinstance(current.activation.handle(evaluated), Activate)
             else:

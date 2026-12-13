@@ -48,6 +48,20 @@ def test_a_request_is_filed_once_and_another_payload_under_its_id_conflicts() ->
     assert training_requests.get("one") == first
 
 
+def test_a_candidate_request_requires_an_explicit_start_and_a_retry_cannot_change_isolation() -> None:
+    queue = TrainingRequestQueue(memory_coordination().work_queue).of("s")
+    body = request("trial").to_json()
+    with pytest.raises(MessageError, match="train_from"):
+        TrainingRequest.from_json({**body, "isolated": True})
+    with pytest.raises(MessageError, match="boolean"):
+        TrainingRequest.from_json({**body, "isolated": 1, "train_from": "a1"})
+    live = TrainingRequest.from_json({**body, "train_from": "a1"}, request_id="trial")
+    candidate = TrainingRequest.from_json({**live.to_json(), "isolated": True}, request_id="trial")
+    assert request_of(queue.file(candidate)) == candidate
+    with pytest.raises(RecordConflictError, match="different content"):
+        queue.file(live)
+
+
 def test_settling_finishes_the_consumed_requests_oldest_first_and_leaves_other_scenarios() -> None:
     queue = TrainingRequestQueue(memory_coordination().work_queue)
     training_requests, other = queue.of("s"), queue.of("t")

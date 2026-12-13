@@ -430,6 +430,8 @@ Train once on what the person asked for; the item ID is the request ID, and the 
        the distinct non-empty IDs of the samples that the request's job trains; not empty when present. Left out when empty; missing reads as none.
    ``train_from`` : string
        the non-empty ID of the artifact that the request's job starts from. Left out when null; when it is missing, the job starts from the scenario's training start.
+   ``isolated`` : boolean
+       true for a recipe's candidate job. Requires ``train_from``. Its checkpoints never activate automatically. Left out when false, the default.
 
 **Result**
 

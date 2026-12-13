@@ -125,6 +125,8 @@ class JobEnded(RecipeEvent):
     ID of the training request that the job answered, or None for an automatic job. ``artifact_id`` is the non-empty
     ID of the artifact of the job's last checkpoint, or None for a job that published none. Both come from the
     scenario's commit history, and both are None when the history does not hold the job's commits.
+    ``recipe_call_id`` is the non-empty call ID of the receiving trainer's ``RequestTraining`` that filed the
+    request. It is None for other requests, automatic jobs and events that predate the field.
     """
 
     kind: ClassVar[str] = "job_ended"
@@ -132,13 +134,20 @@ class JobEnded(RecipeEvent):
     outcome: JobOutcome
     request_id: str | None = None
     artifact_id: str | None = None
+    recipe_call_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.job_id, str) or not self.job_id:
             raise ValueError("job_id is a non-empty string")
-        for name, value in (("request_id", self.request_id), ("artifact_id", self.artifact_id)):
+        for name, value in (
+            ("request_id", self.request_id),
+            ("artifact_id", self.artifact_id),
+            ("recipe_call_id", self.recipe_call_id),
+        ):
             if value is not None and (not isinstance(value, str) or not value):
                 raise ValueError(f"{name} is a non-empty string or None")
+        if self.recipe_call_id is not None and self.request_id is None:
+            raise ValueError("a recipe_call_id requires a request_id")
 
     def fields_json(self) -> dict[str, Any]:
         return {
@@ -146,6 +155,7 @@ class JobEnded(RecipeEvent):
             "outcome": self.outcome.to_dict(),
             "request_id": self.request_id,
             "artifact_id": self.artifact_id,
+            **({"recipe_call_id": self.recipe_call_id} if self.recipe_call_id is not None else {}),
         }
 
 
@@ -258,15 +268,21 @@ class CallFinished(RecipeEvent):
     """A call that the recipe asked control to make finished (``CallModel``, ``GenerateTasks``).
 
     Values: ``call_id`` is the non-empty ID that the recipe gave the call. Exactly one of ``result``, a JSON object,
-    and ``error``, a non-empty message, is not None.
+    and ``error``, a non-empty message, is not None. A training failure after acceptance can carry the
+    non-empty ``request_id`` of the committed request.
     """
 
     kind: ClassVar[str] = "call_finished"
     call_id: str
     result: Mapping[str, Any] | None = None
     error: str | None = None
+    request_id: str | None = None
 
     def __post_init__(self) -> None:
+        if self.request_id is not None and (
+            self.error is None or not isinstance(self.request_id, str) or not self.request_id
+        ):
+            raise ValueError("a failed training call needs a non-empty request ID")
         if not isinstance(self.call_id, str) or not self.call_id:
             raise ValueError("call_id is a non-empty string")
         if (self.result is None) == (self.error is None):
@@ -279,6 +295,7 @@ class CallFinished(RecipeEvent):
             "call_id": self.call_id,
             "result": None if self.result is None else dict(self.result),
             "error": self.error,
+            **({"request_id": self.request_id} if self.request_id is not None else {}),
         }
 
 
@@ -351,7 +368,11 @@ def event_from_json(value: Mapping[str, Any]) -> RecipeEvent:
         return ServedChanged(ServedArtifacts.from_json(value["served"]))
     if kind == JobEnded.kind:
         return JobEnded(
-            value["job_id"], JobOutcome.from_dict(value["outcome"]), value["request_id"], value["artifact_id"]
+            value["job_id"],
+            JobOutcome.from_dict(value["outcome"]),
+            value["request_id"],
+            value["artifact_id"],
+            recipe_call_id=value.get("recipe_call_id"),
         )
     if kind == ArtifactMade.kind:
         return ArtifactMade(value["artifact_id"], MadeArtifact.from_json(value["made"]))
@@ -373,5 +394,5 @@ def event_from_json(value: Mapping[str, Any]) -> RecipeEvent:
     if kind == CommandGiven.kind:
         return CommandGiven(value["command"], dict(value["arguments"]))
     if kind == CallFinished.kind:
-        return CallFinished(value["call_id"], value["result"], value["error"])
+        return CallFinished(value["call_id"], value["result"], value["error"], request_id=value.get("request_id"))
     raise ValueError(f"unknown recipe event kind {kind!r}")

@@ -4,6 +4,8 @@ every service runs it after a reload. A scenario without a mount runs the record
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import sys
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -210,8 +212,112 @@ def test_a_recipe_with_a_procedure_runs_manual_and_refuses_auto(tmp_path: Path) 
     asyncio.run(run())
 
 
+@pytest.mark.unit
+def test_named_and_direct_mounts_keep_their_public_form_and_accept_the_same_commands(tmp_path: Path) -> None:
+    app = assembly.build_app(deployment(tmp_path), environ={})
+    agent = {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}
+    study = {
+        **SFT_MOUNT,
+        "jobs": {"job_samples": 1},
+        "recipes": {"advisor": agent},
+        "run_policy": {"entrypoints": ["advisor"], "kinds": ["evaluate"]},
+    }
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": study})
+            assert created.status == 201, await created.text()
+            for name, mounted, mode in (("advisor", study, "manual"), ("Directed", agent, "auto")):
+                if mounted is agent:
+                    changed = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": agent})
+                    assert changed.status == 200, await changed.text()
+                settings = await settings_of(client, "math")
+                assert settings["recipe"] == mounted
+                assert settings["training_mode"] == mode
+                route = "/reef/scenarios/math/recipe/commands"
+                start = {"command": "run", "arguments": {"name": name, "request_id": f"start-{name}"}}
+                response = await client.post(route, headers=AUTH, json=start)
+                assert response.status == 200, await response.text()
+                status = (await response.json())["status"]["procedure"]
+                assert status["status"] == "waiting" and "step" in status["available_commands"]
+                assert status["step_options"]["remaining_steps"] == 2
+                finish = {"command": "finish", "arguments": {"reason": "done"}}
+                response = await client.post(route, headers=AUTH, json=finish)
+                assert response.status == 200, await response.text()
+                assert (await response.json())["status"]["procedure"]["procedure"]["runs"][0]["status"] == "finished"
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_a_guarded_start_checks_the_mounted_recipe_before_it_uses_the_request_id(tmp_path: Path) -> None:
+    app = assembly.build_app(deployment(tmp_path), environ={})
+    recipe = {
+        **MOUNTED,
+        "recipes": {"研究": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}},
+    }
+    # The same named call and policy, but a change to the trainer that Python dict equality would miss.
+    original = deep_merge(recipe, {"config": {"job_parameters": {"marker": True}}})
+    changed = deep_merge(recipe, {"config": {"job_parameters": {"marker": 1}}})
+
+    def digest(mount: dict[str, Any]) -> str:
+        return hashlib.sha256(json.dumps(mount, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": original})
+            assert created.status == 201, await created.text()
+            updated = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": changed})
+            assert updated.status == 200, await updated.text()
+            route = "/reef/scenarios/math/recipe/commands"
+            arguments = {"request_id": "trial", "name": "研究"}
+            for stale in (digest(original), None, "invalid"):
+                start = {"command": "run", "arguments": {**arguments, "expected_recipe_sha256": stale}}
+                refused = await client.post(route, headers=AUTH, json=start)
+                assert refused.status == 400 and "expected_recipe_sha256" in await refused.text()
+            start = {
+                "command": "run",
+                "arguments": {**arguments, "inputs": {"attempt": 2}, "expected_recipe_sha256": digest(changed)},
+            }
+            accepted = await client.post(route, headers=AUTH, json=start)
+            assert accepted.status == 200, await accepted.text()
+            assert (await accepted.json())["status"]["procedure"]["procedure"]["runs"][0]["name"] == "研究"
+            unmounted = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": None})
+            assert unmounted.status == 200, await unmounted.text()
+            refused = await client.post(route, headers=AUTH, json=start)
+            assert refused.status == 400 and "expected_recipe_sha256" in await refused.text()
+
+    asyncio.run(run())
+
+
 #: The recipes that control's checks refuse before it stores anything.
 CHECKED_REFUSALS = [
+    pytest.param({"implementation": SFT, "recipes": []}, "recipes must be an object", id="non-object-recipes"),
+    pytest.param({"implementation": SFT, "run_policy": {}}, "requires recipes", id="policy-without-recipes"),
+    pytest.param(
+        {"implementation": SFT, "recipes": {"a": {"implementation": "reef.control.recipe.directed:Directed"}}},
+        "max_steps",
+        id="invalid-named-recipe",
+    ),
+    pytest.param(
+        {"implementation": "recipe", "recipes": {"fit": {"implementation": SFT}}},
+        "requires a mounted weight trainer",
+        id="training-on-a-trainer-without-jobs",
+    ),
+    pytest.param(
+        {"implementation": SFT, "recipes": {"fit": {"implementation": f"{__name__}:TinkerOnlyRecipe"}}},
+        "cannot train on the stub training backend",
+        id="named-recipe-for-another-backend",
+    ),
+    pytest.param(
+        {
+            "implementation": "reef.control.recipe.directed:Directed",
+            "config": {"max_steps": 1},
+            "run_policy": {"kinds": ["train"], "live_training": True},
+        },
+        "has no training component",
+        id="training-on-direct-agent",
+    ),
     pytest.param({"implementation": SFT, "colour": "red"}, "takes the keys", id="unknown-key"),
     pytest.param({"implementation": "no_such_package.recipe:Recipe"}, "cannot import", id="unknown-class"),
     pytest.param({"implementation": SFT, "config": {"no_such_field": 1}}, "no_such_field", id="unknown-field"),
@@ -376,6 +482,29 @@ def test_a_composite_deployment_mounts_a_composite_of_its_own(tmp_path: Path, mo
         other["config"]["components"]["tools"] = {"implementation": "recipe"}
         with pytest.raises(ValueError, match="'tools', which the deployment does not declare"):
             dispatcher.check_recipe("agents", other)
+
+
+@pytest.mark.unit
+def test_a_composite_runs_named_recipes_only_on_the_configured_trainer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = harness_deployment(tmp_path, monkeypatch, weights=True)
+    recipes = {"agent": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}}
+    mounted = {
+        "implementation": "reef.control.recipe.composite:CompositeRecipe",
+        "config": {**composite_section(), "training_mode": "manual"},
+    }
+    with closing(assembly.build_dispatcher(settings, environ={})) as dispatcher:
+        assert dispatcher.get_or_create_scenario("agents") is not None
+        with pytest.raises(ValueError, match="set recipes on the trainer"):
+            dispatcher.check_recipe("agents", {**mounted, "recipes": recipes})
+        mounted["config"]["components"]["weights"]["config"]["recipes"] = recipes
+        dispatcher.set_recipe("agents", mounted)
+        arguments = {"name": "agent", "request_id": "first"}
+        result = dispatcher.give_recipe_command("agents", "run", arguments, component="weights")
+        assert result["status"]["procedure"]["step_options"]["remaining_steps"] == 2
+        with pytest.raises(ValueError, match="takes no command"):
+            dispatcher.give_recipe_command("agents", "run", arguments, component="harness")
 
 
 @pytest.mark.unit

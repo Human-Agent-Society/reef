@@ -8,6 +8,7 @@ from aiohttp import web
 from reef.api.auth import page_query
 from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
+from reef.control.trainers.recipe_calls import reserved_request_id
 from reef.core.records_types import RequestType
 
 #: The most a record import takes in one request. A one-million-token trajectory is about 5 MB of JSON, so one
@@ -76,12 +77,16 @@ def register_record_routes(app: web.Application, *, request_handling: RequestHan
     async def accept_request(request: web.Request) -> web.Response:
         """Queue a training request (``RequestHandling.accept_request``); it is not a record."""
         payload = await read_object(request)
+        if "isolated" in payload:
+            raise ValueError("isolated is reserved for recipe training requests")
         request_id = None
         if isinstance(payload, dict) and "agent_record_id" in payload:
             # A client-supplied ID makes the request retry-safe: an identical resend returns the queued request.
             request_id = payload.pop("agent_record_id")
             if not isinstance(request_id, str) or not request_id.strip():
                 raise ValueError("agent_record_id must be a non-empty string")
+            if reserved_request_id(request_id):
+                raise ValueError("agent_record_id uses a reserved recipe: training request ID")
         scenario, accepted_id = await asyncio.to_thread(
             request_handling.accept_request, request.headers, payload, request_id=request_id
         )

@@ -64,6 +64,12 @@ def test_the_route_screens_the_text_and_stores_nothing_for_a_refusal(tmp_path: P
                 assert response.status == 400 and rule in reason, reason
                 # The reason names the rule, never the text.
                 assert "sk-" not in reason and "ghp_" not in reason and "<|" not in reason and "ignore" not in reason
+            for reserved in ("recipe:0::round-1", "training:6:agents:recipe:0::round-1"):
+                response = await _post(client, {**_request(), "agent_record_id": reserved})
+                assert response.status == 400 and "recipe:" in await response.text()
+            for isolated in (True, False):
+                response = await _post(client, {**_request(), "isolated": isolated, "train_from": "a1"})
+                assert response.status == 400 and "isolated" in await response.text()
             assert scenario.training_requests.queued() == ()
             assert scenario.pending_requests() == 0
             assert not entered.is_set()

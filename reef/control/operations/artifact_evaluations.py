@@ -113,7 +113,7 @@ class NewArtifact:
 class NewArtifacts(RecordObserver):
     """Reports each artifact that a committed training step published, for the automatic evaluations.
 
-    Values: ``queue`` holds a ``NewArtifact`` for each committed training step that published a checkpoint, in
+    Values: ``queue`` holds a ``NewArtifact`` for each training step that published a non-isolated checkpoint, in
     commit order, and None once the observer closes. Purpose: the service wraps its scenario storage with
     ``ObservedScenarioStorage(storage, new_artifacts)``, so a commit reports here without the committer knowing,
     and ``ArtifactEvaluations`` reads ``queue`` on its own thread.
@@ -125,7 +125,7 @@ class NewArtifacts(RecordObserver):
     def record_committed(self, commit: CommitRecord) -> None:
         # Only training makes the artifacts that Reef evaluates on its own: an activation or a new training start
         # names one that exists, and a person who imports an artifact decides what to do with it.
-        if not commit.trained_artifact:
+        if not commit.trained_artifact or commit.isolated:
             return
         revision = commit.snapshot.revision
         selected = commit.artifact_ids

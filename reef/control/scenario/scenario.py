@@ -33,7 +33,7 @@ from reef.samples.service import ProducedSamples, Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.commits import SCENARIO_METADATA_KEY, CommitRecord
 from reef.storage.scenario.records import RecordStore
-from reef.storage.scenario.store import ScenarioStore
+from reef.storage.scenario.store import ScenarioStore, recipe_sha256
 from reef.train.component import TrainingComponent
 from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import TrainingCommit
@@ -73,6 +73,7 @@ class Scenario:
         #: built from; None for a scenario that mounts none. A process that loaded the scenario compares it with the
         #: stored setting (``CommitFollower.newer``).
         self.recipe_setting = recipe_setting
+        self.recipe_sha256 = recipe_sha256(recipe_setting)
         self.operations = OperationMetrics(
             ("ingest/write", "serve/request"),
             counters=(
@@ -296,6 +297,13 @@ class Scenario:
         scenario with several trainers, and ``ReefError`` for a component without a trainer."""
         if component is None and len(self.trainers) > 1:
             raise ValueError(f"scenario {self.name!r} has several trainers: name the component of the command")
+        if command == "run" and "expected_recipe_sha256" in arguments:
+            # The dispatcher holds the same lock as a remount until the trainer accepts the command.
+            checked = dict(arguments)
+            expected = checked.pop("expected_recipe_sha256")
+            if self.recipe_sha256 is None or expected != self.recipe_sha256:
+                raise ValueError("expected_recipe_sha256 must match the mounted recipe")
+            arguments = checked
         return self.trainer_for(component).give_command(command, arguments)
 
     def produce_samples(self, component: str | None = None, selection: Selection | None = None) -> ProducedSamples:
@@ -515,6 +523,19 @@ class Scenario:
         """Internal artifact catalog, including the storage locators needed to materialize each artifact."""
         with self.snapshot_queries.publication_lock:
             return self.snapshot_queries.artifacts(self._committer.commit_number, self._committer.component_names())
+
+    def isolated_artifact(self, artifact_id: str) -> bool:
+        """Whether an isolated job published this artifact. A multi-component checkpoint also carries unchanged
+        components whose activation rules still apply."""
+        for record in reversed(self.store.history()):
+            if not record.isolated or not (ids := record.artifact_ids):
+                continue
+            if record.component is None:
+                if artifact_id in ids.values():
+                    return True
+            elif ids.get(record.component) == artifact_id:
+                return True
+        return False
 
     def artifacts(self) -> tuple[dict[str, Any], ...]:
         """Public artifact catalog, with opaque artifact identities and component-specific parent links."""

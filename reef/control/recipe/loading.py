@@ -1,6 +1,6 @@
 """The one loader of recipes: a flat recipe config in, a recipe value out.
 
-A recipe class declares its configuration and does not load itself.
+A callable recipe may parse its config in ``from_config``. By default
 :func:`load_recipe` reads the declarations of a class and makes its value:
 
 - ``config_field`` fields from the ``data`` section, with their environment
@@ -35,7 +35,7 @@ from reef.control.recipe.composite import (
     component_recipe_config,
     configured_training_mode,
 )
-from reef.control.recipe.config import recipe_config_from_mapping
+from reef.control.recipe.config import recipe_config_from_mapping, runs_without_training, stage_config_in_pipeline
 from reef.control.recipe.config_fields import (
     resolve_config_field_values,
     resolve_reader_field_values,
@@ -63,12 +63,34 @@ def load_recipe(
     ``config`` is the internal layout that ``reef.control.recipe.config`` produces: the class's fields under ``data``, and
     its sections at the top. ``field_values`` are the ``config_field`` values when the caller resolved them before,
     for example to connect the training component first; else the loader resolves them from ``data`` and
-    ``environ``. A config with ``pipeline.procedure`` and no ``data.training_mode`` runs ``manual``
-    (``Recipe.__post_init__`` refuses a procedure with ``auto``).
+    ``environ``. A recipe that starts its own jobs defaults to ``manual``.
+    A class with its own ``from_config`` reads its fields directly.
 
     The class's own ``__post_init__`` checks the relations between the values. Raise ``RecipeConfigError`` for an
     invalid config.
     """
+    if runs_without_training(recipe_class):
+        data = config.get("data", {})
+        if not isinstance(data, Mapping):
+            raise RecipeConfigError("recipe data must be an object")
+        sections = {key: config[key] for key in recipe_class.config_sections if key in config}
+        try:
+            return recipe_class.from_config({**data, **sections})
+        except ValueError as exc:
+            raise RecipeConfigError(f"invalid {recipe_class.__name__} configuration: {exc}") from exc
+    return load_declared_recipe(recipe_class, config, environ, field_values=field_values)
+
+
+def load_declared_recipe(
+    recipe_class: type[Recipe],
+    config: Mapping[str, Any],
+    environ: Mapping[str, str],
+    *,
+    field_values: Mapping[str, Any] | None = None,
+) -> Recipe:
+    """Build a recipe from declared fields and sections. This is the default parser of ``Recipe.from_config``."""
+    if "recipes" in config or "run_policy" in config or "run-policy" in config:
+        config = stage_config_in_pipeline(config)
     if field_values is None:
         field_values = resolve_config_field_values(recipe_class, config.get("data", {}), environ)
     if issubclass(recipe_class, CompositeRecipe):
@@ -96,8 +118,8 @@ def load_recipe(
         except ConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
         stages = arguments.get("pipeline_stages")
-        if stages is not None and stages.procedure is not None and configured_training_mode(config) is None:
-            # A procedure starts each job with a step, so its recipe runs manual unless the config says otherwise.
+        if stages is not None and stages.has_runs and configured_training_mode(config) is None:
+            # The trainer must not start a second job automatically while a recipe runs.
             field_values = {**field_values, "training_mode": "manual"}
         return recipe_class(**arguments, **field_values)
     except RecipeConfigError:
@@ -124,6 +146,8 @@ def load_composite_recipe(
     if config.get("report") is not None:
         raise RecipeConfigError("a composite recipe has no report type of its own: set components.<name>.report")
     pipeline = config.get("pipeline")
+    if isinstance(pipeline, Mapping) and "recipes" in pipeline:
+        raise RecipeConfigError("set recipes on the trainer that runs them in components.<name>.config.recipes")
     if isinstance(pipeline, Mapping) and pipeline.get("procedure") is not None:
         raise RecipeConfigError(
             "a composite recipe has no procedure of its own: "

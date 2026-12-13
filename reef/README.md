@@ -43,7 +43,7 @@ Manages the scenarios and runs their training in the background.
   - `workers/`: background workers for training, serving, sync and cleanup.
   - `operations/`: the actions that a client can ask for. The HTTP routes call them.
   - `recipe/`: the recipe that control runs on a scenario: the recipe contract, its loading, and the decision
-    interface between control and a recipe.
+    interface between control and a recipe. Recipes run on the same trainer and can call each other.
 
 ### Domain
 

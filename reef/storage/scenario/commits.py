@@ -121,7 +121,8 @@ class CommitRecord:
       trainer in a scenario of several components. ``train_from`` is
       ``None``, or the ID of the artifact that the step's job named as its
       start, on a step that made an artifact: that artifact then does not
-      become the trainer's training start (RFC #1324).
+      become the trainer's training start (RFC #1324). ``isolated`` is true only for candidate checkpoints.
+      They require ``train_from`` and cannot activate automatically at publication or after evaluation.
     - ``"activate"``: ``snapshot`` is the active view after selecting
       an existing artifact. One component uses its stored artifact directly,
       with ``component`` and ``components`` both None. Several components
@@ -198,6 +199,7 @@ class CommitRecord:
     training_job_id: str | None = None
     #: The artifact that the job of this training step named as its start, or None.
     train_from: str | None = None
+    isolated: bool = False
     #: The component of the trainer that committed this step or takes this training start, or the activated
     #: component; ``None`` in a scenario of one component.
     component: str | None = None
@@ -253,6 +255,8 @@ class CommitRecord:
             isinstance(self.train_from, str) and self.train_from and self.operation == "training" and self.checkpoint
         ):
             raise CommitHistoryError("only a training commit that made an artifact names train_from, an artifact ID")
+        if not isinstance(self.isolated, bool) or (self.isolated and (self.train_from is None or self.activated)):
+            raise CommitHistoryError("isolated must be a boolean and requires an inactive checkpoint with train_from")
         if self.operation != "training":
             publishes = self.operation in ("import", "sync")
             if self.checkpoint != publishes:
@@ -374,6 +378,8 @@ class CommitRecord:
             value["training_job_id"] = self.training_job_id
         if self.train_from is not None:
             value["train_from"] = self.train_from
+        if self.isolated:
+            value["isolated"] = True
         if self.component is not None:
             value["component"] = self.component
         if self.components is not None:
@@ -438,6 +444,7 @@ class CommitRecord:
             metrics=value.get("metrics"),
             training_job_id=value.get("training_job_id"),
             train_from=value.get("train_from"),
+            isolated=value.get("isolated", False),
             component=value.get("component"),
             components=value.get("components"),
             selection=selection,
@@ -502,6 +509,8 @@ def scenario_metadata_for(
     record_progress: RecordProgress | None = None,
     metrics: Mapping[str, Any] | None = None,
     training_job_id: str | None = None,
+    train_from: str | None = None,
+    isolated: bool = False,
     component: str | None = None,
     active_artifact: SnapshotRef | None = None,
     active_selection: ArtifactSelection | None = None,
@@ -545,6 +554,12 @@ def scenario_metadata_for(
         }
     if training_job_id is not None:
         metadata["training_job_id"] = training_job_id
+    if train_from is not None:
+        metadata["train_from"] = train_from
+    if isolated:
+        if train_from is None or active_artifact is None:
+            raise ValueError("an isolated checkpoint must name its training start and the artifact that stays active")
+        metadata["isolated"] = True
     if metrics is not None:
         metadata["metrics"] = deepcopy(dict(metrics))
     if active_artifact is not None:
@@ -620,6 +635,8 @@ def parse_scenario_metadata(
         high_water_offset=record_progress.high_water_offset,
         consumed_ids=record_progress.consumed_ids,
         training_job_id=training_job_id,
+        train_from=value.get("train_from"),
+        isolated=value.get("isolated", False),
         metrics=metrics,
         operation_verified=operation is not None,
         component=component,

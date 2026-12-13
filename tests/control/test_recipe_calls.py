@@ -8,6 +8,7 @@ from tests.support.threshold_pipeline import threshold_pipeline
 from reef.control.recipe.interface import (
     CallFinished,
     ControlQueries,
+    JobEnded,
     RecipeAlgorithm,
     RecipeDecision,
     RecipeEvent,
@@ -16,29 +17,31 @@ from reef.control.recipe.interface import (
     RequestTraining,
     StartEvaluation,
 )
+from reef.control.trainers.pipeline import PipelineStores
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
-from reef.core.job_data import TrajectorySample
+from reef.core.job_data import JobOutcome, TrajectorySample
 from reef.core.values import JsonValue
 from reef.samples.context import PipelineContext
+from reef.storage.scenario.samples import memory_samples
 
 REQUEST = {"artifact_id": "artifact-1", "harness": {"name": "terminus-2"}}
 
 
 class EvaluatingRecipe(RecipeAlgorithm):
     """The recipe ``inner`` that also asks for the evaluation ``REQUEST`` once, as the call ``round-1``, and keeps
-    each finished call that control gives it in ``finished``."""
+    each finished call or job that control gives it in ``finished``."""
 
     def __init__(self, inner: RecipeAlgorithm) -> None:
         self.inner = inner
         self.asked = False
-        self.finished: list[CallFinished] = []
+        self.finished: list[CallFinished | JobEnded] = []
 
     def describe(self) -> RecipeFacts:
         return self.inner.describe()
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         decisions = self.inner.handle(event, control)
-        if isinstance(event, CallFinished):
+        if isinstance(event, (CallFinished, JobEnded)):
             self.finished.append(event)
         if self.asked:
             return decisions
@@ -83,6 +86,25 @@ def test_a_pipeline_keeps_the_evaluation_that_its_recipe_asks_for_and_gives_the_
     assert recipe.finished == [ended], "a trainer takes only the ends of its own calls"
     pipeline.produce()
     assert recipe.finished == [ended], "an end is given once"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("trainer", ["", "a:b"])
+def test_a_job_end_identifies_only_the_receiving_trainers_own_recipe_call(trainer: str) -> None:
+    pipeline = threshold_pipeline(PipelineContext("s"))
+    pipeline.use_stores(PipelineStores(samples=memory_samples("s").for_trainer(trainer)))
+    pipeline.use_recipe_calls(RecipeCalls())
+    recipe = EvaluatingRecipe(pipeline.recipe)
+    pipeline.recipe = recipe
+    decision = RequestTraining("train:1", {"text": "round 1"})
+    own = RecipeCall("s", trainer, decision).key
+    other = RecipeCall("s", "b:a", decision).key
+    outcome = JobOutcome("job", "slime", "finished")
+    other_scenario = RecipeCall("t", trainer, decision).key
+    for request_id in (None, "manual", other, other_scenario, own.removesuffix(decision.call_id), own):
+        pipeline.job_ended(outcome, request_id, "artifact")
+        expected = decision.call_id if request_id == own else None
+        assert recipe.finished[-1] == JobEnded("job", outcome, request_id, "artifact", recipe_call_id=expected)
 
 
 @pytest.mark.unit

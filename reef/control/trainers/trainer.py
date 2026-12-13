@@ -20,7 +20,7 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact
 from reef.control.recipe.interface import CallFinished
-from reef.control.recipe.procedure import STATE_KEY, RunState, training_end
+from reef.control.recipe.runs import RunState, call_id_for, read_run_summary, training_end
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
@@ -410,6 +410,13 @@ class Trainer:
             self._pipeline.give_command(command, arguments)
             return self._pipeline.recipe.status()
 
+    def read_recipe_run(
+        self, run_id: str | None = None, *, request_id: str | None = None
+    ) -> dict[str, JsonValue] | None:
+        """Return the public tree matching the invocation ID or manual request ID on this trainer."""
+        with self._lock:
+            return read_run_summary(self._pipeline.queries, run_id, request_id=request_id)
+
     def consumed_among(self, ids: Iterable[str]) -> frozenset[str]:
         """The IDs among ``ids`` that a commit of this trainer consumed, or that its recovery read as consumed."""
         with self._lock:
@@ -688,7 +695,7 @@ class Trainer:
         commit without a job. Answer only the outstanding call, so the samples stage sees each job end once.
         The caller holds the trainer lock and has read the job IDs and artifacts of this history.
         """
-        stored = self._pipeline.read_state(STATE_KEY)
+        stored = self._pipeline.read_state(self._pipeline.run_key)
         if not isinstance(stored, Mapping):
             return
         run = RunState.from_json(stored)
@@ -704,7 +711,13 @@ class Trainer:
                     and request.get("id") == request_id
                     and metrics.get("skipped") == "request failed"
                 ):
-                    self._pipeline.give(CallFinished(run.call_id, error=str(metrics["error"])))
+                    self._pipeline.give(
+                        CallFinished(
+                            call_id_for(self._pipeline.run_key, run),
+                            error=str(metrics["error"]),
+                            request_id=request_id,
+                        )
+                    )
                     return
                 continue
             job = self.committed_jobs.get(record.training_job_id)
@@ -712,7 +725,9 @@ class Trainer:
                 continue
             state = JobLoopState.from_dict(record.algorithm_state or {})
             if state.last_job is not None and state.last_job.job_id == record.training_job_id:
-                self._pipeline.give(training_end(run.call_id, request_id, state.last_job, job.artifact_id))
+                self._pipeline.give(
+                    training_end(call_id_for(self._pipeline.run_key, run), request_id, state.last_job, job.artifact_id)
+                )
             return
 
     def read_commits(self, records: Iterable[CommitRecord], jobs: Mapping[str, CommittedJob] | None = None) -> None:
@@ -987,6 +1002,7 @@ class Trainer:
                 metrics=metrics or None,
                 training_job_id=result.training_job_id,
                 train_from=result.train_from,
+                isolated=result.isolated,
             )
             self.pending_commit = replace(pending, prepared_commit=prepared)
             return prepared

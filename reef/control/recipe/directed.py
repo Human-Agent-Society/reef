@@ -1,4 +1,4 @@
-"""``Directed``: a procedure whose steps a client gives, one at a time (RFC #2111).
+"""``Directed``: a recipe whose steps a client gives, one at a time (RFC #2111).
 
 The procedure waits (``Await``) at its start and after each step. A client, such as an agent that reads the results
 and the trajectories, then gives the recipe a command:
@@ -24,7 +24,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar, Self, get_args
 
-from reef.control.recipe.procedure import Await, Finish, Procedure, Step, StepKind
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.context import Await, Checkpoint, Finish, RunContext, Step, StepKind
 from reef.core.evaluation import request_settings
 from reef.core.plugins import PluginConfigError
 from reef.core.training_request import TrainingRequest, request_sets
@@ -60,7 +61,7 @@ class DirectedSettings:
     ``max_concurrent_rollouts`` is a positive int, the highest limit of an evaluation step,
     or None for no limit of the procedure's own.
 
-    Purpose: ``Directed.from_config`` parses a recipe's ``pipeline.procedure.config`` into it.
+    Purpose: ``Directed.from_config`` parses the recipe config into it.
     """
 
     max_steps: int | None
@@ -160,7 +161,8 @@ def stored(steps: list[dict[str, Any]]) -> dict[str, Any]:
     return {"steps": steps}
 
 
-class Directed(Procedure):
+@dataclass(frozen=True)
+class Directed(Recipe):
     """Takes the steps that a client gives (the module docstring gives the commands).
 
     Values: ``settings`` is the procedure's ``DirectedSettings``.
@@ -169,34 +171,35 @@ class Directed(Procedure):
     ``iteration`` (from 1), ``kind``, ``note`` (or None), ``request`` without its ``task_names`` (``summary``), and ``result``, the keys
     ``RESULT_KEYS`` of the step's result that it has, or None while the step runs.
 
-    Purpose: a recipe names it in ``pipeline.procedure`` for a run that a client decides.
+    Purpose: a runtime can call this recipe for a run that a client decides.
     """
 
     commands: ClassVar[frozenset[str]] = frozenset({STEP, FINISH})
     accepts_unpublished_training = True
 
-    def __init__(self, settings: DirectedSettings) -> None:
-        self.settings = settings
+    settings: DirectedSettings
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> Self:
         return cls(DirectedSettings.from_config(config))
 
-    def next_step(
-        self, state: JsonValue, step: Step | None, result: Mapping[str, JsonValue] | None
-    ) -> tuple[Step | Finish | Await, JsonValue]:
+    async def run(self, ctx: RunContext) -> Checkpoint:
+        """Wait for the next command or record the result of the previously authorized step."""
+        if ctx.command is not None:
+            return Checkpoint(*self.command(ctx.state, ctx.command, ctx.arguments))
+        state, step, result = ctx.state, ctx.completed, ctx.result
         if state is None or step is None or result is None:
-            return Await("the procedure waits for its first step"), stored([])
+            return Checkpoint(Await("the procedure waits for its first step"), stored([]))
         steps = stored_steps(state)
         kept = {key: result[key] for key in RESULT_KEYS if key in result}
         steps[-1] = {**steps[-1], "result": kept}
         max_steps, max_iterations = self.settings.max_steps, self.settings.max_iterations
         evaluates = "evaluate" in self.settings.kinds
         if max_iterations is not None and iteration_counts(steps, evaluates)[1] >= max_iterations:
-            return Finish(f"the procedure ran its {max_iterations} iterations"), stored(steps)
+            return Checkpoint(Finish(f"the procedure ran its {max_iterations} iterations"), stored(steps))
         if max_steps is not None and len(steps) >= max_steps:
-            return Finish(f"the procedure took its {max_steps} steps"), stored(steps)
-        return Await(f"step {len(steps) - 1} ended: the procedure waits for the next step"), stored(steps)
+            return Checkpoint(Finish(f"the procedure took its {max_steps} steps"), stored(steps))
+        return Checkpoint(Await(f"step {len(steps) - 1} ended: the procedure waits for the next step"), stored(steps))
 
     def step_options(self, state: JsonValue) -> dict[str, JsonValue]:
         """The kinds and limits for the next step. A null limit leaves that count unrestricted."""

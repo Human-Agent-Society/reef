@@ -291,6 +291,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
     """
     job_component = None
     job_parameters = None
+    stages = recipe.stages()
     if isinstance(recipe, HarnessEvolutionRecipe):
         if live.harness_component is None:
             raise RecipeConfigError(
@@ -309,12 +310,16 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
             raise RecipeConfigError(f"{type(recipe).__name__} requires a training component")
         # A weight trainer's job size has no default: the recipe file sets recipe.jobs.job-samples.
         job_component = live.training_component
-        job_parameters = recipe.parameters_by_kind(live.training_facts.algorithm_backend)
+        backend = live.training_facts.algorithm_backend
+        job_parameters = recipe.parameters_by_kind(backend)
+        if stages.has_runs:
+            stages = replace(stages, algorithm_backend=backend)
     return TrainerSpec(
         name=recipe.name,
-        stages=recipe.stages(),
+        stages=stages,
         report_type=recipe.report_type,
-        training_mode=recipe.training_mode,
+        # A trainer without jobs accepts only auto. Its installed recipes can still evaluate and process.
+        training_mode="auto" if job_component is None and stages.has_runs else recipe.training_mode,
         job_parameters=job_parameters,
         component=recipe.trained_component,
         job_component=job_component,

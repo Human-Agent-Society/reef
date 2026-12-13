@@ -477,6 +477,16 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             self.local_workers.wake(current)
             return {"scenario": scenario, "status": dict(status)}
 
+    def read_recipe_run(
+        self, scenario: str, run_id: str | None = None, component: str | None = None, *, request_id: str | None = None
+    ) -> dict[str, JsonValue] | None:
+        """Read a recipe invocation tree from the selected trainer of an existing scenario."""
+        with self.registry.lock_for(scenario):
+            current = self.registry.require(scenario)
+            if component is None and len(current.trainers) > 1:
+                raise ValueError(f"scenario {scenario!r} has several trainers: name the component of the run")
+            return current.trainer_for(component).read_recipe_run(run_id, request_id=request_id)
+
     def list_scenarios(self) -> tuple[dict[str, Any], ...]:
         return self.registry.list()
 

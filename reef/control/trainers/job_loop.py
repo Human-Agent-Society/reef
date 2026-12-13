@@ -50,7 +50,8 @@ class RunningJob:
     Values: ``job_id`` is the job's non-empty ID. ``start`` is the non-empty start that the job trains from, as the
     training component reads it. ``checkpoints_handled`` is the number of its saved checkpoints that the trainer
     committed, a non-negative int. ``train_from`` is the non-empty ID of the artifact that the job's request named as
-    its start, or None for a job that continues the training start.
+    its start, or None for a job that continues the training start. ``isolated`` is true for a candidate job
+    with its own start whose checkpoints never activate automatically.
     Purpose: ``JobLoop`` makes the value; ``JobLoopState`` holds it.
     """
 
@@ -58,6 +59,7 @@ class RunningJob:
     start: str
     checkpoints_handled: int = 0
     train_from: str | None = None
+    isolated: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.job_id, str) or not self.job_id:
@@ -67,6 +69,8 @@ class RunningJob:
         require_count(self.checkpoints_handled, "RunningJob.checkpoints_handled")
         if self.train_from is not None and (not isinstance(self.train_from, str) or not self.train_from):
             raise ValueError("RunningJob.train_from must be a non-empty string or None")
+        if not isinstance(self.isolated, bool) or (self.isolated and self.train_from is None):
+            raise ValueError("RunningJob.isolated must be a boolean and requires train_from when true")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -74,6 +78,7 @@ class RunningJob:
             "start": self.start,
             "checkpoints_handled": self.checkpoints_handled,
             "train_from": self.train_from,
+            **({"isolated": True} if self.isolated else {}),
         }
 
 
@@ -142,7 +147,7 @@ class JobLoopState:
         elif set(value) == keys | {"jobs"}:
             job_keys = {"job_id", "start", "checkpoints_handled", "train_from"}
             if not isinstance(value["jobs"], list) or not all(
-                isinstance(job, Mapping) and set(job) == job_keys for job in value["jobs"]
+                isinstance(job, Mapping) and set(job) - {"isolated"} == job_keys for job in value["jobs"]
             ):
                 raise ValueError(f"a job loop state's jobs each have the keys {sorted(job_keys)}")
             jobs = tuple(RunningJob(**job) for job in value["jobs"])
@@ -272,11 +277,15 @@ class JobLoop:
         """
         if (start is None) != (train_from is None):
             raise ValueError("a job names its start and the start's artifact together, or neither")
+        request = data.request
+        if request is not None and request.isolated and (train_from is None or train_from != request.train_from):
+            raise ValueError("an isolated job must start from the artifact its request named")
         if not self.accepts_job(state, continues=train_from is None):
             raise ValueError("the trainer runs one such job at a time")
         backend = self.component.name
         start = state.start if start is None else start
         job_id = self.job_id(state, start, data, parameters, directory)
+        running = RunningJob(job_id, start, train_from=train_from, isolated=request is not None and request.isolated)
         kind = data.sample_kind
         # The component's own defaults go under the job's parameters here, after the ID. Data with no sample, such
         # as a harness step, has no kind and takes none.
@@ -290,7 +299,7 @@ class JobLoop:
                 self.data_store.write_job_directory(data) if directory is None else directory,
                 job_parameters,
                 scenario=self.scenario,
-                request_id=None if data.request is None else data.request.id,
+                request_id=None if request is None else request.id,
                 component=self.scenario_component,
                 previous_job_id=None if state.last_job is None else state.last_job.job_id,
                 train_from_artifact_id=train_from if train_from is not None else train_from_artifact_id,
@@ -299,7 +308,7 @@ class JobLoop:
         self.waiting_job = job
         self.component.submit(job)
         self.waiting_job = None
-        submitted = replace(state, jobs=(*state.jobs, RunningJob(job_id, start, train_from=train_from)))
+        submitted = replace(state, jobs=(*state.jobs, running))
         event: dict[str, Any] = {"job_id": job_id, "backend": backend, "event": "submitted"}
         return JobCommit(
             TrainingCommit(state=submitted.to_dict(), metrics={"training_job": event}, training_job_id=job_id)
@@ -367,6 +376,7 @@ class JobLoop:
                 artifact=Artifact.stored(checkpoint.content),
                 training_job_id=job.job_id,
                 train_from=job.train_from,
+                isolated=job.isolated,
                 changed_kinds=self.component.changed_parts(job.start, checkpoint),
             )
         )

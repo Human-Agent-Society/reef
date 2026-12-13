@@ -239,6 +239,33 @@ def test_jobs_with_their_own_start_run_beside_the_one_job_that_continues_the_tra
 
 
 @pytest.mark.unit
+def test_a_candidate_keeps_its_isolation_across_restarts_and_every_checkpoint(component, tmp_path):
+    loop = loop_with(component)
+    request = TrainingRequest("trial", "", "", id="trial", train_from="a1", isolated=True)
+    data = JobData("trial", batch().samples, request=request)
+    state = JobLoopState("fake:base")
+    with pytest.raises(ValueError, match="isolated"):
+        loop.submit(state, data, PARAMETERS)
+    with pytest.raises(ValueError, match="isolated"):
+        loop.submit(state, data, PARAMETERS, start="fake:a2", train_from="a2")
+    assert not component.jobs
+
+    submitted = loop.submit(state, data, PARAMETERS, start="fake:a1", train_from="a1")
+    state = JobLoopState.from_dict(submitted.result.state)
+    for step in (1, 2):
+        [running] = state.jobs
+        assert running.isolated
+        saved = SavedCheckpoint(step, str(tmp_path / str(step)), None, content=f"trial:{step}")
+        checkpoint = loop.publish(state, running, saved).result
+        assert checkpoint.train_from == "a1" and checkpoint.isolated
+        state = JobLoopState.from_dict(checkpoint.state)
+    ended = loop.end(state, state.jobs[0], JobStatus(state.jobs[0].job_id, "finished"))
+    state = JobLoopState.from_dict(ended.result.state)
+    loop.submit(state, batch("next"), PARAMETERS)
+    assert [job.start for job in component.jobs] == ["fake:a1", "fake:base"]
+
+
+@pytest.mark.unit
 def test_a_checkpoint_moves_the_training_start_only_for_the_job_that_continues_it(tmp_path):
     component = FakeComponent(runs_concurrent_jobs=True)
     loop = loop_with(component)

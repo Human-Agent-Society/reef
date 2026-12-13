@@ -2,7 +2,7 @@
 
 A deployment file holds no recipe (RFC #1861) and no scenario's model (RFC #1972); a scenario mounts its recipe and
 names its model. The command reads a recipe file (``read_recipe_file``), which holds the ``recipe`` section and,
-optionally, the ``activation`` and ``pipeline`` sections, as one recipe object, and the ``model`` that the scenario
+optionally, the sections beside it (``RECIPE_FILE_SECTIONS``), as one recipe object, and the ``model`` that the scenario
 serves. It sends both to ``POST /reef/scenarios``, which creates the scenario when it does not exist and mounts the
 recipe on it (``reef.api.routes.scenarios``). Only the service token mounts a recipe. A new scenario serves the
 model, and an existing scenario must serve it already; ``--model`` names it in place of the file.
@@ -22,17 +22,15 @@ from typing import Any
 
 from reef.config.loading import load_config
 from reef.core.errors import DeployConfigError
-
-#: The sections of a recipe file besides ``recipe``, each of which goes into the recipe object under its name.
-RECIPE_FILE_SECTIONS = ("activation", "pipeline")
+from reef.storage.scenario.store import RECIPE_FILE_SECTIONS
 
 
 @dataclass(frozen=True)
 class RecipeFile:
     """What a recipe file gives a scenario.
 
-    Values: ``recipe`` is the recipe object: the keys of the file's ``recipe`` section, and its ``activation`` and
-    ``pipeline`` sections under their names. ``model`` is None, or the non-empty model of the file's ``model`` key:
+    Values: ``recipe`` holds the keys of the file's ``recipe`` section and any other sections
+    (``RECIPE_FILE_SECTIONS``) under their names. ``model`` is None, or the non-empty model of the file's ``model`` key:
     the model that the scenario serves, such as a provider's model name or a Hugging Face repository.
 
     Purpose: ``read_recipe_file`` makes it; ``reef scenario mount`` sends both to ``POST /reef/scenarios``.
@@ -54,18 +52,26 @@ def read_recipe_file(path: Path) -> RecipeFile:
     ``recipe``, ``RECIPE_FILE_SECTIONS`` and ``model``, and for a ``model`` that is no non-empty string.
     """
     loaded = load_config(path)
+    if "run-policy" in loaded:
+        if "run_policy" in loaded:
+            raise DeployConfigError("duplicate config section: run_policy")
+        loaded["run_policy"] = loaded.pop("run-policy")
     sections = set(loaded) - {"recipe", "model", *RECIPE_FILE_SECTIONS}
     if sections:
         raise DeployConfigError(
-            f"recipe file {path} holds {', '.join(sorted(sections))}: a recipe file holds recipe, activation, "
-            "pipeline and model; the deployment file holds the rest"
+            f"recipe file {path} holds {', '.join(sorted(sections))}: a recipe file holds recipe, "
+            f"{', '.join(RECIPE_FILE_SECTIONS)} and model"
         )
     recipe = loaded.get("recipe")
     if not isinstance(recipe, Mapping):
         raise DeployConfigError(f"recipe file {path} needs a recipe section")
     mounted = dict(recipe)
     for section in RECIPE_FILE_SECTIONS:
-        if loaded.get(section) is not None:
+        if section in mounted:
+            raise DeployConfigError(f"{section} belongs beside recipe in the recipe file")
+        if section in loaded:
+            if not isinstance(loaded[section], Mapping):
+                raise DeployConfigError(f"{section} must be an object")
             mounted[section] = loaded[section]
     model = loaded.get("model")
     if model is not None and not isinstance(model, str):
@@ -117,7 +123,9 @@ def main(argv: Sequence[str]) -> None:
     mounting = commands.add_parser("mount", help="Mount a recipe file on a scenario, creating the scenario.")
     mounting.add_argument("scenario", help="The scenario's name.")
     mounting.add_argument(
-        "recipe_file", type=Path, help="A YAML file with recipe and optional activation, pipeline and model."
+        "recipe_file",
+        type=Path,
+        help=f"A YAML file with recipe and optional {', '.join(RECIPE_FILE_SECTIONS)} and model.",
     )
     mounting.add_argument("--url", default="http://127.0.0.1:8900", help="The Reef server (default: %(default)s).")
     mounting.add_argument(
