@@ -18,7 +18,12 @@ from reef.core.evaluation import (
     VersionScores,
 )
 from reef.evaluation import AlwaysActivate, EvaluatedActivation, NeverActivate
-from reef.evaluation.activation import activation_reference, build_activation_rule
+from reef.evaluation.activation import (
+    activation_reference,
+    activation_setting,
+    build_activation_rule,
+    scenario_activation_reference,
+)
 
 PLUGIN = "tests.support.activation_rule_plugin"
 
@@ -82,6 +87,29 @@ def test_an_activation_section_names_a_built_in_rule_or_a_plugin_class() -> None
         activation_reference({"module": f"{PLUGIN}:ComponentRule", "config": {"component": "weights"}})
     )
     assert isinstance(custom, ComponentRule) and custom.activates(MadeArtifact("weights"))
+
+
+class OneArgumentRule(EvaluatedActivation):
+    """A rule of a deployment that inherits ``from_config`` and takes only ``min_mean_score``."""
+
+    def __init__(self, min_mean_score: float) -> None:
+        super().__init__(min_mean_score)
+
+
+@pytest.mark.unit
+def test_an_evaluated_rule_without_a_scored_share_keeps_its_one_argument_form() -> None:
+    # A subclass with the one-argument constructor loads while its config has no min_scored_share.
+    custom = build_activation_rule(
+        activation_reference({"module": f"{__name__}:OneArgumentRule", "config": {"min_mean_score": 0.8}})
+    )
+    assert isinstance(custom, OneArgumentRule) and custom.min_mean_score == 0.8
+    # A scenario's rule with a share of 0 is stored without the key, as a rule that sets no share.
+    for config in ({"min_mean_score": 0.8}, {"min_mean_score": 0.8, "min_scored_share": 0}):
+        stored = activation_setting(scenario_activation_reference({"module": "evaluated", "config": config}))
+        assert stored == {"module": "evaluated", "config": {"min_mean_score": 0.8}}
+    shared = {"min_mean_score": 0.8, "min_scored_share": 0.5}
+    stored = activation_setting(scenario_activation_reference({"module": "evaluated", "config": shared}))
+    assert stored == {"module": "evaluated", "config": shared}
 
 
 @pytest.mark.unit

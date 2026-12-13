@@ -117,7 +117,10 @@ class EvaluatedActivation(ActivationRule):
         if "min_mean_score" not in config or set(config) - {"min_mean_score", "min_scored_share"}:
             raise PluginConfigError("the evaluated activation takes min_mean_score, and optionally min_scored_share")
         try:
-            return cls(config["min_mean_score"], config.get("min_scored_share", 0.0))
+            # Without min_scored_share, the rule is built with one argument, as a subclass may expect.
+            if "min_scored_share" not in config:
+                return cls(config["min_mean_score"])
+            return cls(config["min_mean_score"], config["min_scored_share"])
         except ValueError as exc:
             raise PluginConfigError(f"activation.config.{exc}") from exc
 
@@ -224,14 +227,18 @@ def activation_setting(reference: PluginReference | None) -> dict[str, object]:
     """The JSON form ``{"module", "config"}`` of the rule that ``reference`` names.
 
     ``module`` is the name of a built-in rule, or the ``package.module:ClassName`` of a rule class of your own.
-    A None ``reference`` is ``always``, the default rule.
+    ``config`` is the config of ``reference``, but without a ``min_scored_share`` of 0 for ``evaluated``: that is
+    the default, and a Reef without the setting reads the rule. A None ``reference`` is ``always``, the default rule.
     """
     if reference is None:
         return {"module": "always", "config": {}}
     plugin_class = ActivationRule.referenced_class(reference)
     names = {rule_class: name for name, rule_class in BUILT_IN_RULES.items()}
     module = names.get(plugin_class, f"{plugin_class.__module__}:{plugin_class.__qualname__}")
-    return {"module": module, "config": dict(reference.config)}
+    config = dict(reference.config)
+    if plugin_class is EvaluatedActivation and config.get("min_scored_share") == 0:
+        config.pop("min_scored_share")
+    return {"module": module, "config": config}
 
 
 def build_activation_rule(reference: PluginReference | None) -> ActivationRule:

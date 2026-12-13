@@ -390,23 +390,20 @@ class HarnessTrainingComponent(LocalJobComponent):
     def build_policy(self, backend: HarnessBackend, objects: JobObjects) -> CandidateEvaluationPlugin:
         """The publication policy of a job with ``objects``, measuring through ``backend``: ``objects.policy_class``.
         A publication policy is built as the built-in policy that it inherits, with the settings of the job's
-        ``evolution.evaluation``. Any other ``Evaluation`` is built without arguments and runs as an
-        ``EvaluationPolicy``."""
+        ``evolution.evaluation``; ``min_scored_share`` is an argument only when it is above 0. Any other
+        ``Evaluation`` is built without arguments and runs as an ``EvaluationPolicy``."""
         evaluation = objects.settings.evaluation
         policy_class = objects.policy_class
         if not issubclass(policy_class, PublicationPolicy):
             return EvaluationPolicy(backend, policy_class())
+        # A policy gets min_scored_share only when it is above 0, so a subclass without that argument still builds.
+        scored_share = {"min_scored_share": evaluation.min_scored_share} if evaluation.min_scored_share else {}
         if issubclass(policy_class, ComparePolicy):
             return policy_class(
-                backend,
-                statistic=evaluation.statistic,
-                min_margin=evaluation.min_margin,
-                min_scored_share=evaluation.min_scored_share,
+                backend, statistic=evaluation.statistic, min_margin=evaluation.min_margin, **scored_share
             )
         if issubclass(policy_class, FloorPolicy):
-            return policy_class(
-                backend, floor_score=evaluation.floor_score, min_scored_share=evaluation.min_scored_share
-            )
+            return policy_class(backend, floor_score=evaluation.floor_score, **scored_share)
         if issubclass(policy_class, NoEvaluationPolicy):
             return policy_class()
         raise ConfigError(

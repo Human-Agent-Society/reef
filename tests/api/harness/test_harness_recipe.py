@@ -80,6 +80,7 @@ from reef.evaluation.harness import (
     ComparePolicy,
     EvaluationSettings,
     FloorPolicy,
+    HarnessCandidateEvaluator,
     NoEvaluationPolicy,
     TaskEvaluationWorker,
     evaluation_selection,
@@ -106,7 +107,7 @@ from reef.train.backend import ComponentArtifacts
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.facts import HarnessFacts
-from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
+from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings, HarnessJobSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
 from reef.train.types import JobData, TrainingCommit
@@ -305,9 +306,10 @@ def test_the_activation_section_names_the_rule_that_decides_whether_a_kept_tree_
         ({}, ComparePolicy, {"statistic": "wins", "min_margin": 0.0}),
         ({"statistic": "mean", "min_margin": 0.5}, ComparePolicy, {"statistic": "mean", "min_margin": 0.5}),
         ({"policy": "floor", "floor_score": 0.5}, FloorPolicy, {"floor_score": 0.5}),
+        ({"policy": "floor", "min_scored_share": 0.5}, FloorPolicy, {"min_scored_share": 0.5}),
         ({"policy": "none", "scorer": None, "tasks": []}, NoEvaluationPolicy, {}),
     ],
-    ids=["compare", "compare-mean", "floor", "none"],
+    ids=["compare", "compare-mean", "floor", "floor-share", "none"],
 )
 def test_the_policy_name_builds_the_publication_policy_the_trainer_decides_with(
     tmp_path: Path, evaluation: dict, policy: type, fields: dict
@@ -331,9 +333,13 @@ def test_the_policy_name_builds_the_publication_policy_the_trainer_decides_with(
 
 
 class KeepByMean(ComparePolicy):
-    """A recipe's own publication policy: the candidate's mean score against the head tree's."""
+    """A recipe's own publication policy: the candidate's mean score against the head tree's. Its constructor takes
+    no ``min_scored_share``, so a recipe that sets no share builds it."""
 
     setting_defaults = {"statistic": "mean"}
+
+    def __init__(self, evaluator: HarnessCandidateEvaluator, *, statistic: str, min_margin: float) -> None:
+        super().__init__(evaluator, statistic=statistic, min_margin=min_margin)
 
 
 class OtherMethod(IdleMethod):
@@ -364,6 +370,12 @@ def declared_config(tmp_path: Path, **evaluation: Any) -> dict[str, Any]:
 def test_a_recipe_class_names_one_class_for_each_service(tmp_path: Path) -> None:
     built = load_recipe(DeclaredRecipe, declared_config(tmp_path, min_margin=0.5), {})
     assert isinstance(built, DeclaredRecipe)
+    # Without a scored share, the job's settings have no min_scored_share; with one, they keep it.
+    assert "min_scored_share" not in built.job_settings().to_json()["evaluation"]
+    shared = load_recipe(DeclaredRecipe, declared_config(tmp_path, min_scored_share=0.5), {})
+    assert isinstance(shared, DeclaredRecipe)
+    assert shared.job_settings().to_json()["evaluation"]["min_scored_share"] == 0.5
+    assert HarnessJobSettings.from_json(shared.job_settings().to_json()) == shared.job_settings()
     live = configured_live(built, LiveObjects(runtime=runtime()), harness=declared_harness(tmp_path))
     # control and samples: the report, the samples and the jobs of every harness recipe.
     assert built.report_type is ScoredRolloutReport
