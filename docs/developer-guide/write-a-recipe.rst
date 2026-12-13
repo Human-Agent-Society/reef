@@ -406,7 +406,8 @@ root of the checkout, with the name of your recipe, a Python identifier such as 
    #. Change each ``recipes.minimal`` and ``recipes/minimal`` to your package. The copy still imports
       ``recipes.minimal``: until you change it, Python runs the classes of ``minimal``, not yours, and the test still
       passes. The command changes the imports of ``__init__.py`` and ``recipe.py``, the ``implementation`` of
-      ``examples/slime/recipe.yaml`` and ``examples/tinker/recipe.yaml``, and the paths in comments:
+      ``examples/slime/recipe.yaml``, ``examples/tinker/recipe.yaml`` and ``examples/tinker/recipe-manual.yaml``,
+      and the paths in comments:
 
       .. code:: bash
 
@@ -415,7 +416,7 @@ root of the checkout, with the name of your recipe, a Python identifier such as 
 
    #. Rename the rest by hand:
 
-      - The class ``MinimalRecipe``, in ``recipe.py``, ``__init__.py`` and the two ``implementation`` values.
+      - The class ``MinimalRecipe`` in ``recipe.py``, ``__init__.py`` and each ``implementation`` value in the YAML files.
       - ``name: str = "minimal"`` in ``recipe.py``: the name of your recipe.
       - ``"minimal"`` in ``EXAMPLE`` of ``tests/recipes/<name>/test_recipe.py``, so that the test reads your recipe
         files.
@@ -691,8 +692,9 @@ The example above starts a job when enough samples wait. To choose the start and
 register ``MinimalRecipe`` in ``recipes``. Its base class, ``WeightTrainingRecipe``, already implements
 ``run(ctx)`` for one training job. You can keep the same Python class.
 
-Use a scenario with one weight trainer and durable commit history. Keep the mounted recipe's settings.
-Set ``recipe.config.training-mode`` to ``manual`` and add these sections beside ``recipe``.
+Use a scenario with one weight trainer and durable commit history. For the Tinker example, mount
+`recipe-manual.yaml <../../recipes/minimal/examples/tinker/recipe-manual.yaml>`__ instead of ``recipe.yaml``.
+To adapt your own file, set ``recipe.config.training-mode`` to ``manual`` and add these sections beside ``recipe``.
 
 .. code:: yaml
 
@@ -704,8 +706,8 @@ Set ``recipe.config.training-mode`` to ``manual`` and add these sections beside 
      kinds: [train]
      isolated_training: true
 
-Mount the file again. Send the ``run`` command with ``name: fit``, a new ``request_id`` and ``inputs``
-containing ``start`` and ``samples``. Choose a starting artifact and enough passing samples for the job.
+After mounting the file, send the ``run`` command with ``name: fit``, a new ``request_id`` and ``inputs``
+containing ``start`` and ``samples``. Choose a starting artifact and four passing samples for this example.
 `Train one isolated candidate <../user-guide/recipes/recipe-file.rst#train-one-isolated-candidate>`__
 shows the full request and how to find the resulting artifact.
 
