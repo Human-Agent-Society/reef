@@ -168,6 +168,7 @@ def test_the_evaluation_list_can_omit_digests_without_changing_the_stored_reques
             evaluations.digests,
             evaluations.progress,
             evaluations.recipe_calls,
+            evaluations.stop_reasons,
         )
         assert legacy.newest_for_list(limit=1) == (created,)
 
@@ -277,6 +278,47 @@ def test_the_store_gives_the_kept_progress_of_the_end_that_the_evaluation_has(st
         assert evaluations.ended_progress(["e1"]) == {}
         evaluations.finish("e1", result=RESULT, finished_at=30.0)
         assert evaluations.ended_progress(["e1"]) == {}
+
+
+def test_a_failed_evaluation_keeps_its_stop_reason_until_it_reopens(storage):
+    with closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        evaluations.create(evaluation_id="e1", owner="service-a", request=REQUEST, created_at=10.0)
+        with pytest.raises(ValueError, match="stop_reason"):
+            evaluations.fail("e1", error="the text is free", finished_at=12.0, stop_reason="paused")
+        assert evaluations.read("e1").state == "running", "a refused reason changes nothing"
+        stopped = evaluations.fail("e1", error="the text is free", finished_at=12.0, stop_reason="failure_stop")
+        assert (stopped.stop_reason, stopped.error) == ("failure_stop", "the text is free")
+        assert evaluations.read("e1") == stopped
+        assert evaluations.newest(limit=1) == (stopped,) and evaluations.newest_for_list(limit=1) == (stopped,)
+        assert "stop_reason" not in stopped.to_json()
+        # A reopened evaluation has no reason, and a failure for another cause stores none.
+        assert evaluations.reopen("e1").stop_reason is None
+        assert evaluations.fail("e1", error="the candidate did not load", finished_at=20.0).stop_reason is None
+        assert evaluations.read("e1").stop_reason is None
+        assert evaluations.reopen("e1").state == "running"
+        assert evaluations.fail("e1", error="cancelled", finished_at=30.0, stop_reason="cancelled").stop_reason == (
+            "cancelled"
+        )
+    with pytest.raises(ValueError, match="only when it failed"):
+        StoredEvaluation("e2", "service-a", REQUEST, "running", 10.0, stop_reason="cancelled")
+
+
+def test_a_stop_reason_survives_a_restart_and_an_older_database_gets_its_table(open_durable_storage):
+    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        evaluations.create(evaluation_id="old", owner="service-a", request=REQUEST, created_at=10.0)
+        old = evaluations.fail("old", error="cancelled by request", finished_at=12.0)
+        # A database of an older Reef has no table of stop reasons.
+        with evaluations.database._transaction(write=True) as connection:
+            connection.execute(DropTable(evaluations.stop_reasons))
+    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        assert evaluations.read("old") == old and old.stop_reason is None
+        evaluations.create(evaluation_id="new", owner="service-a", request=REQUEST, created_at=20.0)
+        evaluations.fail("new", error="cancelled by request", finished_at=22.0, stop_reason="cancelled")
+    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
+        assert session.evaluations.read("new").stop_reason == "cancelled"
 
 
 def test_evaluations_survive_a_restart(open_durable_storage):

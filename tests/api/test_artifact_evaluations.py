@@ -48,6 +48,7 @@ from reef.control.operations.evaluation_results import (
     ROLLOUTS_LOST_ERROR,
     STOPPED_ERROR,
     EvaluationResults,
+    evaluation_stop_reason,
     rollout_work,
 )
 from reef.control.operations.recipe_calls import RecipeCallRunner
@@ -410,6 +411,7 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
                         replay = evaluations.start("s", restored_body)
                         assert replay.evaluation_id == stored.evaluation_id
                         assert replay.state == "failed" and replay.error == STOPPED_ERROR
+                        assert replay.stop_reason == "service_stopped"
                         assert not dispatcher.queue.items(EVALUATIONS_QUEUE, scenario="s")
             if interruption == "before_append":
                 replacement = write_harbor_task(task_for("add", "record-2", 9000), tmp_path / "changed")
@@ -2142,7 +2144,7 @@ def test_a_running_evaluation_fails_and_runs_no_rollout_again_when_the_queue_los
             assert queue.take(EVALUATIONS_QUEUE, "again", [EVALUATION_ROLLOUT_KIND]) is None
             assert queue.read(EVALUATIONS_QUEUE, first.id) is None
             ended = evaluation_reads.get("s", evaluation_id)
-            assert (ended.state, ended.error) == ("failed", ROLLOUTS_LOST_ERROR)
+            assert (ended.state, ended.error, ended.stop_reason) == ("failed", ROLLOUTS_LOST_ERROR, "rollouts_lost")
 
     asyncio.run(run())
 
@@ -2319,7 +2321,8 @@ def test_a_retry_after_a_cancel_that_found_a_parked_rollout_ends_as_cancelled(tm
             queue.fail(EVALUATIONS_QUEUE, first.id, "w", "boom", retryable=False)
             second = await taken_after_a_settle(evaluation_id)
             worker.defer(second, "waiting for sandbox capacity: full")
-            assert evaluations.cancel("s", evaluation_id).error == CANCELLED_ERROR
+            cancelled = evaluations.cancel("s", evaluation_id)
+            assert (cancelled.error, cancelled.stop_reason) == (CANCELLED_ERROR, "cancelled")
             parked = queue.read(EVALUATIONS_QUEUE, second.id)
             assert (parked.error, parked.metadata[RETRY_WAIT_METADATA]) == (CANCELLED_ERROR, False)
             # A retry runs the failed rollout; the evaluation ends again as the cancel ended it.
@@ -2816,6 +2819,8 @@ def test_after_a_failure_stop_a_retry_runs_the_failed_rollouts_and_a_resume_the_
             answer = await finished(client, accepted["evaluation_id"])
             assert answer["state"] == "failed"
             assert answer["error"] == "too many rollouts failed: the stop ended 2 rollouts, which wait for a resume"
+            with dispatcher.locked_scenario("s") as current:
+                assert current.store.evaluations.read(accepted["evaluation_id"]).stop_reason == "failure_stop"
             assert (answer["progress"]["scored"], answer["progress"]["cancelled"]) == (10, 2)
 
             assert (await client.post(f"{route}/resume", headers=AUTH)).status == 202
@@ -2981,6 +2986,9 @@ def test_max_failed_fraction_stops_an_evaluation_when_402_refusals_are_followed_
             answer = await finished(client, accepted["evaluation_id"])
             assert answer["state"] == "failed"
             assert answer["error"] == "too many rollouts failed: 10 of 10 ended (100%), over the limit of 50%"
+            assert "stop_reason" not in answer, "the reason is not in the HTTP answer"
+            with dispatcher.locked_scenario("s") as current:
+                assert current.store.evaluations.read(accepted["evaluation_id"]).stop_reason == "failure_stop"
             assert (
                 answer["progress"]["total"],
                 answer["progress"]["ended"],
@@ -4267,3 +4275,30 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
                 processor.end("s", "s", "run-3")
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (CANCELLED_ERROR, "cancelled"),
+        ("too many rollouts failed: 7 of 10 ended (70%), over the limit of 50%", "failure_stop"),
+        ("too many rollouts failed: 2 unstarted rollouts wait for a resume", "failure_stop"),
+        (STOPPED_ERROR, "service_stopped"),
+        (ROLLOUTS_LOST_ERROR, "rollouts_lost"),
+        ("the candidate did not load", None),
+    ],
+)
+def test_the_stored_reason_says_why_an_evaluation_stopped_and_an_older_one_reads_it_from_its_error(error, reason):
+    request = ArtifactEvaluationRequest("a1", "weights", harness={"name": "terminus-2"})
+    # An evaluation that an older Reef failed has no stored reason: the reason comes from its error text.
+    older = StoredEvaluation("e1", "service-a", request, "failed", 10.0, 12.0, error=error)
+    assert evaluation_stop_reason(older) == reason
+    # The stored reason decides, whatever the text says: an edited message does not change what a retry does.
+    for stored_reason in ("cancelled", "failure_stop", "service_stopped", "rollouts_lost"):
+        assert evaluation_stop_reason(replace(older, stop_reason=stored_reason)) == stored_reason
+        reworded = replace(older, error="a new wording", stop_reason=stored_reason)
+        assert evaluation_stop_reason(reworded) == stored_reason
+    assert evaluation_stop_reason(replace(older, error="a new wording")) is None
+    # An evaluation that has not failed has no reason.
+    assert evaluation_stop_reason(StoredEvaluation("e1", "service-a", request, "running", 10.0)) is None
