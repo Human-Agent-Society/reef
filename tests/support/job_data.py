@@ -35,16 +35,20 @@ def job_data_ref(data: JobData) -> JobDataRef:
 
 
 class FixedBatches(SampleBatches):
-    """Fixed batches of samples. Batch ``waits[i]`` gives its samples only after the read of batch ``i`` started, so
-    a test can make the batches finish their reads out of order; a batch ``fails`` raises ``OSError``."""
+    """Fixed batches of samples. Batch ``i`` starts its read only after each batch of ``waits[i]`` ended its read, so
+    a test can make the reads end out of order; the batch ``fails`` raises ``OSError``."""
 
     def __init__(
-        self, batches: Sequence[Sequence[Sample]], *, waits: dict[int, int] | None = None, fails: int | None = None
+        self,
+        batches: Sequence[Sequence[Sample]],
+        *,
+        waits: dict[int, tuple[int, ...]] | None = None,
+        fails: int | None = None,
     ) -> None:
         self.batches = tuple(tuple(batch) for batch in batches)
         self.waits = dict(waits or {})
         self.fails = fails
-        self.started = [Event() for _ in self.batches]
+        self.read = [Event() for _ in self.batches]
         self.read_order: list[int] = []
 
     @property
@@ -52,10 +56,11 @@ class FixedBatches(SampleBatches):
         return len(self.batches)
 
     def read_batch(self, index: int) -> tuple[Sample, ...]:
-        self.started[index].set()
-        if index in self.waits and not self.started[self.waits[index]].wait(10):
-            raise TimeoutError(f"batch {self.waits[index]} did not start while batch {index} waited")
+        for other in self.waits.get(index, ()):
+            if not self.read[other].wait(10):
+                raise TimeoutError(f"batch {other} did not end its read while batch {index} waited")
         if index == self.fails:
             raise OSError(f"batch {index} cannot be read")
         self.read_order.append(index)
+        self.read[index].set()
         return self.batches[index]

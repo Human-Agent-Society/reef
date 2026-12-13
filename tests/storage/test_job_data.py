@@ -162,11 +162,11 @@ def trajectories(count):
 def test_parallel_batches_give_the_directory_of_the_samples_whatever_order_their_reads_end_in(tmp_path):
     samples = trajectories(5)
     store = MemoryDataStore(LocalTaskFileStore(tmp_path / "tasks"))
-    # Batch 0 waits until batch 2 started, so the three reads overlap and batch 0 ends last.
-    batches = FixedBatches((samples[:2], samples[2:3], samples[3:]), waits={0: 2})
+    # Batch 0 reads only after batches 1 and 2 ended their reads, so the reads overlap and batch 0 ends last.
+    batches = FixedBatches((samples[:2], samples[2:3], samples[3:]), waits={0: (1, 2)})
     written = store.write_job_directory_batches("s:data:1", batches, workers=3)
 
-    assert batches.read_order[-1] == 0
+    assert batches.read_order == [1, 2, 0] or batches.read_order == [2, 1, 0]
     assert written.key == job_data_key(JobData("any", samples)), "the key of the samples in one piece"
     assert written.read() == JobData("s:data:1", samples)
     assert (written.sample_count, written.kind) == (5, "trajectory")
