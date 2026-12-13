@@ -156,7 +156,20 @@ def evaluation_start_table(metadata: MetaData, *, foreign_key: str | None = None
 
 
 class SQLEvaluationStore(KeyedEvaluationStore):
-    """The artifact evaluations of one scenario in its record database."""
+    """The artifact evaluations of one scenario in its record database.
+
+    Values: ``table`` is the ``artifact_evaluation`` table in the scenario's scope, and ``starts`` the start IDs in
+    the same scope. ``digests``, ``progress``, ``recipe_calls`` and ``stop_reasons`` are the tables that
+    ``evaluation_digest_table``, ``evaluation_progress_table``, ``evaluation_recipe_call_table`` and
+    ``evaluation_stop_reason_table`` define on the same metadata. Each has at most one row for an evaluation, keyed
+    by the evaluation's ``sequence``. A row of ``stop_reasons`` belongs to one end of the evaluation: the store
+    writes it with the ``finished_at`` of a failure, deletes it at each change of state, and reads it only while the
+    evaluation has that ``finished_at``. So an evaluation that is not failed, or that failed at another time, has no
+    stop reason.
+
+    Purpose: ``SQLiteScenarioDatabase`` and the PostgreSQL scenario database make one with their own tables
+    (``evaluation_store``); the evaluation service uses it as a ``KeyedEvaluationStore``.
+    """
 
     def __init__(
         self,
