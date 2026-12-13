@@ -308,16 +308,17 @@ class Scenario:
         """
         component_trainer = self._committer.component_trainer(component)
         name = self._committer.component_on_record(component_trainer.component)
-        records = self._store.history() if self._store.durable else ()
+        trainer = component_trainer.trainer
+        records = self._store.history() if self._store.durable or trainer.pipeline.has_procedure else ()
         read_commit_number = self.job_ends_read_commit_number.get(
             component_trainer.component, self.loaded_commit_number
         )
         own = [record for record in records if self._committer.own_record(record, name)]
         new = [record for record in own if record.commit_number > read_commit_number]
-        component_trainer.trainer.read_commits(new, committed_jobs(own))
+        trainer.read_commits(new, committed_jobs(own))
         if new:
             self.job_ends_read_commit_number[component_trainer.component] = new[-1].commit_number
-        return component_trainer.trainer.produce_samples(selection, self.served_artifacts())
+        return trainer.produce_samples(selection, self.served_artifacts(), history=own)
 
     def selection_serves(self) -> bool:
         """Whether the artifact that the scenario selected answers its requests now. True for a scenario that loads

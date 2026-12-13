@@ -29,9 +29,9 @@ class RecipeCall:
     scenario's sample store: a component name, or ``""`` for the only trainer of a scenario. ``decision`` is the
     recipe's decision, which names the call's ``call_id`` and its request.
 
-    Operations: ``key`` is the ID under which control does the call's work once: the start ID of an evaluation, the ID
-    of a training request, or the ID of a run of the trajectory processor. It is a function of ``trainer`` and the call ID, and two calls of one scenario with
-    different trainers or call IDs have different keys.
+    Operations: ``local_key`` identifies a trainer and call ID within a scenario. ``key`` uses it as the start ID of an
+    evaluation or the run ID of a trajectory processor. For a training request it also includes the scenario,
+    since the training request queue shares one set of IDs across all scenarios.
 
     Purpose: a ``TrainingPipeline`` makes one for each such decision, and ``RecipeCallRunner`` carries it out.
     """
@@ -49,9 +49,16 @@ class RecipeCall:
             raise TypeError("a recipe call holds a StartEvaluation, a RequestTraining or a ProcessTrajectories")
 
     @property
-    def key(self) -> str:
-        # The length of the trainer's key keeps the two parts apart: a key or a call ID can hold a colon.
+    def local_key(self) -> str:
+        """The ID within this scenario. Older versions used it for training requests too."""
+        # Lengths keep the parts apart even when a name or call ID contains a colon.
         return f"recipe:{len(self.trainer)}:{self.trainer}:{self.decision.call_id}"
+
+    @property
+    def key(self) -> str:
+        if isinstance(self.decision, RequestTraining):
+            return f"training:{len(self.scenario)}:{self.scenario}:{self.local_key}"
+        return self.local_key
 
 
 class RecipeCalls:

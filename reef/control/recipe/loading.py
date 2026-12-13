@@ -115,14 +115,20 @@ def load_composite_recipe(
     """The composite of ``recipe_class`` whose ``components`` section names each component's recipe.
 
     Each component is loaded as a file's ``recipe`` section is, with the deployment's model. A component without a ``training_mode`` takes the composite's. ``field_values`` are the composite's
-    own ``config_field`` values. Raise ``RecipeConfigError`` for a config without components, for a reserved
-    component name, and for components that run different training modes.
+    own ``config_field`` values. Raise ``RecipeConfigError`` for a config without components, a report or procedure
+    on the composite itself, a reserved component name, or components that run different training modes.
     """
     raw = config.get("components")
     if not isinstance(raw, Mapping) or not raw:
         raise RecipeConfigError("a composite recipe config requires a non-empty 'components' object")
     if config.get("report") is not None:
         raise RecipeConfigError("a composite recipe has no report type of its own: set components.<name>.report")
+    pipeline = config.get("pipeline")
+    if isinstance(pipeline, Mapping) and pipeline.get("procedure") is not None:
+        raise RecipeConfigError(
+            "a composite recipe has no procedure of its own: "
+            "set recipe.config.components.<name>.config.pipeline.procedure"
+        )
     for component in raw:
         if component in RESERVED_COMPONENT_NAMES:
             raise RecipeConfigError(

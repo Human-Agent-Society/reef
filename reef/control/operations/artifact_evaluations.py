@@ -64,6 +64,7 @@ from reef.core.evaluation import (
     harness_item_config,
     harness_item_env,
     refuse_legacy_sandbox_key,
+    request_settings,
 )
 from reef.core.values import deep_merge
 from reef.evaluation.service.harnesses import TreeHarness, harbor_agent
@@ -137,24 +138,6 @@ class NewArtifacts(RecordObserver):
 
     def close(self) -> None:
         self.queue.put(None)
-
-
-def request_settings(body: object) -> tuple[str, ArtifactEvaluationSettings]:
-    """The artifact ID and the settings of a client's evaluation request ``body``.
-
-    Raise ``ValueError`` for a body that is not an object, has no non-empty ``artifact_id``, names the old key
-    ``environment`` (``refuse_legacy_sandbox_key``), or has settings that ``ArtifactEvaluationSettings.from_json``
-    refuses.
-    """
-    if not isinstance(body, Mapping):
-        raise ValueError("an evaluation request is a JSON object")
-    artifact_id = body.get("artifact_id")
-    if not isinstance(artifact_id, str) or not artifact_id:
-        raise ValueError("an evaluation request names a non-empty artifact_id")
-    refuse_legacy_sandbox_key(body)
-    return artifact_id, ArtifactEvaluationSettings.from_json(
-        {key: value for key, value in body.items() if key != "artifact_id"}
-    )
 
 
 class RetrySelectionConflictError(EvaluationStateConflictError, ValueError):

@@ -102,3 +102,13 @@ def test_the_keys_of_two_calls_differ_when_their_trainers_or_call_ids_differ() -
     assert len(keys) == 5
     with pytest.raises(ValueError, match="scenario"):
         RecipeCall("", "", StartEvaluation("a", REQUEST))
+
+
+@pytest.mark.unit
+def test_training_requests_have_distinct_keys_across_scenarios() -> None:
+    decision = RequestTraining("step-0-0", {"text": "train", "session": "", "artifact_id": ""})
+    keys = {
+        RecipeCall(scenario, trainer, decision).key
+        for scenario, trainer in (("first", ""), ("second", ""), ("a:b", "c"), ("a", "b:c"))
+    }
+    assert len(keys) == 4
