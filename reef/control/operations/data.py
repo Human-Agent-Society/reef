@@ -51,6 +51,7 @@ from reef.storage.data.store import (
     check_item_id,
     check_owner,
     check_scenarios,
+    check_sets,
     created_metadata,
     held_sets,
     patched_metadata,
@@ -523,6 +524,8 @@ def set_listing(
     set. A caller that gives both gets each set once. A caller that gives only ``next`` misses each other set that
     begins with the same item as the last set of the page.
     """
+    # Check here too, so that a store with an older ``sets`` refuses a bad request as a store of Reef does.
+    check_sets(owner, kind, scenario, before, before_name, limit)
     store = data.require_store()
     if before_name is None:
         # A store that overrides ``sets`` without ``before_name`` still serves each listing that does not use it.

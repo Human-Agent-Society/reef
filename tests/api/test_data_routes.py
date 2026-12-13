@@ -195,6 +195,9 @@ def test_a_store_that_overrides_sets_without_before_name_lists_the_sets_without_
         # Only a request with the name cursor needs a store that takes ``before_name``.
         with pytest.raises(TypeError, match="before_name"):
             set_listing(data, "acme", before=first["next"], before_name=first["next_name"], **query)
+        # A bad cursor is refused before the store is called, as for a store of Reef.
+        with pytest.raises(ValueError, match="before_name"):
+            set_listing(data, "acme", before=None, before_name="new", **query)
     finally:
         dispatcher.close()
 
