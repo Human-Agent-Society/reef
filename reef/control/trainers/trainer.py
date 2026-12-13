@@ -20,7 +20,7 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact
 from reef.control.recipe.interface import CallFinished
-from reef.control.recipe.procedure import STATE_KEY, RunState, training_end
+from reef.control.recipe.procedure import Procedure, RunState, training_end
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
@@ -688,7 +688,8 @@ class Trainer:
         commit without a job. Answer only the outstanding call, so the samples stage sees each job end once.
         The caller holds the trainer lock and has read the job IDs and artifacts of this history.
         """
-        stored = self._pipeline.read_state(STATE_KEY)
+        procedure = self._pipeline.procedure_type or Procedure
+        stored = self._pipeline.read_state(procedure.state_key)
         if not isinstance(stored, Mapping):
             return
         run = RunState.from_json(stored)
@@ -704,7 +705,9 @@ class Trainer:
                     and request.get("id") == request_id
                     and metrics.get("skipped") == "request failed"
                 ):
-                    self._pipeline.give(CallFinished(run.call_id, error=str(metrics["error"])))
+                    self._pipeline.give(
+                        CallFinished(procedure.call_id(run), error=str(metrics["error"]), request_id=request_id)
+                    )
                     return
                 continue
             job = self.committed_jobs.get(record.training_job_id)
@@ -712,7 +715,7 @@ class Trainer:
                 continue
             state = JobLoopState.from_dict(record.algorithm_state or {})
             if state.last_job is not None and state.last_job.job_id == record.training_job_id:
-                self._pipeline.give(training_end(run.call_id, request_id, state.last_job, job.artifact_id))
+                self._pipeline.give(training_end(procedure.call_id(run), request_id, state.last_job, job.artifact_id))
             return
 
     def read_commits(self, records: Iterable[CommitRecord], jobs: Mapping[str, CommittedJob] | None = None) -> None:

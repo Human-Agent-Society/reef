@@ -81,7 +81,7 @@ from reef.control.recipe.interface import (
     WithdrawSamples,
     WriteTaskDocuments,
 )
-from reef.control.recipe.procedure import StepRunner, with_procedure
+from reef.control.recipe.procedure import Procedure, StepRunner, with_procedure
 from reef.control.recipe.stages import NamedStage, PipelineSettings, staleness_rule
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.job_data import JobOutcome, SampleKind, WrittenSamples
@@ -242,11 +242,12 @@ class TrainingPipeline:
         ``InProcessHost``, the recipe runs where the host starts it (``RecipeHost.start``), and reads the scenario
         through ``data_service``, the data service of control's recipe reads, when one is given."""
         stages = stages.with_max_artifact_lag(stages.max_artifact_lag)
+        procedure_type = Procedure.referenced_class(stages.procedure) if stages.procedure is not None else None
         if host is not None and not isinstance(host, InProcessHost):
             return cls(
                 context,
                 recipe=host.start(stages, context, data_service),
-                has_procedure=stages.procedure is not None,
+                procedure_type=procedure_type,
                 staleness_rule=staleness_rule(stages),
                 max_artifact_lag=stages.max_artifact_lag,
                 stores=stores,
@@ -266,7 +267,7 @@ class TrainingPipeline:
             return cls(
                 context,
                 recipe=with_procedure(classic, stages.procedure),
-                has_procedure=True,
+                procedure_type=procedure_type,
                 staleness_rule=staleness_rule(stages),
                 max_artifact_lag=stages.max_artifact_lag,
                 stores=stores,
@@ -291,6 +292,7 @@ class TrainingPipeline:
         stores: PipelineStores | None = None,
         recipe: RecipeAlgorithm | None = None,
         has_procedure: bool = False,
+        procedure_type: type[Procedure] | None = None,
     ) -> None:
         self.context = context
         self.scenario = context.scenario
@@ -310,7 +312,8 @@ class TrainingPipeline:
             else recipe
         )
         #: Whether this recipe runs a procedure, including when a recipe host runs it in another process.
-        self.has_procedure = has_procedure
+        self.has_procedure = has_procedure or procedure_type is not None
+        self.procedure_type = procedure_type
         #: The reads that the pipeline answers for its recipe.
         self.queries = PipelineQueries(self)
         #: Where control queues the record sets of the recipe's ``RequestSamples`` for the samples service
@@ -758,7 +761,9 @@ class TrainingPipeline:
     def job_ended(self, outcome: JobOutcome, request_id: str | None = None, artifact_id: str | None = None) -> None:
         """Give the recipe the outcome of a job whose end the trainer committed (``JobEnded``), with the training
         request that the job answered and the artifact of its last checkpoint, when the trainer knows them."""
-        self.give(JobEnded(outcome.job_id, outcome, request_id, artifact_id))
+        prefix = RecipeCall.training_prefix(self.scenario) + RecipeCall.key_prefix(self.store.trainer)
+        call_id = request_id[len(prefix) :] if request_id is not None and request_id.startswith(prefix) else None
+        self.give(JobEnded(outcome.job_id, outcome, request_id, artifact_id, recipe_call_id=call_id or None))
 
     def mark_stale(self, served: ServedArtifacts) -> bool:
         """Give the recipe the artifacts that the scenario served (``ServedChanged``) when it must judge the stored

@@ -1772,7 +1772,8 @@ def test_replaying_a_training_call_reuses_an_old_request_only_in_its_scenario(tm
 
 @pytest.mark.integration
 @pytest.mark.parametrize("case", ["late_ack", "reload", "reject", "cancel"])
-def test_directed_observes_the_end_of_a_training_request_once(tmp_path, case):
+@pytest.mark.parametrize("named", [False, True], ids=["directed", "named"])
+def test_a_procedure_observes_the_end_of_a_training_request_once(tmp_path, case, named):
     def method(workspace, services):
         # The harness scorer gives one point for the marker. Without it both trees score zero.
         rules = "other rules\n" if case == "reject" else "marker rules\n"
@@ -1780,7 +1781,17 @@ def test_directed_observes_the_end_of_a_training_request_once(tmp_path, case):
         workspace.write_output("changed rules", {})
 
     recipe, live = recipe_in("manual", tmp_path, method, evaluation={"policy": "compare", "statistic": "mean"})
-    procedure = {"module": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}
+    step = {"kind": "train", "request": train_body("train")}
+    if named:
+        program = {"module": "reef.control.recipe.program:Sequence", "config": {"steps": [step]}}
+        procedure = {
+            "module": "reef.control.recipe.runs:RecipeRuns",
+            "config": {"recipes": {"fit": program}, "kinds": ["train"], "live_training": True},
+        }
+        command, arguments, key = "run", {"name": "fit", "request_id": "one"}, "recipe_runs"
+    else:
+        procedure = {"module": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}
+        command, arguments, key = "step", step, "procedure"
     stages = PipelineSettings.from_setting({"procedure": procedure}, spec=recipe.pipeline_spec(), environ={})
     recipe, live = rebuilt_recipe(recipe, live, pipeline_stages=stages)
     calls = RecipeCalls()
@@ -1789,13 +1800,13 @@ def test_directed_observes_the_end_of_a_training_request_once(tmp_path, case):
         scenario = dispatcher.get_or_create_scenario("s")
         pipeline = scenario.trainer.pipeline
         produce_samples(scenario)
-        dispatcher.give_recipe_command("s", "step", {"kind": "train", "request": train_body("train")})
+        dispatcher.give_recipe_command("s", command, arguments)
         call = calls.submitted.get_nowait()
         RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher)).make(call)
         # For late_ack the pipeline reads the request ID only after the job ends.
         if case != "late_ack":
             produce_samples(scenario)
-        assert pipeline.read_state("procedure")["request_id"] == (None if case == "late_ack" else call.key)
+        assert pipeline.read_state(key)["request_id"] == (None if case == "late_ack" else call.key)
         if case == "cancel":
             cancelled = dispatcher.cancel_request("s", call.key)
             assert cancelled.queued and cancelled.job is None
@@ -1809,16 +1820,19 @@ def test_directed_observes_the_end_of_a_training_request_once(tmp_path, case):
             assert scenario.trainer.pipeline is not pipeline
             pipeline = scenario.trainer.pipeline
         produce_samples(scenario)
-        state = pipeline.read_state("procedure")
+        state = pipeline.read_state(key)
         produce_samples(scenario)
-        assert pipeline.read_state("procedure") == state and calls.submitted.empty()
-        [step] = state["procedure"]["steps"]
+        assert pipeline.read_state(key) == state and calls.submitted.empty()
+        [entry] = state["procedure"]["runs" if named else "steps"]
         if case == "cancel":
             assert state["status"] == "paused" and "cancelled by request" in state["reason"]
             assert job_events(dispatcher) == []
             return
+        if named and case == "reject":
+            assert state["status"] == "paused" and "made no artifact" in state["reason"]
+            return
         assert state["status"] == "waiting"
-        result = step["result"]
+        result = entry["result"]
         assert result["request_id"] == call.key and result["job_id"]
         assert job_events(dispatcher).count(("train", "submitted")) == 1
         if case == "reject":

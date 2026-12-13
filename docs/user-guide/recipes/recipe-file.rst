@@ -430,6 +430,8 @@ choose up to four steps, including at most one training step. The activation rul
   procedure's state: the command ``restart`` starts the procedure again.
 - A procedure that waits for a client takes commands of its own. See the
   `example commands for Directed <recipe-classes.rst#a-procedure-that-a-client-drives>`__.
+- To compare training settings or call programs by name on the same trainer, use
+  `RecipeRuns <recipe-classes.rst#call-another-recipe>`__. A run starts from a command, a trigger or another run.
 
 The contract of the class is in `Recipe classes <recipe-classes.rst#procedure>`__.
 

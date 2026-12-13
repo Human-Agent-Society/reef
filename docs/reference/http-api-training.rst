@@ -29,7 +29,9 @@ Queues a training request. A training commit uses it and stores ``training_reque
        Where the request comes from; either can be empty. Training uses the current committed state.
 
    ``agent_record_id`` : string
-       The request's ID: an identical retry of a request that Reef still keeps returns it.
+       A non-empty request ID. An identical retry returns the stored request while Reef keeps it.
+       Reef reserves IDs that start with ``recipe:`` or that start with ``training:`` and contain ``:recipe:``
+       for training requests that recipes file.
 
    ``samples`` : list
        Distinct IDs of samples of one kind for the job (``GET .../samples``). A stage that does not read requests
@@ -76,7 +78,7 @@ Queues a training request. A training commit uses it and stores ``training_reque
        chat-template token in the text or ``requires`` (the error names the rule, not the text); missing ``samples``,
        samples of two kinds, more than one job takes, or samples that do not train, such as eval tasks; a set that holds
        no trajectory, or a set named twice; an unknown ``train_from``; ``parameters`` over 16 KiB; or no training
-       backend.
+       backend. An empty or reserved ``agent_record_id`` also returns 400.
    404
        An unknown scenario; a request never creates one.
    409

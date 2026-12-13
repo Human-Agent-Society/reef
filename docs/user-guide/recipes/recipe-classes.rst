@@ -573,6 +573,107 @@ This procedure evaluates the artifact of its config once, and then finishes:
 - ``next_step`` raises ``StepRejectedError`` for a result that the procedure cannot go on from, such as an evaluation
   whose rollouts have no score. The procedure then pauses, and a retry runs the step again.
 
+Call another recipe
+~~~~~~~~~~~~~~~~~~~
+
+Use ``reef.control.recipe.runs:RecipeRuns`` to run named programs on one trainer. Each call creates a run.
+The same program can start directly or run inside another program. Only a run has a parent. The caller waits
+for the result before it continues. All programs use the current scenario's samples, jobs and activation rule.
+
+**Compare two training settings.** Start with a weight recipe in manual training mode. Keep its samples class
+and jobs class. Set the top-level ``activation`` and the ``procedure`` in ``pipeline`` as shown here. Replace
+``holdout``, the harness, sample IDs and backend parameters with ones your scenario supports.
+
+.. code:: yaml
+
+   activation:
+     module: never
+   pipeline:
+     procedure:
+       module: reef.control.recipe.runs:RecipeRuns
+       config:
+         revision: v1
+         entrypoints: [research]
+         kinds: [evaluate, train]
+         live_training: true
+         recipes:
+           research:
+             module: reef.control.recipe.research:AutoResearcher
+             config:
+               candidates: [small, large]
+               target_score: 0.8
+               evaluation:
+                 task_names: [holdout]
+                 harness: {name: terminus-2}
+                 rollouts_per_task: 1
+           small:
+             module: reef.control.recipe.research:TrainAndScore
+             config: {samples: [sample-1], parameters: {learning_rate: 0.00001}}
+           large:
+             module: reef.control.recipe.research:TrainAndScore
+             config: {samples: [sample-1], parameters: {learning_rate: 0.00002}}
+
+Training requires both ``train`` in ``kinds`` and ``live_training: true``. These jobs write checkpoints and
+count samples as trained. The ``never`` activation rule keeps the served artifact in place. Use a separate
+scenario if the comparison must leave the training history unchanged.
+
+Send this body to ``POST /reef/scenarios/{scenario}/recipe/commands``. Replace ``M0`` with a starting artifact
+ID from the scenario. Reuse ``request_id`` only when resending the same request. A resend returns the current
+status without starting another run.
+
+.. code:: json
+
+   {"command": "run", "arguments": {"name": "research", "request_id": "study-1", "inputs": {"start": "M0"}}}
+
+``AutoResearcher`` scores the starting artifact. It then calls each candidate in order with that same start and
+evaluation. Each ``TrainAndScore`` trains once and scores the new artifact. Every requested rollout must have a
+score. The comparison stops when the best score reaches the optional ``target_score`` or all candidates finish.
+The first run returns the best artifact, its mean score and evaluation ID, and all results in order. Ties keep the
+earlier entry. A null ``recipe`` in the result means the starting artifact won.
+
+The procedure returns to ``waiting`` after the comparison. Its own state shows the latest ``runs``, each with
+``run_id``, ``parent_run_id``, ``name``, ``status``, ``result`` and ``error``. A new start replaces that view.
+A failed external step pauses the procedure for ``retry`` or ``stop``. An error in program code ends the active
+runs as ``failed``. A new start needs a new request ID.
+
+**Choose how to start.** One trainer runs one tree of calls at a time. A manual start while busy is refused.
+``entrypoints`` lists the programs a command or trigger can start. It defaults to all names in ``recipes``.
+Programs can call any configured name. To start automatically, set one ``trigger`` in the procedure config.
+
+- ``{name: research, interval_seconds: 3600, inputs: {start: M0}}`` starts on the first idle poll and then
+  at most once per hour. Missed intervals produce one start.
+- ``{name: fit, new_samples: 32}`` starts a program named ``fit`` when 32 fresh training samples are available.
+  Write that program to read the selected IDs from ``ctx.inputs["sample_ids"]``. The trigger waits while a job
+  runs and tracks at most 10,000 offered sample IDs that still await training.
+
+**Write a program.** Install a trusted subclass of ``RecipeProgram`` in the recipe host. Implement
+``from_config`` and ``async def run(self, ctx)``. For example, this program calls a configured program twice,
+starting the second call from the artifact returned by the first.
+
+.. code:: python
+
+   from reef.control.recipe import RecipeProgram
+
+   class TwoRounds(RecipeProgram):
+       @classmethod
+       def from_config(cls, config):
+           return cls()
+
+       async def run(self, ctx):
+           first = await ctx.run_recipe("fit", {"start": ctx.inputs["start"]})
+           return await ctx.run_recipe("fit", {"start": first["artifact_id"]})
+
+Use only JSON inputs and results. Await ``ctx.run_recipe(name, inputs)``, ``ctx.evaluate(request)``,
+``ctx.process(request)`` or ``ctx.train(request)``. The last three take the step requests described above.
+Reef reruns the program from its beginning and supplies recorded results at each await. Keep the code
+deterministic. Do no I/O, clock reads or random sampling in the program. Change ``revision`` when you change
+the program code. A changed config stops an unfinished run on restore. A replay that requests a different
+action fails the active runs.
+
+The entire tree shares ``kinds`` (default ``[evaluate, process]``), ``max_depth`` (8), ``max_runs`` (32)
+and ``max_actions`` (128). Depth and run count include the first run. Actions include calls to other programs
+and explicit retries. Keep replay state under 4 MiB. Return artifact IDs and scores instead of large data.
+
 Rounds
 ~~~~~~
 
@@ -744,7 +845,9 @@ client gives the recipe a command (`Give the recipe a command
 <../../reference/http-api-scenarios.rst#give-the-recipe-a-command>`__):
 
 - ``retry`` runs the step again, as a new attempt: Reef starts a new evaluation, run or training request.
-- ``stop`` ends the procedure, also a waiting one.
-- ``restart`` starts the procedure again from its first step, with no state, when no step runs: after a new recipe
+- ``stop`` ends the procedure, including all active calls. Cancel jobs that already started separately.
+- For ``RecipeRuns``, ``restart`` makes a stopped procedure wait for a new run. It keeps the last run and the
+  trigger cursor. An automatic trigger can start work on the next poll.
+- For other procedures, ``restart`` starts the procedure again from its first step, with no state, when no step runs: after a new recipe
   changed the procedure or its config, or to run it once more. Reef gives the new steps new call IDs, so it does
   their work again.

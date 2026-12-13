@@ -150,6 +150,18 @@ class Procedure(Plugin, ABC):
     #: A normal rejection or skip can be a result for a search that needs no new artifact.
     accepts_unpublished_training: ClassVar[bool] = False
 
+    #: Both the runner and the trainer use this key when recovering an acknowledged request.
+    state_key: ClassVar[str] = STATE_KEY
+
+    @staticmethod
+    def call_id(run: RunState) -> str:
+        """The durable ID of the current attempt in this procedure's namespace."""
+        return run.call_id
+
+    def runner(self, inner: RecipeAlgorithm) -> RecipeAlgorithm:
+        """Wrap the scenario's stages. A procedure that also takes triggers can specialize the step runner."""
+        return StepRunner(inner, self)
+
     @classmethod
     @abstractmethod
     def from_config(cls, config: Mapping[str, Any]) -> Self:
@@ -248,7 +260,9 @@ class RunState:
 def training_end(call_id: str, request_id: str, outcome: JobOutcome, artifact_id: str | None) -> CallFinished:
     """The answer to a training step from a live job end or the same end in the commit history."""
     if outcome.error is not None:
-        return CallFinished(call_id, error=f"the training job {outcome.job_id} failed: {outcome.error}")
+        return CallFinished(
+            call_id, error=f"the training job {outcome.job_id} failed: {outcome.error}", request_id=request_id
+        )
     result: dict[str, JsonValue] = {
         "request_id": request_id,
         "job_id": outcome.job_id,
@@ -330,7 +344,7 @@ class StepRunner(RecipeAlgorithm):
                 # Refusing the first command also discards the initial decisions, including any replay.
                 self.run = previous
                 raise
-        elif isinstance(event, CallFinished) and event.call_id == run.call_id:
+        elif isinstance(event, CallFinished) and event.call_id == self.procedure.call_id(run):
             if run.status == "running":
                 decisions.extend(self.call_finished(run, event))
         else:
@@ -341,14 +355,14 @@ class StepRunner(RecipeAlgorithm):
                 and run.request_id == event.request_id
                 and run.request_id is not None
             ):
-                answer = training_end(run.call_id, run.request_id, event.outcome, event.artifact_id)
+                answer = training_end(self.procedure.call_id(run), run.request_id, event.outcome, event.artifact_id)
                 decisions.extend(self.call_finished(run, answer))
         return tuple(decisions)
 
     def begin(self, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         """Restore the stored run or start a new one. Replay an unanswered call under its original ID.
         Once control has acknowledged training, wait for that request's outcome."""
-        stored = control.state(STATE_KEY)
+        stored = control.state(self.procedure.state_key)
         if stored is None:
             return self.advance(None, 0, None, None)
         if not isinstance(stored, Mapping):
@@ -376,15 +390,15 @@ class StepRunner(RecipeAlgorithm):
 
     def store(self, run: RunState) -> tuple[RecipeDecision, ...]:
         self.run = run
-        return (PutState(STATE_KEY, run.to_json()),)
+        return (PutState(self.procedure.state_key, run.to_json()),)
 
     def asked(self, run: RunState, step: Step) -> RecipeDecision:
         """The decision that asks control for the work of ``step``, under the call ID of ``run``."""
         if step.kind == "evaluate":
-            return StartEvaluation(run.call_id, step.request)
+            return StartEvaluation(self.procedure.call_id(run), step.request)
         if step.kind == "process":
-            return ProcessTrajectories(run.call_id, step.request)
-        return RequestTraining(run.call_id, step.request)
+            return ProcessTrajectories(self.procedure.call_id(run), step.request)
+        return RequestTraining(self.procedure.call_id(run), step.request)
 
     def pause(self, run: RunState, reason: str) -> tuple[RecipeDecision, ...]:
         return self.store(replace(run, status="paused", reason=reason, request_id=None))
@@ -497,7 +511,7 @@ def with_procedure(inner: RecipeAlgorithm, reference: PluginReference | None) ->
     ``reference`` names, built from its config."""
     if reference is None:
         return inner
-    return StepRunner(inner, Procedure.referenced_class(reference).from_config(reference.config))
+    return Procedure.referenced_class(reference).from_config(reference.config).runner(inner)
 
 
 __all__ = [
