@@ -196,8 +196,13 @@ def register_scenario_writes(
 
     async def update_scenario(request: web.Request) -> web.Response:
         payload = await read_object(request)
+        if "training_mode" in payload:
+            # The recipe is the one source of the mode (RFC #2117).
+            raise ValueError(
+                "a scenario runs the training_mode of its recipe: mount a recipe with config.training_mode "
+                "(POST /reef/scenarios/{scenario}/update with recipe)"
+            )
         settings = {
-            "training_mode",
             "artifact_evaluation",
             "activation",
             "serving_config",
@@ -208,25 +213,19 @@ def register_scenario_writes(
         }
         if not payload or set(payload) - settings:
             raise ValueError(
-                "expected training_mode, artifact_evaluation, activation, serving_config, served, "
-                "samples_config or recipe settings"
+                "expected artifact_evaluation, activation, serving_config, served, samples_config or recipe "
+                "settings"
             )
         if "recipe" in payload:
             require_service_token(request)
         component = payload.get("component")
         if "component" in payload and ("served" not in payload or not isinstance(component, str) or not component):
             raise ValueError("component is the non-empty name of the component whose served artifacts change")
-        if "training_mode" in payload and payload["training_mode"] not in ("auto", "manual"):
-            raise ValueError("expected training_mode 'auto' or 'manual'")
         name = request.match_info["scenario"]
         result: dict[str, object] = {"scenario": name}
         if "recipe" in payload:
             # First, so that the other settings apply to the scenario that runs the new recipe.
             result.update(await asyncio.to_thread(request_handling.dispatcher.set_recipe, name, payload["recipe"]))
-        if "training_mode" in payload:
-            result.update(
-                await asyncio.to_thread(request_handling.dispatcher.set_training_mode, name, payload["training_mode"])
-            )
         changes: dict[str, object] = {
             key: payload[key] for key in ("artifact_evaluation", "activation") if key in payload
         }

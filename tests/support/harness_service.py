@@ -16,7 +16,7 @@ import asyncio
 import tempfile
 import time
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -29,7 +29,7 @@ from reef.artifact import Artifact, CachedRepositoryBackendFactory, InMemoryRepo
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.control.scenario.factory import FixedRecipe
+from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import SNAPSHOT_ROW_KEYS, Scenario
 from reef.control.trainers.trainer import Trainer
@@ -67,6 +67,32 @@ def seed_root(recipe: HarnessEvolutionRecipe) -> ScenarioRoot:
     return ScenarioRoot(Artifact.local(directory), RootSource("default", inputs=recipe.default_start().inputs))
 
 
+@dataclass(frozen=True)
+class ModeRecipes(RecipeLoader):
+    """Gives each scenario that mounts no recipe ``recipe``, and loads a mounted recipe as ``recipe`` in the mounted
+    ``config.training_mode`` (``auto`` when the config names none).
+
+    Values: ``recipe`` is any recipe object. Purpose: a test passes it to ``harness_dispatcher`` to change a
+    scenario's training mode with a mount, the one way to change it.
+    """
+
+    recipe: Recipe
+
+    def load(self, recipe: Mapping[str, Any]) -> Recipe:
+        return replace(self.recipe, training_mode=recipe.get("config", {}).get("training_mode", "auto"))
+
+    def unmounted(self) -> Recipe:
+        return self.recipe
+
+
+def mode_mount(training_mode: str) -> dict[str, Any]:
+    """A recipe setting that ``ModeRecipes`` loads in ``training_mode``."""
+    return {
+        "implementation": "reef.control.recipe.harness:HarnessEvolutionRecipe",
+        "config": {"training_mode": training_mode},
+    }
+
+
 def harness_dispatcher(
     tmp_path: Path,
     recipe: Recipe,
@@ -76,7 +102,7 @@ def harness_dispatcher(
     training_manager: TrainingManager | None = None,
 ) -> Dispatcher:
     """A dispatcher over ``recipe`` and its ``live`` objects, with a seeded repository, a durable commit history
-    and a data store.
+    and a data store. A scenario mounts ``recipe`` in another training mode with ``mode_mount`` (``ModeRecipes``).
 
     A test that prepares and commits each step itself sets ``hold_local_cycles``, so no local cycle commits the
     same step a second time. ``training_manager`` decides what the scenarios in ``auto`` mode train.
@@ -91,7 +117,7 @@ def harness_dispatcher(
         hold_local_cycles=hold_local_cycles,
         coordination=memory_coordination(),
         training_manager=training_manager,
-        recipes=FixedRecipe(recipe),
+        recipes=ModeRecipes(recipe),
     )
 
 

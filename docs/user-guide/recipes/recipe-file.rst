@@ -153,9 +153,10 @@ with ``null``. A new recipe applies from the next decision:
 A scenario's ``samples_config`` setting (its changes to ``recipe.samples``) and its ``activation`` setting apply over
 the mounted recipe (`Scenario updates <../../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__).
 
-The scenario also keeps its training mode. ``recipe.config.training-mode`` sets the mode only of a scenario that has
-none yet: the first time the scenario loads with a recipe that trains. To change the mode later, send
-``training_mode`` in a scenario update. Reef refuses a new recipe that does not implement the scenario's mode.
+The scenario runs the training mode of the recipe, ``recipe.config.training-mode``: ``auto`` or ``manual``. The
+recipe is the only place that sets the mode. To change it, mount the recipe with the other mode. The new mode applies
+when the recipe mounts. A running job goes on, and in ``manual`` no job starts from the samples that wait. Reef
+refuses a recipe whose stages do not implement its mode.
 
 The recipe section
 ------------------
@@ -416,6 +417,8 @@ train. Name the class that decides the steps in ``pipeline.procedure``, with its
 
 - The class is installed in Reef: a recipe source cannot hold it.
 - Reef refuses a mount whose class is not a ``Procedure``, and a recipe whose config the class refuses.
+- A recipe with a procedure runs the training mode ``manual``: a job starts only for a ``train`` step or for a
+  client's training request. Reef refuses a recipe that names a procedure and sets ``training-mode: auto``.
 - The procedure starts when the scenario's recipe starts. It keeps its state with the scenario, so a restart of
   control goes on with the same step.
 - A step that fails pauses the procedure. The commands ``retry`` and ``stop`` act on it. A new recipe keeps the

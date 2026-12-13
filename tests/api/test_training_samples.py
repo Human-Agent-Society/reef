@@ -69,8 +69,9 @@ def test_a_client_lists_the_samples_and_a_request_trains_the_ones_that_it_names(
             next_job = await (await client.get("/reef/scenarios/s/next-job", headers=AUTH)).json()
             assert (next_job["training_mode"], ids(next_job)) == ("auto", ["t1"])
 
-            switched = await client.post("/reef/scenarios/s/update", headers=AUTH, json={"training_mode": "manual"})
-            assert switched.status == 200, await switched.text()
+            # The pipeline's own switch, as a mount of the recipe in manual gives the new instance.
+            with dispatcher.registry.lock_for("s"):
+                dispatcher.registry.get("s").trainer.set_training_mode("manual")
             await upload_trajectories(client, HEADERS, "t2", "t3")
             for body in (
                 train_body("r0", "missing"),
@@ -111,15 +112,13 @@ def test_a_client_lists_the_samples_and_a_request_trains_the_ones_that_it_names(
 
 
 def test_a_request_trains_the_trajectories_of_the_sets_that_it_names(tmp_path):
-    recipe = UploadRecipe()
+    recipe = UploadRecipe(training_mode="manual")
     dispatcher = dispatcher_for(tmp_path, recipe)
     train = {"x-reef-scenario": "s", **AUTH}
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
-            switched = await client.post("/reef/scenarios/s/update", headers=AUTH, json={"training_mode": "manual"})
-            assert switched.status == 200, await switched.text()
             await upload_trajectories(client, HEADERS, "t1", "t2", "t3", "t4")
             named = {"ids": ["t1", "t3"], "patch": {"trajectory_sets": ["day-1"]}}
             assert (await client.post(f"{DATA}/metadata", headers=AUTH, json=named)).status == 200

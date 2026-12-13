@@ -342,8 +342,7 @@ Common tasks
    * - Change the size of a job
      - Edit ``recipe.jobs.job-samples`` and mount again. On Slime, match ``global-batch-size`` in the same file
    * - Train only when you ask
-     - ``{"training_mode": "manual"}`` in `POST .../update
-       <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__, then
+     - Set ``recipe.config.training-mode: manual`` and mount again, then send
        `POST /reef/train <../reference/http-api-training.rst#post-reef-train>`__
    * - Hold new versions back, or serve only evaluated ones
      - The `activation rule <operate.rst#hold-new-versions-back>`__ ``never`` or ``evaluated``

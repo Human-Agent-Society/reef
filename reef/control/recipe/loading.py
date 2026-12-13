@@ -63,7 +63,8 @@ def load_recipe(
     ``config`` is the internal layout that ``reef.control.recipe.config`` produces: the class's fields under ``data``, and
     its sections at the top. ``field_values`` are the ``config_field`` values when the caller resolved them before,
     for example to connect the training component first; else the loader resolves them from ``data`` and
-    ``environ``.
+    ``environ``. A config with ``pipeline.procedure`` and no ``data.training_mode`` runs ``manual``
+    (``Recipe.__post_init__`` refuses a procedure with ``auto``).
 
     The class's own ``__post_init__`` checks the relations between the values. Raise ``RecipeConfigError`` for an
     invalid config.
@@ -94,6 +95,10 @@ def load_recipe(
                 arguments["configured_report"] = report_class_for(config["report"])
         except ConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
+        stages = arguments.get("pipeline_stages")
+        if stages is not None and stages.procedure is not None and configured_training_mode(config) is None:
+            # A procedure starts each job with a step, so its recipe runs manual unless the config says otherwise.
+            field_values = {**field_values, "training_mode": "manual"}
         return recipe_class(**arguments, **field_values)
     except RecipeConfigError:
         raise

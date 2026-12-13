@@ -22,11 +22,11 @@ from tests.support.harness_jobs import (
     rebuilt_recipe,
 )
 from tests.support.harness_service import (
-    REPOSITORIES,
     catalog,
     drive_trainer_job,
     harness_dispatcher,
     job_backend,
+    mode_mount,
     seed_root,
 )
 from tests.support.harness_stages import harness_stages, records_pipeline, reports_pipeline
@@ -633,50 +633,51 @@ def test_a_request_trains_in_auto_before_the_waiting_samples_and_leaves_them(rec
 
 
 @pytest.mark.parametrize("takes_requests", [False, True], ids=["record-only", "harness"])
-def test_http_training_mode_updates_only_existing_supported_processors(tmp_path, open_dispatcher, takes_requests):
-    # A record-only recipe makes no job data, so it trains in auto alone; a harness recipe takes requests.
+def test_an_update_refuses_a_training_mode(tmp_path, open_dispatcher, takes_requests):
+    """The recipe is the one source of the mode (RFC #2117): an update that names one is refused, for every
+    scenario, and changes nothing."""
     recipe, live = (
-        harness_recipe(tmp_path, lambda workspace, services: None) if takes_requests else (Recipe(), LiveObjects())
+        recipe_in("manual", tmp_path, lambda workspace, services: None)
+        if takes_requests
+        else (Recipe(), LiveObjects())
     )
     dispatcher = open_dispatcher(recipe, live)
     scenario = dispatcher.get_or_create_scenario("s")
     processor = scenario.trainer.pipeline
+    mode = "manual" if takes_requests else "auto"
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher))) as client:
             url = "/reef/scenarios/s/update"
-            response = await client.post(url, json={"training_mode": "manual"})
-            assert response.status == (200 if takes_requests else 501)
-            assert scenario.trainer.pipeline.training_mode == ("manual" if takes_requests else "auto")
-            assert scenario.trainer.pipeline is processor
-            if takes_requests:
-                # The status lists the scenarios that train; a record-only one does not.
-                assert await response.json() == {"scenario": "s", "training_mode": "manual"}
-                status = await (await client.get("/reef/status")).json()
-                assert status["scenarios"]["s"]["training_mode"] == "manual"
             for invalid in (
                 {},
+                {"training_mode": "auto"},
+                {"training_mode": "manual"},
                 {"training_mode": "hybrid"},
-                {"training_mode": "bad"},
-                {"training_mode": "either"},
                 {"training_mode": []},
-                {"training_mode": "auto", "batch_size": 2},
+                {"training_mode": "auto", "serving_config": {}},
+                {"batch_size": 2},
             ):
                 response = await client.post(url, json=invalid)
                 assert response.status == 400
-            response = await client.post("/reef/scenarios/missing/update", json={"training_mode": "manual"})
-            assert response.status == 404
-            assert not dispatcher.has_scenario("missing")
-            response = await client.get("/reef/scenarios/s/config")
-            assert response.status == 404
             response = await client.post(url, json={"training_mode": "auto"})
-            assert response.status == 200
-            assert scenario.trainer.pipeline.training_mode == "auto"
+            assert "mount a recipe with config.training_mode" in await response.text()
+            response = await client.post("/reef/scenarios/missing/update", json={"training_mode": "manual"})
+            assert response.status == 400
+            assert not dispatcher.has_scenario("missing")
+            assert dispatcher.get_or_create_scenario("s").trainer.pipeline is processor
+            assert processor.training_mode == mode
+            settings = await (await client.get("/reef/scenarios/s/settings")).json()
+            assert settings["training_mode"] == mode
+            if takes_requests:
+                # The status lists the scenarios that train; a record-only one does not.
+                status = await (await client.get("/reef/status")).json()
+                assert status["scenarios"]["s"]["training_mode"] == mode
 
     asyncio.run(run())
 
 
-def test_http_mode_change_does_not_wait_for_running_method(tmp_path, open_dispatcher):
+def test_a_mount_that_changes_the_mode_does_not_wait_for_the_running_method(tmp_path, open_dispatcher):
     entered, release = Event(), Event()
 
     def method(workspace, services):
@@ -693,51 +694,50 @@ def test_http_mode_change_does_not_wait_for_running_method(tmp_path, open_dispat
                 assert response.status == 200
                 assert await asyncio.to_thread(entered.wait, 3)
                 response = await asyncio.wait_for(
-                    client.post("/reef/scenarios/s/update", json={"training_mode": "auto"}), timeout=2
+                    client.post("/reef/scenarios/s/update", json={"recipe": mode_mount("auto")}), timeout=2
                 )
-                assert response.status == 200
+                assert response.status == 200, await response.text()
                 assert not release.is_set()
                 scenario = dispatcher.get_or_create_scenario("s")
                 assert scenario.trainer.pipeline.training_mode == "auto"
-                # The request's job still runs: the mode change neither waits for it nor stops it.
+                # The new instance holds the request's job, which still runs: the mount neither waits for it nor
+                # stops it.
                 assert scenario.trainer.job_running
             finally:
                 release.set()
+        # The job ends, and its request commits on the new instance.
+        assert became_true(lambda: committed_skip(dispatcher, "one") == UNCHANGED)
 
     asyncio.run(run())
 
 
-def test_mode_selection_survives_a_reload_and_a_restart(tmp_path, open_dispatcher, caplog):
+def test_the_recipes_mode_survives_a_reload_and_a_restart(tmp_path, open_dispatcher):
     def method(workspace, services):
         return None
 
     dispatcher = open_dispatcher(*harness_recipe(tmp_path, method))
     scenario = dispatcher.get_or_create_scenario("s")
-    assert dispatcher.set_training_mode("s", "manual") == {"scenario": "s", "training_mode": "manual"}
-    assert scenario.trainer.pipeline.training_mode == "manual"
+    assert scenario.trainer.pipeline.training_mode == "auto"
+    dispatcher.set_recipe("s", mode_mount("manual"))
+    mounted = dispatcher.get_or_create_scenario("s")
+    assert mounted is not scenario and mounted.trainer.pipeline.training_mode == "manual"
     reloaded = dispatcher.registry.reload("s")
-    assert reloaded is not scenario and reloaded.trainer.pipeline.training_mode == "manual"
-    assert dispatcher.set_training_mode("s", "auto")["training_mode"] == "auto"
-    assert dispatcher.registry.reload("s").trainer.pipeline.training_mode == "auto"
-    dispatcher.set_training_mode("s", "manual")
+    assert reloaded is not mounted and reloaded.trainer.pipeline.training_mode == "manual"
+    dispatcher.set_recipe("s", mode_mount("auto"))
+    assert dispatcher.get_or_create_scenario("s").trainer.pipeline.training_mode == "auto"
+    dispatcher.set_recipe("s", mode_mount("manual"))
     file_request(dispatcher, "one")
     assert became_true(lambda: committed_skip(dispatcher, "one") == UNCHANGED)
     # The step's job committed twice: its submission and its end.
     assert became_true(lambda: dispatcher.get_or_create_scenario("s").commit_number == 2)
     dispatcher.close()
-    # A new process loads the committed state and the stored mode.
+    # A new process loads the committed state and the mounted recipe, in its mode.
     restarted = open_dispatcher(*harness_recipe(tmp_path, method))
     loaded = restarted.get_or_create_scenario("s")
     assert loaded.commit_number == 2 and loaded.trainer.pipeline.training_mode == "manual"
+    assert restarted.scenario_settings("s")["training_mode"] == "manual"
+    assert restarted.stored_settings("s").training_mode is None
     restarted.close()
-    # The record-only recipe trains nothing: it runs its own mode, and the stored mode stays for the next recipe
-    # that trains. It is another deployment, with an artifact store of its own.
-    REPOSITORIES.pop(tmp_path)
-    without_requests = open_dispatcher(Recipe())
-    with caplog.at_level(logging.WARNING, logger="reef.control.scenario.registry"):
-        assert without_requests.get_or_create_scenario("s").trainer.pipeline.training_mode == "auto"
-    assert caplog.text == ""
-    assert without_requests.stored_settings("s").training_mode == "manual"
 
 
 def committed_row(dispatcher, text):
@@ -820,11 +820,10 @@ def test_a_queue_of_failing_requests_drains_and_keeps_the_selected_mode(tmp_path
     consumed. A failed request is not run again, and the scenario keeps the selected mode."""
     calls = []
     method, entered, release = raising_method(calls, poison=None, error="method outage")
-    dispatcher = open_dispatcher(*harness_recipe(tmp_path, method))
+    dispatcher = open_dispatcher(*recipe_in("manual", tmp_path, method))
     try:
         scenario = dispatcher.get_or_create_scenario("s")
         assert scenario.store.durable
-        dispatcher.set_training_mode("s", "manual")
         file_request(dispatcher, "p1")
         assert entered.wait(5)
         file_request(dispatcher, "p2")

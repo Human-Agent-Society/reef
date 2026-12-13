@@ -258,9 +258,8 @@ is ``DatasetJobData``, with the objective ``slime_dataset``. The recipe makes no
      jobs:
        module: reef.train.jobs.dataset:DatasetJobData
 
-``DatasetJobData`` implements only ``manual``. A scenario that already trains in ``auto`` keeps that mode, so Reef
-refuses the recipe: first send ``{"training_mode": "manual"}`` in `POST .../update
-<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.
+``DatasetJobData`` implements only ``manual``, so the recipe sets ``training-mode: manual``. Reef refuses the
+recipe with ``auto``.
 
 Send ``POST /reef/train`` with the dataset:
 
