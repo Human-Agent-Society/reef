@@ -40,6 +40,7 @@ def test_a_client_gives_each_step_and_the_state_keeps_its_note_and_its_result() 
         "steps": [
             {
                 "number": 0,
+                "iteration": 1,
                 "kind": "evaluate",
                 "note": "Baseline before training.",
                 "request": {
@@ -101,7 +102,8 @@ def test_a_client_finishes_the_procedure_with_a_reason() -> None:
 @pytest.mark.parametrize(
     ("config", "message"),
     [
-        ({}, "max_steps is a positive integer"),
+        ({}, "the config has max_steps, max_iterations or both"),
+        ({"max_iterations": 0}, "max_iterations is a positive integer"),
         ({"max_steps": 0}, "max_steps is a positive integer"),
         ({"max_steps": 2, "kinds": []}, "kinds is a non-empty list"),
         ({"max_steps": 2, "kinds": ["generate"]}, "kinds is a non-empty list"),
@@ -112,3 +114,51 @@ def test_a_client_finishes_the_procedure_with_a_reason() -> None:
 def test_a_config_outside_the_settings_is_refused(config: dict, message: str) -> None:
     with pytest.raises(PluginConfigError, match=message):
         Directed.from_config(config)
+
+
+def ended_step(control: StateOnly, runner: StepRunner, kind: str, request: dict, number: int) -> None:
+    """Give the step ``kind`` and end it: an evaluation with a score, a processing with a set, a training with an
+    artifact."""
+    control.give(runner, CommandGiven("step", {"kind": kind, "request": request}))
+    call = f"step-{number}-0"
+    if kind == "evaluate":
+        control.give(runner, CallFinished(call, result={"evaluation_id": f"e{number}", "mean_score": 0.5}))
+    elif kind == "process":
+        control.give(runner, CallFinished(call, result={"set": f"set {number}", "kept": 8}))
+    else:
+        control.give(runner, CallFinished(call, result={"request_id": f"r{number}"}))
+        job = f"job-{number}"
+        control.give(runner, JobEnded(job, JobOutcome(job, "swift", "finished"), f"r{number}", f"a{number}"))
+
+
+@pytest.mark.unit
+def test_the_steps_fall_into_iterations_and_the_last_iteration_ends_the_procedure() -> None:
+    control = StateOnly()
+    runner = StepRunner(NoRecipe(), Directed.from_config({"max_iterations": 2}))
+    control.give(runner, TimePassed(1.0))
+    # Iteration 1: a baseline, rollouts, processing, a training, and the score of the new artifact.
+    for number, kind in enumerate(["evaluate", "evaluate", "process", "train", "evaluate"]):
+        ended_step(control, runner, kind, TRAIN if kind == "train" else EVALUATE if kind == "evaluate" else {}, number)
+    # Iteration 2: its training is the last one the procedure takes.
+    ended_step(control, runner, "evaluate", EVALUATE, 5)
+    ended_step(control, runner, "train", TRAIN, 6)
+    with pytest.raises(ValueError, match="took its 2 trainings: score the last artifact or finish"):
+        control.give(runner, CommandGiven("step", {"kind": "train", "request": TRAIN}))
+    ended_step(control, runner, "process", {}, 7)
+    assert run_of(control).status == "waiting"
+    ended_step(control, runner, "evaluate", EVALUATE, 8)
+    finished = run_of(control)
+    assert (finished.status, finished.reason) == ("finished", "the procedure ran its 2 iterations")
+    assert [step["iteration"] for step in finished.procedure["steps"]] == [1, 1, 1, 1, 1, 2, 2, 2, 2]
+
+
+@pytest.mark.unit
+def test_without_evaluations_an_iteration_ends_with_its_training() -> None:
+    control = StateOnly()
+    runner = StepRunner(NoRecipe(), Directed.from_config({"max_iterations": 1, "kinds": ["process", "train"]}))
+    control.give(runner, TimePassed(1.0))
+    ended_step(control, runner, "process", {}, 0)
+    ended_step(control, runner, "train", TRAIN, 1)
+    finished = run_of(control)
+    assert (finished.status, finished.reason) == ("finished", "the procedure ran its 1 iterations")
+    assert [step["iteration"] for step in finished.procedure["steps"]] == [1, 1]

@@ -10,6 +10,10 @@ and the trajectories, then gives the recipe a command:
 The procedure checks the limits of its config before it takes a step, and refuses a command that breaks one. Reef
 runs the step as the step of any procedure: a step that fails pauses the procedure, and ``retry`` runs it again.
 
+The steps fall into iterations, as the iterations of a fixed loop (``Rounds``): an iteration ends with the first
+evaluation after its training, which scores the new artifact (with no ``evaluate`` kind, with its training). The next
+step starts the next iteration. ``max_iterations`` is thus the most trainings that the procedure takes.
+
 The state holds each step that the procedure took, in order, so a client reads the history in the recipe's status.
 """
 
@@ -36,30 +40,40 @@ class DirectedSettings:
     """The config of ``Directed``.
 
     Values: ``kinds`` is a non-empty frozenset of the step kinds that a client can give. ``max_steps`` is a positive
-    int: the procedure finishes after this many steps. ``max_concurrent_rollouts`` is a positive int, the highest
-    limit of an evaluation step, or None for no limit of the procedure's own.
+    int: the procedure finishes after this many steps. ``max_iterations`` is a positive int: the procedure takes no
+    training after this many, and finishes when its last iteration ends. Each is None for no such limit, and a config
+    has at least one of them. ``max_concurrent_rollouts`` is a positive int, the highest limit of an evaluation step,
+    or None for no limit of the procedure's own.
 
     Purpose: ``Directed.from_config`` parses a recipe's ``pipeline.procedure.config`` into it.
     """
 
-    max_steps: int
+    max_steps: int | None
     kinds: frozenset[StepKind] = frozenset(get_args(StepKind))
     max_concurrent_rollouts: int | None = None
+    max_iterations: int | None = None
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> DirectedSettings:
-        unknown = sorted(set(config) - {"kinds", "max_steps", "max_concurrent_rollouts"})
+        keys = {"kinds", "max_steps", "max_iterations", "max_concurrent_rollouts"}
+        unknown = sorted(set(config) - keys)
         if unknown:
-            raise PluginConfigError(f"unknown keys {unknown}: expected max_steps, kinds, max_concurrent_rollouts")
-        max_steps, limit = config.get("max_steps"), config.get("max_concurrent_rollouts")
-        if type(max_steps) is not int or max_steps < 1:
-            raise PluginConfigError("max_steps is a positive integer")
-        if limit is not None and (type(limit) is not int or limit < 1):
-            raise PluginConfigError("max_concurrent_rollouts is a positive integer")
+            raise PluginConfigError(f"unknown keys {unknown}: expected {', '.join(sorted(keys))}")
+        if config.get("max_steps") is None and config.get("max_iterations") is None:
+            raise PluginConfigError("the config has max_steps, max_iterations or both")
+        for key in ("max_steps", "max_iterations", "max_concurrent_rollouts"):
+            value = config.get(key)
+            if value is not None and (type(value) is not int or value < 1):
+                raise PluginConfigError(f"{key} is a positive integer")
         kinds = config.get("kinds", list(get_args(StepKind)))
         if not isinstance(kinds, list) or not kinds or not set(kinds) <= set(get_args(StepKind)):
             raise PluginConfigError(f"kinds is a non-empty list of {list(get_args(StepKind))}")
-        return cls(max_steps, frozenset(kinds), limit)
+        return cls(
+            config.get("max_steps"),
+            frozenset(kinds),
+            config.get("max_concurrent_rollouts"),
+            config.get("max_iterations"),
+        )
 
 
 def summary(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -87,6 +101,23 @@ def stored_steps(state: JsonValue) -> list[dict[str, Any]]:
     return [dict(item) for item in steps if isinstance(item, Mapping)]
 
 
+def ended_iterations(steps: list[dict[str, Any]], kinds: frozenset[StepKind]) -> int:
+    """How many iterations ``steps`` ended: an iteration ends with the first ``evaluate`` step after its ``train``
+    step, or with its ``train`` step when ``kinds`` has no ``evaluate``. The next step is in iteration this + 1."""
+    ended, trained = 0, False
+    for item in steps:
+        if item.get("kind") == "train":
+            trained = True
+        if trained and (item.get("kind") == "evaluate" or "evaluate" not in kinds):
+            ended, trained = ended + 1, False
+    return ended
+
+
+def trainings(steps: list[dict[str, Any]]) -> int:
+    """How many ``train`` steps ``steps`` holds."""
+    return sum(item.get("kind") == "train" for item in steps)
+
+
 def stored(steps: list[dict[str, Any]]) -> dict[str, Any]:
     """The state of ``Directed`` with ``steps``."""
     return {"steps": steps}
@@ -97,8 +128,8 @@ class Directed(Procedure):
 
     Values: ``settings`` is the procedure's ``DirectedSettings``.
 
-    State: ``{"steps": [...]}``, one object for each step that the procedure took, in order: ``number``, ``kind``,
-    ``note`` (or None), ``request`` without its ``task_names`` (``summary``), and ``result``, the keys
+    State: ``{"steps": [...]}``, one object for each step that the procedure took, in order: ``number``,
+    ``iteration`` (from 1), ``kind``, ``note`` (or None), ``request`` without its ``task_names`` (``summary``), and ``result``, the keys
     ``RESULT_KEYS`` of the step's result that it has, or None while the step runs.
 
     Purpose: a recipe names it in ``pipeline.procedure`` for a run that a client decides.
@@ -120,8 +151,11 @@ class Directed(Procedure):
             return Await("the procedure waits for its first step"), stored([])
         steps = stored_steps(state)
         steps[-1]["result"] = {key: result[key] for key in RESULT_KEYS if key in result}
-        if len(steps) >= self.settings.max_steps:
-            return Finish(f"the procedure took its {self.settings.max_steps} steps"), stored(steps)
+        max_steps, max_iterations = self.settings.max_steps, self.settings.max_iterations
+        if max_iterations is not None and ended_iterations(steps, self.settings.kinds) >= max_iterations:
+            return Finish(f"the procedure ran its {max_iterations} iterations"), stored(steps)
+        if max_steps is not None and len(steps) >= max_steps:
+            return Finish(f"the procedure took its {max_steps} steps"), stored(steps)
         return Await(f"step {len(steps) - 1} ended: the procedure waits for the next step"), stored(steps)
 
     def command(
@@ -149,8 +183,19 @@ class Directed(Procedure):
             asked = request.setdefault("max_concurrent_rollouts", limit)
             if type(asked) is not int or not 1 <= asked <= limit:
                 raise ValueError(f"max_concurrent_rollouts is an integer from 1 to {limit}")
+        max_iterations = self.settings.max_iterations
+        if kind == "train" and max_iterations is not None and trainings(steps) >= max_iterations:
+            raise ValueError(f"the procedure took its {max_iterations} trainings: score the last artifact or finish")
         taken = Step(kind, request)
-        entry = {"number": len(steps), "kind": kind, "note": note, "request": summary(request), "result": None}
+        iteration = ended_iterations(steps, self.settings.kinds) + 1
+        entry = {
+            "number": len(steps),
+            "iteration": iteration,
+            "kind": kind,
+            "note": note,
+            "request": summary(request),
+            "result": None,
+        }
         return taken, stored([*steps, entry])
 
 
