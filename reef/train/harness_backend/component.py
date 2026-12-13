@@ -397,9 +397,16 @@ class HarnessTrainingComponent(LocalJobComponent):
         if not issubclass(policy_class, PublicationPolicy):
             return EvaluationPolicy(backend, policy_class())
         if issubclass(policy_class, ComparePolicy):
-            return policy_class(backend, statistic=evaluation.statistic, min_margin=evaluation.min_margin)
+            return policy_class(
+                backend,
+                statistic=evaluation.statistic,
+                min_margin=evaluation.min_margin,
+                min_scored_share=evaluation.min_scored_share,
+            )
         if issubclass(policy_class, FloorPolicy):
-            return policy_class(backend, floor_score=evaluation.floor_score)
+            return policy_class(
+                backend, floor_score=evaluation.floor_score, min_scored_share=evaluation.min_scored_share
+            )
         if issubclass(policy_class, NoEvaluationPolicy):
             return policy_class()
         raise ConfigError(

@@ -74,16 +74,18 @@ class FloorCheck:
         return self.passed, self.failed, self.failed_rollouts
 
 
-def check_floor(candidate: RolloutScores, floor_score: float) -> FloorCheck:
+def check_floor(candidate: RolloutScores, floor_score: float, min_scored_share: float = 0.0) -> FloorCheck:
     """Check each task of ``candidate`` against ``floor_score``.
 
-    A task passes when at least one of its rollouts did not fail and every such rollout is at least
-    ``floor_score``. A failed rollout does not fail its task, but a task whose rollouts all failed does not pass.
+    A task passes when at least one of its rollouts did not fail, at least the share ``min_scored_share`` of its
+    rollouts did not fail, and every such rollout is at least ``floor_score``. With the default share of 0, a failed
+    rollout does not fail its task, but a task whose rollouts all failed does not pass.
     """
     passed = 0
     for _, scores in candidate.tasks:
         values = [score.value for score in scores if score.value is not None]
-        if values and all(value >= floor_score for value in values):
+        enough = len(values) >= min_scored_share * len(scores)
+        if values and enough and all(value >= floor_score for value in values):
             passed += 1
     return FloorCheck(passed, len(candidate.tasks) - passed, candidate.failed_count())
 

@@ -1022,6 +1022,9 @@ The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:Harnes
    ``recipe.config.evolution.evaluation.floor-score`` : number : 1
        The score every floor run must reach. It must be positive.
 
+   ``recipe.config.evolution.evaluation.min-scored-share`` : number : 0
+       The least share of runs that must have a score, from 0 to 1: of each task's runs for floor, and of the task pairings for compare. Below it, the candidate is not kept. 0 sets no limit.
+
    ``recipe.config.evolution.evaluation.repeats`` : integer : 1
        The runs per task and tree.
 

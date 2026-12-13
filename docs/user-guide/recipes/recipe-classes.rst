@@ -458,8 +458,8 @@ whose config has defaults. The "Config" column says where each class gets its va
      - Weights
      - Candidate
      - A version whose mean score is at least ``min_mean_score``
-     - Required: ``min_mean_score``. Not a recipe class's ``evaluation``: the recipe fails to load. Name
-       ``evaluated`` in the recipe file's ``activation`` section
+     - Required: ``min_mean_score``. Optional: ``min_scored_share``. Not a recipe class's ``evaluation``: the
+       recipe fails to load. Name ``evaluated`` in the recipe file's ``activation`` section
    * - ``NoEvaluationPolicy``
      - Harness
      - None
@@ -469,12 +469,12 @@ whose config has defaults. The "Config" column says where each class gets its va
      - Harness
      - Candidate
      - A tree whose every task reaches ``floor_score``
-     - ``recipe.config.evolution.evaluation``; ``floor-score`` is 1.0 by default
+     - ``recipe.config.evolution.evaluation``; ``floor-score`` is 1.0 and ``min-scored-share`` is 0 by default
    * - ``ComparePolicy``
      - Harness
      - Candidate and current
      - A tree that scores better than the current tree
-     - ``recipe.config.evolution.evaluation``; ``statistic`` and ``min-margin`` have defaults
+     - ``recipe.config.evolution.evaluation``; ``statistic``, ``min-margin`` and ``min-scored-share`` have defaults
 
 ``AlwaysActivate``, ``NeverActivate`` and ``EvaluatedActivation`` are activation rules (``ActivationRule``):
 ``Evaluation`` classes that the ``activation`` section of a recipe file names with a config

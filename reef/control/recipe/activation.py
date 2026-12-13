@@ -19,7 +19,8 @@ class ScenarioActivation:
     Values: ``rule`` is the scenario's activation rule. Operations: ``handle(event)`` is ``Activate`` of the event's
     artifact when the rule activates it, else ``KeepInactive``: for ``ArtifactMade``, ``rule.activates(made)``; for
     ``ArtifactEvaluated``, ``rule.activates_evaluated``, except that the evaluated activation compares the
-    evaluation's mean score by its request's weighting (``event.mean_score``) with its threshold. ``reads_scores()``
+    evaluation's mean score by its request's weighting (``event.mean_score``) with its threshold, and also requires
+    its scored share. ``reads_scores()``
     is ``rule.reads_scores()``. Purpose: the scenario's committer and its evaluation results ask it, and the scenario
     replaces it when its activation setting changes.
     """
@@ -33,7 +34,7 @@ class ScenarioActivation:
             activates = rule.activates(event.made)
         elif type(rule) is EvaluatedActivation:
             # Plugin subclasses keep the plain evaluation; the built-in rule reads the weighted mean.
-            activates = rule.meets_threshold(event.mean_score)
+            activates = rule.meets_threshold(event.mean_score) and rule.has_scored_share(event.evaluation.scores)
         else:
             activates = rule.activates_evaluated(event.artifact_id, event.evaluation)
         return Activate(event.artifact_id) if activates else KeepInactive(event.artifact_id)
