@@ -29,6 +29,7 @@ from reef.control.recipe.interface import CallFinished, RequestTraining, StartEv
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.errors import ReefError, ScenarioNotFoundError
 from reef.core.values import JsonValue
+from reef.storage.scenario.evaluations import EvaluationRecipeCall
 from reef.train.training_requests import request_of
 
 logger = logging.getLogger(__name__)
@@ -127,7 +128,11 @@ class RecipeCallRunner:
         decision = call.decision
         try:
             if isinstance(decision, StartEvaluation):
-                stored = self.evaluations.start(call.scenario, {**decision.request, "start_id": call.key})
+                stored = self.evaluations.start(
+                    call.scenario,
+                    {**decision.request, "start_id": call.key},
+                    recipe_call=EvaluationRecipeCall(call.trainer, decision.call_id),
+                )
                 self.open_evaluations[(call.scenario, stored.evaluation_id)] = call
             elif isinstance(decision, RequestTraining):
                 item = self.dispatcher.accept_request(call.scenario, decision.request, request_id=call.key)

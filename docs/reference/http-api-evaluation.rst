@@ -68,7 +68,7 @@ Starts an evaluation.
        restart.
 
 **Response:** 202 with ``{evaluation_id, state, request, created_at, finished_at, policy_evaluation, mean_score,
-benchmark_scores, error}``; a repeated ``start_id`` returns it in its current state.
+benchmark_scores, error, recipe_call}``; a repeated ``start_id`` returns it in its current state.
 
 **Errors:**
 
@@ -167,6 +167,12 @@ Reads one evaluation.
 
    ``error`` : string or null
        Why it failed.
+
+   ``recipe_call`` : object or null
+       ``{trainer, call_id}`` when a recipe started the evaluation (``StartEvaluation``): ``trainer`` is the key of
+       the trainer whose recipe asked for it (empty for the only trainer of a scenario), and ``call_id`` is the
+       decision's ``call_id``. Null for an evaluation that a client or the automatic evaluation started. A client
+       cannot set it.
 
    ``progress`` : object or null
        ``total``, ``ended`` (without cancelled), ``scored``, ``failed``, ``cancelled``, ``running``,

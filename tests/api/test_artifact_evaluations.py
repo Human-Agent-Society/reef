@@ -275,6 +275,13 @@ def test_evaluation_start_id_replays_one_evaluation_and_rejects_a_different_requ
             )
             assert [response.status for response in responses] == [202, 202]
             first, second = [await response.json() for response in responses]
+            assert first["recipe_call"] is None
+            claimed = await client.post(
+                route,
+                headers=AUTH,
+                json={**body, "start_id": "request-0", "recipe_call": {"trainer": "", "call_id": "x"}},
+            )
+            assert claimed.status == 400
             evaluation_id = first["evaluation_id"]
             assert second["evaluation_id"] == evaluation_id
             conflict = await client.post(route, headers=AUTH, json={**body, "rollouts_per_task": 1})
@@ -4198,6 +4205,10 @@ def test_an_evaluation_that_a_recipe_asks_for_starts_once_and_gives_its_end_back
             assert await ended() == first
             listed = await (await client.get("/reef/scenarios/s/evaluations", headers=AUTH)).json()
             assert [row["evaluation_id"] for row in listed["evaluations"]] == [first.result["evaluation_id"]]
+            # Each read says which call of which trainer's recipe started it.
+            summaries = await (await client.get("/reef/scenarios/s/evaluations?summary=true", headers=AUTH)).json()
+            assert [row["recipe_call"] for row in summaries["evaluations"]] == [{"trainer": "", "call_id": "round-1"}]
+            assert stored["recipe_call"] == {"trainer": "", "call_id": "round-1"}
 
             # Control gives a request that it refuses back as the call's error, to the trainer that asked.
             calls.submit(RecipeCall("s", "weights", StartEvaluation("round-2", {"harness": {"name": "terminus-2"}})))

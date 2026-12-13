@@ -75,6 +75,30 @@ def check_evaluation_start_id(start_id: object) -> str:
 
 
 @dataclass(frozen=True)
+class EvaluationRecipeCall:
+    """The call of a recipe that started an evaluation.
+
+    Values: ``trainer`` is the key of the trainer whose recipe asked for the evaluation: a component name, or ``""``
+    for the only trainer of a scenario. ``call_id`` is the non-empty ``call_id`` of the recipe's ``StartEvaluation``.
+
+    Purpose: control gives it to the store when it starts an evaluation for a recipe, and the evaluation routes give it
+    as ``recipe_call``, so a reader tells a recipe's evaluation from a client's.
+    """
+
+    trainer: str
+    call_id: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.trainer, str):
+            raise TypeError("a recipe call's trainer is a string")
+        if not isinstance(self.call_id, str) or not self.call_id:
+            raise ValueError("a recipe call's call_id is a non-empty string")
+
+    def to_json(self) -> dict[str, str]:
+        return {"trainer": self.trainer, "call_id": self.call_id}
+
+
+@dataclass(frozen=True)
 class StoredEvaluation:
     """One artifact evaluation in an evaluation store.
 
@@ -84,7 +108,9 @@ class StoredEvaluation:
     and ``finished_at`` is None exactly when ``state`` is ``queued`` or
     ``running``, else a finite time not before ``created_at``. ``result`` is set exactly when
     ``state`` is ``finished``, and ``error``, a non-empty string, exactly when
-    ``state`` is ``failed``.
+    ``state`` is ``failed``. ``recipe_call`` is the call of the recipe that
+    started the evaluation, or None for an evaluation that a client or the
+    scenario's automatic evaluation started.
 
     Purpose: an ``EvaluationStore`` makes it; the evaluation service reads it
     and answers the evaluation routes with ``to_json``.
@@ -98,6 +124,7 @@ class StoredEvaluation:
     finished_at: float | None = None
     result: PolicyEvaluation | None = None
     error: str | None = None
+    recipe_call: EvaluationRecipeCall | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.evaluation_id, str) or not self.evaluation_id:
@@ -124,6 +151,8 @@ class StoredEvaluation:
             raise ValueError("a stored evaluation has an error exactly when it failed")
         if self.error is not None and (not isinstance(self.error, str) or not self.error):
             raise ValueError("a stored evaluation's error is a non-empty string")
+        if self.recipe_call is not None and not isinstance(self.recipe_call, EvaluationRecipeCall):
+            raise TypeError("a stored evaluation's recipe_call is an EvaluationRecipeCall")
 
     @property
     def mean_score(self) -> float | None:
@@ -157,6 +186,7 @@ class StoredEvaluation:
                 [] if self.result is None or collection is None else collection.benchmark_scores(self.result.scores)
             ),
             "error": self.error,
+            "recipe_call": None if self.recipe_call is None else self.recipe_call.to_json(),
         }
 
 
@@ -187,8 +217,10 @@ class EvaluationStore(ABC):
         request: ArtifactEvaluationRequest,
         created_at: float,
         state: Literal["queued", "running"] = "running",
+        recipe_call: EvaluationRecipeCall | None = None,
     ) -> StoredEvaluation:
-        """Save a new evaluation in ``state`` and return it. Raise ValueError for a duplicate evaluation ID."""
+        """Save a new evaluation in ``state``, started by ``recipe_call`` or by a client (None), and return it.
+        Raise ValueError for a duplicate evaluation ID."""
 
     @abstractmethod
     def begin(self, evaluation_id: str) -> StoredEvaluation:
@@ -271,9 +303,10 @@ class KeyedEvaluationStore(EvaluationStore):
         request: ArtifactEvaluationRequest,
         created_at: float,
         state: Literal["queued", "running"] = "running",
+        recipe_call: EvaluationRecipeCall | None = None,
         start: EvaluationStart | None = None,
     ) -> StoredEvaluation:
-        """Save a new evaluation in ``state`` and return it.
+        """Save a new evaluation in ``state``, started by ``recipe_call`` or by a client (None), and return it.
 
         With ``start``, reserve its ID and save the first work item in the same transaction.
         Raise ``ValueError`` when the store holds ``evaluation_id``.
