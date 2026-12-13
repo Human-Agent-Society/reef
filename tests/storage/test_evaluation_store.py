@@ -6,6 +6,7 @@ from dataclasses import replace
 import pytest
 from sqlalchemy.schema import DropTable
 
+from reef.control.operations.evaluation_results import evaluation_stop_reason
 from reef.core.errors import ScenarioDeletedError
 from reef.core.evaluation import (
     ArtifactEvaluationRequest,
@@ -339,6 +340,17 @@ def test_a_stop_reason_survives_a_restart_and_an_older_database_gets_its_table(o
                 .values(state="failed", finished_at=40.0, error="the candidate did not load")
             )
         assert evaluations.read("new").stop_reason is None
+        # The older Reef can also end it again at the time of the first end, for another cause. The row still does
+        # not apply: its error is not the error of this end, so a retry reads the reason from this error.
+        with evaluations.database._transaction(write=True) as connection:
+            connection.execute(
+                table.update()
+                .where(evaluations.table.condition(), table.c.evaluation_id == "new")
+                .values(finished_at=22.0, error="too many rollouts failed: 7 of 10 ended (70%), over the limit of 50%")
+            )
+        failure_stop = evaluations.read("new")
+        assert (failure_stop.finished_at, failure_stop.stop_reason) == (22.0, None)
+        assert evaluation_stop_reason(failure_stop) == "failure_stop"
         # This Reef then ends it with a reason, and the old row does not get in the way.
         evaluations.reopen("new")
         assert evaluations.fail("new", error="lost", finished_at=50.0, stop_reason="rollouts_lost").stop_reason == (

@@ -110,9 +110,11 @@ def evaluation_recipe_call_table(metadata: MetaData) -> Table:
 
 def evaluation_stop_reason_table(metadata: MetaData) -> Table:
     """Why Reef stopped a failed evaluation (``EVALUATION_STOP_REASONS``), kept outside its list row. An evaluation
-    with no such reason has no row. ``finished_at`` is the end that the reason belongs to: a row counts only while
-    the evaluation has that end, so a row that an older Reef left behind when it reopened the evaluation is ignored.
-    A new table needs no new schema version: each open creates it."""
+    with no such reason has no row. ``finished_at`` and ``error`` identify the end that the reason belongs to: a row
+    counts only while the evaluation has both. An older Reef that reopens and ends the evaluation again leaves the
+    row. If that end has another error, the row does not count, even at the same time. If it has the same error,
+    the error gives the same reason as the row (``evaluation_stop_reason``). So a row that an older Reef left never
+    changes what a retry or a resume does. A new table needs no new schema version: each open creates it."""
     return Table(
         "artifact_evaluation_stop_reason",
         metadata,
@@ -120,6 +122,7 @@ def evaluation_stop_reason_table(metadata: MetaData) -> Table:
             "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
         ),
         Column("finished_at", Float(53), nullable=False),
+        Column("error", Text, nullable=False),
         Column("stop_reason", String(32), nullable=False),
     )
 
@@ -163,9 +166,9 @@ class SQLEvaluationStore(KeyedEvaluationStore):
     ``evaluation_digest_table``, ``evaluation_progress_table``, ``evaluation_recipe_call_table`` and
     ``evaluation_stop_reason_table`` define on the same metadata. Each has at most one row for an evaluation, keyed
     by the evaluation's ``sequence``. A row of ``stop_reasons`` belongs to one end of the evaluation: the store
-    writes it with the ``finished_at`` of a failure, deletes it at each change of state, and reads it only while the
-    evaluation has that ``finished_at``. So an evaluation that is not failed, or that failed at another time, has no
-    stop reason.
+    writes it with the ``finished_at`` and the ``error`` of a failure, deletes it at each change of state, and reads
+    it only while the evaluation has that ``finished_at`` and that ``error``. So an evaluation that is not failed,
+    or that failed at another time or with another error, has no stop reason.
 
     Purpose: ``SQLiteScenarioDatabase`` and the PostgreSQL scenario database make one with their own tables
     (``evaluation_store``); the evaluation service uses it as a ``KeyedEvaluationStore``.
@@ -202,7 +205,12 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             )
             .outerjoin(calls, calls.c.sequence == table.c.sequence)
             .outerjoin(
-                reasons, and_(reasons.c.sequence == table.c.sequence, reasons.c.finished_at == table.c.finished_at)
+                reasons,
+                and_(
+                    reasons.c.sequence == table.c.sequence,
+                    reasons.c.finished_at == table.c.finished_at,
+                    reasons.c.error == table.c.error,
+                ),
             )
         )
         if include_task_digests:
@@ -419,7 +427,9 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             connection.execute(reasons.delete().where(reasons.c.sequence == row["sequence"]))
             if stop_reason is not None:
                 connection.execute(
-                    reasons.insert().values(sequence=row["sequence"], finished_at=finished_at, stop_reason=stop_reason)
+                    reasons.insert().values(
+                        sequence=row["sequence"], finished_at=finished_at, error=error, stop_reason=stop_reason
+                    )
                 )
         return stored
 
