@@ -18,6 +18,7 @@ from reef.core.evaluation import (
     RolloutScores,
 )
 from reef.storage.scenario.evaluations import (
+    EvaluationRecipeCall,
     EvaluationStart,
     EvaluationStartConflictError,
     EvaluationStateConflictError,
@@ -161,9 +162,33 @@ def test_the_evaluation_list_can_omit_digests_without_changing_the_stored_reques
                 return super().newest(limit=limit)
 
         legacy = LegacyStore(
-            evaluations.database, evaluations.table, evaluations.starts, evaluations.digests, evaluations.progress
+            evaluations.database,
+            evaluations.table,
+            evaluations.starts,
+            evaluations.digests,
+            evaluations.progress,
+            evaluations.recipe_calls,
         )
         assert legacy.newest_for_list(limit=1) == (created,)
+
+
+def test_an_evaluation_keeps_the_recipe_call_that_started_it_through_each_read_and_state(storage):
+    call = EvaluationRecipeCall("weights", "step-0-0")
+    with closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        started = evaluations.create(
+            evaluation_id="e1", owner="service-a", request=REQUEST, created_at=10.0, recipe_call=call
+        )
+        client = evaluations.create(evaluation_id="e2", owner="service-a", request=REQUEST, created_at=11.0)
+        assert (started.recipe_call, client.recipe_call) == (call, None)
+        assert started.to_json()["recipe_call"] == {"trainer": "weights", "call_id": "step-0-0"}
+        finished = evaluations.finish("e1", result=RESULT, finished_at=12.0)
+        assert finished.recipe_call == call
+        assert evaluations.read("e1") == finished
+        assert [stored.recipe_call for stored in evaluations.newest_for_list(limit=2)] == [None, call]
+        assert [stored.recipe_call for stored in evaluations.read_for_list(["e1", "e2"])] == [call, None]
+    with pytest.raises(ValueError, match="call_id is a non-empty string"):
+        EvaluationRecipeCall("", "")
 
 
 def test_a_request_and_settings_stored_before_the_sandbox_rename_still_read():

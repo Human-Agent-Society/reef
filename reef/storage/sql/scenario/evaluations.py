@@ -33,6 +33,7 @@ from sqlalchemy.engine import RowMapping
 from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation
 from reef.core.values import JsonValue
 from reef.storage.scenario.evaluations import (
+    EvaluationRecipeCall,
     EvaluationStart,
     EvaluationStartConflictError,
     EvaluationStateConflictError,
@@ -92,6 +93,20 @@ def evaluation_digest_table(metadata: MetaData) -> Table:
     )
 
 
+def evaluation_recipe_call_table(metadata: MetaData) -> Table:
+    """The recipe call that started an evaluation, kept outside its list row. An evaluation that a client or the
+    automatic evaluation started has no row. A new table needs no new schema version: each open creates it."""
+    return Table(
+        "artifact_evaluation_recipe_call",
+        metadata,
+        Column(
+            "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
+        ),
+        Column("trainer", Text, nullable=False),
+        Column("call_id", Text, nullable=False),
+    )
+
+
 def evaluation_progress_table(metadata: MetaData) -> Table:
     """The progress of an ended evaluation, kept outside its list row: ``progress_json`` is the progress that the
     rollouts gave when the evaluation ended at ``finished_at``, or JSON null for an evaluation without rollouts."""
@@ -127,22 +142,33 @@ class SQLEvaluationStore(KeyedEvaluationStore):
     """The artifact evaluations of one scenario in its record database."""
 
     def __init__(
-        self, database: SQLScenarioDatabase, table: ScopedTable, starts: ScopedTable, digests: Table, progress: Table
+        self,
+        database: SQLScenarioDatabase,
+        table: ScopedTable,
+        starts: ScopedTable,
+        digests: Table,
+        progress: Table,
+        recipe_calls: Table,
     ) -> None:
         self.database = database
         self.table = table
         self.starts = starts
         self.digests = digests
         self.progress = progress
+        self.recipe_calls = recipe_calls
 
     def selection(self, *, include_task_digests: bool = True) -> Select[Any]:
-        """Select evaluations and, when requested, the digests keyed by their unique sequence."""
-        table = self.table.table
+        """Select evaluations with their recipe calls and, when requested, the digests, keyed by their unique
+        sequence."""
+        table, calls = self.table.table, self.recipe_calls
+        selected = select(
+            table, calls.c.trainer.label("recipe_trainer"), calls.c.call_id.label("recipe_call_id")
+        ).outerjoin(calls, calls.c.sequence == table.c.sequence)
         if include_task_digests:
-            return select(table, self.digests.c.task_digests_json).outerjoin(
+            return selected.add_columns(self.digests.c.task_digests_json).outerjoin(
                 self.digests, self.digests.c.sequence == table.c.sequence
             )
-        return select(table)
+        return selected
 
     def create(
         self,
@@ -152,11 +178,12 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         request: ArtifactEvaluationRequest,
         created_at: float,
         state: Literal["queued", "running"] = "running",
+        recipe_call: EvaluationRecipeCall | None = None,
         start: EvaluationStart | None = None,
     ) -> StoredEvaluation:
         if state not in ("queued", "running"):
             raise ValueError(f"an evaluation is created queued or running, not {state!r}")
-        stored = StoredEvaluation(evaluation_id, owner, request, state, created_at)
+        stored = StoredEvaluation(evaluation_id, owner, request, state, created_at, recipe_call=recipe_call)
         table = self.table.table
         with self.database._transaction(write=True) as connection:
             held = connection.execute(
@@ -193,6 +220,12 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             if request.task_digests is not None:
                 connection.execute(
                     self.digests.insert().values(sequence=sequence, task_digests_json=json.dumps(request.task_digests))
+                )
+            if recipe_call is not None:
+                connection.execute(
+                    self.recipe_calls.insert().values(
+                        sequence=sequence, trainer=recipe_call.trainer, call_id=recipe_call.call_id
+                    )
                 )
         return stored
 
@@ -455,6 +488,11 @@ def stored_evaluation(row: RowMapping | Mapping[str, Any]) -> StoredEvaluation:
         finished_at=None if row["finished_at"] is None else float(row["finished_at"]),
         result=None if result_json is None else PolicyEvaluation.from_json(json.loads(str(result_json))),
         error=None if row["error"] is None else str(row["error"]),
+        recipe_call=(
+            None
+            if row["recipe_call_id"] is None
+            else EvaluationRecipeCall(str(row["recipe_trainer"]), str(row["recipe_call_id"]))
+        ),
     )
 
 
@@ -462,6 +500,7 @@ __all__ = [
     "SQLEvaluationStore",
     "evaluation_digest_table",
     "evaluation_progress_table",
+    "evaluation_recipe_call_table",
     "evaluation_start_table",
     "evaluation_table",
     "stored_evaluation",

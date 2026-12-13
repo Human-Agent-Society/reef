@@ -78,6 +78,7 @@ from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, JsonValue, N
 from reef.storage.data.task_collections import CollectionNotFoundError
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import (
+    EvaluationRecipeCall,
     EvaluationStart,
     EvaluationStartConflictError,
     EvaluationStateConflictError,
@@ -275,15 +276,18 @@ class ArtifactEvaluations:
         with self.dispatcher.locked_scenario(scenario) as current:
             return isinstance(current.store.evaluations, KeyedEvaluationStore)
 
-    def start(self, scenario: str, body: object) -> StoredEvaluation:
-        """Check a client's request ``body`` against ``scenario``, store it, and queue its rollouts.
+    def start(
+        self, scenario: str, body: object, *, recipe_call: EvaluationRecipeCall | None = None
+    ) -> StoredEvaluation:
+        """Check the request ``body`` against ``scenario``, store it, and queue its rollouts. ``recipe_call`` is the
+        call of the recipe that asks for the evaluation, or None for a client's request.
 
         Raise ``ValueError`` or ``ReefError`` for a request that the scenario cannot run, ``ScenarioNotFoundError``
         for an unknown scenario, and ``ArtifactNotFoundError`` for an unknown artifact.
         """
         if not isinstance(body, Mapping) or "start_id" not in body:
             artifact_id, settings = request_settings(body)
-            return self.accept(scenario, artifact_id, settings, state="running")
+            return self.accept(scenario, artifact_id, settings, state="running", recipe_call=recipe_call)
 
         start_id = check_evaluation_start_id(body["start_id"])
         payload = {key: value for key, value in body.items() if key != "start_id"}
@@ -298,7 +302,12 @@ class ArtifactEvaluations:
                 artifact_id, settings = request_settings(payload)
                 try:
                     stored = self.accept(
-                        scenario, artifact_id, settings, state="running", start=(start_id, fingerprint)
+                        scenario,
+                        artifact_id,
+                        settings,
+                        state="running",
+                        recipe_call=recipe_call,
+                        start=(start_id, fingerprint),
                     )
                 except EvaluationStartConflictError:
                     previous = evaluations.read_started(start_id, fingerprint)
@@ -807,9 +816,11 @@ class ArtifactEvaluations:
         settings: ArtifactEvaluationSettings,
         *,
         state: Literal["queued", "running"],
+        recipe_call: EvaluationRecipeCall | None = None,
         start: tuple[str, str] | None = None,
     ) -> StoredEvaluation:
-        """Check and store the evaluation of ``artifact_id`` with ``settings``, and add its rollouts to the queue.
+        """Check and store the evaluation of ``artifact_id`` with ``settings``, started by ``recipe_call`` or not
+        (None), and add its rollouts to the queue.
 
         A client's evaluation is stored ``running``; an automatic one ``queued``, until a worker takes one of its
         rollouts. On e2b, the template worker gets the owner that the scenario's record stores.
@@ -905,6 +916,7 @@ class ArtifactEvaluations:
                     request=request,
                     created_at=time.time(),
                     state=state,
+                    recipe_call=recipe_call,
                     start=EvaluationStart(*start, json.dumps(asdict(first_work), ensure_ascii=True)),
                 )
                 self.queue.append(first_work)
@@ -936,6 +948,7 @@ class ArtifactEvaluations:
                     request=request,
                     created_at=time.time(),
                     state=state,
+                    recipe_call=recipe_call,
                 )
         except BaseException as exc:
             error = f"the evaluation was not stored: {type(exc).__name__}: {exc}"
