@@ -16,6 +16,7 @@ import sqlalchemy
 import sqlalchemy.event
 from sqlalchemy import func, select
 from tests.support.conversations import conversation
+from tests.support.job_data import FixedBatches
 from tests.support.records import item_records
 from tests.support.trajectories import policy_trajectory
 
@@ -1539,7 +1540,7 @@ def test_a_directory_published_before_an_error_remains_eligible_for_cleanup(stor
     monkeypatch.setattr(time, "time", lambda: 20.0)
     with pytest.raises(OSError, match="publication acknowledgement"):
         if by_rows:
-            store.write_job_directory_rows("empty", ())
+            store.write_job_directory_batches("empty", FixedBatches(()))
         else:
             store.write_job_directory(JobData("empty"))
     assert store.job_directory(written[0]).is_dir()

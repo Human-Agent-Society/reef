@@ -22,8 +22,9 @@ component that runs the job elsewhere mounts or copies the URI there and takes t
 access to the store, by the ``files`` of each line. It reads neither path, so Reef makes no local copy for it.
 
 ``key`` is ``job_data_key`` of the samples, so two jobs of the same samples share one directory. A directory does
-not change after it is written. The data store keeps the directories (``DataStore.write_job_directory``), and deletes a
-directory that no job used for the time to live.
+not change after it is written. Control writes the directory of a job of many samples in batches: several threads
+read batches at once, and write their lines in job order (``write_job_data_batches``). The data store keeps the
+directories (``DataStore.write_job_directory``), and deletes a directory that no job used for the time to live.
 """
 
 from __future__ import annotations
@@ -35,9 +36,11 @@ import shutil
 import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, get_args
+from threading import Condition
+from typing import IO, Any, Literal, get_args
 
 from reef.core.job_data import JobData, Sample, TaskFiles, TaskSample, sample_to_dict
 
@@ -142,13 +145,111 @@ def write_job_data_rows(rows: Iterable[Sample], directory: Path) -> WrittenJobDa
                 lines.write(json.dumps(entry, allow_nan=False, separators=(",", ":")) + "\n")
                 sample_count += 1
         written = WrittenJobData(digest.hexdigest(), sample_count, kind)
-        header = {
-            "format": JOB_DATA_FORMAT,
-            "key": written.key,
-            "sample_count": written.sample_count,
-            "kind": written.kind,
-        }
-        (staged / JOB_FILE).write_text(json.dumps(header), encoding="utf-8")
+        (staged / JOB_FILE).write_bytes(job_file(written))
+        os.replace(staged, directory)
+        return written
+    except BaseException:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+
+
+def job_file(written: WrittenJobData) -> bytes:
+    """The bytes of ``job.json`` of the directory that ``written`` describes."""
+    header = {
+        "format": JOB_DATA_FORMAT,
+        "key": written.key,
+        "sample_count": written.sample_count,
+        "kind": written.kind,
+    }
+    return json.dumps(header).encode("utf-8")
+
+
+class SampleBatches(ABC):
+    """The samples of one job, in job order, in batches that threads can read at once.
+
+    Values: ``batch_count`` is a non-negative int. ``read_batch(index)``, for ``0 <= index < batch_count``, returns
+    the samples of the batch ``index``. The job's samples are those of batch 0, then those of batch 1, and so on.
+    Reads of different batches can run at once, each in its own thread.
+
+    Purpose: the training pipeline makes it from the plan of a job (``reef.control.trainers.pipeline``), and
+    ``write_job_data_batches`` reads each batch once.
+    """
+
+    @property
+    @abstractmethod
+    def batch_count(self) -> int: ...
+
+    @abstractmethod
+    def read_batch(self, index: int) -> Sequence[Sample]: ...
+
+
+def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int) -> WrittenJobData:
+    """Write the samples of ``batches``, in job order, as a job data directory at ``directory``, which must not exist.
+
+    ``workers`` threads read and encode batches at once. A thread writes the lines of its batch to ``samples.jsonl``
+    and adds them to the key after the thread of the batch before; it holds its batch until then, so at most
+    ``workers`` batches are in memory. A line is the JSON of ``sample_line`` with sorted keys, so that a line without
+    its newline is its ``key_encoding``, and the key is the ``job_data_key`` of the samples, whatever the batches and
+    ``workers``.
+
+    The function writes a sibling temporary directory and renames it, so a reader never sees part of a directory.
+    ``ValueError`` for a ``workers`` that is not a positive int, for rows of both kinds of samples, and for a task
+    whose directory the task file store does not keep. The first error stops each batch that has not started its
+    read, and the function raises the error of the first batch that failed, after every thread ended, and writes no
+    directory.
+    """
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise ValueError(f"job data is written by a positive number of workers, got {workers!r}")
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    staged = Path(tempfile.mkdtemp(prefix=f".{directory.name}.", dir=directory.parent))
+    digest = hashlib.sha256()
+    turn = Condition()
+    next_index = 0
+    sample_count = 0
+    kind: JobDataKind | None = None
+    failed = False
+
+    def write(index: int, lines_file: IO[bytes]) -> None:
+        nonlocal next_index, sample_count, kind, failed
+        try:
+            if failed:
+                return
+            lines: list[bytes] = []
+            kinds: set[JobDataKind] = set()
+            for sample in batches.read_batch(index):
+                kinds.add("task" if isinstance(sample, TaskSample) else "trajectory")
+                entry = sample_line(sample)
+                lines.append(json.dumps(entry, sort_keys=True, allow_nan=False, separators=(",", ":")).encode())
+            with turn:
+                turn.wait_for(lambda: failed or next_index == index)
+                if failed:
+                    return
+                if kind is not None:
+                    kinds.add(kind)
+                if len(kinds) > 1:
+                    raise ValueError(f"job data at {directory} holds both trajectories and tasks")
+                for line in lines:
+                    digest.update(line)
+                    lines_file.write(line + b"\n")
+                sample_count += len(lines)
+                kind = next(iter(kinds), kind)
+                next_index += 1
+                turn.notify_all()
+        except BaseException:
+            with turn:
+                failed = True
+                turn.notify_all()
+            raise
+
+    try:
+        with (staged / SAMPLES_FILE).open("wb") as lines_file:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="job-data") as writers:
+                # The pool starts the batches in order, so the batch whose turn it is has always started.
+                writes = [writers.submit(write, index, lines_file) for index in range(batches.batch_count)]
+            for written_batch in writes:
+                written_batch.result()
+        written = WrittenJobData(digest.hexdigest(), sample_count, kind)
+        (staged / JOB_FILE).write_bytes(job_file(written))
         os.replace(staged, directory)
         return written
     except BaseException:
@@ -335,13 +436,16 @@ __all__ = [
     "JobDataReader",
     "JobDataRef",
     "LocalJobData",
+    "SampleBatches",
     "WrittenJobData",
     "job_data_key",
     "job_data_kind",
+    "job_file",
     "job_task_files",
     "key_encoding",
     "read_job_data",
     "sample_line",
     "write_job_data",
+    "write_job_data_batches",
     "write_job_data_rows",
 ]

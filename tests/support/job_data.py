@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
+from threading import Event
 
-from reef.core.job_data import JobData, TaskFiles, TaskSample
-from reef.storage.data.job_data import JobDataRef
+from reef.core.job_data import JobData, Sample, TaskFiles, TaskSample
+from reef.storage.data.job_data import JobDataRef, SampleBatches
 from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
 
@@ -30,3 +32,30 @@ def job_data_ref(data: JobData) -> JobDataRef:
     store = MemoryDataStore(task_files)
     STORES.append(store)
     return store.write_job_directory(replace(data, samples=samples))
+
+
+class FixedBatches(SampleBatches):
+    """Fixed batches of samples. Batch ``waits[i]`` gives its samples only after the read of batch ``i`` started, so
+    a test can make the batches finish their reads out of order; a batch ``fails`` raises ``OSError``."""
+
+    def __init__(
+        self, batches: Sequence[Sequence[Sample]], *, waits: dict[int, int] | None = None, fails: int | None = None
+    ) -> None:
+        self.batches = tuple(tuple(batch) for batch in batches)
+        self.waits = dict(waits or {})
+        self.fails = fails
+        self.started = [Event() for _ in self.batches]
+        self.read_order: list[int] = []
+
+    @property
+    def batch_count(self) -> int:
+        return len(self.batches)
+
+    def read_batch(self, index: int) -> tuple[Sample, ...]:
+        self.started[index].set()
+        if index in self.waits and not self.started[self.waits[index]].wait(10):
+            raise TimeoutError(f"batch {self.waits[index]} did not start while batch {index} waited")
+        if index == self.fails:
+            raise OSError(f"batch {index} cannot be read")
+        self.read_order.append(index)
+        return self.batches[index]

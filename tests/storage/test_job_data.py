@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 
 import pytest
+from tests.support.job_data import FixedBatches
 from tests.support.trajectories import policy_trajectory
 
 from reef.core.job_data import JobData, TaskFiles, TaskSample
@@ -16,6 +17,7 @@ from reef.storage.data.job_data import (
     job_task_files,
     read_job_data,
     write_job_data,
+    write_job_data_batches,
 )
 from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore, TaskStoreError
@@ -151,3 +153,46 @@ def test_a_job_data_reference_copies_nothing_until_a_component_reads_it(tmp_path
     assert local.read() == opened.read() and local == opened
     with pytest.raises(ValueError, match="malformed job data reference"):
         JobDataRef.from_dict({key: value for key, value in written.to_dict().items() if key != "key"}, store)
+
+
+def trajectories(count):
+    return tuple(policy_trajectory(f"t{index}", (1, 2), (1,), (-0.1,), float(index)) for index in range(count))
+
+
+def test_parallel_batches_give_the_directory_of_the_samples_whatever_order_their_reads_end_in(tmp_path):
+    samples = trajectories(5)
+    store = MemoryDataStore(LocalTaskFileStore(tmp_path / "tasks"))
+    # Batch 0 waits until batch 2 started, so the three reads overlap and batch 0 ends last.
+    batches = FixedBatches((samples[:2], samples[2:3], samples[3:]), waits={0: 2})
+    written = store.write_job_directory_batches("s:data:1", batches, workers=3)
+
+    assert batches.read_order[-1] == 0
+    assert written.key == job_data_key(JobData("any", samples)), "the key of the samples in one piece"
+    assert written.read() == JobData("s:data:1", samples)
+    assert (written.sample_count, written.kind) == (5, "trajectory")
+    assert json.loads((written.path / JOB_FILE).read_text())["key"] == written.key
+
+    # Other batches of the same samples give the same directory.
+    again = store.write_job_directory_batches("s:data:2", FixedBatches((samples,)), workers=1)
+    assert (again.uri, again.key) == (written.uri, written.key)
+
+
+def test_a_batch_that_fails_writes_no_directory(tmp_path):
+    samples = trajectories(3)
+    batches = FixedBatches([samples[index : index + 1] for index in range(3)], fails=1)
+    with pytest.raises(OSError, match="batch 1 cannot be read"):
+        write_job_data_batches(batches, tmp_path / "job-data", workers=2)
+    assert list(tmp_path.iterdir()) == [], "no directory and no staged copy"
+
+    store = MemoryDataStore(LocalTaskFileStore(tmp_path / "tasks"))
+    with pytest.raises(OSError, match="batch 1 cannot be read"):
+        store.write_job_directory_batches("s:data:1", batches, workers=2)
+    assert not (store.job_directories.directory / "directories").exists(), "the segment store holds no directory"
+
+
+def test_batches_of_trajectories_and_tasks_are_refused(tmp_path):
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    task = stored_task(task_files, "one", task_dir(tmp_path / "a", "add"))
+    store = MemoryDataStore(task_files)
+    with pytest.raises(ValueError, match="both trajectories and tasks"):
+        store.write_job_directory_batches("s:data:1", FixedBatches((trajectories(1), (task,))), workers=2)
