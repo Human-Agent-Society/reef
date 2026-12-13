@@ -246,6 +246,7 @@ def register_data_routes(
             kind=request.match_info["kind"],
             scenario=request.query.get("scenario") or None,
             before=before or None,
+            before_name=request.query.get("before_name") or None,
             limit=query_int(request, "limit", MAX_QUERY_LIMIT),
         )
         return web.json_response(listing)

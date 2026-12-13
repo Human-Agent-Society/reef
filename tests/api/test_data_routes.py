@@ -13,18 +13,27 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
 from tests.support.task_service_stubs import task_for
-from tests.support.trajectory_uploads import TOKEN, UploadComponent, UploadRecipe, dispatcher_for, upload_trajectories
+from tests.support.trajectory_uploads import (
+    TOKEN,
+    UploadComponent,
+    UploadRecipe,
+    atif,
+    dispatcher_for,
+    upload_trajectories,
+)
 
 from reef.api.app import create_app
 from reef.api.assembly.server import data_credentials
 from reef.artifact import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
+from reef.control.operations.data import DataAccess, set_listing
 from reef.control.recipe import Recipe
 from reef.core import AgentRecord, RequestType
 from reef.core.tasks import write_harbor_task
 from reef.samples.service.records import ServiceRecordReader, TrainerRecords
-from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreReads
+from reef.storage.data.store import MAX_QUERY_LIMIT, MemoryDataStore, NewItem
+from reef.storage.data.tasks import GenerationState, LocalTaskFileStore, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.data_service import (
     DataServiceCredentials,
     DataServiceReads,
@@ -160,6 +169,37 @@ def test_a_deleted_item_is_listed_restored_to_its_scenario_and_purged(tmp_path: 
         assert (await (await client.get(deleted, headers=AUTH)).json())["items"] == []
 
     served(dispatcher, check)
+
+
+class SetsWithoutBeforeName(MemoryDataStore):
+    """A data store that overrides ``sets`` with its signature from before ``before_name``."""
+
+    def sets(self, owner, kind, *, scenario=None, before=None, limit=MAX_QUERY_LIMIT):
+        return super().sets(owner, kind, scenario=scenario, before=before, limit=limit)
+
+
+def test_a_store_that_overrides_sets_without_before_name_lists_the_sets_without_it(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    try:
+        store = SetsWithoutBeforeName(LocalTaskFileStore(tmp_path / "other-task-files"))
+        store.create(
+            "acme",
+            [NewItem(name, atif(name), {"kind": "trajectory", "trajectory_sets": [name]}) for name in ("old", "new")],
+        )
+        data = replace(DataAccess.of(dispatcher), store=store)
+        query = {"kind": "trajectory_set", "scenario": None, "limit": 1}
+        first = set_listing(data, "acme", before=None, before_name=None, **query)
+        assert [found["name"] for found in first["sets"]] == ["new"]
+        second = set_listing(data, "acme", before=first["next"], before_name=None, **query)
+        assert [found["name"] for found in second["sets"]] == ["old"]
+        # Only a request with the name cursor needs a store that takes ``before_name``.
+        with pytest.raises(TypeError, match="before_name"):
+            set_listing(data, "acme", before=first["next"], before_name=first["next_name"], **query)
+        # A bad cursor is refused before the store is called, as for a store of Reef.
+        with pytest.raises(ValueError, match="before_name"):
+            set_listing(data, "acme", before=None, before_name="new", **query)
+    finally:
+        dispatcher.close()
 
 
 def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path) -> None:
@@ -316,6 +356,20 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
         listed = await (await client.get(f"{base}/sets/trajectory_set", headers=AUTH)).json()
         assert [(found["name"], found["item_count"]) for found in listed["sets"]] == [("day-2", 1), ("day-1", 2)]
         assert listed["next"] is None
+        assert listed["next_name"] is None
+        # t2 is the first item of day-2 and of day-3. A page of one set splits the two, and the next page has day-3.
+        tied = {"ids": ["t2"], "patch": {"trajectory_sets": ["day-1", "day-2", "day-3"]}}
+        assert (await client.post(f"{base}/metadata", headers=AUTH, json=tied)).status == 200
+        names, page_query = [], ""
+        while True:
+            page = await (await client.get(f"{base}/sets/trajectory_set?limit=1{page_query}", headers=AUTH)).json()
+            names += [found["name"] for found in page["sets"]]
+            if page["next"] is None:
+                break
+            page_query = f"&before={page['next']}&before_name={page['next_name']}"
+        assert names == ["day-2", "day-3", "day-1"]
+        assert (await client.get(f"{base}/sets/trajectory_set?before_name=day-2", headers=AUTH)).status == 400
+        assert (await client.post(f"{base}/metadata", headers=AUTH, json=joined)).status == 200
         members = await (await client.get(f"{base}?trajectory_set=day-1", headers=AUTH)).json()
         assert [item["id"] for item in members["items"]] == ["t1", "t2"]
         # The trajectory before t2 in the set, and the items of an ID prefix.

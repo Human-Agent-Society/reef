@@ -2158,6 +2158,29 @@ def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks
         store.sets("acme", "trajectory")
 
 
+def test_a_listing_of_sets_with_one_first_item_gives_each_set_once(store):
+    store.create("acme", [trajectory("old", trajectory_sets=["older"])])
+    # One trajectory is the first item of six sets, so the six have one first sequence. "é" follows "z" by code point.
+    tied = ["b", "a", "é", "B", "z", "c"]
+    store.create("acme", [trajectory("shared", trajectory_sets=tied)])
+    in_order = [*sorted(tied), "older"]
+    assert [group.value for group in store.sets("acme", "trajectory_set")] == in_order
+
+    for limit in (1, 2, 6, 7):
+        listed, before, before_name = [], None, None
+        while page := store.sets("acme", "trajectory_set", before=before, before_name=before_name, limit=limit):
+            listed += [group.value for group in page]
+            before, before_name = page[-1].first_sequence, page[-1].value
+        assert listed == in_order, limit
+
+    # Without the name of the last set, the next page leaves out each set with that first sequence, as before.
+    (first,) = store.sets("acme", "trajectory_set", limit=1)
+    assert [group.value for group in store.sets("acme", "trajectory_set", before=first.first_sequence)] == ["older"]
+    for bad in ({"before_name": "a"}, {"before": 1, "before_name": ""}, {"before": 1, "before_name": 1}):
+        with pytest.raises(ValueError, match="before_name"):
+            store.sets("acme", "trajectory_set", **bad)
+
+
 def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open_durable_store):
     def read(store):
         """What the store gives for the uses of coding: the records and items in item order, their counts, and the
