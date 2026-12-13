@@ -318,7 +318,33 @@ def test_a_stop_reason_survives_a_restart_and_an_older_database_gets_its_table(o
         evaluations.create(evaluation_id="new", owner="service-a", request=REQUEST, created_at=20.0)
         evaluations.fail("new", error="cancelled by request", finished_at=22.0, stop_reason="cancelled")
     with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
-        assert session.evaluations.read("new").stop_reason == "cancelled"
+        evaluations = session.evaluations
+        assert evaluations.read("new").stop_reason == "cancelled"
+        # An older Reef reopens the evaluation: it changes the evaluation's row and leaves the reason's row.
+        table = evaluations.table.table
+        with evaluations.database._transaction(write=True) as connection:
+            connection.execute(
+                table.update()
+                .where(evaluations.table.condition(), table.c.evaluation_id == "new")
+                .values(state="running", finished_at=None, error=None)
+            )
+        reopened = evaluations.read("new")
+        assert (reopened.state, reopened.stop_reason) == ("running", None)
+        assert evaluations.newest(limit=2)[0] == reopened
+        # The older Reef fails it again, at another time. The reason of the first end does not apply to this end.
+        with evaluations.database._transaction(write=True) as connection:
+            connection.execute(
+                table.update()
+                .where(evaluations.table.condition(), table.c.evaluation_id == "new")
+                .values(state="failed", finished_at=40.0, error="the candidate did not load")
+            )
+        assert evaluations.read("new").stop_reason is None
+        # This Reef then ends it with a reason, and the old row does not get in the way.
+        evaluations.reopen("new")
+        assert evaluations.fail("new", error="lost", finished_at=50.0, stop_reason="rollouts_lost").stop_reason == (
+            "rollouts_lost"
+        )
+        assert evaluations.read("new").stop_reason == "rollouts_lost"
 
 
 def test_evaluations_survive_a_restart(open_durable_storage):

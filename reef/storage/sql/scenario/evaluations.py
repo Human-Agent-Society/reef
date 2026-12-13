@@ -26,6 +26,7 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    and_,
     select,
 )
 from sqlalchemy.engine import RowMapping
@@ -109,13 +110,16 @@ def evaluation_recipe_call_table(metadata: MetaData) -> Table:
 
 def evaluation_stop_reason_table(metadata: MetaData) -> Table:
     """Why Reef stopped a failed evaluation (``EVALUATION_STOP_REASONS``), kept outside its list row. An evaluation
-    with no such reason has no row. A new table needs no new schema version: each open creates it."""
+    with no such reason has no row. ``finished_at`` is the end that the reason belongs to: a row counts only while
+    the evaluation has that end, so a row that an older Reef left behind when it reopened the evaluation is ignored.
+    A new table needs no new schema version: each open creates it."""
     return Table(
         "artifact_evaluation_stop_reason",
         metadata,
         Column(
             "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
         ),
+        Column("finished_at", Float(53), nullable=False),
         Column("stop_reason", String(32), nullable=False),
     )
 
@@ -184,7 +188,9 @@ class SQLEvaluationStore(KeyedEvaluationStore):
                 reasons.c.stop_reason,
             )
             .outerjoin(calls, calls.c.sequence == table.c.sequence)
-            .outerjoin(reasons, reasons.c.sequence == table.c.sequence)
+            .outerjoin(
+                reasons, and_(reasons.c.sequence == table.c.sequence, reasons.c.finished_at == table.c.finished_at)
+            )
         )
         if include_task_digests:
             return selected.add_columns(self.digests.c.task_digests_json).outerjoin(
@@ -399,7 +405,9 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             reasons = self.stop_reasons
             connection.execute(reasons.delete().where(reasons.c.sequence == row["sequence"]))
             if stop_reason is not None:
-                connection.execute(reasons.insert().values(sequence=row["sequence"], stop_reason=stop_reason))
+                connection.execute(
+                    reasons.insert().values(sequence=row["sequence"], finished_at=finished_at, stop_reason=stop_reason)
+                )
         return stored
 
     def read(self, evaluation_id: str) -> StoredEvaluation | None:
