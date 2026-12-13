@@ -84,7 +84,7 @@ def check_floor(candidate: RolloutScores, floor_score: float, min_scored_share: 
     passed = 0
     for _, scores in candidate.tasks:
         values = [score.value for score in scores if score.value is not None]
-        enough = len(values) >= min_scored_share * len(scores)
+        enough = len(values) / len(scores) >= min_scored_share
         if values and enough and all(value >= floor_score for value in values):
             passed += 1
     return FloorCheck(passed, len(candidate.tasks) - passed, candidate.failed_count())

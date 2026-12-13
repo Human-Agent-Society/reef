@@ -261,6 +261,10 @@ def test_the_floor_policy_scores_the_candidate_alone_and_selects_when_every_task
     assert unshared.decide(candidate, unshared.evaluate(candidate)).selected
     with pytest.raises(ValueError, match="min_scored_share must be a number from 0 to 1"):
         FloorPolicy(one_of_four, min_scored_share=1.5)
+    # A share at the limit is enough: 7 of 50 is 0.14, although 0.14 * 50 is more than 7 in floating point.
+    seven_of_fifty = PairedScores(task_scores(tuple([1.0] * 7 + [None] * 43)), [])
+    at_limit = FloorPolicy(seven_of_fifty, min_scored_share=0.14)
+    assert at_limit.decide(candidate, at_limit.evaluate(candidate)).selected
 
 
 @pytest.mark.parametrize("statistic", ["wins", "mean"])
@@ -276,6 +280,10 @@ def test_the_compare_policy_needs_its_share_of_complete_pairs(statistic: str) ->
     assert decision.reason == "Only 1 of 4 rollout pairs have two scores, below the required share of 0.5."
     with pytest.raises(ValueError, match="min_scored_share must be a number from 0 to 1"):
         ComparePolicy(evaluator, min_scored_share=-0.5)
+    # A share at the limit is enough: 7 of 50 pairs is 0.14, although 0.14 * 50 is more than 7 in floating point.
+    seven_of_fifty = PairedScores(task_scores(*[1.0] * 7, *[None] * 43), task_scores(*[0.0] * 50))
+    at_limit = ComparePolicy(seven_of_fifty, statistic=statistic, min_scored_share=0.14)
+    assert at_limit.decide(candidate, at_limit.evaluate(candidate)).selected
 
 
 def test_rejected_decision_is_not_selected() -> None:

@@ -149,9 +149,10 @@ class ComparePolicy(TaskScorePolicy):
         self.min_scored_share = float(min_scored_share)
 
     def too_few_pairs(self, complete: int, dropped: int) -> str | None:
-        """The reason that ``complete`` of ``complete + dropped`` pairs are below ``min_scored_share``, else None."""
+        """The reason that ``complete`` of ``complete + dropped`` pairs are below ``min_scored_share``, else None.
+        With no pair, there is no share to check: None."""
         pairs = complete + dropped
-        if complete >= self.min_scored_share * pairs:
+        if pairs == 0 or complete / pairs >= self.min_scored_share:
             return None
         return (
             f"Only {complete} of {pairs} rollout pairs have two scores, "
