@@ -279,7 +279,7 @@ def test_evaluation_start_id_replays_one_evaluation_and_rejects_a_different_requ
             assert second["evaluation_id"] == evaluation_id
             conflict = await client.post(route, headers=AUTH, json={**body, "rollouts_per_task": 1})
             assert conflict.status == 409
-            for invalid_id in ("", " \t"):
+            for invalid_id in ("", " \t", "recipe:0::step-0-0"):
                 invalid = await client.post(route, headers=AUTH, json={**body, "start_id": invalid_id})
                 assert invalid.status == 400
             cancelled = await client.post(f"{route}/{evaluation_id}/cancel", headers=AUTH)
@@ -4196,8 +4196,10 @@ def test_an_evaluation_that_a_recipe_asks_for_starts_once_and_gives_its_end_back
             # The same call again, as after a restart of control, reads the first evaluation and starts no other.
             calls.submit(call)
             assert await ended() == first
-            listed = await (await client.get("/reef/scenarios/s/evaluations", headers=AUTH)).json()
-            assert [row["evaluation_id"] for row in listed["evaluations"]] == [first.result["evaluation_id"]]
+            listed = await (await client.get("/reef/scenarios/s/evaluations?summary=true", headers=AUTH)).json()
+            assert [(row["evaluation_id"], row["start_id"]) for row in listed["evaluations"]] == [
+                (first.result["evaluation_id"], "recipe:0::round-1")
+            ]
 
             # Control gives a request that it refuses back as the call's error, to the trainer that asked.
             calls.submit(RecipeCall("s", "weights", StartEvaluation("round-2", {"harness": {"name": "terminus-2"}})))

@@ -65,7 +65,7 @@ Starts an evaluation.
 
    ``start_id`` : string
        An idempotency key of at most 256 characters: the same body returns the same evaluation, also after a
-       restart.
+       restart. It must not start with ``recipe:``: control gives that prefix to the evaluations that a recipe starts.
 
 **Response:** 202 with ``{evaluation_id, state, request, created_at, finished_at, policy_evaluation, mean_score,
 benchmark_scores, error}``; a repeated ``start_id`` returns it in its current state.
@@ -75,8 +75,8 @@ benchmark_scores, error}``; a repeated ``start_id`` returns it in its current st
 .. container:: errors
 
    400
-       An invalid field, an unknown or empty task selection or collection, a harness that does not fit, or a runtime
-       that cannot serve the artifact.
+       An invalid field, an unknown or empty task selection or collection, a harness that does not fit, a runtime
+       that cannot serve the artifact, or a ``start_id`` that starts with ``recipe:``.
    409
        A known ``start_id`` with another body.
    501
@@ -129,7 +129,9 @@ Lists evaluations, newest first.
 **Response:** 200 with ``{scenario, evaluations}``, each as the single read. With ``summary=true``, ``request`` has no
 ``task_names``, ``collection`` no ``benchmarks``, ``policy_evaluation`` only ``harness``, and each row adds
 ``start_id`` and ``tasks_digest``: the SHA-256 of the sorted-key compact JSON of ``[task_names, collection name,
-collection benchmarks, collection average]``. One digest means the same tasks and averaging.
+collection benchmarks, collection average]``. One digest means the same tasks and averaging. A recipe's evaluation has
+the ``start_id`` ``recipe:<n>:<trainer>:<call_id>``: ``<trainer>`` is the trainer's key of ``n`` characters (empty for
+the only trainer of a scenario), and ``<call_id>`` is the ``call_id`` of the recipe's ``StartEvaluation``.
 
 Read an evaluation
 ------------------

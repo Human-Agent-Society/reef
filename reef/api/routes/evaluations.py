@@ -9,6 +9,7 @@ from aiohttp import web
 from reef.api.payload import read_object
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.evaluation_reads import EvaluationReads
+from reef.control.trainers.recipe_calls import RECIPE_CALL_PREFIX
 from reef.core.evaluation import CALLERS, Caller
 
 
@@ -194,6 +195,11 @@ def register_evaluation_writes(app: web.Application, *, evaluations: ArtifactEva
 
     async def start(request: web.Request) -> web.Response:
         body = await read_object(request)
+        start_id = body.get("start_id")
+        if isinstance(start_id, str) and start_id.startswith(RECIPE_CALL_PREFIX):
+            raise ValueError(
+                f"start_id starts with {RECIPE_CALL_PREFIX!r} only for an evaluation that a recipe starts"
+            )
         stored = await asyncio.to_thread(evaluations.start, request.match_info["scenario"], body)
         return web.json_response(stored.to_json(), status=202)
 

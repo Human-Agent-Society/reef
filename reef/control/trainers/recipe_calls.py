@@ -20,6 +20,10 @@ from dataclasses import dataclass
 
 from reef.control.recipe.interface import CallFinished, ProcessTrajectories, RequestTraining, StartEvaluation
 
+#: The start of each ``RecipeCall.key``. An evaluation whose start ID starts with it is one that a recipe started, so
+#: the evaluation start route refuses this prefix from a client.
+RECIPE_CALL_PREFIX = "recipe:"
+
 
 @dataclass(frozen=True)
 class RecipeCall:
@@ -51,7 +55,7 @@ class RecipeCall:
     @property
     def key(self) -> str:
         # The length of the trainer's key keeps the two parts apart: a key or a call ID can hold a colon.
-        return f"recipe:{len(self.trainer)}:{self.trainer}:{self.decision.call_id}"
+        return f"{RECIPE_CALL_PREFIX}{len(self.trainer)}:{self.trainer}:{self.decision.call_id}"
 
 
 class RecipeCalls:
