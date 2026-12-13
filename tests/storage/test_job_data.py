@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from dataclasses import replace
 
 import pytest
 from tests.support.job_data import FixedBatches
 from tests.support.trajectories import policy_trajectory
 
+from reef.api.assembly.server import build_data_store
+from reef.config.settings import ServiceSettings
 from reef.core.job_data import JobData, TaskFiles, TaskSample
 from reef.storage.data.job_data import (
     JOB_FILE,
@@ -211,3 +214,21 @@ def test_the_samples_of_a_directory_come_one_line_at_a_time(tmp_path):
     assert [next(read), next(read)] == list(samples[:2])
     with pytest.raises(ValueError, match="malformed job data"):
         next(read)
+
+
+def test_the_deployment_sets_how_many_batches_the_data_store_reads_at_once(tmp_path):
+    settings = ServiceSettings(agent_record_dir=str(tmp_path / "records"), job_data_writers=2)
+    with closing(LocalTaskFileStore(tmp_path / "files")) as task_files:
+        store = build_data_store(settings, task_files)
+        try:
+            samples = trajectories(2)
+            # Batch 0 reads only after batch 1 ended its read, so the write needs two batches at once.
+            written = store.write_job_directory_batches(
+                "s:data:1", FixedBatches((samples[:1], samples[1:]), waits={0: (1,)})
+            )
+            assert written.read().samples == samples
+        finally:
+            store.close()
+    for value, message in ((0, "at least 1"), (2.0, "an integer"), (True, "an integer")):
+        with pytest.raises(ValueError, match=f"storage.job_data_writers must be {message}"):
+            ServiceSettings(job_data_writers=value)

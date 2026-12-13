@@ -65,8 +65,8 @@ MAX_QUERY_LIMIT = 1000
 #: The task directories that a data store reads from the task file store at the same time. A remote store downloads
 #: each directory, and one download at a time takes minutes for some thousand tasks.
 TASK_PATH_READERS = 8
-#: The batches of a job's samples that a data store reads at the same time (``write_job_directory_batches``). Each
-#: holds its batch in memory until it is written.
+#: The batches of a job's samples that a data store reads at the same time by default (``storage.job_data_writers``,
+#: ``write_job_directory_batches``). Each holds its batch in memory until it is written.
 JOB_DATA_WRITERS = 4
 
 
@@ -866,6 +866,7 @@ class DataStore(Plugin, JobDataReader, ABC):
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> Self:
         """Build the store a deployment names.
 
@@ -874,7 +875,7 @@ class DataStore(Plugin, JobDataReader, ABC):
         partition of each owner (``task_partition``); the caller owns it and closes it. ``segments`` is the
         ``storage.segment_backend`` store, or None when it is unset; a store can keep large content there, in the
         partition of each owner. The data store owns it and closes it with itself. ``job_directory_ttl_seconds`` is
-        ``storage.job_directory_ttl_s``.
+        ``storage.job_directory_ttl_s``, and ``job_data_writers`` is ``storage.job_data_writers``.
         """
 
     @abstractmethod
@@ -1157,6 +1158,8 @@ class DataStore(Plugin, JobDataReader, ABC):
     task_files: TaskFileStore
     #: How long the store keeps a job data directory that no job used, in seconds.
     job_directory_ttl_seconds: float
+    #: The batches that ``write_job_directory_batches`` reads at the same time, a positive int.
+    job_data_writers: int
 
     @abstractmethod
     def write_job_directory_use(self, key: str, time: float) -> None: ...
@@ -1204,11 +1207,11 @@ class DataStore(Plugin, JobDataReader, ABC):
         return JobDataRef(uri, key, data.data_id, data.sample_count, job_data_kind(data), self)
 
     def write_job_directory_batches(
-        self, data_id: str, batches: SampleBatches, workers: int = JOB_DATA_WRITERS
+        self, data_id: str, batches: SampleBatches, workers: int | None = None
     ) -> JobDataRef:
         """The reference of the job data directory of ``batches``, under the data ID ``data_id``.
 
-        ``workers`` threads read the batches at once (``write_job_data_batches``), so the call holds at most
+        ``workers`` threads, or ``job_data_writers`` when it is None, read the batches at once (``write_job_data_batches``), so the call holds at most
         ``workers`` batches. The key is known only after the last batch, so the call always writes a local
         directory, and keeps it in the segment store only when the store does not hold that key yet
         (``job_directory_use``).
@@ -1217,7 +1220,7 @@ class DataStore(Plugin, JobDataReader, ABC):
         """
         with tempfile.TemporaryDirectory() as staging:
             directory = Path(staging) / "job-data"
-            written = write_job_data_batches(batches, directory, workers)
+            written = write_job_data_batches(batches, directory, self.job_data_writers if workers is None else workers)
             name = f"{JOB_DATA_PREFIX}/{written.key}"
             with self.job_directory_use(written.key):
                 uri = self.job_directories.read_directory_uri(name)
@@ -1472,13 +1475,17 @@ class MemoryDataStore(DataStore):
     """
 
     def __init__(
-        self, task_files: TaskFileStore, job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS
+        self,
+        task_files: TaskFileStore,
+        job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
         self.task_files = task_files
         self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
         self.job_directories = LocalSegmentStore(self.private_job_directory)
         self.job_directory_lock = RLock()
         self.job_directory_ttl_seconds = job_directory_ttl_seconds
+        self.job_data_writers = job_data_writers
         self.job_directory_uses: dict[str, float] = {}
         self.items: dict[str, dict[str, StoredItem]] = {}
         self.trajectories: dict[tuple[str, str], TrajectoryIndex] = {}
@@ -1623,10 +1630,11 @@ class MemoryDataStore(DataStore):
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> Self:
         if config:
             raise PluginConfigError(f"MemoryDataStore takes no config, got {', '.join(sorted(map(str, config)))}")
-        return cls(task_files, job_directory_ttl_seconds)
+        return cls(task_files, job_directory_ttl_seconds, job_data_writers)
 
     def write_job_directory_use(self, key: str, time: float) -> None:
         with self.job_directory_lock:

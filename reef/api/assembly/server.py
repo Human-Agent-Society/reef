@@ -446,6 +446,7 @@ def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> Da
     # Without a segment store, the job data directories stay in a directory that the services share.
     job_directories = segments if segments is not None else LocalSegmentStore(directory / "job-directories")
     ttl_seconds = settings.job_directory_ttl_s
+    writers = settings.job_data_writers
     try:
         if choice == "postgres":
             return PostgresDataStore(
@@ -454,9 +455,10 @@ def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> Da
                 segments=segments,
                 job_directories=job_directories,
                 job_directory_ttl_seconds=ttl_seconds,
+                job_data_writers=writers,
             )
         if choice == "sqlite":
-            return SQLiteDataStore(directory / "data", task_files, segments, job_directories, ttl_seconds)
+            return SQLiteDataStore(directory / "data", task_files, segments, job_directories, ttl_seconds, writers)
         reference = DataStore.reference(choice, setting="storage.data_store")
         return DataStore.referenced_class(reference).from_config(
             reference.config,
@@ -464,6 +466,7 @@ def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> Da
             task_files=task_files,
             segments=segments,
             job_directory_ttl_seconds=ttl_seconds,
+            job_data_writers=writers,
         )
     except BaseException:
         # The data store owns the segment store after it exists. Until then, this code closes it.

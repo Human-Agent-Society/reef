@@ -27,7 +27,7 @@ from reef.evaluation.service.worker import ON_STOP_CHOICES, check_finish_timeout
 from reef.execution.sandbox.task_environment import checked_task_environment
 from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
 from reef.storage.data.segments import SegmentStore
-from reef.storage.data.store import JOB_DIRECTORY_TTL_SECONDS, DataStore
+from reef.storage.data.store import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, DataStore
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.data_service import DataServiceCredentials
 from reef.storage.scenario.records import RecordRetention
@@ -541,6 +541,15 @@ class ServiceSettings:
             "samples uses it again. Default: 7 days."
         ),
     )
+    job_data_writers: int = config_option(
+        JOB_DATA_WRITERS,
+        public_path=("storage", "job_data_writers"),
+        help=(
+            "Threads that control uses to read the samples of a training request when it writes the job's data "
+            "directory. Each thread holds one batch of samples in memory, and reads from the data store's database "
+            "and segments. Default: 4."
+        ),
+    )
     #: ``local``, or a ``TaskFileStore`` plugin: ``package.module:ClassName`` or module and config.
     task_file_backend: str | Mapping[str, Any] = config_option(
         "local",
@@ -825,6 +834,10 @@ class ServiceSettings:
             raise ValueError("storage.work_retention_s must be a positive number of seconds")
         if not math.isfinite(self.job_directory_ttl_s) or self.job_directory_ttl_s <= 0:
             raise ValueError("storage.job_directory_ttl_s must be a positive number of seconds")
+        if isinstance(self.job_data_writers, bool) or not isinstance(self.job_data_writers, int):
+            raise ValueError("storage.job_data_writers must be an integer")
+        if self.job_data_writers < 1:
+            raise ValueError("storage.job_data_writers must be at least 1")
         if self.coordination_backend not in (None, "sqlite", "postgres"):
             raise ValueError("storage.coordination_backend must be sqlite or postgres")
         if self.coordination_backend is None and self.record_backend not in ("sqlite", "postgres"):

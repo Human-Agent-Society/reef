@@ -167,6 +167,9 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
    ``storage.job-directory-ttl-s`` : number : 604800
        Seconds that the data store keeps a job data directory that no training job used; a job of the same samples uses it again. Default: 7 days.
 
+   ``storage.job-data-writers`` : integer : 4
+       Threads that control uses to read the samples of a training request when it writes the job's data directory. Each thread holds one batch of samples in memory, and reads from the data store's database and segments. Default: 4.
+
    ``storage.task-file-backend`` : plugin : local
        Store of the files of generated tasks: local, or a TaskFileStore plugin reference.
 

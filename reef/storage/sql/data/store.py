@@ -54,6 +54,7 @@ from reef.core.records_types import RecordLoss
 from reef.storage.data.item_kinds import TaskFilesReference, task_partition
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
 from reef.storage.data.store import (
+    JOB_DATA_WRITERS,
     JOB_DIRECTORY_TTL_SECONDS,
     MAX_QUERY_LIMIT,
     DataStore,
@@ -137,8 +138,11 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         segments: SegmentStore | None,
         job_directories: SegmentStore | None = None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
-        SQLDataDatabase.__init__(self, tables, task_files, segments, job_directories, job_directory_ttl_seconds)
+        SQLDataDatabase.__init__(
+            self, tables, task_files, segments, job_directories, job_directory_ttl_seconds, job_data_writers
+        )
         self.job_directory_records = JobDirectoryUses(self)
         self.item_sets = ItemSets(self)
         self.item_uses = ItemUses(self, self.item_sets)
@@ -404,12 +408,13 @@ class SQLiteDataStore(SQLDataStore):
         segments: SegmentStore | None = None,
         job_directories: SegmentStore | None = None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
         metadata = MetaData()
         tables = data_tables(metadata, sqlite=True)
         if directory is not None and segments is None and job_directories is None:
             job_directories = LocalSegmentStore(directory / "job-directories")
-        super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds)
+        super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds, job_data_writers)
         if directory is None:
             database = ":memory:"
         else:
@@ -444,12 +449,19 @@ class SQLiteDataStore(SQLDataStore):
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> Self:
         if config:
             raise PluginConfigError(
                 f"the sqlite data store takes no config, got {', '.join(sorted(map(str, config)))}"
             )
-        return cls(directory, task_files, segments, job_directory_ttl_seconds=job_directory_ttl_seconds)
+        return cls(
+            directory,
+            task_files,
+            segments,
+            job_directory_ttl_seconds=job_directory_ttl_seconds,
+            job_data_writers=job_data_writers,
+        )
 
     @contextmanager
     def transaction(
@@ -530,11 +542,12 @@ class PostgresDataStore(SQLDataStore):
         segments: SegmentStore | None = None,
         job_directories: SegmentStore | None = None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
         validate_postgres_schema(schema)
         metadata = MetaData(schema=schema)
         tables = data_tables(metadata, sqlite=False)
-        super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds)
+        super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds, job_data_writers)
         try:
             self.engine: Engine | None = create_engine(
                 postgres_url(database_url), pool_pre_ping=True, hide_parameters=True
@@ -561,6 +574,7 @@ class PostgresDataStore(SQLDataStore):
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> Self:
         settings = PostgresDataStoreSettings.parse(config, plugin_class=cls)
         return cls(
@@ -570,6 +584,7 @@ class PostgresDataStore(SQLDataStore):
             segments=segments,
             job_directories=segments or LocalSegmentStore(directory / "job-directories"),
             job_directory_ttl_seconds=job_directory_ttl_seconds,
+            job_data_writers=job_data_writers,
         )
 
     @contextmanager
