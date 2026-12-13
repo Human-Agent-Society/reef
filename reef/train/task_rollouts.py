@@ -28,6 +28,7 @@ from typing import Any
 from reef_client.sse import synthesize_sse_events
 
 from reef.core import AgentRecord, RequestType
+from reef.core.errors import InternalError
 from reef.core.evaluation import LEGACY_SANDBOX_KEY, RolloutRequest, RolloutScores
 from reef.core.job_data import TaskSample, TrajectorySample
 from reef.execution.sandbox.task_environment import task_images_from_environ
@@ -154,7 +155,7 @@ class RolloutSettings(HarborSettings):
         super().__post_init__()
 
 
-class TooManyRolloutsFailedError(RuntimeError):
+class TooManyRolloutsFailedError(InternalError):
     """More of a task job's rollouts failed than its ``max_failed_fraction`` allows: the job trains nothing.
 
     Purpose: ``run_train_tasks`` raises it, and the job fails with its message.
