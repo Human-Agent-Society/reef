@@ -26,6 +26,10 @@ from reef.core.values import JsonValue
 #: The state of an evaluation: it waits for its turn, it runs, it finished with a result, or it failed with an error.
 EvaluationState = Literal["queued", "running", "finished", "failed"]
 EVALUATION_STATES: tuple[EvaluationState, ...] = ("queued", "running", "finished", "failed")
+#: Why Reef stopped an evaluation: a client cancelled it, too many of its rollouts failed, the service that held it
+#: stopped, or the queue no longer keeps its rollouts. The reason decides what a retry or a resume does; the error
+#: text is for people.
+EVALUATION_STOP_REASONS = ("cancelled", "failure_stop", "service_stopped", "rollouts_lost")
 
 
 class EvaluationStateConflictError(ReefError):
@@ -108,9 +112,12 @@ class StoredEvaluation:
     and ``finished_at`` is None exactly when ``state`` is ``queued`` or
     ``running``, else a finite time not before ``created_at``. ``result`` is set exactly when
     ``state`` is ``finished``, and ``error``, a non-empty string, exactly when
-    ``state`` is ``failed``. ``recipe_call`` is the call of the recipe that
-    started the evaluation, or None for an evaluation that a client or the
-    scenario's automatic evaluation started.
+    ``state`` is ``failed``. ``stop_reason`` is None unless ``state`` is
+    ``failed``; then it is a name of ``EVALUATION_STOP_REASONS`` when Reef
+    stopped the evaluation for that reason, and None for any other failure
+    and for an evaluation that an older Reef stored. ``recipe_call`` is the
+    call of the recipe that started the evaluation, or None for an evaluation
+    that a client or the scenario's automatic evaluation started.
 
     Purpose: an ``EvaluationStore`` makes it; the evaluation service reads it
     and answers the evaluation routes with ``to_json``.
@@ -125,6 +132,7 @@ class StoredEvaluation:
     result: PolicyEvaluation | None = None
     error: str | None = None
     recipe_call: EvaluationRecipeCall | None = None
+    stop_reason: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.evaluation_id, str) or not self.evaluation_id:
@@ -153,6 +161,12 @@ class StoredEvaluation:
             raise ValueError("a stored evaluation's error is a non-empty string")
         if self.recipe_call is not None and not isinstance(self.recipe_call, EvaluationRecipeCall):
             raise TypeError("a stored evaluation's recipe_call is an EvaluationRecipeCall")
+        if self.stop_reason is not None and (
+            self.state != "failed" or self.stop_reason not in EVALUATION_STOP_REASONS
+        ):
+            raise ValueError(
+                f"a stored evaluation's stop_reason is one of {EVALUATION_STOP_REASONS}, and only when it failed"
+            )
 
     @property
     def mean_score(self) -> float | None:
@@ -167,7 +181,8 @@ class StoredEvaluation:
         """The evaluation as an evaluation route answers it: the request, the state, and the result or error.
 
         ``mean_score`` and ``benchmark_scores`` follow the request's collection (``EvaluationCollection``). Without
-        a collection, ``mean_score`` is the mean of every rollout and ``benchmark_scores`` is empty.
+        a collection, ``mean_score`` is the mean of every rollout and ``benchmark_scores`` is empty. The answer has
+        no ``stop_reason``.
 
         By default, ``request`` has no ``task_digests``. When ``include_task_digests`` is true and the evaluation
         pinned its task files, ``request.task_digests`` is the list of accepted task-file digests: entry ``i`` is the
@@ -231,14 +246,17 @@ class EvaluationStore(ABC):
         """End a running evaluation with ``result`` and return it; ``EvaluationStateConflictError`` for any other."""
 
     @abstractmethod
-    def fail(self, evaluation_id: str, *, error: str, finished_at: float) -> StoredEvaluation:
+    def fail(
+        self, evaluation_id: str, *, error: str, finished_at: float, stop_reason: str | None = None
+    ) -> StoredEvaluation:
         """End a queued or running evaluation with ``error`` and return it; ``EvaluationStateConflictError`` for any
-        other."""
+        other. ``stop_reason`` is a name of ``EVALUATION_STOP_REASONS`` when Reef stopped the evaluation for that
+        reason, else None; ``ValueError`` for any other value."""
 
     @abstractmethod
     def reopen(self, evaluation_id: str) -> StoredEvaluation:
-        """Make a finished or failed evaluation ``running`` again and return it, without its result, its error and
-        its ``finished_at``; ``EvaluationStateConflictError`` for any other."""
+        """Make a finished or failed evaluation ``running`` again and return it, without its result, its error, its
+        stop reason and its ``finished_at``; ``EvaluationStateConflictError`` for any other."""
 
     @abstractmethod
     def limit_rollouts(self, evaluation_id: str, max_concurrent_rollouts: int | None) -> StoredEvaluation:
@@ -339,6 +357,7 @@ class KeyedEvaluationStore(EvaluationStore):
 
 __all__ = [
     "EVALUATION_STATES",
+    "EVALUATION_STOP_REASONS",
     "EvaluationState",
     "EvaluationStateConflictError",
     "EvaluationStore",

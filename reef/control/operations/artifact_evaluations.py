@@ -44,8 +44,8 @@ from reef.control.operations.collections import collection_tasks
 from reef.control.operations.data import DataAccess, DataStoreUnavailableError
 from reef.control.operations.evaluation_results import (
     CANCELLED_ERROR,
-    FAILURE_STOP_PREFIX,
     EvaluationResults,
+    evaluation_stop_reason,
     rollout_cancelled,
     rollout_ended,
     rollout_failed,
@@ -318,7 +318,9 @@ class ArtifactEvaluations:
                 return stored
             # ``settle`` adds rollouts under this lock and adds none to a failed evaluation, so the listed rollouts
             # are all that it will ever have.
-            cancelled = current.store.evaluations.fail(evaluation_id, error=CANCELLED_ERROR, finished_at=time.time())
+            cancelled = current.store.evaluations.fail(
+                evaluation_id, error=CANCELLED_ERROR, finished_at=time.time(), stop_reason="cancelled"
+            )
             # Only the IDs, the states and the metadata are read here, so the payloads stay in the store.
             items = self.results.rollouts(evaluation_id, scenario, payload=False)
             templates = self.results.templates(evaluation_id, scenario, payload=False)
@@ -457,7 +459,7 @@ class ArtifactEvaluations:
                 and resumes
                 and not items
                 and not templates
-                and (not ended or stored.error == CANCELLED_ERROR)
+                and (not ended or evaluation_stop_reason(stored) == "cancelled")
                 and not self.results.start_work_expired(stored)
                 else None
             )
@@ -587,8 +589,7 @@ class ArtifactEvaluations:
                     if item.metadata.get(RETRY_STOP_METADATA):
                         self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_STOP_METADATA, False)
             elif (
-                stored.error is not None
-                and stored.error.startswith(FAILURE_STOP_PREFIX)
+                evaluation_stop_reason(stored) == "failure_stop"
                 and len(items) < total
                 and not any(rollout_cancelled(item) for item in items)
             ):

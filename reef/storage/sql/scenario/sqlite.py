@@ -37,6 +37,7 @@ from reef.storage.sql.scenario.evaluations import (
     evaluation_progress_table,
     evaluation_recipe_call_table,
     evaluation_start_table,
+    evaluation_stop_reason_table,
     evaluation_table,
 )
 from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_table
@@ -62,6 +63,7 @@ EVALUATION_START_TABLE = ScopedTable(evaluation_start_table(_METADATA))
 EVALUATION_DIGEST_TABLE = evaluation_digest_table(_METADATA)
 EVALUATION_PROGRESS_TABLE = evaluation_progress_table(_METADATA)
 EVALUATION_RECIPE_CALL_TABLE = evaluation_recipe_call_table(_METADATA)
+EVALUATION_STOP_REASON_TABLE = evaluation_stop_reason_table(_METADATA)
 COMMIT_TABLE = ScopedTable(commit_table(_METADATA))
 
 
@@ -178,6 +180,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
             EVALUATION_DIGEST_TABLE,
             EVALUATION_PROGRESS_TABLE,
             EVALUATION_RECIPE_CALL_TABLE,
+            EVALUATION_STOP_REASON_TABLE,
         )
 
     def commit_history(self) -> SQLCommitHistory:
