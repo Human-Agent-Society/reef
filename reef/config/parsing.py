@@ -29,8 +29,10 @@ from reef.config.settings import (
     recipe_owned_config,
     service_config_arguments,
 )
+from reef.control.recipe.config import recipe_on_trainer
 from reef.core.config import ConfigArgument, parse_config_values
 from reef.routing.managed.settings import routing_deployment_settings
+from reef.storage.scenario.store import RECIPE_FILE_SECTIONS
 
 
 def console_origins(values: Iterable[str]) -> tuple[str, ...]:
@@ -178,21 +180,17 @@ def recipe_settings_from_mapping(config: Mapping[str, Any]) -> RecipeSettings:
 def mounted_recipe_settings(recipe: Mapping[str, Any]) -> RecipeSettings:
     """The settings of ``recipe``, the recipe object that a scenario mounts (``ScenarioSettings.recipe``).
 
-    ``recipe`` holds a recipe object: the keys of a ``recipe`` section, and the ``activation`` and ``pipeline``
-    sections under their names. It goes through the layout translation of a recipe (``translate_layout`` with
-    ``recipe``), the check of the values that the recipe class declares, and the naming of its stage classes, report
-    type and activation rule (``name_recipe_classes``). It has no references and no environment variables to expand.
+    ``recipe`` holds the keys of a ``recipe`` section and the other recipe file sections under their names.
+    The loader translates this layout (``translate_layout`` with ``recipe``), checks the recipe's values and names
+    its stage classes, report type and activation rule (``name_recipe_classes``). It expands no references or
+    environment variables.
     ``reef.api.assembly.server.recipe_of`` builds the recipe of the result with the deployment's settings, such as
     the model path. Raise ``ValueError`` for a section that the translation or the checks refuse, and for a null
     value of a setting that takes none.
     """
-    public: dict[str, Any] = {
-        "recipe": {key: value for key, value in recipe.items() if key not in ("activation", "pipeline")}
-    }
-    for section in ("activation", "pipeline"):
-        if section in recipe:
-            public[section] = recipe[section]
-    config = translate_layout(public, recipe=True)
+    section = {key: value for key, value in recipe.items() if key not in RECIPE_FILE_SECTIONS}
+    public = {key: recipe[key] for key in RECIPE_FILE_SECTIONS if key in recipe}
+    config = translate_layout(recipe_on_trainer({"recipe": section, **public}), recipe=True)
     arguments = component_config_arguments(config)
     config = normalize_component_layout(config, arguments)
     reject_null_settings(config, arguments)

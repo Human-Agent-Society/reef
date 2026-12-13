@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Self
 
+from reef.control.recipe.context import json_copy, object_copy
 from reef.control.recipe.interface import ControlQueries
-from reef.control.recipe.program import json_copy, object_copy
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue, canonical_json, require_integer, require_text
 

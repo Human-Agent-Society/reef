@@ -1,12 +1,8 @@
-"""Compose installed programs on one trainer using the existing durable procedure steps.
+"""One trainer runs one invocation at a time, including its calls to other installed recipes.
 
-A name selects a program from the configuration. Each invocation makes a new run, including a call from
-another run. A parent waits without holding a worker. Only an external action crosses the recipe channel.
-The full stack and the pending action share one state document, written before dispatch. Each resume replays
-completed actions from that document without reissuing them. See also program.py for the authoring interface.
-
-A training action requests ordinary training on the mounted trainer, with its sample and activation rules.
-It requires explicit opt-in. Programs cannot mount recipes or select a different scenario.
+Every invocation advances through Recipe.run. Control receives only external actions, after the
+runner saves the stack and pending action. A single installed step recipe keeps its original state
+and call IDs. Named calls share a policy and keep independent results under their invocation IDs.
 """
 
 from __future__ import annotations
@@ -14,45 +10,53 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
-from typing import Any, ClassVar, Literal, Self, cast, get_args
+from typing import Any, Literal, Self, cast, get_args
 
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.composite import CompositeRecipe
+from reef.control.recipe.context import (
+    Await,
+    Checkpoint,
+    Finish,
+    RunContext,
+    RunRecipe,
+    RunResult,
+    Step,
+    StepKind,
+    StepRejectedError,
+    action_json,
+    json_copy,
+    object_copy,
+)
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.interface import (
     CallFinished,
     CommandGiven,
     ControlQueries,
     JobEnded,
+    ProcessTrajectories,
     PutState,
     RecipeAlgorithm,
     RecipeDecision,
     RecipeEvent,
+    RecipeFacts,
     RecipeProgress,
+    RequestTraining,
+    StartEvaluation,
     TimePassed,
 )
-from reef.control.recipe.procedure import (
-    RESTART,
-    RETRY,
-    STOP,
-    Await,
-    Finish,
-    Procedure,
-    RunState,
-    Step,
-    StepKind,
-    StepRunner,
-)
-from reef.control.recipe.program import (
-    RecipeProgram,
-    RunRecipe,
-    RunResult,
-    action_json,
-    advance,
-    json_copy,
-    object_copy,
-)
+from reef.control.recipe.program import advance
+from reef.control.recipe.registry import recipe_class_for
+from reef.control.recipe.stages import PipelineSettings
 from reef.control.recipe.triggers import RunTrigger
-from reef.core.plugins import PluginConfigError, PluginReference
+from reef.core.job_data import JobOutcome, TrajectorySample
+from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue, canonical_json, require_integer, require_text
 
+RUNS_KEY = "recipe_runs"
+STATE_KEY = "procedure"
+RETRY, STOP, RESTART = "retry", "stop", "restart"
+ProcedureStatus = Literal["running", "waiting", "paused", "finished", "stopped"]
 RUN = "run"
 IDLE = "Waiting for a recipe run."
 MAX_STATE_BYTES = 4 * 1024 * 1024
@@ -71,9 +75,102 @@ def limit(config: Mapping[str, Any], key: str, default: int, maximum: int) -> in
     return int(value)
 
 
+@dataclass(frozen=True)
+class RunState:
+    """What the runner keeps of a procedure, in the recipe's state under ``STATE_KEY``.
+
+    Values: ``status`` is ``running``, ``waiting``, ``paused``, ``finished`` or ``stopped``. ``reason`` is a non-empty
+    string exactly when the status is not ``running``: why the procedure waits, paused, finished or stopped. ``number`` is the
+    non-negative number of the current step, counted from 0. ``attempt`` is the non-negative number of the retries
+    of that step. ``step`` is the current step. It is None once the procedure finished, while it waits for a client (``number`` is
+    then the number that the next step gets), and after a stop while it waited. ``request_id`` is the ID of the
+    training request of a ``train`` step that control queued, or None. ``procedure`` is the procedure's own state.
+
+    Operations: ``call_id`` names the call of the current attempt of the current step. Two attempts, and two steps,
+    have different call IDs.
+
+    Purpose: ``StepRunner`` makes it, stores its JSON form and reports it as the recipe's status.
+    """
+
+    status: ProcedureStatus
+    number: int
+    step: Step | None
+    procedure: JsonValue
+    attempt: int = 0
+    reason: str | None = None
+    request_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.status not in get_args(ProcedureStatus):
+            raise ValueError(f"a procedure's status is one of {get_args(ProcedureStatus)}, not {self.status!r}")
+        if (self.reason is None) == (self.status != "running"):
+            raise ValueError("a procedure has a reason exactly when it does not run")
+        for name, value in (("number", self.number), ("attempt", self.attempt)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} is a non-negative integer")
+        if self.step is None and self.status in ("running", "paused"):
+            raise ValueError("a running or a paused procedure has a step")
+        if self.status == "waiting" and (self.step is not None or self.request_id is not None):
+            raise ValueError("a waiting procedure has no step")
+
+    @property
+    def call_id(self) -> str:
+        return f"step-{self.number}-{self.attempt}"
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "reason": self.reason,
+            "number": self.number,
+            "attempt": self.attempt,
+            "step": None if self.step is None else self.step.to_json(),
+            "request_id": self.request_id,
+            "procedure": self.procedure,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> RunState:
+        step = value["step"]
+        return cls(
+            status=value["status"],
+            number=value["number"],
+            step=None if step is None else Step.from_json(step),
+            procedure=value["procedure"],
+            attempt=value["attempt"],
+            reason=value["reason"],
+            request_id=value["request_id"],
+        )
+
+
+def training_end(call_id: str, request_id: str, outcome: JobOutcome, artifact_id: str | None) -> CallFinished:
+    """The answer to a training step from a live job end or the same end in the commit history."""
+    if outcome.error is not None:
+        return CallFinished(
+            call_id, error=f"the training job {outcome.job_id} failed: {outcome.error}", request_id=request_id
+        )
+    result: dict[str, JsonValue] = {
+        "request_id": request_id,
+        "job_id": outcome.job_id,
+        "artifact_id": artifact_id,
+        "metrics": dict(outcome.metrics),
+    }
+    if artifact_id is None:
+        selection = outcome.metrics.get("selection")
+        if isinstance(selection, Mapping) and selection.get("selected") is False:
+            result.update(outcome="rejected", reason=selection.get("reason"))
+        elif isinstance(outcome.metrics.get("skipped"), str):
+            result.update(outcome="skipped", reason=outcome.metrics["skipped"])
+    return CallFinished(call_id, result=result)
+
+
+def call_id_for(key: str, run: RunState) -> str:
+    """Preserve the call namespace of a mounted runner, including during commit recovery."""
+    return f"runs-{run.call_id}" if key == RUNS_KEY else run.call_id
+
+
 @dataclass
 class RecipeRun:
-    """One invocation of a named program with JSON inputs, a unique ID and an optional parent ID.
+    """One invocation of a named recipe with JSON inputs, a unique ID and an optional parent ID.
 
     A running or waiting invocation retains its replay history and any pending action. A finished invocation
     supplies its result to the waiting parent. A stopped or failed invocation takes no further action.
@@ -89,6 +186,9 @@ class RecipeRun:
     result: JsonValue = None
     error: str | None = None
 
+    state: JsonValue = None
+    compact: bool = False
+
     def accept(self, result: JsonValue) -> None:
         """Record the result of this invocation's outstanding action exactly once."""
         if self.pending is None:
@@ -102,7 +202,7 @@ class RecipeRun:
 class RunTree:
     """One command's ordered invocations and their total action count, scoped to one mounted trainer.
 
-    The digest binds the program catalog and limits. The trigger cursor survives a manual start. Empty runs
+    The digest binds the installed recipes and limits. The trigger cursor survives a manual start. Empty runs
     identify an idle trainer before its first start. Nonempty runs have a single parentless first entry.
     """
 
@@ -113,6 +213,31 @@ class RunTree:
     cursor: JsonValue = None
     actions: int = 0
     runs: list[RecipeRun] = field(default_factory=list)
+    recent: list[str] = field(default_factory=list)
+
+    @property
+    def active(self) -> RecipeRun | None:
+        """The invocation awaiting a command, step result or first dispatch, if any."""
+        return next((row for row in reversed(self.runs) if row.status == "running"), None)
+
+    def summary(self) -> dict[str, JsonValue]:
+        """Only public results go into history. Never include a suspended recipe's replay data."""
+        return {
+            "request_id": self.request_id,
+            "source": self.source,
+            "actions": self.actions,
+            "runs": [
+                {
+                    "run_id": row.run_id,
+                    "parent_run_id": row.parent_run_id,
+                    "name": row.name,
+                    "status": row.status,
+                    "result": json_copy(row.result),
+                    "error": row.error,
+                }
+                for row in self.runs
+            ],
+        }
 
     @classmethod
     def read(cls, value: JsonValue) -> Self:
@@ -131,6 +256,7 @@ class RunTree:
                 run.result = None
                 run.history = []
                 run.inputs = {}
+                run.state = None
 
     def snapshot(self) -> dict[str, JsonValue]:
         """Check the full replay state before dispatch, and also before returning a final result."""
@@ -140,16 +266,12 @@ class RunTree:
         return state
 
 
-class RecipeRuns(Procedure):
-    """A trainer-local catalog of installed recipe programs and a shared policy for every invocation tree.
+class RunSettings:
+    """The installed recipes and limits shared by every call on one trainer.
 
-    The catalog maps nonempty names to plugin references. Only entrypoints accept direct starts. Descendants
-    have the same or fewer action kinds as the caller. Positive limits count depth including the first run,
-    total invocations, and actions including child calls and explicit retries. One optional trigger starts a
-    tree when idle. The ordinary procedure runner still owns each external step and its attempt number.
+    A name selects a Recipe. Entrypoints admit direct calls. All descendants and retries spend
+    the same finite action budget. Training requires exactly one explicit publication policy.
     """
-
-    commands: ClassVar[frozenset[str]] = frozenset({RUN})
 
     def __init__(self, config: Mapping[str, Any]) -> None:
         unknown = set(config) - {
@@ -160,6 +282,7 @@ class RecipeRuns(Procedure):
             "max_actions",
             "kinds",
             "live_training",
+            "isolated_training",
             "trigger",
             "revision",
         }
@@ -167,15 +290,32 @@ class RecipeRuns(Procedure):
             raise ValueError(f"unknown recipe run settings: {sorted(unknown)}")
         recipes = config.get("recipes")
         if not isinstance(recipes, dict) or not recipes:
-            raise ValueError("recipes must be a nonempty object of program names and references")
-        self.recipes: dict[str, PluginReference] = {}
+            raise ValueError("recipes must be a nonempty object of recipe names and references")
+        self.recipes: dict[str, Recipe] = {}
         for name, value in recipes.items():
             require_text(name, "recipe name")
             if len(name) > 256:
                 raise ValueError("a recipe name must not exceed 256 characters")
-            reference = RecipeProgram.reference(value, setting=f"recipes.{name}")
-            RecipeProgram.referenced_class(reference).from_config(object_copy(reference.config))
-            self.recipes[name] = reference
+            if isinstance(value, str):
+                value = {"implementation": value}
+            if not isinstance(value, dict):
+                raise ValueError(f"recipes.{name} takes implementation and config")
+            if "module" in value and "implementation" not in value:
+                value = dict(value)
+                value["implementation"] = value.pop("module")
+            if set(value) - {"implementation", "config"}:
+                raise ValueError(f"recipes.{name} takes implementation and config")
+            implementation = require_text(value.get("implementation"), f"recipes.{name}.implementation")
+            recipe_type = recipe_class_for(implementation)
+            if recipe_type is None:
+                raise ValueError(f"unknown recipe {implementation!r}")
+            if (
+                issubclass(recipe_type, (CompositeRecipe, HarnessEvolutionRecipe))
+                and recipe_type.run is Recipe.run
+                and recipe_type.next_step is Recipe.next_step
+            ):
+                raise ValueError(f"recipes.{name}: {implementation} must implement run to be called by name")
+            self.recipes[name] = recipe_type.from_config(object_copy(value.get("config", {})))
         names = config.get("entrypoints", list(recipes))
         if not isinstance(names, list) or not names or any(not isinstance(n, str) or n not in recipes for n in names):
             raise ValueError("entrypoints must be a nonempty list of configured recipe names")
@@ -186,8 +326,11 @@ class RecipeRuns(Procedure):
         kinds = config.get("kinds", ["evaluate", "process"])
         if not isinstance(kinds, list) or any(k not in get_args(StepKind) for k in kinds):
             raise ValueError("kinds must be a list of evaluate, process or train")
-        if "train" in kinds and not live:
-            raise ValueError("train requires live_training: true, and uses the mounted trainer's activation policy")
+        self.isolated = config.get("isolated_training", False)
+        if not isinstance(self.isolated, bool) or (self.isolated and live):
+            raise ValueError("isolated_training must be a boolean and cannot accompany live_training: true")
+        if "train" in kinds and not (live or self.isolated):
+            raise ValueError("train requires live_training: true or isolated_training: true")
         self.kinds = frozenset(kinds)
         self.max_depth = limit(config, "max_depth", 8, 32)
         self.max_runs = limit(config, "max_runs", 32, 256)
@@ -206,127 +349,80 @@ class RecipeRuns(Procedure):
         except ValueError as exc:
             raise PluginConfigError(f"invalid recipe runs: {exc}") from exc
 
-    state_key = "recipe_runs"
-
-    @staticmethod
-    def call_id(run: RunState) -> str:
-        return f"runs-{run.call_id}"
-
-    def runner(self, inner: RecipeAlgorithm) -> RecipeAlgorithm:
-        return ProgramRunner(inner, self)
-
-    def start(
-        self,
-        previous: RunTree,
-        request_id: str,
-        name: str,
-        inputs: dict[str, JsonValue],
-        source: Literal["manual", "trigger"],
-    ) -> tuple[Step | Await, JsonValue]:
-        if name not in self.entrypoints:
-            raise ValueError(f"{name!r} is not a recipe entrypoint")
-        identity = digest([self.catalog, source, request_id, previous.runs[0].run_id if previous.runs else None])
-        tree = RunTree(self.catalog, request_id, digest([name, inputs]), source, previous.cursor)
-        tree.runs.append(RecipeRun(identity, None, name, inputs))
-        tree.snapshot()
-        return self.drive(tree)
-
-    def next_step(
-        self, state: JsonValue, step: Step | None, result: Mapping[str, JsonValue] | None
-    ) -> tuple[Step | Await, JsonValue]:
-        if state is None:
-            return Await(IDLE), asdict(RunTree(self.catalog))
-        tree = RunTree.read(state)
-        if step is None or result is None:
-            raise ValueError("a running program needs its action result")
-        current = next(run for run in reversed(tree.runs) if run.status == "running")
-        if canonical_json(current.pending) != canonical_json(action_json(step)):
-            raise ValueError("the completed step differs from the pending action")
-        current.accept(object_copy(result))
-        return self.drive(tree)
-
-    def drive(self, tree: RunTree) -> tuple[Step | Await, JsonValue]:
-        """Reduce child calls locally until one external action is due or the whole tree has ended."""
-        stack = [run for run in tree.runs if run.status in ("running", "waiting")]
-        try:
-            while stack:
-                current = stack[-1]
-                reference = self.recipes[current.name]
-                program = RecipeProgram.referenced_class(reference).from_config(object_copy(reference.config))
-                action = advance(program, current.inputs, current.history)
-                if isinstance(action, RunResult):
-                    current.result = action.value
-                    current.history = []
-                    current.inputs = {}
-                    tree.snapshot()
-                    current.status = "finished"
-                    stack.pop()
-                    if stack:
-                        stack[-1].accept(action.value)
-                    continue
-                if tree.actions >= self.max_actions:
-                    raise ValueError("the recipe tree reached max_actions")
-                tree.actions += 1
-                current.pending = action_json(action)
-                if isinstance(action, RunRecipe):
-                    if len(stack) >= self.max_depth or len(tree.runs) >= self.max_runs:
-                        raise ValueError("the recipe tree reached max_depth or max_runs")
-                    if action.name not in self.recipes:
-                        raise ValueError(f"unknown child recipe {action.name!r}")
-                    current.status = "waiting"
-                    child_id = f"{tree.runs[0].run_id}.{len(tree.runs)}"
-                    child = RecipeRun(child_id, current.run_id, action.name, dict(action.inputs))
-                    tree.runs.append(child)
-                    stack.append(child)
-                    tree.snapshot()
-                    continue
-                if action.kind not in self.kinds:
-                    raise ValueError(f"the recipe tree does not allow {action.kind}")
-                return action, tree.snapshot()
-        except Exception as exc:
-            # A program failure after a successful step must not invite a retry of that paid step.
-            error = f"{type(exc).__name__}: {exc}"[:1000]
-            tree.end("failed", error)
-            return Await(error), asdict(tree)
-        return Await(IDLE), tree.snapshot()
-
 
 def receipt_key(request_id: str) -> str:
     return f"recipe_run_{digest(request_id)}"
 
 
-class ProgramRunner(StepRunner):
-    """Accept one invocation tree at a time on this trainer, and supervise its external steps.
+RECENT_RUNS = 10
 
-    The latest manual receipt lives with the tree. Before replacing a tree, write its manual receipt
-    to a separate key. A crash between those writes leaves the old tree authoritative. No receipt
-    needs the old inputs, results or history. A trigger uses its cursor instead.
+
+class StepRunner(RecipeAlgorithm):
+    """One durable execution loop for a trainer's installed recipes.
+
+    The run can wait for a command, wait for work, pause for a retry, stop or finish. A fresh
+    trainer first reads the persisted run. It reissues only unacknowledged work under its original ID.
+    The single-recipe form automatically starts one call and preserves the original wire format.
     """
 
-    def __init__(self, inner: RecipeAlgorithm, programs: RecipeRuns) -> None:
-        super().__init__(inner, programs)
-        self.programs = programs
+    def __init__(
+        self, inner: RecipeAlgorithm, settings: RunSettings | Recipe, algorithm_backend: str | None = None
+    ) -> None:
+        self.inner = inner
+        self.algorithm_backend = algorithm_backend
+        self.settings = settings if isinstance(settings, RunSettings) else None
+        self.procedure = settings if isinstance(settings, Recipe) else None
+        self.recipes = settings.recipes if isinstance(settings, RunSettings) else {settings.name: settings}
+        self.key = STATE_KEY if self.settings is None else RUNS_KEY
+        self.commands = {name for recipe in self.recipes.values() for name in recipe.commands}
+        if self.commands & {RETRY, STOP, RESTART, RUN}:
+            raise ValueError("a recipe's own commands cannot be retry, stop or restart or run")
+        if self.settings is not None:
+            self.commands.add(RUN)
+        self.run: RunState | None = None
         self.now = 0.0
         self.ready = False
+        self.history: list[JsonValue] = []
+
+    def describe(self) -> RecipeFacts:
+        facts = self.inner.describe()
+        return replace(facts, commands=facts.commands | {RETRY, STOP, RESTART} | self.commands)
+
+    def tree(self, run: RunState) -> RunTree:
+        """Expand an older, single-call state into the same invocation as a named call."""
+        if self.procedure is None:
+            return RunTree.read(run.procedure)
+        row = RecipeRun("single", None, self.procedure.name, {}, state=run.procedure, compact=True)
+        if run.step is not None:
+            row.pending = action_json(run.step)
+        return RunTree("", runs=[row])
 
     def restore(self, control: ControlQueries) -> tuple[RecipeDecision, ...]:
-        stored = control.state(self.programs.state_key)
+        stored = control.state(self.key)
+        policy = self.settings
         if stored is None:
-            return self.advance(None, 0, None, None)
+            if policy is not None:
+                return self.take(Await(IDLE), RunTree(policy.catalog), 0)
+            return self.begin(0)
         if not isinstance(stored, Mapping):
-            raise ValueError("invalid stored recipe runs")
+            raise ValueError(f"the recipe's state {self.key!r} is not a procedure's state")
         run = RunState.from_json(stored)
-        tree = RunTree.read(run.procedure)
-        if tree.catalog != self.programs.catalog:
-            tree.catalog = self.programs.catalog
+        tree = self.tree(run)
+        self.history = [control.state(f"recipe_history_{item}") for item in tree.recent]
+        if policy is not None and tree.catalog != policy.catalog:
+            tree.catalog = policy.catalog
             tree.cursor = None
-            if run.status in ("running", "paused"):
+            if tree.active is not None:
                 reason = "recipe configuration changed during a run"
                 tree.end("stopped", reason)
-                return self.store(RunState("stopped", run.number, None, asdict(tree), reason=reason))
-            return self.store(replace(run, procedure=asdict(tree)))
+                return self.store(RunState("stopped", run.number, None, tree.snapshot(), reason=reason))
+            return self.store(replace(run, procedure=tree.snapshot()))
         self.run = run
         return ()
+
+    def begin(self, number: int) -> tuple[RecipeDecision, ...]:
+        tree = RunTree("", runs=[RecipeRun("single", None, next(iter(self.recipes)), {})])
+        return self.drive(tree, number)
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         if not isinstance(event, (TimePassed, CommandGiven, JobEnded, CallFinished)):
@@ -337,60 +433,220 @@ class ProgramRunner(StepRunner):
         if run is None:
             raise ValueError("missing recipe run state")
         if isinstance(event, CommandGiven):
+            ready = self.ready
             try:
-                if event.command == RUN:
-                    return (*initial, *self.manual(run, event.arguments, control))
-                return (*initial, *self.command(run, event.command, event.arguments))
+                return (*initial, *self.command(run, event.command, event.arguments, control))
             except ValueError:
-                # Rejected commands apply none of their decisions, including a change detected on restore.
-                self.run = previous
+                self.run, self.ready = previous, ready
                 raise
         if isinstance(event, TimePassed):
             self.now = event.now
             first_tick = not self.ready
             self.ready = True
             decisions = [*initial, *self.inner.handle(event, control)]
-            trigger = self.programs.trigger
+            trigger = self.settings.trigger if self.settings is not None else None
             if run.status == "waiting" and trigger is not None:
-                tree = RunTree.read(run.procedure)
-                fire = trigger.poll(event.now, tree.cursor, control)
-                if fire is not None:
-                    tree.cursor = fire.cursor
-                    decisions.extend(self.start(run, tree, fire.request_id, trigger.name, fire.inputs, "trigger"))
+                tree = self.tree(run)
+                if tree.active is None:
+                    fire = trigger.poll(event.now, tree.cursor, control)
+                    if fire is not None:
+                        tree.cursor = fire.cursor
+                        decisions.extend(self.start(run, tree, fire.request_id, trigger.name, fire.inputs, "trigger"))
             elif first_tick and run.status == "running" and run.step is not None and run.request_id is None:
                 decisions.append(self.asked(run, run.step))
             return tuple(decisions)
 
-        if (
-            isinstance(event, CallFinished)
-            and event.call_id == self.programs.call_id(run)
-            and run.request_id is not None
-        ):
-            # The trainer can recover a terminal answer from history, including a skipped request.
-            if event.error is not None and event.request_id != run.request_id:
+        call_id = call_id_for(self.key, run)
+        if isinstance(event, CallFinished) and event.call_id == call_id:
+            if run.status != "running":
                 return initial
-            if event.result is not None and (
-                "job_id" not in event.result or event.result.get("request_id") != run.request_id
-            ):
-                return initial
-        # Control can replay the job commit before the training queue acknowledgment.
+            if run.request_id is not None:
+                if event.error is not None and event.request_id != run.request_id:
+                    return initial
+                if event.result is not None and (
+                    "job_id" not in event.result or event.result.get("request_id") != run.request_id
+                ):
+                    return initial
+            return (*initial, *self.call_finished(run, event))
+
+        decisions = [*initial, *self.inner.handle(event, control)]
         if (
             isinstance(event, JobEnded)
             and run.status == "running"
             and run.step is not None
             and run.step.kind == "train"
-            and run.request_id is None
             and event.request_id is not None
-            and event.recipe_call_id == self.programs.call_id(run)
+            and (run.request_id == event.request_id or (run.request_id is None and event.recipe_call_id == call_id))
         ):
-            self.run = replace(run, request_id=event.request_id)
-        return (*initial, *super().handle(event, control))
+            # A commit may arrive before the acknowledgment. Match only this trainer's exact call.
+            answer = training_end(call_id, event.request_id, event.outcome, event.artifact_id)
+            decisions.extend(self.call_finished(run, answer))
+        return tuple(decisions)
 
-    def take(self, following: Step | Finish | Await, state: JsonValue, number: int) -> tuple[RecipeDecision, ...]:
-        # During commit replay the channel for new calls is not bound yet. Save the step for the first tick.
-        if not self.ready and isinstance(following, Step):
-            return self.store(RunState("running", number, following, state))
-        return super().take(following, state, number)
+    def take(self, following: Step | Finish | Await, tree: RunTree, number: int) -> tuple[RecipeDecision, ...]:
+        state = tree.snapshot() if self.settings is not None else tree.runs[0].state
+        if isinstance(following, Finish):
+            return self.store(RunState("finished", number, None, state, reason=following.reason))
+        if isinstance(following, Await):
+            return self.store(RunState("waiting", number, None, state, reason=following.reason))
+        run = RunState("running", number, following, state)
+        if not self.ready:
+            return self.store(run)
+        decision = self.asked(run, following)
+        return (*self.store(run), decision)
+
+    def store(self, run: RunState) -> tuple[RecipeDecision, ...]:
+        self.run = run
+        return (PutState(self.key, run.to_json()),)
+
+    def asked(self, run: RunState, step: Step) -> RecipeDecision:
+        call_id = call_id_for(self.key, run)
+        if step.kind == "evaluate":
+            return StartEvaluation(call_id, step.request)
+        if step.kind == "process":
+            return ProcessTrajectories(call_id, step.request)
+        request = dict(step.request)
+        if "isolated" in request:
+            raise ValueError("isolated is reserved for the runtime training policy")
+        if self.settings is not None and self.settings.isolated:
+            require_text(request.get("train_from"), "train_from for isolated training")
+            request["isolated"] = True
+        return RequestTraining(call_id, request)
+
+    def pause(self, run: RunState, reason: str) -> tuple[RecipeDecision, ...]:
+        return self.store(replace(run, status="paused", reason=reason, request_id=None))
+
+    def call_finished(self, run: RunState, event: CallFinished) -> tuple[RecipeDecision, ...]:
+        step = run.step
+        if step is None:
+            return ()
+        if event.result is None:
+            return self.pause(run, event.error or "the step failed")
+        if step.kind != "train":
+            return self.ended(run, step, event.result)
+        request_id = event.result.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            return self.pause(run, "control queued a training request and named no request_id")
+        if "job_id" not in event.result:
+            return self.store(replace(run, request_id=request_id))
+        if event.result.get("artifact_id") is None:
+            active = self.tree(run).active
+            if (
+                active is None
+                or not self.recipes[active.name].accepts_unpublished_training
+                or event.result.get("outcome") not in ("rejected", "skipped")
+            ):
+                return self.pause(run, f"the training job {event.result['job_id']} made no artifact")
+        return self.ended(run, step, event.result)
+
+    def ended(self, run: RunState, step: Step, result: Mapping[str, JsonValue]) -> tuple[RecipeDecision, ...]:
+        tree = self.tree(run)
+        current = tree.active
+        if current is None or canonical_json(current.pending) != canonical_json(action_json(step)):
+            raise ValueError("the completed step differs from the pending action")
+        if current.compact:
+            current.pending = None
+        else:
+            current.accept(object_copy(result))
+        try:
+            return self.drive(tree, run.number + 1, completed=step, result=result)
+        except StepRejectedError as rejected:
+            return self.pause(run, str(rejected) or "the procedure rejected the step's result")
+
+    def drive(
+        self,
+        tree: RunTree,
+        number: int,
+        *,
+        completed: Step | None = None,
+        result: Mapping[str, JsonValue] | None = None,
+        command: str | None = None,
+        arguments: Mapping[str, JsonValue] | None = None,
+    ) -> tuple[RecipeDecision, ...]:
+        """Advance the active recipe until it needs control, a command or no more work."""
+        policy = self.settings
+        child_result: JsonValue = None
+        stack = [run for run in tree.runs if run.status in ("running", "waiting")]
+        try:
+            while stack:
+                current = stack[-1]
+                recipe = self.recipes[current.name]
+                ctx = RunContext(
+                    current.inputs,
+                    algorithm_backend=self.algorithm_backend,
+                    sample_kind="task" if self.inner.describe().task_jobs_only else None,
+                    state=current.state,
+                    completed=completed if current.compact else None,
+                    result=result if current.compact else None,
+                    command=command,
+                    arguments=arguments or {},
+                    run_id=current.run_id if policy is not None else None,
+                    child_result=child_result,
+                )
+                action = advance(recipe, ctx, current.history)
+                completed, result, arguments, child_result = None, None, None, None
+                if policy is None and not isinstance(action, Checkpoint):
+                    raise ValueError("pipeline.procedure accepts step recipes only. Use recipes for explicit calls")
+                if current.compact and isinstance(action, Step | RunRecipe):
+                    raise ValueError("a recipe cannot switch from checkpoints to replay")
+                if isinstance(action, Checkpoint):
+                    current.state = json_copy(action.state)
+                    current.compact = True
+                    if isinstance(action.action, Await):
+                        return self.take(action.action, tree, number)
+                    if isinstance(action.action, Finish):
+                        if policy is None:
+                            return self.take(action.action, tree, number)
+                        action = RunResult(current.state)
+                    else:
+                        action = action.action
+                if isinstance(action, RunResult):
+                    current.result = action.value
+                    current.history = []
+                    current.inputs = {}
+                    current.state = None
+                    tree.snapshot()
+                    current.status = "finished"
+                    stack.pop()
+                    if stack:
+                        parent = stack[-1]
+                        if parent.compact:
+                            parent.status = "running"
+                            parent.pending = None
+                            child_result = action.value
+                        else:
+                            parent.accept(action.value)
+                    command = None
+                    continue
+                if policy is not None and tree.actions >= policy.max_actions:
+                    raise ValueError("the recipe tree reached max_actions")
+                tree.actions += 1
+                current.pending = action_json(action)
+                if isinstance(action, RunRecipe):
+                    if policy is None or len(stack) >= policy.max_depth or len(tree.runs) >= policy.max_runs:
+                        raise ValueError("the recipe tree reached max_depth or max_runs")
+                    if action.name not in self.recipes:
+                        raise ValueError(f"unknown child recipe {action.name!r}")
+                    current.status = "waiting"
+                    child_id = f"{tree.runs[0].run_id}.{len(tree.runs)}"
+                    child = RecipeRun(child_id, current.run_id, action.name, dict(action.inputs))
+                    tree.runs.append(child)
+                    stack.append(child)
+                    tree.snapshot()
+                    command = None
+                    continue
+                if policy is not None and action.kind not in policy.kinds:
+                    raise ValueError(f"the recipe tree does not allow {action.kind}")
+                return self.take(action, tree, number)
+        except Exception as exc:
+            # Only the direct recipient of an external result may ask to retry that step.
+            if policy is None or command is not None or (isinstance(exc, StepRejectedError) and completed is not None):
+                raise
+            # A plugin failure after a paid step must not invite a retry of that completed step.
+            error = f"{type(exc).__name__}: {exc}"[:1000]
+            tree.end("failed", error)
+            return self.take(Await(error), tree, number)
+        return self.take(Await(IDLE), tree, number)
 
     def start(
         self,
@@ -401,12 +657,27 @@ class ProgramRunner(StepRunner):
         inputs: dict[str, JsonValue],
         source: Literal["manual", "trigger"],
     ) -> tuple[RecipeDecision, ...]:
+        policy = self.settings
+        if policy is None or name not in policy.entrypoints:
+            raise ValueError(f"{name!r} is not a recipe entrypoint")
+        if run.status != "waiting" or tree.active is not None:
+            raise ValueError(f"a recipe can start only while waiting without an active run, currently {run.status}")
         decisions: list[RecipeDecision] = []
-        if tree.source == "manual" and tree.request_id:
-            decisions.append(PutState(receipt_key(tree.request_id), tree.request_digest))
-        following, state = self.programs.start(tree, request_id, name, inputs, source)
+        previous_id = tree.runs[0].run_id if tree.runs else None
+        identity = digest([policy.catalog, source, request_id, previous_id])
+        following = RunTree(policy.catalog, request_id, digest([name, inputs]), source, tree.cursor)
+        following.runs.append(RecipeRun(identity, None, name, inputs))
+        if previous_id is not None:
+            following.recent = [*tree.recent, previous_id][-RECENT_RUNS:]
+        following.snapshot()
+        if previous_id is not None:
+            if tree.source == "manual":
+                decisions.append(PutState(receipt_key(tree.request_id), tree.request_digest))
+            summary = tree.summary()
+            self.history = [*self.history, summary][-RECENT_RUNS:]
+            decisions.append(PutState(f"recipe_history_{previous_id}", summary))
         self.ready = True
-        decisions.extend(self.take(following, state, run.number + 1))
+        decisions.extend(self.drive(following, run.number + 1))
         return tuple(decisions)
 
     def manual(
@@ -419,7 +690,7 @@ class ProgramRunner(StepRunner):
         if len(request_id) > 256:
             raise ValueError("request_id must not exceed 256 characters")
         inputs = object_copy(arguments.get("inputs", {}))
-        tree = RunTree.read(run.procedure)
+        tree = self.tree(run)
         previous: JsonValue
         if tree.source == "manual" and request_id == tree.request_id:
             previous = tree.request_digest
@@ -429,69 +700,139 @@ class ProgramRunner(StepRunner):
             if previous != digest([name, inputs]):
                 raise ValueError("request_id already used with different recipe or inputs")
             return ()
-        if run.status != "waiting":
-            raise ValueError(f"a recipe can start only while waiting, currently {run.status}")
         return self.start(run, tree, request_id, name, inputs, "manual")
 
-    def command(self, run: RunState, command: str, arguments: Mapping[str, Any]) -> tuple[RecipeDecision, ...]:
-        tree = RunTree.read(run.procedure)
-        if command == STOP:
-            tree.end("stopped", "stopped by a client")
-            run = replace(run, procedure=asdict(tree))
-        if command == RESTART:
-            if run.status != "stopped":
-                raise ValueError(f"only a stopped recipe runner restarts, currently {run.status}")
-            return self.take(Await(IDLE), run.procedure, run.number + 1)
-        if command == RETRY and run.status == "paused":
-            if tree.actions >= self.programs.max_actions:
-                raise ValueError("the recipe tree reached max_actions")
-            tree.actions += 1
+    def command(
+        self, run: RunState, command: str, arguments: Mapping[str, Any], control: ControlQueries
+    ) -> tuple[RecipeDecision, ...]:
+        policy = self.settings
+        if policy is not None and command == RUN:
+            return self.manual(run, arguments, control)
+        tree = self.tree(run)
+        active = tree.active
+        args = dict(arguments)
+        if "expected_run_id" in args and (
+            policy is None or active is None or args.pop("expected_run_id") != active.run_id
+        ):
+            raise ValueError("expected_run_id must match the active run")
+        if "expected_step" in args and (policy is not None or command == "step"):
+            expected = args.pop("expected_step")
+            if type(expected) is not int or expected != run.number:
+                raise ValueError(f"expected_step must match the waiting step number {run.number}")
+        if policy is not None and command in (STOP, RETRY, RESTART) and args:
+            raise ValueError(f"{command} takes only run and step guards")
+        if command == RETRY:
+            if run.status != "paused" or run.step is None:
+                raise ValueError(f"only a paused procedure retries its step; this one is {run.status}")
+            step = run.step
+            if policy is not None:
+                if tree.actions >= policy.max_actions:
+                    raise ValueError("the recipe tree reached max_actions")
+                tree.actions += 1
+                run = replace(run, procedure=tree.snapshot())
+            retried = replace(run, status="running", reason=None, attempt=run.attempt + 1)
+            decision = self.asked(retried, step)
             self.ready = True
-            run = replace(run, procedure=asdict(tree))
-        return super().command(run, command, arguments)
+            return (*self.store(retried), decision)
+        if command == STOP:
+            if run.status not in ("running", "waiting", "paused"):
+                raise ValueError(f"the procedure is {run.status} already")
+            if policy is not None:
+                tree.end("stopped", "stopped by a client")
+                run = replace(run, procedure=tree.snapshot())
+            return self.store(replace(run, status="stopped", reason="stopped by a client", request_id=None))
+        if command == RESTART:
+            if policy is not None:
+                if run.status != "stopped":
+                    raise ValueError(f"only a stopped recipe runner restarts, currently {run.status}")
+                return self.take(Await(IDLE), tree, run.number + 1)
+            if run.status == "running":
+                raise ValueError("a running procedure restarts only after a stop, or while it waits or is paused")
+            self.ready = True
+            return self.begin(run.number + 1)
+        if active is not None and command in self.recipes[active.name].commands:
+            if run.status != "waiting":
+                raise ValueError(f"the procedure takes {command!r} only while it waits; it is {run.status}")
+            self.ready = True
+            return self.drive(tree, run.number, command=command, arguments=args)
+        names = ", ".join(sorted({RETRY, STOP, RESTART} | self.commands))
+        raise ValueError(f"a procedure takes the commands {names}, not {command!r}")
+
+    def automatic_job_samples(self, control: ControlQueries) -> tuple[str, ...]:
+        return self.inner.automatic_job_samples(control)
+
+    def trains_upload(self, sample_id: str, sample: TrajectorySample) -> bool:
+        return self.inner.trains_upload(sample_id, sample)
 
     def progress(self) -> RecipeProgress:
-        progress = super().progress()
-        trigger = self.programs.trigger
-        if self.run is None or self.run.status != "waiting" or trigger is None:
-            return progress
-        state = self.run.procedure
-        cursor = state.get("cursor") if isinstance(state, dict) else None
-        due = trigger.due_in_seconds(self.now, cursor)
-        if progress.due_in_seconds is not None:
-            due = progress.due_in_seconds if due is None else min(progress.due_in_seconds, due)
-        return replace(progress, due_in_seconds=due)
+        progress = self.inner.progress()
+        waits = self.run is None or self.run.status == "running"
+        due = progress.due_in_seconds
+        trigger = self.settings.trigger if self.settings is not None else None
+        if self.run is not None and self.run.status == "waiting" and trigger is not None:
+            tree = self.tree(self.run)
+            if tree.active is None:
+                delay = trigger.due_in_seconds(self.now, tree.cursor)
+                if delay is not None:
+                    due = delay if due is None else min(due, delay)
+        return replace(progress, background_work=progress.background_work or waits, due_in_seconds=due)
+
+    def close(self) -> None:
+        self.inner.close()
 
     def status(self) -> Mapping[str, JsonValue]:
-        if self.run is None:
-            return super().status()
-        state = self.run.to_json()
-        tree = RunTree.read(self.run.procedure)
-        commands = {
-            "running": [STOP],
-            "waiting": [RUN, STOP],
-            "paused": [RETRY, STOP] if tree.actions < self.programs.max_actions else [STOP],
-            "stopped": [RESTART],
-            "finished": [],
-        }
-        state["available_commands"] = commands[self.run.status]
-        state["procedure"] = {
-            "source": tree.source,
-            "request_id": tree.request_id,
-            "actions": tree.actions,
-            "runs": [
-                {
-                    "run_id": row.run_id,
-                    "parent_run_id": row.parent_run_id,
-                    "name": row.name,
-                    "status": row.status,
-                    "result": json_copy(row.result),
-                    "error": row.error,
-                }
-                for row in tree.runs
-            ],
-        }
-        return {**self.inner.status(), "procedure": state}
+        run = self.run
+        if run is None:
+            return {**self.inner.status(), STATE_KEY: None}
+        state = run.to_json()
+        tree = self.tree(run)
+        active = tree.active
+        policy = self.settings
+        recipe = self.recipes[active.name] if active is not None else None
+        if policy is not None:
+            steps = active.state.get("steps", []) if active is not None and isinstance(active.state, dict) else []
+            state["procedure"] = {
+                **tree.summary(),
+                "active_run_id": active.run_id if active is not None else None,
+                "steps": json_copy(steps),
+                "entrypoints": sorted(policy.entrypoints),
+                "history": json_copy(self.history),
+            }
+        if self.commands:
+            available = set() if run.status in ("stopped", "finished") else {STOP}
+            if run.status == "stopped" or (policy is None and run.status != "running"):
+                available.add(RESTART)
+            budget = policy is None or tree.actions < policy.max_actions
+            if run.status == "paused" and budget:
+                available.add(RETRY)
+            if run.status == "waiting":
+                if recipe is None or active is None:
+                    available.add(RUN)
+                else:
+                    try:
+                        options = recipe.step_options(active.state)
+                    except ValueError:
+                        # A remount can retain an older recipe's state until restart.
+                        options = None
+                    else:
+                        available.update(recipe.commands)
+                    if options is not None:
+                        if policy is not None and isinstance(options.get("kinds"), list):
+                            options["kinds"] = [
+                                k for k in cast(list[str], options["kinds"]) if budget and k in policy.kinds
+                            ]
+                        state["step_options"] = options
+                        if options.get("kinds") == []:
+                            available.discard("step")
+            state["available_commands"] = sorted(available)
+        return {**self.inner.status(), STATE_KEY: state}
 
 
-__all__ = ["RecipeRuns"]
+def with_runs(inner: RecipeAlgorithm, stages: PipelineSettings) -> RecipeAlgorithm:
+    """Bind the runtime's recipes to the same trainer in process and in the recipe host."""
+    if stages.runs is not None:
+        return StepRunner(inner, RunSettings.from_config(stages.runs), stages.algorithm_backend)
+    if stages.procedure is not None:
+        recipe = Recipe.referenced_class(stages.procedure).from_config(stages.procedure.config)
+        return StepRunner(inner, recipe, stages.algorithm_backend)
+    return inner

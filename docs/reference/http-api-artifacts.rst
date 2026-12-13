@@ -40,6 +40,11 @@ Lists the artifacts, newest first.
    ``active``, ``activated``, ``served`` : boolean
        Whether it is active, was ever active, and serves beside the active artifact.
 
+   ``isolated`` : boolean
+       Present and true for a candidate checkpoint from an isolated recipe run. The scenario lists the artifact
+       and accepts explicit evaluations. Publication and evaluation never activate it automatically. An operator
+       can select it explicitly.
+
    ``metrics``, ``record_progress`` : object
        The metrics of a training or sync row; and ``{high_water_sequence, high_water_offset}`` of the records that a
        training step used.

@@ -1,4 +1,4 @@
-"""``POST /reef/scenarios/{scenario}/recipe/commands`` gives the scenario's recipe a client's command."""
+"""Command a scenario's recipe and read a named run from its trainer."""
 
 import asyncio
 from pathlib import Path
@@ -15,6 +15,7 @@ from reef.control.recipe import Recipe
 TOKEN = "secret"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ROUTE = "/reef/scenarios/s/recipe/commands"
+RUNS = "/reef/scenarios/s/recipe/runs"
 
 
 @pytest.mark.integration
@@ -81,5 +82,70 @@ def test_a_client_reads_the_step_limits_and_can_correct_a_refused_command(tmp_pa
             finished = (await done.json())["status"]["procedure"]
             assert finished["status"] == "finished" and finished["procedure"]["steps"] == []
             assert finished["available_commands"] == ["restart"] and "step_options" not in finished
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_lookup_by_child_or_root_id_returns_the_public_tree_even_after_it_leaves_recent_history(
+    tmp_path: Path,
+) -> None:
+    recipes = {
+        "study": {
+            "implementation": "reef.control.recipe.program:Sequence",
+            "config": {"steps": [{"kind": "recipe", "name": "review"}]},
+        },
+        "review": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 1}},
+    }
+    stages = job_sized_stages(UploadRecipe.pipeline_spec(), {"recipes": recipes})
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe(training_mode="manual", pipeline_stages=stages))
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            for name in ("s", "other"):
+                assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": name})).status == 201
+
+            arguments = {"name": "study", "request_id": "r0", "inputs": {"private": "for the child"}}
+            started = await client.post(ROUTE, headers=AUTH, json={"command": "run", "arguments": arguments})
+            assert started.status == 200, await started.text()
+            waiting = (await started.json())["status"]["procedure"]["procedure"]
+            root, child = (row["run_id"] for row in waiting["runs"])
+            for run_id in (root, child):
+                response = await client.get(f"{RUNS}/{run_id}", headers=AUTH)
+                assert response.status == 200, await response.text()
+                assert response.headers["Cache-Control"] == "no-store"
+                summary = await response.json()
+                assert summary == {"request_id": "r0", "source": "manual", "actions": 1, "runs": waiting["runs"]}
+                fields = {"run_id", "parent_run_id", "name", "status", "result", "error"}
+                assert all(row.keys() == fields for row in summary["runs"])
+            assert (await client.get(f"{RUNS}/{root}")).status == 401
+            assert (await client.get(f"{RUNS}/{root}?component=unknown", headers=AUTH)).status == 400
+            for name in ("other", "missing"):
+                response = await client.get(f"/reef/scenarios/{name}/recipe/runs/{root}", headers=AUTH)
+                assert response.status == 404
+            for unknown in ("recipe_runs", "0" * 64, root + ".0", root + ".01", root + ".2", child + ".1"):
+                assert (await client.get(f"{RUNS}/{unknown}", headers=AUTH)).status == 404
+
+            finish = {"command": "finish", "arguments": {"reason": "Done."}}
+            ended = await client.post(ROUTE, headers=AUTH, json=finish)
+            assert ended.status == 200, await ended.text()
+            completed = (await ended.json())["status"]["procedure"]["procedure"]
+            for index in range(1, 12):
+                body = {"command": "run", "arguments": {"name": "study", "request_id": f"r{index}"}}
+                assert (await client.post(ROUTE, headers=AUTH, json=body)).status == 200
+                ended = await client.post(ROUTE, headers=AUTH, json=finish)
+                assert ended.status == 200, await ended.text()
+            recent = (await ended.json())["status"]["procedure"]["procedure"]["history"]
+            assert len(recent) == 10 and all(row["request_id"] != "r0" for row in recent)
+            for run_id in (root, child):
+                response = await client.get(f"{RUNS}/{run_id}?component=weights", headers=AUTH)
+                assert response.status == 200, await response.text()
+                assert await response.json() == {
+                    "request_id": "r0",
+                    "source": "manual",
+                    "actions": 1,
+                    "runs": completed["runs"],
+                }
+            assert (await client.get(f"{RUNS}/{root}.2", headers=AUTH)).status == 404
 
     asyncio.run(run())

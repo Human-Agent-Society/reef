@@ -29,11 +29,11 @@ class ScenarioStoreConflictError(ReefError):
     """A commit's expected commit number or content conflicts with the stored history."""
 
 
-#: The keys of a scenario's mounted recipe (``ScenarioSettings.recipe``): those of a ``recipe`` section that a mount
-#: sets, and the ``pipeline`` and ``activation`` sections.
-RECIPE_KEYS = ("implementation", "config", "samples", "jobs", "algorithm", "report", "pipeline", "activation")
-#: The keys of a mounted recipe whose value is an object.
-RECIPE_OBJECT_KEYS = ("config", "samples", "jobs", "algorithm", "pipeline", "activation")
+#: The sections that a recipe file places beside ``recipe``. A scenario mount stores them under their names.
+RECIPE_FILE_SECTIONS = ("pipeline", "activation", "recipes", "run_policy")
+#: All keys in a mount except ``implementation`` and ``report`` hold an object.
+RECIPE_OBJECT_KEYS = ("config", "samples", "jobs", "algorithm", *RECIPE_FILE_SECTIONS)
+RECIPE_KEYS = ("implementation", "report", *RECIPE_OBJECT_KEYS)
 
 
 #: The recipe class that a mount of a removed built-in recipe names instead (``OLDER_BUILTIN_RECIPES``).
@@ -104,9 +104,8 @@ class ScenarioSettings:
     to a JSON object. Each key of that object replaces the same key of the deployment's
     ``recipe.samples`` for the trainer of that component. An empty mapping changes no trainer. ``recipe`` is the
     recipe that the scenario mounts, as a JSON object with keys of ``RECIPE_KEYS``: ``implementation``, a non-empty
-    string, is required; ``report`` is a string; ``config``, ``samples``, ``jobs``, ``algorithm``, ``pipeline`` and
-    ``activation`` are objects. The keys have the meaning of the same keys of a ``recipe`` section, and ``pipeline``
-    and ``activation`` of the sections of those names. ``None`` mounts no recipe: the scenario runs the deployment's
+    string, is required. ``report`` is a string. The other keys hold the objects of the ``recipe`` section and
+    the sections beside it (``RECIPE_FILE_SECTIONS``). ``None`` mounts no recipe: the scenario runs the deployment's
     recipe. The scenario registry loads and checks the recipe before it stores it.
     Construction checks these types, and keeps its own copies of ``samples_config`` and ``recipe``.
 

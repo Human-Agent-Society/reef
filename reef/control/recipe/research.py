@@ -1,19 +1,20 @@
-"""Compare named training programs against a fixed starting artifact on the same evaluation tasks.
+"""Compare named training recipes against a fixed starting artifact on the same evaluation tasks.
 
-These programs request live work on the mounted weight trainer. Use ``live_training: true`` and allow
-``evaluate`` and ``train`` in RecipeRuns. Set ``activation: {module: never}`` on the mounted recipe if the
-comparison must leave serving unchanged. The programs only report a winner. The trainer still commits
-checkpoints, counts samples as trained and applies its activation rule to training and evaluation results.
-Explicit ``train_from`` keeps the default training start in place. Use a separate scenario for isolated trials.
+These recipes request real work on the mounted weight trainer. Use ``isolated_training: true`` and allow
+``evaluate`` and ``train`` in the run settings to compare candidates without automatic activation.
+With ``live_training: true`` the trainer's normal activation policy can serve candidates before the study ends.
+Every job uses training capacity and the mounted trainer's stages. The parent only reports a winner.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, Self
 
-from reef.control.recipe.program import RecipeProgram, RunContext, object_copy
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.context import RunContext, object_copy
 from reef.core.evaluation import ArtifactEvaluationSettings, RolloutScores, mean_score
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue, require_text
@@ -77,35 +78,40 @@ async def evaluate_artifact(
     }
 
 
-class TrainAndScore(RecipeProgram):
+@dataclass(frozen=True, kw_only=True)
+class TrainAndScore(Recipe):
     """Train once on the configured sample IDs with optional backend parameters, then score the new artifact.
 
     A parent supplies ``start`` and ``evaluation``. The child returns artifact_id, evaluation_id and mean_score.
     """
 
-    def __init__(self, config: Mapping[str, Any]) -> None:
-        if set(config) - {"samples", "parameters"}:
-            raise ValueError("TrainAndScore takes samples and optional parameters")
-        self.samples = distinct_names(config.get("samples"), "samples")
-        self.parameters = object_copy(config.get("parameters", {}))
+    sample_ids: tuple[str, ...]
+    parameters: dict[str, JsonValue]
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> Self:
         try:
-            return cls(object_copy(config))
+            if set(config) - {"samples", "parameters"}:
+                raise ValueError("TrainAndScore takes samples and optional parameters")
+            return cls(
+                sample_ids=distinct_names(config.get("samples"), "samples"),
+                parameters=object_copy(config.get("parameters", {})),
+            )
         except ValueError as exc:
             raise PluginConfigError(f"invalid TrainAndScore config: {exc}") from exc
 
     async def run(self, ctx: RunContext) -> JsonValue:
         start = require_text(ctx.inputs.get("start"), "start")
         evaluation = evaluation_request(ctx.inputs.get("evaluation"))
+        if "samples" in ctx.inputs and ctx.inputs["samples"] != list(self.sample_ids):
+            raise ValueError("the requested samples differ from TrainAndScore's configured samples")
         job = await ctx.train(
             {
                 "text": "Train one research candidate",
                 "session": "",
                 "artifact_id": "",
                 "train_from": start,
-                "samples": list(self.samples),
+                "samples": list(self.sample_ids),
                 "parameters": self.parameters,
             }
         )
@@ -113,31 +119,47 @@ class TrainAndScore(RecipeProgram):
         return await evaluate_artifact(ctx, artifact, evaluation)
 
 
-class AutoResearcher(RecipeProgram):
+@dataclass(frozen=True, kw_only=True)
+class AutoResearcher(Recipe):
     """Score the input artifact ``start``, then call the named candidates in order with the same start and evaluation.
 
     Config holds a nonempty list of distinct child names, one evaluation request without an artifact and an
-    optional finite target_score. Each child must return a scored artifact as TrainAndScore does. At the target
-    or the end of the list, return the highest scoring entry and all the results in order. Ties keep the earlier
-    entry. A null recipe names the baseline.
+    optional finite target_score. For a plain weight recipe, supply samples in the config or the run inputs.
+    The parent scores each trained artifact unless the child already scored it, as TrainAndScore does.
+    At the target or the end of the list, return the highest scoring entry and all the results in order.
+    Ties keep the earlier entry. A null recipe names the baseline.
     """
 
-    def __init__(self, config: Mapping[str, Any]) -> None:
-        if set(config) - {"candidates", "evaluation", "target_score"}:
-            raise ValueError("AutoResearcher takes candidates, evaluation and optional target_score")
-        self.candidates = distinct_names(config.get("candidates"), "candidates")
-        self.evaluation = evaluation_request(config.get("evaluation"))
-        self.target_score = score_value(config["target_score"], "target_score") if "target_score" in config else None
+    candidates: tuple[str, ...]
+    evaluation: dict[str, JsonValue]
+    target_score: float | None = None
+    sample_ids: tuple[str, ...] | None = None
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> Self:
         try:
-            return cls(object_copy(config))
+            if set(config) - {"candidates", "evaluation", "target_score", "samples"}:
+                raise ValueError("AutoResearcher takes candidates, evaluation and optional target_score and samples")
+            return cls(
+                candidates=distinct_names(config.get("candidates"), "candidates"),
+                evaluation=evaluation_request(config.get("evaluation")),
+                target_score=score_value(config["target_score"], "target_score") if "target_score" in config else None,
+                sample_ids=distinct_names(config["samples"], "samples") if "samples" in config else None,
+            )
         except ValueError as exc:
             raise PluginConfigError(f"invalid AutoResearcher config: {exc}") from exc
 
     async def run(self, ctx: RunContext) -> JsonValue:
         start = require_text(ctx.inputs.get("start"), "start")
+        inputs: dict[str, JsonValue] = {"start": start, "evaluation": self.evaluation}
+        sample_ids = self.sample_ids
+        for key in ("samples", "sample_ids"):
+            if key in ctx.inputs:
+                if sample_ids is not None:
+                    raise ValueError("supply samples once, in the recipe or the run inputs")
+                sample_ids = distinct_names(ctx.inputs[key], key)
+        if sample_ids is not None:
+            inputs["samples"] = list(sample_ids)
         best = await evaluate_artifact(ctx, start, self.evaluation)
         best["recipe"] = None
         best_score = score_value(best["mean_score"], "mean_score")
@@ -145,13 +167,17 @@ class AutoResearcher(RecipeProgram):
         for name in self.candidates:
             if self.target_score is not None and best_score >= self.target_score:
                 break
-            candidate = await ctx.run_recipe(name, {"start": start, "evaluation": self.evaluation})
+            candidate = await ctx.run_recipe(name, inputs)
             if not isinstance(candidate, dict):
-                raise ValueError(f"candidate {name!r} must return a scored artifact")
+                raise ValueError(f"candidate {name!r} must return a trained or scored artifact")
+            artifact = require_text(candidate.get("artifact_id"), "artifact_id")
+            if "mean_score" not in candidate and "evaluation_id" not in candidate:
+                require_text(candidate.get("job_id"), "job_id")
+                candidate = await evaluate_artifact(ctx, artifact, self.evaluation)
             score = score_value(candidate.get("mean_score"), "mean_score")
             entry: dict[str, JsonValue] = {
                 "recipe": name,
-                "artifact_id": require_text(candidate.get("artifact_id"), "artifact_id"),
+                "artifact_id": artifact,
                 "evaluation_id": require_text(candidate.get("evaluation_id"), "evaluation_id"),
                 "mean_score": score,
             }

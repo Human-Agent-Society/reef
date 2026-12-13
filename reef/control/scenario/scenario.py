@@ -516,6 +516,19 @@ class Scenario:
         with self.snapshot_queries.publication_lock:
             return self.snapshot_queries.artifacts(self._committer.commit_number, self._committer.component_names())
 
+    def isolated_artifact(self, artifact_id: str) -> bool:
+        """Whether an isolated job published this artifact. A multi-component checkpoint also carries unchanged
+        components whose activation rules still apply."""
+        for record in reversed(self.store.history()):
+            if not record.isolated or not (ids := record.artifact_ids):
+                continue
+            if record.component is None:
+                if artifact_id in ids.values():
+                    return True
+            elif ids.get(record.component) == artifact_id:
+                return True
+        return False
+
     def artifacts(self) -> tuple[dict[str, Any], ...]:
         """Public artifact catalog, with opaque artifact identities and component-specific parent links."""
         with self.snapshot_queries.publication_lock:

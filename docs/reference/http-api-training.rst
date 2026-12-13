@@ -31,7 +31,7 @@ Queues a training request. A training commit uses it and stores ``training_reque
    ``agent_record_id`` : string
        A non-empty request ID. An identical retry returns the stored request while Reef keeps it.
        Reef reserves IDs that start with ``recipe:`` or that start with ``training:`` and contain ``:recipe:``
-       for training requests that recipes file.
+       for training requests that recipes file. Only a recipe can set the internal ``isolated`` field.
 
    ``samples`` : list
        Distinct IDs of samples of one kind for the job (``GET .../samples``). A stage that does not read requests
@@ -47,7 +47,9 @@ Queues a training request. A training commit uses it and stores ``training_reque
    ``train_from`` : string
        The job's start; default the training start. Without it, jobs run one at a time and each checkpoint moves the
        training start. With it, the start stays, and jobs run at once when the backend and ``training.max-jobs``
-       allow (Tinker does). A waiting request blocks later ones.
+       allow (Tinker does). A waiting request blocks later ones. To use an isolated candidate for a live job,
+       first select it as the active artifact or the training start. Isolated jobs can build on one another
+       without changing either selection.
 
    ``parameters`` : object
        Weight recipes: job parameters over the recipe's, which are over the backend's own defaults, at most

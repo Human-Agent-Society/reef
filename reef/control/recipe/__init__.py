@@ -27,14 +27,14 @@ weights or the harness*. This package holds everything a method binds to:
 - ``activation`` — ``ScenarioActivation``: the activation of a scenario's recipe, which answers ``ArtifactMade``
   and ``ArtifactEvaluated`` with ``Activate`` or ``KeepInactive``. The committer and the evaluation results act on
   its answer.
-- ``procedure`` — ``Procedure``, the class that decides the steps that control takes for a scenario (an
-  evaluation, a processing of trajectories, a training), and ``StepRunner``, which runs one around the recipe of
-  the stage classes.
-- ``program`` — ``RecipeProgram`` and ``RunContext`` for writing deterministic programs that await steps and
-  call other programs. ``runs`` runs them on one trainer. ``triggers`` chooses when to start a named program.
-- ``research`` — ``AutoResearcher`` compares training candidates from a fixed start on the same evaluation tasks.
-- ``rounds`` — ``Rounds``, the procedure that improves an artifact in rounds of rollouts, processing, training and
-  scoring.
+- ``context`` — ``RunContext`` gives one invocation its inputs, steps and calls to other recipes.
+- ``program`` — deterministic replay and ``Sequence``, a recipe with a fixed list of calls.
+- ``runs`` — ``StepRunner`` runs all recipes on one trainer. It checks permissions and stores run history.
+  ``triggers`` chooses when a runtime starts a configured recipe. ``procedure`` keeps existing imports working.
+- ``training`` — a weight recipe trains one job with its configured objective and parameters.
+- ``research`` — ``AutoResearcher`` compares candidates from one start on the same evaluation tasks.
+- ``rounds`` — ``Rounds`` improves an artifact in rounds of rollouts, processing, training and scoring.
+- ``directed`` — ``Directed`` waits for an agent or a person to choose each step within configured limits.
 - ``host`` — a recipe in its own process: the frames between control and the recipe, the recipe's server,
   control's ``RecipeChannel`` and the ``SubprocessHost`` that starts one.
 - ``interface`` — the decision interface of RFC #1861: the events that control gives a recipe, the decisions
@@ -77,11 +77,10 @@ from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.composite import CompositeRecipe
 from reef.control.recipe.config import load_recipe_config
 from reef.control.recipe.config_fields import config_field
+from reef.control.recipe.context import Checkpoint, RunContext
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import build_recipe, load_recipe
-from reef.control.recipe.program import RecipeProgram, RunContext
 from reef.control.recipe.registry import recipe_class_for
-from reef.control.recipe.runs import RecipeRuns
 from reef.core.activation import ActivationRule
 from reef.core.evaluation import Evaluation, VersionScores
 from reef.core.reports import Report
@@ -92,14 +91,13 @@ from reef.train.objectives import WeightAlgorithm
 
 __all__ = [
     "ActivationRule",
+    "Checkpoint",
     "CompositeRecipe",
     "Evaluation",
     "HarnessAlgorithm",
     "Jobs",
     "Recipe",
     "RecipeConfigError",
-    "RecipeProgram",
-    "RecipeRuns",
     "Report",
     "ReportSamples",
     "RunContext",

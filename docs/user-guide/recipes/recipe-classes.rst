@@ -1,10 +1,10 @@
 Recipe classes
 ==============
 
-A recipe names three classes, ``report``, ``samples`` and ``evaluation``, its ``algorithm``, which is a built-in
-name of the training backend or a class, and the ``jobs`` class that belongs to the samples and has a default. This page gives the full contract of each base class: its methods, the rules that a subclass follows, the types that it reads and returns,
-and the classes that Reef has. To learn how the classes fit together, read
-`Write a recipe <../../developer-guide/write-a-recipe.rst>`__ first.
+Reef uses one ``Recipe`` class for the recipe a scenario mounts and for recipes called by name.
+A mounted training recipe selects the classes that turn records into jobs and decide whether new artifacts serve.
+The table shows when Reef uses each class. For a walkthrough, see
+`Write a recipe <../../developer-guide/write-a-recipe.rst>`__.
 
 .. list-table::
    :header-rows: 1
@@ -35,8 +35,8 @@ and the classes that Reef has. To learn how the classes fit together, read
      - When training publishes a new version, or when its evaluation finishes
        (`When control asks`_)
 
-A recipe file can also name a ``procedure``: a class that decides the steps that Reef takes for a scenario, one after
-the other (`Procedure`_).
+When a client, trigger or parent calls a recipe, ``run(ctx)`` decides which steps to take and what to return.
+See `Run a recipe`_ for training, evaluation and calls to other recipes.
 
 Report
 ------
@@ -481,214 +481,206 @@ whose config has defaults. The "Config" column says where each class gets its va
 (`the activation section <recipe-file.rst#the-activation-section>`__). For a weight recipe, that section
 replaces the recipe's ``evaluation`` class, and a scenario's ``activation`` setting replaces both.
 
-Procedure
----------
+Run a recipe
+------------
 
-A procedure decides what a scenario does next: evaluate an artifact, process the trajectories of an evaluation, or
-train. Use one for a method that takes its own steps in a fixed or a changing order, such as rounds of rollouts,
-training and scoring. A recipe without a procedure trains from the records that arrive, as the other sections of this
-page describe. A recipe file names the class in ``pipeline.procedure``
-(`The recipe file <recipe-file.rst#a-procedure>`__).
+A call to ``Recipe.run(ctx)`` starts one run. The same class can run directly, as a child of another recipe,
+or both. A recipe holds configuration. Each run has its own inputs, progress and result. For a first call
+without Python code, `train one isolated candidate <recipe-file.rst#train-one-isolated-candidate>`__.
 
-.. code:: text
-
-   class Procedure:                               # reef/control/recipe/procedure.py
-       commands: frozenset[str] = frozenset()
-       accepts_unpublished_training: bool = False
-       @classmethod
-       def from_config(cls, config: Mapping[str, Any]) -> Self
-       def next_step(self, state, step, result) -> tuple[Step | Finish | Await, state]
-       def step_options(self, state) -> dict[str, JsonValue] | None
-       def command(self, state, name, arguments) -> tuple[Step | Finish | Await, state]
-
-- ``from_config`` builds the procedure from ``pipeline.procedure.config``. Raise ``PluginConfigError`` for a config
-  that the procedure refuses.
-- Control calls ``next_step`` when the procedure starts and each time a step ends.
-
-  - ``state`` is the state that the last call returned, a JSON value. It is ``None`` at the first call.
-  - ``step`` is the step that just ended, and ``result`` its result. Both are ``None`` at the first call.
-  - The result is the next step, ``Finish(reason)`` or ``Await(reason)``, and the new state.
-
-- Keep nothing in the object. The state is all that Reef keeps over a restart of control, so the procedure reads
-  only its arguments.
-- The procedure gets only the steps that ended well. A step that fails pauses the procedure (`A paused procedure`_).
-- ``Await(reason)`` makes the procedure wait for a client. ``commands`` names the commands that it then takes, and
-  Reef calls ``command`` with the command's name and its ``arguments``. ``command`` returns what ``next_step``
-  returns. It raises ``ValueError`` for a command that it refuses, and the client gets the message
-  (`A procedure that a client drives`_).
-- For a ``step`` command, ``step_options`` can return a JSON object describing the options while the procedure
-  waits. Reef then checks and removes any ``expected_step`` before calling ``command``. The default returns ``None``.
-
-A ``Step`` has a ``kind`` and a ``request``:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 14 43 43
-
-   * - ``kind``
-     - ``request``
-     - ``result``
-   * - ``evaluate``
-     - The body of an evaluation request of the scenario
-       (`Evaluations <../../reference/http-api-evaluation.rst>`__). Name the ``artifact_id`` and exactly one of
-       ``harness`` and ``model``. Omit ``start_id``.
-     - ``evaluation_id``, ``mean_score`` and ``evaluation``, the score of each rollout.
-   * - ``process``
-     - The request of the deployment's trajectory processor. Reef's own processor takes ``evaluation_id``, an ended
-       evaluation of the scenario, ``name``, the title of the trajectory set that it writes, and optionally
-       ``min_score``. It keeps the scored rollouts with at least that score, or every scored rollout. A deployment
-       can have another processor, with a request of its own.
-     - Reef's processor returns the set name (``set``), scored rollouts read (``read``) and kept (``kept``), and
-       trajectories written (``trajectory_count``). One rollout can have several scored conversations.
-   * - ``train``
-     - The body of a `training request <../../reference/http-api-training.rst#request-training>`__.
-       Include ``text``, ``session`` and ``artifact_id``. The last two can be empty strings. Use ``train_from`` to
-       choose the starting artifact.
-     - ``request_id``, ``job_id``, ``artifact_id``, the artifact of the job's last checkpoint, and the job's
-       ``metrics``.
-
-By default, a job that produces no artifact pauses the procedure. Set ``accepts_unpublished_training = True``
-to receive a result when selection rejects the candidate or the job skips training. The result has a null
-``artifact_id``, an ``outcome`` of ``rejected`` or ``skipped``, and a ``reason``. A failed job always pauses the
-procedure.
-
-This procedure evaluates the artifact of its config once, and then finishes:
+To write a recipe, subclass ``Recipe`` and implement ``async def run(self, ctx)``. For example, this recipe
+trains on two batches in sequence. The second job starts from the first job's artifact.
 
 .. code:: python
 
-   class EvaluateOnce(Procedure):
-       def __init__(self, artifact_id: str) -> None:
-           self.artifact_id = artifact_id
+   from reef.control.recipe import Recipe, RunContext
+   from reef.core.values import JsonValue
 
-       @classmethod
-       def from_config(cls, config):
-           return cls(config["artifact_id"])
 
-       def next_step(self, state, step, result):
-           if step is None:
-               request = {"artifact_id": self.artifact_id, "harness": {"name": "terminus-2"}}
-               return Step("evaluate", request), {"scores": []}
-           return Finish("the artifact has its score"), {"scores": [result["mean_score"]]}
+   class TwoBatches(Recipe):
+       async def run(self, ctx: RunContext) -> JsonValue:
+           start = ctx.inputs["start"]
+           first = await ctx.run_recipe("fit", {"start": start, "samples": ctx.inputs["first"]})
+           if not isinstance(first, dict) or not isinstance(first.get("artifact_id"), str):
+               raise ValueError("fit must return an artifact ID")
+           return await ctx.run_recipe("fit", {"start": first["artifact_id"], "samples": ctx.inputs["second"]})
 
-- ``next_step`` raises ``StepRejectedError`` for a result that the procedure cannot go on from, such as an evaluation
-  whose rollouts have no score. The procedure then pauses, and a retry runs the step again.
+Install the class where Reef loads recipes. Add it to ``recipes`` beside ``fit`` and include its name in
+``run_policy.entrypoints``. Pass ``start`` and two lists of sample IDs, ``first`` and ``second``.
+Use ``config_field`` for settings. A class with its own config format can override
+``from_config(cls, config)`` and raise ``PluginConfigError`` for invalid settings.
+
+What a call can do
+~~~~~~~~~~~~~~~~~~
+
+``ctx.inputs`` is the call's JSON object. ``ctx.run_id`` identifies this named call, even after a restart.
+Return a JSON value. Await one context operation at a time.
+The caller waits for the result before making its next decision.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 44 34
+
+   * - Operation
+     - Input
+     - Result
+   * - ``ctx.run_recipe(name, inputs)``
+     - A name from ``recipes``. Each call receives only the inputs you pass. Omit them for an empty object.
+     - The value the child returns.
+   * - ``ctx.evaluate(request)``
+     - An `evaluation request <../../reference/http-api-evaluation.rst>`__.
+       Give ``artifact_id`` and exactly one of ``harness`` and ``model``. Omit ``start_id``.
+     - ``evaluation_id``, ``mean_score`` and ``evaluation`` with each rollout's score.
+   * - ``ctx.process(request)``
+     - The deployment's trajectory processor defines the request. Reef's processor takes ``evaluation_id``,
+       a set title ``name`` and optionally ``min_score``. It keeps scored rollouts at or above that score.
+     - Reef's processor returns ``set``, ``read``, ``kept`` and ``trajectory_count``.
+       One rollout can have several scored conversations.
+   * - ``ctx.train(request)``
+     - A `training request <../../reference/http-api-training.rst#request-training>`__.
+       Include ``text``, ``session`` and ``artifact_id``. The last two can be empty strings.
+       Use ``train_from`` to pin the start. The run policy controls isolation.
+     - ``request_id``, ``job_id``, ``artifact_id`` of the job's last checkpoint, and ``metrics``.
+
+Reef replays ``run`` from the beginning with recorded results until the next action. Use only the context
+and deterministic calculations. Avoid I/O, clock reads, random sampling and changes to shared state.
+Replay fails if an earlier action's kind or request changes. Keep the saved state within 4 MiB.
+Return IDs and scores for large results. Change ``run_policy.revision`` when you change installed code.
+
+A named weight recipe
+~~~~~~~~~~~~~~~~~~~~~
+
+``WeightTrainingRecipe.run`` requests one job. It accepts either form of ``inputs``.
+
+- ``{"start": "M0", "samples": ["sample-1"]}`` supplies a pinned start and distinct sample IDs.
+  A data trigger supplies ``sample_ids`` in place of ``samples``. An optional ``evaluation`` belongs to the caller.
+- ``{"request": {"train_from": "M0", "sets": [{"name": "examples"}]}}`` selects trajectory sets.
+  The request can include ``samples``, ``text``, ``session`` and ``artifact_id``.
+
+The recipe supplies its own objective and job parameters for the installed backend. Callers cannot
+override them through ``inputs``. Control merges these parameters over the mounted trainer's defaults.
+The trainer checks the samples and builds the job. The recipe returns ``job_id`` and ``artifact_id``.
+
+A set identifies trajectory data. A trainer that only builds task jobs identifies task data.
+When the trainer cannot determine the kind from sample IDs before dispatch, the recipe must supply
+identical parameters for both kinds. A task-only recipe requires a task-only trainer.
 
 Call another recipe
 ~~~~~~~~~~~~~~~~~~~
 
-Use ``reef.control.recipe.runs:RecipeRuns`` to run named programs on one trainer. Each call creates a run.
-The same program can start directly or run inside another program. Only a run has a parent. The caller waits
-for the result before it continues. All programs use the current scenario's samples, jobs and activation rule.
-
-**Compare two training settings.** Start with a weight recipe in manual training mode. Keep its samples class
-and jobs class. Set the top-level ``activation`` and the ``procedure`` in ``pipeline`` as shown here. Replace
-``holdout``, the harness, sample IDs and backend parameters with ones your scenario supports.
+``AutoResearcher`` compares named recipes against the same starting artifact. For example, use the
+`isolated SFT file <recipe-file.rst#train-one-isolated-candidate>`__ on Tinker. Replace ``recipes``
+and ``run_policy`` with the sections below. Choose a task from the scenario's evaluation split,
+a supported harness and a training sample.
 
 .. code:: yaml
 
-   activation:
-     module: never
-   pipeline:
-     procedure:
-       module: reef.control.recipe.runs:RecipeRuns
+   recipes:
+     research:
+       implementation: reef.control.recipe.research:AutoResearcher
        config:
-         revision: v1
-         entrypoints: [research]
-         kinds: [evaluate, train]
-         live_training: true
-         recipes:
-           research:
-             module: reef.control.recipe.research:AutoResearcher
-             config:
-               candidates: [small, large]
-               target_score: 0.8
-               evaluation:
-                 task_names: [holdout]
-                 harness: {name: terminus-2}
-                 rollouts_per_task: 1
-           small:
-             module: reef.control.recipe.research:TrainAndScore
-             config: {samples: [sample-1], parameters: {learning_rate: 0.00001}}
-           large:
-             module: reef.control.recipe.research:TrainAndScore
-             config: {samples: [sample-1], parameters: {learning_rate: 0.00002}}
+         candidates: [small, large]
+         samples: [sample-1]
+         target_score: 0.8
+         evaluation:
+           task_names: [holdout]
+           harness: {name: terminus-2}
+           rollouts_per_task: 2
+     small:
+       implementation: reef.control.recipe:WeightTrainingRecipe
+       config:
+         job-parameters: {objective: sft, learning_rate: 0.00001}
+     large:
+       implementation: reef.control.recipe:WeightTrainingRecipe
+       config:
+         job-parameters: {objective: sft, learning_rate: 0.00002}
+   run_policy:
+     entrypoints: [research]
+     kinds: [evaluate, train]
+     isolated_training: true
 
-Training requires both ``train`` in ``kinds`` and ``live_training: true``. These jobs write checkpoints and
-count samples as trained. The ``never`` activation rule keeps the served artifact in place. Use a separate
-scenario if the comparison must leave the training history unchanged.
-
-Send this body to ``POST /reef/scenarios/{scenario}/recipe/commands``. Replace ``M0`` with a starting artifact
-ID from the scenario. Reuse ``request_id`` only when resending the same request. A resend returns the current
-status without starting another run.
+Mount the file. Send this body to `the command endpoint <../../reference/http-api-scenarios.rst#give-the-recipe-a-command>`__.
+Replace ``M0`` with an artifact of the scenario.
 
 .. code:: json
 
    {"command": "run", "arguments": {"name": "research", "request_id": "study-1", "inputs": {"start": "M0"}}}
 
-``AutoResearcher`` scores the starting artifact. It then calls each candidate in order with that same start and
-evaluation. Each ``TrainAndScore`` trains once and scores the new artifact. Every requested rollout must have a
-score. The comparison stops when the best score reaches the optional ``target_score`` or all candidates finish.
-The first run returns the best artifact, its mean score and evaluation ID, and all results in order. Ties keep the
-earlier entry. A null ``recipe`` in the result means the starting artifact won.
+#. The parent scores ``M0`` on ``holdout``. If the mean reaches ``target_score``, it finishes immediately.
+#. Otherwise ``small`` trains from ``M0``. The parent evaluates the resulting artifact on the same tasks.
+#. If the best score is still below the target, ``large`` trains from ``M0`` on the same data.
+   The parent scores its artifact. Omit ``target_score`` to try every candidate.
 
-The procedure returns to ``waiting`` after the comparison. Its own state shows the latest ``runs``, each with
-``run_id``, ``parent_run_id``, ``name``, ``status``, ``result`` and ``error``. A new start replaces that view.
-A failed external step pauses the procedure for ``retry`` or ``stop``. An error in program code ends the active
-runs as ``failed``. A new start needs a new request ID.
+Every requested rollout must have a score. The first run returns the best ``artifact_id``, ``mean_score``,
+``evaluation_id`` and ``recipe``, plus all ``results`` in order. Ties keep the earlier entry.
+A null ``recipe`` means the baseline won. The comparison reports the winner and leaves selection to you.
 
-**Choose how to start.** One trainer runs one tree of calls at a time. A manual start while busy is refused.
-``entrypoints`` lists the programs a command or trigger can start. It defaults to all names in ``recipes``.
-Programs can call any configured name. To start automatically, set one ``trigger`` in the procedure config.
+To supply samples at start, move ``samples`` from ``research.config`` to the run inputs. To vary data by
+candidate, omit the shared samples and use ``reef.control.recipe.research:TrainAndScore`` with each
+candidate's ``config.samples`` and optional ``config.parameters``. This child trains and scores its own artifact.
+The parent supplies the same ``start`` and ``evaluation`` to each child and uses its returned score.
 
-- ``{name: research, interval_seconds: 3600, inputs: {start: M0}}`` starts on the first idle poll and then
-  at most once per hour. Missed intervals produce one start.
-- ``{name: fit, new_samples: 32}`` starts a program named ``fit`` when 32 fresh training samples are available.
-  Write that program to read the selected IDs from ``ctx.inputs["sample_ids"]``. The trigger waits while a job
-  runs and tracks at most 10,000 offered sample IDs that still await training.
+Combine built-in recipes
+~~~~~~~~~~~~~~~~~~~~~~~~
 
-**Write a program.** Install a trusted subclass of ``RecipeProgram`` in the recipe host. Implement
-``from_config`` and ``async def run(self, ctx)``. For example, this program calls a configured program twice,
-starting the second call from the artifact returned by the first.
+``reef.control.recipe.program:Sequence`` calls named recipes in order. Each receives the original inputs.
+The sequence returns the last result. A step can also specify ``kind: evaluate``, ``process`` or ``train``
+and a fixed ``request``. To use an earlier result in a later request, write a ``run`` method as above.
 
-.. code:: python
+For example, let a client choose a baseline check before automatic rounds. On the isolated SFT trainer,
+replace ``recipes`` and ``run_policy`` with the sections below. Set ``start_artifact_id`` to the artifact
+to improve. Use two different task names from the scenario's evaluation split.
 
-   from reef.control.recipe import RecipeProgram
+.. code:: yaml
 
-   class TwoRounds(RecipeProgram):
-       @classmethod
-       def from_config(cls, config):
-           return cls()
+   recipes:
+     study:
+       implementation: reef.control.recipe.program:Sequence
+       config:
+         steps:
+           - {kind: recipe, name: review}
+           - {kind: recipe, name: improve}
+     review:
+       implementation: reef.control.recipe.directed:Directed
+       config: {max_steps: 3, kinds: [evaluate]}
+     improve:
+       implementation: reef.control.recipe.rounds:Rounds
+       config:
+         start_artifact_id: M0
+         harness: {name: terminus-2}
+         rollout: {task_names: [practice]}
+         score: {task_names: [holdout]}
+         training_recipe: fit
+         max_rounds: 2
+     fit:
+       implementation: reef.control.recipe:WeightTrainingRecipe
+       config:
+         job-parameters: {objective: sft}
+   run_policy:
+     entrypoints: [study]
+     kinds: [evaluate, process, train]
+     isolated_training: true
 
-       async def run(self, ctx):
-           first = await ctx.run_recipe("fit", {"start": ctx.inputs["start"]})
-           return await ctx.run_recipe("fit", {"start": first["artifact_id"]})
-
-Use only JSON inputs and results. Await ``ctx.run_recipe(name, inputs)``, ``ctx.evaluate(request)``,
-``ctx.process(request)`` or ``ctx.train(request)``. The last three take the step requests described above.
-Reef reruns the program from its beginning and supplies recorded results at each await. Keep the code
-deterministic. Do no I/O, clock reads or random sampling in the program. Change ``revision`` when you change
-the program code. A changed config stops an unfinished run on restore. A replay that requests a different
-action fails the active runs.
-
-The entire tree shares ``kinds`` (default ``[evaluate, process]``), ``max_depth`` (8), ``max_runs`` (32)
-and ``max_actions`` (128). Depth and run count include the first run. Actions include calls to other programs
-and explicit retries. Keep replay state under 4 MiB. Return artifact IDs and scores instead of large data.
+Start ``study`` with the ``run`` command. The parent waits for ``review``. Send ``step`` to evaluate an
+artifact. Sending ``finish`` or reaching the third step starts ``improve``. It calls ``fit`` once per
+training round. To end the entire study, send ``stop``.
 
 Rounds
 ~~~~~~
 
-``reef.control.recipe.rounds:Rounds`` improves an artifact in rounds:
+``reef.control.recipe.rounds:Rounds`` improves an artifact in rounds. It uses the configured
+``start_artifact_id``. If you pass ``inputs.start``, the two IDs must agree.
 
 #. Round 0 scores the start artifact on the scoring tasks.
 #. Each later round evaluates its artifact on the rollout tasks. The rollouts are the round's data.
 #. The deployment's trajectory processor turns the rollouts into a trajectory set.
-#. A training request trains a new artifact.
+#. The round trains a new artifact, either directly or through a named recipe.
 #. An evaluation scores the new artifact on the scoring tasks. The round improved when its score is more than
    ``min_improvement`` above the best score before it.
 
-To let a person serve the best artifact, set ``activation.module`` to ``never``. The procedure's state holds each round
-(its evaluations, its set, its training request and job, its new artifact, its score) and ``best``, the number of the
-round with the highest score.
+The named call returns a ``rounds`` list. Each entry summarizes a round
+(its evaluations, its set, its training request and job, its new artifact, its score). ``best`` identifies the
+highest scoring round by number.
 
 .. list-table::
    :header-rows: 1
@@ -713,7 +705,8 @@ round with the highest score.
        for the set that the run writes. The processor must return ``set`` and ``kept``.
      - ``{}``
    * - ``set_prefix``
-     - The name that a round gives its set is ``<set_prefix> round <number>``.
+     - A named run requests ``<set_prefix> round <number> <run_id>``. The ID stays the same on restart.
+       An older single-recipe file omits it.
      - ``rounds``
    * - ``data_policy``
      - ``all_rounds`` trains each round from the start artifact on the sets of every round. ``this_round`` trains
@@ -723,7 +716,11 @@ round with the highest score.
      - The artifact of a round's rollouts: the ``best`` one so far, or the ``newest``.
      - ``best``
    * - ``parameters``
-     - The ``parameters`` of each training request.
+     - Job parameters for a direct training request. Omit when using ``training_recipe``.
+     - none
+   * - ``training_recipe``
+     - Child name in ``recipes``. The child receives ``inputs.request`` with ``train_from`` and ``sets``.
+       It supplies its own parameters and returns ``job_id`` and ``artifact_id``.
      - none
    * - ``max_concurrent_rollouts``
      - The limit of each evaluation.
@@ -732,7 +729,7 @@ round with the highest score.
      - The rounds after round 0, from 1 to 20.
      - 3
    * - ``patience``
-     - The procedure finishes after this many rounds in a row without improvement.
+     - Finish after this many rounds in a row without improvement.
      - never
    * - ``min_improvement``
      - From 0 to 1.
@@ -747,51 +744,72 @@ round with the highest score.
      - 1
 
 An evaluation scores an artifact only when at least ``min_scored_fraction`` of its scheduled rollouts has a score.
-Otherwise the procedure pauses: the rollouts without a score are failures of the infrastructure, not results.
+Otherwise the run pauses. Missing scores indicate infrastructure failures.
 
 **Rounds on one set of tasks.** Leave ``score`` out, and set ``rollout_with: newest``, to raise the score on the
 rollout tasks themselves. The rollouts of a round then also score the artifact that made them, so a round has one
-evaluation: round 1 makes its rollouts with the start artifact, which gives the score of round 0, and each later
-round makes them with the artifact of the round before. The score of such rounds says nothing of other tasks.
+evaluation. Round 1 uses the starting artifact and gives the score of round 0. Later rounds use the previous
+round's artifact. A final evaluation scores the last artifact. These scores measure only the rollout tasks.
 
-A procedure that a client drives
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Directed
+~~~~~~~~
 
-``reef.control.recipe.directed:Directed`` lets a client, such as an agent, read each result and choose the next
-step. Check ``pipeline.procedure`` in the scenario's entry of ``GET /reef/status``. When its ``status`` is
-``waiting``, `give the recipe a command
-<../../reference/http-api-scenarios.rst#give-the-recipe-a-command>`__.
+``reef.control.recipe.directed:Directed`` waits for a client to choose each step. It can be a child
+such as ``review`` above or a separate entrypoint. For a client that also processes trajectories and
+trains, use these sections on the same SFT trainer.
 
-- ``step`` takes ``kind`` and ``request`` as in the table above. Optionally give a ``note`` explaining the step.
-- ``finish`` ends the procedure with a required ``reason``. Both ``note`` and ``reason`` take 1 to 4,000 characters.
+.. code:: yaml
 
-The optional integer ``arguments.expected_step`` guards against a delayed or repeated ``step``. It must match the
-waiting procedure's ``number``. Read the number again after ``restart``. It advances even though the step history
-starts over.
+   recipes:
+     guide:
+       implementation: reef.control.recipe.directed:Directed
+       config: {max_steps: 4, max_iterations: 1}
+   run_policy:
+     entrypoints: [guide]
+     kinds: [evaluate, process, train]
+     isolated_training: true
 
-For example, evaluate artifact ``a0`` on task ``add``. Replace the example IDs and task name with your own.
-
-.. code:: json
-
-   {"command": "step", "arguments": {"kind": "evaluate", "expected_step": 0,
-     "request": {"artifact_id": "a0", "harness": {"name": "terminus-2"}, "task_names": ["add"]}}}
-
-Check the status after each step. Once the procedure waits again, pass the evaluation's ``evaluation_id`` to
-Reef's processor.
+Send the following bodies to `the command endpoint <../../reference/http-api-scenarios.rst#give-the-recipe-a-command>`__.
+Start a run and read ``status.procedure`` in the response.
 
 .. code:: json
 
-   {"command": "step", "arguments": {"kind": "process", "expected_step": 1,
-     "request": {"evaluation_id": "e1", "name": "add rollouts"}}}
+   {"command": "run", "arguments": {"name": "guide", "request_id": "guide-1"}}
 
-If ``trajectory_count`` is positive, train on the returned ``set`` (here ``s1``). Then evaluate the new ``artifact_id``
-if the job made one.
+Send ``step`` only while ``available_commands`` includes it. Check ``step_options.kinds``.
+Replace ``R`` with ``procedure.active_run_id`` and the example step numbers with the current ``number``.
+Both guards are optional. They prevent a delayed command from acting on a different run or step.
+Use the artifact and task IDs of your scenario.
 
 .. code:: json
 
-   {"command": "step", "arguments": {"kind": "train", "expected_step": 2,
-     "request": {"text": "Train on add", "session": "", "artifact_id": "", "sets": [{"name": "s1"}],
-       "train_from": "a0"}}}
+   {"command": "step", "arguments": {
+     "expected_run_id": "R", "expected_step": 1, "kind": "evaluate",
+     "request": {"artifact_id": "M0", "harness": {"name": "terminus-2"}, "task_names": ["practice"]}
+   }}
+
+Poll `the client contract <../../reference/http-api-scenarios.rst#read-the-client-contract>`__ after each step.
+While the run is active, ``status.procedure.procedure.steps`` lists the request and result summaries.
+When the next step is available, pass the returned ``evaluation_id`` to Reef's processor.
+
+.. code:: json
+
+   {"command": "step", "arguments": {
+     "expected_run_id": "R", "expected_step": 2, "kind": "process",
+     "request": {"evaluation_id": "e1", "name": "practice rollouts"}
+   }}
+
+If ``trajectory_count`` is positive, train on the returned ``set``. Then evaluate the new ``artifact_id``
+as in the first step, using the current step number. To end ``Directed`` early, send ``finish`` with a
+``reason``. A step can include a ``note``. Each text field takes 1 to 4,000 characters.
+
+.. code:: json
+
+   {"command": "step", "arguments": {
+     "expected_run_id": "R", "expected_step": 3, "kind": "train",
+     "request": {"text": "Train on practice", "session": "", "artifact_id": "",
+                 "sets": [{"name": "s1"}], "train_from": "M0"}
+   }}
 
 .. list-table::
    :header-rows: 1
@@ -807,15 +825,14 @@ if the job made one.
      - Take at most this many training steps. Finish when the last iteration ends.
      - none
    * - ``kinds``
-     - The step kinds that a client can give.
+     - The step kinds a client can give, subject to ``run_policy.kinds``.
      - all three
    * - ``max_concurrent_rollouts``
      - The highest limit of an evaluation step. A step that names no limit gets this one.
      - none
 
 Set ``max_steps``, ``max_iterations`` or both to positive integers. Only ``max_steps`` bounds the total number of
-steps. It is required if ``kinds`` excludes ``train``. A retry is another attempt at the same step. If a new
-recipe lowers a limit to or below the number of completed steps or iterations, finish or restart the waiting run.
+steps. It is required if ``kinds`` excludes ``train``. A retry is another attempt at the same step.
 
 Each iteration has at most one training step. It ends when an evaluation of the new artifact returns a
 non-null ``mean_score``, including zero. Scoring another artifact leaves the iteration open. Starting another
@@ -823,31 +840,46 @@ training step starts the next iteration, even if the previous artifact has no sc
 ``evaluate``, the training step ends the iteration.
 
 ``Directed`` counts a rejected candidate or a skipped job as a completed training step. Either ends the
-iteration immediately. A failed step or a cancelled training request pauses the procedure. A command refused
-before the step starts leaves the procedure waiting. For example, if an evaluation request lacks both
+iteration immediately. A failed step or a cancelled training request pauses the run. A command refused
+before the step starts leaves the run waiting. For example, if an evaluation request lacks both
 ``harness`` and ``model``, correct it and send it again.
 
-The procedure's ``steps`` history gives each step's ``iteration`` (from 1), ``note``, request and result summary.
+The finished call's ``result.steps`` gives each step's ``iteration`` (from 1), ``note``, request and result summary.
 It replaces ``task_names`` with ``task_count``. Read the full evaluation or job by the ID in the result.
 
-A paused procedure
-~~~~~~~~~~~~~~~~~~
+Save progress between steps
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Reef stores the procedure's state and its current step with the scenario. After a restart of control, the procedure
-goes on with the same step, and Reef does the step's work once.
+A recipe that waits for commands or keeps a short summary can return ``Checkpoint(action, state)``
+from ``run``. The ``state`` is JSON. Choose this form for the entire call. Reef cannot mix it with
+replaying earlier ``await`` operations in that call.
 
-In the scenario's entry of ``GET /reef/status``, read ``pipeline.procedure`` or, for a composite,
-``components.<name>.pipeline.procedure``. It holds the ``status`` (``running``, ``waiting``, ``paused``, ``finished``
-or ``stopped``), the ``reason`` when it does not run, the current ``step``, its ``number`` and the procedure's state.
+- ``Step(kind, request)`` asks for an external step. Reef resumes the recipe with ``ctx.state``,
+  ``ctx.completed`` and ``ctx.result``.
+- ``RunRecipe(name, inputs)`` calls a child. Reef supplies its return value in ``ctx.child_result``.
+- ``Await(reason)`` waits for a command from the recipe's ``commands``. Reef supplies ``ctx.command`` and
+  ``ctx.arguments``. Raise ``ValueError`` to reject a command. The optional ``step_options(state)``
+  describes the steps available while waiting.
+- ``Finish(reason)`` returns the saved state as the result of the named call.
 
-A step that fails pauses the procedure, with the failure as the reason. A paused procedure takes no step until a
-client gives the recipe a command (`Give the recipe a command
-<../../reference/http-api-scenarios.rst#give-the-recipe-a-command>`__):
+The default ``Recipe.run`` supports existing ``next_step(state, step, result)`` and
+``command(state, name, arguments)`` implementations. Each returns the next action and the new state.
+The first ``next_step`` call receives three null values. ``Directed`` uses these methods.
+``Rounds`` returns checkpoints from its own ``run`` method.
 
-- ``retry`` runs the step again, as a new attempt: Reef starts a new evaluation, run or training request.
-- ``stop`` ends the procedure, including all active calls. Cancel jobs that already started separately.
-- For ``RecipeRuns``, ``restart`` makes a stopped procedure wait for a new run. It keeps the last run and the
-  trigger cursor. An automatic trigger can start work on the next poll.
-- For other procedures, ``restart`` starts the procedure again from its first step, with no state, when no step runs: after a new recipe
-  changed the procedure or its config, or to run it once more. Reef gives the new steps new call IDs, so it does
-  their work again.
+Recover a run
+~~~~~~~~~~~~~
+
+Reef stores the current step with the scenario. When control restarts, it resumes pending work with
+the same call ID. A client can `read the run <../../reference/http-api-scenarios.rst#read-a-recipe-run>`__
+using an ID from the parent or any child.
+
+- An external failure, a cancelled training request or a step rejected with ``StepRejectedError`` pauses
+  the runner. Fix the cause and send ``retry`` for a new attempt, or send ``stop``.
+- A job that produces no artifact normally pauses the runner. Set ``accepts_unpublished_training = True``
+  to handle a rejected candidate or skipped job. Its result has a null ``artifact_id``, an ``outcome``
+  of ``rejected`` or ``skipped`` and a ``reason``. Failed jobs still pause the runner.
+- An exception in named recipe code ends the active calls as ``failed``. Read their ``error`` before
+  starting again with a new request ID.
+- ``stop`` ends all active calls. Cancel jobs that already started separately. ``restart`` makes a stopped
+  runner wait for another start. A trigger can start work on the next poll.

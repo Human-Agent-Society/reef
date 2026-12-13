@@ -25,7 +25,7 @@ good the run was. Control receives the report and puts the next piece of work in
 evaluation services each take work from their queue, do it, and give the result back to control. Control and these
 services are four of the seven services of a deployment (`Services <../reference/services.rst>`__).
 
-A recipe names four parts, one for each step of this loop: the report, the samples, the algorithm and the
+A mounted training recipe names four parts for this loop. These are the report, the samples, the algorithm and the
 evaluation. You usually write two of them, the report and the samples. The algorithm is usually a built-in of the
 training backend, which the recipe names by its name, such as ``sft``, and the evaluation is a class that Reef has.
 One more class, ``jobs``, belongs to the samples: it builds the data of one job, and its default takes the samples as
@@ -684,6 +684,36 @@ runs ``minimal`` from the first call to a served version.
 
 You can mount another recipe at any time: a running job finishes, and the next job uses the new recipe.
 
+Call the recipe by name
+-----------------------
+
+The example above starts a job when enough samples wait. To choose the start and samples for each job,
+register ``MinimalRecipe`` in ``recipes``. Its base class, ``WeightTrainingRecipe``, already implements
+``run(ctx)`` for one training job. You can keep the same Python class.
+
+Use a scenario with one weight trainer and durable commit history. Keep the mounted recipe's settings.
+Set ``recipe.config.training-mode`` to ``manual`` and add these sections beside ``recipe``.
+
+.. code:: yaml
+
+   recipes:
+     fit:
+       implementation: recipes.minimal.recipe:MinimalRecipe
+   run_policy:
+     entrypoints: [fit]
+     kinds: [train]
+     isolated_training: true
+
+Mount the file again. Send the ``run`` command with ``name: fit``, a new ``request_id`` and ``inputs``
+containing ``start`` and ``samples``. Choose a starting artifact and enough passing samples for the job.
+`Train one isolated candidate <../user-guide/recipes/recipe-file.rst#train-one-isolated-candidate>`__
+shows the full request and how to find the resulting artifact.
+
+To make decisions between jobs, subclass ``Recipe`` and implement ``async def run(self, ctx)``.
+A parent can ``await ctx.run_recipe("fit", inputs)`` and use the resulting artifact ID for its next
+evaluation or training job. See `Run a recipe <../user-guide/recipes/recipe-classes.rst#run-a-recipe>`__
+for a complete two-batch example and the replay rules.
+
 A recipe that evolves a harness
 -------------------------------
 
@@ -713,7 +743,8 @@ Where to go next
 - `Recipe classes <../user-guide/recipes/recipe-classes.rst>`__: the full contract of each class, and the classes that Reef has.
 - `Write an algorithm <write-an-algorithm.rst>`__: every member of an algorithm on Slime and Tinker.
 - `Recipes <../user-guide/recipes.rst>`__: the recipes and the algorithms that come with Reef.
-- Less common parts: a recipe that takes its own steps, such as rounds of rollouts, training and scoring
-  (`Procedure <../user-guide/recipes/recipe-classes.rst#procedure>`__), a recipe for each component (``CompositeRecipe``), a task generator
+- `Combine built-in recipes <../user-guide/recipes/recipe-classes.rst#combine-built-in-recipes>`__
+  to let a client choose an evaluation before running rounds of training and scoring.
+- Less common parts: a recipe for each component (``CompositeRecipe``), a task generator
   (`Generated tasks <../user-guide/recipes/generated-tasks.rst>`__), and the task scorer and collector of a
   harness recipe (`The recipe file <../user-guide/recipes/recipe-file.rst>`__).

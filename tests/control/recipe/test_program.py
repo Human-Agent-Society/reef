@@ -6,22 +6,14 @@ from typing import Any, Self
 
 import pytest
 
-from reef.control.recipe.procedure import Step
-from reef.control.recipe.program import (
-    Action,
-    RecipeProgram,
-    RunContext,
-    RunRecipe,
-    RunResult,
-    Sequence,
-    action_json,
-    advance,
-)
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.context import Action, RunContext, RunRecipe, RunResult, Step, action_json
+from reef.control.recipe.program import Sequence, advance
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue
 
 
-class Compare(RecipeProgram):
+class Compare(Recipe):
     """Ask a child for a baseline, train, and use the score to decide whether to process the evaluation."""
 
     @classmethod

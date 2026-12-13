@@ -77,6 +77,8 @@ def register_record_routes(app: web.Application, *, request_handling: RequestHan
     async def accept_request(request: web.Request) -> web.Response:
         """Queue a training request (``RequestHandling.accept_request``); it is not a record."""
         payload = await read_object(request)
+        if "isolated" in payload:
+            raise ValueError("isolated is reserved for recipe training requests")
         request_id = None
         if isinstance(payload, dict) and "agent_record_id" in payload:
             # A client-supplied ID makes the request retry-safe: an identical resend returns the queued request.

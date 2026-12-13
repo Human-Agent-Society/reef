@@ -54,6 +54,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import IO, Any, Literal, Self
 
+from reef.control.recipe.base import Recipe
 from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.interface import (
     ControlQueries,
@@ -67,7 +68,7 @@ from reef.control.recipe.interface import (
     decision_from_json,
     event_from_json,
 )
-from reef.control.recipe.procedure import Procedure, with_procedure
+from reef.control.recipe.runs import with_runs
 from reef.control.recipe.sources import RecipeSources, recipe_sources, unpack_source
 from reef.control.recipe.stages import PipelineSettings, stage_class_name
 from reef.core.errors import InternalError, ReefError
@@ -169,6 +170,8 @@ def stages_json(stages: PipelineSettings) -> dict[str, Any]:
         "samples": reference(stages.samples),
         "jobs": reference(stages.jobs),
         "max_artifact_lag": stages.max_artifact_lag,
+        "runs": stages.runs,
+        "algorithm_backend": stages.algorithm_backend,
         "procedure": None if stages.procedure is None else reference(stages.procedure),
     }
 
@@ -180,10 +183,10 @@ def stages_from_json(value: Mapping[str, Any]) -> PipelineSettings:
         samples=Samples.reference(value["samples"], setting="pipeline.samples"),
         jobs=Jobs.reference(value["jobs"], setting="pipeline.jobs"),
         max_artifact_lag=value["max_artifact_lag"],
+        runs=value.get("runs"),
+        algorithm_backend=value.get("algorithm_backend"),
         procedure=(
-            None
-            if value["procedure"] is None
-            else Procedure.reference(value["procedure"], setting="pipeline.procedure")
+            None if value["procedure"] is None else Recipe.reference(value["procedure"], setting="pipeline.procedure")
         ),
     )
 
@@ -530,7 +533,7 @@ class InProcessHost(RecipeHost):
             raise PluginConfigError(
                 "a recipe with pipeline.source runs in a process of its own: the deployment sets reef.recipe_host"
             )
-        return with_procedure(ClassicRecipe.from_stages(stages, context), stages.procedure)
+        return with_runs(ClassicRecipe.from_stages(stages, context), stages)
 
 
 class ProcessHost(RecipeHost):
@@ -938,7 +941,7 @@ class RecipeServer:
             reads = DataServiceReads(start["data_url"], ChannelCredentials(self.control))
             context = with_service_reads(context, reads)
         stages = stages_from_json(start["stages"])
-        self.recipe = with_procedure(ClassicRecipe.from_stages(stages, context), stages.procedure)
+        self.recipe = with_runs(ClassicRecipe.from_stages(stages, context), stages)
 
     def respond(self, request: Mapping[str, Any]) -> None:
         """Answer ``request`` with its result, or with the failure that the recipe raised."""

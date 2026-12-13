@@ -1,4 +1,4 @@
-"""One trainer runs named recipe programs, awaits their children and recovers its active step."""
+"""One trainer runs named recipes, awaits their children and recovers its active step."""
 
 import json
 from typing import Any
@@ -11,12 +11,13 @@ from reef.control.recipe.interface import (
     CommandGiven,
     JobEnded,
     ProcessTrajectories,
+    PutState,
     RequestTraining,
     SampleSummary,
     StartEvaluation,
     TimePassed,
 )
-from reef.control.recipe.runs import MAX_STATE_BYTES, RecipeRuns
+from reef.control.recipe.runs import MAX_STATE_BYTES, RunSettings, StepRunner
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
 
@@ -24,31 +25,57 @@ pytestmark = pytest.mark.unit
 
 
 def sequence(*steps: dict) -> dict:
-    return {"module": "reef.control.recipe.program:Sequence", "config": {"steps": list(steps)}}
+    return {"implementation": "reef.control.recipe.program:Sequence", "config": {"steps": list(steps)}}
 
 
 EVALUATE = {"kind": "evaluate", "request": {"artifact_id": "base"}}
 PROCESS = {"kind": "process", "request": {"evaluation_id": "e1"}}
 CHILD = {"kind": "recipe", "name": "child"}
 RECIPES = {"study": sequence(CHILD), "child": sequence(EVALUATE)}
+# SHA-256 of the previous named runner's canonical request ["study",{}].
+STUDY_DIGEST = "669d9ba130fc01c151ca7be29ebb5691b206626daa87b65ca785036fe94bfdc4"
+DIRECTED = {
+    "implementation": "reef.control.recipe.directed:Directed",
+    "config": {"max_steps": 3, "kinds": ["evaluate"]},
+}
+SCORE = {
+    "kind": "evaluate",
+    "request": {
+        "artifact_id": "base",
+        "harness": {"name": "terminus-2"},
+        "task_names": ["math"],
+        "rollouts_per_task": 1,
+    },
+    "note": "Baseline before training.",
+}
 TRAINING = {
-    "recipes": {"study": "tests.support.run_programs:Study", "fit": "tests.support.run_programs:Fit"},
+    "recipes": {
+        "study": {"implementation": "tests.support.run_programs:Study"},
+        "fit": {
+            "implementation": "reef.control.recipe:WeightTrainingRecipe",
+            "config": {"job_parameters": {"objective": "sft", "learning_rate": 0.0001}},
+        },
+    },
     "kinds": ["train"],
     "live_training": True,
 }
 
 
-def runner(**settings: Any):
+def runner(**settings: Any) -> StepRunner:
     config = {"recipes": RECIPES, "entrypoints": ["study"], **settings}
-    return RecipeRuns.from_config(config).runner(NoRecipe())
+    return StepRunner(NoRecipe(), RunSettings.from_config(config))
 
 
 def start(request_id="r1", name="study", **inputs):
     return CommandGiven("run", {"name": name, "request_id": request_id, "inputs": inputs})
 
 
+def tree(recipe):
+    return recipe.status()["procedure"]["procedure"]
+
+
 def runs(recipe):
-    return recipe.status()["procedure"]["procedure"]["runs"]
+    return tree(recipe)["runs"]
 
 
 def test_nested_replay_dispatches_only_the_pending_step_and_keeps_the_parent_links() -> None:
@@ -81,6 +108,100 @@ def test_nested_replay_dispatches_only_the_pending_step_and_keeps_the_parent_lin
     assert restored.status()["procedure"]["status"] == "waiting"
 
 
+def test_sequence_awaits_directed_then_runs_a_full_round_on_the_same_trainer() -> None:
+    settings = {
+        "recipes": {
+            "study": sequence(CHILD, {"kind": "recipe", "name": "rounds"}),
+            "child": DIRECTED,
+            "rounds": {
+                "implementation": "reef.control.recipe.rounds:Rounds",
+                "config": {
+                    "start_artifact_id": "base",
+                    "harness": {"name": "terminus-2"},
+                    "rollout": {"task_names": ["math"]},
+                    "rollout_with": "newest",
+                    "max_rounds": 1,
+                },
+            },
+        },
+        "kinds": ["evaluate", "process", "train"],
+        "live_training": True,
+    }
+    control = StateOnly()
+    recipe = runner(**settings)
+    assert control.give(recipe, start()) == []
+    parent, child = runs(recipe)
+    assert tree(recipe)["active_run_id"] == child["run_id"]
+    assert {"step", "finish"} <= set(recipe.status()["procedure"]["available_commands"])
+    guard = {"expected_run_id": child["run_id"], "expected_step": recipe.status()["procedure"]["number"]}
+    [baseline] = control.give(recipe, CommandGiven("step", {**guard, **SCORE}))
+    assert isinstance(baseline, StartEvaluation)
+    assert (
+        control.give(recipe, CallFinished(baseline.call_id, result={"evaluation_id": "base", "mean_score": 0.4})) == []
+    )
+    [step] = tree(recipe)["steps"]
+    assert step["note"] == SCORE["note"] and step["result"]["mean_score"] == 0.4
+    with pytest.raises(ValueError, match="expected_step"):
+        control.give(recipe, CommandGiven("step", {**guard, **SCORE}))
+
+    [rollout] = control.give(recipe, CommandGiven("finish", {"reason": "Baseline ready."}))
+    assert isinstance(rollout, StartEvaluation) and rollout.request["artifact_id"] == "base"
+    assert tree(recipe)["steps"] == []
+    assert [row["name"] for row in runs(recipe)] == ["study", "child", "rounds"]
+    assert [row["parent_run_id"] for row in runs(recipe)] == [None, parent["run_id"], parent["run_id"]]
+    assert tree(recipe)["active_run_id"] == runs(recipe)[2]["run_id"]
+    scores = {"mean_score": 0.5, "evaluation": {"scores": [{"task": "math", "scores": [0.5]}]}}
+    [process] = control.give(recipe, CallFinished(rollout.call_id, result={"evaluation_id": "e1", **scores}))
+    assert isinstance(process, ProcessTrajectories) and process.request["evaluation_id"] == "e1"
+    [train] = control.give(recipe, CallFinished(process.call_id, result={"set": "kept", "kept": 1}))
+    assert isinstance(train, RequestTraining) and train.request["sets"] == [{"name": "kept"}]
+    assert control.give(recipe, CallFinished(train.call_id, result={"request_id": "train"})) == []
+    [score] = control.give(recipe, JobEnded("job", JobOutcome("job", "swift", "finished"), "train", "a1"))
+    assert isinstance(score, StartEvaluation) and score.request["artifact_id"] == "a1"
+    assert control.give(recipe, CallFinished(score.call_id, result={"evaluation_id": "e2", **scores})) == []
+    assert tree(recipe)["active_run_id"] is None
+    assert all(row["status"] == "finished" for row in runs(recipe))
+    assert runs(recipe)[0]["result"] == runs(recipe)[2]["result"]
+
+
+def test_waiting_child_survives_restart_and_blocks_an_overdue_trigger_until_the_tree_finishes() -> None:
+    settings = {
+        "recipes": {"study": sequence(CHILD, CHILD), "child": DIRECTED},
+        "trigger": {"name": "study", "interval_seconds": 10},
+    }
+    control = StateOnly()
+    recipe = runner(**settings)
+    assert control.give(recipe, TimePassed(1)) == []
+    first = tree(recipe)["active_run_id"]
+    assert first == runs(recipe)[1]["run_id"]
+    assert tree(recipe)["entrypoints"] == ["study"]
+    assert tree(recipe)["source"] == "trigger"
+    restored = runner(**settings)
+    durable = StateOnly(stored=json.loads(json.dumps(control.stored)))
+    assert durable.give(restored, TimePassed(20)) == []
+    assert recipe.status()["procedure"]["status"] == restored.status()["procedure"]["status"] == "waiting"
+    assert tree(restored) == tree(recipe)
+    with pytest.raises(ValueError):
+        durable.give(restored, start())
+    assert durable.give(restored, CommandGiven("finish", {"reason": "Done.", "expected_run_id": first})) == []
+    second = tree(restored)["active_run_id"]
+    assert second == runs(restored)[2]["run_id"] and second != first
+    number = restored.status()["procedure"]["number"]
+    for command, arguments in [("step", SCORE), ("finish", {"reason": "Stale."})]:
+        with pytest.raises(ValueError, match="expected_run_id"):
+            durable.give(
+                restored, CommandGiven(command, {**arguments, "expected_run_id": first, "expected_step": number})
+            )
+    assert tree(restored)["active_run_id"] == second
+    assert durable.give(restored, CommandGiven("finish", {"reason": "Done.", "expected_run_id": second})) == []
+    assert tree(restored)["active_run_id"] is None
+    assert durable.give(restored, TimePassed(21)) == []
+    [previous] = tree(restored)["history"]
+    assert previous["source"] == "trigger" and previous["request_id"] == tree(recipe)["request_id"]
+    assert tree(restored)["request_id"] != previous["request_id"]
+    assert tree(restored)["active_run_id"] == runs(restored)[1]["run_id"]
+
+
 def test_manual_request_ids_survive_a_newer_entry_and_control_restart() -> None:
     recipe = runner()
     control = StateOnly()
@@ -109,6 +230,97 @@ def test_manual_request_ids_survive_a_newer_entry_and_control_restart() -> None:
     assert runs(restored) == current
 
 
+def test_a_receipt_saved_by_the_earlier_named_runner_still_prevents_a_duplicate() -> None:
+    key = "recipe_run_aee3d30407ccfb32dbb15266aaf45f0c534ab53070ff6124d195cca995fe4894"
+    control = StateOnly(stored={key: STUDY_DIGEST})
+    recipe = runner()
+    assert control.give(recipe, start()) == []
+    with pytest.raises(ValueError, match="request_id"):
+        control.give(recipe, start(changed=True))
+    assert control.give(recipe, TimePassed(1)) == []
+    assert runs(recipe) == []
+
+
+def test_a_legacy_module_reference_restores_the_pending_call_with_its_original_id() -> None:
+    # A snapshot from before the introduction of implementation references and checkpoint state.
+    study = {"module": "reef.control.recipe.program:Sequence", "config": {"steps": [EVALUATE]}}
+    pending = {
+        "run_id": "020f411a24c5f76ae814627549b3a80f8828411a7ae79b2e4df48f7b61822fcd",
+        "parent_run_id": None,
+        "name": "study",
+        "inputs": {},
+        "status": "running",
+        "history": [],
+        "pending": EVALUATE,
+        "result": None,
+        "error": None,
+    }
+    snapshot = {
+        "status": "running",
+        "reason": None,
+        "number": 1,
+        "attempt": 0,
+        "step": EVALUATE,
+        "request_id": None,
+        "procedure": {
+            "catalog": "8518b6be6eb004a66c6c2fb4e074487438aba7d6ebddf7be15d2384d2628c8e5",
+            "request_id": "r1",
+            "request_digest": STUDY_DIGEST,
+            "source": "manual",
+            "cursor": None,
+            "actions": 1,
+            "runs": [pending],
+        },
+    }
+    control = StateOnly(stored={"recipe_runs": snapshot})
+    restored = runner(recipes={"study": study})
+    assert control.give(restored, TimePassed(1)) == [StartEvaluation("runs-step-1-0", {"artifact_id": "base"})]
+    assert tree(restored)["active_run_id"] == pending["run_id"]
+    with pytest.raises(ValueError, match="expected_run_id"):
+        control.give(restored, CommandGiven("stop", {"expected_run_id": "another"}))
+    assert control.give(restored, CallFinished("runs-step-1-0", result={"evaluation_id": "e1"})) == []
+    assert runs(restored)[0]["status"] == "finished"
+    assert control.give(restored, start()) == []
+
+
+def test_bounded_run_history_survives_restart_and_eviction_preserves_request_id_deduplication() -> None:
+    recipe = runner()
+    control = StateOnly()
+    for index in range(12):
+        [evaluation] = control.give(recipe, start(f"r{index}"))
+        control.give(recipe, CallFinished(evaluation.call_id, result={"evaluation_id": f"e{index}"}))
+    restored = runner()
+    assert control.give(restored, TimePassed(1)) == []
+    history = tree(restored)["history"]
+    assert [row["request_id"] for row in history] == [f"r{i}" for i in range(1, 11)]
+    assert [row["runs"][0]["result"]["evaluation_id"] for row in history] == [f"e{i}" for i in range(1, 11)]
+    assert all(row["source"] == "manual" and row["actions"] == 2 for row in history)
+    assert all(set(row) == {"request_id", "source", "actions", "runs"} for row in history)
+    assert control.give(restored, start("r0")) == []
+    assert tree(restored)["request_id"] == "r11"
+
+
+def test_restart_between_saving_the_summary_and_the_new_run_never_duplicates_history() -> None:
+    recipe = runner()
+    control = StateOnly()
+    [evaluation] = control.give(recipe, start())
+    control.give(recipe, CallFinished(evaluation.call_id, result={"evaluation_id": "e1"}))
+    for decision in recipe.handle(start("r2"), control):
+        assert isinstance(decision, PutState)
+        if decision.key == "recipe_runs":
+            break  # Crash before replacing the current run.
+        control.stored[decision.key] = decision.value
+
+    restored = runner()
+    assert control.give(restored, TimePassed(1)) == []
+    assert tree(restored)["request_id"] == "r1"
+    assert tree(restored)["history"] == []
+    [next_evaluation] = control.give(restored, start("r2"))
+    assert next_evaluation.call_id != evaluation.call_id
+    [previous] = tree(restored)["history"]
+    assert previous["request_id"] == "r1"
+
+
 def test_direct_start_cannot_bypass_the_entrypoint_list_or_child_step_permissions() -> None:
     recipe = runner(kinds=["process"])
     control = StateOnly()
@@ -117,6 +329,33 @@ def test_direct_start_cannot_bypass_the_entrypoint_list_or_child_step_permission
     assert control.give(recipe, start()) == []
     assert [row["status"] for row in runs(recipe)] == ["failed", "failed"]
     assert "evaluate" in runs(recipe)[0]["error"]
+
+
+def test_directed_cannot_accept_a_step_disallowed_by_the_parent_settings() -> None:
+    recipe = runner(recipes={"study": sequence(CHILD), "child": DIRECTED}, kinds=["process"])
+    control = StateOnly()
+    assert control.give(recipe, start()) == []
+    waiting = recipe.status()
+    with pytest.raises(ValueError, match="evaluate"):
+        control.give(recipe, CommandGiven("step", SCORE))
+    assert recipe.status() == waiting
+    assert control.give(recipe, CommandGiven("finish", {"reason": "No permitted steps."})) == []
+    assert all(row["status"] == "finished" for row in runs(recipe))
+
+
+def test_directed_shares_its_action_budget_with_its_parent() -> None:
+    recipe = runner(recipes={"study": sequence(CHILD), "child": DIRECTED}, max_actions=2)
+    control = StateOnly()
+    assert control.give(recipe, start()) == []
+    [evaluation] = control.give(recipe, CommandGiven("step", SCORE))
+    assert control.give(recipe, CallFinished(evaluation.call_id, result={"mean_score": 0.9})) == []
+    assert tree(recipe)["actions"] == 2
+    waiting = recipe.status()
+    with pytest.raises(ValueError, match="max_actions"):
+        control.give(recipe, CommandGiven("step", SCORE))
+    assert recipe.status() == waiting
+    assert control.give(recipe, CommandGiven("finish", {"reason": "Budget spent."})) == []
+    assert all(row["status"] == "finished" for row in runs(recipe))
 
 
 @pytest.mark.parametrize(
@@ -165,11 +404,31 @@ def test_manual_retry_spends_the_remaining_budget_and_rejects_late_results() -> 
     assert recipe.status()["procedure"]["available_commands"] == ["stop"]
 
 
+def test_only_the_current_child_and_step_can_be_retried() -> None:
+    recipe = runner()
+    control = StateOnly()
+    [evaluation] = control.give(recipe, start())
+    assert control.give(recipe, CallFinished(evaluation.call_id, error="offline")) == []
+    parent, child = runs(recipe)
+    number = recipe.status()["procedure"]["number"]
+    guard = {"expected_run_id": child["run_id"], "expected_step": number}
+    for key, stale in [("expected_run_id", parent["run_id"]), ("expected_step", number + 1)]:
+        with pytest.raises(ValueError, match=key):
+            control.give(recipe, CommandGiven("retry", {**guard, key: stale}))
+    [retry] = control.give(recipe, CommandGiven("retry", guard))
+    assert retry.call_id != evaluation.call_id
+    with pytest.raises(ValueError):
+        control.give(recipe, CommandGiven("retry", guard))
+    assert control.give(recipe, CallFinished(retry.call_id, result={"evaluation_id": "retried"})) == []
+    assert runs(recipe)[0]["result"] == {"evaluation_id": "retried"}
+
+
 def test_a_training_acknowledgment_is_not_the_child_result() -> None:
     recipe = runner(**TRAINING)
     control = StateOnly()
     [first] = control.give(recipe, start(start="base"))
     assert isinstance(first, RequestTraining) and first.request["train_from"] == "base"
+    assert first.request["parameters"] == {"objective": "sft", "learning_rate": 0.0001}
     assert control.give(recipe, CallFinished(first.call_id, result={"request_id": "req"})) == []
     assert [row["status"] for row in runs(recipe)] == ["waiting", "running"]
     assert control.give(recipe, CallFinished(first.call_id, result={"request_id": "duplicate"})) == []
@@ -179,6 +438,7 @@ def test_a_training_acknowledgment_is_not_the_child_result() -> None:
     assert control.give(recipe, JobEnded("job", outcome, "another", "wrong")) == []
     [second] = control.give(recipe, JobEnded("job", outcome, "req", "a1"))
     assert second.request["train_from"] == "a1" and second.call_id != first.call_id
+    assert runs(recipe)[1]["result"] == {"job_id": "job", "artifact_id": "a1"}
     assert control.give(recipe, JobEnded("job", outcome, "req", "a1")) == []
 
 
@@ -325,3 +585,54 @@ def test_oversized_input_never_dispatches_and_a_large_result_cannot_reissue_work
     with pytest.raises(ValueError, match="paused"):
         control.give(restored, CommandGiven("retry"))
     assert control.give(restored, start()) == []
+
+
+def test_rounds_calls_a_weight_recipe_and_recovers_its_pending_training() -> None:
+    rounds = {
+        "start_artifact_id": "base",
+        "rollout": {"task_names": ["math"]},
+        "rollout_with": "newest",
+        "harness": {"name": "terminus-2"},
+        "training_recipe": "fit",
+        "max_rounds": 1,
+    }
+    settings = {
+        "recipes": {
+            "study": {"implementation": "reef.control.recipe.rounds:Rounds", "config": rounds},
+            "fit": {
+                "implementation": "reef.control.recipe:WeightTrainingRecipe",
+                "config": {"job_parameters": {"objective": "sft", "learning_rate": 0.001}},
+            },
+        },
+        "kinds": ["evaluate", "process", "train"],
+        "isolated_training": True,
+    }
+    recipe = runner(**settings)
+    control = StateOnly()
+    [rollout] = control.give(recipe, start())
+    run_id = tree(recipe)["active_run_id"]
+    scores = {"mean_score": 0.5, "evaluation": {"scores": [{"task": "math", "scores": [0.5]}]}}
+    [process] = control.give(recipe, CallFinished(rollout.call_id, result={"evaluation_id": "e1", **scores}))
+    name = process.request["name"]
+    assert run_id in name
+    [job] = control.give(recipe, CallFinished(process.call_id, result={"set": name, "kept": 1}))
+    assert job.request["parameters"] == {"objective": "sft", "learning_rate": 0.001}
+    assert job.request["train_from"] == "base" and job.request["isolated"]
+    assert job.request["sets"] == [{"name": name}]
+    assert runs(recipe)[1]["parent_run_id"] == run_id
+    control.give(recipe, CallFinished(job.call_id, result={"request_id": "paid"}))
+
+    restored = runner(**settings)
+    assert control.give(restored, TimePassed(3)) == []
+    [score] = control.give(restored, JobEnded("j1", JobOutcome("j1", "swift", "finished"), "paid", "v1"))
+    assert score.request["artifact_id"] == "v1"
+    assert control.give(restored, CallFinished(score.call_id, result={"evaluation_id": "e2", **scores})) == []
+    assert runs(restored)[0]["result"]["rounds"][1]["training"]["job_id"] == "j1"
+    assert all(row["status"] == "finished" for row in runs(restored))
+    with pytest.raises(PluginConfigError, match="parameters"):
+        runner(
+            **{
+                **settings,
+                "recipes": {"study": {**settings["recipes"]["study"], "config": {**rounds, "parameters": {}}}},
+            }
+        )

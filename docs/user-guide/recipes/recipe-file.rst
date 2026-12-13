@@ -31,8 +31,9 @@ A recipe file has these sections:
 - ``recipe`` (required): the recipe class and its settings (`The recipe section <#the-recipe-section>`__).
 - ``activation`` (optional): the rule that decides whether a new artifact serves (`The activation section
   <#the-activation-section>`__).
-- ``pipeline`` (optional): the classes that replace the recipe's samples class or jobs class, and the recipe's
-  procedure (`The pipeline section <#the-pipeline-section>`__).
+- ``pipeline`` can replace the recipe's samples or jobs class (`The pipeline section <#the-pipeline-section>`__).
+- ``recipes`` gives names to recipes that a client, trigger or another recipe can call on the same trainer.
+  ``run_policy`` sets the allowed calls, steps and limits (`Named recipes <#named-recipes>`__).
 - ``model`` (optional): the model that the scenario serves, such as a provider's model name (`The model
   <#the-model>`__).
 
@@ -96,7 +97,8 @@ these keys:
 - ``implementation`` (required): ``recipe``, the record-only recipe, or a ``package.module:ClassName``, as in the
   ``recipe`` section.
 - ``config``, ``samples``, ``jobs``, ``algorithm`` and ``report``: as in the ``recipe`` section.
-- ``pipeline`` and ``activation``: as the sections of those names.
+- ``pipeline``, ``activation``, ``recipes`` and ``run_policy`` go beside ``implementation`` in the HTTP object.
+  In a YAML file, put these sections beside ``recipe``.
 
 The object has no ``${...}`` references: give each value. Reef reads it with the deployment's settings, such as the
 model.
@@ -283,9 +285,10 @@ Use ``reef.control.recipe.composite:CompositeRecipe`` to train both components i
 - or the record-only ``recipe``, whose trainer only reads records.
 
 Put an entry's ``pipeline`` inside that component's ``config``, and its ``report`` beside its ``implementation``.
-Reef refuses a top-level ``pipeline.procedure`` on a composite. For example, put a weight procedure in
-``recipe.config.components.weights.config.pipeline.procedure``. All components share a model and a training mode.
-If one has a procedure, set ``recipe.config.training-mode: manual`` for the composite.
+Put ``recipes`` and ``run_policy`` inside the same component's ``config``. For example, use
+``recipe.config.components.weights.config.recipes`` for calls on the weight trainer. Reef refuses these sections
+on the composite itself. All components share a model and a training mode. Set
+``recipe.config.training-mode: manual`` on the composite when a component runs named recipes.
 
 Harness evolution
 -----------------
@@ -393,6 +396,116 @@ A scenario can override the rule through `scenario updates
 <../../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__. The scenario's settings show the rule that applies
 as ``effective_activation`` (`GET .../settings <../../reference/http-api-scenarios.rst#get-reef-scenarios-scenario-settings>`__).
 
+Named recipes
+-------------
+
+Use ``recipe`` to mount the scenario's trainer. Add ``recipes`` to call a recipe by name on that trainer.
+Each entry takes an installed ``Recipe`` class in ``implementation`` and an optional ``config`` object.
+The same class can have several names with different settings. Each call gets its own inputs and result.
+
+Train one isolated candidate
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+This file mounts an `SFT <sft.rst>`__ trainer and names one recipe, ``fit``. Use an existing scenario with
+a single weight trainer, durable commit history and a backend that supports ``sft``.
+
+.. code:: yaml
+
+   recipe:
+     implementation: reef.control.recipe:WeightTrainingRecipe
+     report: reef.core.reports:TeacherContextReport
+     config:
+       training-mode: manual
+       job-parameter-kinds: [trajectory]
+       job-parameters: {objective: sft}
+     jobs: {job-samples: 1}
+   pipeline:
+     samples: {module: reef.samples.sft:SFTSamples}
+     jobs: {module: reef.train.jobs.sft:SFTJobData}
+   recipes:
+     fit:
+       implementation: reef.control.recipe:WeightTrainingRecipe
+       config:
+         job-parameters: {objective: sft}
+   run_policy:
+     entrypoints: [fit]
+     kinds: [train]
+     isolated_training: true
+
+The mounted recipe builds the samples and jobs. The named recipe supplies the objective and job parameters for
+one training request. Calling it leaves the mounted stages, backend and activation rule in place. The backend
+checks the job parameters. A named recipe needs no separate ``jobs`` or ``samples`` section.
+
+Mount the file as ``recipe.yaml`` on scenario ``demo``. Choose a training trajectory from
+`List samples <../../reference/http-api-training.rst#list-samples>`__ and an artifact from
+`the scenario <../../reference/http-api-artifacts.rst#get-reef-scenarios-scenario-artifacts>`__.
+Replace ``sample-1`` and ``M0`` with their IDs. Send the command with a new request ID.
+
+.. code:: bash
+
+   reef scenario mount demo recipe.yaml --url "$REEF_URL"
+   curl -sS -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+     -d '{"command":"run","arguments":{"name":"fit","request_id":"fit-1",
+          "inputs":{"start":"M0","samples":["sample-1"]}}}' \
+     "$REEF_URL/reef/scenarios/demo/recipe/commands"
+
+The command starts the run. Poll `the client contract <../../reference/http-api-scenarios.rst#read-the-client-contract>`__.
+When ``status.procedure.procedure.runs[0].status`` is ``finished``, its ``result`` contains ``job_id`` and
+``artifact_id``. The artifact list marks the new checkpoint ``isolated: true``. The served artifact and training
+start stay in place. To use the candidate, explicitly `select what serves <../operate.rst#set-what-a-scenario-serves>`__
+or `change the training start <../operate.rst#train-from-an-artifact>`__.
+
+Choose what can run
+~~~~~~~~~~~~~~~~~~~
+
+A weight trainer with named recipes defaults to ``manual`` and refuses an explicit ``training-mode: auto``.
+A client can still send a separate `training request <../../reference/http-api-training.rst#request-training>`__.
+The run policy applies to the steps of named recipes. Specify its keys with underscores.
+
+- ``entrypoints`` lists the names that a command or trigger can start. It defaults to all names in ``recipes``.
+  A recipe can call any configured name. One trainer runs one tree of calls at a time.
+- ``kinds`` lists permitted external steps. The default is ``[evaluate, process]``. To allow ``train``,
+  choose exactly one of the two training policies below.
+- ``isolated_training: true`` requires an explicit ``train_from`` for each job, a single weight trainer and
+  durable commits. Candidates can build on each other. Reef records jobs, sample use and checkpoints, and
+  skips automatic activation. Only the runner sets ``isolated`` on the training request.
+- ``live_training: true`` applies the normal activation policy. A candidate can serve before a comparison ends.
+  A live job can start from an isolated candidate only after you select it as active or as the training start.
+- ``max_depth`` defaults to 8 and permits up to 32. ``max_runs`` defaults to 32 and permits up to 256.
+  Both count the first call. ``max_actions`` defaults to 128 and permits up to 1,024. Each child call,
+  external step and explicit retry uses one action. All limits are positive integers shared by the tree.
+- Change ``revision``, a nonempty string, when you change installed recipe code. Changing the named recipes
+  or policy stops an unfinished tree on restore and resets the trigger cursor.
+
+Start automatically
+~~~~~~~~~~~~~~~~~~~
+
+Set one ``run_policy.trigger``. Its ``name`` must be an entrypoint. A trigger waits while a tree is active,
+including while a recipe waits for a client. Pick one condition.
+
+- ``{name: fit, inputs: {start: M0}, new_samples: 1}`` passes one new training sample to ``fit`` as
+  ``inputs.sample_ids``. The trigger waits while a job runs. It can select 1 to 10,000 samples and tracks up
+  to 10,000 offered IDs that still await training. Use a batch size the trainer accepts.
+- ``{name: fit, inputs: {start: M0, samples: [sample-1]}, interval_seconds: 3600}`` starts on the first
+  idle poll and then at most once per hour. Missed intervals produce one start. Each start here trains
+  again on the same sample.
+
+See `Call another recipe <recipe-classes.rst#call-another-recipe>`__ for a comparison with two settings.
+
+Run without a trainer that updates weights
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To let a client choose evaluations, mount ``Directed`` directly. Reef registers it by its class name on a
+record-only trainer. Start it with the ``run`` command and ``name: Directed``. This mount supplies no training
+backend. To include training steps, put ``Directed`` in ``recipes`` on a weight trainer as in
+`the client example <recipe-classes.rst#directed>`__.
+
+.. code:: yaml
+
+   recipe:
+     implementation: reef.control.recipe.directed:Directed
+     config: {max_steps: 4, kinds: [evaluate]}
+
 The ``pipeline`` section
 ------------------------
 
@@ -404,36 +517,21 @@ The recipe's algorithm decides which untrained samples are stale, and stale samp
 (``recipe.algorithm.max-artifact-lag``, `Algorithm options`_). Reef refuses a ``max-staleness`` key in
 ``recipe.samples``.
 
-A procedure
-~~~~~~~~~~~
+Older recipe files
+~~~~~~~~~~~~~~~~~~
 
-A recipe can evaluate an artifact, process the trajectories of an evaluation and train. Name the class that
-decides the steps in ``pipeline.procedure``. For example, add these sections to a weight recipe to let a client
-choose up to four steps, including at most one training step. The activation rule keeps new artifacts inactive.
+A file with ``pipeline.procedure: {module: ..., config: ...}`` can still start a single step-based recipe
+automatically. Existing ``Directed`` and ``Rounds`` settings keep their saved state and commands. For a single
+recipe, ``restart`` starts again from the first step when no step is running. A retry starts another attempt
+at the failed step.
 
-.. code-block:: yaml
+To switch to named calls, finish or stop the old run first. Remove ``pipeline.procedure`` and put its class
+and config under ``recipes.<name>`` as ``implementation`` and ``config``. Choose a ``run_policy`` and start
+with a command or trigger. The old single call has separate state. Reef refuses a file that combines the forms.
 
-   pipeline:
-     procedure:
-       module: reef.control.recipe.directed:Directed
-       config: {max_steps: 4, max_iterations: 1}
-   activation:
-     module: never
-
-- The class is installed in Reef: a recipe source cannot hold it.
-- Reef refuses a mount whose class is not a ``Procedure``, and a recipe whose config the class refuses.
-- A recipe with a procedure runs the training mode ``manual``: a job starts only for a ``train`` step or for a
-  client's training request. Reef refuses a recipe that names a procedure and sets ``training-mode: auto``.
-- The procedure starts when the scenario's recipe starts. It keeps its state with the scenario, so a restart of
-  control goes on with the same step.
-- A step that fails pauses the procedure. The commands ``retry`` and ``stop`` act on it. A new recipe keeps the
-  procedure's state: the command ``restart`` starts the procedure again.
-- A procedure that waits for a client takes commands of its own. See the
-  `example commands for Directed <recipe-classes.rst#a-procedure-that-a-client-drives>`__.
-- To compare training settings or call programs by name on the same trainer, use
-  `RecipeRuns <recipe-classes.rst#call-another-recipe>`__. A run starts from a command, a trigger or another run.
-
-The contract of the class is in `Recipe classes <recipe-classes.rst#procedure>`__.
+For files that used ``reef.control.recipe.runs:RecipeRuns``, move ``pipeline.procedure.config.recipes``
+to ``recipes``. Move its other settings to ``run_policy``. Replace each recipe's ``module`` with
+``implementation``. Reef also reads the older spelling.
 
 Classes from uploaded code
 ~~~~~~~~~~~~~~~~~~~~~~~~~~

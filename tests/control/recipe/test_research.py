@@ -1,15 +1,16 @@
-"""Compare training candidates through the installed programs and the real parent and child run loop."""
+"""Compare training candidates through the installed recipes and the real parent and child run loop."""
 
 from typing import Any
 
 import pytest
 from tests.support.procedures import NoRecipe, StateOnly
 
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.context import RunRecipe, Step, action_json
 from reef.control.recipe.interface import CallFinished, CommandGiven, JobEnded, RequestTraining, StartEvaluation
-from reef.control.recipe.procedure import Step
-from reef.control.recipe.program import RunRecipe, action_json, advance
+from reef.control.recipe.program import advance
 from reef.control.recipe.research import AutoResearcher, TrainAndScore
-from reef.control.recipe.runs import RecipeRuns
+from reef.control.recipe.runs import RunSettings, StepRunner
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue
@@ -47,16 +48,16 @@ def test_the_same_start_and_evaluation_apply_to_every_candidate_until_the_target
     target: float | None, scores: list[float], winner: int
 ) -> None:
     settings = {**RESEARCH, **({} if target is None else {"target_score": target})}
-    recipes = {"research": {"module": "reef.control.recipe.research:AutoResearcher", "config": settings}}
+    recipes = {"research": {"implementation": "reef.control.recipe.research:AutoResearcher", "config": settings}}
     for name, rate in (("small", 0.00001), ("large", 0.00002)):
         recipes[name] = {
-            "module": "reef.control.recipe.research:TrainAndScore",
+            "implementation": "reef.control.recipe.research:TrainAndScore",
             "config": {"samples": ["s1"], "parameters": {"learning_rate": rate}},
         }
-    procedure = RecipeRuns.from_config(
-        {"recipes": recipes, "entrypoints": ["research"], "kinds": ["train", "evaluate"], "live_training": True}
+    catalog = RunSettings.from_config(
+        {"recipes": recipes, "entrypoints": ["research"], "kinds": ["train", "evaluate"], "isolated_training": True}
     )
-    runner = procedure.runner(NoRecipe())
+    runner = StepRunner(NoRecipe(), catalog)
     control = StateOnly()
     start = CommandGiven("run", {"name": "research", "request_id": "study", "inputs": {"start": "m0"}})
     decisions = control.give(runner, start)
@@ -74,6 +75,7 @@ def test_the_same_start_and_evaluation_apply_to_every_candidate_until_the_target
                 "train_from": "m0",
                 "samples": ["s1"],
                 "parameters": {"learning_rate": 0.00001 if number == 1 else 0.00002},
+                "isolated": True,
             }
             request = f"request-{number}"
             assert control.give(runner, CallFinished(train.call_id, result={"request_id": request})) == []
@@ -175,3 +177,57 @@ def test_invalid_child_mean_cannot_win_or_trigger_early_stopping(bad: JsonValue)
     ]
     with pytest.raises(ValueError, match="mean_score"):
         advance(AutoResearcher.from_config(RESEARCH), {"start": "m0"}, history)
+
+
+def test_the_parent_scores_a_plain_weight_recipe_on_the_baseline_tasks() -> None:
+    assert issubclass(AutoResearcher, Recipe) and issubclass(TrainAndScore, Recipe)
+    catalog = RunSettings.from_config(
+        {
+            "recipes": {
+                "research": {
+                    "implementation": "reef.control.recipe.research:AutoResearcher",
+                    "config": {"candidates": ["fit"], "evaluation": EVALUATION, "samples": ["s1"]},
+                },
+                "fit": {
+                    "implementation": "reef.control.recipe:WeightTrainingRecipe",
+                    "config": {"job_parameters": {"objective": "sft", "learning_rate": 0.0002}},
+                },
+            },
+            "entrypoints": ["research"],
+            "kinds": ["train", "evaluate"],
+            "isolated_training": True,
+        }
+    )
+    runner = StepRunner(NoRecipe(), catalog)
+    control = StateOnly()
+    [baseline] = control.give(
+        runner, CommandGiven("run", {"name": "research", "request_id": "r", "inputs": {"start": "m0"}})
+    )
+    assert isinstance(baseline, StartEvaluation)
+    [train] = control.give(runner, CallFinished(baseline.call_id, result=evaluated("m0", 0.4)))
+    assert isinstance(train, RequestTraining)
+    assert train.request["isolated"] is True
+    assert train.request["train_from"] == "m0" and train.request["samples"] == ["s1"]
+    assert train.request["parameters"] == {"objective": "sft", "learning_rate": 0.0002}
+    assert control.give(runner, CallFinished(train.call_id, result={"request_id": "req"})) == []
+    [followup] = control.give(runner, JobEnded("j", JobOutcome("j", "tinker", "finished"), "req", "m1"))
+    assert isinstance(followup, StartEvaluation)
+    assert followup.request == {**baseline.request, "artifact_id": "m1"}
+    assert control.give(runner, CallFinished(followup.call_id, result=evaluated("m1", 0.9))) == []
+    state: Any = runner.status()["procedure"]
+    parent, child = state["procedure"]["runs"]
+    assert child["result"] == {"artifact_id": "m1", "job_id": "j"}
+    assert parent["result"]["recipe"] == "fit"
+    assert parent["result"]["mean_score"] == 0.9
+
+
+@pytest.mark.parametrize("key", ["samples", "sample_ids"])
+def test_a_run_can_supply_the_shared_sample_ids_once(key: str) -> None:
+    inputs: dict[str, JsonValue] = {"start": "m0", key: ["s1"]}
+    action = action_json(Step("evaluate", {**EVALUATION, "artifact_id": "m0"}))
+    history: list[dict[str, JsonValue]] = [{"action": action, "result": evaluated("m0", 0.25)}]
+    assert advance(AutoResearcher.from_config(RESEARCH), inputs, history) == RunRecipe(
+        "small", {"start": "m0", "samples": ["s1"], "evaluation": EVALUATION}
+    )
+    with pytest.raises(ValueError, match="supply samples once"):
+        advance(AutoResearcher.from_config({**RESEARCH, "samples": ["configured"]}), inputs, [])
