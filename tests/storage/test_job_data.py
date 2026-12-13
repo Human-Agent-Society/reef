@@ -14,6 +14,7 @@ from reef.storage.data.job_data import (
     JobDataRef,
     LocalJobData,
     job_data_key,
+    job_data_samples,
     job_task_files,
     read_job_data,
     write_job_data,
@@ -196,3 +197,17 @@ def test_batches_of_trajectories_and_tasks_are_refused(tmp_path):
     store = MemoryDataStore(task_files)
     with pytest.raises(ValueError, match="both trajectories and tasks"):
         store.write_job_directory_batches("s:data:1", FixedBatches((trajectories(1), (task,))), workers=2)
+
+
+def test_the_samples_of_a_directory_come_one_line_at_a_time(tmp_path):
+    samples = tuple(policy_trajectory(f"t{index}", (1, 2), (1,), (-0.1,), float(index)) for index in range(3))
+    write_job_data(JobData("s:data:1", samples), tmp_path / "job")
+    assert tuple(job_data_samples(tmp_path / "job", ())) == read_job_data(tmp_path / "job", ()).samples == samples
+
+    # A malformed last line stops the generator only when it reaches that line.
+    lines = (tmp_path / "job" / SAMPLES_FILE).read_text().splitlines()
+    (tmp_path / "job" / SAMPLES_FILE).write_text("\n".join([*lines[:2], '{"kind": "trajectory"}']) + "\n")
+    read = job_data_samples(tmp_path / "job", ())
+    assert [next(read), next(read)] == list(samples[:2])
+    with pytest.raises(ValueError, match="malformed job data"):
+        next(read)

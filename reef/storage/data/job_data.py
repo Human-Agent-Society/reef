@@ -18,6 +18,7 @@ The directory holds no task files. The task file store keeps the one copy of eac
 A job holds a reference to its directory (``JobDataRef``), and the reference copies nothing. A component that trains
 in Reef's own process or host reads ``JobDataRef.path`` and ``JobDataRef.task_paths``, or ``JobDataRef.read``. That
 read makes the local copy of the directory, and takes each task's local directory from the task file store. A
+component that converts each sample on its own reads them one at a time with ``job_data_samples``. A
 component that runs the job elsewhere mounts or copies the URI there and takes the task directories from its own
 access to the store, by the ``files`` of each line. It reads neither path, so Reef makes no local copy for it.
 
@@ -42,7 +43,7 @@ from pathlib import Path
 from threading import Condition
 from typing import IO, Any, Literal, get_args
 
-from reef.core.job_data import JobData, Sample, TaskFiles, TaskSample, sample_to_dict
+from reef.core.job_data import JobData, Sample, TaskFiles, TaskSample, sample_from_dict, sample_to_dict
 
 #: The format of the directories that ``write_job_data`` writes.
 JOB_DATA_FORMAT = 2
@@ -280,16 +281,18 @@ def job_task_files(directory: Path) -> tuple[TaskFiles, ...]:
     return tuple(TaskFiles(entry["partition"], entry["digest"]) for entry in entries)
 
 
-def read_job_data(directory: Path, task_paths: Sequence[Path], data_id: str | None = None) -> JobData:
-    """The ``JobData`` of the job data directory ``directory``, without a request. ``task_paths`` holds the local
-    directory of each task, in job order (``JobDataRef.task_paths``). The data's ID is ``data_id``, or the
-    directory's key.
+def job_data_samples(directory: Path, task_paths: Sequence[Path]) -> Iterator[Sample]:
+    """The samples of the job data directory ``directory``, in job order, one at a time. ``task_paths`` holds the
+    local directory of each task, in job order (``JobDataRef.task_paths``). The generator holds one line of
+    ``samples.jsonl`` at a time, so a component that converts each sample on its own reads a job of gigabytes in
+    the memory of one sample.
 
-    ``ValueError`` for another format, or for a count of ``task_paths`` that is not the count of the tasks.
+    ``ValueError`` for another format, for a malformed line, or for a count of ``task_paths`` that is not the count
+    of the tasks. The generator checks the format before the first sample, and a short count of tasks after the
+    last one.
     """
-    header = job_header(directory)
+    job_header(directory)
     paths = iter(task_paths)
-    samples = []
     with (directory / SAMPLES_FILE).open(encoding="utf-8") as lines:
         for line in lines:
             entry = json.loads(line)
@@ -299,10 +302,22 @@ def read_job_data(directory: Path, task_paths: Sequence[Path], data_id: str | No
                     raise ValueError(f"{directory} holds more tasks than the {len(task_paths)} task paths")
                 files = {key: value for key, value in entry["files"].items() if key != "name"}
                 entry = {**entry, "files": files, "task_path": str(path)}
-            samples.append(entry)
+            try:
+                yield sample_from_dict(entry)
+            except (KeyError, TypeError, AttributeError) as exc:
+                raise ValueError(f"malformed job data: {exc!r}") from exc
     if next(paths, None) is not None:
         raise ValueError(f"{directory} holds fewer tasks than the {len(task_paths)} task paths")
-    return JobData.from_dict({"data_id": data_id or header["key"], "samples": samples, "request": None})
+
+
+def read_job_data(directory: Path, task_paths: Sequence[Path], data_id: str | None = None) -> JobData:
+    """The ``JobData`` of the job data directory ``directory``, without a request: its samples
+    (``job_data_samples``) in memory. The data's ID is ``data_id``, or the directory's key.
+
+    ``ValueError`` as ``job_data_samples`` raises it.
+    """
+    header = job_header(directory)
+    return JobData(data_id or header["key"], tuple(job_data_samples(directory, task_paths)))
 
 
 class JobDataReader(ABC):
@@ -440,6 +455,7 @@ __all__ = [
     "WrittenJobData",
     "job_data_key",
     "job_data_kind",
+    "job_data_samples",
     "job_file",
     "job_task_files",
     "key_encoding",
