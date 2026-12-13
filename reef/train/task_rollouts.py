@@ -134,16 +134,31 @@ class RolloutSettings(HarborSettings):
     """``HarborSettings`` of a component that runs a fixed number of rollouts of each task before it trains.
 
     Values: every value of ``HarborSettings`` with ``rollouts_per_task``, an int of at least 2, the group of one task.
+    ``max_failed_fraction`` is the largest fraction of the job's rollouts that may fail, a number greater than 0 and
+    less than 1, or None for no limit.
     Purpose: Tinker makes it from its ``rollout`` job parameter; ``run_train_tasks`` runs it.
     """
 
     rollouts_per_task: int = field(kw_only=True)
+    max_failed_fraction: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         count = self.rollouts_per_task
         if isinstance(count, bool) or not isinstance(count, int) or count < 2:
             raise ValueError(f"rollouts_per_task must be an int of at least 2, got {count!r}")
+        fraction = self.max_failed_fraction
+        if fraction is not None and (
+            isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0 < fraction < 1
+        ):
+            raise ValueError(f"max_failed_fraction must be a number between 0 and 1, or None, got {fraction!r}")
         super().__post_init__()
+
+
+class TooManyRolloutsFailedError(RuntimeError):
+    """More of a task job's rollouts failed than its ``max_failed_fraction`` allows: the job trains nothing.
+
+    Purpose: ``run_train_tasks`` raises it, and the job fails with its message.
+    """
 
 
 @dataclass(frozen=True)
@@ -198,7 +213,8 @@ class TaskJobRollouts:
 
         ``rollout_rewards`` maps each task to its rewards (``rewards``), ``rollout_samples`` counts the samples that
         train, and ``removed_rollouts`` the rollouts that give no sample: those that failed in the infrastructure and
-        those whose calls do not assemble into a sample, as on Slime. ``rollout_tokens`` maps each task to the
+        those whose calls do not assemble into a sample, as on Slime. ``failed_rollouts`` counts the rollouts with no
+        score, and ``scored_share`` is the share of the rollouts that have one. ``rollout_tokens`` maps each task to the
         ``response_tokens`` and ``trained_tokens`` of each of its rollouts that ran, in run order, and
         ``rollout_response_tokens`` and ``rollout_trained_tokens`` are their sums over the job.
         ``unrenderable_samples`` counts the samples left out for their length (``left_out``), when there are any.
@@ -208,6 +224,8 @@ class TaskJobRollouts:
             "rollout_rewards": {name: list(values) for name, values in self.rewards().items()},
             "rollout_samples": len(self.samples),
             "removed_rollouts": rollouts - sum(item.assembled for item in self.tokens),
+            "failed_rollouts": self.scores.failed_count(),
+            "scored_share": self.scores.scored_share(),
             "rollout_tokens": {
                 name: [
                     {"response_tokens": item.response_tokens, "trained_tokens": item.trained_tokens}
@@ -390,7 +408,8 @@ def run_train_tasks(
     the job's ``start``, the weights that ``chat`` samples; each sample names it as its ``artifact_id``.
     ``lab`` runs each rollout; None is reef-eval's Harbor lab under ``work_dir``. ``max_tokens`` is the most tokens a
     sample's targets, every token but the first, may have, or None for no bound: a longer sample is left out before
-    its task's group forms. The result counts the tokens of each rollout that ran (``RolloutTokens``). The rollouts
+    its task's group forms. The result counts the tokens of each rollout that ran (``RolloutTokens``). When more than
+    ``settings.max_failed_fraction`` of the rollouts have no score, raise ``TooManyRolloutsFailedError``. The rollouts
     start the prepared images that the deployment names for the tasks, when it names them
     (``task_images_from_environ``).
     """
@@ -457,4 +476,12 @@ def run_train_tasks(
     scores = RolloutScores.by_task(
         [task_name(task) for task in tasks], [runner.rollout_score(rollout) for rollout in rollouts]
     )
+    limit = settings.max_failed_fraction
+    failed = scores.failed_count()
+    if limit is not None and failed > limit * len(rollouts):
+        first = next((rollout.error for rollout in rollouts if rollout.error), "no rollout gave an error")
+        raise TooManyRolloutsFailedError(
+            f"too many rollouts failed: {failed} of {len(rollouts)} ({failed / len(rollouts):.0%}), "
+            f"over the limit of {limit:.0%}; the first error: {first}"
+        )
     return TaskJobRollouts(tuple(samples), scores, tuple(tokens), left_out)
