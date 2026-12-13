@@ -13,6 +13,8 @@ and the jobs class, which still handles every record, sample and job. The runner
 - A step that fails pauses the procedure with the reason. The command ``retry`` runs the step again as a new attempt,
   and the command ``stop`` ends the procedure. A paused, stopped or finished procedure takes no step.
 - A training step ends when the job of its request ends, with the artifact that the job made.
+- A procedure can wait for a client in place of a next step (``Await``, RFC #2111). A command of the procedure's own
+  then gives the next step: so a client, such as an agent, decides the steps and Reef runs them.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, Self, get_args
+from typing import Any, ClassVar, Literal, Self, get_args
 
 from reef.control.recipe.interface import (
     CallFinished,
@@ -44,7 +46,7 @@ from reef.core.plugins import Plugin, PluginReference
 from reef.core.values import JsonValue
 
 StepKind = Literal["evaluate", "process", "train"]
-ProcedureStatus = Literal["running", "paused", "finished", "stopped"]
+ProcedureStatus = Literal["running", "waiting", "paused", "finished", "stopped"]
 
 #: The key of the recipe's state under which the runner keeps the procedure.
 STATE_KEY = "procedure"
@@ -97,6 +99,18 @@ class Finish:
             raise ValueError("a procedure finishes with a non-empty reason")
 
 
+@dataclass(frozen=True)
+class Await:
+    """No next step until a client gives one with a command of the procedure, for the non-empty ``reason``. A
+    ``Procedure`` returns it in place of a next step."""
+
+    reason: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reason, str) or not self.reason:
+            raise ValueError("a procedure waits with a non-empty reason")
+
+
 class StepRejectedError(ReefError):
     """A procedure cannot go on from the result of the step that just ended, for the reason in its message, such as
     an evaluation with rollouts that have no score. ``Procedure.next_step`` raises it, and the runner pauses the
@@ -109,8 +123,8 @@ class Procedure(Plugin, ABC):
     A recipe names the class in ``pipeline.procedure``, as ``{module, config}``. Reef calls ``from_config`` with
     that config once for each trainer of a scenario that mounts the recipe.
 
-    Operations: ``next_step(state, step, result)`` returns the step to take now, or ``Finish``, and the procedure's
-    new state. ``state`` is the state that the last call returned, a JSON value, and None at the first call.
+    Operations: ``next_step(state, step, result)`` returns the step to take now, ``Finish``, or ``Await``, and the
+    procedure's new state. ``state`` is the state that the last call returned, a JSON value, and None at the first call.
     ``step`` is the step that just ended and ``result`` its result (``Step``); both are None at the first call. The
     method reads nothing else and keeps nothing in the object: the state is all that a restart of control keeps.
 
@@ -118,8 +132,16 @@ class Procedure(Plugin, ABC):
     it or stops the procedure. ``next_step`` raises ``StepRejectedError`` for a result that it cannot go on from, which
     pauses the procedure in the same way.
 
+    A procedure that waits (``Await``) takes the next step from a client: ``commands`` names the commands that it
+    takes, and ``command(state, name, arguments)`` returns the step, ``Finish`` or ``Await`` for the command ``name``
+    with its JSON ``arguments``, and the new state, by the same rules as ``next_step``. It raises ``ValueError`` for a
+    command that it refuses; the client gets the message. The runner calls it only while the procedure waits.
+
     Purpose: a recipe names one, and ``StepRunner`` runs it.
     """
+
+    #: The commands of the procedure's own, beside the runner's ``retry`` and ``stop``. None by default.
+    commands: ClassVar[frozenset[str]] = frozenset()
 
     @classmethod
     @abstractmethod
@@ -130,19 +152,27 @@ class Procedure(Plugin, ABC):
     @abstractmethod
     def next_step(
         self, state: JsonValue, step: Step | None, result: Mapping[str, JsonValue] | None
-    ) -> tuple[Step | Finish, JsonValue]:
-        """The next step, or the end, and the new state. Raise ``StepRejectedError`` for a ``result`` that the procedure
-        cannot go on from; the first call does not raise it."""
+    ) -> tuple[Step | Finish | Await, JsonValue]:
+        """The next step, the end, or a wait for a client, and the new state. Raise ``StepRejectedError`` for a
+        ``result`` that the procedure cannot go on from; the first call does not raise it."""
+
+    def command(
+        self, state: JsonValue, name: str, arguments: Mapping[str, Any]
+    ) -> tuple[Step | Finish | Await, JsonValue]:
+        """The step, the end or a wait that the command ``name`` of ``commands`` gives, and the new state. Raise
+        ``ValueError`` for a command that the procedure refuses. A procedure without commands refuses each one."""
+        raise ValueError(f"the procedure takes no command {name!r}")
 
 
 @dataclass(frozen=True)
 class RunState:
     """What the runner keeps of a procedure, in the recipe's state under ``STATE_KEY``.
 
-    Values: ``status`` is ``running``, ``paused``, ``finished`` or ``stopped``. ``reason`` is a non-empty string
-    exactly when the status is not ``running``: why the procedure paused, finished or stopped. ``number`` is the
+    Values: ``status`` is ``running``, ``waiting``, ``paused``, ``finished`` or ``stopped``. ``reason`` is a non-empty
+    string exactly when the status is not ``running``: why the procedure waits, paused, finished or stopped. ``number`` is the
     non-negative number of the current step, counted from 0. ``attempt`` is the non-negative number of the retries
-    of that step. ``step`` is the current step, or None once the procedure finished. ``request_id`` is the ID of the
+    of that step. ``step`` is the current step. It is None once the procedure finished, while it waits for a client (``number`` is
+    then the number that the next step gets), and after a stop while it waited. ``request_id`` is the ID of the
     training request of a ``train`` step that control queued, or None. ``procedure`` is the procedure's own state.
 
     Operations: ``call_id`` names the call of the current attempt of the current step. Two attempts, and two steps,
@@ -168,8 +198,10 @@ class RunState:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{name} is a non-negative integer")
-        if self.step is None and self.status != "finished":
-            raise ValueError("only a finished procedure has no step")
+        if self.step is None and self.status in ("running", "paused"):
+            raise ValueError("a running or a paused procedure has a step")
+        if self.status == "waiting" and (self.step is not None or self.request_id is not None):
+            raise ValueError("a waiting procedure has no step")
 
     @property
     def call_id(self) -> str:
@@ -219,27 +251,32 @@ class StepRunner(RecipeAlgorithm):
       the step ends.
     - A step that ends gives the procedure its result, and the runner asks control for the next step, or finishes.
       A result that the procedure rejects (``StepRejectedError``) pauses the procedure.
-    - ``retry`` runs the step of a paused procedure again, as a new attempt. ``stop`` ends a procedure that runs or
-      is paused. Each is refused with ``ValueError`` in any other status.
+    - ``retry`` runs the step of a paused procedure again, as a new attempt. ``stop`` ends a procedure that runs,
+      waits or is paused. Each is refused with ``ValueError`` in any other status.
+    - A procedure that returns ``Await`` waits. A command of the procedure's ``commands`` goes to its ``command``
+      while it waits, and gives the next step, which takes the number that the procedure waited with. Such a command
+      is refused with ``ValueError`` in any other status.
 
     ``progress`` reports background work while the procedure runs or has not started, so control gives the recipe
     the time, and with it the end of each call, without a new record.
 
     Each change stores the ``RunState`` (``PutState``) before the decision that it leads to. ``status`` adds the
-    stored state to the status of ``inner``, under ``procedure``. ``describe`` adds the two commands to the facts of
-    ``inner``.
+    stored state to the status of ``inner``, under ``procedure``. ``describe`` adds ``retry``, ``stop`` and the
+    procedure's own commands to the facts of ``inner``.
 
     Purpose: control builds one for a recipe that names a procedure.
     """
 
     def __init__(self, inner: RecipeAlgorithm, procedure: Procedure) -> None:
+        if procedure.commands & {RETRY, STOP}:
+            raise ValueError(f"a procedure's own commands cannot be {RETRY} or {STOP}")
         self.inner = inner
         self.procedure = procedure
         self.run: RunState | None = None
 
     def describe(self) -> RecipeFacts:
         facts = self.inner.describe()
-        return replace(facts, commands=facts.commands | {RETRY, STOP})
+        return replace(facts, commands=facts.commands | {RETRY, STOP} | self.procedure.commands)
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         decisions: list[RecipeDecision] = []
@@ -250,7 +287,7 @@ class StepRunner(RecipeAlgorithm):
             # Control builds a pipeline and gives it events before it can make a call: the procedure waits.
             return self.inner.handle(event, control)
         if isinstance(event, CommandGiven):
-            decisions.extend(self.command(run, event.command))
+            decisions.extend(self.command(run, event.command, event.arguments))
         elif isinstance(event, CallFinished) and event.call_id == run.call_id:
             if run.status == "running":
                 decisions.extend(self.call_finished(run, event))
@@ -278,9 +315,14 @@ class StepRunner(RecipeAlgorithm):
         self, state: JsonValue, number: int, step: Step | None, result: Mapping[str, JsonValue] | None
     ) -> tuple[RecipeDecision, ...]:
         """Ask the procedure for the step ``number``, after ``step`` ended with ``result``, and ask control for it."""
-        following, state = self.procedure.next_step(state, step, result)
+        return self.take(*self.procedure.next_step(state, step, result), number)
+
+    def take(self, following: Step | Finish | Await, state: JsonValue, number: int) -> tuple[RecipeDecision, ...]:
+        """Store the procedure's ``state`` with ``following`` as the step ``number``, and ask control for a step."""
         if isinstance(following, Finish):
             return self.store(RunState("finished", number, None, state, reason=following.reason))
+        if isinstance(following, Await):
+            return self.store(RunState("waiting", number, None, state, reason=following.reason))
         run = RunState("running", number, following, state)
         return (*self.store(run), self.asked(run, following))
 
@@ -336,17 +378,22 @@ class StepRunner(RecipeAlgorithm):
         except StepRejectedError as rejected:
             return self.pause(run, str(rejected) or "the procedure rejected the step's result")
 
-    def command(self, run: RunState, command: str) -> tuple[RecipeDecision, ...]:
+    def command(self, run: RunState, command: str, arguments: Mapping[str, Any]) -> tuple[RecipeDecision, ...]:
         if command == RETRY:
             if run.status != "paused" or run.step is None:
                 raise ValueError(f"only a paused procedure retries its step; this one is {run.status}")
             retried = replace(run, status="running", reason=None, attempt=run.attempt + 1)
             return (*self.store(retried), self.asked(retried, run.step))
         if command == STOP:
-            if run.status not in ("running", "paused"):
+            if run.status not in ("running", "waiting", "paused"):
                 raise ValueError(f"the procedure is {run.status} already")
             return self.store(replace(run, status="stopped", reason="stopped by a client", request_id=None))
-        raise ValueError(f"a procedure takes the commands {RETRY} and {STOP}, not {command!r}")
+        if command in self.procedure.commands:
+            if run.status != "waiting":
+                raise ValueError(f"the procedure takes {command!r} only while it waits; it is {run.status}")
+            return self.take(*self.procedure.command(run.procedure, command, arguments), run.number)
+        names = ", ".join(sorted({RETRY, STOP} | self.procedure.commands))
+        raise ValueError(f"a procedure takes the commands {names}, not {command!r}")
 
     def automatic_job_samples(self, control: ControlQueries) -> tuple[str, ...]:
         return self.inner.automatic_job_samples(control)
@@ -377,4 +424,4 @@ def with_procedure(inner: RecipeAlgorithm, reference: PluginReference | None) ->
     return StepRunner(inner, Procedure.referenced_class(reference).from_config(reference.config))
 
 
-__all__ = ["Finish", "Procedure", "RunState", "Step", "StepRejectedError", "StepRunner", "with_procedure"]
+__all__ = ["Await", "Finish", "Procedure", "RunState", "Step", "StepRejectedError", "StepRunner", "with_procedure"]
