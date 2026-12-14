@@ -42,14 +42,21 @@ def seed_start(component: HarnessTrainingComponent, tmp_path: Path) -> str:
     return component.import_start(artifact_dir)
 
 
+def harness_parameter(component: HarnessTrainingComponent) -> dict[str, Any]:
+    """The ``harness`` parameter of the jobs of the recipe whose objects ``component_of`` gave ``component``."""
+    (objects,) = component.built_objects.values()
+    return objects.settings.to_json()
+
+
 def job(component: HarnessTrainingComponent, name: str, *, start: str, previous: str | None = None):
-    """The job ``name`` of scenario ``demo``: one trace from ``start``, after ``previous``."""
+    """The job ``name`` of scenario ``demo``: one trace from ``start``, after ``previous``, with the recipe's
+    ``harness`` parameter."""
     return TrainingJob(
         name,
         component.name,
         start,
         job_data_ref(JobData(name, (recorded_trajectory(f"{name}-trace", {"messages": []}, 0.0),))),
-        {"evaluation_tasks": None},
+        {"evaluation_tasks": None, "harness": harness_parameter(component)},
         scenario="demo",
         component=COMPONENT,
         previous_job_id=previous,
@@ -164,7 +171,8 @@ def test_a_failed_step_ends_its_job_with_its_error_and_keeps_the_state(tmp_path:
 def test_starts_and_jobs_are_checked_before_a_job_runs(tmp_path: Path) -> None:
     component = component_of(tmp_path, lambda workspace, services: None)
     assert component.artifact_format is None and component.shares_scenarios
-    assert component.facts.default_start().files == dict(PI_SEED.files)
+    # The seed tree is the recipe's (``HarnessEvolutionRecipe.default_start``): the backend alone starts empty.
+    assert component.facts.default_start().files == {}
     # An imported start is a copy of the snapshot's tree, under its checksum, without the repository's own files.
     artifact_dir = tmp_path / "snapshot"
     PI_SEED.apply(MARKER).write(artifact_dir)
@@ -182,6 +190,13 @@ def test_starts_and_jobs_are_checked_before_a_job_runs(tmp_path: Path) -> None:
     valid = job(component, "valid", start=seed_start(component, tmp_path))
     for broken_job, message in (
         (replace(valid, component=None), "names the scenario component"),
+        (replace(valid, parameters={"evaluation_tasks": None}), "parameters.harness"),
+        (
+            replace(
+                valid, parameters={**valid.parameters, "harness": {**valid.parameters["harness"], "method": "x:Y"}}
+            ),
+            "x",
+        ),
         (replace(valid, parameters={**valid.parameters, "evaluation_tasks": "t"}), "evaluation_tasks"),
         (replace(valid, parameters={**valid.parameters, "request": "r"}), "training request"),
     ):

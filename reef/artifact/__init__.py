@@ -100,6 +100,7 @@ from reef.artifact.sources import (
     S3Reader,
     SourceFiles,
     download_huggingface_snapshot,
+    model_directory,
     parse_huggingface_source,
     read_reference,
 )
@@ -153,6 +154,7 @@ __all__ = [
     "compose_snapshot",
     "directory_checksum",
     "download_huggingface_snapshot",
+    "model_directory",
     "parse_huggingface_source",
     "read_base_root",
     "read_peft_config",

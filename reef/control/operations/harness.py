@@ -6,7 +6,7 @@
 scenario, and reads the scenario at its newest commit (``file_scenario``). None creates a scenario.
 
 The row readers (``result_of``, ``before_artifact_id``, ``settled_step``, ``request_state``) read one row of the
-harness artifacts or one request. The harness pages in ``reef.api`` use them too, so a page and the JSON answer name
+harness artifacts or one request. The harness pages in ``reef.control.api.pages`` use them too, so a page and the JSON answer name
 one result the same way.
 """
 
@@ -23,6 +23,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import harness_served_model
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
+from reef.control.trainers.job_loop import TRAINING_JOB_KEY, JobLoopState
 from reef.control.trainers.trainer import Trainer
 from reef.core.errors import ReefError
 from reef.core.messages import Message, MessageError, read_bool, read_text, read_texts
@@ -35,7 +36,6 @@ from reef.harness.tree import HarnessTree, validate_tree
 from reef.harness.tree.checks import clip_record_value
 from reef.train.harness_backend.backend import JobProgress
 from reef.train.harness_backend.records import read_job_records
-from reef.train.jobs import TRAINING_JOB_KEY, JobLoopState
 from reef.train.service.worker import job_records_content
 from reef.train.training_requests import request_of
 
@@ -91,10 +91,10 @@ def harness_manifest(
     if form == "client" and service_url is not None and root is not None:
         descriptor = harness_descriptor(scenario)
         served = harness_served_model(
-            dispatcher.recipe,
             dispatcher.live,
             scenario.name,
             str(scenario.components.files_component),
+            scenario.model,
         )
         if served is None:
             raise ArtifactNotFoundError(f"scenario {scenario.name!r} evolves no harness that calls a model")
@@ -350,9 +350,8 @@ def file_scenario(dispatcher: Dispatcher, scenario_name: str) -> Scenario:
         raise ReefError(f"scenario {scenario_name!r} disappeared during lookup")
     if scenario.components.files_component is None:
         raise ArtifactNotFoundError(
-            f"scenario {scenario_name!r} serves no files: the deployment's recipe "
-            "declares no harness component (record-only or weight-training recipes have "
-            "no file tree). Point 'recipe.implementation' at a harness evolution recipe."
+            f"scenario {scenario_name!r} serves no files: its recipe trains no harness. Mount a harness evolution recipe "
+            "on a deployment with a harness section."
         )
     return dispatcher.at_newest_commit(scenario)
 
@@ -364,8 +363,7 @@ def harness_descriptor(scenario: Scenario) -> AdapterDescriptor:
     files = None if component is None else scenario.components.components[component].files
     if not isinstance(files, HarnessFiles):
         raise ArtifactNotFoundError(
-            f"scenario {scenario.name!r} evolves no harness: the deployment's recipe is not a harness "
-            "evolution recipe"
+            f"scenario {scenario.name!r} evolves no harness: its recipe is not a harness evolution recipe"
         )
     return files.descriptor
 
@@ -394,9 +392,8 @@ def harness_manifest_for_artifact(scenario: Scenario, artifact: Artifact, *, sou
     component = scenario.components.files_component
     if component is None:
         raise ArtifactNotFoundError(
-            f"scenario {scenario.name!r} serves no files: the deployment's recipe "
-            "declares no harness component (record-only or weight-training recipes have "
-            "no file tree). Point 'recipe.implementation' at a harness evolution recipe."
+            f"scenario {scenario.name!r} serves no files: its recipe trains no harness. Mount a harness evolution recipe "
+            "on a deployment with a harness section."
         )
     files = (
         component_files(scenario.components, artifact, component)
@@ -460,7 +457,7 @@ class RequestView:
     Values: ``request`` is the request, with its ID; ``created_at`` is when control queued it, in seconds since the
     epoch, or None when only the catalog row that settled it still records the request.
 
-    Purpose: ``request_view`` makes it; ``harness_request_progress`` and ``reef.api.pages.request`` read it.
+    Purpose: ``request_view`` makes it; ``harness_request_progress`` and ``reef.control.api.pages.request`` read it.
     """
 
     request: TrainingRequest

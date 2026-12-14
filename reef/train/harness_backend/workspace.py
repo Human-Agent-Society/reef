@@ -37,9 +37,9 @@ from reef.core.job_data import TrajectorySample
 from reef.core.requirements import parse_requires
 from reef.core.tasks import task_instruction
 from reef.core.training_request import TrainingRequest
-from reef.core.trajectory.atif import source_record_id
+from reef.core.trajectory.atif import prompt_of, reply_of, source_record_id
 from reef.evaluation.harness import History, RunRecord
-from reef.evaluation.harness.tasks import client_of, prompt_of
+from reef.evaluation.harness.tasks import client_of
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.tree import HarnessTree
 
@@ -403,26 +403,6 @@ def write_run_trace(directory: Path, record: RunRecord, task_directories: bool) 
     write_json(directory / TRACE_FILE, trace.to_json())
 
 
-def reply_of(sample: TrajectorySample) -> str | None:
-    """The final assistant text of a trajectory, read from its last agent step that is not copied context.
-
-    ``None`` when there is no such step, or when that step calls a tool: then the trace ends in the middle of a
-    run (one model call of several), and no reply exists yet.
-    """
-    for step in reversed(sample.trajectory["steps"]):
-        if not isinstance(step, Mapping) or step.get("source") != "agent" or step.get("is_copied_context"):
-            continue
-        if step.get("tool_calls"):
-            return None
-        message = step.get("message")
-        if isinstance(message, str):
-            return message
-        if isinstance(message, list):
-            return "".join(str(part.get("text", "")) for part in message if isinstance(part, Mapping))
-        return None
-    return None
-
-
 def host_facts(descriptor: AdapterDescriptor, task_directories: bool) -> dict[str, Any]:
     """What a method needs to know about the adapter: the parts of its tree, its config targets, and whether the
     tasks are Harbor task directories."""
@@ -434,4 +414,4 @@ def host_facts(descriptor: AdapterDescriptor, task_directories: bool) -> dict[st
     }
 
 
-__all__ = ["MAX_STATE_BYTES", "TRACE_SOURCES", "Trace", "Workspace", "host_facts", "reply_of"]
+__all__ = ["MAX_STATE_BYTES", "TRACE_SOURCES", "Trace", "Workspace", "host_facts"]

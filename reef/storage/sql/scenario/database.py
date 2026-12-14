@@ -8,13 +8,129 @@ from abc import abstractmethod
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 
-from sqlalchemy import Table, select
+from sqlalchemy import Table, delete, insert, select, update
 from sqlalchemy.engine import Connection
 
 from reef.core.serving_config import ServingConfig
+from reef.core.values import JsonValue
 from reef.storage.scenario.commit_history import Closeable
-from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.scenario.store import OLDER_BUILTIN_RECIPES, WEIGHT_TRAINING_RECIPE, ScenarioSettings
 from reef.storage.sql.tables import ScopedTable
+
+
+#: The name under which a Reef before RFC #1918 stored the ``samples_config`` setting.
+OLDER_SAMPLES_CONFIG_NAME = "record2sample_config"
+
+
+def move_older_samples_config(connection: Connection, table: Table) -> None:
+    """Store each ``record2sample_config`` row of the settings ``table`` as ``samples_config``, and delete it.
+
+    A row moves only when its scenario has no ``samples_config`` row: a Reef that wrote both keys wrote one value.
+    The key of a row is every primary key column of ``table`` except ``name``. The call changes nothing when no
+    older row is left, so a store can run it each time it opens its database.
+    """
+    scope = [column for column in table.primary_key.columns if column.name != "name"]
+    older = connection.execute(select(table).where(table.c.name == OLDER_SAMPLES_CONFIG_NAME)).mappings().all()
+    for row in older:
+        same_scope = [column == row[column.name] for column in scope]
+        if connection.execute(select(table.c.name).where(table.c.name == "samples_config", *same_scope)).first():
+            continue
+        connection.execute(insert(table).values({**row, "name": "samples_config"}))
+    connection.execute(delete(table).where(table.c.name == OLDER_SAMPLES_CONFIG_NAME))
+
+
+#: The module prefix of a recipe class reference before the recipe package moved into ``reef.control``, and after.
+OLDER_RECIPE_MODULE_PREFIX = "reef.recipe."
+RECIPE_MODULE_PREFIX = "reef.control.recipe."
+#: The option of a recipe's ``algorithm`` section that control reads itself; the others went to each job.
+MAX_ARTIFACT_LAG_OPTION = "max-artifact-lag"
+
+
+def move_older_recipes(connection: Connection, table: Table) -> None:
+    """Rewrite each stored mount of the ``recipe`` rows of the settings ``table`` that a Reef before the removal of
+    the built-in recipes wrote, so that it loads with the same values.
+
+    - A string value, at any depth, that starts with ``reef.recipe.`` starts with ``reef.control.recipe.`` instead.
+    - A mount, or a component of a composite mount (``config.components.<name>``), whose ``implementation`` is a key
+      of ``OLDER_BUILTIN_RECIPES`` names ``WEIGHT_TRAINING_RECIPE`` instead, with the class's values. A component
+      holds its ``pipeline`` and ``algorithm`` sections in its ``config``. A value that
+      the mount sets itself stays: its ``report``, the ``module`` of a ``pipeline`` stage, the ``objective`` of its
+      job parameters, and its ``job_parameter_kinds``. The options of its ``algorithm`` section, except
+      ``max-artifact-lag``, go to ``job_parameters.algorithm_options``, where the class put them, when the job
+      parameters name the class's objective and do not hold that key.
+
+    The job parameters of each kind are those that the class gave, so each job keeps its ID. The call changes
+    nothing when no such mount is left, so a store can run it each time it opens its database. Remove it with the
+    next record schema version.
+    """
+
+    def moved(value: JsonValue) -> JsonValue:
+        if isinstance(value, str) and value.startswith(OLDER_RECIPE_MODULE_PREFIX):
+            return RECIPE_MODULE_PREFIX + value.removeprefix(OLDER_RECIPE_MODULE_PREFIX)
+        if isinstance(value, list):
+            return [moved(item) for item in value]
+        if isinstance(value, dict):
+            return {key: moved(item) for key, item in value.items()}
+        return value
+
+    def expanded(mount: dict[str, JsonValue], component: bool) -> dict[str, JsonValue]:
+        config = mount.get("config")
+        config = dict(config) if isinstance(config, dict) else {}
+        components = config.get("components")
+        if isinstance(components, dict):
+            config["components"] = {
+                name: expanded(section, True) if isinstance(section, dict) else section
+                for name, section in components.items()
+            }
+        builtin = OLDER_BUILTIN_RECIPES.get(str(mount.get("implementation")))
+        if builtin is None:
+            return {**mount, "config": config} if "config" in mount else mount
+        result: dict[str, JsonValue] = {**mount, "implementation": WEIGHT_TRAINING_RECIPE}
+        # A mount holds its pipeline and algorithm sections beside its config; a component holds them in its config.
+        sections = config if component else result
+        if builtin.report is not None and mount.get("report") is None:
+            result["report"] = builtin.report
+        pipeline = sections.get("pipeline")
+        pipeline = dict(pipeline) if isinstance(pipeline, dict) else {}
+        for stage, module in (("samples", builtin.samples), ("jobs", builtin.jobs)):
+            section = pipeline.get(stage)
+            pipeline[stage] = {"module": module, **section} if isinstance(section, dict) else {"module": module}
+        sections["pipeline"] = pipeline
+        parameters_key = "job-parameters" if "job-parameters" in config else "job_parameters"
+        parameters = config.get(parameters_key)
+        parameters = dict(parameters) if isinstance(parameters, dict) else {}
+        algorithm = sections.get("algorithm")
+        algorithm = dict(algorithm) if isinstance(algorithm, dict) else {}
+        options = {name: value for name, value in algorithm.items() if name != MAX_ARTIFACT_LAG_OPTION}
+        if builtin.objective is not None:
+            parameters.setdefault("objective", builtin.objective)
+            # The class gave its algorithm's options to the jobs that train its algorithm only.
+            if options and parameters["objective"] == builtin.objective:
+                parameters.setdefault("algorithm_options", options)
+                kept = {name: value for name, value in algorithm.items() if name == MAX_ARTIFACT_LAG_OPTION}
+                if kept:
+                    sections["algorithm"] = kept
+                else:
+                    sections.pop("algorithm")
+        if parameters:
+            config[parameters_key] = parameters
+        kinds_set = "job-parameter-kinds" in config or "job_parameter_kinds" in config
+        if builtin.job_parameter_kinds is not None and not kinds_set:
+            config["job_parameter_kinds"] = list(builtin.job_parameter_kinds)
+        result["config"] = config
+        return result
+
+    rows = connection.execute(select(table).where(table.c.name == "recipe")).mappings().all()
+    for row in rows:
+        stored = json.loads(row["value_json"])
+        mount = moved(stored)
+        if isinstance(mount, dict):
+            mount = expanded(mount, False)
+        if mount == stored:
+            continue
+        key = [column == row[column.name] for column in table.primary_key.columns]
+        value_json = json.dumps(mount, ensure_ascii=False)
+        connection.execute(update(table).where(*key).values(value_json=value_json))
 
 
 class SQLScenarioDatabase(Closeable):
@@ -59,12 +175,13 @@ class SQLScenarioDatabase(Closeable):
             owner=values.get("owner"),
             serving_config=ServingConfig.from_json(values.get("serving_config", {})),
             serves=values.get("serves", True),
-            record2sample_config=values.get("record2sample_config", {}),
+            samples_config=values.get("samples_config", {}),
+            recipe=values.get("recipe"),
         )
 
     def write_settings(self, settings: ScenarioSettings) -> None:
         """Replace the stored settings in one transaction; a ``None`` setting, a true ``serves`` and an empty
-        ``record2sample_config`` are not stored."""
+        ``samples_config`` are not stored."""
         table = self._settings.table
         values = {
             "training_mode": settings.training_mode,
@@ -75,7 +192,8 @@ class SQLScenarioDatabase(Closeable):
             "owner": settings.owner,
             "serving_config": settings.serving_config.to_json() or None,
             "serves": None if settings.serves else False,
-            "record2sample_config": dict(settings.record2sample_config) or None,
+            "samples_config": dict(settings.samples_config) or None,
+            "recipe": None if settings.recipe is None else dict(settings.recipe),
         }
         rows = [
             {**self._settings.scope, "name": name, "value_json": json.dumps(value, ensure_ascii=False)}

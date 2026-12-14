@@ -23,7 +23,7 @@ from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job import Jobs, JobsSettings
+from reef.train.jobs import Jobs, JobsSettings
 from reef.train.types import JobData, Sample, TrajectorySample
 
 logger = logging.getLogger(__name__)
@@ -45,17 +45,15 @@ class OpenClawRLJobData(Jobs):
 
     Values: the fields of ``Jobs``; ``settings`` is an ``OpenClawRLJobSettings``. ``record_path`` is the
     path of the PRM record file, or None without one. ``openclawrl_judging`` is the judging of the scenario's
-    ``OpenClawRLSamples``.
+    ``OpenClawRLSamples``, whose correlation counters control keeps.
     Purpose: ``OpenClawRLRecipe.jobs`` names it. The stage has a constructor and a ``from_config`` of its own
-    because it reads a live object: the PRM record file reports what the judging of the samples stage saw, so the
-    stage needs the scenario's ``OpenClawRLSamples``.
+    because it reads a live object: the PRM record file reports how the samples stage bound the turns, so the stage
+    needs the scenario's ``OpenClawRLSamples``.
     """
 
     settings_type: ClassVar[type[OpenClawRLJobSettings]] = OpenClawRLJobSettings
 
-    def __init__(
-        self, context: PipelineContext, settings: OpenClawRLJobSettings, record2sample: OpenClawRLSamples
-    ) -> None:
+    def __init__(self, context: PipelineContext, settings: OpenClawRLJobSettings, samples: OpenClawRLSamples) -> None:
         super().__init__(context, settings.buffer_size, settings.job_samples)
         self.settings = settings
         # What the judge actually saw goes to the PRM record file, one line
@@ -64,7 +62,7 @@ class OpenClawRLJobData(Jobs):
         # no logging, so anything below WARNING is discarded.
         record_file = settings.prm_record_file.strip()
         self.record_path = pathlib.Path(record_file) if record_file else None
-        self.openclawrl_judging = record2sample.openclawrl_judging
+        self.openclawrl_judging = samples.openclawrl_judging
 
     @classmethod
     def from_config(
@@ -72,15 +70,15 @@ class OpenClawRLJobData(Jobs):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Samples,
+        samples: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = cls.settings_type.parse(config, plugin_class=cls)
-        if not isinstance(record2sample, OpenClawRLSamples):
+        if not isinstance(samples, OpenClawRLSamples):
             raise PluginConfigError(
-                f"{cls.__name__} needs OpenClawRLSamples as record2sample, not {type(record2sample).__name__}"
+                f"{cls.__name__} needs OpenClawRLSamples as its samples class, not {type(samples).__name__}"
             )
-        return cls(context, settings, record2sample)
+        return cls(context, settings, samples)
 
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
         turns = tuple(sample for sample in samples if isinstance(sample, TrajectorySample))
@@ -97,23 +95,24 @@ class OpenClawRLJobData(Jobs):
     def write_record_line(self, samples: tuple[TrajectorySample, ...], data_id: str) -> None:
         """Append this job's judged population to the PRM record file.
 
-        One line per job: what the judges returned since the previous one,
-        the reward mix that reached the trainer, and how correlation is doing
-        overall. A job mean alone cannot distinguish "the judges disagree"
+        One line per job: what the judges saw of the job's turns, from each
+        sample's ``judged`` (a declined turn has no sample, so it is not
+        counted), the reward mix that reached the trainer, and how
+        correlation is doing overall. A job mean alone cannot distinguish "the judges disagree"
         from "the judges never ran", and neither can it show which next
         states are being judged.
         """
+        judged = collections.Counter(key for sample in samples for key in sample.metadata.get("judged", ()))
         record = {
             "data_id": data_id,
             "scenario": self.scenario,
             "samples": len(samples),
             "rewards": dict(sorted(collections.Counter(f"{trajectory_reward(s):+.0f}" for s in samples).items())),
-            "judged": dict(sorted(self.openclawrl_judging.judged.items())),
+            "judged": dict(sorted(judged.items())),
             # Cumulative, unlike the per-job counters above: these answer
             # "is correlation working" for the run as a whole.
-            "correlation": asdict(self.openclawrl_judging.index.stats),
+            "correlation": asdict(self.openclawrl_judging.stats),
         }
-        self.openclawrl_judging.judged.clear()
         if self.record_path is None:
             return
         try:

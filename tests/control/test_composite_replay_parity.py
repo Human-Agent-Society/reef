@@ -12,7 +12,7 @@ train the same and keep the same rows.
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -24,7 +24,6 @@ from tests.support.component_trainers import (
     MAX_ARTIFACT_LAG,
     WEIGHTS,
     JudgedAtOnce,
-    Judgment,
     TextHarnessRecipe,
     WeightsRecipe,
     _dispatcher,
@@ -36,6 +35,8 @@ from tests.support.component_trainers import (
     seeded_start,
     two_trainer_recipe,
 )
+from tests.support.harness_jobs import TEST_METHOD
+from tests.support.record_stages import JudgedTurns
 from tests.support.records import report, token_inference
 from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving
@@ -44,56 +45,48 @@ from tests.support.trajectories import policy_trajectory
 
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario import Scenario
 from reef.core import AgentRecord, RequestType
 from reef.core.reports import Report
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
-from reef.recipe.stages import PipelineSettings
-from reef.samples import GroupDecision, JudgedSamples, RecordJudging, ReportContext, ReportGrouping
+from reef.samples import GroupDecision, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
-from reef.samples.staleness import ServedArtifacts, lags_behind
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.types import JobData, Sample
 
 
-class _SessionJudging(RecordJudging):
-    """OpenClawRL's tagged path: a turn equal to its session's last request is a client retry and retires; the
-    next turn of a session dispatches the one before it; reports retire."""
+class _SessionSamples(JudgedTurns):
+    """OpenClawRL's tagged path, with one-token stub samples: the next turn of a session completes the one before it,
+    and the judge judges it as its sample is made; a turn equal to its session's last request is a client retry and
+    ends untrained, as do reports. A turn marked declined is unusable."""
 
     def __init__(self) -> None:
+        super().__init__(JudgedAtOnce())
         self.sessions: dict[str, tuple[str, int]] = {}
-
-    def observe(self, item: AgentRecord, now: float, stage: JudgedSamples) -> None:
-        if item.request_type is not RequestType.INFERENCE or "session" not in item.payload:
-            stage.retire(item.agent_record_id)
-            return
-        session, key = item.payload["session"], int(item.payload["key"])
-        last = self.sessions.get(session)
-        if last is not None and last[1] == key:
-            stage.retire(item.agent_record_id)
-            return
-        if last is not None and stage.tracked_record(last[0]) is not None:
-            stage.dispatch(Judgment(last[0]))
-        self.sessions[session] = (item.agent_record_id, key)
-        stage.track(item)
-
-    async def judge(self, job: SupportsReceipt) -> SupportsReceipt:
-        return job
-
-
-class _SessionSamples(JudgedSamples):
-    """One-token stub samples for the judged turns of a ``_SessionJudging``, each judged at the next poll; a turn
-    marked declined is unusable."""
+        self.retries: set[str] = set()
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
-        return cls(_SessionJudging(), JudgedAtOnce())
+        return cls()
 
-    def is_stale(self, samples: Sequence[Sample], served: ServedArtifacts) -> bool:
-        return lags_behind(samples, served, MAX_ARTIFACT_LAG)
+    def admits(self, record: AgentRecord) -> bool:
+        return "session" in record.payload
 
-    def make_sample(self, record: AgentRecord, judgment: Judgment) -> Any:
+    def completes(self, record: AgentRecord) -> str | None:
+        session, key = record.payload["session"], int(record.payload["key"])
+        last = self.sessions.get(session)
+        if last is not None and last[1] == key:
+            self.retries.add(record.agent_record_id)
+            return None
+        self.sessions[session] = (record.agent_record_id, key)
+        return None if last is None else last[0]
+
+    def tracks(self, record: AgentRecord) -> bool:
+        return record.agent_record_id not in self.retries
+
+    def make_sample(self, record: AgentRecord, judgment: SupportsReceipt) -> Any:
         if record.payload.get("declined"):
             return None
         return policy_trajectory(
@@ -115,7 +108,7 @@ class SessionJobData(ThresholdJobData):
 
 def session_stages() -> PipelineSettings:
     """Trains the judged turns of ``_SessionJudging``; a turn marked declined is unusable."""
-    return component_stages(_SessionSamples, SessionJobData, record2sample_config={})
+    return component_stages(_SessionSamples, SessionJobData, samples_config={"max_artifact_lag": MAX_ARTIFACT_LAG})
 
 
 class _StepGrouping(ReportGrouping):
@@ -148,21 +141,18 @@ class _StepSamples(ThresholdSamples):
 def step_stages() -> PipelineSettings:
     """TTTD's shape: a step is one group of two (step, slot) reports, sources are exclusive, a step with a report
     marked mixed is discarded once complete, and a report that names no step is another role's and released."""
-    return component_stages(record2sample=_StepSamples)
+    return component_stages(samples=_StepSamples)
 
 
 def tttd_stages() -> PipelineSettings:
     """The TTTD recipe's stages, one group of three rollouts per step."""
-    config = {"groups_per_step": 1, "rollouts_per_group": 3}
-    return component_stages(LaggingTTTDSamples, TTTDJobData, record2sample_config=config)
+    config = {"groups_per_step": 1, "rollouts_per_group": 3, "max_artifact_lag": MAX_ARTIFACT_LAG}
+    return component_stages(LaggingTTTDSamples, TTTDJobData, samples_config=config)
 
 
 class LaggingTTTDSamples(TTTDSamples):
-    """The TTTD stage, whose samples train up to ``MAX_ARTIFACT_LAG`` artifacts behind the served one, as the other
-    stages of these tests do."""
-
-    def is_stale(self, samples: Sequence[Sample], served: ServedArtifacts) -> bool:
-        return lags_behind(samples, served, MAX_ARTIFACT_LAG)
+    """The TTTD stage; its trainer's samples train up to ``MAX_ARTIFACT_LAG`` artifacts behind the served one
+    (``tttd_stages``), as the other stages of these tests do."""
 
 
 @dataclass(frozen=True)
@@ -419,7 +409,7 @@ def tttd_report(record_id: str, reference: str, rollout: int, score: float) -> A
 
 def tttd_failed_step(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
     harness = _TTTDHarnessRecipe(
-        evolution=EvolutionSettings(),
+        evolution=EvolutionSettings(method=TEST_METHOD),
         evaluation_settings=EvaluationSettings(policy="none"),
         pipeline_stages=tttd_stages(),
         start=seeded_start(HARNESS),

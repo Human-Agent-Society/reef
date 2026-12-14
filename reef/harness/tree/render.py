@@ -44,10 +44,11 @@ def render_tree(
     ``overlays`` are ``(config target, data)`` pairs, merged in order after
     the tree's config. A model binding's overlays point the harness at a
     model; without them, the files carry no endpoint, as a client pulls them.
-    Every rendered file ends in a newline. Raises RenderError for a path that
-    no part of the adapter takes, a config file that is not a JSON object, a
-    config target the adapter does not declare, two files that land on one
-    path, and whatever the adapter's renderer refuses.
+    Every rendered file that is not empty ends in a newline. Raises
+    RenderError for a path that no part of the adapter takes, a config file
+    that is not a JSON object, a config target the adapter does not declare,
+    two files that land on one path, and whatever the adapter's renderer
+    refuses.
 
     With ``layer``, the files are for a layer over a person's own
     configuration (``AdapterDescriptor.layer``): no config target starts from

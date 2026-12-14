@@ -5,14 +5,13 @@ from __future__ import annotations
 import pytest
 from tests.support.activation_rule_plugin import ComponentRule
 
-from recipes.sao import SAORecipe
 from reef.config.training import training_recipe_config
+from reef.control.recipe import RecipeConfigError, WeightTrainingRecipe
+from reef.control.recipe.loading import load_recipe
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation import PolicyEvaluation, PolicyHarness, PolicyModel, RolloutScore, RolloutScores
 from reef.evaluation import AlwaysActivate, EvaluatedActivation, NeverActivate
 from reef.evaluation.activation import activation_reference, build_activation_rule
-from reef.recipe import RecipeConfigError
-from reef.recipe.loading import load_recipe
 
 PLUGIN = "tests.support.activation_rule_plugin"
 
@@ -59,10 +58,10 @@ def test_an_activation_section_names_a_built_in_rule_or_a_plugin_class() -> None
 
 @pytest.mark.unit
 def test_the_recipe_carries_its_activation_rule_into_each_scenario() -> None:
-    config = training_recipe_config(SAORecipe, {}, model_path="/models/student")
+    config = training_recipe_config(WeightTrainingRecipe, {}, model_path="/models/student")
     config["activation"] = {"module": "never"}
-    config["pipeline"] = {"sample2job": {"config": {"job_samples": 1}}}
-    recipe = load_recipe(SAORecipe, config, {})
+    config["pipeline"] = {"jobs": {"config": {"job_samples": 1}}}
+    recipe = load_recipe(WeightTrainingRecipe, config, {})
     assert isinstance(recipe.activation_rule(), NeverActivate)
 
 
@@ -84,7 +83,7 @@ def test_the_recipe_carries_its_activation_rule_into_each_scenario() -> None:
     ],
 )
 def test_an_invalid_activation_section_fails_the_deployment(config, match) -> None:
-    recipe_config = training_recipe_config(SAORecipe, {}, model_path="/models/student")
+    recipe_config = training_recipe_config(WeightTrainingRecipe, {}, model_path="/models/student")
     recipe_config["activation"] = config
     with pytest.raises(RecipeConfigError, match=match):
-        load_recipe(SAORecipe, recipe_config, {})
+        load_recipe(WeightTrainingRecipe, recipe_config, {})

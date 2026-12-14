@@ -25,7 +25,7 @@ from reef.core.plugins import NoSettings, PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import Report, ReportValidationError, validate_report_payload
 from reef.core.trajectory.atif import make_trajectory
-from reef.core.trajectory.index import TrajectoryIndex
+from reef.core.trajectory.index import RecordLink, TrajectoryIndex, declared_parent
 from reef.samples.base import SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet, RecordSetUnit
@@ -73,6 +73,23 @@ class ReportContext:
         if self.score is None or not math.isfinite(self.score):
             raise ValueError("training data requires a finite report score")
         return self.score
+
+
+def reported_task(metadata: object) -> dict[str, Any] | None:
+    """The task a report names, so a recipe can group samples by task; None when the report names none.
+
+    ``metadata.task`` is a mapping with at least a ``name`` (the rollout runner also sends ``path`` and
+    ``digest``); a Harbor report from the shipped harness names the task as ``metadata.harbor.task_name``.
+    """
+    if not isinstance(metadata, Mapping):
+        return None
+    task = metadata.get("task")
+    if isinstance(task, Mapping) and isinstance(task.get("name"), str) and task["name"]:
+        return dict(task)
+    harbor = metadata.get("harbor")
+    if isinstance(harbor, Mapping) and isinstance(harbor.get("task_name"), str) and harbor["task_name"]:
+        return {"name": harbor["task_name"]}
+    return None
 
 
 def report_score(report: AgentRecord) -> float | None:
@@ -318,13 +335,16 @@ class ReportSamples(Samples):
         """Assemble valid feedback into data; raise on a broken training contract.
 
         The default is the report's trajectories as one ATIF trajectory sample (``make_trajectory``) with the
-        report's score and its ``feedback``, when that is a string or an object. Runs on the trainer thread without
-        network or model calls. Return ``SkippedReport`` for a valid report that cannot train.
+        report's score and its ``feedback``, when that is a string or an object, and the task that the report names
+        (``reported_task``) in ``extra.reef.task``, so a recipe can group samples by task. Runs on the trainer thread
+        without network or model calls. Return ``SkippedReport`` for a valid report that cannot train.
         """
         feedback = context.report.payload.get("feedback")
-        return make_trajectory(
+        sample = make_trajectory(
             context.inferences, context.score, feedback if isinstance(feedback, (str, Mapping)) else None
         )
+        task = reported_task(context.report.payload.get("metadata"))
+        return sample if task is None else sample.with_metadata(task=task)
 
     def make_samples(self, record_set: RecordSet) -> SampleResult:
         context = report_candidate(record_set).context
@@ -380,12 +400,17 @@ class ReportStage(SampleStage):
 
     # ------------------------------------------------------------- formation
 
-    def push(self, record: AgentRecord) -> None:
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         if record.scenario != self.scenario:
             raise ReportValidationError("records must belong to the pipeline's scenario")
         if record.request_type is RequestType.INFERENCE:
             self.inferences[record.agent_record_id] = record
-            self.trajectories.add(record)
+            # The store linked the record when it wrote it; a record that the trainer does not give is linked by content.
+            self.trajectories.add(
+                record,
+                link=link,
+                named_parent=declared_parent(record.payload),
+            )
             return
         if record.request_type is not RequestType.REPORT:
             return

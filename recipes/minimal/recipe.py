@@ -9,8 +9,8 @@ from dataclasses import dataclass
 
 from recipes.minimal.report import RunReport
 from recipes.minimal.samples import PassedRuns
+from reef.control.recipe import WeightTrainingRecipe
 from reef.evaluation.activation import AlwaysActivate
-from reef.recipe import WeightTrainingRecipe
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -27,9 +27,9 @@ class MinimalRecipe(WeightTrainingRecipe):
 
     # control: what a report holds. Control refuses a report that this type does not parse.
     report = RunReport
-    # samples: what a report becomes. Control calls PassedRuns.make_sample once for each report.
+    # samples: what a report becomes. The samples service calls PassedRuns.make_sample once for each report.
     samples = PassedRuns
     # training: the built-in sft algorithm. Every job trains, with cross-entropy on each reply of the model.
     algorithm = "sft"
-    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
     evaluation = AlwaysActivate

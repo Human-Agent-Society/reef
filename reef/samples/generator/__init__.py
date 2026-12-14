@@ -1,10 +1,10 @@
 """The generator: a served model writes Harbor tasks, and Reef checks them and runs their rollouts.
 
-The generated-task recipe (``reef.recipe.generated_tasks``) and the deployment's task generator
-(:class:`reef.samples.generated_tasks.TaskGenerator`) run inside control's samples worker, where nothing may block the
+The generated-task samples class (``reef.samples.generated_tasks``) and the deployment's task generator
+(:class:`reef.samples.generated_tasks.TaskGenerator`) run on the trainer's record selection in control, where nothing may block the
 trainer and nothing should need Docker. The slow, container bound steps therefore run in the generator, a
 process ``reef serve`` starts beside the Reef server when a deployment carries a ``generator`` section,
-and the recipe and the task generator call it over HTTP. The generator is not a service (``reef.api.contracts``):
+and the recipe and the task generator call it over HTTP. The generator is not a service (``reef.data.contracts``):
 it uses no shared store and no work queue.
 
 - ``designer``: the task contract as a prompt, the served model asked for one task through Reef (every

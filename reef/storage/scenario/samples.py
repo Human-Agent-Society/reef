@@ -41,10 +41,10 @@ from reef.storage.data.tasks import LocalTaskFileStore, SplitName, TaskFileStore
 CONSUMED_SAMPLE_PREFIX = "sample:"
 #: The prefix of a record ID in a ``TrainingState`` that a stage ended and no commit named when it was stored.
 ENDED_RECORD_PREFIX = "ended:"
-#: The prefix of the ``TrainingState`` key under which control's samples worker stores the served states that it judged
+#: The prefix of the ``TrainingState`` key under which a trainer stores the served states that it judged
 #: a trainer's samples against (``TrainerSamples.write_judged``).
 JUDGED_KEY_PREFIX = "judged:"
-#: The metadata key with which control's samples worker marks a sample that a stage made as stale.
+#: The metadata key with which a trainer marks a sample that a stage made as stale.
 STALE_KEY = "stale"
 
 
@@ -53,9 +53,30 @@ def consumed_sample_id(sample_id: str) -> str:
     return f"{CONSUMED_SAMPLE_PREFIX}{sample_id}"
 
 
-def record_samples_set(scenario: str) -> str:
-    """The trajectory set of the trajectory samples that the stages of ``scenario`` made from its records."""
+def record_samples_key(scenario: str) -> str:
+    """The source key (``StoredSet.source_key``) of the trajectory set of the trajectory samples that the stages of
+    ``scenario`` made from its records. Before RFC #2047 it was the set's name."""
     return f"samples:{scenario}"
+
+
+def record_samples_set(data: DataStore, owner: str, scenario: str) -> str:
+    """The name of the trajectory set of the trajectory samples that the stages of ``scenario`` of ``owner`` made
+    from its records: the stored set with the source key ``record_samples_key(scenario)``, which the call makes
+    when the owner has none.
+
+    A new set gets a UUID as its name, and ``source`` in its attributes: ``{kind: "record_samples", scenario}``. A
+    scenario whose trajectories are in the set that the key names, from before RFC #2047, keeps that set: the stored
+    set then gets the key as its name too, and no item moves.
+    """
+    key = record_samples_key(scenario)
+    found = data.stored_sets(owner, "trajectory_set", source_key=key)
+    if found:
+        return found[0].name
+    earlier = data.query(owner, kind="trajectory", trajectory_set=key, limit=1, content=False)
+    attributes = {"source": {"kind": "record_samples", "scenario": scenario}}
+    return data.create_set(
+        owner, "trajectory_set", name=key if earlier else None, source_key=key, attributes=attributes
+    )[0].name
 
 
 def stage_item_id(scenario: str, name: str) -> str:
@@ -79,7 +100,7 @@ class StoredSample:
     ``""`` for the only trainer of a scenario) to the positive number of its committed jobs that listed
     ``consumed_sample_id(sample_id)``. ``component`` is the trainer whose stage made the item, or None for an upload
     or an imported task. ``group`` is None or the name that the samples of one stage unit share, so that they train
-    together. ``stale`` is True when ``component`` is not None and control's samples worker marked the item stale
+    together. ``stale`` is True when ``component`` is not None and its trainer marked the item stale
     (``TrainerSamples.mark_stale``); else False.
 
     Purpose: ``SampleStore`` makes it. A trainer's pipeline reads it, and the listings and evaluations too.
@@ -127,13 +148,60 @@ class ListedSample:
     held_set: str | None = None
     stale: bool = False
 
+    def to_json(self) -> dict[str, Any]:
+        """This listing as a JSON object, which ``from_json`` reads back."""
+        return {
+            "sample_id": self.sample_id,
+            "sequence": self.sequence,
+            "kind": self.kind,
+            "digest": self.digest,
+            "split": self.split,
+            "component": self.component,
+            "group": self.group,
+            "held_set": self.held_set,
+            "train_counts": dict(self.train_counts),
+            "stale": self.stale,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> ListedSample:
+        """The listing that ``to_json`` wrote. ``KeyError`` or ``TypeError`` for a malformed value."""
+        return cls(
+            value["sequence"],
+            value["sample_id"],
+            value["kind"],
+            value["digest"],
+            value["split"],
+            dict(value["train_counts"]),
+            value["component"],
+            value["group"],
+            value["held_set"],
+            value["stale"],
+        )
+
+
+class SampleListing(ABC):
+    """The listing of a scenario's stored samples, without their content.
+
+    Operations: ``listing`` returns the samples whose use sequence is above ``after_sequence``, in use order, at most
+    ``limit``, only ``kind``'s if given; it changes nothing. Purpose: ``SampleStore`` is one; recipe code in control
+    lists a scenario's samples through one that the data service answers (``GET /reef/scenarios/{scenario}/samples``,
+    ``reef.storage.scenario.data_service.ServiceSampleListing``) instead of opening the store.
+    """
+
+    @abstractmethod
+    def listing(
+        self, *, after_sequence: int = 0, limit: int = 256, kind: SampleKind | None = None
+    ) -> tuple[ListedSample, ...]:
+        """The listing of the samples after ``after_sequence``, at most ``limit``, only ``kind``'s if given."""
+
 
 class TrainingState(ABC):
     """The training state of one scenario: what its trainers trained and consumed.
 
     Values: the train count of each sample ID and trainer, a positive int, and the IDs of the records that each
     trainer's stages consumed. Under the key ``judged:<trainer>`` (``JUDGED_KEY_PREFIX``) in place of a trainer, the
-    consumed IDs are ``<commit number> <rule>``: the served histories at which control's samples worker judged that
+    consumed IDs are ``<commit number> <rule>``: the served histories at which control judged that
     trainer's samples, and the staleness rule of each judgment. The train count of a sample and a trainer is the number of that trainer's commits that
     list the sample (``consumed_sample_id``), so only a commit changes it. A train count stays when its item leaves
     the scenario, so an item that comes back keeps it.
@@ -172,7 +240,7 @@ class MemoryTrainingState(TrainingState):
 
 
 @dataclass(frozen=True)
-class SampleStore:
+class SampleStore(SampleListing):
     """The sample store of one scenario: the data items that it trains on, read as samples, with its training state.
 
     Values: ``data`` is the deployment's data store, ``owner`` the scenario's owner there, ``scenario`` its name and
@@ -261,6 +329,16 @@ class SampleStore:
                 uses.append(ItemUse(item.sequence, item, split))
         uses.sort(key=lambda use: use.sequence)
         return tuple(stored for batch in batched(uses, MAX_QUERY_LIMIT) for stored in self.stored(batch))
+
+    def task_item(self, task_name: str) -> StoredItem | None:
+        """The task item ``task_name`` without its content, when the scenario uses it; else None.
+
+        Unlike ``read``, it gives no task directory. A task file store can wait before it gives a directory
+        (``TaskFileStore.path``), so a caller that holds a lock reads the item here and the directory after the lock.
+        """
+        splits = self.data.item_splits(self.owner, self.scenario, (task_name,))
+        items = self.data.read_many(self.owner, list(splits), content=False)
+        return next((item for item in items if item.kind == "task"), None)
 
     def listed(self, sample_ids: Sequence[str]) -> tuple[ListedSample, ...]:
         """The samples of ``sample_ids`` that the scenario uses, without their content, one for each item, in the
@@ -421,16 +499,45 @@ class TrainerSamples:
         them. With ``stale``, the samples are stored with the stale mark (``mark_stale``).
 
         The sample named ``name`` is the item ``stage_item_id(scenario, name)``. A trajectory sample is in the
-        trajectory set ``record_samples_set(scenario)``. An item that exists stays as it is,
+        trajectory set ``record_samples_set`` of the scenario. An item that exists stays as it is,
         so a stage that makes a sample again, after a restart, changes nothing. ``record_ids`` is empty for samples
         that a stage made from no record set.
+
+        The items get their sequences in the order of ``samples``. Reads and creates go in lists of at most
+        ``MAX_QUERY_LIMIT`` items, and one ``create`` saves each run of trajectory samples between two task
+        samples, so the number of store calls does not grow with the number of trajectory samples.
         """
         store, trainer = self.store, self.trainer
+        named = [(stage_item_id(store.scenario, name), sample) for name, sample in samples]
+        # Reads without content, in bounded lists, find the samples that exist.
+        item_ids = [item_id for item_id, _ in named]
+        existing = {
+            item.item_id
+            for batch in batched(item_ids, MAX_QUERY_LIMIT)
+            for item in store.data.read_many(store.owner, list(batch), content=False)
+        }
+
+        def _created(items: list[NewItem]) -> int:
+            """Create ``items`` in one call and return how many are new. When another process made one of them
+            first, with other content, its item wins: the others are then created one by one."""
+            try:
+                store.data.create(store.owner, items)
+                return len(items)
+            except ItemConflictError:
+                if len(items) == 1:
+                    return 0
+                return sum(_created([item]) for item in items)
+
         new = 0
-        for name, sample in samples:
-            item_id = stage_item_id(store.scenario, name)
-            if store.data.read(store.owner, item_id) is not None:
+        # The trajectory samples between two task samples go to the store in one call, so the items keep the order
+        # of ``samples`` and a stage's samples cost one transaction, not one for each sample.
+        trajectories: list[NewItem] = []
+        samples_set: str | None = None
+        for item_id, sample in named:
+            if item_id in existing:
                 continue
+            # A name that ``samples`` gives twice is one item: the first one.
+            existing.add(item_id)
             origin = {
                 "scenario": store.scenario,
                 "component": trainer,
@@ -443,23 +550,26 @@ class TrainerSamples:
                 **({STALE_KEY: True} if stale else {}),
                 **(lineage or {}),
             }
-            try:
-                if isinstance(sample, TrajectorySample):
-                    group_id = {} if sample.group_id is None else {"group_id": sample.group_id}
-                    in_set = {"trajectory_sets": [record_samples_set(store.scenario)]}
-                    item = NewItem(
-                        item_id, dict(sample.trajectory), {"kind": "trajectory", **metadata, **group_id, **in_set}
-                    )
-                    store.data.create(store.owner, [item])
-                else:
-                    with tempfile.TemporaryDirectory(prefix="reef-stage-task-") as directory:
-                        task = shutil.copytree(sample.task_path, Path(directory) / item_id)
-                        task_metadata = {"kind": "task", **metadata, "task_metadata": dict(sample.metadata)}
-                        store.data.create(store.owner, [NewItem(item_id, task, task_metadata)])
-            except ItemConflictError:
-                # Another process made the same sample first: its item wins.
-                continue
-            new += 1
+            if isinstance(sample, TrajectorySample):
+                group_id = {} if sample.group_id is None else {"group_id": sample.group_id}
+                if samples_set is None:
+                    samples_set = record_samples_set(store.data, store.owner, store.scenario)
+                in_set = {"trajectory_sets": [samples_set]}
+                trajectories.append(
+                    NewItem(item_id, dict(sample.trajectory), {"kind": "trajectory", **metadata, **group_id, **in_set})
+                )
+            else:
+                if trajectories:
+                    for chunk in batched(trajectories, MAX_QUERY_LIMIT):
+                        new += _created(list(chunk))
+                    trajectories = []
+                with tempfile.TemporaryDirectory(prefix="reef-stage-task-") as directory:
+                    task = shutil.copytree(sample.task_path, Path(directory) / item_id)
+                    task_metadata = {"kind": "task", **metadata, "task_metadata": dict(sample.metadata)}
+                    new += _created([NewItem(item_id, task, task_metadata)])
+        if trajectories:
+            for chunk in batched(trajectories, MAX_QUERY_LIMIT):
+                new += _created(list(chunk))
         store.state.consume_records(trainer, record_ids)
         return new
 
@@ -510,7 +620,7 @@ class TrainerSamples:
             self.store.data.update(self.store.owner, list(batch), {STALE_KEY: True})
 
     def judged_commit(self, rule: str) -> int:
-        """The newest ``ServedArtifacts.commit_number`` at which control's samples worker judged the samples of
+        """The newest ``ServedArtifacts.commit_number`` at which control judged the samples of
         ``trainer`` under the staleness rule ``rule``, or -1 before the first such judgment. The training state keeps
         rows only, ``<commit number> <rule>``: one for each judgment, and the largest commit number of ``rule``
         counts, so a row written twice or out of order changes nothing."""
@@ -521,7 +631,7 @@ class TrainerSamples:
         )
 
     def write_judged(self, commit_number: int, rule: str) -> None:
-        """Store that control's samples worker judged the samples of ``trainer`` at the served history of
+        """Store that control judged the samples of ``trainer`` at the served history of
         ``commit_number`` under the staleness rule ``rule``, a string without spaces."""
         if " " in rule:
             raise ValueError("a staleness rule has no spaces")
@@ -544,6 +654,7 @@ __all__ = [
     "ListedSample",
     "MemoryTrainingState",
     "SampleKind",
+    "SampleListing",
     "SampleStore",
     "StoredSample",
     "TrainerSamples",

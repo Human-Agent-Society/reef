@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from argparse import Namespace
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -161,7 +162,7 @@ def native_args(**overrides: Any) -> Namespace:
 def test_native_job_options_reject_a_critic(estimator, use_critic) -> None:
     args = native_args(advantage_estimator=estimator, use_critic=use_critic)
     with pytest.raises(RuntimeError, match=r"cannot train a critic.*--advantage-estimator grpo"):
-        SlimeNativeAlgorithm().validate_backend_args(args, recipe="dataset")
+        SlimeNativeAlgorithm().validate_backend_args(args)
 
 
 @pytest.mark.unit
@@ -171,10 +172,47 @@ def test_native_job_options_reject_rollouts_that_the_steps_do_not_divide(global_
     # full step.
     args = native_args(rollout_batch_size=4, n_samples_per_prompt=4, global_batch_size=global_batch_size)
     with pytest.raises(ValueError, match=rf"--global-batch-size \({global_batch_size}\) must divide.*\(16\)"):
-        SlimeNativeAlgorithm().validate_backend_args(args, recipe="dataset")
+        SlimeNativeAlgorithm().validate_backend_args(args)
     # Reef cannot know the sample count of another rollout function before the rollout.
     args.rollout_function_path = "my.rollout"
-    SlimeNativeAlgorithm().validate_backend_args(args, recipe="dataset")
+    SlimeNativeAlgorithm().validate_backend_args(args)
+
+
+@pytest.mark.unit
+def test_a_checkpoint_of_a_rollout_that_reported_no_reward_has_no_reward_for_retention(tmp_path, dataset_args) -> None:
+    stack, _, _ = dataset_stack(tmp_path)
+    stack.group.rank_metrics = [{"train/pg_loss": -0.1}]
+    try:
+        stack.component.submit(dataset_job(stack, "job-0"))
+        assert finished(stack.component, "job-0").state == "finished"
+        # A reward of 0 would rank the checkpoint among the scored ones under the best_reward policy.
+        assert read_json(stack.storage._record_path(1))["reward"] is None
+    finally:
+        stack.component.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("rank_metrics", "expected_reward"),
+    [
+        ({"rollout/rewards": 0.3}, 0.3),
+        ({"rollout/raw_reward": None, "rollout/rewards": 0.3}, 0.3),
+        ({"rollout/raw_reward": 0.0}, 0.0),
+        ({"rollout/rewards": 0.0}, 0.0),
+    ],
+)
+def test_a_checkpoint_keeps_the_reward_that_its_rollout_reported(
+    tmp_path, dataset_args, rank_metrics, expected_reward
+) -> None:
+    stack, _, _ = dataset_stack(tmp_path)
+    stack.group.rank_metrics = [rank_metrics]
+    try:
+        stack.component.submit(dataset_job(stack, "job-0"))
+        assert finished(stack.component, "job-0").state == "finished"
+        # A reported reward, 0 included, is the checkpoint's reward; only a missing one gives none.
+        assert read_json(stack.storage._record_path(1))["reward"] == expected_reward
+    finally:
+        stack.component.close()
 
 
 @pytest.mark.unit
@@ -285,8 +323,10 @@ def test_dataset_jobs_and_the_slime_family_go_together(tmp_path, dataset_args) -
         stack.component.close()
     stack = Stack(tmp_path / "sft")
     try:
+        # A dataset job's objective names the family that Slime trains.
+        job = dataset_job(stack, "job-0")
         with pytest.raises(ValueError, match="needs the 'slime' loss family"):
-            stack.component.submit(dataset_job(stack, "job-0"))
+            stack.component.submit(replace(job, parameters={**job.parameters, "objective": "sft"}))
     finally:
         stack.component.close()
 
@@ -319,19 +359,19 @@ def test_task_source_fills_a_rollout_that_spans_multiple_task_epochs(tmp_path, m
 
 @pytest.mark.unit
 def test_the_dataset_stage_makes_a_requests_job_with_its_parameters() -> None:
-    from reef.train.sample2job.dataset import DatasetJobData
+    from reef.train.jobs.dataset import DatasetJobData
 
     stage = DatasetJobData.__new__(DatasetJobData)
     stage.context = SimpleNamespace(job_parameters={"trajectory": {"objective": OBJECTIVE, "save_interval": 4}})
     request = TrainingRequest("train", "s", "r", id="r1", parameters={"dataset": {"path": "/d"}})
     data = JobData("scenario:request:r1", (), request=request)
     assert stage.make_job_data((), "scenario:request:r1").samples == ()
-    assert stage.job_parameters(data) == {"objective": OBJECTIVE, "save_interval": 4, "dataset": {"path": "/d"}}
+    assert stage.job_parameters(data, ()) == {"objective": OBJECTIVE, "save_interval": 4, "dataset": {"path": "/d"}}
 
 
 @pytest.mark.unit
 def test_the_dataset_stage_has_the_job_size_a_weight_trainer_requires() -> None:
-    from reef.train.sample2job.dataset import DatasetJobData
+    from reef.train.jobs.dataset import DatasetJobData
 
     # The stage sets its own job size, so its config needs none.
     stage = DatasetJobData(SimpleNamespace(scenario="s"))

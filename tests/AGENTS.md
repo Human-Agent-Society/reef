@@ -14,7 +14,7 @@ module before adding another. Keep new test modules out of the `tests/` root.
 | `slime_backend/`, `tinker_backend/`, `spindle_backend/` | Contracts specific to a training backend |
 | `samples/` | The samples class of the training pipeline, the samples worker, and the generator |
 | `evaluation/`, `harness/`, `observability/` | Candidate evaluation, harness execution, and tracking |
-| `recipe/` | Shared recipe contracts and built-in recipes from `reef/recipe/` |
+| `recipe/` | Shared recipe contracts and built-in recipes from `reef/control/recipe/` |
 | `recipes/<recipe>/` | Cookbook methods and their examples; use the method name for beta recipes too |
 | `api/` | HTTP contracts and service workflows across components |
 | `deploy/` | Deployment configuration, process startup, executors, and component selection |
@@ -33,7 +33,7 @@ Two suites group related modules in subdirectories:
 
 | Subdirectory | Responsibility |
 | --- | --- |
-| `inference/sglang/`, `inference/vllm/` | Behavior of one serving engine |
+| `inference/engines/sglang/`, `inference/engines/vllm/` | Behavior of one serving engine |
 | `api/harness/` | Harness routes, the evolution recipe, client sync, and vendor installs |
 | `api/inference/` | Inference routes, served artifacts, traffic weights, and streams |
 

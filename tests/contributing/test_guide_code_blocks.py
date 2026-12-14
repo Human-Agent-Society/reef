@@ -2,7 +2,8 @@
 files of the first load.
 
 A code block that is a run of lines of a file cannot go out of date without a failure here. The two deployment
-files of this suite name a class of the repository's test doubles at each plug point.
+files of this suite, and the recipe file of the weight deployment, name a class of the repository's test doubles at
+each plug point.
 """
 
 from __future__ import annotations
@@ -17,13 +18,14 @@ from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
 from tests.support.remote_sandbox_plugin import StandInRemoteExecutor
 from tests.support.training_deployment import LocalDeployment, LocalServingFactory
 
-from reef.api.assembly.serving import serving_mode, serving_runtime_config
 from reef.artifact.repository import ConfigurableRepositoryBackendFactory
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.config.training import training_deployment_for
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.evaluation.activation import activation_reference, build_activation_rule
+from reef.deploy.scenario_cli import recipe_object
+from reef.deploy.server.serving import serving_mode, serving_runtime_config
+from reef.deploy.server.startup import DeploymentRecipes
 from reef.execution.sandbox.config import build_executor
 from reef.harness.adapters import get_adapter
 from reef.inference.registry import runtime_factory_for
@@ -86,8 +88,10 @@ def test_the_weights_deployment_names_a_class_that_reef_accepts_at_each_plug_poi
     assert isinstance(runtime_factory_for(serving), LocalServingFactory)
     assert serving_runtime_config(settings, backend, None)["replicas"] == 2
 
-    # The activation section names the rule, and its config goes to from_config.
-    rule = build_activation_rule(activation_reference(settings.activation_settings))
+    # The activation section of the recipe file names the rule, and its config goes to from_config. The rule is the
+    # recipe's, as a scenario that mounts the recipe file loads it.
+    recipe = DeploymentRecipes(settings, {}).load(recipe_object(DEPLOYMENTS / "weights.recipe.yaml"))
+    rule = recipe.activation_rule()
     assert isinstance(rule, ComponentRule) and rule.component == "weights"
 
     # storage.artifact-backend names the factory of the artifact backend, with its config.
@@ -101,7 +105,8 @@ def test_the_weights_deployment_names_a_class_that_reef_accepts_at_each_plug_poi
 
 @pytest.mark.unit
 def test_the_harness_deployment_names_an_adapter_and_a_cloud_sandbox_class(monkeypatch, tmp_path) -> None:
-    evolution = loaded("harness.yaml", monkeypatch, tmp_path).recipe_settings["evolution"]
-    assert get_adapter(evolution["adapter"]).name == "pi"
-    executor = build_executor(evolution)
+    settings = loaded("harness.yaml", monkeypatch, tmp_path)
+    harness = settings.harness_settings
+    assert harness is not None and get_adapter(harness["adapter"]).name == "pi"
+    executor = build_executor(settings.harness_run_sandbox)
     assert isinstance(executor, StandInRemoteExecutor) and executor.region == "eu"

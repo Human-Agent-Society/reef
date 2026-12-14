@@ -77,6 +77,13 @@ class TrajectorySample:
         return metadata
 
     @property
+    def policy_sampled(self) -> bool:
+        """Whether a model sampled the turns that train: False when ``extra.reef.policy_sampled`` is false, as for a
+        fixed target such as a demonstration, else True. A sample that a model did not sample never goes stale
+        (``reef.samples.staleness.lags_behind``)."""
+        return self.metadata.get("policy_sampled", True) is not False
+
+    @property
     def training(self) -> Mapping[str, Any]:
         """The training fields: the tokens and the loss mask once the sample is rendered or rolled out, and the
         fields that a recipe adds. A task rollout of a training component also carries ``rollout_log_probs`` and
@@ -91,7 +98,7 @@ class TrajectorySample:
     def artifact_id(self) -> str | None:
         """The artifact that produced the trajectory: ``training.artifact_id``, which a rollout of a training component
         names, else the ``artifact_id`` of the last call that the trajectory recorded (``extra.reef.records``), or
-        None when it names none, as an upload does. The staleness check of control's samples worker reads it
+        None when it names none, as an upload does. The staleness check of control's trainers reads it
         (``reef.samples.staleness.lags_behind``)."""
         named = self.training.get("artifact_id")
         if isinstance(named, str) and named:
@@ -122,7 +129,7 @@ class TaskFiles:
 
     Values: ``partition`` is the non-empty name of the store's partition that keeps the directory, and ``digest`` the
     non-empty digest of its files. Purpose: the code that takes a task's directory from the store makes the value
-    (``reef.storage.scenario.samples``, ``reef.recipe.generated_tasks``). A job data directory names a task by it, and a
+    (``reef.storage.scenario.samples``, ``reef.samples.generated_tasks``). A job data directory names a task by it, and a
     reader gives it back to the store for the directory (``reef.storage.data.job_data``).
     """
 
@@ -328,7 +335,7 @@ class JobData:
         """The training request as JSON values, as ``to_dict`` holds it under ``request``; None without a request.
 
         A caller that names the data without its samples, such as the identity of a training job
-        (``reef.train.jobs.JobLoop.job_id``), reads the request with it and holds no sample.
+        (``reef.control.trainers.job_loop.JobLoop.job_id``), reads the request with it and holds no sample.
         """
         if self.request is None:
             return None
@@ -402,8 +409,8 @@ class JobOutcome:
     ``finished`` or ``failed``; ``metrics`` is the component's telemetry for the whole job, a mapping that
     encodes as JSON and that Reef records without reading, such as a task job's ``rollout_rewards``;
     ``error`` is a non-empty string exactly when ``event`` is ``failed``. Purpose: the weight trainer's job
-    loop makes it when it commits a job's end and keeps the last one in its state; control's samples worker gives it to the
-    samples class's stage (``SampleStage.job_ended``).
+    loop makes it when it commits a job's end and keeps the last one in its state; the trainer's record selection gives it to
+    the samples class's stage (``SampleStage.job_ended``).
     """
 
     job_id: str

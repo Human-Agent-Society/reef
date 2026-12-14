@@ -6,7 +6,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-from tests.support.objectives import SLIME_OBJECTIVES
+from tests.support.objectives import SLIME_ALGORITHMS
 
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.slime_arguments import (
@@ -107,14 +107,12 @@ def test_finalize_arguments_rejects_nonpositive_critic_steps() -> None:
 @pytest.mark.unit
 def test_loss_family_projection_uses_public_slime_primitives() -> None:
     # The driver stamps a recipe family's reference beside its name.
-    sao = slime_args(loss_family="sao", loss_family_ref=SLIME_OBJECTIVES.loss_families["sao"])
+    sao = slime_args(loss_family="sao", loss_family_ref=SLIME_ALGORITHMS["sao"])
     configure_reef_loss_args(sao)
     assert sao.advantage_estimator == "cispo"
-    # The configured estimator stays on record for a job of another family.
-    assert sao.reef_configured_advantage_estimator == "grpo"
     assert sao.compute_advantages_and_returns is True
 
-    topk = slime_args(loss_family="openclawrl", loss_family_ref=SLIME_OBJECTIVES.loss_families["openclawrl"])
+    topk = slime_args(loss_family="openclawrl", loss_family_ref="openclawrl")
     configure_reef_loss_args(topk)
     assert topk.compute_advantages_and_returns is True
 
@@ -366,7 +364,9 @@ def test_slime_parses_tensor_parallel_arguments_without_the_workers_cuda_variabl
         return argparse.Namespace()
 
     monkeypatch.delenv("CUDA_DEVICE_MAX_CONNECTIONS", raising=False)
-    monkeypatch.setitem(sys.modules, "slime.utils.arguments", SimpleNamespace(parse_args=parse_args))
+    monkeypatch.setitem(
+        sys.modules, "slime.utils.arguments", SimpleNamespace(parse_args=parse_args, configure_logger=lambda: None)
+    )
     monkeypatch.setattr(hf_arguments, "add_hf_architecture_arguments", lambda arguments: list(arguments))
     monkeypatch.setattr(slime_arguments, "finalize_reef_slime_args", lambda args, arguments: None)
     startup.parse_slime_args(["--tensor-model-parallel-size=4"])
@@ -374,7 +374,74 @@ def test_slime_parses_tensor_parallel_arguments_without_the_workers_cuda_variabl
 
 
 @pytest.mark.unit
+def test_slimes_logger_and_faulthandler_keep_the_process_stderr_after_the_parse(monkeypatch, capfd) -> None:
+    """Slime configures its logger in the parse, and Megatron enables faulthandler on import: both outlive it."""
+    from reef.train.slime_backend.reef_adapters import slime_arguments, startup
+    from reef.train.slime_backend.reef_adapters.megatron import hf_arguments
+
+    streams = []
+    descriptors = []
+
+    def parse_args(add_custom_arguments):
+        descriptors.append(sys.stderr.fileno())
+        print("parsed", file=sys.stderr)
+        return argparse.Namespace()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "slime.utils.arguments",
+        SimpleNamespace(parse_args=parse_args, configure_logger=lambda: streams.append(sys.stderr)),
+    )
+    monkeypatch.setattr(hf_arguments, "add_hf_architecture_arguments", lambda arguments: list(arguments))
+    monkeypatch.setattr(slime_arguments, "finalize_reef_slime_args", lambda args, arguments: None)
+    startup.parse_slime_args(["--num-rollout=1"])
+    assert streams == [sys.stderr]
+    assert descriptors == [sys.stderr.fileno()]
+    assert "parsed" in capfd.readouterr().err
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("size", [None, 0, -1, True])
 def test_fixed_batching_requires_a_positive_microbatch_size(size) -> None:
     with pytest.raises(ValueError, match="Fixed batching needs a positive micro_batch_size"):
         SlimeArguments(use_dynamic_batch_size=False, micro_batch_size=size)
+
+
+@pytest.mark.unit
+def test_slimes_refusal_of_the_arguments_is_a_value_error_with_its_message(monkeypatch, capsys) -> None:
+    from reef.train.slime_backend.reef_adapters import slime_arguments, startup
+    from reef.train.slime_backend.reef_adapters.megatron import hf_arguments
+
+    def refuse_with(failure: BaseException):
+        def parse_args(add_custom_arguments):
+            parser = argparse.ArgumentParser(prog="slime")
+            parser.add_argument("--rollout-batch-size", type=int, required=True)
+            if isinstance(failure, SystemExit):
+                parser.parse_args(sys.argv[1:])
+            raise failure
+
+        return parse_args
+
+    monkeypatch.setattr(hf_arguments, "add_hf_architecture_arguments", lambda arguments: list(arguments))
+    monkeypatch.setattr(slime_arguments, "finalize_reef_slime_args", lambda args, arguments: None)
+    argv = list(sys.argv)
+    # The Reef server parses each job's arguments: a missing required flag must not exit the server.
+    monkeypatch.setitem(
+        sys.modules,
+        "slime.utils.arguments",
+        SimpleNamespace(parse_args=refuse_with(SystemExit(2)), configure_logger=lambda: None),
+    )
+    with pytest.raises(ValueError, match=r"Slime's parser refused the arguments: .*--rollout-batch-size"):
+        startup.parse_slime_args(["--num-rollout=1"])
+    assert sys.argv == argv
+    # The parser's own message still reaches stderr.
+    assert "--rollout-batch-size" in capsys.readouterr().err
+    assertion = AssertionError("please set --num-rollout or --num-epoch")
+    monkeypatch.setitem(
+        sys.modules,
+        "slime.utils.arguments",
+        SimpleNamespace(parse_args=refuse_with(assertion), configure_logger=lambda: None),
+    )
+    with pytest.raises(ValueError, match=r"Slime refused the arguments: please set --num-rollout"):
+        startup.parse_slime_args(["--rollout-batch-size=1"])
+    assert sys.argv == argv

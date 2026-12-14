@@ -4,7 +4,7 @@ A rollout's harness calls the served model; the evaluation service keeps each ca
 store. ``StoredCalls`` reads the kept calls of one rollout from the store in order. ``attempt_trajectories`` turns
 them into one ATIF trajectory per conversation of each attempt, and leaves out the title-generation calls of a
 harness (``is_title_generation_call``). ``verifier_trajectory`` reads a rollout's verifier trajectory.
-``reef.control.operations.artifact_evaluations`` serves these reads to a client.
+``reef.control.operations.evaluation_reads`` serves these reads to a client.
 """
 
 from __future__ import annotations
@@ -20,7 +20,8 @@ from reef.core.evaluation import Caller, EvaluationCall
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory.atif import TrajectoryBuilder
 from reef.core.trajectory.index import RequestValues, TrajectoryIndex
-from reef.evaluation.service.worker import EVALUATION_ROLLOUT_KIND_CONTRACT, EvaluationRollout, rollout_of
+from reef.evaluation.service.messages import EvaluationRollout
+from reef.evaluation.service.worker import EVALUATION_ROLLOUT_KIND_CONTRACT, rollout_of
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.item_kinds import evaluation_call_id
 from reef.storage.data.store import DataStore, StoredItem
@@ -45,7 +46,7 @@ class StoredCalls(Sequence[EvaluationCall]):
     ``items[i]`` with its bodies, read from ``data`` when it is asked for; a call that the store no longer keeps
     raises ``LookupError``.
 
-    Purpose: ``ArtifactEvaluations.rollout_calls`` gives it, so that ``attempt_trajectories`` holds the bodies of one
+    Purpose: ``EvaluationReads.rollout_calls`` gives it, so that ``attempt_trajectories`` holds the bodies of one
     call at a time: each body holds the whole conversation, and a rollout can have thousands of calls.
     """
 

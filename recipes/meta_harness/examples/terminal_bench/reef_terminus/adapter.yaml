@@ -106,7 +106,7 @@ config:
         reason: max_turns must be a positive integer
       # Every model call stays on Reef's model binding. llm_kwargs holds
       # only the binding's key and provider. Terminus 2 passes
-      # llm_call_kwargs to litellm 1.102.1 on every call, over the
+      # llm_call_kwargs to litellm 1.100.4 on every call, over the
       # binding's values, so no argument there may choose the endpoint, the
       # provider, a credential, the model or a fallback model, or add a
       # logging callback that sends the call to another host. litellm sends

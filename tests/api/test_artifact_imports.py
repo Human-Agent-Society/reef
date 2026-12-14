@@ -13,7 +13,6 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import live_objects
 from tests.support.serving import wait_for_serving
 
-from reef.api.app import create_app
 from reef.artifact import (
     BASE_FILE,
     REFERENCE_FILE,
@@ -27,15 +26,17 @@ from reef.artifact import (
     read_reference,
 )
 from reef.artifact.artifact import training_starts_of
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
+from reef.control.scenario.factory import FixedRecipe
+from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer import Trainer
 from reef.core.errors import CommitPendingError, ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SnapshotStart
-from reef.train.jobs import JobLoopState
 
 
 def weights(directory: Path, content: bytes = b"w9") -> Path:
@@ -172,12 +173,12 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
     # A restart keeps the chain tip at the last training step and lists the imports.
     component = ImportingComponent(tmp_path / "restarted-export")
     restarted = Dispatcher(
-        TestPolicyRecipe(),
         backend_factory,
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "restarted-staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
     try:
         scenario = restarted.get_or_create_scenario("math")

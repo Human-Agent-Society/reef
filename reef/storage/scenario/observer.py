@@ -17,6 +17,7 @@ from typing import Any, Self
 
 from reef.core.plugins import PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
+from reef.core.trajectory.index import RecordLink
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore, TaskStorage
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
@@ -104,6 +105,9 @@ class ObservedRecordStore(RecordStore):
         self, scenario: str, *, after_sequence: int = 0, limit: int = 256, request_type: RequestType | None = None
     ) -> tuple[StoredRecord, ...]:
         return self._inner.audit_page(scenario, after_sequence=after_sequence, limit=limit, request_type=request_type)
+
+    def links(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, RecordLink]:
+        return self._inner.links(scenario, agent_record_ids)
 
     def loss(self, scenario: str) -> RecordLoss:
         return self._inner.loss(scenario)

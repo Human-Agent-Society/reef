@@ -79,11 +79,12 @@ class RequestPins:
     ``accepting`` and not ``uncertain``; a concurrent quarantine can invalidate a resume's admission flag.
     ``active`` holds this event loop's forwarding tasks; ``idle`` is set exactly when it is empty.
 
-    Purpose: one ``RemoteInferenceServer`` owns the value. Its control routes record the configuration and each
-    binding that the engines acknowledged, and its ``forward`` admits and releases each pinned request.
+    Purpose: each ``EngineGroup`` of a ``RemoteInferenceServer`` owns one, for the group's engines. The server's
+    control routes record the configuration and each binding that the group's engines acknowledged, and its
+    ``forward`` admits and releases each pinned request of the group.
 
     All methods run on the component's event loop. Admission checks and registration contain no await, so they
-    are atomic against closing admission. The server's control lock serializes drain, mutation and resume.
+    are atomic against closing admission. The group's control lock serializes drain, mutation and resume.
     A disconnected client is drained upstream; an ambiguous upstream closes admission and requires recovery.
     """
 

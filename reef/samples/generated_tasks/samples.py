@@ -1,13 +1,15 @@
 """Samples: the generated-task stage, which starts each round of task generation and hands out its train tasks.
 
-Control's samples worker feeds ``GeneratedTaskSamples`` the records, the time (``advance``) and the end of each job
-(``job_ended``). When a round is due, the stage makes a ``TaskGenerationRound`` and runs it as one generation job on
-a private worker, off the trainer's thread. The job generates the tasks, validates them, and publishes each valid
-task with its train/eval split in the scenario's task store (``generation.py``).
+The trainer's record selection, in control, feeds ``GeneratedTaskSamples`` the records, the time (``advance``) and the
+end of each job (``job_ended``). When a round is due, the stage makes a ``TaskGenerationRound`` and submits it as one
+generation job through its ``GenerationRequests``: control queues it as a ``generate_tasks`` item, which the samples
+service runs (``reef.samples.service.generating``), so the stage owns no thread. The job generates the tasks,
+validates them, and publishes each valid task with its train/eval split in the scenario's task store
+(``generation.py``).
 
 The stage hands each train task of a complete generation to the pipeline
 (``made_samples``), which saves it as a task item that the scenario uses (``stage_item_id``). The
-tasks then train like any other sample: ``GeneratedTaskJobData`` (``reef.train.sample2job.generated_tasks``) makes
+tasks then train like any other sample: ``GeneratedTaskJobData`` (``reef.train.jobs.generated_tasks``) makes
 one task job of the next job's tasks, and the commit that submits the job counts them trained. The training
 component rolls the tasks out on its own sampler and trains on their rollouts; Reef runs no rollout of them. When
 the job's end commits, the stage saves the result of each task of that job, and of an earlier job that a new training start
@@ -36,6 +38,7 @@ others, such as a generator's own reports.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -45,7 +48,8 @@ from reef.core import AgentRecord, RequestType
 from reef.core.config import config_option
 from reef.core.job_data import JobOutcome, TaskSample
 from reef.core.plugins import PluginConfigError, PluginSettings
-from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, SupportsReceipt
+from reef.core.trajectory.index import RecordLink
+from reef.execution.jobs import Failed
 from reef.samples import ReportContext, ReportGrouping, ReportSamples, ReportStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (
@@ -55,10 +59,12 @@ from reef.samples.generated_tasks.generation import (
     GenerationJob,
     GenerationOutcome,
     GenerationRunner,
+    LaterGenerations,
     complete_generation_count,
     completed_source_record_ids,
     deliverable_generations,
     ended_generations,
+    generation_receipt,
     newest_incomplete_generation,
     next_generation,
     task_counts,
@@ -69,15 +75,15 @@ from reef.samples.generated_tasks.results import TaskRolloutResult, rollout_resu
 from reef.samples.generated_tasks.training import (
     TASK_STORE_NAME,
     SingleUseTraining,
+    TaskItem,
+    TaskToStore,
     TaskTraining,
     published_train_tasks,
     sample_name,
-    task_item,
     task_items,
 )
 from reef.samples.generator.client import Generator, HttpGenerator
-from reef.storage.data.tasks import GenerationState, TaskStore
-from reef.storage.scenario.samples import TrainerSamples
+from reef.storage.data.tasks import GenerationState, TaskStore, TaskStoreError, TaskStoreReads
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +124,7 @@ def inference_tags(record: AgentRecord) -> Mapping[str, object]:
 class SourceSessionGrouping(ReportGrouping):
     """No report trains; a source session carries ``source_tag``.
 
-    The generated-task recipe trains on its rollouts, which are not records. A report is either a
+    A recipe that trains on generated tasks trains on their rollouts, which are not records. A report is either a
     source session for the rounds, whose inference records all carry ``source_tag``, or released.
     """
 
@@ -218,7 +224,7 @@ class GeneratedTaskSettings(PluginSettings):
         "", help="What the tasks are about; every generation request carries it. Required when rounds is above 0."
     )
     generator_url: str = config_option(
-        "", help="The URL of the generator process, ${endpoints.generator}. Required when rounds is above 0."
+        "", help="The URL of the generator process, such as http://127.0.0.1:8910. Required when rounds is above 0."
     )
     eval_fraction: float = config_option(
         DEFAULT_EVAL_FRACTION, help="The fraction of new source groups that go to the eval split, from 0 to 1."
@@ -337,8 +343,8 @@ class GeneratedTaskSettings(PluginSettings):
             ),
         )
 
-    def task_training(self, scenario: str, store: TaskStore | None) -> TaskTraining:
-        """How the stage of ``scenario``, with its task store ``store``, trains its tasks: once each with
+    def task_training(self, scenario: str, store: TaskStoreReads | None) -> TaskTraining:
+        """How the stage of ``scenario``, with the reads of its task store ``store``, trains its tasks: once each with
         ``pool_capacity`` 0, else from a ``TrainingPool``. Raises ``ValueError`` for a training pool without a task
         store."""
         if self.pool_capacity == 0:
@@ -471,6 +477,92 @@ class RoundResult:
     retry: bool = False
 
 
+@dataclass(frozen=True)
+class GenerationSettings:
+    """The settings of the runner of a generated-task recipe's generations, which service code builds.
+
+    Values: ``generator`` is None or the ``TaskGenerator`` reference of the recipe: a mapping with ``module`` and an
+    optional ``config``. ``description`` is text. ``generation_attempts``, ``generation_failure_limit`` and
+    ``validation_concurrency`` are positive integers. ``generation_deadline_seconds`` is a positive number, infinity
+    for no time limit. ``eval_fraction`` is a number in [0, 1], and ``split_seed`` an integer; the runner checks these
+    (``GenerationRunner``). Purpose: ``GeneratedTaskSamples.generation_settings`` gives them, the recipe's facts carry
+    them (``RecipeFacts.generation``), and ``generation_runner_of`` builds the runner from them, so that no service
+    asks the recipe's samples object for a runner (RFC #1861 step 2).
+    """
+
+    generator: Mapping[str, Any] | None
+    description: str
+    generation_attempts: int
+    generation_failure_limit: int
+    generation_deadline_seconds: float
+    eval_fraction: float
+    split_seed: int
+    validation_concurrency: int
+
+    def to_json(self) -> dict[str, Any]:
+        """These settings as a JSON object, which ``from_json`` reads back; a deadline of infinity is null."""
+        deadline = self.generation_deadline_seconds
+        return {
+            "generator": None if self.generator is None else dict(self.generator),
+            "description": self.description,
+            "generation_attempts": self.generation_attempts,
+            "generation_failure_limit": self.generation_failure_limit,
+            "generation_deadline_seconds": None if math.isinf(deadline) else deadline,
+            "eval_fraction": self.eval_fraction,
+            "split_seed": self.split_seed,
+            "validation_concurrency": self.validation_concurrency,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> GenerationSettings:
+        """The settings that ``to_json`` wrote. ``KeyError`` or ``TypeError`` for a malformed value."""
+        deadline = value["generation_deadline_seconds"]
+        return cls(
+            generator=None if value["generator"] is None else dict(value["generator"]),
+            description=value["description"],
+            generation_attempts=value["generation_attempts"],
+            generation_failure_limit=value["generation_failure_limit"],
+            generation_deadline_seconds=math.inf if deadline is None else float(deadline),
+            eval_fraction=value["eval_fraction"],
+            split_seed=value["split_seed"],
+            validation_concurrency=value["validation_concurrency"],
+        )
+
+
+def generation_runner_of(
+    scenario: str,
+    task_store: TaskStore | None,
+    settings: GenerationSettings,
+    *,
+    environ: Mapping[str, str] | None = None,
+    task_generator: TaskGenerator | None = None,
+) -> GenerationRunner:
+    """The runner of ``scenario``'s generations in ``task_store`` with ``settings``.
+
+    The runner's generator is ``task_generator`` when one is given. Else, with ``environ``, it is built from
+    ``settings.generator`` with its state in ``task_store`` (``StoredGeneratorState``). Without either, the runner has
+    no generator: it saves results and reads tasks, as control does, so control builds no generator.
+    """
+    generator = task_generator
+    if generator is None and environ is not None and settings.generator is not None and task_store is not None:
+        reference = TaskGenerator.reference(settings.generator, setting="recipe.samples.generator")
+        generator = TaskGenerator.referenced_class(reference).from_config(
+            reference.config, scenario=scenario, environ=environ, state=StoredGeneratorState(task_store)
+        )
+    return GenerationRunner(
+        scenario,
+        task_store,
+        generator,
+        description=settings.description,
+        generation_attempts=settings.generation_attempts,
+        generation_failure_limit=settings.generation_failure_limit,
+        generation_deadline_seconds=settings.generation_deadline_seconds,
+        eval_fraction=settings.eval_fraction,
+        split_seed=settings.split_seed,
+        validation_concurrency=settings.validation_concurrency,
+    )
+
+
 class GeneratedTaskSamples(ReportSamples):
     """The generated-task samples class: the config of the rounds, the task generator and the source sessions.
 
@@ -478,20 +570,26 @@ class GeneratedTaskSamples(ReportSamples):
 
     Values: ``settings`` is the class's ``GeneratedTaskSettings``, and ``source_grouping`` its
     ``SourceSessionGrouping``, which is also its ``grouping``. ``task_generator`` is the deployment's
-    ``TaskGenerator`` or None, ``generator_client`` the generator process that it calls or None, and ``worker`` the
-    worker of the generations or None; the stage makes the worker when it is None and rounds run. The constructor
-    refuses rounds without a task generator, without the generator's address, or without the task storage and the
-    samples of a scenario session (``ValueError``).
+    ``TaskGenerator`` that a caller gives, or None; ``generator_class`` is the class that ``settings.generator``
+    names, checked and not built: ``generation_runner`` builds the generator only where generations run, the samples
+    service or control without a samples queue, with its state in that runner's task store, so control builds none
+    for a stage whose generations run in the samples service. ``environ`` is the environment that the generator is
+    built with. ``generator_client`` is the generator process that it calls or None. The constructor refuses
+    rounds without a task generator, without the generator's address, or without the task storage of a scenario
+    session (``ValueError``). Its stage also needs the samples of the session; the samples service, which only runs
+    the jobs, needs none.
+
+    Purpose: control builds it for the trainer's stage, and the samples service builds it again from the same config
+    for each ``generate_tasks`` item and runs the job with its ``generation_runner``.
     """
 
-    goes_stale = False
     settings_type = GeneratedTaskSettings
     settings: GeneratedTaskSettings
     # A terminal report owns its sources.
     exclusive_sources = True
 
     # The class has a constructor and a ``from_config`` of its own, because it needs more than its settings: the
-    # deployment's task generator, the scenario's task store, and a worker for the generations.
+    # deployment's task generator, the scenario's task store, and the runner of the generations.
     def __init__(
         self,
         context: PipelineContext,
@@ -499,26 +597,32 @@ class GeneratedTaskSamples(ReportSamples):
         *,
         task_generator: TaskGenerator | None = None,
         generator_client: Generator | None = None,
-        worker: BackgroundJobWorker | None = None,
+        environ: Mapping[str, str] | None = None,
     ) -> None:
         self.source_grouping = SourceSessionGrouping(source_tag_of(settings.source_tag))
         super().__init__(context, settings, grouping=self.source_grouping)
+        #: The class that ``settings.generator`` names, checked here and built only where generations run
+        #: (``generation_runner``); None without one.
+        self.generator_class: type[TaskGenerator] | None = None
+        if settings.generator is not None and task_generator is None:
+            reference = TaskGenerator.reference(settings.generator, setting="recipe.samples.generator")
+            self.generator_class = TaskGenerator.referenced_class(reference)
         if settings.rounds > 0:
-            if task_generator is None:
+            if task_generator is None and self.generator_class is None:
                 raise ValueError("rounds need a task generator: set recipe.samples.generator")
             if generator_client is None:
                 generator_url = settings.generator_url
                 if not generator_url or "${" in generator_url:
                     raise ValueError(
-                        "rounds need generator_url: the generator's address, ${endpoints.generator} "
+                        "rounds need generator_url: the generator's address, such as http://127.0.0.1:8910 "
                         "when the deployment has a generator section"
                     )
                 generator_client = HttpGenerator(generator_url)
-            if context.task_storage is None or context.samples is None:
-                raise ValueError("rounds need the task storage and the samples of a scenario session")
+            if context.task_reads is None:
+                raise ValueError("rounds need the task storage of a scenario session")
         self.task_generator = task_generator
         self.generator_client = generator_client
-        self.worker = worker
+        self.environ = {} if environ is None else dict(environ)
 
     @classmethod
     def from_config(
@@ -528,43 +632,75 @@ class GeneratedTaskSamples(ReportSamples):
         context: PipelineContext,
         environ: Mapping[str, str],
     ) -> Self:
-        """Build the rounds of one scenario, with the ``TaskGenerator`` that ``generator`` names.
+        """Build the rounds of one scenario, with the ``TaskGenerator`` class that ``generator`` names.
 
-        The generator gets its state in the stage's task store. Raises ``PluginConfigError`` if the config names
-        a generator and the context has no task storage.
+        The class is checked, not built: ``generation_runner`` builds the generator where generations run, with its
+        state in that runner's task store. Raises ``PluginConfigError`` if the config names a generator and the
+        context reads no task stores.
         """
         settings = cls.settings_type.parse(config, plugin_class=cls)
-        task_generator = None
-        if settings.generator is not None:
-            generator = TaskGenerator.reference(settings.generator, setting="recipe.samples.generator")
-            generator_class = TaskGenerator.referenced_class(generator)
-            if context.task_storage is None:
-                raise PluginConfigError(
-                    "recipe.samples.generator needs the task storage of a scenario session: "
-                    "the generator keeps its state in the task store"
-                )
-            task_generator = generator_class.from_config(
-                generator.config,
-                scenario=context.scenario,
-                environ=environ,
-                state=StoredGeneratorState(context.task_storage.open(TASK_STORE_NAME)),
+        if settings.generator is not None and context.task_reads is None:
+            raise PluginConfigError(
+                "recipe.samples.generator needs the task storage of a scenario session: "
+                "the generator keeps its state in the task store"
             )
-        return cls(context, settings, task_generator=task_generator)
+        return cls(context, settings, environ=environ)
+
+    @property
+    def generator_name(self) -> str | None:
+        """The name of the class of the task generator, or None without one."""
+        if self.task_generator is not None:
+            return type(self.task_generator).__name__
+        return None if self.generator_class is None else self.generator_class.__name__
 
     def make_stage(self, context: PipelineContext) -> SampleStage:
         return GeneratedTaskStage(self, context)
 
+    def generation_settings(self) -> GenerationSettings:
+        """The settings of this class's generation runner (``GenerationSettings``)."""
+        settings = self.settings
+        return GenerationSettings(
+            generator=None if settings.generator is None else dict(settings.generator),
+            description=settings.description,
+            generation_attempts=settings.generation_attempts,
+            generation_failure_limit=settings.generation_failure_limit,
+            generation_deadline_seconds=settings.generation_deadline_seconds,
+            eval_fraction=settings.eval_fraction,
+            split_seed=settings.split_seed,
+            validation_concurrency=settings.validation_concurrency,
+        )
 
-class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
+    def generation_runner(
+        self, scenario: str, task_store: TaskStore | None, *, runs_generations: bool = True
+    ) -> GenerationRunner:
+        """The runner of the generations of ``scenario``'s rounds in ``task_store``, with this class's settings
+        (``generation_runner_of``).
+
+        With ``runs_generations``, the runner has the task generator: the one given to the constructor, else one that
+        the runner builds from ``settings.generator``. Without it, the runner has no generator.
+        """
+        return generation_runner_of(
+            scenario,
+            task_store,
+            self.generation_settings(),
+            environ=self.environ if runs_generations else None,
+            task_generator=self.task_generator if runs_generations else None,
+        )
+
+
+class GeneratedTaskStage(ReportStage):
     """The stage of ``GeneratedTaskSamples``: the source sessions, the pace of the rounds, and the source of their tasks.
 
-    GenerationRunner owns generation execution, publication and result delivery.
+    ``GenerationRunner`` owns generation execution, publication and result delivery. The stage runs no job: it keeps
+    each one (``generations``, a ``LaterGenerations``), the recipe asks control to run it (``take_generation_jobs``),
+    and control gives back how it ended (``generations_ended``).
 
     Config: ``GeneratedTaskSettings``. No report trains: the training component trains on the rollouts of the task
     jobs, which are not records, so the stage makes no sample from records. A terminal report owns its sources.
 
     **Rounds.** The round limit is ``rounds``. It counts the rounds that finished a generation and the rounds whose
-    generation ran out of attempts; a round of sessions that a complete generation already used does not count. A
+    generation ran out of attempts; a round of sessions that a complete generation already used does not count, nor
+    a round whose job did not run (``Failed``), such as a ``generate_tasks`` item that the samples service failed. A
     start reads the next round number and the complete generations from the task store. A restart counts complete
     generations only, so a generation that ran out of attempts gets new attempts after a restart. A round is due
     when no round is running, the limit is not reached, the stage's ``TaskTraining`` has room for more train tasks
@@ -591,7 +727,8 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
     (``RecordReader.gives``): the round reads it again when it starts (``session_calls``), and only when no complete
     generation used it.
 
-    **Generations.** The stage runs a due round's generation on its worker (``start_round``): it generates tasks
+    **Generations.** The stage submits a due round's generation (``start_round``), which the samples service runs: it
+    generates tasks
     from the round's description and source sessions, validates them and saves them in the task store
     ``generated-tasks`` of the scenario session; it runs no rollouts. A generator or check that fails to run is
     retried up to ``generation_attempts`` times within ``generation_deadline_seconds``. ``finished_rounds`` hands
@@ -612,10 +749,15 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
     (``task_generation.ended``). The next round starts a new generation.
 
     **Tasks.** The stage hands each published train task of a complete generation to the pipeline
-    (``made_samples``), which saves it as a task item; a start hands back each one that the scenario's items do
-    not hold. A train task is unfinished until it has a result. When a job's end commits (``job_ended``), the stage
-    asks its ``TaskTraining`` for the task uses that the end ends, and saves ``rollout(n)`` of
-    :mod:`reef.samples.generated_tasks.results` for each of their tasks that has no result. When every train task of
+    (``made_samples``), which saves it as a task item; at a start, it names each one that the scenario's items do
+    not hold (``take_published_tasks``), and control reads its files and stores it. A train task is unfinished until
+    it has a result. When a job's end commits (``job_ended``), the stage asks its ``TaskTraining`` for the task uses
+    that the end ends, and gives ``rollout(n)`` of :mod:`reef.samples.generated_tasks.results` for each of their
+    tasks that has no result (``take_task_results``), which control saves.
+
+    **Reads and writes.** The stage reads its task store through ``PipelineContext.task_reads``: the data service's
+    reads, or the store in one process. Control saves its results, stores its tasks' samples and runs its jobs. A
+    training pool (``TrainingPool``) still writes its documents to the store itself. When every train task of
     a generation has a result, the next job sends the generation's results to the generator. A restart sends the
     results that the generator did not receive. A task never goes stale: the algorithm rolls it out with the weights
     that it trains.
@@ -658,68 +800,150 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
         self.source_calls: dict[str, bool] = {}
         self.waiting_sources: list[SourceSession] = []
         self.rounds = settings.rounds
-        task_generator = samples.task_generator
-        self.task_generator = task_generator
+        if self.rounds > 0 and context.sample_listing is None:
+            raise ValueError("rounds need the samples of a scenario session: the stage stores their tasks there")
+        #: The name of the class of the task generator, or None; the generator itself runs where the generations run.
+        self.generator_name = samples.generator_name
         self.generator_client = samples.generator_client
-        self.worker = samples.worker
-        if self.task_generator is not None:
-            logger.info("scenario %r generates tasks with %s", self.scenario, type(self.task_generator).__name__)
+        if self.generator_name is not None:
+            logger.info("scenario %r generates tasks with %s", self.scenario, self.generator_name)
         # With no rounds, the stage still trains the train tasks that earlier generations saved.
-        self.task_store = None if context.task_storage is None else context.task_storage.open(TASK_STORE_NAME)
-        self.generation_runner = GenerationRunner(
-            self.scenario,
-            self.task_store,
-            task_generator,
-            description=settings.description,
-            generation_attempts=settings.generation_attempts,
-            generation_failure_limit=settings.generation_failure_limit,
-            generation_deadline_seconds=settings.generation_deadline_seconds,
-            eval_fraction=settings.eval_fraction,
-            split_seed=settings.split_seed,
-            validation_concurrency=settings.validation_concurrency,
+        #: The reads of the stage's task store (``PipelineContext.task_reads``): the stage writes nothing to it.
+        self.task_store: TaskStoreReads | None = (
+            None if context.task_reads is None else context.task_reads.open(TASK_STORE_NAME)
         )
-        if self.worker is None and self.rounds > 0:
-            self.worker = BackgroundJobWorker(
-                self.generation_runner, thread_name="generated-task-rounds", concurrency=1
-            )
+        #: The results of task jobs that the stage asks control to save (``take_task_results``), in order.
+        self.results_to_save: list[TaskRolloutResult] = []
+        #: The samples of published train tasks that the stage asks control to store (``take_published_tasks``):
+        #: control reads their files.
+        self.published_to_store: list[TaskToStore] = []
+        #: The stored samples of withdrawn tasks that no job trained, which the stage asks control to remove
+        #: (``take_removed_samples``).
+        self.samples_to_remove: list[str] = []
+        #: Keeps the generation and delivery jobs for control to run, or None for a stage without rounds.
+        self.generations = LaterGenerations() if self.rounds > 0 else None
         #: Rounds that ended without a job, such as a round of sessions that a complete generation already used.
         self.ended_rounds: list[RoundResult] = []
-        #: The scenario's samples as this trainer reads them, where the published train tasks train from.
-        self.trainer_samples: TrainerSamples | None = context.samples
+        #: Lists the scenario's samples (``PipelineContext.sample_listing``), where the published train tasks train
+        #: from; None without a scenario session.
+        self.sample_listing = context.sample_listing
+        #: The trainer's ``train_counts`` key: its component, or ``""`` for the only trainer of a scenario.
+        self.trainer = context.trainer
         #: The published train tasks that the pipeline has not stored yet (``made_samples``).
         self.made: list[TaskSample] = []
         #: The names of the published train tasks without a result.
         self.unfinished: set[str] = set()
-        #: The generation that runs on the worker. One generation runs at a time.
+        #: The generation that runs. One generation runs at a time.
         self.generation_in_flight: int | None = None
         #: How often each train task trains, and when a round has room (``GeneratedTaskSettings.task_training``).
         self.task_training = settings.task_training(self.scenario, self.task_store)
         self.last_error = ""
-        store = self.task_store
-        self.next_round = next_generation(store) if store is not None else 0
-        self.completed_rounds = complete_generation_count(store) if store is not None else 0
+        self.next_round = 0
+        self.completed_rounds = 0
         #: Whether the task store holds an incomplete generation, which the next round finishes. The stage reads it
-        #: from the store at a start and after each generation job.
-        self.has_incomplete_generation = store is not None and newest_incomplete_generation(store) is not None
-        #: The generations that ended after their failed attempts, with the reason, read from the store at a start
+        #: from the store at its start and after each generation job.
+        self.has_incomplete_generation = False
+        #: The generations that ended after their failed attempts, with the reason, read from the store at its start
         #: and after each generation job.
-        self.ended_generations = {} if store is None else ended_generations(store)
-        if store is not None:
-            saved = rollout_results(store)
-            stored = {} if self.trainer_samples is None else task_items(self.trainer_samples)
-            for generation, published in published_train_tasks(store):
-                if published.name not in saved:
-                    self.unfinished.add(published.name)
-                # A stop can fall between the generation's end and the pipeline storing its tasks.
-                if published.name not in stored:
-                    self.made.append(task_item(store, generation, published))
-            self.made.extend(self.task_training.start_samples(stored, frozenset(saved)))
-        # A trained task without a result waits for the end of its task job (job_ended).
-        # Results that a stop kept from the generator go out now, even when no other job is due.
-        if store is not None and self.worker is not None and deliverable_generations(store):
-            self.worker.submit(DeliveryJob(receipt=DELIVERY_RECEIPT))
+        self.ended_generations: dict[int, str] = {}
+        #: Whether the results that a stop kept from the generator go out at the first ``advance``, even when no
+        #: other job is due.
+        self.deliver_at_first_advance = False
+        #: Whether the stage read what it needs from its task store (``start``). It reads nothing when it is built, so a
+        #: read that fails does not fail the pipeline: the next ``advance`` tries again. A stage without a store starts
+        #: at once.
+        self.started = self.task_store is None
+        #: The job ends that came while the stage could not read its store, in order; ``advance`` ends them once it
+        #: reads again.
+        self.waiting_job_ends: list[JobOutcome] = []
 
-    def push(self, record: AgentRecord) -> None:
+    def start(self) -> bool:
+        """Read what the stage needs from its task store, as at a process start: the next generation, the complete
+        and incomplete generations, the published train tasks without a result or a stored sample, and the results
+        that the generator did not receive. Return whether the reads succeeded; a read that fails
+        (``TaskStoreError``, such as a data service that does not answer) leaves the stage not started, with the error
+        in ``last_error``, and the next ``advance`` reads again."""
+        store = self.task_store
+        if store is None:
+            self.started = True
+            return True
+        try:
+            self.task_training.refresh()
+            next_round = next_generation(store)
+            completed_rounds = complete_generation_count(store)
+            has_incomplete = newest_incomplete_generation(store) is not None
+            ended = ended_generations(store)
+            saved = rollout_results(store)
+            stored = self.task_items()
+            published = published_train_tasks(store)
+            start_samples = self.task_training.start_samples(stored, frozenset(saved))
+            deliverable = bool(deliverable_generations(store))
+        except TaskStoreError as exc:
+            self.last_error = f"the stage cannot read its task store: {exc}"
+            logger.warning("scenario %r: %s", self.scenario, self.last_error)
+            return False
+        self.next_round, self.completed_rounds = next_round, completed_rounds
+        self.has_incomplete_generation, self.ended_generations = has_incomplete, ended
+        for generation, task in published:
+            if task.name not in saved:
+                self.unfinished.add(task.name)
+            # A stop can fall between the generation's end and the pipeline storing its tasks.
+            if task.name not in stored:
+                self.published_to_store.append(TaskToStore(generation, task))
+        self.published_to_store.extend(start_samples)
+        # A trained task without a result waits for the end of its task job (job_ended).
+        self.deliver_at_first_advance = self.deliver_at_first_advance or deliverable
+        self.started = True
+        self.last_error = ""
+        return True
+
+    def take_task_results(self) -> tuple[TaskRolloutResult, ...]:
+        """The results of task jobs that the stage saved since the last call, in order, for control to write to the
+        task store; they are not given again."""
+        results = tuple(self.results_to_save)
+        self.results_to_save.clear()
+        return results
+
+    def take_published_tasks(self) -> tuple[TaskToStore, ...]:
+        """The samples of published train tasks that the stage named since the last call: of the tasks whose samples
+        the pipeline does not hold at a start, and of the next uses of a training pool. Control reads their files and
+        stores them (``sample_name``)."""
+        # A restart can name a use twice: at the start, and at the end of the last job that the trainer gives again.
+        published = tuple({(task.task.name, task.use_index): task for task in self.published_to_store}.values())
+        self.published_to_store.clear()
+        return published
+
+    def take_task_documents(self) -> tuple[tuple[str, str], ...]:
+        """The documents that the stage's ``TaskTraining`` kept since the last call, for control to write to the task
+        store (``TaskTraining.take_documents``)."""
+        return self.task_training.take_documents()
+
+    def take_removed_samples(self) -> tuple[str, ...]:
+        """The stored samples of withdrawn tasks that no job trained, named since the last call, for control to
+        remove."""
+        removed = tuple(dict.fromkeys(self.samples_to_remove))
+        self.samples_to_remove.clear()
+        return removed
+
+    def task_items(self) -> dict[str, tuple[TaskItem, ...]]:
+        """The trainer's samples of generated tasks, by task name (``task_items``); none without a scenario session."""
+        if self.sample_listing is None:
+            return {}
+        return task_items(self.sample_listing, self.scenario, self.trainer)
+
+    def take_generation_jobs(self) -> tuple[GenerationJob | DeliveryJob, ...]:
+        """The generation and delivery jobs that the stage submitted since the last call, in order, for control to
+        run; none for a stage without rounds."""
+        return () if self.generations is None else self.generations.take_submitted()
+
+    def generations_ended(self, outcomes: tuple[GenerationOutcome | DeliveryOutcome | Failed, ...]) -> None:
+        """Take how jobs that ``take_generation_jobs`` gave ended; ``advance`` reads them (``finished_rounds``).
+        Raise ``ValueError`` for a stage without rounds, which submits no job."""
+        if self.generations is None:
+            raise ValueError("a generated-task stage without rounds runs no generation job")
+        self.generations.deliver(outcomes)
+
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         super().push(record)
         if record.request_type is not RequestType.INFERENCE:
             return
@@ -790,11 +1014,30 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
         # With no task that waits or trains, no job end comes to count toward the next round.
         if not (self.follow_at_once or self.trained_jobs >= self.jobs_per_round or training.is_idle(self.unfinished)):
             return False
-        return training.has_room(self.unfinished, self.trainer_samples)
+        return training.has_room(self.unfinished, self.task_items(), self.trainer)
 
     def advance(self, now: float) -> None:
-        """End the rounds that finished, then start the next round when it is due, or stop the rounds at the limit."""
+        """Start the stage when it has not (``start``), end the job ends that waited for it, end the rounds that
+        finished, then start the next round when it is due, or stop the rounds at the limit. A read of the task store
+        that fails stops the step and leaves the stage not started, so the next step reads everything again."""
         super().advance(now)
+        if not self.started and not self.start():
+            return
+        try:
+            self.advance_started(now)
+        except TaskStoreError as exc:
+            self.started = False
+            self.last_error = f"the stage cannot read its task store: {exc}"
+            logger.warning("scenario %r: %s", self.scenario, self.last_error)
+
+    def advance_started(self, now: float) -> None:
+        """The step of ``advance`` once the stage started."""
+        waiting, self.waiting_job_ends = self.waiting_job_ends, []
+        for outcome in waiting:
+            self.end_job(outcome)
+        if self.deliver_at_first_advance:
+            self.deliver_at_first_advance = False
+            self.deliver_later()
         if self.last_round_ended_at is None:
             self.last_round_ended_at = now
         for result in self.finished_rounds():
@@ -876,17 +1119,20 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
         return tuple((sample_name(task), task) for task in made)
 
     def unfinished_task_count(self) -> int:
-        """The number of published train tasks without a result: each waits for a job, or for its job's end."""
+        """The number of published train tasks without a result: each waits for a job, or for its job's end. A stage
+        that has not started tries to start first (``start``)."""
+        if not self.started:
+            self.start()
         return len(self.unfinished)
 
     def start_round(self, generation_round: TaskGenerationRound) -> bool:
-        """Submit the round's generation to the worker.
+        """Submit the round's generation (``generations``).
 
         The generator gets the records of the round's sessions that no complete generation used, in the order of
         ``session_records``. The round reads only those calls (``session_calls``), and leaves out a session whose
         calls are no longer stored. A round with none of them, such as a round of sessions that a complete generation
-        already used, ends at once and makes nothing new. A worker that refuses the round is closed or broken, so no
-        round runs again: the result is False.
+        already used, ends at once and makes nothing new. A ``GenerationRequests`` that refuses the round is closed,
+        so no round runs again: the result is False.
 
         A round that finishes an incomplete generation always runs it, under its number. It reads no call when the
         generation's candidates are saved, and otherwise gives the generator the records of the generation's saved
@@ -919,9 +1165,9 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
         else:
             remaining = tuple(found[record_id] for record_id in incomplete.source_record_ids if record_id in found)
             generation = incomplete.generation
-        job = GenerationJob(receipt=f"generation-{generation:05d}", generation=generation, source_records=remaining)
-        if self.worker is None or not self.worker.submit(job):
-            self.last_error = "the round worker is closed or broken; no further round runs"
+        job = GenerationJob(receipt=generation_receipt(generation), generation=generation, source_records=remaining)
+        if self.generations is None or not self.generations.submit(job):
+            self.last_error = "the generation jobs are closed; no further round runs"
             return False
         self.generation_in_flight = generation
         return True
@@ -929,9 +1175,9 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
     def finished_rounds(self) -> tuple[RoundResult, ...]:
         """Return each round that ended since the last call."""
         finished, self.ended_rounds = list(self.ended_rounds), []
-        if self.worker is None:
+        if self.generations is None:
             return tuple(finished)
-        for outcome in self.worker.poll():
+        for outcome in self.generations.poll():
             if outcome.receipt == DELIVERY_RECEIPT:
                 self.last_error = (
                     outcome.error if isinstance(outcome, DeliveryOutcome) else "the delivery did not finish"
@@ -944,10 +1190,11 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
             if isinstance(outcome, Failed):
                 self.last_error = f"{outcome.receipt} did not finish; see the service log"
                 logger.error("generated-task %s failed on scenario %r", outcome.receipt, self.scenario)
-                finished.append(RoundResult(retry=True))
+                # The job did not run, so no attempt of the generation failed: the round does not count.
+                finished.append(RoundResult(counts=False, retry=True))
                 continue
             if not isinstance(outcome, GenerationOutcome):
-                raise TypeError("the round worker must hand back a GenerationOutcome")
+                raise TypeError("the generation jobs must hand back a GenerationOutcome")
             self.last_error = outcome.error
             logger.info(
                 "generated-task generation %d on scenario %r: %d train tasks",
@@ -963,8 +1210,8 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
         return tuple(finished)
 
     def close(self) -> None:
-        if self.worker is not None:
-            self.worker.close()
+        if self.generations is not None:
+            self.generations.close()
 
     def operational_metrics(self) -> Mapping[str, float | int]:
         return {
@@ -974,17 +1221,27 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
         }
 
     def status(self) -> Mapping[str, Any]:
+        """The stage's status. A stage that has not started tries to start first (``start``), so the status shows
+        what the store holds; a start that fails shows its error in ``task_generation.last_error``."""
+        if not self.started:
+            self.start()
         store = self.task_store
-        trainer = "" if self.trainer_samples is None else self.trainer_samples.trainer
-        items = {} if self.trainer_samples is None else task_items(self.trainer_samples)
-        trained = frozenset(
-            name for name, samples in items.items() if any(sample.train_count(trainer) > 0 for sample in samples)
-        )
+        counts: dict[str, int] = {}
+        if store is not None:
+            try:
+                trained = frozenset(
+                    name
+                    for name, samples in self.task_items().items()
+                    if any(sample.train_count(self.trainer) > 0 for sample in samples)
+                )
+                counts = task_counts(store, trained)
+            except TaskStoreError as exc:
+                logger.warning("scenario %r: the status cannot read the task store: %s", self.scenario, exc)
         return {
             **super().status(),
-            "task_store": task_counts(store, trained) if store is not None else {},
+            "task_store": counts,
             "task_generation": {
-                "generator": None if self.task_generator is None else type(self.task_generator).__name__,
+                "generator": self.generator_name,
                 "in_flight": self.generation_in_flight,
                 "next": self.next_round,
                 "completed": self.completed_rounds,
@@ -995,22 +1252,25 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
             **self.task_training.status(),
         }
 
-    async def run(self, job: SupportsReceipt) -> SupportsReceipt:
-        """Run a submitted generation or delivery through the stage's execution owner."""
-        return await self.generation_runner.run(job)
-
-    async def deliver_results(self) -> str:
-        """Deliver completed generations through the stage's execution owner."""
-        return await self.generation_runner.deliver_results()
-
-    def save_result(self, result: TaskRolloutResult) -> None:
-        """Save a task's first training result through the stage's execution owner."""
-        self.generation_runner.save_result(result)
-
     def job_ended(self, outcome: JobOutcome) -> None:
-        """Save a result for each task of the uses that the end ends (``TaskTraining.ended_uses``) and that has none:
-        its rewards in the job's ``rollout_rewards``, or why no rollout ran. Then hand out the samples that the
-        ``TaskTraining`` gives next (``reuse_tasks``), and drop the samples of the tasks that it withdrew.
+        """End the job of ``outcome`` (``end_job``). While the stage cannot read its task store, the end waits, and
+        the next ``advance`` that reads the store ends it."""
+        if not self.started and not self.start():
+            self.waiting_job_ends.append(outcome)
+            return
+        try:
+            self.end_job(outcome)
+        except TaskStoreError as exc:
+            self.started = False
+            self.last_error = f"the stage cannot read its task store: {exc}"
+            logger.warning("scenario %r: %s", self.scenario, self.last_error)
+            self.waiting_job_ends.append(outcome)
+
+    def end_job(self, outcome: JobOutcome) -> None:
+        """Give a result for each task of the uses that the end ends (``TaskTraining.ended_uses``) and that has none:
+        its rewards in the job's ``rollout_rewards``, or why no rollout ran (``take_task_results``). Then name the
+        samples that the ``TaskTraining`` gives next (``reuse_tasks``, ``take_published_tasks``), drop the samples of
+        the tasks that it withdrew, and name their stored samples that no job trained (``take_removed_samples``).
 
         A second call for the same end saves nothing new. Then the stage sends the finished generations' results to
         the generator.
@@ -1019,29 +1279,34 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
         if not isinstance(rewards, Mapping):
             raise TypeError("a task job's rollout_rewards metric must map task names to rewards")
         error = outcome.error or "no rollout of the task ran"
-        store, samples = self.task_store, self.trainer_samples
-        if store is not None and samples is not None:
-            items = task_items(samples)
-            uses = self.task_training.ended_uses(outcome.job_id, rewards, items, samples.trainer)
+        store = self.task_store
+        if store is not None and self.sample_listing is not None:
+            items = self.task_items()
+            uses = self.task_training.ended_uses(outcome.job_id, rewards, items, self.trainer)
             saved = rollout_results(store)
             for use in uses:
                 if use.task_name in saved:
                     continue
                 if use.rewards:
-                    self.generation_runner.save_result(TaskRolloutResult(use.task_name, use.rewards))
+                    self.results_to_save.append(TaskRolloutResult(use.task_name, use.rewards))
                 else:
-                    self.generation_runner.save_result(
+                    self.results_to_save.append(
                         TaskRolloutResult(use.task_name, error=error, infrastructure_failure=True)
                     )
                 self.unfinished.discard(use.task_name)
-            following = self.task_training.reuse_tasks(uses, items, samples)
+            following = self.task_training.reuse_tasks(uses, items, self.trainer)
             # A sample that an earlier end made and the pipeline has not stored yet waits too.
             self.made = [task for task in self.made if task.metadata["task"]["name"] not in following.withdrawn]
-            self.made.extend(following.samples)
+            self.published_to_store = [
+                task for task in self.published_to_store if task.task.name not in following.withdrawn
+            ]
+            self.published_to_store.extend(following.tasks)
+            self.samples_to_remove.extend(following.removed)
         self.task_job_ended(finished=outcome.event == "finished")
         self.deliver_later()
 
     def deliver_later(self) -> None:
-        """Send the generator the results that it has not received, on the worker, after the jobs before it."""
-        if self.worker is not None:
-            self.worker.submit(DeliveryJob(receipt=DELIVERY_RECEIPT))
+        """Send the generator the results that it has not received, after the jobs before it (``generations``).
+        Control saves the results that the stage gave before it runs the delivery."""
+        if self.generations is not None:
+            self.generations.submit(DeliveryJob(receipt=DELIVERY_RECEIPT))

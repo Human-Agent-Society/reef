@@ -1,7 +1,7 @@
 """Focused unit tests for the computed-feedback pipeline's state machine.
 
 tests.recipes.openclawrl.test_openclawrl_contracts pins the real recipe's behavior; these tests pin the
-mechanics of a pipeline with a ``JudgedSamples`` stage of a
+mechanics of a pipeline with a judged ``TrajectorySamples`` stage of a
 toy recipe, where recipe policy cannot blur the state machine.
 """
 
@@ -16,9 +16,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import pytest
+from tests.support.record_stages import Judge, JudgedTurns
 from tests.support.trajectories import policy_trajectory
 
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -26,10 +26,9 @@ from reef.core import AgentRecord, RequestType
 from reef.core.trajectory.atif import source_record_id
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, JobContext, SupportsReceipt
 from reef.execution.sandbox.process import LocalExecutor, ProgramLaunchError
-from reef.samples import JudgedSamples, RecordJudging
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
-from reef.train.sample2job import Jobs
+from reef.train.jobs import Jobs
 from reef.train.types import JobData, Sample, TrajectorySample
 
 pytestmark = pytest.mark.unit
@@ -46,48 +45,18 @@ class _Judgment(SupportsReceipt):
     good: bool = True
 
 
-class _FakeWorker:
-    def __init__(self) -> None:
-        self.jobs: list[_Job] = []
-        self.closed = False
-        self._judgments: list[object] = []
+class _ToySamples(JudgedTurns):
+    """A record that ``track`` marks waits; a record whose payload names ``completes`` finishes that receipt. One-token
+    stub samples; a judgment that is not good cannot train."""
 
-    def submit(self, job) -> bool:
-        self.jobs.append(job)
-        return True
+    def tracks(self, record: AgentRecord) -> bool:
+        return bool(record.payload.get("track"))
 
-    def poll(self):
-        judgments, self._judgments = self._judgments, []
-        return judgments
+    def completes(self, record: AgentRecord) -> str | None:
+        return record.payload.get("completes")
 
-    def close(self) -> None:
-        self.closed = True
-
-    def push(self, judgment) -> None:
-        self._judgments.append(judgment)
-
-
-class _ToyJudging(RecordJudging):
-    """A record tracks itself; a record whose payload names ``completes`` finishes that receipt."""
-
-    def observe(self, item: AgentRecord, now: float, stage: JudgedSamples) -> None:
-        completes = item.payload.get("completes")
-        if completes:
-            stage.dispatch(_Job(completes))
-        if item.payload.get("track"):
-            stage.track(item)
-        else:
-            stage.retire(item.agent_record_id)
-
-    async def judge(self, job: SupportsReceipt) -> SupportsReceipt:
-        return _Judgment(job.receipt)
-
-
-class _ToySamples(JudgedSamples):
-    """One-token stub samples; a judgment that is not good cannot train."""
-
-    def make_sample(self, record: AgentRecord, judgment: _Judgment) -> TrajectorySample | None:
-        if not judgment.good:
+    def make_sample(self, record: AgentRecord, judgment: SupportsReceipt) -> TrajectorySample | None:
+        if not isinstance(judgment, _Judgment) or not judgment.good:
             return None
         return policy_trajectory(
             source_agent_record_id=record.agent_record_id,
@@ -107,13 +76,13 @@ class ToyJobData(Jobs):
 
 
 class _ToyProcessor(TrainingPipeline):
-    """Trains the judged records of ``_ToyJudging``. Samples are one-token stubs."""
+    """Trains the judged records of ``_ToySamples``. Samples are one-token stubs."""
 
-    def __init__(self, context: PipelineContext, *, worker: Any) -> None:
+    def __init__(self, context: PipelineContext, *, judge: Judge | None) -> None:
         super().__init__(
             context,
-            samples=_ToySamples(_ToyJudging(), worker),
-            sample2job=ToyJobData(context, None, None),
+            samples=_ToySamples(judge),
+            jobs=ToyJobData(context, None, None),
         )
 
 
@@ -123,21 +92,19 @@ def _record(agent_record_id: str, **payload) -> AgentRecord:
     )
 
 
-def _engine(worker=None) -> tuple[_ToyProcessor, _FakeWorker]:
-    worker = worker if worker is not None else _FakeWorker()
-    processor = _ToyProcessor(PipelineContext("s"), worker=worker)
-    return processor, worker
+def _engine() -> tuple[_ToyProcessor, Judge]:
+    judge = Judge()
+    return _ToyProcessor(PipelineContext("s"), judge=judge), judge
 
 
 def test_track_complete_judge_batch_acknowledge() -> None:
-    processor, worker = _engine()
+    processor, judge = _engine()
+    judge.answer(_Judgment("r1"))
     processor.push(_record("r1", track=True))
-    assert not processor.background_jobs_running()
+    assert not judge.asked
     processor.push(_record("r2", completes="r1", track=True))
-    assert [job.receipt for job in worker.jobs] == ["r1"]
-    assert processor.background_jobs_running()
+    assert judge.asked == ["r1"]
 
-    worker.push(_Judgment("r1"))
     processor.produce()
     assert processor.ready(1)
     batch = processor.build_job_data(1)
@@ -149,65 +116,47 @@ def test_track_complete_judge_batch_acknowledge() -> None:
 
 
 def test_untracked_records_are_terminal_on_sight() -> None:
-    processor, worker = _engine()
+    processor, judge = _engine()
     processor.push(_record("noise"))
     assert "noise" in processor.stage.releasable_record_ids()
-    assert not worker.jobs
+    assert not judge.asked
 
 
-def test_failed_and_declined_judgments_retire_the_record() -> None:
-    processor, worker = _engine()
+def test_declined_judgments_retire_the_record() -> None:
+    processor, judge = _engine()
+    judge.answer(_Judgment("b", good=False))
     processor.push(_record("a", track=True))
     processor.push(_record("b", track=True))
     processor.push(_record("done", completes="a"))
     processor.push(_record("done2", completes="b"))
-    worker.push(Failed("a"))
-    worker.push(_Judgment("b", good=False))
     processor.produce()
     assert not processor.ready(1)
     releasable = processor.stage.releasable_record_ids()
     assert {"a", "b"} <= set(releasable)
 
 
-def test_refused_submission_retires_immediately() -> None:
-    class _Refusing(_FakeWorker):
-        def submit(self, job) -> bool:
-            return False
-
-    processor, _ = _engine(worker=_Refusing())
-    processor.push(_record("r1", track=True))
-    processor.push(_record("r2", completes="r1"))
-    assert "r1" in processor.stage.releasable_record_ids()
-
-
 def test_judged_samples_behind_the_serving_version_leave_the_buffer_before_a_batch() -> None:
-    processor, worker = _engine()
+    processor, judge = _engine()
+    judge.answer(_Judgment("new"))
+    judge.answer(_Judgment("old"))
     processor.push(_record("old", track=True, version="v1"))
     processor.push(_record("done1", completes="old"))
     processor.push(_record("new", track=True, version="v2"))
     processor.push(_record("done2", completes="new"))
-    worker.push(_Judgment("new"))
-    worker.push(_Judgment("old"))
     processor.produce()
-    # A judging stage is on-policy: the samples worker marks the sample of v1 stale once v2 serves.
+    # A judging stage is on-policy: control marks the sample of v1 stale once v2 serves.
     processor.mark_stale(ServedArtifacts(("v1", "v2")))
     assert not processor.ready(2)  # the stale sample is not in the buffer
     assert {"old", "new"} <= processor.stage.releasable_record_ids()
     assert [source_record_id(sample) for sample in processor.build_job_data(1).samples] == ["new"]
 
 
-def test_correlate_only_mode_without_a_worker() -> None:
-    processor = _ToyProcessor(PipelineContext("s"), worker=None)
+def test_correlate_only_mode_without_a_judge() -> None:
+    processor = _ToyProcessor(PipelineContext("s"), judge=None)
     processor.push(_record("r1", track=True))
     processor.push(_record("r2", completes="r1"))
     assert "r1" in processor.stage.releasable_record_ids()
     processor.close()
-
-
-def test_close_propagates_to_the_worker() -> None:
-    processor, worker = _engine()
-    processor.close()
-    assert worker.closed
 
 
 class _Answers(BackgroundJobRunner):

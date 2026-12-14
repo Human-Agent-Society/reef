@@ -199,7 +199,7 @@ class ParentCandidate:
     """A stored call whose request is a prefix of a new call's request.
 
     Values: ``sequence`` orders the calls as they arrived; ``entry_count``, ``reply_count`` and ``reply_sha256``
-    are those of the stored call's key.
+    are those of the stored call's key. ``record_id`` is the ID by which its reader names the call, or empty.
     Purpose: a record store or ``TrajectoryIndex`` reads the calls whose ``list_sha256`` is one of a new key's
     prefix hashes, and ``best_parent`` chooses among them.
     """
@@ -208,14 +208,23 @@ class ParentCandidate:
     entry_count: int
     reply_count: int
     reply_sha256: str | None
+    record_id: str = ""
 
 
-def best_parent(key: CallKey, candidates: Iterable[ParentCandidate]) -> ParentCandidate | None:
-    """The parent of the call of ``key`` among ``candidates``: the longest prefix; among one length, a call whose
-    reply the request resends; then the newest. ``None`` when there is no candidate."""
+def best_parent(
+    key: CallKey, candidates: Iterable[ParentCandidate], declared: str | None = None
+) -> ParentCandidate | None:
+    """The parent of the call of ``key`` among ``candidates``: the candidate whose ``record_id`` is ``declared``, the
+    call that the client named (``declared_parent``); else the longest prefix; among one length, a call whose reply
+    the request resends; then the newest. ``None`` when there is no candidate. A declared call that is no candidate
+    is not the parent: its messages are not a prefix of the call's."""
     found = list(candidates)
     if not found:
         return None
+    if declared:
+        named = [candidate for candidate in found if candidate.record_id == declared]
+        if named:
+            return named[0]
     # Only the longest prefix can win, so only its candidates need the hash of the span that follows it, once per
     # reply length.
     longest = max(candidate.entry_count for candidate in found)
@@ -237,6 +246,14 @@ def best_parent(key: CallKey, candidates: Iterable[ParentCandidate]) -> ParentCa
     )
 
 
+def declared_parent(payload: Mapping[str, Any]) -> str | None:
+    """The receipt of the call that a model call says it follows: the record's ``metadata.parent``, which the service
+    takes from the ``x-reef-parent`` header (RFC #1964), or None."""
+    metadata = payload.get("metadata")
+    parent = metadata.get("parent") if isinstance(metadata, Mapping) else None
+    return parent if isinstance(parent, str) and parent else None
+
+
 def trajectory_calls(path: Sequence[tuple[str, int]]) -> tuple[str, ...]:
     """The calls of the trajectory that ends at the last call of ``path``, oldest first.
 
@@ -250,10 +267,36 @@ def trajectory_calls(path: Sequence[tuple[str, int]]) -> tuple[str, ...]:
     return tuple(reversed(calls))
 
 
+@dataclass(frozen=True)
+class RecordLink:
+    """The place of one record item in its owner's trajectory tree (RFC #1054).
+
+    Values: ``parent`` is None or a non-empty item ID: the item of the nearest ancestor of the item's trajectory node
+    whose item the owner still stores, None when there is none. ``entry_count`` is a non-negative int, the number of
+    ATIF entries of the item's request (``CallKey.entry_count``). An ancestor's ``entry_count`` is at most its
+    descendant's; it is equal when the descendant retries the ancestor's request.
+
+    Purpose: ``DataStore.record_links`` returns it, and ``TrajectoryIndex.add`` takes it for a call whose store linked
+    it. A reader of record items forms each trajectory from the links:
+    an end is a call that no stored call names as ``parent``, and its calls are
+    ``reef.core.trajectory.index.trajectory_calls`` of the path of ``(item ID, entry_count)`` from the root to it.
+    """
+
+    parent: str | None
+    entry_count: int
+
+    def __post_init__(self) -> None:
+        if self.parent is not None and (not isinstance(self.parent, str) or not self.parent):
+            raise ValueError("a record link's parent is None or a non-empty item ID")
+        if isinstance(self.entry_count, bool) or not isinstance(self.entry_count, int) or self.entry_count < 0:
+            raise ValueError("a record link's entry_count is a non-negative int")
+
+
 @dataclass
 class IndexedCall:
     """One call of a ``TrajectoryIndex``: its arrival order, parent, entry count, list hash and reply, whether a later
-    call continued it (a child with more entries), and whether a later call retried it (a child with as many)."""
+    call continued it (a child with more entries), whether a later call retried it (a child with as many), and the
+    first child that did either (``next_call``)."""
 
     sequence: int
     parent: str | None
@@ -263,6 +306,7 @@ class IndexedCall:
     reply_sha256: str | None
     continued: bool = False
     retried: bool = False
+    next_call: str | None = None
 
 
 @dataclass
@@ -287,34 +331,66 @@ class TrajectoryIndex:
     keyless: set[str] = field(default_factory=set)
     next_sequence: int = 0
 
-    def add(self, record: AgentRecord, values: RequestValues | None = None) -> None:
+    def add(
+        self,
+        record: AgentRecord,
+        values: RequestValues | None = None,
+        *,
+        link: RecordLink | None = None,
+        named_parent: str | None = None,
+    ) -> None:
         """Link an inference record into its trajectory; a record added before, or that is not an inference, is
-        ignored. ``values`` goes to ``call_key``: it changes the work, not the links."""
+        ignored. ``values`` goes to ``call_key``: it changes the work, not the links. ``named_parent`` is the ID, in
+        this index, of the call that the record says it follows (``declared_parent``): the parent when its messages
+        are a prefix of the record's (``best_parent``).
+
+        With ``link``, the link that the record's store made when it wrote the record (``DataStore.record_links``),
+        the call takes that parent, when the index holds it, and that entry count, and the index hashes nothing. Such
+        a call is no candidate parent of a call added without a link: the calls of one index come all with links or
+        all without."""
         record_id = record.agent_record_id
         if record.request_type is not RequestType.INFERENCE or record_id in self.calls or record_id in self.keyless:
+            return
+        if link is not None:
+            parent = link.parent if link.parent in self.calls else None
+            self.link_child(parent, record_id, link.entry_count)
+            self.calls[record_id] = IndexedCall(self.next_sequence, parent, link.entry_count, "", 0, None)
+            self.next_sequence += 1
             return
         key = call_key(record.payload, values)
         if key is None:
             self.keyless.add(record_id)
             return
         candidates = [
-            (candidate_id, ParentCandidate(call.sequence, call.entry_count, call.reply_count, call.reply_sha256))
+            (
+                candidate_id,
+                ParentCandidate(call.sequence, call.entry_count, call.reply_count, call.reply_sha256, candidate_id),
+            )
             for prefix in key.prefix_sha256
             for candidate_id in self.by_list.get(prefix, ())
             for call in (self.calls[candidate_id],)
         ]
-        chosen = best_parent(key, (candidate for _, candidate in candidates))
+        chosen = best_parent(key, (candidate for _, candidate in candidates), named_parent)
         parent = next((candidate_id for candidate_id, candidate in candidates if candidate is chosen), None)
-        if parent is not None:
-            if self.calls[parent].entry_count < key.entry_count:
-                self.calls[parent].continued = True
-            else:
-                self.calls[parent].retried = True
+        self.link_child(parent, record_id, key.entry_count)
         self.calls[record_id] = IndexedCall(
             self.next_sequence, parent, key.entry_count, key.list_sha256, key.reply_count, key.reply_sha256
         )
         self.next_sequence += 1
         self.by_list.setdefault(key.list_sha256, []).append(record_id)
+
+    def link_child(self, parent: str | None, record_id: str, entry_count: int) -> None:
+        """Mark ``parent`` continued by the call ``record_id`` of ``entry_count`` entries, or retried when the call has
+        no more entries than it, and keep the first such child as its ``next_call``. No parent changes nothing."""
+        if parent is None:
+            return
+        call = self.calls[parent]
+        if call.entry_count < entry_count:
+            call.continued = True
+        else:
+            call.retried = True
+        if call.next_call is None:
+            call.next_call = record_id
 
     def path(self, record_id: str) -> tuple[str, ...]:
         """The IDs of the calls from the root to ``record_id``, retried calls included; ``(record_id,)`` for a record
@@ -339,6 +415,12 @@ class TrajectoryIndex:
         """Whether a later call with more entries continues the call ``record_id``."""
         call = self.calls.get(record_id)
         return call is not None and call.continued
+
+    def next_call(self, record_id: str) -> str | None:
+        """The first later call that continued or retried the call ``record_id``; None when no call did yet, or for a
+        record without a message list."""
+        call = self.calls.get(record_id)
+        return None if call is None else call.next_call
 
     def is_end(self, record_id: str) -> bool:
         """Whether the added record ``record_id`` ends a trajectory now: no later call continued or retried it. A
@@ -366,7 +448,10 @@ class TrajectoryIndex:
         for record_id in record_ids:
             self.keyless.discard(record_id)
             if record_id in self.calls and record_id not in parents:
-                self.by_list[self.calls.pop(record_id).list_sha256].remove(record_id)
+                list_sha256 = self.calls.pop(record_id).list_sha256
+                # A call added with its link has no list hash (``add``).
+                if list_sha256:
+                    self.by_list[list_sha256].remove(record_id)
 
 
 def conversations(records: Sequence[AgentRecord]) -> list[list[AgentRecord]]:
@@ -382,6 +467,7 @@ def conversations(records: Sequence[AgentRecord]) -> list[list[AgentRecord]]:
 __all__ = [
     "CallKey",
     "ParentCandidate",
+    "RecordLink",
     "RequestValue",
     "RequestValues",
     "TrajectoryIndex",
@@ -389,6 +475,7 @@ __all__ = [
     "best_parent",
     "call_key",
     "conversations",
+    "declared_parent",
     "reply_sha256",
     "sha256_text",
     "trajectory_calls",

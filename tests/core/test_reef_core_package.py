@@ -9,10 +9,10 @@ from pathlib import Path
 import pytest
 
 import reef
+from reef.control.recipe.errors import RecipeConfigError
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import ConfigError, DeployConfigError, ReefError, RuntimeConfigError
 from reef.core.plugins import PluginConfigError
-from reef.recipe.errors import RecipeConfigError
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import RecordConflictError, RecordStore
 

@@ -5,10 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from reef.core.job_data import JobData, Sample, TrajectorySample
-from reef.core.records_types import AgentRecord
-from reef.core.values import JsonValue
-from reef.recipe.interface import (
+from reef.control.recipe.interface import (
     Activate,
     ControlQueries,
     JobSlotFree,
@@ -24,6 +21,9 @@ from reef.recipe.interface import (
     SkipRecords,
     StartJob,
 )
+from reef.core.job_data import JobData, Sample, TrajectorySample
+from reef.core.records_types import AgentRecord
+from reef.core.values import JsonValue
 from reef.samples.staleness import ServedArtifacts
 
 
@@ -115,6 +115,13 @@ class MemoryControl(ControlQueries):
     def sample_summaries(self, sample_ids: tuple[str, ...]) -> tuple[SampleSummary, ...]:
         named = set(sample_ids)
         return tuple(self.summary(sample_id) for sample_id in self.entries if sample_id in named)
+
+    def imported_tasks(self, split: str) -> tuple[SampleSummary, ...]:
+        return tuple(
+            self.summary(sample_id)
+            for sample_id, entry in self.entries.items()
+            if entry.origin == "imported" and split == "train"
+        )
 
     def untrained_samples(self, limit: int, after: str | None = None) -> tuple[SampleSummary, ...]:
         untrained = [sample_id for sample_id, entry in self.entries.items() if not entry.trained and not entry.stale]

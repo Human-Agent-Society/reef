@@ -90,6 +90,8 @@ class JobPayload(Message):
       reads as null.
     - ``train_from_artifact_id`` (string or null): the non-empty ID of the artifact that the start came from. Missing
       reads as null.
+    - ``model`` (string or null): the non-empty model that the scenario names, or null for the deployment's. Missing
+      reads as null.
 
     Purpose: control makes it of a ``TrainingJob`` in ``JobQueueComponent.submit`` (``JobPayload.of``); the training
     service's workers make the ``TrainingJob`` of it again (``training_job``), and the job listing (``job_json``) reads
@@ -104,6 +106,7 @@ class JobPayload(Message):
     component: str | None = None
     previous_job_id: str | None = None
     train_from_artifact_id: str | None = None
+    model: str | None = None
 
     def __post_init__(self) -> None:
         for name, value in (("backend", self.backend), ("start", self.start)):
@@ -124,6 +127,7 @@ class JobPayload(Message):
             ("component", self.component),
             ("previous_job_id", self.previous_job_id),
             ("train_from_artifact_id", self.train_from_artifact_id),
+            ("model", self.model),
         ):
             if text is not None and (not isinstance(text, str) or not text):
                 raise MessageError(f"{name} must be a non-empty string or null")
@@ -140,6 +144,7 @@ class JobPayload(Message):
             job.component,
             job.previous_job_id,
             job.train_from_artifact_id,
+            job.model,
         )
 
     @property
@@ -166,6 +171,7 @@ class JobPayload(Message):
             component=self.component,
             previous_job_id=self.previous_job_id,
             train_from_artifact_id=self.train_from_artifact_id,
+            model=self.model,
         )
 
     def to_json(self) -> dict[str, JsonValue]:
@@ -178,6 +184,7 @@ class JobPayload(Message):
             "component": self.component,
             "previous_job_id": self.previous_job_id,
             "train_from_artifact_id": self.train_from_artifact_id,
+            "model": self.model,
         }
 
     @classmethod
@@ -192,6 +199,7 @@ class JobPayload(Message):
             read_optional_text(value, "component"),
             read_optional_text(value, "previous_job_id"),
             read_optional_text(value, "train_from_artifact_id"),
+            read_optional_text(value, "model"),
         )
 
 

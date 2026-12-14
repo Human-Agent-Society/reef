@@ -9,42 +9,30 @@ from __future__ import annotations
 import copy
 import dataclasses
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from typing import Any
-from urllib.parse import urlsplit
 
+from reef.config.layout import (
+    component_config_arguments,
+    name_recipe_classes,
+    normalize_component_config,
+    normalize_component_layout,
+    reject_null_settings,
+    translate_layout,
+)
 from reef.config.loading import interpolate_config, interpolate_config_values
-from reef.config.settings import ServiceSettings, service_config_arguments
+from reef.config.settings import (
+    RecipeSettings,
+    ServiceSettings,
+    recipe_config_arguments,
+    recipe_owned_config,
+    service_config_arguments,
+)
+from reef.control.recipe.config import recipe_on_trainer
 from reef.core.config import ConfigArgument, parse_config_values
+from reef.core.http.origins import console_origins
 from reef.routing.managed.settings import routing_deployment_settings
-
-
-def console_origins(values: Iterable[str]) -> tuple[str, ...]:
-    """Validate exact HTTP(S) origins; wildcards and URL paths are not origins."""
-    if isinstance(values, str):
-        raise ValueError("reef.console_origins must be a list of origins")
-    origins: list[str] = []
-    for value in values:
-        if not isinstance(value, str):
-            raise ValueError("reef.console_origins must contain only origins")
-        parsed = urlsplit(value)
-        if (
-            parsed.scheme not in ("http", "https")
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.path
-            or parsed.query
-            or parsed.fragment
-            or "*" in value
-            or any(character.isspace() for character in value)
-            or value != f"{parsed.scheme}://{parsed.netloc}"
-        ):
-            raise ValueError("reef.console_origins must contain exact HTTP(S) origins without paths or wildcards")
-        # Force validation of an explicitly supplied port.
-        _ = parsed.port
-        origins.append(value)
-    return tuple(dict.fromkeys(origins))
+from reef.storage.scenario.store import RECIPE_FILE_SECTIONS
 
 
 def _reef_section(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -124,8 +112,6 @@ def normalize_service_config(config: Mapping[str, Any]) -> dict[str, Any]:
 def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
     """Read the Reef server settings from a resolved deployment's ``reef`` section."""
     values = parse_service_arguments(config)
-    if not isinstance(values["recipe"], str) or not values["recipe"]:
-        raise ValueError("config must declare a non-empty reef.recipe")
     # ``reef.token`` (one) and ``reef.tokens`` (a list) are equivalent credentials;
     # several let a caller rotate without downtime. An empty entry, such as an
     # unset ``${REEF_TOKEN}``, is not a credential.
@@ -133,9 +119,52 @@ def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
     values["tokens"] = tuple(dict.fromkeys(token for token in tokens if token))
     values["console_origins"] = console_origins(values["console_origins"])
     values["routing_deployment"] = routing_deployment_settings(values["routing_deployment"])
-    # Preserve shared execution settings for directly selected recipes.
-    preset = dict(config) if ":" in values["recipe"] else None
     execution = {key: config[key] for key in ("execution", "executors") if key in config}
+    reef_section = _reef_section(config)
     return ServiceSettings(
-        **values, recipe_settings=_reef_section(config), preset_config=preset, execution_config=execution
+        **values,
+        model_path=reef_section.get("model_path") or None,
+        inference_runtime=reef_section.get("runtime") or None,
+        execution_config=execution,
     )
+
+
+def recipe_settings_from_mapping(config: Mapping[str, Any]) -> RecipeSettings:
+    """Read the settings of a recipe from its resolved sections (``translate_layout`` with ``recipe``).
+
+    The declared settings (``recipe_config_arguments``) parse with the shared component parser. The keys of the
+    ``reef`` section that neither the server nor these settings consume are the recipe's own config
+    (``RecipeSettings.recipe_config``, ``recipe_owned_config``). Raise ``ValueError`` for a setting that does not parse, and for an empty
+    ``recipe.implementation``.
+    """
+    arguments = recipe_config_arguments()
+    supplied = {}
+    for argument in arguments:
+        value = _argument_value(config, argument)
+        if value is not None:
+            supplied[argument.name] = value
+    values = parse_config_values(
+        tuple(dataclasses.replace(argument, required=False) for argument in arguments), supplied, environ=os.environ
+    )
+    return RecipeSettings(**values, recipe_config=recipe_owned_config(_reef_section(config)))
+
+
+def mounted_recipe_settings(recipe: Mapping[str, Any]) -> RecipeSettings:
+    """The settings of ``recipe``, the recipe object that a scenario mounts (``ScenarioSettings.recipe``).
+
+    ``recipe`` holds the keys of a ``recipe`` section and the other recipe file sections under their names.
+    The loader translates this layout (``translate_layout`` with ``recipe``), checks the recipe's values and names
+    its stage classes, report type and activation rule (``name_recipe_classes``). It expands no references or
+    environment variables.
+    ``reef.deploy.server.startup.recipe_of`` builds the recipe of the result with the deployment's settings, such as
+    the model path. Raise ``ValueError`` for a section that the translation or the checks refuse, and for a null
+    value of a setting that takes none.
+    """
+    section = {key: value for key, value in recipe.items() if key not in RECIPE_FILE_SECTIONS}
+    public = {key: recipe[key] for key in RECIPE_FILE_SECTIONS if key in recipe}
+    config = translate_layout(recipe_on_trainer({"recipe": section, **public}), recipe=True)
+    arguments = component_config_arguments(config)
+    config = normalize_component_layout(config, arguments)
+    reject_null_settings(config, arguments)
+    config = name_recipe_classes(normalize_component_config(normalize_service_config(config), arguments))
+    return recipe_settings_from_mapping(config)

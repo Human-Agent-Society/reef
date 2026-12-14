@@ -1,15 +1,24 @@
 """Evaluation and batching safeguards for the OPD math campaign."""
 
 import json
+import os
+import subprocess
+import sys
 from argparse import Namespace
 from pathlib import Path
 
 import pytest
+from tests.support.config_helpers import offline_pipeline
 
 from recipes.opd.examples.math.prepare import OPENTHOUGHTS3_DUPLICATE_IDS, select_prompts
 from recipes.opd.examples.math.run import Campaign, boxed_answer
+from reef.core.reports import TeacherContextReport
+from reef.deploy.scenario_cli import read_recipe_file
+from reef.samples.distill import StudentSequenceSamples
+from reef.train.jobs import DistillJobData
 
 EXAMPLE_CONFIG = Path(__file__).resolve().parents[3] / "recipes" / "opd" / "examples" / "math" / "serve.yaml"
+ROUTING_TUTORIAL = Path(__file__).resolve().parents[3] / "tutorials" / "semantic-router" / "opd"
 
 
 @pytest.mark.parametrize(
@@ -374,3 +383,71 @@ def test_baseline_eval_reuses_an_earlier_evaluation_and_samples_only_for_trainin
     with pytest.raises(ValueError, match="questions and seeds"):
         Campaign(campaign_args).run()
     assert fresh.inference_calls == 0
+
+
+@pytest.mark.unit
+def test_the_recipe_file_names_the_opd_algorithm_and_its_stages(monkeypatch) -> None:
+    for name, value in {"OPD_MODEL_PATH": "/models/student", "OPD_TEACHER_PATH": "/models/teacher"}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("OPD_RUN_DIR", "/tmp/reef-opd-recipe-test")
+    # The stack binds every address, so it needs a token to start.
+    monkeypatch.setenv("REEF_TOKEN", "test-token")
+    pipeline = offline_pipeline(EXAMPLE_CONFIG)
+
+    assert pipeline.recipe.report_type is TeacherContextReport
+    assert isinstance(pipeline.pipeline.samples, StudentSequenceSamples)
+    assert isinstance(pipeline.pipeline.jobs, DistillJobData)
+    # On-policy: a sample of an artifact that no longer serves does not train.
+    assert pipeline.recipe.max_artifact_lag == 0
+    # Every sample kind gets the job parameters: Slime's built-in opd algorithm with its options.
+    parameters = pipeline.pipeline.context.job_parameters
+    assert set(parameters) == {"trajectory", "task"}
+    assert parameters["trajectory"]["objective"] == "opd"
+    assert parameters["trajectory"]["algorithm_options"] == {
+        "teacher": "separate",
+        "teacher-update-rate": "0",
+        "divergence": "reverse",
+        "top-k": "1",
+        "importance-sampling-cap": "0",
+    }
+
+
+@pytest.mark.unit
+def test_the_routing_tutorial_serves_the_example_deployment_and_mounts_a_four_sample_recipe(
+    tmp_path, monkeypatch
+) -> None:
+    models = {}
+    for name in ("student", "teacher"):
+        models[name] = tmp_path / name
+        models[name].mkdir()
+        (models[name] / "config.json").write_text("{}")
+    run = tmp_path / "run"
+    paths = {
+        "OPD_MODEL_PATH": str(models["student"]),
+        "OPD_TEACHER_PATH": str(models["teacher"]),
+        "OPD_RUN_DIR": str(run),
+    }
+    environment = {**os.environ, **paths, "REEF_TOKEN": "test-token", "REEF_PYTHON": sys.executable}
+    subprocess.run(
+        ["bash", str(ROUTING_TUTORIAL / "serve-native.sh"), "--config-only"],
+        env=environment,
+        check=True,
+        capture_output=True,
+        timeout=60,
+    )
+    for name, value in {**paths, "REEF_TOKEN": "test-token"}.items():
+        monkeypatch.setenv(name, value)
+    # The deployment is the example's: Reef assembles its processes, so it holds no recipe and no hyperparameter.
+    pipeline = offline_pipeline(run / "serve.yaml", run / "recipe.yaml")
+
+    # The driver mounts the recipe file on the native scenario, which serves and trains the student.
+    assert read_recipe_file(run / "recipe.yaml").model == str(models["student"])
+    assert isinstance(pipeline.pipeline.samples, StudentSequenceSamples)
+    assert pipeline.pipeline.samples.settings.max_teacher_tokens == 2048
+    # One job is one optimizer step of the four student samples of an update.
+    assert pipeline.pipeline.jobs.job_samples == 4
+    parameters = pipeline.pipeline.context.job_parameters["trajectory"]
+    assert parameters["objective"] == "opd"
+    options = parameters["options"]
+    assert (options["rollout-batch-size"], options["global-batch-size"]) == (4, 4)
+    assert (options["rollout-max-response-len"], options["rollout-max-context-len"]) == (256, 2048)

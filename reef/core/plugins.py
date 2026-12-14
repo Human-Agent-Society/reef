@@ -48,11 +48,16 @@ class PluginReference:
 
 
 def plugin_reference(
-    value: object, base: type[Plugin], *, setting: str, builtins: Mapping[str, type[Plugin]] | None = None
+    value: object,
+    base: type[Plugin],
+    *,
+    setting: str,
+    builtins: Mapping[str, type[Plugin] | str] | None = None,
 ) -> PluginReference:
     """Read one plugin setting: import the class it names and check that it inherits ``base``.
 
-    With ``builtins``, the setting may also name one of their keys instead of a reference.
+    With ``builtins``, the setting may also name one of their keys instead of a reference; a built-in may be written
+    as a reference (``plugin_class_reference``).
     """
     if isinstance(value, str):
         reference: object = value
@@ -166,7 +171,7 @@ class Plugin:
 
     @classmethod
     def reference(
-        cls, value: object, *, setting: str, builtins: Mapping[str, type[Self]] | None = None
+        cls, value: object, *, setting: str, builtins: Mapping[str, type[Self] | str] | None = None
     ) -> PluginReference:
         """Read one setting that names a subclass of this plugin base, by reference or by a key of ``builtins``."""
         return plugin_reference(value, cls, setting=setting, builtins=builtins)

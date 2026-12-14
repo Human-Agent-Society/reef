@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import sqlite3
 from contextlib import closing
 
 import pytest
+import sqlalchemy
 
 from reef.core.errors import ScenarioDeletedError
 from reef.core.serving_config import ServingConfig
@@ -13,6 +15,7 @@ from reef.storage.scenario.commits import CommitHistoryError, CommitRecord
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.setup import postgres_url
 
 EVALUATION = {"harness": {"name": "terminus-2"}}
 
@@ -51,7 +54,17 @@ def test_settings_default_replace_and_stay_per_scenario(open_storage):
         artifact_evaluation=EVALUATION,
         activation={"module": "evaluated", "config": {"min_mean_score": 0.5}},
         serving_config=ServingConfig({"weights": {"temperature": 0.6, "min_replicas": 1}}),
-        record2sample_config={"records": {"window": 2, "steps": [{"keep_score": {"min": 1.0}}]}},
+        samples_config={"records": {"window": 2, "steps": [{"keep_score": {"min": 1.0}}]}},
+        recipe={
+            "implementation": "reef.control.recipe:WeightTrainingRecipe",
+            "config": {"job_parameters": {"marker": "mounted"}},
+            "jobs": {"job_samples": 2},
+            "activation": {"module": "never"},
+            "recipes": {
+                "agent": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 4}},
+            },
+            "run_policy": {"entrypoints": ["agent"], "kinds": ["evaluate"]},
+        },
     )
     storage.write_settings("math", settings)
     assert open_storage().read_settings("math") == settings
@@ -60,13 +73,148 @@ def test_settings_default_replace_and_stay_per_scenario(open_storage):
     assert open_storage().read_settings("math") == ScenarioSettings(training_mode="auto")
 
 
+def test_opening_a_sqlite_database_moves_the_older_samples_config_name(tmp_path):
+    # A Reef before RFC #1918 stored the setting as record2sample_config; a Reef of its expand step wrote both names.
+    config = {"records": {"window": 2}}
+    SQLiteScenarioStorage(tmp_path).write_settings("math", ScenarioSettings(samples_config=config))
+    (database,) = tmp_path.glob("*.sqlite3")
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("UPDATE scenario_setting SET name = 'record2sample_config' WHERE name = 'samples_config'")
+
+    assert SQLiteScenarioStorage(tmp_path).read_settings("math").samples_config == config
+    with closing(sqlite3.connect(database)) as connection:
+        assert [name for (name,) in connection.execute("SELECT name FROM scenario_setting")] == ["samples_config"]
+
+
+def test_opening_a_postgres_schema_of_version_23_moves_the_older_samples_config_name(postgres_config, tmp_path):
+    url, schema = postgres_config
+    config = {"records": {"window": 2}}
+    with closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as storage:
+        storage.write_settings("math", ScenarioSettings(samples_config=config))
+        storage.write_settings("code", ScenarioSettings(samples_config={"records": {"window": 3}}))
+    engine = sqlalchemy.create_engine(postgres_url(url))
+    with engine.begin() as connection:
+        # math: stored by a Reef before RFC #1918. code: stored under both names by a Reef of the expand step.
+        connection.execute(
+            sqlalchemy.text(
+                f"UPDATE {schema}.scenario_setting s SET name = 'record2sample_config' FROM {schema}.record_store r "
+                "WHERE s.storage_id = r.storage_id AND r.name = 'math' AND s.name = 'samples_config'"
+            )
+        )
+        connection.execute(
+            sqlalchemy.text(
+                f"INSERT INTO {schema}.scenario_setting (storage_id, name, value_json) "
+                f"SELECT storage_id, 'record2sample_config', value_json FROM {schema}.scenario_setting "
+                "WHERE name = 'samples_config'"
+            )
+        )
+        connection.execute(sqlalchemy.text(f"UPDATE {schema}.schema_version SET version = 23"))
+
+    with closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as storage:
+        assert storage.read_settings("math").samples_config == config
+        assert storage.read_settings("code").samples_config == {"records": {"window": 3}}
+    with engine.begin() as connection:
+        names = connection.execute(sqlalchemy.text(f"SELECT DISTINCT name FROM {schema}.scenario_setting")).scalars()
+        assert set(names) == {"samples_config"}
+        assert connection.execute(sqlalchemy.text(f"SELECT version FROM {schema}.schema_version")).scalar() == 24
+    engine.dispose()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+def test_opening_a_store_moves_the_older_recipes(backend, request, tmp_path):
+    # A Reef before the recipe package moved into reef.control stored its class references under reef.recipe, and a
+    # Reef before the removal of the built-in recipes stored their classes.
+    if backend == "postgres":
+        url, schema = request.getfixturevalue("postgres_config")
+
+        def open_storage():
+            return PostgresScenarioStorage(url, tmp_path, schema=schema)
+
+    else:
+
+        def open_storage():
+            return SQLiteScenarioStorage(tmp_path)
+
+    older_composite = {
+        "implementation": "reef.recipe.composite:CompositeRecipe",
+        "config": {
+            "components": {
+                "weights": {
+                    "implementation": "reef.recipe.sft:SFTRecipe",
+                    "config": {
+                        "job_parameters": {"save_interval": 50},
+                        "pipeline": {
+                            "samples": {"module": "my_cell:SetSFTSamples"},
+                            "jobs": {"config": {"job_samples": 8}},
+                        },
+                    },
+                },
+                "harness": {"implementation": "recipes.gepa.recipe:GEPARecipe"},
+            },
+            "note": "made from reef.recipe.sft",
+        },
+    }
+    composite = {
+        "implementation": "reef.control.recipe.composite:CompositeRecipe",
+        "config": {
+            "components": {
+                "weights": {
+                    "implementation": "reef.control.recipe:WeightTrainingRecipe",
+                    "report": "reef.core.reports:TeacherContextReport",
+                    "config": {
+                        "job_parameters": {"save_interval": 50, "objective": "sft"},
+                        "job_parameter_kinds": ["trajectory"],
+                        # The mount's own samples class stays; the jobs class is the class's.
+                        "pipeline": {
+                            "samples": {"module": "my_cell:SetSFTSamples"},
+                            "jobs": {"module": "reef.train.jobs.sft:SFTJobData", "config": {"job_samples": 8}},
+                        },
+                    },
+                },
+                "harness": {"implementation": "recipes.gepa.recipe:GEPARecipe"},
+            },
+            "note": "made from reef.recipe.sft",
+        },
+    }
+    older_dataset = {
+        "implementation": "reef.control.recipe.dataset:DatasetRecipe",
+        "config": {"training-mode": "manual"},
+        "algorithm": {"eps-clip": "0.2", "max-artifact-lag": 2},
+    }
+    dataset = {
+        "implementation": "reef.control.recipe:WeightTrainingRecipe",
+        "config": {
+            "training-mode": "manual",
+            # The class gave its algorithm's options to each job; the staleness bound stays for control.
+            "job_parameters": {"objective": "slime_dataset", "algorithm_options": {"eps-clip": "0.2"}},
+        },
+        "algorithm": {"max-artifact-lag": 2},
+        "pipeline": {
+            "samples": {"module": "reef.samples:NoSamples"},
+            "jobs": {"module": "reef.train.jobs.dataset:DatasetJobData"},
+        },
+    }
+
+    with closing(open_storage()) as storage:
+        storage.write_settings("math", ScenarioSettings(training_mode="manual", recipe=older_composite))
+        storage.write_settings("data", ScenarioSettings(recipe=older_dataset))
+        storage.write_settings("code", ScenarioSettings(recipe=dataset))
+
+    for _ in range(2):
+        # A store that opens again finds nothing more to move.
+        with closing(open_storage()) as storage:
+            assert storage.read_settings("math") == ScenarioSettings(training_mode="manual", recipe=composite)
+            assert storage.read_settings("data").recipe == dataset
+            assert storage.read_settings("code").recipe == dataset
+
+
 @pytest.mark.parametrize(
     "config",
     [[], {"": {}}, {"records": "window=2"}, {"records": {"limit": float("nan")}}],
 )
-def test_settings_refuse_a_record2sample_config_that_is_not_json_objects_by_component(config):
-    with pytest.raises(ValueError, match="record2sample_config"):
-        ScenarioSettings(record2sample_config=config)
+def test_settings_refuse_a_samples_config_that_is_not_json_objects_by_component(config):
+    with pytest.raises(ValueError, match="samples_config"):
+        ScenarioSettings(samples_config=config)
 
 
 def test_postgres_session_of_an_archived_scenario_refuses_commit_reads(postgres_config, tmp_path):
@@ -99,6 +247,23 @@ def test_reading_settings_of_an_unknown_scenario_creates_nothing(tmp_path):
     assert storage.read_settings("math") == ScenarioSettings()
     # Only the storage's own data store is there.
     assert [path.name for path in tmp_path.iterdir()] == ["data"]
+
+
+@pytest.mark.parametrize(
+    ("recipe", "message"),
+    [
+        ([], "an object or null"),
+        ({"config": {}}, "implementation must be a non-empty string"),
+        ({"implementation": " "}, "implementation must be a non-empty string"),
+        ({"implementation": "recipe", "runtime": {}}, "takes the keys"),
+        ({"implementation": "recipe", "report": {}}, "report must be a string"),
+        ({"implementation": "recipe", "jobs": [1]}, "jobs must be an object"),
+        ({"implementation": "recipe", "config": {"limit": float("nan")}}, "encode as JSON"),
+    ],
+)
+def test_settings_refuse_a_recipe_of_another_shape(recipe, message):
+    with pytest.raises(ValueError, match=message):
+        ScenarioSettings(recipe=recipe)
 
 
 @pytest.mark.parametrize("value", [["not", "an", "object"], 3])

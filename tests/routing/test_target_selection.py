@@ -8,8 +8,8 @@ from pathlib import Path
 
 from tests.routing.routing_fakes import routing_adapter
 
-from reef.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
 from reef.core.records_types import AgentRecord
+from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
 from reef.inference.interfaces import ProviderConnections
 from reef.routing.manifest import DEFAULT_RULE, RoutingAdapter, RoutingDecision, RoutingScenario
 from reef.routing.selection import READINESS_TEXT, TargetSelector
@@ -45,7 +45,7 @@ class DefaultTargetSelector(TargetSelector):
 class NoRecords(RoutedRecords):
     """Records that selection never reads."""
 
-    def open_scenario(self, name: str) -> RoutedScenario:
+    def open_scenario(self, name: str, model: str) -> RoutedScenario:
         raise NotImplementedError
 
     def accept_record(self, item: AgentRecord) -> AgentRecord:

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import aiohttp
 import pytest
-from tests.support.agentenv import CAPACITY_REFUSAL, LEGACY_CAPACITY_REFUSAL, ColdAnswer, FakeAgentEnvApi, serving
+from tests.support.agentenv import CAPACITY_REFUSAL, ColdAnswer, FakeAgentEnvApi, serving
 from tests.support.e2b_trials import TASK_IMAGE, harbor_e2b_environments, prepared_image
 
 from reef.execution.sandbox.agentenv.images import NETWORK_FIELDS, ColdSandboxError, SandboxCreateError
@@ -347,7 +347,6 @@ def test_a_prepared_image_starts_cold_when_its_template_cannot_start_it(
     [
         # No worker has room: the rollout waits for capacity, and the image does not start cold elsewhere.
         ("busy", SandboxCapacityError, 1),
-        ("legacy-busy", SandboxCapacityError, 1),
         # A 503 without AgentENV's refusal, an answer that did not come, or a gateway's page can still start the
         # template's sandbox, so no second sandbox starts, and the rollout does not wait for capacity.
         ("proxy-busy", SandboxCreateError, 1),
@@ -373,7 +372,6 @@ def test_a_template_start_that_fails_otherwise_never_starts_the_image_cold(
     no_sdk_create(monkeypatch)
     answers: dict[str, ColdAnswer] = {
         "busy": CAPACITY_REFUSAL,
-        "legacy-busy": LEGACY_CAPACITY_REFUSAL,
         "proxy-busy": (503, "<html>503 Service Temporarily Unavailable</html>"),
         "timeout": "slow",
         "gateway": (504, "<html>504 Gateway Time-out</html>"),
@@ -401,7 +399,6 @@ def test_a_template_start_that_fails_otherwise_never_starts_the_image_cold(
         # The agent's environment does not ask again: its rollout goes back to the queue (EvaluationRolloutWorker).
         ("t__env", CAPACITY_REFUSAL, SandboxCapacityError, 1),
         ("t__verifier__tests", CAPACITY_REFUSAL, SandboxCapacityError, 1),
-        ("t__verifier__tests", LEGACY_CAPACITY_REFUSAL, SandboxCapacityError, 1),
         ("t__verifier__tests", (429, {"message": "too many requests"}), SandboxCapacityError, 1),
         # It never asks again after an answer that can leave a sandbox.
         ("t__verifier__tests", (503, "<html>503 Service Temporarily Unavailable</html>"), SandboxCreateError, 1),
@@ -414,7 +411,6 @@ def test_a_template_start_that_fails_otherwise_never_starts_the_image_cold(
     ids=[
         "agent-busy",
         "busy",
-        "legacy-busy",
         "rate",
         "proxy-busy",
         "bad-gateway",

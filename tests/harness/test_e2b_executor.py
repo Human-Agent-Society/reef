@@ -25,8 +25,10 @@ def test_factory_reads_only_explicit_environment_and_binds_the_remote_binary(mon
     monkeypatch.setattr(E2BExecutor, "preflight", lambda self: checked.append(self))
     executor = build_executor(
         {
-            "executor": "e2b",
-            "sandbox": {"e2b_api_key_env": "TEST_SANDBOX_KEY", "env_from": ["MODEL_SETTING"], "forward_ports": [9000]},
+            "provider": "e2b",
+            "e2b_api_key_env": "TEST_SANDBOX_KEY",
+            "env_from": ["MODEL_SETTING"],
+            "forward_ports": [9000],
         },
         environ={"TEST_SANDBOX_KEY": "test-key", "MODEL_SETTING": "enabled", "PRIVATE_HOST_VALUE": "hidden"},
     )

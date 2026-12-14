@@ -25,7 +25,7 @@ from .scorer import JudgeScorer, _codeblock_body
 from .search import TTTDChatRequestBuilder
 
 SERVICE_URL = "http://127.0.0.1:8900"  # the Reef run.sh started
-RECIPE = "tttd"  # matches serve.yaml
+RECIPE = "tttd"  # the recipe of recipe.yaml
 TOKEN = "reef-local"  # matches serve.yaml
 JUDGE_URL = "http://127.0.0.1:8082"  # the task's judge, published by its compose file
 SOLUTION_PATH = "/workspace/solution.py"
@@ -35,13 +35,18 @@ TASK = os.environ.get("TTTD_TASK", "erdos_min_overlap")
 SCENARIO = "tttd-" + TASK.replace("_", "-")
 SEARCH_STATE_PATH = Path(__file__).resolve().parents[1] / "work" / TASK / "tttd-search-state.json"
 
-# The step grid, read from the stack config rather than repeated here: Reef
+# The step grid, read from the recipe file rather than repeated here: Reef
 # trains only after exactly groups_per_step x rollouts_per_group reports
 # arrive, so a harness that disagreed would fail on the training timeout.
-# TTTD_STACK selects another stack file beside serve.yaml (serve-tinker.yaml runs on Tinker).
-_STACK = yaml.safe_load((Path(__file__).resolve().parents[1] / os.environ.get("TTTD_STACK", "serve.yaml")).read_text())
-GROUPS_PER_STEP = _STACK["recipe"]["samples"]["groups-per-step"]
-ROLLOUTS_PER_GROUP = _STACK["recipe"]["samples"]["rollouts-per-group"]
+# TTTD_STACK selects another stack file beside serve.yaml (serve-tinker.yaml runs on Tinker); its recipe file is
+# the one beside it (recipe-tinker.yaml).
+_STACK_NAME = os.environ.get("TTTD_STACK", "serve.yaml")
+_STACK = yaml.safe_load((Path(__file__).resolve().parents[1] / _STACK_NAME).read_text())
+_RECIPE = yaml.safe_load(
+    (Path(__file__).resolve().parents[1] / f"recipe{_STACK_NAME.removeprefix('serve')}").read_text()
+)
+GROUPS_PER_STEP = _RECIPE["recipe"]["samples"]["groups-per-step"]
+ROLLOUTS_PER_GROUP = _RECIPE["recipe"]["samples"]["rollouts-per-group"]
 STEPS = _STACK["training"]["config"]["steps"]
 MAX_NEW_TOKENS = _STACK["training"]["config"]["max_new_tokens"]
 # A reduced smoke turns thinking off so a short completion emits a program.

@@ -52,7 +52,7 @@ def test_another_scenario_of_the_owner_trains_on_an_item_that_names_it_and_store
         dispatcher.set_scenario_owner("t", "s")
         dispatcher.accept_record(report("r1"))
         record_item_ids(dispatcher, 1)
-        # The test reads the records itself from here on: the samples worker must not read them first.
+        # The test reads the records itself from here on: the samples service must not read them first.
         dispatcher.workers.stop()
         dispatcher.data_store.update("s", ["s/r1"], {"scenarios": {"t": "train"}})
         dispatcher.sync_items("s", ["t"])
@@ -76,7 +76,7 @@ def test_another_scenario_of_the_owner_trains_on_an_item_that_names_it_and_store
         dispatcher.data_store.update("s", ["s/r1"], {"scenarios": {"t": "train"}})
 
         # The services run again: control's cleanup holds the control lease to withdraw the scenario, and waits
-        # for the samples worker and the training service to answer the delete.
+        # for the samples service and the training service to answer the delete.
         assert dispatcher.publisher is not None and dispatcher.publisher.run_once()
         dispatcher.workers.add(
             SamplesWorker(

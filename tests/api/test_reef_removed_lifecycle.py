@@ -5,7 +5,7 @@ import importlib.util
 import pytest
 
 import reef
-from reef.train import sample2job
+from reef.train import jobs
 
 
 @pytest.mark.unit
@@ -72,13 +72,13 @@ def test_recipe_symbols_are_removed_in_favor_of_processors_and_trainer() -> None
         # Alternate module spellings stay absent: the entity is AgentRecord and
         # its store is RecordStore, both exported from their canonical modules.
         "reef.core.agent_record",
-        "reef.api.routes.agent_record",
+        "reef.control.api.routes.agent_record",
         # The package holds the code of one run, not tasks: it is reef.harness.runs.
         "reef.harness.tasks",
-        # The built-in recipes keep no stage modules of their own.
-        "reef.recipe.dataset.processor",
-        "reef.recipe.generated_tasks.processor",
-        "reef.recipe.sft.processor",
+        # The built-in recipe classes are recipe files over WeightTrainingRecipe.
+        "reef.control.recipe.dataset",
+        "reef.control.recipe.generated_tasks",
+        "reef.control.recipe.sft",
     ],
 )
 def test_old_naming_modules_are_removed(module: str) -> None:
@@ -136,7 +136,7 @@ def test_readme_names_are_exported() -> None:
 def test_dead_accessors_and_symbols_are_removed() -> None:
     import reef.core
     import reef.core.errors
-    from reef.api.request_handling import RequestHandling
+    from reef.control.api.request_handling import RequestHandling
     from reef.control.dispatcher import Dispatcher
     from reef.control.scenario.scenario import Scenario
 
@@ -154,27 +154,27 @@ def test_dead_accessors_and_symbols_are_removed() -> None:
 @pytest.mark.unit
 def test_naming_unification_renames_are_complete() -> None:
     """One concept, one name: the renamed-away spellings must stay gone."""
+    from reef.control.recipe.base import WeightTrainingRecipe
     from reef.control.scenario.scenario import Scenario
     from reef.control.trainers.trainer import Trainer
-    from reef.recipe.base import WeightTrainingRecipe
 
     # A job names its algorithm in its parameter ``objective``. A recipe names its algorithm class in ``algorithm``,
     # none by default; the older recipe attribute ``objective`` is gone.
     assert not hasattr(WeightTrainingRecipe, "objective") and WeightTrainingRecipe.algorithm is None
-    assert WeightTrainingRecipe.default_parameters() == {}
+    assert WeightTrainingRecipe.default_parameters(None) == {}
     assert not hasattr(Trainer, "algorithm")
     assert not hasattr(Trainer, "objective")
     assert not hasattr(Scenario, "algorithm")
     assert not hasattr(Scenario, "objective")
     # Route registration follows the records vocabulary.
-    import reef.api.routes as routes
+    import reef.control.api.routes as routes
 
     assert not hasattr(routes, "register_agent_record_routes")
     assert hasattr(routes, "register_record_routes")
     # "Service" names a service of a deployment; the request handling of an app is not one.
-    import reef.api.app as api_app
+    import reef.control.api.app as api_app
 
-    assert importlib.util.find_spec("reef.api.request_service") is None
+    assert importlib.util.find_spec("reef.control.api.request_service") is None
     assert not hasattr(api_app, "RequestService")
     assert hasattr(api_app, "RequestHandling")
 
@@ -188,10 +188,10 @@ def test_the_surface_package_is_removed() -> None:
 @pytest.mark.unit
 def test_recipe_config_field_declarations_replaced_the_config_spelling_quartet() -> None:
     """One config field, one spelling: the field declaration
-    (reef.recipe.config_fields.config_field)
+    (reef.control.recipe.config_fields.config_field)
     is the YAML key, env name, and parser; the parallel spellings stay gone."""
-    import reef.recipe.config as recipe_config
-    from reef.recipe.base import WeightTrainingRecipe
+    import reef.control.recipe.config as recipe_config
+    from reef.control.recipe.base import WeightTrainingRecipe
 
     # The per-recipe key list and the per-recipe field hook are replaced by
     # config_field() metadata.
@@ -211,12 +211,11 @@ def test_online_grpo_objective_and_recipe_are_removed() -> None:
     ``online_rft`` kind that replaced this arm is gone too — a filtered-SFT
     data recipe, with nothing in it addressing drift on a continually updated
     policy."""
-    from reef.recipe.registry import recipe_class_for
-    from reef.train.objectives import NO_RECIPE_OBJECTIVES
+    from reef.control.recipe.registry import recipe_class_for
     from reef.train.slime_backend.objectives import resolve_objective
 
     with pytest.raises(ValueError, match="unknown Slime objective"):
-        resolve_objective("online_grpo", NO_RECIPE_OBJECTIVES)
+        resolve_objective("online_grpo")
     assert recipe_class_for("online_grpo") is None
     assert recipe_class_for("online_rft") is None
 
@@ -225,7 +224,7 @@ def test_online_grpo_objective_and_recipe_are_removed() -> None:
 def test_noop_naming_is_removed_in_favor_of_recipe() -> None:
     assert not hasattr(reef, "NoopRecipe")
     assert not hasattr(reef.Dispatcher, "noop")
-    assert not hasattr(sample2job, "NoopProcessor")
+    assert not hasattr(jobs, "NoopProcessor")
     assert importlib.util.find_spec("reef.noop") is None
 
 
@@ -243,7 +242,7 @@ def test_pairing_interlock_surface_is_replaced_by_the_engine_spec() -> None:
     from reef.samples import assembly
 
     for name in ("DataProcessor", "ReportedFeedbackProcessor", "ComputedFeedbackProcessor"):
-        assert not hasattr(sample2job, name)
+        assert not hasattr(jobs, name)
         assert not hasattr(reef, name)
     assert importlib.util.find_spec("reef.train.processors") is None
     assert not hasattr(assembly, "PairedCandidate")

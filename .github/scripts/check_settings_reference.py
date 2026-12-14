@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Keep ``docs/reference/configuration-settings.rst`` equal to the settings that the code declares.
 
-The page lists every setting of a deployment config: its key, type, default and the ``help`` text of its
-declaration. This script writes the page from the declarations, so the page cannot differ from the code.
+The page lists every setting of the deployment file and of the recipe file, in two parts: its key, type, default
+and the ``help`` text of its declaration. This script writes the page from the declarations, so the page cannot
+differ from the code.
 
 Run ``python .github/scripts/check_settings_reference.py --write`` after you add or change a setting.
 Without ``--write``, the script fails when the page is stale, or when a settings class under ``reef`` is
@@ -28,27 +29,34 @@ import reef
 from reef.artifact.git_lfs import GitLFSSettings
 from reef.artifact.sources import S3ReaderSettings
 from reef.config.layout import deployment_config_arguments, public_name, translate_layout
-from reef.config.settings import service_config_arguments
+from reef.config.settings import recipe_config_arguments, service_config_arguments
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.deploy.generator import GeneratorSettings
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.executor.config import ExecutorSettings, WorkerResources
 from reef.inference.http import InferenceProxySettings
+from reef.inference.local_engine import LocalEngineSettings
 from reef.inference.remote.config import RemoteInferenceSettings
 from reef.inference.tinker import TinkerInferenceSettings
 from reef.observability.tracing import TracingSettings
 from reef.observability.wandb import WandbSettings
-from reef.recipe.base import WeightTrainingRecipe
 from reef.routing.managed.settings import RoutingDeploymentSettings
-from reef.samples.distill import DistillSamplesSettings
+from reef.samples.distill import DemonstrationSettings, DistillSamplesSettings
 from reef.samples.generated_tasks.samples import GeneratedTaskSettings
+from reef.samples.grid import GridSettings
 from reef.samples.sft import SFTSettings
 from reef.samples.trajectories import TrajectorySettings
 from reef.storage.sql.data.store import PostgresDataStoreSettings
 from reef.storage.sql.scenario.postgres import PostgresStorageSettings
 from reef.train.harness_backend.agent.method import AgentMethodSettings
-from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.sample2job.base import JobsSettings
-from reef.train.sample2job.traces import TraceJobDataSettings
+from reef.train.harness_backend.methods.ace import ACESettings
+from reef.train.harness_backend.methods.gepa import GEPASettings
+from reef.train.harness_backend.methods.meta_harness import MetaHarnessSettings
+from reef.train.harness_backend.methods.reasoning_bank import ReasoningBankSettings
+from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
+from reef.train.jobs.base import JobsSettings
+from reef.train.jobs.grid import SiblingDemonstrationSettings
+from reef.train.jobs.traces import TraceJobDataSettings
 from reef.train.spindle_backend.settings import SpindleFullSettings
 from reef.train.tinker_backend.settings import TinkerServiceSettings, TinkerSettings
 
@@ -90,7 +98,7 @@ class Table:
 
 @dataclass(frozen=True)
 class Section:
-    """One section of the page: the top-level keys whose first segment is in ``names``, then ``tables``."""
+    """One section of a part of the page: the top-level keys whose first segment is in ``names``, then ``tables``."""
 
     title: str
     names: tuple[str, ...]
@@ -98,15 +106,24 @@ class Section:
     tables: tuple[Table, ...] = ()
 
 
+@dataclass(frozen=True)
+class Part:
+    """One part of the page: the settings of one file, ``title``, in ``sections``. ``intro`` says what the file is."""
+
+    title: str
+    intro: str
+    sections: tuple[Section, ...]
+
+
 MANAGED_TIMEOUTS = {
     "inference_timeout_s": "Reef fills it from inference.timeout-s",
     "train_timeout_s": "Reef fills it from training.timeout-s",
 }
 
-SECTIONS = (
+DEPLOYMENT_FILE_SECTIONS = (
     Section(
         "Server",
-        ("reef", "harness"),
+        ("reef",),
         "The Reef server: its address, authentication and scenario limits.",
         (
             Table(
@@ -146,6 +163,14 @@ SECTIONS = (
                 RemoteInferenceSettings,
                 "The remote inference component that runs the engines.",
             ),
+            Table("inference.runtime", InferenceProxySettings, "With ``inference.runtime.type: inference_proxy``."),
+            Table("inference.runtime", TinkerInferenceSettings, "With ``inference.runtime.type: tinker``."),
+            Table(
+                "inference.runtime",
+                LocalEngineSettings,
+                "With ``inference.runtime.type: local_engine``, which ``reef serve`` writes for ``inference.backend`` "
+                "on a deployment that trains no weights.",
+            ),
         ),
     ),
     Section(
@@ -169,43 +194,18 @@ SECTIONS = (
         ),
     ),
     Section(
-        "Recipe",
-        ("recipe", "activation", "pipeline"),
-        "Recipe selection, artifact activation and pipeline stages.",
-        (
-            Table("recipe.config", WeightTrainingRecipe, "Every recipe has ``training-mode``."),
-            Table("recipe.runtime", InferenceProxySettings, "With ``recipe.runtime.type: inference_proxy``."),
-            Table("recipe.runtime", TinkerInferenceSettings, "With ``recipe.runtime.type: tinker``."),
-            Table(
-                "recipe.jobs",
-                JobsSettings,
-                "Every built-in jobs class that trains on records.",
-            ),
-            Table(
-                "recipe.jobs",
-                TraceJobDataSettings,
-                "The jobs classes ``TraceJobData`` and ``TrainTaskJobData`` of harness evolution.",
-                own_fields_only=True,
-            ),
-            Table("recipe.samples", TrajectorySettings, "The samples class ``TrajectorySamples``."),
-            Table("recipe.samples", DistillSamplesSettings, "The samples class ``DistillSamples``."),
-            Table("recipe.samples", SFTSettings, "The samples class ``SFTSamples``."),
-            Table("recipe.samples", GeneratedTaskSettings, "The samples class ``GeneratedTaskSamples``."),
-        ),
+        "Harness",
+        ("harness",),
+        "The harness that every scenario of the deployment evolves: the adapter, the models and the "
+        "coding agent. With this section, the deployment has a harness component, and a training service builds "
+        "the harness training component from it.",
+        (Table("harness", HarnessDeploymentSettings),),
     ),
     Section(
-        "Harness evolution",
-        (),
-        "The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvolutionRecipe``.",
-        (
-            Table("recipe.config.evolution", EvolutionSettings),
-            Table("recipe.config.evolution.evaluation", EvaluationSettings),
-            Table(
-                "recipe.config.evolution.method.config",
-                AgentMethodSettings,
-                "With ``method.module: reef.train.harness_backend.agent:AgentMethod``.",
-            ),
-        ),
+        "Sandboxes",
+        ("sandbox",),
+        "Where tasks and agents run, one subsection for each purpose. Each subsection names a ``provider``, and a "
+        "harness subsection holds that provider's options beside it.",
     ),
     Section(
         "Evaluation",
@@ -246,6 +246,89 @@ SECTIONS = (
     ),
 )
 
+RECIPE_FILE_SECTIONS = (
+    Section(
+        "Recipe",
+        ("recipe", "activation", "pipeline"),
+        "Recipe selection, artifact activation and pipeline stages.",
+        (
+            Table("recipe.config", WeightTrainingRecipe, "Every recipe has ``training-mode``."),
+            Table(
+                "recipe.jobs",
+                JobsSettings,
+                "Every built-in jobs class that trains on records.",
+            ),
+            Table(
+                "recipe.jobs",
+                TraceJobDataSettings,
+                "The jobs classes ``TraceJobData`` and ``TrainTaskJobData`` of harness evolution.",
+                own_fields_only=True,
+            ),
+            Table(
+                "recipe.jobs",
+                SiblingDemonstrationSettings,
+                "The jobs class ``SiblingDemonstrationJobData`` of a sampling grid.",
+                own_fields_only=True,
+            ),
+            Table("recipe.samples", TrajectorySettings, "The samples class ``TrajectorySamples``."),
+            Table("recipe.samples", DistillSamplesSettings, "The samples class ``DistillSamples``."),
+            Table(
+                "recipe.samples",
+                DemonstrationSettings,
+                "The samples class ``DemonstrationSamples``, with the keys of ``DistillSamples``.",
+                own_fields_only=True,
+            ),
+            Table("recipe.samples", GridSettings, "The samples class ``GridSamples``."),
+            Table("recipe.samples", SFTSettings, "The samples class ``SFTSamples``."),
+            Table("recipe.samples", GeneratedTaskSettings, "The samples class ``GeneratedTaskSamples``."),
+        ),
+    ),
+    Section(
+        "Harness evolution",
+        (),
+        "The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:HarnessEvolutionRecipe``: what each job "
+        "of the recipe runs with. The deployment file's ``harness`` section gives the harness that the recipe evolves.",
+        (
+            Table("recipe.config.evolution", EvolutionSettings),
+            Table("recipe.config.evolution.evaluation", EvaluationSettings),
+            Table(
+                "recipe.config.evolution.method.config",
+                AgentMethodSettings,
+                "With ``method.module: reef.train.harness_backend.agent.method:AgentMethod``.",
+            ),
+            Table("recipe.config.evolution.method.config", ACESettings, "With the built-in ``method.module: ace``."),
+            Table("recipe.config.evolution.method.config", GEPASettings, "With the built-in ``method.module: gepa``."),
+            Table(
+                "recipe.config.evolution.method.config",
+                MetaHarnessSettings,
+                "With the built-in ``method.module: meta_harness``.",
+            ),
+            Table(
+                "recipe.config.evolution.method.config",
+                ReasoningBankSettings,
+                "With the built-in ``method.module: reasoning_bank``.",
+            ),
+        ),
+    ),
+)
+
+PARTS = (
+    Part(
+        "Deployment file",
+        "The settings of the deployment file, such as ``serve.yaml``, which ``reef serve`` reads once at startup. "
+        "A ``reef serve`` flag uses the same path, such as ``--inference.backend``. See `The deployment file "
+        "<configuration.rst>`__ for the sections and the value syntax.",
+        DEPLOYMENT_FILE_SECTIONS,
+    ),
+    Part(
+        "Recipe file",
+        "The settings of the recipe file, such as ``recipe.yaml``, which a scenario mounts with ``reef scenario "
+        "mount``. A ``reef serve`` flag does not set them. See `The recipe file <../user-guide/recipes/recipe-file.rst>`__ for "
+        "the sections and for mounting.",
+        RECIPE_FILE_SECTIONS,
+    ),
+)
+
 #: Top-level keys whose default the deploy layer takes from another key. The declared default applies only to
 #: a Python caller that builds the settings itself, so the page names the other key.
 DERIVED_DEFAULTS = {"inference.retry-timeout-s": "``inference.timeout-s``"}
@@ -253,8 +336,9 @@ DERIVED_DEFAULTS = {"inference.retry-timeout-s": "``inference.timeout-s``"}
 #: Settings classes that the page does not list, each with the reason.
 EXCLUDED = {
     "reef.config.settings.ServiceSettings": "its fields are the top-level keys, listed by their public paths",
+    "reef.config.settings.RecipeSettings": "its fields are the top-level keys of the recipe file, by public paths",
     "reef.config.layout.DeploymentSettings": "its fields are top-level keys of the reef section",
-    "reef.recipe.base.Recipe": "listed with WeightTrainingRecipe, which inherits its fields",
+    "reef.control.recipe.base.Recipe": "listed with WeightTrainingRecipe, which inherits its fields",
     "reef.samples.assembly.SampleAssemblySettings": "the base of DistillSamplesSettings",
     "reef.inference.remote.runtime.RemoteServingRuntimeSettings": "Reef builds this config from the inference section",
     "reef.integration.tinker.weights.TinkerSamplerWeightsSettings": "the Tinker backend builds this config",
@@ -275,7 +359,8 @@ def default_text(default: object) -> str:
     if isinstance(default, float) and default.is_integer():
         return str(int(default))
     if isinstance(default, str):
-        return default if default else "empty"
+        # A text of several lines stays on the row's one line, as a quoted string with its line breaks escaped.
+        return json.dumps(default) if "\n" in default else default or "empty"
     if isinstance(default, (tuple, list, dict)):
         return json.dumps(default)
     return str(default)
@@ -363,7 +448,7 @@ def top_level_rows() -> dict[str, list[str]]:
     """The rows of the top-level keys, by first segment, in declaration order."""
     seeds = translate_layout({})
     rows: dict[str, list[str]] = {}
-    for argument in (*service_config_arguments(), *deployment_config_arguments()):
+    for argument in (*service_config_arguments(), *recipe_config_arguments(), *deployment_config_arguments()):
         key = public_name(argument)
         default = lookup(seeds, argument.path)
         if default is dataclasses.MISSING and not argument.required:
@@ -377,7 +462,7 @@ def top_level_rows() -> dict[str, list[str]]:
 
 def render() -> str:
     top_level = top_level_rows()
-    unlisted = set(top_level) - {name for section in SECTIONS for name in section.names}
+    unlisted = set(top_level) - {name for part in PARTS for section in part.sections for name in section.names}
     if unlisted:
         raise SettingsReferenceError(f"no section lists the top-level keys of: {', '.join(sorted(unlisted))}")
     lines = [
@@ -387,9 +472,10 @@ def render() -> str:
         "Settings reference",
         "==================",
         "",
-        "Deployment settings, types and defaults. Use each path as a ``reef serve`` flag, "
-        "such as ``--inference.model-path``. See `Configure a deployment <configuration.rst>`__ "
-        "for file layout and value syntax.",
+        (
+            "The settings of the two configuration files, with their types and defaults. The deployment file "
+            "configures Reef itself; the recipe file configures how one scenario learns."
+        ),
         "",
         "Keys accept hyphens or underscores unless stated otherwise.",
         "",
@@ -398,14 +484,16 @@ def render() -> str:
         "- ``plugin``: a built-in name, ``package.module:ClassName``, or an object with ``module`` and ``config``.",
         "",
     ]
-    for section in SECTIONS:
-        lines += [section.title, "-" * len(section.title), "", section.intro, ""]
-        section_rows = [line for name in section.names for line in top_level.get(name, [])]
-        if section_rows:
-            lines += [".. container:: config", "", *section_rows]
-        for table in section.tables:
-            label = f"**{table.prefix}.** {table.condition}".rstrip()
-            lines += [label, "", ".. container:: config", "", *table_rows(table)]
+    for part in PARTS:
+        lines += [part.title, "-" * len(part.title), "", part.intro, ""]
+        for section in part.sections:
+            lines += [section.title, "~" * len(section.title), "", section.intro, ""]
+            section_rows = [line for name in section.names for line in top_level.get(name, [])]
+            if section_rows:
+                lines += [".. container:: config", "", *section_rows]
+            for table in section.tables:
+                label = f"**{table.prefix}.** {table.condition}".rstrip()
+                lines += [label, "", ".. container:: config", "", *table_rows(table)]
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -429,13 +517,13 @@ def declared_settings_classes() -> set[str]:
 
 def check_coverage() -> None:
     listed = set()
-    for section in SECTIONS:
+    for section in (section for part in PARTS for section in part.sections):
         for table in section.tables:
             listed.add(f"{table.settings_type.__module__}.{table.settings_type.__name__}")
     missing = declared_settings_classes() - listed - set(EXCLUDED)
     if missing:
         raise SettingsReferenceError(
-            "these settings classes are not on the settings reference page; add a Table to SECTIONS, "
+            "these settings classes are not on the settings reference page; add a Table to a Section of PARTS, "
             f"or a reason to EXCLUDED: {', '.join(sorted(missing))}"
         )
 

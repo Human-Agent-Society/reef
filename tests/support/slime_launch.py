@@ -5,32 +5,24 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-from tests.support.objectives import SLIME_OBJECTIVES
+from tests.support.objectives import SLIME_ALGORITHMS
 
-from recipes.sao.recipe import SAORecipe
 from reef.config.parsing import service_config_from_mapping
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.train.slime_backend.objectives.loss_families import loss_family_reference
+from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES
 
-SAO = {"trajectory": {"objective": "sao"}}
-
-
-#: The objectives that the SAO recipe provides, by backend.
-SAO_OBJECTIVES = SAORecipe.objectives
-
-
+#: The model of a scenario, which the tests hand the Slime component factory.
 MODEL = "/models/demo"
 
 
 def deployment_config(tmp_path: Path, *, inference: dict | None = None, training: dict | None = None) -> dict:
-    """The resolved configuration of a Slime deployment of SAO."""
+    """The resolved configuration of a Slime deployment, which names no model: each scenario names its own."""
     raw = {
-        "recipe": {"implementation": "recipes.sao.recipe:SAORecipe"},
-        "inference": {"model-path": MODEL, "num-gpus": 2, **(inference or {})},
+        "inference": {"num-gpus": 2, **(inference or {})},
         "training": {
             "backend": "slime",
             "ray-address": "ray://head:10001",
-            "options": {"global-batch-size": 4, "lr": 1e-6},
+            "options": {"micro-batch-size": 1, "seq-length": 4096},
             **(training or {}),
         },
     }
@@ -59,8 +51,8 @@ def sao_args(**overrides: object) -> SimpleNamespace:
         "eps_clip": 0.2,
         "eps_clip_high": 0.28,
         "advantage_estimator": "grpo",
-        "reef_configured_advantage_estimator": None,
     }
     values.update(overrides)
-    values.setdefault("loss_family_ref", loss_family_reference(values["loss_family"], SLIME_OBJECTIVES))
+    family = values["loss_family"]
+    values.setdefault("loss_family_ref", SLIME_ALGORITHMS.get(family) or BUILTIN_LOSS_FAMILIES.get(family))
     return SimpleNamespace(**values)

@@ -14,13 +14,13 @@ from tests.support.config_helpers import connect_training_objects
 from tests.support.job_data import job_data_ref
 from tests.support.runtime_stubs import RunningEngines
 
-from reef.api.assembly.serving import serving_runtime_config
 from reef.artifact.artifact import Artifact
 from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server.serving import serving_runtime_config
 from reef.deploy.training import local_model_required
 from reef.inference.interfaces import InferenceBackend, InferenceHandler
 from reef.inference.remote.runtime import RemoteServingRuntimeFactory
@@ -28,7 +28,7 @@ from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
 from reef.integration.tinker.weights import TinkerSamplerWeights
 from reef.train.component import TrainingJob, job_id_for
-from reef.train.objectives import RecipeObjectives
+from reef.train.objectives import class_reference
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.component import TinkerTrainingComponent
 from reef.train.tinker_backend.launch import TinkerDeployment
@@ -126,10 +126,6 @@ class SampleObjective(ImportanceSamplingLoss):
         )
 
 
-#: The declaration of a recipe that provides ``SampleObjective`` on Tinker.
-OBJECTIVES = {"tinker": RecipeObjectives({SampleObjective.name: f"{__name__}:SampleObjective"})}
-
-
 @pytest.fixture
 def objective():
     return SampleObjective()
@@ -191,8 +187,7 @@ def item(sample):
 
 def local_engine_config(tmp_path):
     return {
-        "recipe": {"implementation": "recipes.tttd.recipe:TTTDRecipe"},
-        "inference": {"model-path": "Qwen/Qwen3-8B", "backend": "sglang", "num-gpus": 2},
+        "inference": {"backend": "sglang", "num-gpus": 2},
         "training": {
             "backend": "tinker",
             "options": {"state-dir": str(tmp_path / "state"), "lora-rank": 16},
@@ -214,7 +209,7 @@ def serving_config(config):
 def build(config, monkeypatch, engines):
     """The component and serving runtime the Reef server builds, over the SDK double and the engine double."""
     monkeypatch.setattr("reef.train.tinker_backend.client.TinkerSDKClient", RemoteClient)
-    monkeypatch.setattr("reef.integration.tinker.sampling.TinkerSDKSampler", UnusedSampler)
+    monkeypatch.setattr("reef.train.tinker_backend.client.TinkerSDKSampler", UnusedSampler)
     seen = {}
 
     def serve(factory, config, model_path, recipe_config, environ):
@@ -228,11 +223,7 @@ def build(config, monkeypatch, engines):
         return runtime
 
     monkeypatch.setattr(RemoteServingRuntimeFactory, "__call__", serve)
-    # The deployment names the test's algorithm in training.objectives, in place of the recipe's.
-    config = {**config, "reef": {**config["reef"], "training_objectives": {"tinker": OBJECTIVES["tinker"].to_json()}}}
-    component, inference = connect_training_objects(
-        service_config_from_mapping(config), model_path="Qwen/Qwen3-8B", default_parameters={}, objectives={}
-    )
+    component, inference = connect_training_objects(service_config_from_mapping(config), model_path="Qwen/Qwen3-8B")
     # The test runs the jobs in this process, as the training service does.
     component.start_jobs()
     return component, inference, seen
@@ -241,7 +232,7 @@ def build(config, monkeypatch, engines):
 def train(component, inference, objective, scenario, sample, start=None):
     """Run one job to its end, then serve its checkpoint for ``scenario``; return the checkpoint and its version."""
     data = JobData("b", (item(sample),))
-    parameters = {"objective": objective.name}
+    parameters = {"objective": class_reference(type(objective))}
     start = component.base_start if start is None else start
     job_id = job_id_for(component.name, start, data.to_dict()["samples"], parameters)
     component.submit(TrainingJob(job_id, component.name, start, job_data_ref(data), parameters, scenario="s"))
@@ -258,7 +249,7 @@ def test_local_engines_run_on_an_inference_component_that_reef_serve_starts(tmp_
     config, _ = resolve_deployment_config(local_engine_config(tmp_path), None, tmp_path / "serve.yaml")
     component, http = config["processes"]
     assert (component["name"], http["name"], http["depends_on"]) == ("inference", "reef", ["inference"])
-    url = config["reef"]["inference_remote"]["url"]
+    url = config["reef"]["inference_remote"]["components"][0]["url"]
     port = url.rsplit(":", 1)[1]
     assert url.startswith("http://127.0.0.1:")
     assert component["command"][1:9] == [
@@ -284,7 +275,7 @@ def test_local_engines_run_on_an_inference_component_that_reef_serve_starts(tmp_
     serving = serving_config(config)
     assert serving["type"] == "remote_serving" and serving["artifact_format"] == ENGINE_ADAPTERS.to_dict()
     assert serving["weights"]["module"] == "reef.integration.tinker.weights:TinkerSamplerWeights"
-    assert serving["remote"]["url"] == url and serving["engine"] == "sglang"
+    assert serving["remote"]["components"][0]["url"] == url and serving["engine"] == "sglang"
     assert (serving["num_gpus"], serving["tensor_parallel_size"]) == (2, 1)
 
 
@@ -292,12 +283,10 @@ def test_remote_engines_keep_the_section_and_start_no_local_component(tmp_path):
     config, _ = resolve_deployment_config(remote_engine_config(tmp_path), None, tmp_path / "serve.yaml")
     assert [service["name"] for service in config["processes"]] == ["reef"]
     assert config["reef"]["inference_remote"] == {
-        "url": "https://gpu-host.example",
+        "components": [{"url": "https://gpu-host.example", "num_gpus": None}],
         "control_token_env": "REEF_REMOTE_CONTROL_TOKEN",
         "inference_token_env": "GPU_HOST_TOKEN",
         "startup_timeout_s": 3600.0,
-        "model_path": "Qwen/Qwen3-8B",
-        "slot_urls": [],
         "shared_filesystem": False,
     }
     assert serving_config(config)["remote"] == config["reef"]["inference_remote"]
@@ -329,7 +318,7 @@ def test_the_factory_builds_the_component_and_serves_each_scenarios_adapter(
         assert inference.serving_adapter_runtime_load_id("math") == served
         train(component, inference, objective, "math", 2, start=math.path)
         # Each scenario's first job trains a new LoRA of the model; the third continues math's checkpoint.
-        starts = component._client.calls
+        starts = component.clients.client("Qwen/Qwen3-8B").calls
         assert starts[:2] == [FreshStart("Qwen/Qwen3-8B")] * 2 and starts[2].state_path == "tinker://update-1/state"
     finally:
         inference.shutdown()
@@ -352,7 +341,7 @@ def test_a_restart_serves_a_saved_snapshot_and_trains_from_it(tmp_path, monkeypa
         # The adapter downloaded before the restart serves again without a second download.
         assert downloads == ["tinker://update-1/sampler"]
         _, activated = train(component, inference, objective, "math", 1, start=math.path)
-        assert component._client.calls[0].state_path == "tinker://update-1/state"
+        assert component.clients.client("Qwen/Qwen3-8B").calls[0].state_path == "tinker://update-1/state"
         # One adapter slot: generation is paused, so the scenario's new adapter replaces its served one.
         assert engines.loads[1:] == [
             ("unload", adapter_name("math", served)),
@@ -378,7 +367,7 @@ def test_engine_topologies_refuse_conflicting_inputs_before_starting(tmp_path, m
         with pytest.raises(DeployConfigError, match=match):
             resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     for change, match in (
-        ({"remote": {"control-token-env": "GPU_HOST_CONTROL"}}, "inference.remote requires a url"),
+        ({"remote": {"control-token-env": "GPU_HOST_CONTROL"}}, "inference.remote requires components"),
         ({"remote": {"url": "https://gpu-host.example?key=1"}}, "without credentials, query"),
     ):
         raw = remote_engine_config(tmp_path)
@@ -394,21 +383,19 @@ def test_engines_serve_tinker_adapters_only_on_an_engine_that_loads_them(tmp_pat
     for name in TOKENS:
         monkeypatch.setenv(name, f"{name.lower()}-value")
     monkeypatch.setattr("reef.train.tinker_backend.client.TinkerSDKClient", RemoteClient)
-    monkeypatch.setattr("reef.integration.tinker.sampling.TinkerSDKSampler", UnusedSampler)
+    monkeypatch.setattr("reef.train.tinker_backend.client.TinkerSDKSampler", UnusedSampler)
     raw = remote_engine_config(tmp_path)
     monkeypatch.setenv("GPU_HOST_TOKEN", "gpu-host-token")
     raw["inference"]["backend"] = "vllm"
     raw["inference"]["num-gpus"] = 1
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     with pytest.raises(RuntimeConfigError, match="vllm serves full weights only"):
-        connect_training_objects(
-            service_config_from_mapping(config), model_path="Qwen/Qwen3-8B", default_parameters={}
-        )
+        connect_training_objects(service_config_from_mapping(config), model_path="Qwen/Qwen3-8B")
 
 
 def test_tinker_samples_in_process_without_engines(tmp_path):
     raw = local_engine_config(tmp_path)
-    raw["inference"] = {"model-path": "Qwen/Qwen3-8B"}
+    raw.pop("inference")
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert [service["name"] for service in config["processes"]] == ["reef"]
     assert not local_model_required(config)

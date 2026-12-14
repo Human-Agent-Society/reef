@@ -560,9 +560,47 @@ def reply_skeleton(messages: list[Any], provider: str) -> dict[str, Any]:
     return {"choices": [{"message": message} for message in messages]}
 
 
+#: The finish reasons of a reply that the token limit cut short: of a chat completion, a response and a message.
+#: A chat completion's ``length`` does not tell a stop at the context window from one at ``max_tokens``, and counts
+#: either way; a message names a stop at the context window, and it counts too. A response that would pass the
+#: context window is an error, not a reply.
+TRUNCATED_FINISH_REASONS = frozenset({"length", "max_output_tokens", "max_tokens", "model_context_window_exceeded"})
+#: The finish reasons of a reply that did not end as the model chose: a truncated reply (``TRUNCATED_FINISH_REASONS``),
+#: an engine abort, a provider filter or refusal, or a response that failed or was cancelled. Any other reason, and
+#: a reply without one, ended normally.
+ABNORMAL_FINISH_REASONS = TRUNCATED_FINISH_REASONS | {
+    "abort",
+    "content_filter",
+    "refusal",
+    "error",
+    "failed",
+    "cancelled",
+}
+
+
+def response_finish_reason(response: Mapping[str, Any]) -> str | None:
+    """Why the model stopped its reply in ``response``, or ``None`` when the response does not tell.
+
+    It is the ``finish_reason`` of a chat completion's first choice, the ``stop_reason`` of an Anthropic message, or
+    the ``incomplete_details.reason`` of an OpenAI response, else that response's ``status``: the first of these
+    that is a non-empty string.
+    """
+    choices = response.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], Mapping) else {}
+    details = response.get("incomplete_details")
+    candidates = (
+        choice.get("finish_reason"),
+        response.get("stop_reason"),
+        details.get("reason") if isinstance(details, Mapping) else None,
+        response.get("status") if isinstance(response.get("output"), list) else None,
+    )
+    return next((value for value in candidates if isinstance(value, str) and value), None)
+
+
 def response_metrics(response: Mapping[str, Any]) -> dict[str, Any] | None:
     """The ATIF metrics of a response, or ``None`` when it has none.
 
+    ``extra.finish_reason`` is the reply's finish reason (``response_finish_reason``), when the response gives one.
     ``usage`` gives the prompt, completion and cached token counts. The other fields come from where each protocol
     keeps the sampled tokens. ``prompt_token_ids`` is the top-level ``prompt_token_ids`` (vLLM, Reef) or that of the
     first choice (SGLang). ``completion_token_ids`` is the first choice's ``token_ids`` (vLLM, Reef) or
@@ -616,6 +654,9 @@ def response_metrics(response: Mapping[str, Any]) -> dict[str, Any] | None:
     log_probs = [float(value) for value in values if isinstance(value, int | float) and not isinstance(value, bool)]
     if log_probs and len(log_probs) == len(values):
         metrics["logprobs"] = log_probs
+    finish_reason = response_finish_reason(response)
+    if finish_reason is not None:
+        metrics["extra"] = {"finish_reason": finish_reason}
     return metrics or None
 
 
@@ -838,9 +879,11 @@ def folded_steps(entries: Sequence[Sequence[Mapping[str, Any]]]) -> list[dict[st
 
 
 __all__ = [
+    "ABNORMAL_FINISH_REASONS",
     "ANTHROPIC",
     "OPENAI_CHAT",
     "OPENAI_RESPONSES",
+    "TRUNCATED_FINISH_REASONS",
     "AtifCall",
     "CallShape",
     "atif_agent",
@@ -858,4 +901,6 @@ __all__ = [
     "provider_payload",
     "provider_tools",
     "reply_messages",
+    "response_finish_reason",
+    "response_metrics",
 ]

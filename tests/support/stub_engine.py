@@ -19,11 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from reef.execution.executor.placement import GpuBundles
-from reef.inference.engine_control import EngineExecutor
-from reef.inference.engine_worker import EngineSlots, EngineWorker, gathered
-from reef.inference.recovery import InferenceControl
-from reef.inference.sglang.chat import SGLANG_GENERATE_PATH
-from reef.inference.sglang.config import SGLangSettings
+from reef.inference.engines.control import EngineExecutor
+from reef.inference.engines.recovery import InferenceControl
+from reef.inference.engines.sglang.chat import SGLANG_GENERATE_PATH
+from reef.inference.engines.sglang.config import SGLangSettings
+from reef.inference.engines.worker import EngineSlots, EngineWorker, gathered
 
 #: The files of one adapter that Reef hands to the engines.
 ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors")

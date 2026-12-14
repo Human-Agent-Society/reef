@@ -209,6 +209,10 @@ jobs:
       # so their selected recipes can import it outside the source checkout.
       # Dependencies are prepared above; keep the CPU-only stack unchanged.
       - run: uv pip install --system --python python --no-deps --editable .
+      - name: Install the pinned ServeLearnBench bridge dependency
+        run: |
+          uv pip install --system --python python -r recipes/ace/examples/servelearnbench/requirements.txt
+          python -c "import servelearnbench"
       # Exercise the CPU-only Megatron LoRA helpers without making Torch a
       # dependency of the Reef wheel. Production Torch remains owned by the
       # Slime image.
@@ -435,7 +439,7 @@ jobs:
           source_root = Path(os.environ["GITHUB_WORKSPACE"])
           expected_backend_files = {
               str(path.relative_to(source_root))
-              for directory in ("reef/train/slime_backend", "reef/inference/sglang")
+              for directory in ("reef/train/slime_backend", "reef/inference/engines/sglang")
               for path in (source_root / directory).rglob("*")
               if path.suffix in {".cu", ".md", ".py"}
           }
@@ -447,14 +451,14 @@ jobs:
           assert {
               "reef/inference/interfaces.py", "reef/inference/registry.py", "reef/inference/serving.py",
               "reef/inference/http.py", "reef/inference/null.py", "reef/inference/remote/runtime.py",
-              "reef/train/component.py", "reef/train/jobs.py", "reef/train/local_jobs.py",
+              "reef/train/component.py", "reef/control/trainers/job_loop.py", "reef/train/local_jobs.py",
               "reef/train/slime_backend/component.py", "reef/execution/executor/base.py",
           } <= installed_files
           assert not any(path.startswith("reef/train/slime_backend/reef_adapters/sglang/") for path in installed_files)
           assert {
               entry.value for entry in reef.entry_points
               if entry.group == "sglang.srt.plugins" and entry.name == "reef"
-          } == {"reef.inference.sglang.plugin:install_sglang_plugin"}
+          } == {"reef.inference.engines.sglang.plugin:install_sglang_plugin"}
           inference = {
               canonicalize_name(requirement.name)
               for requirement in requirements
@@ -471,9 +475,9 @@ jobs:
           import importlib.util, pathlib
           import reef, reef.deploy
           import reef_client
-          import reef.recipe as rp
-          from reef.recipe import Recipe
-          from reef.recipe.registry import recipe_class_for
+          import reef.control.recipe as rp
+          from reef.control.recipe import Recipe
+          from reef.control.recipe.registry import recipe_class_for
           assert importlib.util.find_spec('reef.train.slime_backend') is not None
           assert importlib.util.find_spec('recipes') is None
           assert not hasattr(rp, 'register_kind')
@@ -517,6 +521,11 @@ jobs:
       # the bounds of Reef's own e2b extra (pyproject.toml).
       - if: steps.wheel-suite.outputs.suite != 'skip'
         run: uv pip install --system --python python pytest pytest-xdist==3.8.0 "psutil>=5.9" "harbor[e2b]>=0.25,<0.26" "e2b>=2.56" "connectrpc>=0.11.1,<0.14"
+      - name: Install the pinned ServeLearnBench bridge dependency
+        if: steps.wheel-suite.outputs.suite != 'skip'
+        run: |
+          uv pip install --system --python python -r recipes/ace/examples/servelearnbench/requirements.txt
+          python -c "import servelearnbench"
       # A missing E2B SDK must fail here: pytest would skip the E2B contracts.
       - name: Require the E2B SDK
         if: steps.wheel-suite.outputs.suite != 'skip'

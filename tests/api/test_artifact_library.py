@@ -15,16 +15,17 @@ from tests.support.polling import wait_until
 from tests.support.runtime_stubs import live_objects
 from tests.support.trajectory_uploads import UploadRecipe, dispatcher_for
 
-from reef.api.app import create_app
 from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import SnapshotRef
 from reef.artifact.files import directory_checksum
 from reef.artifact.sources import ArtifactSources
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
-from reef.control.operations.data_service import DataWorker, copy_scenario_artifacts, data_jobs
 from reef.control.operations.data_transfer import ArchiveWriters
-from reef.recipe import Recipe
+from reef.control.recipe import Recipe
+from reef.control.scenario.factory import FixedRecipe
+from reef.data.worker import DataWorker, copy_scenario_artifacts, data_jobs
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.task_import import DataScenarioStorage
 from reef.storage.sql.coordination.store import memory_coordination
@@ -62,13 +63,13 @@ def cell(tmp_path: Path, name: str) -> Dispatcher:
     data = SQLiteDataStore(tmp_path / "data", task_files)
     storage = SQLiteScenarioStorage(root / "records", task_files=task_files, data=data)
     dispatcher = Dispatcher(
-        TestPolicyRecipe(),
         UriBackend.factory(directory=root / "repository"),
         live=live_objects(runtime, runtime.inference, data_store=data),
         local_artifact_dir=root / "staged",
         scenario_storage=DataScenarioStorage(storage, data),
         record_storage=storage,
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
     dispatcher.workers.add(
         DataWorker(

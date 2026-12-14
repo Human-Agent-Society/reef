@@ -52,7 +52,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self
 
-from reef.core.errors import ReefError
+from reef.core.errors import MissingResourceError, ReefError
 from reef.core.job_data import FILES_DIGEST_PATTERN, TaskFiles
 from reef.core.plugins import NoSettings, Plugin
 
@@ -80,7 +80,7 @@ class TaskConflictError(TaskStoreError):
     """A task name is already published with different files or in the other split."""
 
 
-class TaskFilesNotFoundError(TaskStoreError):
+class TaskFilesNotFoundError(TaskStoreError, MissingResourceError):
     """A partition of the task file store holds no complete task directory of a digest and a name."""
 
 
@@ -117,6 +117,15 @@ class TaskCandidate:
     def is_pending(self) -> bool:
         return self.split is None and not self.error
 
+    def to_json(self) -> dict[str, str | None]:
+        """This candidate as a JSON object, which ``from_json`` reads back."""
+        return {"name": self.name, "files_digest": self.files_digest, "split": self.split, "error": self.error}
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> TaskCandidate:
+        """The candidate that ``to_json`` wrote. ``KeyError`` or ``ValueError`` for a malformed value."""
+        return cls(value["name"], value["files_digest"], value["split"], value["error"])
+
 
 @dataclass(frozen=True)
 class GenerationState:
@@ -149,6 +158,28 @@ class GenerationState:
         """The indices of the candidates that have no outcome. The stage validates these, also after a restart."""
         return tuple(index for index, candidate in enumerate(self.candidates or ()) if candidate.is_pending)
 
+    def to_json(self) -> dict[str, Any]:
+        """This checkpoint as a JSON object, which ``from_json`` reads back; ``candidates`` is null until they are
+        saved."""
+        return {
+            "generation": self.generation,
+            "source_record_ids": list(self.source_record_ids),
+            "candidates": None if self.candidates is None else [candidate.to_json() for candidate in self.candidates],
+            "is_complete": self.is_complete,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> GenerationState:
+        """The checkpoint that ``to_json`` wrote. ``KeyError``, ``TypeError`` or ``ValueError`` for a malformed
+        value."""
+        candidates = value["candidates"]
+        return cls(
+            value["generation"],
+            tuple(value["source_record_ids"]),
+            None if candidates is None else tuple(TaskCandidate.from_json(candidate) for candidate in candidates),
+            value["is_complete"],
+        )
+
 
 @dataclass(frozen=True)
 class StoredTask:
@@ -171,8 +202,50 @@ class StoredTask:
         if not self.name or self.split not in SPLIT_NAMES or not self.files_digest:
             raise ValueError("a stored task needs a name, the split 'train' or 'eval', and a files digest")
 
+    def to_json(self) -> dict[str, str]:
+        """This task as a JSON object, which ``from_json`` reads back."""
+        return {"name": self.name, "split": self.split, "files_digest": self.files_digest}
 
-class TaskStore(ABC):
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> StoredTask:
+        """The task that ``to_json`` wrote. ``KeyError`` or ``ValueError`` for a malformed value."""
+        return cls(value["name"], value["split"], value["files_digest"])
+
+
+class TaskStoreReads(ABC):
+    """The reads of one named task store of a scenario: its generations, published tasks and documents.
+
+    Operations: each read returns the store's current value and changes nothing, as ``TaskStore`` defines it.
+    Purpose: ``TaskStore`` is one; a process that only reads a store, such as recipe code, reads through one that the
+    data service answers (``GET /reef/scenarios/{scenario}/task-store``) instead of opening the store.
+    """
+
+    @abstractmethod
+    def generation(self, generation: int) -> GenerationState | None:
+        """Return the checkpoint of one generation, or ``None`` if the generation does not exist."""
+
+    @abstractmethod
+    def generations(self) -> tuple[GenerationState, ...]:
+        """Return all generation checkpoints in generation order."""
+
+    @abstractmethod
+    def tasks(self, *, split: SplitName | None = None) -> tuple[StoredTask, ...]:
+        """Return the published tasks in generation and candidate order, optionally of one split."""
+
+    @abstractmethod
+    def documents(self) -> Mapping[str, str]:
+        """Return ``D``: every saved document by its key."""
+
+    @abstractmethod
+    def state_document(self, key: str) -> str | None:
+        """Return ``S(key)``, or ``None`` if ``S`` has no document of ``key``."""
+
+    @abstractmethod
+    def state_document_keys(self, *, prefix: str = "") -> tuple[str, ...]:
+        """Return the keys of ``S`` that start with ``prefix``, in increasing string order."""
+
+
+class TaskStore(TaskStoreReads):
     """The generations, published tasks and documents of one named store of a scenario.
 
     Values: the state of a store is a triple ``(G, D, S)``. ``G`` is a finite
@@ -244,28 +317,12 @@ class TaskStore(ABC):
         """Mark a generation complete. Raises ``TaskStoreError`` if a candidate has no outcome."""
 
     @abstractmethod
-    def generation(self, generation: int) -> GenerationState | None:
-        """Return the checkpoint of one generation, or ``None`` if the generation does not exist."""
-
-    @abstractmethod
-    def generations(self) -> tuple[GenerationState, ...]:
-        """Return all generation checkpoints in generation order."""
-
-    @abstractmethod
-    def tasks(self, *, split: SplitName | None = None) -> tuple[StoredTask, ...]:
-        """Return the published tasks in generation and candidate order, optionally of one split."""
-
-    @abstractmethod
     def write_document(self, *, key: str, document: str) -> None:
         """Save ``document`` under ``key``: after the call, ``D(key) = document``.
 
         An identical retry changes nothing. Raises ``TaskStoreError`` if ``key``
         is empty, or if ``D(key)`` is already another document.
         """
-
-    @abstractmethod
-    def documents(self) -> Mapping[str, str]:
-        """Return ``D``: every saved document by its key."""
 
     @abstractmethod
     def write_state_document(self, *, key: str, document: str) -> None:
@@ -281,14 +338,6 @@ class TaskStore(ABC):
 
         A key that ``S`` does not hold changes nothing.
         """
-
-    @abstractmethod
-    def state_document(self, key: str) -> str | None:
-        """Return ``S(key)``, or ``None`` if ``S`` has no document of ``key``."""
-
-    @abstractmethod
-    def state_document_keys(self, *, prefix: str = "") -> tuple[str, ...]:
-        """Return the keys of ``S`` that start with ``prefix``, in increasing string order."""
 
     @abstractmethod
     def write_files(self, directory: Path) -> str:
@@ -317,7 +366,20 @@ class TaskStore(ABC):
         """
 
 
-class TaskStorage(ABC):
+class TaskReads(ABC):
+    """Opens the reads of the task stores of one scenario by name.
+
+    Purpose: control gives one to the stages of a scenario's trainers (``PipelineContext.task_reads``): the
+    scenario's ``TaskStorage`` in one process, or the data service's reads of the stores
+    (``reef.storage.scenario.data_service.ServiceTaskReads``).
+    """
+
+    @abstractmethod
+    def open(self, name: str) -> TaskStoreReads:
+        """The reads of the task store ``name``. A store that holds nothing yet is empty."""
+
+
+class TaskStorage(TaskReads):
     """Opens the task stores of one scenario by name."""
 
     @abstractmethod
@@ -326,6 +388,33 @@ class TaskStorage(ABC):
 
         Each samples class uses its own ``name``.
         """
+
+
+class ComponentTaskReads(TaskReads):
+    """Opens the reads of the task stores of one component under ``<component>/<name>``, as
+    ``ComponentTaskStorage`` opens the stores."""
+
+    def __init__(self, reads: TaskReads, component: str) -> None:
+        self.reads = reads
+        self.component = component
+
+    def open(self, name: str) -> TaskStoreReads:
+        return self.reads.open(f"{self.component}/{name}")
+
+
+class ComponentTaskStorage(TaskStorage):
+    """Opens the task stores of one component under ``<component>/<name>``, so components never share a store.
+
+    The scenario's imported tasks are not a task store: every component reads them from the scenario's sample
+    store.
+    """
+
+    def __init__(self, storage: TaskStorage, component: str) -> None:
+        self.storage = storage
+        self.component = component
+
+    def open(self, name: str) -> TaskStore:
+        return self.storage.open(f"{self.component}/{name}")
 
 
 class TaskFileStore(Plugin, ABC):
@@ -353,11 +442,7 @@ class TaskFileStore(Plugin, ABC):
 
     @abstractmethod
     def write(self, scenario: str, source: Path) -> str:
-        """Save a copy of the task directory ``source`` and return the digest of its files.
-
-        The digest is ``files_digest(source)``. A store that already holds the same files, with the same executable
-        flags, under their legacy digest (``FilesDigest``) can return that digest instead. Read the copy by the
-        digest that the method returns.
+        """Save a copy of the task directory ``source`` and return the digest of its files, ``files_digest(source)``.
 
         The copy is durable when the method returns. Raises ``TaskStoreError``
         if ``source`` holds an entry that is not a file or a directory.
@@ -371,6 +456,16 @@ class TaskFileStore(Plugin, ABC):
         must not change it. Raises ``TaskStoreError`` if the store does not
         hold the digest.
         """
+
+    def stored_path(self, scenario: str, digest: str) -> Path:
+        """Return a local task directory with the files of ``digest`` as ``write`` saved them.
+
+        A store whose ``path`` gives a view of the files for trials overrides this method. Such a view can rewrite
+        files, or wait until a build makes something that the trials need. A template build reads this directory,
+        because the build makes that thing itself. The default is ``path``. Raises ``TaskStoreError`` if the store
+        does not hold the digest.
+        """
+        return self.path(scenario, digest)
 
     def hold(self, path: Path) -> AbstractContextManager[None]:
         """Keep ``path``, a directory that ``path`` returned, on disk until the block ends.
@@ -541,16 +636,6 @@ def task_directory_digest(source: Path) -> TaskDirectoryDigest:
     return digest
 
 
-def task_file_executable_flags(source: Path) -> dict[str, bool]:
-    """Return the executable flag of each regular file by its path in the directory."""
-    flags = {}
-    for path in source.rglob("*"):
-        mode = path.lstat().st_mode
-        if stat.S_ISREG(mode):
-            flags[path.relative_to(source).as_posix()] = bool(mode & 0o111)
-    return flags
-
-
 @dataclass(frozen=True)
 class TaskLimitError:
     """One limit that a task breaks.
@@ -657,14 +742,8 @@ class LocalTaskFileStore(TaskFileStore):
         return cls(directory)
 
     def write(self, scenario: str, source: Path) -> str:
-        computed = task_directory_digest(source)
-        scenario_dir = self.scenario_directory(scenario)
-        legacy_digest = computed.content.hexdigest()
-        legacy = scenario_dir / legacy_digest / source.name
-        if legacy.is_dir() and task_file_executable_flags(legacy) == task_file_executable_flags(source):
-            return legacy_digest
-        digest = computed.hexdigest()
-        target = scenario_dir / digest
+        digest = files_digest(source)
+        target = self.scenario_directory(scenario) / digest
         if target.exists():
             return digest
         staging = self.directory / ".staging" / uuid.uuid4().hex
@@ -739,6 +818,8 @@ __all__ = [
     "MAX_TASK_FILES",
     "MAX_TASK_FILE_BYTES",
     "TASK_LIMIT_CODES",
+    "ComponentTaskReads",
+    "ComponentTaskStorage",
     "FilesDigest",
     "GenerationState",
     "LocalTaskFileStore",
@@ -751,12 +832,13 @@ __all__ = [
     "TaskFilesNotFoundError",
     "TaskLimitCode",
     "TaskLimitError",
+    "TaskReads",
     "TaskStorage",
     "TaskStore",
     "TaskStoreError",
+    "TaskStoreReads",
     "files_digest",
     "task_directory_digest",
-    "task_file_executable_flags",
     "task_file_order",
     "task_limit_errors",
 ]

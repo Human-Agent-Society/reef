@@ -2,7 +2,7 @@
 
 import pytest
 
-from reef.inference.recovery import InferenceControl, InferenceEngineGroup
+from reef.inference.engines.recovery import InferenceControl, InferenceEngineGroup
 
 
 class MemoryEngines(InferenceEngineGroup):

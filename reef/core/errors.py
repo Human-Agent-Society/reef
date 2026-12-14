@@ -8,7 +8,9 @@ request did not cause. ``inference_aborted`` reads how a response reports
 an engine abort, for the service, the training pipeline and the training
 components alike. ``UpstreamLimit`` names the provider limit that refused a
 request, for the handler that reads the provider's reply and for the evaluation
-that acts on it.
+that acts on it. ``CONTEXT_LENGTH_EXCEEDED`` starts the message of a refused
+prompt that fills the model's context, for each chat that Reef answers itself,
+and ``CONTEXT_LENGTH_EXCEEDED_CODE`` is the OpenAI error code of that refusal.
 """
 
 import math
@@ -20,6 +22,59 @@ class ReefError(Exception):
     """Base class for all Reef-raised exceptions."""
 
 
+class MissingResourceError(ReefError):
+    """The requested resource does not exist; shared HTTP handling answers 404.
+
+    Concrete domain errors retain their own identities and constructors. This marker lets callers recognize
+    missing resources without importing each store or service that can report one.
+    """
+
+
+class ResourceConflictError(ReefError):
+    """The requested change conflicts with existing state; shared HTTP handling answers 409.
+
+    Concrete domain errors inherit this marker so transport code can recognize conflicts without importing
+    the implementation that refused the change.
+    """
+
+
+class ServiceUnavailableError(ReefError):
+    """The operation needs an unavailable service or storage capability; shared HTTP handling answers 503.
+
+    Concrete domain errors inherit this marker. An error that also marks a missing resource or a conflict uses
+    that more specific answer, while an InternalError remains an untranslated internal failure.
+    """
+
+
+#: Explicit request statuses that shared HTTP handling translates with a machine-readable code.
+REQUEST_ERROR_STATUSES = frozenset({400, 403, 409, 413, 429, 502, 503, 504})
+
+
+class RequestStatusError(ReefError):
+    """A request refusal with an explicit status and machine-readable code.
+
+    ``status`` is an int in ``REQUEST_ERROR_STATUSES`` and ``code`` is a non-empty string. ``max_body_bytes``
+    is a positive int exactly when status is 413, and None otherwise. Shared HTTP handling returns the status
+    with ``"<code>: <message>"``; the 413 also carries the producer's body limit. Domain subclasses can narrow
+    these values while keeping transport code independent of their implementation.
+    """
+
+    def __init__(self, message: str, *, code: str, status: int, max_body_bytes: int | None = None) -> None:
+        if not isinstance(code, str) or not code:
+            raise ValueError("request error code must be a non-empty string")
+        if type(status) is not int or status not in REQUEST_ERROR_STATUSES:
+            raise ValueError(f"request error status must be one of {sorted(REQUEST_ERROR_STATUSES)}")
+        if status == 413:
+            if type(max_body_bytes) is not int or max_body_bytes <= 0:
+                raise ValueError("a 413 request error requires a positive max_body_bytes")
+        elif max_body_bytes is not None:
+            raise ValueError("max_body_bytes is only set on a 413 request error")
+        super().__init__(message)
+        self.code = code
+        self.status = status
+        self.max_body_bytes = max_body_bytes
+
+
 class InternalError(ReefError):
     """A failure inside Reef or its environment that the caller's request did not cause.
 
@@ -29,20 +84,20 @@ class InternalError(ReefError):
     """
 
 
-class ScenarioNotFoundError(ReefError):
+class ScenarioNotFoundError(MissingResourceError):
     """The scenario does not exist and the caller may not create it implicitly."""
 
 
-class ScenarioDeletedError(ReefError):
+class ScenarioDeletedError(ResourceConflictError):
     """The scenario ID belonged to a scenario that was deleted. A scenario ID is never used again after its delete,
     so a new scenario needs a new ID."""
 
 
-class ScenarioLimitReachedError(ReefError):
+class ScenarioLimitReachedError(ResourceConflictError):
     """The service holds its maximum number of registered scenarios. It refuses a new scenario."""
 
 
-class ScenarioCapacityFullError(ReefError):
+class ScenarioCapacityFullError(ServiceUnavailableError):
     """The service holds its maximum number of loaded scenarios, and too few of them are idle to unload."""
 
     def __init__(self, message: str, *, retry_after_seconds: int = 30) -> None:
@@ -62,11 +117,11 @@ class DeployConfigError(ConfigError):
     """A ``reef serve`` deployment config cannot be loaded or is invalid."""
 
 
-class InferenceUnavailableError(ReefError):
+class InferenceUnavailableError(ServiceUnavailableError):
     """The deployment serves no inference requests, for example one with ``inference.backend: none``."""
 
 
-class CommitPendingError(ReefError):
+class CommitPendingError(ResourceConflictError):
     """A training result waits for its scenario commit, so an activation or a new training start must wait too."""
 
 
@@ -85,7 +140,7 @@ class UpstreamLimit(Enum):
 
     Purpose: ``reef.inference.http.upstream_limit`` makes it from a provider's reply. The evaluation endpoint sends a
     call that ``RATE`` refused again, and sends no call again that ``PAYMENT`` or ``ACCESS`` refused.
-    ``reef.api.errors`` relays it to the caller of a service route as that error ``code``.
+    ``reef.core.http.errors`` relays it to the caller of a service route as that error ``code``.
     """
 
     RATE = "rate_limit"
@@ -95,7 +150,7 @@ class UpstreamLimit(Enum):
 
 class UpstreamStatusError(ReefError):
     """An upstream service failed an inference request: it answered with an error status, or with a 2xx status
-    whose body is not one JSON object.
+    whose body is not a usable answer.
 
     Carries ``status`` so the service can hand the caller the upstream's own
     4xx and message rather than collapsing both into an opaque 500. That
@@ -111,10 +166,12 @@ class UpstreamStatusError(ReefError):
 
     ``status`` is the status that the service hands its caller. ``is_unusable_answer`` tells which of the two
     failures this is. When it is False, the upstream answered with an error status and ``status`` is that status.
-    When it is True, the upstream answered with a 2xx status whose body is not one JSON object: ``status`` is 502,
-    and ``retry_after_seconds`` and ``limit`` are None. The upstream processed that request, so a caller that sends
-    a refused request again does not send this one again. The constructor raises ``ValueError`` for another
-    combination. ``HttpInferenceHandler.post_json`` makes both kinds, and the evaluation endpoint reads the flag.
+    When it is True, the upstream answered with a 2xx status whose body is not a usable answer: it is not one JSON
+    object, or it is one without a usable sample or another field that the handler reads from it. ``status`` is
+    502, and ``retry_after_seconds`` and ``limit`` are None. The upstream processed that request, so a caller
+    that sends a refused request again does not send this one again. The constructor raises ``ValueError`` for
+    another combination. ``HttpInferenceHandler.post_json`` makes both kinds, ``TokenNativeChatHandler`` makes
+    the second kind for an answer without a usable sample, and the evaluation endpoint reads the flag.
     """
 
     def __init__(
@@ -141,6 +198,13 @@ class UpstreamStatusError(ReefError):
 
 class RuntimeConfigError(ConfigError):
     """A ``runtime`` section or a training component config is invalid or misses a required key."""
+
+
+#: The OpenAI error ``code`` of a context overflow, which Slime's rollout engine chat sets on its own HTTP 400.
+CONTEXT_LENGTH_EXCEEDED_CODE = "context_length_exceeded"
+#: The wording of a context overflow, which agents and LiteLLM match to end or compact their history. A chat that Reef
+#: answers itself (Tinker's sampler, Slime's rollout engines) starts the message of its HTTP 400 with it.
+CONTEXT_LENGTH_EXCEEDED = f"{CONTEXT_LENGTH_EXCEEDED_CODE}: the prompt exceeds this model's maximum context length."
 
 
 #: Delivery diagnostic retained by older records that stripped the abort finish reason.

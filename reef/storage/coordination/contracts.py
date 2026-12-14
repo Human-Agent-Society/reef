@@ -6,7 +6,7 @@ result and the progress entries (``reef.core.messages``). Producers build items 
 readers parse stored items with ``WorkKind.payload_of``, ``result_of`` and ``progress_of``, so that each stored
 object has one parser.
 
-Each queue's contract lives beside the code that runs its items. ``reef.api.contracts`` lists all of them, and the
+Each queue's contract lives beside the code that runs its items. ``reef.data.contracts`` lists all of them, and the
 services reference of the documentation is generated from that list.
 """
 
@@ -119,7 +119,7 @@ class QueueContract:
     kind of item, and no stored kind matches two of them. ``metadata`` maps each metadata key that code writes on the
     queue's items to one sentence about its value and its readers.
 
-    Purpose: the module that runs the queue's items defines it; ``reef.api.contracts`` lists it.
+    Purpose: the module that runs the queue's items defines it; ``reef.data.contracts`` lists it.
     """
 
     name: str

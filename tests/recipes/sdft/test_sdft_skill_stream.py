@@ -7,6 +7,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.support.config_helpers import offline_pipeline
+
+from reef.core.reports import TeacherContextReport
+from reef.samples.distill import DemonstrationSamples
+from reef.train.jobs import DistillJobData
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = REPO_ROOT / "recipes" / "sdft" / "examples" / "skill_stream"
@@ -76,3 +81,30 @@ def test_training_examples_and_evaluation_windows_follow_the_reference(skills) -
     assert skills.EVAL_MAX_TOKENS == {"tooluse": 1024, "science": 2048}
     with pytest.raises(ValueError, match="unknown task"):
         skills.load_split("medical", "train")
+
+
+@pytest.mark.unit
+def test_the_recipe_file_names_the_sdft_algorithm_and_its_stages(monkeypatch) -> None:
+    monkeypatch.setenv("SDFT_MODEL_PATH", "/models/qwen2.5-7b-instruct")
+    monkeypatch.setenv("SDFT_LR_DECAY_ITERS", "252")
+    # The stack binds every address, so it needs a token to start.
+    monkeypatch.setenv("REEF_TOKEN", "test-token")
+    pipeline = offline_pipeline(EXAMPLE / "serve.yaml")
+
+    assert pipeline.recipe.report_type is TeacherContextReport
+    assert isinstance(pipeline.pipeline.samples, DemonstrationSamples)
+    assert isinstance(pipeline.pipeline.jobs, DistillJobData)
+    assert pipeline.pipeline.samples.max_teacher_tokens == 8192
+    # On-policy: a sample of an artifact that no longer serves does not train.
+    assert pipeline.recipe.max_artifact_lag == 0
+    # Every sample kind gets the job parameters: Slime's built-in sdft algorithm with its options.
+    parameters = pipeline.pipeline.context.job_parameters
+    assert set(parameters) == {"trajectory", "task"}
+    assert parameters["trajectory"]["objective"] == "sdft"
+    assert parameters["trajectory"]["algorithm_options"] == {
+        "teacher": "self",
+        "divergence": "forward",
+        "importance-sampling-cap": "2.0",
+        "skip-response-tokens": "3",
+        "teacher-update-rate": "0",
+    }

@@ -38,9 +38,15 @@ from tests.routing.routing_fakes import (
 )
 from yarl import URL
 
-from reef.api.app import CONTROL_APPLICATION, create_app
-from reef.api.auth import create_authentication_middleware
-from reef.api.lifecycle import (
+from reef.config.settings import ServiceSettings
+from reef.control.api.app import CONTROL_APPLICATION, create_app
+from reef.control.api.request_handling import RequestHandling
+from reef.control.scenario.factory import ModelStart
+from reef.core import AgentRecord
+from reef.core.http.auth import create_authentication_middleware
+from reef.core.http.payload import read_object
+from reef.execution.listener import bind_listener
+from reef.routing.lifecycle import (
     INFERENCE_FINALIZATION,
     REQUEST_ACCEPTANCE,
     LifecycleSettings,
@@ -53,11 +59,6 @@ from reef.api.lifecycle import (
     register_admission,
     serve_managed,
 )
-from reef.api.payload import read_object
-from reef.api.request_handling import RequestHandling
-from reef.config.settings import ServiceSettings
-from reef.core import AgentRecord
-from reef.execution.listener import bind_listener
 from reef.routing.managed.deployment_controller import RoutingDeploymentController
 from reef.routing.managed.reef_lifecycle_client import (
     CANDIDATE_CHECK_PATH,
@@ -553,18 +554,18 @@ def test_cancelled_scenario_initialization_remains_in_finalization(
     snapshot = routing_adapter(tmp_path, "http://127.0.0.1:1").snapshot
     decision = RoutingDecision(snapshot.targets["student"], snapshot.version, "coding", "student", "explicit_pin")
 
-    def initialize(scenario: str):
+    def initialize(scenario: str, start: ModelStart | None = None):
         started.set()
         if not finish.wait(5):
             raise TimeoutError("test initialization was not released")
-        return original(scenario)
+        return original(scenario, start)
 
     monkeypatch.setattr(dispatcher, "get_or_create_scenario", initialize)
 
     async def run() -> None:
         writes = PendingWrites()
         service = RequestHandling(dispatcher, writes=writes)
-        task = asyncio.create_task(service.routed.scenario({"x-reef-scenario": "coding"}, decision))
+        task = asyncio.create_task(service.routed.scenario({"x-reef-scenario": "coding"}, decision, "student-v1"))
         await asyncio.to_thread(started.wait, 5)
         try:
             task.cancel()
@@ -941,7 +942,7 @@ import concurrent.futures
 import sys
 import threading
 from aiohttp import web
-from reef.api.lifecycle import LifecycleSettings, PendingWrites, RequestAcceptance, configure_owner_watch
+from reef.routing.lifecycle import LifecycleSettings, PendingWrites, RequestAcceptance, configure_owner_watch
 app = web.Application()
 state = RequestAcceptance(LifecycleSettings('test', 'generation', 'control', finalization_timeout_seconds=0.1), PendingWrites())
 configure_owner_watch(app, state, int(sys.argv[1]))
@@ -1309,7 +1310,7 @@ def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(tmp_
     policy = RoutingDeploymentSettings(deployment_id="unit-routing", selection_timeout_seconds=1)
     controller = RoutingDeploymentController(
         policy,
-        ServiceSettings(recipe="base", inference_timeout_s=6).routed_service(),
+        ServiceSettings(inference_timeout_s=6).routed_service(),
         FakeRuntime([]),
         registry_root=tmp_path / "registry",
     )
@@ -1348,7 +1349,7 @@ def test_an_open_whose_deadline_passes_during_readiness_stays_closed(
         lifecycle_timers.append(timer)
         return timer
 
-    monkeypatch.setattr("reef.api.lifecycle.asyncio", SimpleNamespace(**{**vars(asyncio), "timeout": kept_timer}))
+    monkeypatch.setattr("reef.routing.lifecycle.asyncio", SimpleNamespace(**{**vars(asyncio), "timeout": kept_timer}))
 
     async def run() -> None:
         # The provider check or the preview waits for this event.

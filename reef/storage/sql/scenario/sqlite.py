@@ -30,12 +30,14 @@ from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
-from reef.storage.sql.scenario.database import SQLScenarioDatabase
+from reef.storage.sql.scenario.database import SQLScenarioDatabase, move_older_recipes, move_older_samples_config
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
     evaluation_digest_table,
     evaluation_progress_table,
+    evaluation_recipe_call_table,
     evaluation_start_table,
+    evaluation_stop_reason_table,
     evaluation_table,
 )
 from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_table
@@ -60,6 +62,8 @@ EVALUATION_TABLE = ScopedTable(evaluation_table(_METADATA))
 EVALUATION_START_TABLE = ScopedTable(evaluation_start_table(_METADATA))
 EVALUATION_DIGEST_TABLE = evaluation_digest_table(_METADATA)
 EVALUATION_PROGRESS_TABLE = evaluation_progress_table(_METADATA)
+EVALUATION_RECIPE_CALL_TABLE = evaluation_recipe_call_table(_METADATA)
+EVALUATION_STOP_REASON_TABLE = evaluation_stop_reason_table(_METADATA)
 COMMIT_TABLE = ScopedTable(commit_table(_METADATA))
 
 
@@ -139,6 +143,9 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
                 # Serialize the table creation across concurrent openers.
                 self._connection.exec_driver_sql("BEGIN IMMEDIATE")
                 _METADATA.create_all(self._connection)
+                # A SQLite record database has no version: each open runs the moves, which find no row after the first.
+                move_older_samples_config(self._connection, _SCENARIO_SETTING)
+                move_older_recipes(self._connection, _SCENARIO_SETTING)
 
     @contextmanager
     def _transaction(self, *, write: bool) -> Iterator[Connection]:
@@ -167,7 +174,13 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
     def evaluation_store(self) -> SQLEvaluationStore:
         """Open the artifact evaluations in this database."""
         return SQLEvaluationStore(
-            self, EVALUATION_TABLE, EVALUATION_START_TABLE, EVALUATION_DIGEST_TABLE, EVALUATION_PROGRESS_TABLE
+            self,
+            EVALUATION_TABLE,
+            EVALUATION_START_TABLE,
+            EVALUATION_DIGEST_TABLE,
+            EVALUATION_PROGRESS_TABLE,
+            EVALUATION_RECIPE_CALL_TABLE,
+            EVALUATION_STOP_REASON_TABLE,
         )
 
     def commit_history(self) -> SQLCommitHistory:

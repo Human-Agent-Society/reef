@@ -6,8 +6,9 @@ deployment's Slime settings). A task job's driver, and a dataset job's, creates 
 component's Slime serving session, which holds the rollout engines and their
 GPUs across jobs; a driver of another job does so while a session runs, and
 otherwise places the job with Slime's own placement and starts no engines
-(``--rollout-num-gpus=0``). The driver trains the job with ``SlimeJobRunner``,
-which records its checkpoints in the directory, and writes the job's metrics to
+(``--rollout-num-gpus=0``). The driver starts the workers with the loss family
+of the job's objective and trains the job with ``SlimeJobRunner``
+(``start_slime_runner``), which records its checkpoints in the directory, and writes the job's metrics to
 ``driver-result.json``. When it exits, also on SIGTERM, it releases its workers
 and detaches from the session, or releases the GPUs it placed. A failed job
 exits with a non-zero status and the error on its output.

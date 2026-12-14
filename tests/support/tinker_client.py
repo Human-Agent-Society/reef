@@ -5,9 +5,9 @@ from __future__ import annotations
 
 from tests.support.chat_templates import CharTemplate
 
-from reef.integration.tinker.sampling import SampleResult, TinkerSampler
+from reef.integration.tinker.sampling import SampleResult, TinkerSampler, TinkerSamplers
 from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
-from reef.train.tinker_backend.client import TinkerClient
+from reef.train.tinker_backend.client import TinkerClient, TinkerModelClients
 
 
 MODEL = "Qwen/Qwen3-8B"
@@ -15,6 +15,21 @@ MODEL = "Qwen/Qwen3-8B"
 #: The untrained adapter that ``RemoteClient.initialize`` saves: what a root of an older Reef holds, and what a
 #: component without a seed pins in ``base/``.
 UNTRAINED = TinkerCheckpoint(MODEL, 32, "tinker://base/state", "tinker://base/sampler")
+
+
+class SameSampler(TinkerSamplers):
+    """The samplers of a serving runtime in a test: ``sampling`` for every model, closed once."""
+
+    def __init__(self, sampling: TinkerSampler) -> None:
+        self.sampling = sampling
+        self.models: list[str] = []
+
+    def sampler(self, model: str) -> TinkerSampler:
+        self.models.append(model)
+        return self.sampling
+
+    def close(self) -> None:
+        self.sampling.close()
 
 
 class RemoteClient(TinkerClient, TinkerSampler):
@@ -71,3 +86,40 @@ class RemoteClient(TinkerClient, TinkerSampler):
 
     def close(self):
         self.closed = True
+
+
+class ModelClients(TinkerModelClients):
+    """A ``RemoteClient`` of each model that a call names, both its training client and its sampler, as
+    ``TinkerSDKModelClients`` makes SDK clients; ``made`` maps each model to its client."""
+
+    def __init__(self) -> None:
+        self.made: dict[str, RemoteClient] = {}
+
+    def client(self, model: str) -> RemoteClient:
+        return self.made.setdefault(model, RemoteClient())
+
+    def sampler(self, model: str) -> RemoteClient:
+        return self.client(model)
+
+    @property
+    def samples(self) -> bool:
+        return True
+
+    def close(self) -> None:
+        for client in self.made.values():
+            client.close()
+
+
+class ModelSamplers(TinkerSamplers):
+    """A ``RemoteClient`` sampler of each model that a call names, as ``TinkerSDKSamplers`` makes SDK samplers;
+    ``made`` maps each model to its sampler."""
+
+    def __init__(self) -> None:
+        self.made: dict[str, RemoteClient] = {}
+
+    def sampler(self, model: str) -> RemoteClient:
+        return self.made.setdefault(model, RemoteClient())
+
+    def close(self) -> None:
+        for sampler in self.made.values():
+            sampler.close()

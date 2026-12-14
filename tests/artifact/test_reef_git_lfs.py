@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -32,7 +33,8 @@ from reef.artifact import (
 )
 from reef.artifact.composite import compose_snapshot, link_or_copy
 from reef.artifact.git_client import GitClient
-from reef.artifact.git_lfs import HUB_REFS, LocalLFSObjects, _GitWorkspace, local_directory, same_file, token_config
+from reef.artifact.git_lfs import token_config
+from reef.artifact.git_lfs_workspace import HUB_REFS, GitWorkspace, LocalLFSObjects, local_directory, same_file
 from reef.core.plugins import PluginConfigError
 
 
@@ -775,6 +777,40 @@ def test_a_token_authorizes_its_https_host_only_and_stays_out_of_commands(tmp_pa
         token_config("git@huggingface.co:org/artifacts", token)
 
 
+def test_a_git_command_does_not_ask_a_terminal_for_a_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GIT_TERMINAL_PROMPT", raising=False)
+    client = GitClient(tmp_path)
+    shown = (sys.executable, "-c", "import os; print(os.environ['GIT_TERMINAL_PROMPT'])")
+    assert client.run(shown) == "0"
+    # The setting of the process, and then the setting of one call, replace the default.
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "1")
+    assert client.run(shown) == "1"
+    assert client.run(shown, environment={"GIT_TERMINAL_PROMPT": "0"}) == "0"
+
+
+def test_a_command_that_the_system_cannot_start_is_an_artifact_error(tmp_path: Path) -> None:
+    client = GitClient(tmp_path)
+    with pytest.raises(ArtifactPublicationError, match="command failed: reef-no-such-command"):
+        client.run(("reef-no-such-command",))
+    with pytest.raises(ArtifactSourceError, match="command failed: reef-no-such-command"):
+        client.run(("reef-no-such-command",), source_error=True)
+
+
+def test_a_failed_command_without_standard_error_names_the_system_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failed_run(*args: object, **kwargs: object) -> object:
+        raise subprocess.CalledProcessError(1, ["git", "status"], stderr="")
+
+    monkeypatch.setattr(subprocess, "run", failed_run)
+    with pytest.raises(
+        ArtifactPublicationError, match=r"Command '\['git', 'status'\]' returned non-zero exit status 1"
+    ):
+        GitClient(tmp_path).run(("git", "status"))
+
+
 def run_git_with(client: GitClient, *args: str) -> str:
     """``client``'s output of ``git args``, or empty when git finds nothing."""
     try:
@@ -1290,9 +1326,9 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
             )
 
     pushing, release = Event(), Event()
-    push, push_with_lease = _GitWorkspace.push, _GitWorkspace.force_push_with_lease
+    push, push_with_lease = GitWorkspace.push, GitWorkspace.force_push_with_lease
 
-    def pause(workspace: _GitWorkspace) -> None:
+    def pause(workspace: GitWorkspace) -> None:
         if workspace.work_dir != writer_work_dir:
             return
         # The LFS pre push hook uploads the clone's objects: the repository holds them, and no ref yet.
@@ -1305,12 +1341,12 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
         pushing.set()
         assert release.wait(30)
 
-    def paused_push(workspace: _GitWorkspace, *refs: str, uploads_lfs: bool = True) -> None:
+    def paused_push(workspace: GitWorkspace, *refs: str, uploads_lfs: bool = True) -> None:
         if not any(ref.startswith(":") for ref in refs):
             pause(workspace)
         push(workspace, *refs, uploads_lfs=uploads_lfs)
 
-    def paused_push_with_lease(workspace: _GitWorkspace, lease: str, *refs: str, uploads_lfs: bool = True) -> None:
+    def paused_push_with_lease(workspace: GitWorkspace, lease: str, *refs: str, uploads_lfs: bool = True) -> None:
         pause(workspace)
         push_with_lease(workspace, lease, *refs, uploads_lfs=uploads_lfs)
 
@@ -1342,8 +1378,8 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
             return listed
 
     lfs_objects = LocalLFSObjects(remote)
-    monkeypatch.setattr(_GitWorkspace, "push", paused_push)
-    monkeypatch.setattr(_GitWorkspace, "force_push_with_lease", paused_push_with_lease)
+    monkeypatch.setattr(GitWorkspace, "push", paused_push)
+    monkeypatch.setattr(GitWorkspace, "force_push_with_lease", paused_push_with_lease)
     with ThreadPoolExecutor(1) as pool:
         if starts == "before the pass":
             started = pool.submit(write)

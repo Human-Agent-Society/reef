@@ -11,6 +11,7 @@ import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Self
 
@@ -29,12 +30,66 @@ class ScenarioStoreConflictError(ReefError):
     """A commit's expected commit number or content conflicts with the stored history."""
 
 
+#: The sections that a recipe file places beside ``recipe``. A scenario mount stores them under their names.
+RECIPE_FILE_SECTIONS = ("pipeline", "activation", "recipes", "run_policy")
+#: All keys in a mount except ``implementation`` and ``report`` hold an object.
+RECIPE_OBJECT_KEYS = ("config", "samples", "jobs", "algorithm", *RECIPE_FILE_SECTIONS)
+RECIPE_KEYS = ("implementation", "report", *RECIPE_OBJECT_KEYS)
+
+
+#: The recipe class that a mount of a removed built-in recipe names instead (``OLDER_BUILTIN_RECIPES``).
+WEIGHT_TRAINING_RECIPE = "reef.control.recipe:WeightTrainingRecipe"
+
+
+@dataclass(frozen=True)
+class OlderBuiltinRecipe:
+    """The recipe-file values that a removed built-in recipe class gave a ``WeightTrainingRecipe``.
+
+    Values: ``report`` is the class reference of the report type, or None for none. ``samples`` and ``jobs`` are the
+    class references of the pipeline's stages. ``objective`` is the objective of each job, or None when the mount
+    names it. ``job_parameter_kinds`` is the kinds that get the job parameters, or None for every kind.
+
+    Purpose: ``reef.storage.sql.scenario.database.move_older_recipes`` writes them into a stored mount that names
+    the class, and ``reef.control.recipe.registry.recipe_class_for`` names them in its error for the class.
+    """
+
+    report: str | None
+    samples: str
+    jobs: str
+    objective: str | None = None
+    job_parameter_kinds: tuple[str, ...] | None = None
+
+
+#: The built-in recipe classes that Reef removed, by their class reference, with the values that each gave.
+OLDER_BUILTIN_RECIPES: Mapping[str, OlderBuiltinRecipe] = {
+    "reef.control.recipe.sft:SFTRecipe": OlderBuiltinRecipe(
+        report="reef.core.reports:TeacherContextReport",
+        samples="reef.samples.sft:SFTSamples",
+        jobs="reef.train.jobs.sft:SFTJobData",
+        objective="sft",
+        job_parameter_kinds=("trajectory",),
+    ),
+    "reef.control.recipe.dataset:DatasetRecipe": OlderBuiltinRecipe(
+        report=None,
+        samples="reef.samples:NoSamples",
+        jobs="reef.train.jobs.dataset:DatasetJobData",
+        objective="slime_dataset",
+    ),
+    "reef.control.recipe.generated_tasks:GeneratedTaskRecipe": OlderBuiltinRecipe(
+        report="reef.core.reports:ScoredRolloutReport",
+        samples="reef.samples.generated_tasks:GeneratedTaskSamples",
+        jobs="reef.train.jobs.generated_tasks:GeneratedTaskJobData",
+    ),
+}
+
+
 @dataclass(frozen=True)
 class ScenarioSettings:
     """The settings of one scenario, kept with its records and commits.
 
-    ``training_mode`` is the selected mode (``None`` selects the recipe's
-    default). ``artifact_evaluation`` is the
+    ``training_mode`` is a string or ``None``, which Reef ignores since RFC #2117: a scenario runs the training
+    mode of the recipe that it mounts. The field stays so that stored settings still parse, and so that a write
+    keeps the stored value. Reef sets no new value. A later release removes the field. ``artifact_evaluation`` is the
     ``ArtifactEvaluationSettings`` as JSON that Reef evaluates each new
     artifact with (``None`` evaluates none). ``activation`` is the scenario's
     own activation rule as JSON: ``{"module": <built-in rule>, "config": {...}}``.
@@ -46,10 +101,14 @@ class ScenarioSettings:
     the deployment's values (RFC #1097); the scenario registry checks it with the runtime before it stores it.
     ``serves`` is a boolean. When it is true, control asks inference to serve the scenario's active selection and
     the artifacts beside it. When it is false, the scenario serves nothing: control withdraws its routes, and no
-    artifact answers its inference requests. ``record2sample_config`` maps the name of a component of the scenario
+    artifact answers its inference requests. ``samples_config`` maps the name of a component of the scenario
     to a JSON object. Each key of that object replaces the same key of the deployment's
-    ``recipe.samples`` for the trainer of that component. An empty mapping changes no trainer.
-    Construction checks these types, and keeps its own copies of ``record2sample_config``.
+    ``recipe.samples`` for the trainer of that component. An empty mapping changes no trainer. ``recipe`` is the
+    recipe that the scenario mounts, as a JSON object with keys of ``RECIPE_KEYS``: ``implementation``, a non-empty
+    string, is required. ``report`` is a string. The other keys hold the objects of the ``recipe`` section and
+    the sections beside it (``RECIPE_FILE_SECTIONS``). ``None`` mounts no recipe: the scenario runs the deployment's
+    recipe. The scenario registry loads and checks the recipe before it stores it.
+    Construction checks these types, and keeps its own copies of ``samples_config`` and ``recipe``.
 
     Purpose: the scenario registry and the dispatcher write the settings
     through ``ScenarioStorage.write_settings`` and read them back when a
@@ -62,7 +121,8 @@ class ScenarioSettings:
     owner: str | None = None
     serving_config: ServingConfig = field(default_factory=ServingConfig)
     serves: bool = True
-    record2sample_config: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    samples_config: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    recipe: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.training_mode is not None and not isinstance(self.training_mode, str):
@@ -77,17 +137,52 @@ class ScenarioSettings:
             raise ValueError("scenario settings serving_config must be a ServingConfig")
         if not isinstance(self.serves, bool):
             raise ValueError("scenario settings serves must be a boolean")
-        configs = self.record2sample_config
+        configs = self.samples_config
         if not isinstance(configs, Mapping) or not all(
             isinstance(component, str) and component and isinstance(config, Mapping)
             for component, config in configs.items()
         ):
-            raise ValueError("scenario settings record2sample_config maps component names to objects")
+            raise ValueError("scenario settings samples_config maps component names to objects")
         try:
             copied = json.loads(json.dumps(configs, allow_nan=False))
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"scenario settings record2sample_config must encode as JSON: {exc}") from exc
-        object.__setattr__(self, "record2sample_config", copied)
+            raise ValueError(f"scenario settings samples_config must encode as JSON: {exc}") from exc
+        object.__setattr__(self, "samples_config", copied)
+        if self.recipe is not None:
+            object.__setattr__(self, "recipe", checked_recipe(self.recipe))
+
+
+def recipe_sha256(recipe: Mapping[str, Any] | None) -> str | None:
+    """Identify the public mount before resolving defaults. No mount has no digest.
+
+    Use ASCII escapes and compact, sorted JSON. This preserves distinctions that mapping equality misses,
+    such as ``true`` and ``1``.
+    """
+    if recipe is None:
+        return None
+    return sha256(json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def checked_recipe(recipe: object) -> dict[str, Any]:
+    """A copy of ``recipe`` when it has the shape of ``ScenarioSettings.recipe``. Raise ``ValueError`` otherwise."""
+    if not isinstance(recipe, Mapping):
+        raise ValueError("scenario settings recipe must be an object or null")
+    unknown = sorted(set(recipe) - set(RECIPE_KEYS))
+    if unknown:
+        raise ValueError(f"scenario settings recipe takes the keys {', '.join(RECIPE_KEYS)}, not {unknown}")
+    implementation = recipe.get("implementation")
+    if not isinstance(implementation, str) or not implementation.strip():
+        raise ValueError("scenario settings recipe.implementation must be a non-empty string")
+    if "report" in recipe and not isinstance(recipe["report"], str):
+        raise ValueError("scenario settings recipe.report must be a string")
+    for key in RECIPE_OBJECT_KEYS:
+        if key in recipe and not isinstance(recipe[key], Mapping):
+            raise ValueError(f"scenario settings recipe.{key} must be an object")
+    try:
+        copied: dict[str, Any] = json.loads(json.dumps(dict(recipe), allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"scenario settings recipe must encode as JSON: {exc}") from exc
+    return copied
 
 
 class ScenarioStore(ABC):
@@ -239,4 +334,11 @@ class ScenarioStorage(Plugin, ABC):
         """Release shared storage resources; repeated closes are harmless."""
 
 
-__all__ = ["ScenarioSettings", "ScenarioStorage", "ScenarioStore", "ScenarioStoreConflictError"]
+__all__ = [
+    "ScenarioSettings",
+    "ScenarioStorage",
+    "ScenarioStore",
+    "ScenarioStoreConflictError",
+    "checked_recipe",
+    "recipe_sha256",
+]

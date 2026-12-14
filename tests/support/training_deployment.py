@@ -11,6 +11,7 @@ from reef.core.config import config_option
 from reef.inference.registry import RuntimeFactory
 from reef.train.component import TrainingBackendFacts, TrainingComponentFactory
 from reef.train.deployment import InProcessTrainingDeployment
+from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS as SLIME_ALGORITHMS
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,8 @@ class LocalDeployment(InProcessTrainingDeployment):
 
     component_type = "tests.support.training_deployment:component_factory"
     default_serving = "trainer"
+    # Each scenario names the model that it trains.
+    trains_scenario_models = True
 
     def trainer_serving_config(self, settings):
         return {"type": LocalServingFactory.kind}
@@ -107,6 +110,14 @@ class LocalFacts(TrainingBackendFacts):
 
     def parameters_schema(self, kind):
         return None
+
+    @property
+    def algorithm_backend(self):
+        return "slime"
+
+    @property
+    def builtin_algorithms(self):
+        return frozenset(SLIME_ALGORITHMS)
 
     @property
     def start_files(self):

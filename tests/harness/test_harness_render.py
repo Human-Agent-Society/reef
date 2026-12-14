@@ -458,7 +458,7 @@ def test_dsh_command_frontmatter_that_cannot_be_written_again_is_refused(monkeyp
     monkeypatch.setattr(dsh_render.yaml, "dump", deep)
     text = "---\nname: chat\ndescription: Chat\n---\nBody\n"
     with pytest.raises(RenderError, match="cannot write again"):
-        dsh_render._with_frontmatter("dsh-agents/skills/chat/SKILL.md", text, True)
+        dsh_render.with_dsh_frontmatter("dsh-agents/skills/chat/SKILL.md", text, True)
 
 
 @pytest.mark.parametrize(
@@ -690,7 +690,7 @@ def test_opencode_render_admits_the_model_binding(api: str) -> None:
     config_json = json.loads(files["opencode/opencode.json"])
     assert config_json["model"] == "reef/served"
     assert set(config_json["provider"]["reef"]["models"]) == {"served", "other/big"}
-    assert config_json["provider"]["reef"]["models"]["other/big"]["limit"]["output"] == binding.max_output_tokens
+    assert config_json["provider"]["reef"]["models"]["other/big"]["limit"]["output"] == binding.reply_tokens
 
 
 def test_opencode_validation_refuses_a_tree_that_copies_the_binding() -> None:

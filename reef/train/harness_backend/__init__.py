@@ -22,8 +22,10 @@ What a method sees: ``contract`` defines what a method implements
 the ``Services``); ``workspace`` is the job's directory (``Workspace``,
 ``Trace``), where the method also writes what it says about its job
 (``write_output``). ``agent`` runs the deployment's coding agent for a method
-(``evolution.agent``) and holds ``AgentMethod``, a method that is a folder of
-prompts.
+(``harness.agent``) and holds ``AgentMethod``, a method that is a folder of
+prompts. ``methods`` holds the built-in methods, which a recipe names by
+their names (``BUILTIN_METHODS``): ``ace``, ``gepa``, ``meta_harness``,
+``reasoning_bank`` and ``reefine``.
 
 The rest supports a job: ``services`` implements the services of a job, ``calls``
 its model budget, ``state`` the committed algorithm state, and ``records`` the
@@ -35,15 +37,7 @@ publication policies are ``reef.evaluation.harness``.
 
 from reef.harness.gateway import ModelCalls
 from reef.train.harness_backend.agent.method import AgentMethod
-from reef.train.harness_backend.contract import (
-    AgentExecution,
-    AgentOutcome,
-    HarnessAlgorithm,
-    HarnessJob,
-    Method,
-    MethodJob,
-    Services,
-)
+from reef.train.harness_backend.contract import AgentExecution, AgentOutcome, HarnessAlgorithm, HarnessJob, Services
 from reef.train.harness_backend.workspace import Trace, Workspace
 
 __all__ = [
@@ -52,8 +46,6 @@ __all__ = [
     "AgentOutcome",
     "HarnessAlgorithm",
     "HarnessJob",
-    "Method",
-    "MethodJob",
     "ModelCalls",
     "Services",
     "Trace",

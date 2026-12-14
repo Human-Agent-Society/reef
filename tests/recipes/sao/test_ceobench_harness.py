@@ -1134,11 +1134,16 @@ def test_task_pins_the_upstream_commit_and_ships_no_credentials() -> None:
             assert "sk-ant-" not in text and "AKIA" not in text, path
     serve = (EXAMPLE_DIR / "serve.yaml").read_text(encoding="utf-8")
     deployment = yaml.safe_load(serve)
-    assert deployment["recipe"]["implementation"] == "recipes.sao.recipe:SAORecipe"
-    # About a week of decision turns per step; the driver's batch sizes read the one value.
-    assert deployment["training"]["config"]["global_batch_size"] == 8
-    options = deployment["training"]["options"]
-    assert options["global-batch-size"] == options["rollout-batch-size"] == "${training.config.global_batch_size}"
+    # The recipe is in the recipe file that run.sh mounts on the rollout's scenario; a job is one optimizer step.
+    recipe = yaml.safe_load((EXAMPLE_DIR / "recipe.yaml").read_text(encoding="utf-8"))["recipe"]
+    assert recipe["implementation"] == "reef.control.recipe:WeightTrainingRecipe"
+    assert recipe["config"]["job-parameters"]["objective"] == "sao"
+    # About a week of decision turns per step.
+    options = recipe["config"]["job-parameters"]["options"]
+    assert (
+        recipe["jobs"]["job-samples"] == int(options["global-batch-size"]) == int(options["rollout-batch-size"]) == 8
+    )
+    assert not options.keys() & deployment["training"]["options"].keys()
 
 
 @pytest.mark.unit

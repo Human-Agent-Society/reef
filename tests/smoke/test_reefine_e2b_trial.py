@@ -7,17 +7,17 @@ import os
 
 import pytest
 
-from recipes.beta.reefine.agent import launch_pi
 from reef.execution.sandbox.config import build_executor
 from reef.execution.sandbox.e2b import E2BExecutor
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.vendor_install import AdapterProgram
+from reef.train.harness_backend.methods.reefine.agent import launch_pi
 
 pytestmark = pytest.mark.skipif(os.environ.get("REEF_TEST_E2B") != "1", reason="opt-in paid E2B/OpenRouter test")
 
 
 def test_reefine_scripted_trial_uses_node_in_the_shared_session(tmp_path):
-    executor, _ = build_executor({"executor": "e2b"}).for_program(AdapterProgram(get_adapter("pi")))
+    executor, _ = build_executor({"provider": "e2b"}).for_program(AdapterProgram(get_adapter("pi")))
     assert isinstance(executor, E2BExecutor)
     session = executor.open()
     root = tmp_path / "trial"

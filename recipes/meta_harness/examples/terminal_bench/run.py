@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
@@ -13,25 +14,27 @@ from pathlib import Path
 from typing import Any
 
 from harness import benchmark
-from recipes.meta_harness.population import search_population
-from recipes.meta_harness.recipe import MetaHarnessRecipe
 from reef.artifact import GitLFSRepositoryBackend
 from reef.config.loading import load_config
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.config import recipe_config_from_file_layout
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.loading import build_recipe
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
+from reef.control.trainers.job_loop import JobLoopState
 from reef.evaluation.harness import History
 from reef.harness.adapters import get_adapter
 from reef.harness.tree import HarnessTree, render_tree
 from reef.inference.http import InferenceProxyRuntime
-from reef.recipe.config import recipe_config_from_file_layout
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.loading import build_recipe
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.component import HISTORY_DIR, HarnessTrainingComponent
-from reef.train.jobs import JobLoopState
+from reef.train.harness_backend.methods.meta_harness import MetaHarness
+from reef.train.harness_backend.methods.meta_harness.population import search_population
+from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 HERE = Path(__file__).resolve().parent
 SCENARIO = "terminal-bench"
@@ -43,8 +46,12 @@ DEFAULT_STEPS = 4
 
 
 def configuration(tasks: tuple[str, ...], repeats: int | None) -> dict[str, Any]:
-    """The deployment's recipe sections with the seed path, the selected tasks and the repeats filled in."""
-    sections = recipe_config_from_file_layout(load_config(HERE / "terminal_bench.yaml"))
+    """The recipe file's sections with the seed path, the selected tasks and the repeats filled in, and the
+    deployment's harness and sandbox sections under ``harness`` and ``sandbox``."""
+    config = load_config(HERE / "serve.yaml")
+    sections = recipe_config_from_file_layout(load_config(HERE / "recipe.yaml"))
+    sections["harness"] = dict(config["harness"])
+    sections["sandbox"] = dict(config.get("sandbox") or {})
     evolution = sections["evolution"]
     evaluation = evolution["evaluation"]
     evolution["seed"] = str(SEED)
@@ -64,24 +71,34 @@ def campaign_id(sections: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
-def load_recipe(sections: Mapping[str, Any], directory: Path) -> tuple[MetaHarnessRecipe, LiveObjects]:
+def load_recipe(sections: Mapping[str, Any], directory: Path) -> tuple[HarnessEvolutionRecipe, LiveObjects]:
     """Load the recipe, and build the runtime and the harness training component that run it, with deployment
     credentials, never candidate credentials; the history lives in ``directory``."""
     config = json.loads(json.dumps(sections))
-    config["evolution"]["state_dir"] = str(directory / "harness")
+    sandbox = config.pop("sandbox", {})
+    deployment = dataclasses.replace(
+        HarnessDeploymentSettings.from_config(
+            {**config["harness"], "state_dir": str(directory / "harness")}, setting="harness"
+        ),
+        run_sandbox=sandbox.get("harness-runs", {}),
+        agent_sandbox=sandbox.get("harness-agent"),
+    )
     runtime = InferenceProxyRuntime(
         model_path=os.environ["REEF_MODEL"],
         base_url=os.environ["REEF_UPSTREAM_URL"],
         api_key=os.environ.get("REEF_UPSTREAM_API_KEY") or None,
         inference_timeout_s=config["evolution"]["evaluation"]["task_timeout_s"],
     )
-    # The recipe class fixes the method, the request-started jobs and the selection on mean scores.
+    # The recipe file names the method, the request-started jobs and the selection on mean scores.
     recipe = build_recipe(config["implementation"], config=config)
-    if not isinstance(recipe, MetaHarnessRecipe):
-        raise TypeError("the example runs the Meta-Harness recipe")
-    # The recipe is configuration; the harness training component builds the method and the scorer from it.
+    if not isinstance(recipe, HarnessEvolutionRecipe) or recipe.method_reference().plugin_class is not MetaHarness:
+        raise TypeError("the example runs the harness evolution recipe with the method meta_harness")
+    # The deployment's harness section builds the component; the component builds the method and the scorer of
+    # each job from the recipe's job settings.
     component = HarnessTrainingComponent.from_settings(
-        recipe.harness_settings(), harness_models(recipe, LiveObjects(runtime=runtime)), environ=os.environ
+        deployment,
+        harness_models(deployment, LiveObjects(runtime=runtime), os.environ, model_name=None),
+        environ=os.environ,
     )
     return recipe, LiveObjects(runtime=runtime, harness_component=component, harness_facts=component.facts)
 
@@ -95,7 +112,6 @@ def open_campaign(recipe: HarnessEvolutionRecipe, live: LiveObjects, directory: 
     cycle would commit the same step a second time.
     """
     return Dispatcher(
-        recipe,
         GitLFSRepositoryBackend.factory(
             directory / "artifacts.git",
             work_dir=directory / "artifact-work",
@@ -108,6 +124,7 @@ def open_campaign(recipe: HarnessEvolutionRecipe, live: LiveObjects, directory: 
         coordination=open_coordination(
             "sqlite", agent_record_dir=str(directory / "reef-data"), record_database_url=None
         ),
+        recipes=FixedRecipe(recipe),
     )
 
 
@@ -116,10 +133,12 @@ def steps_done(scenario: Scenario) -> int:
     return JobLoopState.from_dict(scenario.trainer.state).finished_jobs
 
 
-def search_history(scenario: Scenario, recipe: HarnessEvolutionRecipe) -> History:
-    """The search history that the harness training component keeps for the scenario, as its last step left it."""
+def search_history(scenario: Scenario, directory: Path) -> History:
+    """The search history that the harness training component keeps for the scenario under the campaign
+    ``directory``, as its last step left it."""
     # The example runs every service in one process, so it reads the component's own directory.
-    root = recipe.evolution.component_state_dir(scenario.name, scenario.components.files_component or "harness")
+    deployment = HarnessDeploymentSettings(state_dir=str(directory / "harness"))
+    root = deployment.component_state_dir(scenario.name, scenario.components.files_component or "harness")
     return History.open(root / HISTORY_DIR)
 
 
@@ -159,7 +178,7 @@ def write_summary(scenario: Scenario, recipe: HarnessEvolutionRecipe, directory:
     if not done:
         return {}
     step = done + 1
-    history = search_history(scenario, recipe)
+    history = search_history(scenario, directory)
     head = served_tree(scenario).checksum()
     members = search_population(history, head, step, recipe.configured_tasks())
     summary = {

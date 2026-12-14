@@ -1,231 +1,132 @@
 # Recipes and examples
 
-Setup, once per example directory (installs the example's harness and its
-declared dependencies, including `reef-client` and, where used,
-[reef-eval](https://github.com/Human-Agent-Society/reef-eval)):
+This directory is Reef's cookbook. It holds two kinds of directory:
+
+- **A recipe**: a package with a recipe class. A recipe is control's part of learning: what a report becomes, when a
+  job starts, and which version serves. It names the training algorithm that trains each job
+  ([How Reef works](../docs/getting-started/concepts.rst)).
+- **The examples of an algorithm**: a README and the examples that run one training algorithm. A training algorithm,
+  such as a loss on Slime or Tinker, or a harness evolution method, belongs to its training backend. It is a built-in
+  of the backend and ships with `reef-infra`. Each example's recipe file names Reef's generic recipe and the algorithm
+  by its name.
+
+The recipe packages and the examples do not ship in the Reef wheel: run them from a Reef checkout.
+
+## Run an example
+
+Each example directory holds two files, and optionally a launcher:
+
+- `serve.yaml`: the deployment file, which `reef serve` reads.
+- `recipe.yaml`: the recipe file, which the example's scenario mounts.
+- `run.sh` (optional): starts Reef from `serve.yaml`, mounts `recipe.yaml` on the scenario, and runs the loop
+  (`run.py`). An example without one, such as `minimal/`, has a client script or a README that gives the commands.
+
+Set up an example that has a `run.sh` once, then run it:
 
 ```bash
-pip install -e .
+cd recipes/sao/examples/imo_answerbench
+pip install -e .     # the example's harness and its dependencies, such as reef-client and reef-eval
+./run.sh
 ```
 
-Then `./run.sh` — it starts Reef (the example's stack YAML) and runs the loop
-(`run.py`).
+Most `run.sh` scripts keep their state and logs in `./work`. Each example's README says what it needs (GPUs, a model
+key, Docker) and what it prints. A few drivers, such as GEPA's and Meta-Harness's, run the Reef server inside `run.py`.
 
-The catalog below groups recipes by the **task type** they serve and by
-**what they evolve**, model weights or the agent harness. Weight recipes need
-the GPU training stack, while harness recipes need only a model endpoint.
-[SFT](../docs/user-guide/recipes/sft.rst) ships with `reef-infra`, and every
-other recipe here is a cookbook package. [Basic](#basic) is the
-record-only starting stack and stays outside the catalog, and
-[beta recipes](#beta-recipes) join it once they publish learning results. The
-root [README](../README.md#-recipes-and-examples) and the
-[recipes guide](../docs/user-guide/recipes.rst) show the same catalog.
-To write a recipe, copy [minimal](minimal/), the smallest complete weight
-recipe, and read [Write a recipe](../docs/developer-guide/write-a-recipe.rst).
+To run the two files by hand:
 
-## Open-ended discovery
+```bash
+reef serve -c recipes/<directory>/examples/<example>/serve.yaml
+reef scenario mount <scenario> recipes/<directory>/examples/<example>/recipe.yaml
+```
 
-One hard problem with a measurable objective and no known answer, where the
-recipe makes repeated attempts and trains on those attempts at test time.
+## The catalog
 
-| Recipe | Evolves | Code | Docs | Example |
+A recipe file names the algorithm of each job: `recipe.config.job-parameters.objective` for weights, and
+`recipe.config.evolution.method` for a harness. A recipe class can name the algorithm instead. Weight algorithms need
+the GPU training stack or Tinker. Harness methods need only a model endpoint. The root
+[README](../README.md#-recipes-and-examples) and the [recipes guide](../docs/user-guide/recipes.rst) show the same
+catalog.
+
+### Recipes
+
+Beta recipes are marked (beta). They stay under `recipes/beta/` until they publish complete, reproducible learning
+results. Their integration and smoke tests check the wiring, not the learning performance.
+
+| Recipe | Task type | What the recipe decides | Algorithm | Example |
 |---|---|---|---|---|
-| TTT-Discover | model weights | [`recipes/tttd/`](tttd/) | [TTT-Discover](tttd/README.md) | [TTT-Discover on circle packing and Erdős minimum overlap](tttd/examples/tttd/README.md) |
-| Guidance-TTT | guidance-model weights; the executor stays frozen | [`recipes/tttd/`](tttd/) | [Guidance-TTT](tttd/examples/guidance_ttt/README.md) | [Guidance-TTT on TriMul](tttd/examples/guidance_ttt/README.md) |
+| [minimal](minimal/README.md) | Every task type; the template for a new recipe | A reported run that passes your check is one sample. Each new version serves at once. | `sft` | [Slime and Tinker](minimal/examples/) |
+| [TTT-Discover](tttd/README.md) | Open-ended discovery | The scored attempts of one step form a grid of groups. One complete grid is one job. | `tttd` | [Circle packing and Erdős minimum overlap](tttd/examples/tttd/README.md); [Guidance-TTT](tttd/examples/guidance_ttt/README.md) on TriMul, where a guidance model trains and the executor stays frozen |
+| [OpenClaw-RL](openclawrl/README.md) | Online learning from usage | A judge model scores each turn of a session from what follows it. Each judged turn is one sample. The agent sends no report. | `openclawrl` | [GSM8K homework stream](openclawrl/examples/openclawrl/README.md) |
+| [CORAL TTT](beta/coral/README.md) (beta) | Open-ended discovery | [CORAL](https://github.com/Human-Agent-Society/CORAL) agents make graded attempts in git worktrees. The sibling attempts of one parent commit form one group. | `tttd` | [`coral_demo`](beta/coral/examples/coral_demo/), with a no-GPU smoke run |
+| [Reefine](beta/reefine/README.md) (beta) | Requests in plain language | Each request starts one job. A person activates a tree that changes a code extension. | `reefine` | [Example](beta/reefine/examples/README.md) |
+| [AutoEnvScaling](beta/autoenvscaling/README.md) (beta) | Generated tasks | A pi coding agent rebuilds recorded coding-agent sessions as Harbor tasks, and revises each task until its oracle and nop checks pass. | `slime_dataset` on Slime; its own algorithm on Tinker | [Recorded sessions and TMax seeds](beta/autoenvscaling/examples/) |
+| [Continual environments](beta/continual_envs/README.md) (beta) | Generated tasks | The failed sessions of each window of live traffic become Harbor tasks. The next window is the traffic of the trained policy. | `slime_dataset` | [TerminalWorld](beta/continual_envs/examples/terminalworld/) |
+| [SPADE](beta/spade/README.md) (beta) | Generated tasks | One policy writes Harbor tasks and learns in them ([arXiv:2608.19197](https://arxiv.org/abs/2608.19197)). | A Tinker algorithm of your own | [Tinker](beta/spade/examples/tinker/) |
 
-[TTT-Discover](tttd/examples/tttd/README.md) separates a normal, service-agnostic rollout
-harness from its Reef adapter. It demonstrates grouped discovery rollouts,
-continuous evaluation, exact inference-to-report references, and
-paper-faithful PUCT state reuse. Its README keeps the formal circle-packing
-runs and an Erdős run, with the stored W&B history.
+AutoEnvScaling, Continual environments and SPADE are task generators: each names Reef's generated-task classes and its
+generator in `recipe.samples.generator` ([Generated tasks](../docs/user-guide/recipes/generated-tasks.rst)).
 
-[Guidance-TTT](tttd/examples/guidance_ttt/README.md) trains a summary-only Qwen guidance
-policy while a frozen external execution model writes verifier-scored
-programs. It demonstrates how to attach an execution model without adding it
-to Reef's training or inference-token capture path.
+### Algorithms
 
-## Offline tasks with a known answer
+Each algorithm is a built-in of its backend. A recipe file names it by the name in the first column.
 
-Independent tasks from a fixed set, each with a reference answer. The recipe
-samples one job's responses through Reef, trains on them, and serves the next
-responses from the update.
-
-| Recipe | Evolves | Code | Docs | Example |
+| Algorithm | Backend | Task type | What it trains | Example |
 |---|---|---|---|---|
-| SAO | model weights | [`recipes/sao/`](sao/) | [SAO](sao/README.md) | [SAO on IMOAnswerBench](sao/examples/imo_answerbench/README.md), [SAO on CEO-Bench](sao/examples/ceobench/README.md) |
-| SDFT | model weights | [`recipes/sdft/`](sdft/) | [SDFT](sdft/README.md) | [SDFT on a skill stream](sdft/examples/skill_stream/README.md) |
-| SDPO | model weights | [`recipes/sdpo/`](sdpo/) | [SDPO](sdpo/README.md) | [SDPO on SciKnowEval Chemistry](sdpo/examples/sciknoweval/README.md) |
-| OPD | model weights | [`recipes/opd/`](opd/) | [OPD](opd/README.md) | [OPD on mathematical reasoning](opd/examples/math/README.md) |
-| GEPA | harness tree: rules, skills, and agent commands | [`recipes/gepa/`](gepa/) | [GEPA](gepa/README.md) | [GEPA on AIME 2025](gepa/examples/aime/README.md) |
-| Meta-Harness | harness: complete trees | [`recipes/meta_harness/`](meta_harness/) | [Meta-Harness](meta_harness/README.md) | Meta-Harness on Terminal-Bench: [example](meta_harness/examples/terminal_bench/README.md), [results](meta_harness/RESULTS.md) |
+| `sft` | Slime, Tinker | Every task type | Weights: cross-entropy on demonstrations, responses or conversations | [SFT](../docs/user-guide/recipes/sft.rst); the [minimal](minimal/README.md) recipe names it |
+| `sao` | Slime | Offline tasks with a known answer | Weights: one scored rollout per prompt, with a critic as the baseline | [SAO](sao/README.md): IMOAnswerBench, CEO-Bench |
+| `sdft` | Slime | Offline tasks with a known answer | Weights: the model with a demonstration in its prompt teaches the model without it | [SDFT](sdft/README.md): a skill stream |
+| `sdpo` | Slime | Offline tasks with a known answer | Weights: the correct attempts at a question teach the other attempts | [SDPO](sdpo/README.md): SciKnowEval Chemistry |
+| `opd` | Slime | Offline tasks with a known answer | Weights: a frozen teacher model scores each token of the student's own response | [OPD](opd/README.md): mathematical reasoning |
+| `tttd` | Slime, Tinker | Open-ended discovery | Weights (LoRA): an adaptive-entropic advantage in each group, with a KL penalty to the base model | The [TTT-Discover](tttd/README.md) and [CORAL TTT](beta/coral/README.md) recipes name it |
+| `openclawrl` | Slime | Online learning from usage | Weights: the judge's reward, and distillation toward a frozen teacher that reads a hint | The [OpenClaw-RL](openclawrl/README.md) recipe names it |
+| `slime_dataset` | Slime | Generated tasks | Weights: Slime's own rollouts and loss on a prompt dataset | The [Continual environments](beta/continual_envs/README.md) and [AutoEnvScaling](beta/autoenvscaling/README.md) recipes name it |
+| `gepa` | Harness | Offline tasks with a known answer | Harness text: rules, skills and agent commands, one file at each reflection | [GEPA](gepa/README.md): AIME 2025 |
+| `meta_harness` | Harness | Offline tasks with a known answer | Complete harness trees, code included | [Meta-Harness](meta_harness/README.md): Terminal-Bench ([results](meta_harness/RESULTS.md)) |
+| `ace` | Harness | Online learning from usage | A playbook of lessons in the harness rules | [ACE](ace/README.md): [`serve.yaml` and `recipe.yaml`](ace/examples/) |
+| `reasoning_bank` | Harness | Online learning from usage | Memory items, served as harness skills | [ReasoningBank](reasoning_bank/README.md): [`serve.yaml` and `recipe.yaml`](reasoning_bank/examples/) |
+| `reefine` (beta) | Harness | Requests in plain language | Changes to the harness tree: skills, rules, agent commands or pi extensions | The [Reefine](beta/reefine/README.md) recipe names it |
 
-[SAO](sao/examples/imo_answerbench/README.md) is the functional smoke for the cookbook
-SAO recipe, the smallest weight-updating loop. Three IMOAnswerBench problems
-run in order by `run.py`, each driving six scored rollouts through Reef with a
-verifiable binary reward, and every scored rollout is one training step.
+The examples of a weight algorithm name `reef.control.recipe:WeightTrainingRecipe` and the stages that the algorithm
+reads. The examples of a harness method name `reef.control.recipe.harness:HarnessEvolutionRecipe`.
 
-[SAO on CEO-Bench](sao/examples/ceobench/README.md) runs
-[CEO-Bench](https://ceobench.com), a 500-day simulated startup, as one Harbor
-task. The harness is the benchmark's own bash agent, run from the host
-with its prompt, tools, and tool executor taken from the pinned checkout in
-the task image and its model calls served by Reef; the two simulator roles
-stay outside Reef, the verifier scores the run from its `world.nmdb`, and
-each finished week's change in company value is reported against the
-week's decision turns while the rollout runs. It demonstrates how to adopt
-a benchmark's agent as a Reef harness and how to shape an online,
-per-period reward for one long rollout.
+### Task types
 
-[GEPA](gepa/examples/aime/README.md) rebuilds reflective prompt evolution as a
-method on the same mechanism: each step is one GEPA iteration - Pareto
-sample a parent from the method's own archive, reflect on one component with a
-stronger model over the parent's run of the minibatch (the recorded traffic
-when the parent is the served tree, new rollouts on the same tasks for any
-other parent), and accept the child only if it beats its parent on the
-minibatch - and the `compare` policy
-with `statistic: mean` publishes only on a strict mean improvement over the
-validation runs that both trees scored. Nothing in it
-imports the upstream package. Its AIME example is the validation: the driver
-embeds the Reef server, runs the quickstart's 45 training problems through it
-three at a time, and seals the two 150-problem test passes against the retained
-official record (26.67% to 38.67% on AIME 2025, seed 0); the method's own seed-0
-run reflected from the same parents on the same problems and reached 46.67%, and
-its seed-1 run gained the official 12 points.
+- **Open-ended discovery**: one hard problem with a measurable objective and no known answer. The recipe makes
+  repeated attempts and trains on them at test time.
+- **Offline tasks with a known answer**: independent tasks from a fixed set, each with a reference answer.
+- **Online learning from usage**: sessions with a user, where the interaction itself is the signal. ACE and
+  ReasoningBank learn without ground truth and run no evaluation rollout (`policy: none`).
+- **Generated tasks**: Harbor tasks that a task generator writes. The recipe runs them and trains on their verifier
+  scores.
+- **Requests in plain language**: a person asks for a change to the harness, and each request starts one job.
 
-[Meta-Harness](meta_harness/README.md) searches complete harness trees
-using all retained candidates and their scores on fixed evaluation tasks. A
-training request starts each step. Its population is the scenario's history
-of candidates, scores and run records, and the `compare` policy with
-`statistic: mean` publishes a strict mean-score improvement. See the
-[Terminal-Bench example](meta_harness/examples/terminal_bench/README.md),
-[results](meta_harness/RESULTS.md), and selected harness.
+## Add a recipe or an algorithm
 
-## Online learning from usage
+- **A new recipe** gives a method its own control: its report type, how a report becomes samples, how samples make a
+  job, or when a version serves. Copy [`minimal/`](minimal/) and read
+  [Write a recipe](../docs/developer-guide/write-a-recipe.rst). The recipe names a built-in algorithm by its name.
+- **A new training algorithm** is a loss or a harness evolution method. Add it to its backend as a built-in, under
+  `reef/train/<backend>/`, and register its name ([Write an algorithm](../docs/developer-guide/write-an-algorithm.rst)).
+  Then add `recipes/<algorithm>/` with a README and the examples that run it. Its recipe files name Reef's generic
+  recipe and the algorithm. Do not put the algorithm's code in `recipes/`: the Reef wheel does not hold it, so a
+  deployment that installs the wheel cannot train it.
 
-Sessions with a user, where the interaction itself is the signal, so the
-recipe reads it out of the traffic it already serves.
+[`recipes/AGENTS.md`](AGENTS.md) gives the README template and the layout of an example.
 
-| Recipe | Evolves | Code | Docs | Example |
-|---|---|---|---|---|
-| OpenClaw-RL | model weights | [`recipes/openclawrl/`](openclawrl/) | [OpenClaw-RL](openclawrl/README.md) | [OpenClaw-RL on the GSM8K homework stream](openclawrl/examples/openclawrl/README.md) |
-| ACE | harness rules: a playbook of lessons | [`recipes/ace/`](ace/) | [ACE](ace/README.md) | [online deployment](ace/examples/serve.yaml) |
-| ReasoningBank | harness skills: memory items | [`recipes/reasoning_bank/`](reasoning_bank/) | [ReasoningBank](reasoning_bank/README.md) | [online deployment](reasoning_bank/examples/serve.yaml) |
+## Start from a small example
 
-[OpenClaw-RL](openclawrl/examples/openclawrl/README.md) runs the paper's
-personal-agent experiment as a reef-eval task stream: a simulated student brings
-72 GSM8K homework problems to a Hermes agent whose model calls go through
-reef, and the metric is the number of sessions before the agent's answers
-match the student's taste. The method (session correlation, PRM judging, the
-hint-conditioned teacher) is the `openclawrl` cookbook package, so the example
-contains only the harness side.
+- [`minimal/`](minimal/) is the smallest complete weight recipe. Copy it to write a recipe.
+- [`basic/`](basic/) is the smallest complete loop, with no recipe: one Harbor task (`harbor/`), a harness that
+  calls the model through Reef and reports the verifier's reward (`harness/`), `run.py` and `run.sh`. Its scenario
+  mounts no recipe, so Reef records the traffic and trains nothing. It has two deployment files:
+  - `external-provider.yaml`: no GPU and no local model. Reef proxies to an HTTP provider.
+  - `local-sglang.yaml`: a local SGLang engine, and no training.
 
-[ACE](ace/README.md) and [ReasoningBank](reasoning_bank/README.md) learn from
-traffic without ground truth and run no evaluation rollout (`policy: none`).
-ACE grows a playbook of lessons in `rules.md` from a reflector and a curator
-model; ReasoningBank distills strategies and lessons from judged runs into one
-Agent Skill per memory item, which the harness's skill list retrieves.
+Copy a deployment file and adapt it. A flag overrides one key of the file, for example
+`reef serve -c recipes/basic/external-provider.yaml --reef.port 9000`
+([The deployment file](../docs/reference/configuration.rst)).
 
-## Basic
-
-[Basic](basic/) is everything on the core, record-only `recipe` — the
-deployment that learns nothing, and the smallest complete loop around it.
-Its two stack files are where a deployment starts before it picks a method,
-and what the quickstart serves:
-
-- `external-provider.yaml` — no GPU, no local model: one Reef process
-  proxying to an HTTP provider (`reef serve -c recipes/basic/external-provider.yaml`).
-- `local-sglang.yaml` — local inference: an SGLang server plus Reef, no
-  training.
-
-Each is complete and runnable: a `reef:` section (translated into the
-frozen `ServiceSettings` by
-[`reef/config/parsing.py`](../reef/config/parsing.py)) plus
-component sections such as `inference:`, with `${VAR}` environment
-interpolation. `reef serve` derives the processes from the components and
-starts them in dependency order. Copy one and adapt it;
-`reef serve -c <stack> --<section.field> <value>` overrides the matching YAML setting,
-for example `--inference.model-path /models/demo` or `--reef.port 9000`. The
-`recipe` they bind is the base contract in
-[`reef/recipe/base.py`](../reef/recipe/base.py); a stack that binds a method
-lives with that method (`recipes/<method>/examples/<example>/serve.yaml`; the
-smallest weight-training one is
-[`recipes/sao/examples/imo_answerbench/serve.yaml`](sao/examples/imo_answerbench/serve.yaml)).
-Two contracts hold the set honest:
-[`test_training_server.py`](../tests/api/test_training_server.py)
-boots the Reef server from every cookbook stack, and
-[`docs/site/scripts/check-doc-contracts.mjs`](../docs/site/scripts/check-doc-contracts.mjs)
-derives the documented port and health route from `local-sglang.yaml`.
-
-Around those stacks, the loop on the Harbor task standard: a
-[Harbor](https://github.com/laude-institute/harbor) task (`harbor/`), a
-Harbor agent harness that records its model call through Reef and reports
-the verifier reward back at trial end (`harness/`), the loop written out
-(`run.py` — [reef-eval](https://github.com/Human-Agent-Society/reef-eval)'s
-`Lab.run`, one rollout), and a launcher (`run.sh`) that starts Reef from
-`external-provider.yaml` with local overrides and runs it.
-
-## Beta recipes
-
-[CORAL TTT](beta/coral/README.md) and its
-[`coral_demo`](beta/coral/examples/coral_demo/) example are beta. They live
-under `recipes/beta/coral/` until complete, reproducible learning results are
-published. Integration and smoke tests validate the wiring but do not
-establish learning performance. See the recipe's
-[validation instructions](beta/coral/README.md#run-the-example).
-
-[CORAL TTT](beta/coral/README.md) runs a
-[CORAL](https://github.com/Human-Agent-Society/CORAL) discovery task — parallel
-coding agents in git worktrees, graded attempts on one problem — with every
-agent call served and attributed through Reef. CORAL's gateway traffic carries
-Reef receipts into an append-only call journal; a watcher reports each
-finalized attempt exactly once with its exact inference references, and
-sibling attempts of one parent commit train as one grouped relative-reward
-step (reusing the TTT-Discover algorithm). Its example is a
-real CORAL task driven by CORAL's own runtime, plus a no-GPU smoke lane that
-runs the whole loop against the production Reef server with a canned model.
-
-[SPADE](beta/spade/README.md) (self play in adaptive synthetic executable
-environments, [arXiv:2608.19197](https://arxiv.org/abs/2608.19197)) is beta
-under `recipes/beta/spade/`: one policy plays an Environment Designer that
-writes executable environments and a Reasoning Agent that learns in them.
-Reef knows one task format, Harbor, and the Designer writes it directly: an
-instruction, a container, a verifier and a reference solution, a task any
-Harbor agent can run. SPADE is a task generator. The deployment selects it as
-the generator of the generated-task stages in its `pipeline` section, and the
-built-in generated-task recipe runs the tasks and trains on them. Writing, checking and running tasks is Reef's
-(`reef.samples.generator`, the generator `reef serve` starts beside the
-Reef server). The package holds the method: the Designer's adversarial
-experience section, the hint arm each task asks for, and the hint based regret
-reported against the Designer's receipt. The Designer's own training follows.
-
-[AutoEnvScaling](beta/autoenvscaling/README.md) (preprint forthcoming) is beta
-under `recipes/beta/autoenvscaling/`. It is a task generator: a coding agent
-rebuilds recorded coding-agent sessions as Harbor tasks. The agent, pi in an
-E2B sandbox, writes one task in its workspace from one session and the
-repository the session changed. It runs the task's oracle and nop check itself
-through the generator, and revises until the check passes. A model call
-reviews each task's tests and refuses a task whose tests check what its
-instruction does not state. A pass-rate band marks the tasks the Reasoning Agent
-can reach. The deployment selects it as the generator of the generated-task
-stages in its `pipeline` section, and the built-in generated-task recipe runs
-the tasks and trains on them. With `designer: prompt`, the generator's
-one-reply prompt Designer rebuilds the same sessions as the baseline.
-
-[Continual environments](beta/continual_envs/README.md) are beta under
-`recipes/beta/continual_envs/`. A task generator sends the failed sessions of
-each window of live traffic to a generation service. The service mines
-environments from them, builds and reviews Harbor tasks, and keeps what its
-reviews learn about building tasks. The built-in generated-task recipe trains
-the policy on the tasks, and the next window is the traffic of the trained
-policy. A round starts only when a whole window of sessions waits
-(`min_source_records_per_round`).
-
-[Reefine](beta/reefine/README.md) is beta under `recipes/beta/reefine/`. It
-turns a plain-language request into a harness update: skills, rules, agent
-commands, or pi extensions. The served model, or a pi coding agent where the
-host can isolate it, proposes the change. The evaluation checks only that the
-changed harness still works on a health task, and code extensions wait for a
-promote before they are served. Reefine does not ship with `reef-infra`; start
-it from a checkout with
-`reef serve -c recipes/beta/reefine/examples/configs/serve.yaml`. Its
-[example](beta/reefine/examples/README.md) records a bug-fix flow, a research
-loop, and which requests passed the checks.
+[`tests/recipes/sao/test_sao_configs.py`](../tests/recipes/sao/test_sao_configs.py) resolves every deployment file
+of the cookbook and loads its recipe file. Add a new deployment file to the expected set of
+`test_user_facing_example_deployments_are_discovered`, or the test fails. The module skips where `torch` is not
+installed, so run it where torch is, as CI does.

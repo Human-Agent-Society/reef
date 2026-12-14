@@ -11,6 +11,7 @@ from typing import Any, cast
 
 import pytest
 
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation import (
     EVALUATION_SIDES,
@@ -32,7 +33,6 @@ from reef.evaluation.harness import (
     NoEvaluationPolicy,
     policy_name_of,
 )
-from reef.recipe.harness import HarnessEvolutionRecipe
 
 
 def scores(*values: float) -> RolloutScores:

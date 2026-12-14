@@ -62,6 +62,8 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     title: "Getting Started",
     files: [
       "getting-started/intro.rst",
+      "getting-started/quickstart.rst",
+      "getting-started/concepts.rst",
       "getting-started/installation.rst",
     ],
   },
@@ -87,18 +89,38 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     ],
   },
   {
+    // The deployment file: what reef serve reads once.
+    title: "Deployment Reference",
+    files: [
+      "reference/cli.rst",
+      "reference/configuration.rst",
+      "reference/configuration-inference.rst",
+      "reference/configuration-training.rst",
+      "reference/configuration-harness.rst",
+      "reference/configuration-routing.rst",
+      "reference/configuration-observability.rst",
+      "reference/configuration-settings.rst",
+    ],
+  },
+  {
+    // Recipes: what a scenario mounts, the recipes, and the built-in algorithms that a recipe file names.
     title: "Recipes",
     files: [
       "user-guide/recipes.rst",
+      // The recipe file that a scenario mounts, and the classes that a recipe file names
+      "user-guide/recipes/recipe-file.rst",
+      "user-guide/recipes/recipe-classes.rst",
+      // Methods of Reef's own classes
       "user-guide/recipes/sft.rst",
-      // Weight training
+      "user-guide/recipes/generated-tasks.rst",
+      // Recipes with control of their own
+      "../recipes/tttd/README.md",
+      "../recipes/openclawrl/README.md",
+      // The examples of the built-in algorithms: weight training, then harness evolution
       "../recipes/sao/README.md",
       "../recipes/sdft/README.md",
       "../recipes/sdpo/README.md",
       "../recipes/opd/README.md",
-      "../recipes/tttd/README.md",
-      "../recipes/openclawrl/README.md",
-      // Harness evolution
       "../recipes/gepa/README.md",
       "../recipes/meta_harness/README.md",
       "../recipes/ace/README.md",
@@ -112,21 +134,6 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "../recipes/beta/autoenvscaling/README.md",
       "../recipes/beta/continual_envs/README.md",
       "../recipes/beta/spade/README.md",
-    ],
-  },
-  {
-    title: "Configuration Reference",
-    files: [
-      "reference/cli.rst",
-      "reference/configuration.rst",
-      "reference/configuration-settings.rst",
-      "reference/configuration-inference.rst",
-      "reference/configuration-training.rst",
-      "reference/configuration-recipe.rst",
-      "reference/configuration-harness.rst",
-      "reference/configuration-generated-tasks.rst",
-      "reference/configuration-routing.rst",
-      "reference/configuration-observability.rst",
     ],
   },
   {
@@ -154,6 +161,17 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "contributing/development.rst",
     ],
   },
+  {
+    title: "Proposed Service Protocol",
+    files: [
+      "reference/data-service-rest/overview.rst",
+      "reference/data-service-rest/runtime-training.rst",
+      "reference/data-service-rest/proposal.rst",
+      "reference/data-service-rest/walkthrough.rst",
+      "reference/data-service-rest/messages.rst",
+      "reference/data-service-rest/resources.rst",
+    ],
+  },
 ];
 
 // The site loads only the files listed above, so a page missing from the list
@@ -162,7 +180,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
 const navigated = new Set<string>(navigationSources.flatMap((group) => group.files));
 // Pages live in one directory per navigation section, so a page's path names
 // its section and the URL follows the path.
-const sectionDirectories = ["getting-started", "user-guide", "user-guide/recipes", "developer-guide", "reference", "concepts", "contributing"];
+const sectionDirectories = ["getting-started", "user-guide", "user-guide/recipes", "developer-guide", "reference", "reference/data-service-rest", "concepts", "contributing"];
 const navigableSources = [
   ...readdirSync(docsRoot),
   ...sectionDirectories.flatMap((directory) =>
@@ -384,6 +402,84 @@ function writeConfig(generatorState: RstGeneratorState, node: RstDirective, sour
   generatorState.writeLine("</div>");
 }
 
+// The HTML of a code directive: highlighted when the language loads, else escaped.
+function codeHtml(node: RstDirective) {
+  const language = /^[a-z0-9_+#.-]+$/i.test(node.initContentText) ? node.initContentText.toLowerCase() : "text";
+  const fallback = escapeHtml(node.rawBodyText).replace(/\n/g, "&#10;");
+  return (
+    highlightedHtml(node.rawBodyText, language) ?? `<pre class="code language-${escapeHtml(language)}">${fallback}</pre>`
+  );
+}
+
+// The anchor of an endpoint, as its old ``METHOD /path`` heading had it, so links such as
+// http-api-records.rst#post-reef-report keep working when the section's title changes.
+export function endpointId(endpoint: string) {
+  return endpoint.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+// `.. container:: endpoint` opens each endpoint section under its title: the route as one literal paragraph,
+// ``POST /reef/train``, then an optional **Served by:** paragraph. It renders as one bar: the method, the path with
+// its parameters set apart, and the services that answer it.
+function writeEndpoint(generatorState: RstGeneratorState, node: RstDirective, sourcePath: string) {
+  const [route, served, ...rest] = node.children;
+  const match = route instanceof RstParagraph ? route.textContent.trim().match(/^(GET|POST|PUT|DELETE) (\/\S*)$/) : null;
+  if (!match || rest.length || (served && !(served instanceof RstParagraph))) {
+    throw new Error(`${sourcePath}: an endpoint container holds \`\`METHOD /path\`\` and an optional **Served by:**`);
+  }
+  const [, method, path] = match;
+  const pathHtml = escapeHtml(path).replace(/\{[^}]+\}/g, (param) => `<span class="endpoint-param">${param}</span>`);
+  generatorState.writeLine(
+    `<div class="endpoint" id="${endpointId(`${method} ${path}`)}">` +
+      `<span class="endpoint-method endpoint-${method.toLowerCase()}">${method}</span>` +
+      `<code class="endpoint-path">${pathHtml}</code>`,
+  );
+  if (served) {
+    const [label, ...body] = served.children;
+    if (!(label instanceof RstStrongEmphasis) || label.textContent.trim() !== "Served by:") {
+      throw new Error(`${sourcePath}: the second paragraph of an endpoint container is **Served by:**`);
+    }
+    generatorState.writeLine('<span class="endpoint-served">Served by');
+    generatorState.writeLineVisitor(() => generatorState.visitNodes(body));
+    generatorState.writeLine("</span>");
+  }
+  generatorState.writeLine("</div>");
+}
+
+// `.. container:: errors` is a definition list of status codes, ``400`` or ``502, 504``, and when each is returned.
+function writeErrors(generatorState: RstGeneratorState, node: RstDirective, sourcePath: string) {
+  const { items, fields } = containerParts(node, sourcePath);
+  if (fields.length) throw new Error(`${sourcePath}: an errors container takes no field`);
+  generatorState.writeLine('<div class="api-errors">');
+  for (const item of items) {
+    const statuses = item.term.map((text) => text.textContent).join("").split(/,\s*|\s+or\s+/);
+    if (!statuses.every((status) => /^\d{3}$/.test(status))) {
+      throw new Error(`${sourcePath}: an errors term is status codes, not ${statuses.join(", ")}`);
+    }
+    generatorState.writeLine('<div class="api-error"><span class="api-statuses">');
+    for (const status of statuses) {
+      generatorState.writeLine(`<span class="api-status api-status-${status[0]}xx">${status}</span>`);
+    }
+    generatorState.writeLine('</span><span class="api-error-desc">');
+    visitInline(generatorState, item.definition);
+    generatorState.writeLine("</span></div>");
+  }
+  generatorState.writeLine("</div>");
+}
+
+// `.. container:: example` holds a request's code block and then its response's: one card, each block labeled.
+function writeExample(generatorState: RstGeneratorState, node: RstDirective, sourcePath: string) {
+  const blocks = node.children;
+  if (!blocks.length || !blocks.every((block) => (block as RstDirective).directive === "code")) {
+    throw new Error(`${sourcePath}: an example container holds code blocks only`);
+  }
+  generatorState.writeLine('<div class="api-example">');
+  blocks.forEach((block, index) => {
+    const label = index === 0 ? "Request" : "Response";
+    generatorState.writeLine(codeHtml(block as RstDirective).replace(/^<pre /, `<pre data-label="${label}" `));
+  });
+  generatorState.writeLine("</div>");
+}
+
 // The page brief is a plain RST field list whose fields are these labels, so
 // GitHub renders it as a table: who the page is for, what to have ready, and
 // what the reader has at the end. Any other field list renders as usual.
@@ -449,14 +545,7 @@ function compileRst(content: string, sourcePath: string) {
   compiler.useDirectiveGenerator({
     directives: ["code", "code-block"],
     generate(generatorState, node) {
-      const language = /^[a-z0-9_+#.-]+$/i.test(node.initContentText)
-        ? node.initContentText.toLowerCase()
-        : "text";
-      const fallback = escapeHtml(node.rawBodyText).replace(/\n/g, "&#10;");
-      generatorState.writeLine(
-        highlightedHtml(node.rawBodyText, language) ??
-          `<pre class="code language-${escapeHtml(language)}">${fallback}</pre>`,
-      );
+      generatorState.writeLine(codeHtml(node));
     },
   });
   // A walkthrough is `.. container:: steps` around an ordinary enumerated
@@ -471,6 +560,12 @@ function compileRst(content: string, sourcePath: string) {
         writeFlow(generatorState, node, sourcePath);
       } else if (kind === "config") {
         writeConfig(generatorState, node, sourcePath);
+      } else if (kind === "endpoint") {
+        writeEndpoint(generatorState, node, sourcePath);
+      } else if (kind === "errors") {
+        writeErrors(generatorState, node, sourcePath);
+      } else if (kind === "example") {
+        writeExample(generatorState, node, sourcePath);
       } else {
         container.generate(generatorState, node);
       }
@@ -481,7 +576,13 @@ function compileRst(content: string, sourcePath: string) {
   if (compiler.outputErrors.length > 0) {
     throw new Error(`Could not compile ${sourcePath}: ${compiler.outputErrors.join("; ")}`);
   }
-  return output.body;
+  // The bold field names of an endpoint section (**Request:** and the rest) become small labels above their text.
+  // A sentence after a label starts with a capital, as "**Request:** headers ..." reads "Headers ...".
+  return output.body.replace(
+    /<p>\s*<strong>(Request|Response|Errors|Example):<\/strong>\s*([a-z]?)/g,
+    (_, label: string, initial: string) =>
+      `<p class="api-field"><span class="api-label">${label}</span>${initial.toUpperCase()}`,
+  );
 }
 
 // A README renders as on GitHub: GFM, with heading ids from github-slugger, so
@@ -532,12 +633,14 @@ function tableOfContents(html: string) {
 const docDescriptions: Partial<Record<string, string>> = {
   "getting-started/intro":
     "Train model weights or update an agent's harness from feedback.",
+  "getting-started/quickstart":
+    "Record a model call and a report on a laptop, with no GPU.",
   "getting-started/installation":
     "Install the service, GPU training image, or client.",
   "user-guide/use-reef":
     "One workload through the whole loop: call, report, train, serve.",
   "developer-guide/write-a-recipe":
-    "Define a training method as four classes, each with a base class.",
+    "Write a whole recipe, one class for each step of the loop.",
   "user-guide/recipes":
     "Choose a recipe for your workload, feedback and compute budget.",
   "user-guide/evolve-your-harness":

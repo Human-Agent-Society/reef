@@ -20,8 +20,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import json
 import logging
+import re
 import secrets
 import shlex
 import shutil
@@ -29,7 +31,7 @@ import sys
 import tempfile
 import urllib.parse
 import uuid
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, ClassVar, override
 
@@ -107,6 +109,10 @@ RELAY_DIR = "/tmp/reef-relay"
 RELAY_TUNNEL_PORT = 47811
 #: The exchanges that the bridge keeps waiting at once: the model calls that it can answer at the same time.
 BRIDGE_POLLERS = 4
+#: How long the bridge waits before it tries a failed exchange or upload again.
+BRIDGE_RETRY_SECONDS = 1.0
+#: Maximum wait for an exchange or upload, and for retries after its first failure.
+BRIDGE_FAILURE_SECONDS = 300.0
 #: How long the bridge waits for the relay to answer after it starts.
 RELAY_READY_SECONDS = 60.0
 
@@ -123,6 +129,49 @@ def can_run_in_task_container(descriptor: AdapterDescriptor) -> bool:
         and descriptor.install is not None
         and descriptor.install.kind in CONTAINER_INSTALL_KINDS
     )
+
+
+async def exchange_with_relay(environment: BaseEnvironment, command: str) -> dict[str, Any]:
+    """Return the relay's next call or an empty dict for a successful idle poll."""
+    result = await environment.exec(command=command, timeout_sec=120)
+    if result.return_code != 0:
+        raise ProgramLaunchError(f"the bridge client exited with code {result.return_code}")
+    output = (result.stdout or "").strip()
+    if not output:
+        return {}
+    try:
+        request = json.loads(output)
+    except json.JSONDecodeError as error:
+        raise ProgramLaunchError("the relay returned invalid JSON") from error
+    # The ID becomes both a file name and a command argument on the next exchange.
+    key = request.get("id") if isinstance(request, dict) else None
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        raise ProgramLaunchError("the relay's output is not a call")
+    return request
+
+
+async def retry_bridge[T](attempt: Callable[[], Awaitable[T]], action: str, concurrent_polls: asyncio.Event) -> T:
+    """Retry one exchange or upload. A successful poll resets the deadline, even when the relay is idle."""
+    failure: Exception | None = None
+    try:
+        async with asyncio.timeout(BRIDGE_FAILURE_SECONDS) as limit:
+            while True:
+                try:
+                    return await attempt()
+                except Exception as error:
+                    if failure is None:
+                        concurrent_polls.set()
+                        limit.reschedule(asyncio.get_running_loop().time() + BRIDGE_FAILURE_SECONDS)
+                        logger.warning("%s failed, retrying: %s", action, error)
+                    failure = error
+                await asyncio.sleep(BRIDGE_RETRY_SECONDS)
+    except TimeoutError as expired:
+        if failure is None:
+            failure = expired
+    # Harbor scores a TimeoutError as the agent running out of time. Keep other sandbox errors intact.
+    if isinstance(failure, TimeoutError):
+        raise ProgramLaunchError(f"{action} timed out after {BRIDGE_FAILURE_SECONDS:g} s: {failure}") from failure
+    raise failure
 
 
 class AdapterAgent(BaseInstalledAgent):
@@ -362,15 +411,11 @@ class AdapterAgent(BaseInstalledAgent):
 
     @contextlib.asynccontextmanager
     async def bridged(self, environment: BaseEnvironment) -> AsyncIterator[None]:
-        """Bridge the container's ``127.0.0.1:<bridge_port>`` to the same port on this host for the time of the
-        block, or do nothing without a ``bridge_port``.
+        """Forward calls from the container's loopback port to the same port on this host while the command runs.
 
-        Reef's sandbox relay answers that port in the container and holds each call. ``BRIDGE_POLLERS`` loops here
-        take the calls through Harbor's exec, with ``bridge_client``, answer each from this host's port, and give the
-        answer back in the next exchange. One loop waits for the first call. The others start when it gets a call or
-        fails. The relay gives a call out again when its answer does not come in time, so the loops share the IDs of
-        the calls that they took, and each call is answered once. Exec works in every Harbor environment. Raise
-        ``ProgramLaunchError`` when the relay does not answer.
+        Without ``bridge_port``, the command runs directly. Otherwise, one poller waits for the first call.
+        The other pollers start when that poller receives a call or encounters an error. If the relay fails
+        to start or a poller exhausts its retries, the command cannot continue.
         """
         if self.bridge_port is None:
             yield
@@ -401,19 +446,30 @@ class AdapterAgent(BaseInstalledAgent):
             # An idle exchange uses a Python process in the agent's container.
             concurrent_polls = asyncio.Event()
             taken: set[str] = set()
-            pollers = [
-                asyncio.create_task(
-                    self.relay_calls(environment, client, local, concurrent_polls, taken, primary=index == 0)
-                )
-                for index in range(BRIDGE_POLLERS)
-            ]
-            pollers[0].add_done_callback(lambda _: concurrent_polls.set())
+            command_error: Exception | None = None
+            failure: Exception | None = None
             try:
-                yield
-            finally:
-                for poller in pollers:
-                    poller.cancel()
-                await asyncio.gather(*pollers, return_exceptions=True)
+                async with asyncio.TaskGroup() as loops:
+                    pollers = [
+                        loops.create_task(
+                            self.relay_calls(environment, client, local, concurrent_polls, taken, primary=index == 0)
+                        )
+                        for index in range(BRIDGE_POLLERS)
+                    ]
+                    try:
+                        yield
+                    except Exception as error:
+                        command_error = error
+                        raise
+                    finally:
+                        for poller in pollers:
+                            poller.cancel()
+            except* Exception as failed:
+                # Prefer the command's own error when it fails alongside a poller.
+                failure = command_error if command_error is not None else failed.exceptions[0]
+            if failure is not None:
+                # Raised outside the handler, so that the error keeps its own context.
+                raise failure
 
     async def relay_calls(
         self,
@@ -425,28 +481,17 @@ class AdapterAgent(BaseInstalledAgent):
         *,
         primary: bool,
     ) -> None:
-        """Answer the relay's calls one at a time, until cancelled: each exchange gives the last answer back and
-        takes the next call. A failed exchange runs again with the same answer, which the relay takes once. An
-        exchange fails when its command exits with an error, when the environment raises, or when its output is not
-        a call; the loop then goes on. ``taken`` holds the IDs of the calls that the bridge's loops took: a call that
-        the relay gives out again is answered only once."""
+        """Return the previous answer and fetch the next call through Harbor's exec.
+
+        Pollers share ``taken`` so a repeated call ID never triggers a second model request.
+        If an upload or exchange fails, retry with the same answer.
+        """
         if not primary:
             await concurrent_polls.wait()
         reply = ""
         while True:
-            try:
-                result = await environment.exec(command=f"{client} {reply}".rstrip(), timeout_sec=120)
-                request = (
-                    json.loads(result.stdout) if result.return_code == 0 and (result.stdout or "").strip() else {}
-                )
-            except Exception as error:
-                # The sandbox service can fail one exchange; the relay gives out a call that it lost again.
-                logger.warning("a bridge exchange failed: %s", error)
-                result = None
-            if result is None or result.return_code != 0:
-                concurrent_polls.set()
-                await asyncio.sleep(1)
-                continue
+            exchange = functools.partial(exchange_with_relay, environment, f"{client} {reply}".rstrip())
+            request = await retry_bridge(exchange, "a bridge exchange", concurrent_polls)
             reply = ""
             if not request:
                 continue
@@ -459,13 +504,8 @@ class AdapterAgent(BaseInstalledAgent):
             with tempfile.TemporaryDirectory(prefix="reef-relay-") as staging:
                 staged = Path(staging) / "piece.json"
                 staged.write_text(json.dumps(piece), encoding="utf-8")
-                while True:
-                    try:
-                        await environment.upload_file(staged, path)
-                        break
-                    except Exception as error:
-                        logger.warning("could not upload a bridge answer: %s", error)
-                        await asyncio.sleep(1)
+                upload = functools.partial(environment.upload_file, staged, path)
+                await retry_bridge(upload, "bridge answer upload", concurrent_polls)
             reply = f"{request['id']} {path}"
 
     async def answer(self, local: aiohttp.ClientSession, request: Mapping[str, Any]) -> dict[str, Any]:

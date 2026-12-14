@@ -21,7 +21,7 @@ def _write_stack(path: Path, run_dir: Path) -> None:
         yaml.safe_dump(
             {
                 "reef": {"run-dir": str(run_dir)},
-                "inference": {"upstream-url": "http://127.0.0.1:9", "upstream-model": "demo"},
+                "inference": {"upstream-url": "http://127.0.0.1:9"},
             }
         )
     )

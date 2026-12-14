@@ -5,7 +5,7 @@ Reef reuses records in a pipeline of two steps::
     record ─► samples ─► sample ─► jobs ─► job data
 
 This package reads records and makes samples. A sample is a ``Sample``: a ``TrajectorySample`` that trains
-directly, or a ``TaskSample`` that the algorithm rolls out. A recipe's ``Jobs`` (``reef.train.sample2job``) shapes
+directly, or a ``TaskSample`` that the algorithm rolls out. A recipe's ``Jobs`` (``reef.train.jobs``) shapes
 the samples into job data, and ``reef.control.trainers.pipeline.TrainingPipeline`` drives both stages.
 
 Entry point: ``Samples`` in ``base.py``.
@@ -14,40 +14,46 @@ Entry point: ``Samples`` in ``base.py``.
   the one the deployment's ``pipeline.samples`` names, built with ``from_config``. A recipe writes only that class.
 * Each base of ``Samples`` names its stage (``Samples.make_stage``), a ``SampleStage`` that Reef runs: the pipeline
   pushes every record to it (``push``). The stage collects the records that train together into ``RecordSet``
-  values and forms each one (``form``). No record is in two record sets. ``form`` asks the samples class for the
-  set's samples (``Samples.make_samples``) and holds them in a ``RecordSetUnit``, the record sets that train
-  together, until the unit is ready. The pipeline takes the ready units with their samples (``take_ready_units``),
+  values and forms each one (``form``). No record is in two record sets. ``form`` asks for the set's samples
+  (``Samples.make_samples``) through the stage's ``SampleRequests``: in this process, or later from the samples
+  service, which the recipe asks control for (``LaterSampleRequests``): the stage touches no queue. It holds them in a ``RecordSetUnit``, the record sets that train together, until the unit is ready. The pipeline takes the ready units with their samples (``take_ready_units``),
   stores the samples, and the stage ends the unit (``consume``). The stage never calls the pipeline.
 * Before sample creation, ``form`` rejects any set containing an incomplete inference
   (``reef.core.errors.inference_incomplete``): an engine abort, or a stream whose delivery did not complete. This
   includes report references. Replay applies the same check; stored response data stays unchanged.
-* Every samples class decides when its stored samples go stale (``Samples.is_stale``). It is the only place where
-  Reef compares the artifact that produced training data with the artifacts that the scenario served. The samples
-  service asks it and marks the stale samples in the store; control's automatic jobs leave them out. The default
-  is on-policy; a class whose method accepts a bounded lag, or none, overrides it.
+* A sample records where its data came from (``TrajectorySample.artifact_id``, ``policy_sampled``). How old a sample
+  may be is the recipe's algorithm's decision (``WeightAlgorithm.max_artifact_lag``): control's trainer compares
+  each stored sample with the artifacts that the scenario served (``staleness.lags_behind``) and marks the stale
+  ones; control's automatic jobs leave them out. A recipe that trains no weights judges no sample stale.
 
 Samples classes, each with its stage:
 
 * ``NoSamples`` (``base.py``, ``NoStage``): the default of a pipeline that trains nothing.
-* ``TrajectorySamples`` (``trajectories.py``, ``TrajectoryStage``): each trajectory that ended without a report, after
-  ``trajectory_idle_seconds`` without a continuing call, into one ATIF trajectory sample. A method without reports
-  extends it.
+* ``TrajectorySamples`` (``trajectories.py``, ``TrajectoryStage``): each run that ended without a report into one ATIF
+  trajectory sample. The class's end condition (``run_ends_after``) says where a run ends; by default after
+  ``trajectory_idle_seconds`` without a continuing call. A class can admit only some calls (``admits``), name the call
+  that a call follows when its messages do not (``follows``), and name the call after a run that its sample reads
+  (``next_state``), as a judge reads a run's next state. A method without reports extends it.
 * ``ReportSamples`` (``reports.py``, ``ReportStage``): one valid report and the calls of the trajectories that it scores into one
   sample, alone or in groups. A report references the last call of each trajectory; the stage expands it to the
   trajectory's calls (``reef.core.trajectory.index``). The default sample is the trajectory with the report's score;
   a recipe overrides ``make_sample``, and its ``ReportGrouping`` decides which reports train and how they form
   groups.
-* ``JudgedSamples`` (``judging.py``, ``JudgedStage``): records that a model judges on a background worker after later traffic
-  completes them, one sample each. A recipe's ``RecordJudging`` holds the correlation and the judge.
-* ``InferenceRecordSamples`` (``base.py``, ``InferenceRecordStage``): one set per inference record.
-* ``TraceSamples`` and ``InferenceSamples`` (``traces.py``): the requests a session sent, as served, into one trace
-  sample for harness evolution, with the reported score or unscored.
+* ``InferenceSamples`` (``traces.py``): a ``TrajectorySamples`` whose every call is its own run: each recorded request,
+  as served, into one unscored trace sample, for harness evolution without reports. ``FinishedRunSamples``, in the
+  same module, keeps only the calls that end a run with a final reply.
 * ``DistillSamples`` (``distill.py``): one report into one distillation sample, the student's sample plus the
   teacher sequence. ``TeacherRenderer`` renders the teacher's request with the served model's chat template.
-* ``SFTSamples`` (``sft.py``): the samples class of the built-in SFT recipe (``reef.recipe.sft``): one report into
-  the recorded request with its target response.
-* ``GeneratedTaskSamples`` (subpackage ``generated_tasks``): the samples class of the built-in generated-task recipe
-  (``reef.recipe.generated_tasks``): new Harbor tasks from a description and, optionally, from recorded sessions.
+  ``DemonstrationSamples`` adds the report's demonstration to the teacher's request, and ``StudentSequenceSamples``
+  gives the teacher the student's own sequence.
+* ``GridSamples`` (``grid.py``): the reports of one complete sampling grid (``GridRolloutReport``), one sample for
+  each rollout; ``reef.train.jobs.grid`` writes each teacher's request from a correct sibling.
+* ``SFTSamples`` (``sft.py``): the samples class of supervised fine-tuning: one report into the recorded request with
+  its target response.
+* ``ScoredRolloutSamples`` (``scored_rollout.py``): one scored rollout into one trajectory sample that trains by
+  itself, with the time of its last call; SAO's examples use it.
+* ``GeneratedTaskSamples`` (subpackage ``generated_tasks``): the samples class of the generated-task method: new
+  Harbor tasks from a description and, optionally, from recorded sessions.
   Its stage gives each published train task to the pipeline (``made_samples``), which stores it as a sample; the
   training component rolls the tasks out.
 
@@ -72,19 +78,7 @@ The modules in this directory depend only on ``reef.core``, ``reef.execution.job
 and ``reef.samples.context``. Thus the trainer can use them without the generator.
 """
 
-from reef.samples.base import (
-    InferenceRecordSamples,
-    InferenceRecordStage,
-    NoSamples,
-    NoStage,
-    ReadyUnit,
-    Record2Sample,
-    SampleResult,
-    Samples,
-    SampleStage,
-    SampleStatus,
-)
-from reef.samples.judging import JudgedSamples, JudgedSet, JudgedStage, RecordJudging
+from reef.samples.base import NoSamples, NoStage, ReadyUnit, SampleResult, Samples, SampleStage, SampleStatus
 from reef.samples.reports import (
     GroupDecision,
     ReportCandidate,
@@ -100,16 +94,9 @@ from reef.samples.trajectories import TrajectorySamples, TrajectorySet, Trajecto
 
 __all__ = [
     "GroupDecision",
-    "InferenceRecordSamples",
-    "InferenceRecordStage",
-    "JudgedSamples",
-    "JudgedSet",
-    "JudgedStage",
     "NoSamples",
     "NoStage",
     "ReadyUnit",
-    "Record2Sample",
-    "RecordJudging",
     "RecordSet",
     "RecordSetUnit",
     "ReportCandidate",

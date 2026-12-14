@@ -228,10 +228,6 @@ class Report:
         return tuple(specs)
 
 
-#: The older name of ``Report``.
-ReportBase = Report
-
-
 @dataclass(frozen=True)
 class _WireSpec:
     name: str

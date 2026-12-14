@@ -5,12 +5,16 @@ These routes create `data items <http-api-data-items.rst>`__ of one owner, repla
 from or to a URI in the background. A create stores all its items or none; an identical retry changes nothing.
 Responses return ``synced`` as on the data items page.
 
-``POST /reef/namespaces/{owner}/data/trajectories``
----------------------------------------------------
+Upload trajectories
+-------------------
+
+.. container:: endpoint
+
+   ``POST /reef/namespaces/{owner}/data/trajectories``
+
+   **Served by:** `data <services.rst#data>`__
 
 Creates trajectory items from ATIF documents.
-
-**Served by:** `data <services.rst#data>`__
 
 **Request:** ``Content-Type: application/x-ndjson`` or ``application/jsonl``, at most 10 MiB:
 
@@ -30,32 +34,43 @@ trajectory that it cannot train on, with a warning (`SFT
 
 **Errors:** Reef stores nothing.
 
-- 400: an invalid document (the error names the line), metadata or assignment, or an image when the deployment
-  trains weights.
-- 409: an existing ID with other content.
-- 413: a body over 10 MiB. 415: another content type.
+.. container:: errors
+
+   400
+       An invalid document (the error names the line), metadata or assignment, or an image when the deployment trains
+       weights.
+   409
+       An existing ID with other content.
+   413
+       A body over 10 MiB. 415: another content type.
 
 **Example:**
 
-.. code:: bash
+.. container:: example
 
-   curl -sS http://127.0.0.1:8900/reef/namespaces/my-agent/data/trajectories \
-     -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/x-ndjson' \
-     --data-binary @trajectories.jsonl
+   .. code:: bash
 
-.. code:: json
+      curl -sS http://127.0.0.1:8900/reef/namespaces/my-agent/data/trajectories \
+        -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/x-ndjson' \
+        --data-binary @trajectories.jsonl
 
-   {"owner": "my-agent", "synced": true,
-    "items": [{"id": "session-17", "sequence": 42, "digest": "5be0...",
-               "metadata": {"kind": "trajectory", "owner": "my-agent"}}]}
+   .. code:: json
 
-``POST /reef/namespaces/{owner}/data/tasks``
---------------------------------------------
+      {"owner": "my-agent", "synced": true,
+       "items": [{"id": "session-17", "sequence": 42, "digest": "5be0...",
+                  "metadata": {"kind": "trajectory", "owner": "my-agent"}}]}
+
+Upload tasks
+------------
+
+.. container:: endpoint
+
+   ``POST /reef/namespaces/{owner}/data/tasks``
+
+   **Served by:** `data <services.rst#data>`__
 
 Creates task items from Harbor task directories. A task name is its item ID and matches
 ``[a-z0-9][a-z0-9._-]{0,99}``.
-
-**Served by:** `data <services.rst#data>`__
 
 **Request:** 1 to 1000 tasks in one of two forms:
 
@@ -80,18 +95,28 @@ works with any recipe.
 
 **Errors:** Reef stores nothing.
 
-- 400: an invalid body, name, digest, metadata or assignment, a task that Harbor refuses, or an archive with top-level
-  files, links, devices, paths outside a task, or too many bytes, files or tasks.
-- 404: a referenced directory that is not in the owner's partition.
-- 409: an existing task with other files; replace them with ``PUT``.
-- 413: a body over its limit. 415: another content type.
+.. container:: errors
 
-``PUT /reef/namespaces/{owner}/data/tasks/{item_id}``
------------------------------------------------------
+   400
+       An invalid body, name, digest, metadata or assignment, a task that Harbor refuses, or an archive with top-level
+       files, links, devices, paths outside a task, or too many bytes, files or tasks.
+   404
+       A referenced directory that is not in the owner's partition.
+   409
+       An existing task with other files; replace them with ``PUT``.
+   413
+       A body over its limit. 415: another content type.
+
+Replace a task's files
+----------------------
+
+.. container:: endpoint
+
+   ``PUT /reef/namespaces/{owner}/data/tasks/{item_id}``
+
+   **Served by:** `data <services.rst#data>`__
 
 Replaces the files of a task; it keeps its ID, metadata and splits.
-
-**Served by:** `data <services.rst#data>`__
 
 **Request:** a gzip archive with exactly one directory, named ``{item_id}``, or JSON ``{"digest": "<files
 digest>"}`` of that directory in the task file store. The limits of create apply.
@@ -100,18 +125,26 @@ digest>"}`` of that directory in the task file store. The limits of create apply
 
 **Errors:**
 
-- 400: an invalid archive or reference, another directory name, a task that Harbor refuses, or a non-task item.
-- 404: an unknown item or a missing directory.
+.. container:: errors
+
+   400
+       An invalid archive or reference, another directory name, a task that Harbor refuses, or a non-task item.
+   404
+       An unknown item or a missing directory.
 
 New evaluation attempts and retries read the new files; running attempts finish with the old ones. With
 ``evaluation.pin-task-files``, an evaluation keeps the files that it started with. A trainer reads the task again.
 
-``POST /reef/namespaces/{owner}/data``
---------------------------------------
+Upload records and artifacts
+----------------------------
+
+.. container:: endpoint
+
+   ``POST /reef/namespaces/{owner}/data``
+
+   **Served by:** `data <services.rst#data>`__
 
 Creates record and artifact items.
-
-**Served by:** `data <services.rst#data>`__
 
 **Request:** JSON body ``{"items": [{"id", "content", "metadata"}]}``, 1 to 1000 items, at most 10 MiB:
 
@@ -132,15 +165,23 @@ Creates record and artifact items.
 
 **Errors:**
 
-- 400: another kind, invalid content or ID, or an image when the deployment trains weights.
-- 409: an existing ID with other content.
+.. container:: errors
 
-``POST /reef/namespaces/{owner}/data/imports``
-----------------------------------------------
+   400
+       Another kind, invalid content or ID, or an image when the deployment trains weights.
+   409
+       An existing ID with other content.
+
+Start an import
+---------------
+
+.. container:: endpoint
+
+   ``POST /reef/namespaces/{owner}/data/imports``
+
+   **Served by:** `data <services.rst#data>`__
 
 Starts a background import of task or trajectory items from a URI.
-
-**Served by:** `data <services.rst#data>`__
 
 **Request:** JSON body:
 
@@ -172,17 +213,24 @@ Starts a background import of task or trajectory items from a URI.
 
 **Errors:**
 
-- 400: a ``uri`` without ``://``, other keys, or another ``kind``. Other problems fail the transfer later.
+.. container:: errors
+
+   400
+       A ``uri`` without ``://``, other keys, or another ``kind``. Other problems fail the transfer later.
 
 A trajectory import checks all lines before it writes, then writes in batches; a later failure keeps the written
 batches. An import does not wait for control to sync.
 
-``GET /reef/namespaces/{owner}/data/imports/{transfer_id}``
------------------------------------------------------------
+Read an import
+--------------
+
+.. container:: endpoint
+
+   ``GET /reef/namespaces/{owner}/data/imports/{transfer_id}``
+
+   **Served by:** `data <services.rst#data>`__
 
 Reads an import's status.
-
-**Served by:** `data <services.rst#data>`__
 
 **Request:** no body.
 
@@ -190,14 +238,21 @@ Reads an import's status.
 
 **Errors:**
 
-- 404: an unknown ID, an export, or another owner's import.
+.. container:: errors
 
-``POST /reef/namespaces/{owner}/data/exports``
-----------------------------------------------
+   404
+       An unknown ID, an export, or another owner's import.
+
+Start an export
+---------------
+
+.. container:: endpoint
+
+   ``POST /reef/namespaces/{owner}/data/exports``
+
+   **Served by:** `data <services.rst#data>`__
 
 Starts a background export of items to one tar.gz.
-
-**Served by:** `data <services.rst#data>`__
 
 **Request:** JSON body:
 
@@ -219,15 +274,22 @@ in ``items/<n>/``, from ``n`` = 0.
 
 **Errors:**
 
-- 400: a ``uri`` without ``://``, ``ids`` with ``kind`` or ``scenario``, or other keys. Another scheme or an
-  existing file fails the export.
+.. container:: errors
 
-``GET /reef/namespaces/{owner}/data/exports/{transfer_id}``
------------------------------------------------------------
+   400
+       A ``uri`` without ``://``, ``ids`` with ``kind`` or ``scenario``, or other keys. Another scheme or an existing
+       file fails the export.
+
+Read an export
+--------------
+
+.. container:: endpoint
+
+   ``GET /reef/namespaces/{owner}/data/exports/{transfer_id}``
+
+   **Served by:** `data <services.rst#data>`__
 
 Reads an export's status.
-
-**Served by:** `data <services.rst#data>`__
 
 **Request:** no body.
 
@@ -235,4 +297,7 @@ Reads an export's status.
 
 **Errors:**
 
-- 404: an unknown ID, an import, or another owner's export.
+.. container:: errors
+
+   404
+       An unknown ID, an import, or another owner's export.

@@ -10,7 +10,7 @@ from typing import Any, Self
 from reef.storage.data.job_data import JobDataKind
 from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
 from reef.train.step_scheduling import StepScheduling
-from reef.train.task_rollouts import RolloutSettings
+from reef.train.task_rollouts import RolloutSettings, harbor_values
 from reef.train.tinker_backend.settings import TinkerServiceSettings
 
 
@@ -19,6 +19,7 @@ def rollout_settings(parameters: Mapping[str, Any]) -> RolloutSettings:
     value = parameters.get("rollout")
     if not isinstance(value, Mapping):
         raise ValueError("a task job needs the rollout parameter as an object")
+    value = harbor_values(value)
     unknown = set(value) - set(RolloutSettings.__dataclass_fields__)
     if unknown:
         raise ValueError(f"the rollout parameter takes no {sorted(unknown)}")
@@ -75,6 +76,7 @@ class TinkerJobParameters:
     the rollouts of one optimizer step; ``learning_rate`` is finite and positive; ``kl_coef`` is finite and
     non-negative; ``save_interval`` is a positive int, the optimizer steps between two saved checkpoints, or None for
     one checkpoint when the job ends; ``rollout`` is the rollouts of a task job, or None for a job of trajectories.
+    A job takes no ``algorithm_options``: its parameters may hold only an empty one.
     Purpose: ``from_parameters`` makes it when a Tinker component checks and when it runs a job; the run reads it.
     """
 
@@ -103,8 +105,14 @@ class TinkerJobParameters:
 
     @classmethod
     def from_parameters(cls, parameters: Mapping[str, Any], config: TinkerServiceSettings) -> TinkerJobParameters:
-        """``parameters`` over the defaults of ``config``. ``ValueError``: a key is unknown, or a value is malformed."""
-        unknown = set(parameters) - set(cls.__dataclass_fields__)
+        """``parameters`` over the defaults of ``config``. ``ValueError``: a key is unknown, a value is malformed, or
+        ``algorithm_options`` is not empty."""
+        if parameters.get("algorithm_options"):
+            raise ValueError(
+                "Tinker and Spindle jobs take no algorithm_options: they apply no options of an algorithm, so "
+                "remove recipe.algorithm (only Slime takes it) and the request's algorithm_options"
+            )
+        unknown = set(parameters) - set(cls.__dataclass_fields__) - {"algorithm_options"}
         if unknown:
             raise ValueError(f"Tinker jobs accept no parameters {sorted(unknown)}")
         objective = parameters.get("objective")
@@ -134,7 +142,11 @@ def tinker_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
         "required": ["rollouts_per_task"],
         "properties": {
             "rollouts_per_task": {"type": "integer", "minimum": 2},
-            "environment": {"type": "string", "minLength": 1},
+            "sandbox": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The Harbor environment: docker, e2b or modal.",
+            },
             "concurrency": {"type": "integer", "minimum": 1},
             "agent": {"type": ["object", "null"]},
             "agent_host": {"type": ["string", "null"], "minLength": 1},
@@ -185,6 +197,11 @@ def tinker_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
             "learning_rate": {"type": "number", "exclusiveMinimum": 0},
             "kl_coef": {"type": "number", "minimum": 0},
             "save_interval": {"type": ["integer", "null"], "minimum": 1},
+            "algorithm_options": {
+                "type": "object",
+                "maxProperties": 0,
+                "description": "Tinker applies no options of an algorithm: the object is empty when present.",
+            },
             "rollout": rollout if kind == "task" else {"type": "null"},
         },
     }

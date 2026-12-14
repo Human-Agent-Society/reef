@@ -28,6 +28,7 @@ from reef.artifact import (
     S3Reader,
     SourceFiles,
     directory_checksum,
+    model_directory,
     read_reference,
 )
 
@@ -384,3 +385,27 @@ def test_an_artifact_refers_to_a_revision_when_it_holds_the_reference(tmp_path: 
     (stored / REFERENCE_FILE).write_text("not json")
     with pytest.raises(ValueError, match="no JSON object"):
         read_reference(stored)
+
+
+def test_a_model_is_a_directory_of_this_host_or_a_hugging_face_repository(tmp_path, monkeypatch):
+    local = tmp_path / "models" / "coder"
+    local.mkdir(parents=True)
+    assert model_directory(str(local)) == local.resolve()
+    # A repository downloads into this host's cache, at the version that the model names.
+    snapshot = tmp_path / "hub" / "snapshots" / COMMIT
+    snapshot.mkdir(parents=True)
+    calls: list[dict[str, str]] = []
+
+    def snapshot_download(**request: str) -> str:
+        calls.append(request)
+        return str(snapshot)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(snapshot_download=snapshot_download))
+    assert model_directory("org/coder") == snapshot.resolve()
+    assert model_directory("hf://org/coder@main") == snapshot.resolve()
+    assert calls == [{"repo_id": "org/coder"}, {"repo_id": "org/coder", "revision": "main"}]
+    # A path names no repository, even when it does not exist; neither does a name of another form.
+    for model in (str(tmp_path / "missing"), "./coder", "~/coder", "coder", "org/team/coder"):
+        with pytest.raises(ArtifactSourceError, match="is no directory on this host and no Hugging Face repository"):
+            model_directory(model)
+    assert len(calls) == 2

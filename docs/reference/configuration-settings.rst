@@ -4,7 +4,7 @@
 Settings reference
 ==================
 
-Deployment settings, types and defaults. Use each path as a ``reef serve`` flag, such as ``--inference.model-path``. See `Configure a deployment <configuration.rst>`__ for file layout and value syntax.
+The settings of the two configuration files, with their types and defaults. The deployment file configures Reef itself; the recipe file configures how one scenario learns.
 
 Keys accept hyphens or underscores unless stated otherwise.
 
@@ -12,8 +12,13 @@ Keys accept hyphens or underscores unless stated otherwise.
 - ``object``: nested keys or backend options.
 - ``plugin``: a built-in name, ``package.module:ClassName``, or an object with ``module`` and ``config``.
 
+Deployment file
+---------------
+
+The settings of the deployment file, such as ``serve.yaml``, which ``reef serve`` reads once at startup. A ``reef serve`` flag uses the same path, such as ``--inference.backend``. See `The deployment file <configuration.rst>`__ for the sections and the value syntax.
+
 Server
-------
+~~~~~~
 
 The Reef server: its address, authentication and scenario limits.
 
@@ -38,7 +43,10 @@ The Reef server: its address, authentication and scenario limits.
        Exact HTTP(S) origins of the browser consoles that may call the Reef server, as a JSON/YAML list, with no path or wildcard. Empty allows no console.
 
    ``reef.routing-manifest`` : string : unset
-       Path of the manifest that routes requests among external targets, for a record-only recipe. Unset turns routing off; reef.routing-deployment holds the router's settings.
+       Path of the manifest that routes requests among external targets, for a deployment that trains nothing. Unset turns routing off; reef.routing-deployment holds the router's settings.
+
+   ``reef.recipe-host`` : plugin : unset
+       Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples service also makes each recipe's samples in a worker process of that host, not in its own process. The subprocess host takes config.sources, a store of uploaded recipe code (module directory, config path), which a recipe's pipeline.source names.
 
    ``reef.allow-implicit-scenario-creation`` : boolean : true
        Let a report or a record import create a scenario that does not exist yet. When false, such a request gets HTTP 404.
@@ -66,9 +74,6 @@ The Reef server: its address, authentication and scenario limits.
 
    ``reef.ready-timeout`` : integer : 30
        Readiness deadline of the Reef server in seconds; with Slime or Reef's serving engines it is at least training.ready-timeout. When set, it is also the deadline of a standalone local engine.
-
-   ``harness.inference-url`` : string : unset
-       URL at which clients reach the inference service: a client's harness layer sends its model calls there (default: the address the client gave). Set it when the inference service has its own address.
 
 **reef.routing-deployment.** The Semantic Router of a deployment with ``reef.routing-manifest``.
 
@@ -120,7 +125,7 @@ The Reef server: its address, authentication and scenario limits.
        Semantic Router container memory limit in bytes.
 
 Storage
--------
+~~~~~~~
 
 Deployment storage. Select a built-in backend name or a plugin with ``module`` and ``config``.
 
@@ -162,6 +167,9 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
    ``storage.job-directory-ttl-s`` : number : 604800
        Seconds that the data store keeps a job data directory that no training job used; a job of the same samples uses it again. Default: 7 days.
 
+   ``storage.job-data-writers`` : integer : 4
+       Threads that control uses to read the samples of a training request when it writes the job's data directory. Each thread holds one batch of samples in memory, and reads from the data store's database and segments. Default: 4.
+
    ``storage.task-file-backend`` : plugin : local
        Store of the files of generated tasks: local, or a TaskFileStore plugin reference.
 
@@ -182,6 +190,12 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
 
    ``data.max-task-archive-bytes`` : integer : 536870912
        The most bytes of the body of a task archive upload (POST and PUT .../data/tasks). Default: 512 MiB.
+
+   ``data.url`` : string : unset
+       Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task store of a generated-task trainer, so the reads load the data service, not control. Unset reads them in the control process. The reads send the first token of reef.tokens.
+
+   ``data.credentials`` : plugin : unset
+       Where the reads of data.url take their bearer token: a DataServiceCredentials plugin reference, which gives a credential for each read's scenario. Unset sends the first token of reef.tokens.
 
 **storage.artifact-backend.config.** With ``module: git_lfs``.
 
@@ -224,7 +238,7 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
        An S3-compatible endpoint; unset is AWS S3.
 
 Inference
----------
+~~~~~~~~~
 
 Request providers and engines that serve trained weights.
 
@@ -233,9 +247,6 @@ Request providers and engines that serve trained weights.
    ``inference.url`` : string : unset
        Reserved. Startup refuses a value, because Reef starts or names its engines itself.
 
-   ``inference.model-path`` : string : unset
-       Local model directory or Hugging Face repository ID.
-
    ``inference.backend`` : string : unset
        Managed inference engine: sglang (default), vllm, or none. none trains without an inference engine.
 
@@ -243,10 +254,13 @@ Request providers and engines that serve trained weights.
        Tensor parallel GPU count per inference engine (default: 1).
 
    ``inference.num-gpus`` : integer : unset
-       Total inference GPUs, or those of each component with inference.remote.slot-urls; defaults to inference.tensor-parallel-size. A positive multiple of that size; standalone and vLLM serving need them equal.
+       GPUs of the inference component that reef serve starts on this host; its engine groups hold them together. Without inference.profiles it is also the GPU count of each engine group, and defaults to inference.tensor-parallel-size: a positive multiple of that size, equal to it for standalone and vLLM serving. With a profile it defaults to the profile's num-gpus.
 
    ``inference.options`` : object : {}
        Native options of the inference engine, by flag name without the leading dashes. Reef refuses the options that it sets itself.
+
+   ``inference.profiles`` : object : {}
+       Engine shapes by name: each has num-gpus (the GPUs of one engine group), tensor-parallel-size and options, as the top-level keys of the same names describe them. A deployment names at most one profile, which every engine group runs, and then sets no top-level tensor-parallel-size or options. Without a profile, the top-level keys describe the one engine group.
 
    ``inference.remote`` : object : {}
        Run the engines that inference.backend names on a remote inference component, in place of a local one.
@@ -268,9 +282,6 @@ Request providers and engines that serve trained weights.
 
    ``inference.upstream-api-key`` : string : unset
        Upstream provider credential.
-
-   ``inference.upstream-model`` : string : unset
-       Model name requested from the upstream provider.
 
    ``inference.upstream-api`` : string : openai
        Provider API dialect: openai (Chat Completions), responses (OpenAI Responses) or anthropic (Anthropic Messages).
@@ -300,8 +311,8 @@ Request providers and engines that serve trained weights.
 
 .. container:: config
 
-   ``inference.remote.url`` : string : required
-       Base URL of the inference component: HTTP or HTTPS, without credentials, query or fragment.
+   ``inference.remote.components`` : list : required
+       The inference components, each with its url and, optionally, num-gpus: the GPUs that the engine groups may hold on it together. Without num-gpus a component holds one engine group. Full-weight serving places an engine group for each served checkpoint on a component with room for it.
 
    ``inference.remote.control-token-env`` : string : REEF_REMOTE_CONTROL_TOKEN
        Environment variable that holds the component's control token. It must differ from inference.remote.inference-token-env.
@@ -312,17 +323,71 @@ Request providers and engines that serve trained weights.
    ``inference.remote.startup-timeout-s`` : number : 3600
        Deadline of one engine start on the component, in seconds, including the model download.
 
-   ``inference.remote.model-path`` : string : unset
-       Model that the component loads: a Hugging Face repository ID or a path on the component's host. Unset takes inference.model-path as written.
-
-   ``inference.remote.slot-urls`` : list : []
-       Base URLs of further components, each different from inference.remote.url and from each other. Each one serves one more full-weight checkpoint; adapter artifacts refuse it.
-
    ``inference.remote.shared-filesystem`` : boolean : false
        Whether the components see the control plane's files at the same paths. A full-weight load then sends the path instead of uploading the files; each component must run with --shared-filesystem. reef serve sets it for the component that it starts on its own host.
 
+**inference.runtime.** With ``inference.runtime.type: inference_proxy``.
+
+.. container:: config
+
+   ``inference.runtime.base-url`` : string : empty
+       Inference provider base URL.
+
+   ``inference.runtime.api`` : string : openai
+       Provider API format.
+
+   ``inference.runtime.api-key`` : string : unset
+       Provider credential.
+
+   ``inference.runtime.api-key-env`` : string : unset
+       Environment variable containing the provider credential.
+
+   ``inference.runtime.timeout-s`` : number : 300
+       Inference request timeout in seconds.
+
+**inference.runtime.** With ``inference.runtime.type: tinker``.
+
+.. container:: config
+
+   ``inference.runtime.api-key`` : string : unset
+       Tinker API key; prefer api_key_env.
+
+   ``inference.runtime.api-key-env`` : string : TINKER_API_KEY
+       Environment variable holding the Tinker API key.
+
+   ``inference.runtime.project-id`` : string : unset
+       Optional Tinker project ID.
+
+   ``inference.runtime.base-url`` : string : unset
+       Base URL of the Tinker-compatible service; unset is Thinking Machines' hosted Tinker.
+
+   ``inference.runtime.timeout-s`` : number : 300
+       Sampling request timeout in seconds.
+
+   ``inference.runtime.parameterization`` : string : lora
+       lora: each snapshot is a LoRA's manifest; full: Spindle's full-parameter snapshots.
+
+**inference.runtime.** With ``inference.runtime.type: local_engine``, which ``reef serve`` writes for ``inference.backend`` on a deployment that trains no weights.
+
+.. container:: config
+
+   ``inference.runtime.command`` : list : []
+       The engine's command line, with {model_path} and {served_model_name}.
+
+   ``inference.runtime.base-url`` : string : empty
+       The engine's HTTP address.
+
+   ``inference.runtime.health-path`` : string : /health
+       The path that answers 200 when the engine is ready.
+
+   ``inference.runtime.ready-timeout-s`` : number : 3600
+       Seconds that the engine gets to start.
+
+   ``inference.runtime.timeout-s`` : number : 300
+       Inference request timeout in seconds.
+
 Training
---------
+~~~~~~~~
 
 Training backend and teacher engine.
 
@@ -335,16 +400,13 @@ Training backend and teacher engine.
        Ray namespace of the training component.
 
    ``training.backend`` : string : unset
-       Managed weight-training backend: slime, tinker, spindle_full, an installed reef.training_backends entry-point name, or the package.module:ClassName of a TrainingDeployment class. Default: slime.
+       The weight-training backend: slime, tinker, spindle_full, an installed reef.training_backends entry-point name, or the package.module:ClassName of a TrainingDeployment class. Unset, the deployment trains no weights.
 
    ``training.ready-timeout`` : integer : 3600
        Startup deadline in seconds of the inference component and the teacher engine; a positive integer. With Slime or serving engines, reef.ready-timeout is at least this value.
 
    ``training.options`` : object : {}
        Options owned by the selected training backend. For Slime, they are its native flags without the leading dashes; a relative path in a path flag, such as save or save-hf, resolves against the working directory of the Reef process.
-
-   ``training.objectives`` : object : unset
-       The algorithm classes of the recipe by training backend: {<backend>: {objectives: {<name>: package.module:ClassName}, loss_families: {<family>: package.module:ClassName}}}. Omitted is the recipe class's own objectives.
 
    ``training.timeout-s`` : number : unset
        Seconds that one call to Slime's training workers or to the Tinker service may take; a positive number. Unset: 14400 with Slime; Tinker waits as long as its SDK does.
@@ -356,7 +418,7 @@ Training backend and teacher engine.
        A TrainingManager plugin reference: it decides what the scenarios in auto mode train. Unset: a scenario in auto mode starts a job when job_samples untrained samples wait.
 
    ``training.config`` : object : {}
-       Workload variables that the file's other values reference, such as ${training.config.global_batch_size}. Reef passes none of them to the training backend.
+       Workload variables that the file's other values reference, such as ${training.config.checkpoint_dir}. Reef passes none of them to the training backend.
 
    ``teacher.model-path`` : string : unset
        Teacher engine HF model or directory; frozen SGLang.
@@ -445,320 +507,59 @@ Training backend and teacher engine.
    ``training.options.score-centering-weight-high`` : number : 1
        Upper bound of the score-centered token weight clamp(p / q).
 
-Recipe
-------
+Harness
+~~~~~~~
 
-Recipe selection, artifact activation and pipeline stages.
-
-.. container:: config
-
-   ``recipe.implementation`` : string : recipe
-       Recipe of the deployment: recipe (records only), a package.module:ClassName, or the name of a YAML preset under REEF_RECIPE_CONFIG_DIR.
-
-   ``recipe.algorithm`` : object : {}
-       Options of the recipe's algorithm, by name. On Slime, each option is the flag <algorithm>-<name>, and Reef also sets loss-type to the algorithm's. Other backends take no algorithm options. The older key recipe.objective still loads.
-
-   ``recipe.report`` : string : unset
-       The report type of the recipe, a package.module:ClassName of a Report class. Omitted is the recipe's own report type. A composite recipe sets it on each component.
-
-   ``activation`` : object : unset
-       Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated or a package.module:ClassName) and config (review_kinds for always, min_mean_score for evaluated). Omitted is always.
-
-   ``pipeline`` : object : unset
-       The recipe's samples class and jobs class as a JSON/YAML object: samples and jobs (older keys record2sample and sample2job), each with an optional module, a package.module:ClassName. Without module, the class is the recipe's own. A file sets their config in recipe.samples and recipe.jobs.
-
-**recipe.config.** Every recipe has ``training-mode``.
+The harness that every scenario of the deployment evolves: the adapter, the models and the coding agent. With this section, the deployment has a harness component, and a training service builds the harness training component from it.
 
 .. container:: config
 
-   ``recipe.config.training-mode`` : string : auto
-       auto starts a job when job_samples untrained samples wait; manual starts a job only for a POST /reef/train request. A request trains in both modes.
+   ``harness.inference-url`` : string : unset
+       URL at which clients reach the inference service: a client's harness layer sends its model calls there (default: the address the client gave). Set it when the inference service has its own address.
 
-   ``recipe.config.job-parameters`` : object : unset
-       Job parameters that the recipe sends with every job, over its default parameters; the training component refuses a parameter it does not take.
+   ``harness`` : object : unset
+       The harness section as a JSON/YAML object on the command line; its keys are listed below.
 
-**recipe.runtime.** With ``recipe.runtime.type: inference_proxy``.
-
-.. container:: config
-
-   ``recipe.runtime.base-url`` : string : empty
-       Inference provider base URL.
-
-   ``recipe.runtime.api`` : string : openai
-       Provider API format.
-
-   ``recipe.runtime.api-key`` : string : unset
-       Provider credential.
-
-   ``recipe.runtime.api-key-env`` : string : unset
-       Environment variable containing the provider credential.
-
-   ``recipe.runtime.timeout-s`` : number : 300
-       Inference request timeout in seconds.
-
-**recipe.runtime.** With ``recipe.runtime.type: tinker``.
+**harness.**
 
 .. container:: config
 
-   ``recipe.runtime.api-key`` : string : unset
-       Tinker API key; prefer api_key_env.
+   ``harness.adapter`` : string : pi
+       The harness adapter the trees render for: pi, opencode, claude, codex, dsh, hermes, native, python, or an adapter of the reef.harness_adapters entry point.
 
-   ``recipe.runtime.api-key-env`` : string : TINKER_API_KEY
-       Environment variable holding the Tinker API key.
-
-   ``recipe.runtime.project-id`` : string : unset
-       Optional Tinker project ID.
-
-   ``recipe.runtime.base-url`` : string : unset
-       Base URL of the Tinker-compatible service; unset is Thinking Machines' hosted Tinker.
-
-   ``recipe.runtime.timeout-s`` : number : 300
-       Sampling request timeout in seconds.
-
-   ``recipe.runtime.parameterization`` : string : lora
-       lora: each snapshot is a LoRA's manifest; full: Spindle's full-parameter snapshots.
-
-**recipe.jobs.** Every built-in jobs class that trains on records.
-
-.. container:: config
-
-   ``recipe.jobs.buffer-size`` : integer : unset
-       The most samples that one automatic job takes, beside the rest of a group; a positive integer, at least job-samples. Omitted takes job-samples; on the generated-task stage it takes 4 when that is more.
-
-   ``recipe.jobs.job-samples`` : integer : unset
-       The fewest samples one job trains, a positive integer. Required for weight training; the generated-task stage and a harness evolution stage default it to 1.
-
-**recipe.jobs.** The jobs classes ``TraceJobData`` and ``TrainTaskJobData`` of harness evolution.
-
-.. container:: config
-
-   ``recipe.jobs.evaluation-split`` : boolean : false
-       Whether each job names the task paths of the scenario's eval split, which a harness step evaluates on. A harness recipe sets it from evolution.evaluation.imported_tasks.
-
-**recipe.samples.** The samples class ``TrajectorySamples``.
-
-.. container:: config
-
-   ``recipe.samples.trajectory-idle-seconds`` : number : 300
-       The seconds without a continuing call after which a trajectory ends and trains.
-
-**recipe.samples.** The samples class ``DistillSamples``.
-
-.. container:: config
-
-   ``recipe.samples.accept-multi-turn-policy-samples`` : boolean : false
-       Train a report's trajectory of several model calls as one multi-turn sample; otherwise the report trains only the last call of its trajectory.
-
-   ``recipe.samples.realign-threshold`` : integer : 1024
-       Tokens a multi-turn sample may realign where a later prompt rewrote an earlier response.
-
-   ``recipe.samples.scaffold-tolerance`` : integer : 0
-       Tokens at the end of a prompt that the next prompt's history may drop, such as a thinking template's scaffold; the sample keeps them, and the response after them trains.
-
-   ``recipe.samples.max-teacher-tokens`` : integer : 0
-       The longest teacher sequence the trainer scores; a longer sample does not train. 0 is no limit.
-
-**recipe.samples.** The samples class ``SFTSamples``.
-
-.. container:: config
-
-   ``recipe.samples.target`` : string : demonstration
-       The response to train: demonstration (the report's teacher_context) or response (the recorded response).
-
-   ``recipe.samples.max-tokens`` : integer : 0
-       The maximum tokens in a sample; a longer sample does not train. 0 disables the limit.
-
-**recipe.samples.** The samples class ``GeneratedTaskSamples``.
-
-.. container:: config
-
-   ``recipe.samples.rounds`` : integer : 0
-       The rounds of task generation; 0 generates nothing. A round counts when its generation finishes or runs out of attempts.
-
-   ``recipe.samples.jobs-per-round`` : integer : 1
-       The finished task jobs after which the next round starts; 0 starts it when the last round ends.
-
-   ``recipe.samples.source-records-per-round`` : integer : 0
-       The source sessions that each round takes, at most; 0 generates from the description only.
-
-   ``recipe.samples.min-source-records-per-round`` : integer : 0
-       A round starts only when at least this many source sessions wait; 0 starts it with the sessions that wait, or with none. At most source-records-per-round.
-
-   ``recipe.samples.collect-interval-seconds`` : number : 0
-       Above 0, a round also starts this many seconds after the last round ended, with the source sessions that wait, also fewer than min-source-records-per-round or none. So the tasks that the generator made since then train without new source sessions. 0 turns this off.
-
-   ``recipe.samples.source-tag`` : string : empty
-       The name=value tag that marks a source session: each of its model calls carries the header x-reef-tag-<name>: <value>. Required when source-records-per-round is above 0.
-
-   ``recipe.samples.refill-tasks`` : integer : unset
-       Without a training pool, the next round starts only while fewer saved tasks than this wait to train; default 1. Startup refuses it when pool-capacity is above 0.
-
-   ``recipe.samples.generator`` : object : unset
-       The TaskGenerator class (module) and its config. Required with rounds.
-
-   ``recipe.samples.description`` : string : empty
-       What the tasks are about; every generation request carries it. Required when rounds is above 0.
-
-   ``recipe.samples.generator-url`` : string : empty
-       The URL of the generator process, ${endpoints.generator}. Required when rounds is above 0.
-
-   ``recipe.samples.eval-fraction`` : number : 0
-       The fraction of new source groups that go to the eval split, from 0 to 1.
-
-   ``recipe.samples.split-seed`` : integer : 0
-       The fixed seed of the task store's train/eval split.
-
-   ``recipe.samples.generation-attempts`` : integer : 3
-       The attempts of a generation whose generator or checks fail to run.
-
-   ``recipe.samples.generation-failure-limit`` : integer : 9
-       The failed attempts of one generation, over all its rounds and restarts, that end it as failed: its pending candidates are rejected, and the next round starts a new generation.
-
-   ``recipe.samples.generation-retry-seconds`` : number : 300
-       The seconds that a round waits, after a round whose generation stayed incomplete, before it tries the generation again; a restart tries it at once.
-
-   ``recipe.samples.generation-deadline-seconds`` : number : 1800
-       The seconds that all attempts of one generation may take.
-
-   ``recipe.samples.validation-concurrency`` : integer : 1
-       The candidates that one generation checks at once.
-
-   ``recipe.samples.pool-capacity`` : integer : 0
-       Above 0, tasks train again, and rounds start only while fewer tasks than this are active.
-
-   ``recipe.samples.review-interval`` : integer : unset
-       The task jobs between two pool reviews; 0 reviews nothing; default 0. Every review key needs pool-capacity above 0.
-
-   ``recipe.samples.review-window`` : integer : unset
-       The most recent rewards of a task that a review reads, at least 2; default 2.
-
-   ``recipe.samples.review-band-low`` : number : unset
-       A review retires a task whose pass rate is below this; from 0 to review-band-high; default 0.
-
-   ``recipe.samples.review-band-high`` : number : unset
-       A review retires a task whose pass rate is above this; from review-band-low to 1; default 1.
-
-   ``recipe.samples.review-min-reward-std`` : number : unset
-       A review retires a task whose rewards have a smaller population standard deviation; 0 turns this off; default 0.
-
-Harness evolution
------------------
-
-The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvolutionRecipe``.
-
-**recipe.config.evolution.**
-
-.. container:: config
-
-   ``recipe.config.evolution.method`` : plugin : unset
-       The HarnessAlgorithm that evolves the tree, a package.module:ClassName with its config. Required: the training service refuses to start without it.
-
-   ``recipe.config.evolution.adapter`` : string : pi
-       The harness adapter the tree renders for: pi, opencode, claude, codex, dsh, hermes, native, python, or an adapter of the reef.harness_adapters entry point.
-
-   ``recipe.config.evolution.seed`` : string : unset
-       The directory of the first tree, relative to Reef's working directory; none starts empty. Startup refuses a tree that fails the adapter's validation, a symbolic link, and a file that is not UTF-8 text.
-
-   ``recipe.config.evolution.binary`` : string : unset
+   ``harness.binary`` : string : unset
        The harness binary; none installs the adapter's pinned one.
 
-   ``recipe.config.evolution.models`` : object : {}
-       The method's own models by name: url, model, optional api (openai, responses or anthropic), timeout_s, and api_key or api_key_env. The name served is refused.
+   ``harness.models`` : object : {}
+       The methods' own models by name: url, model, optional api (openai, responses or anthropic), timeout_s, and api_key or api_key_env. The name served is refused.
 
-   ``recipe.config.evolution.model-metadata`` : object : {}
-       Model metadata by exact model name: context_window, a positive token count, and reasoning, a boolean. Only the codex adapter reads it, before provider discovery.
+   ``harness.model-metadata`` : object : {}
+       Model metadata by exact model name: context_window, a positive token count, and reasoning, a boolean. Reef binds it only for an adapter whose model binding writes {model_metadata}, such as codex. Without an entry for the model, such an adapter's binding reads the provider's /models.
 
-   ``recipe.config.evolution.state-dir`` : string : .reef/harness
+   ``harness.state-dir`` : string : .reef/harness
        The directory of each scenario's history and job records. A relative path resolves against the working directory of the Reef process.
 
-   ``recipe.config.evolution.max-steps`` : integer : 0
-       The most jobs before Reef skips automatic jobs; request, skipped and failed jobs count, and a training request still runs. 0 sets no limit.
+   ``harness.agent`` : object : unset
+       The coding agent a method runs: adapter, binary and timeout_s. sandbox.harness-agent sets where it runs. An agent on the harness's own adapter without a binary runs on harness.binary. Unset runs no agent, and a job whose method needs one fails its check.
 
-   ``recipe.config.evolution.max-failure-streak`` : integer : 0
-       Skip automatic jobs after this many rejections in a row. 0 sets no limit.
+Sandboxes
+~~~~~~~~~
 
-   ``recipe.config.evolution.max-model-calls-per-step`` : integer : 0
-       The most model calls of one job. 0 sets no limit.
-
-   ``recipe.config.evolution.max-runs-per-step`` : integer : 0
-       The most runs a method's services.evaluate starts in one job; reused runs and the job's own evaluation do not count. 0 sets no limit.
-
-   ``recipe.config.evolution.executor`` : string : local
-       Where tasks run: local, sandbox, e2b, modal, or the package.module:ClassName of another cloud sandbox provider (a RemoteExecutor subclass).
-
-   ``recipe.config.evolution.sandbox`` : object : unset
-       The sandbox settings of the run executor: egress_hosts, limits and env_from for sandbox; the provider's options, forward_ports and env_from for a cloud sandbox.
-
-   ``recipe.config.evolution.agent`` : object : unset
-       The coding agent a method runs: adapter, binary, sandbox and timeout_s. sandbox is bwrap or seatbelt (the host's local sandbox), none, e2b, modal or a package.module:ClassName as for executor. Unset runs no agent, and startup refuses a method that needs one.
-
-**recipe.config.evolution.evaluation.**
+Where tasks and agents run, one subsection for each purpose. Each subsection names a ``provider``, and a harness subsection holds that provider's options beside it.
 
 .. container:: config
 
-   ``recipe.config.evolution.evaluation.tasks`` : list : []
-       The evaluation tasks: instructions, or task directories for an adapter that takes a task directory.
+   ``sandbox.tasks.provider`` : string : docker
+       Where Harbor task trials run, for the evaluations and the generator: docker, e2b or modal. An evaluation request that names no sandbox uses it.
 
-   ``recipe.config.evolution.evaluation.task-manifest`` : string : unset
-       A split manifest whose eval side names the tasks, at least one, as directories under tasks-root. The adapter needs an npm, uv or git install, or must take task directories.
+   ``sandbox.harness-runs`` : object : {}
+       Where the runs of a harness recipe run: provider (none, host, e2b, modal or a package.module:ClassName; default none) and its options. none runs on the Reef host without isolation; host is the host's sandbox, bubblewrap on Linux and Seatbelt on macOS. Options: egress_hosts, limits and env_from for host; the provider's options, forward_ports and env_from for a cloud sandbox.
 
-   ``recipe.config.evolution.evaluation.tasks-root`` : string : unset
-       The directory of the task manifest's task directories. Set it together with task-manifest.
-
-   ``recipe.config.evolution.evaluation.imported-tasks`` : boolean : false
-       Evaluate each job on the eval split of the scenario's imported tasks. The adapter needs an npm, uv or git install, or must take task directories.
-
-   ``recipe.config.evolution.evaluation.scorer`` : plugin : unset
-       The TaskScorer that scores each run. Required unless policy is none.
-
-   ``recipe.config.evolution.evaluation.policy`` : string : compare
-       The publication policy: compare (the candidate against the current tree), floor (the candidate alone against floor-score) or none (no evaluation).
-
-   ``recipe.config.evolution.evaluation.statistic`` : string : wins
-       What compare compares: wins (pairwise) or mean.
-
-   ``recipe.config.evolution.evaluation.min-margin`` : number : 0
-       The margin a compare candidate must exceed: wins minus losses, or the mean score difference. It is at least 0.
-
-   ``recipe.config.evolution.evaluation.floor-score`` : number : 1
-       The score every floor run must reach. It must be positive.
-
-   ``recipe.config.evolution.evaluation.repeats`` : integer : 1
-       The runs per task and tree.
-
-   ``recipe.config.evolution.evaluation.task-timeout-s`` : number : 600
-       The seconds one task run may take.
-
-   ``recipe.config.evolution.evaluation.agent-host`` : string : host.docker.internal
-       The host name or address at which an agent in a Harbor task's container reaches Reef. It replaces a loopback host of the served model's URL; the port stays.
-
-   ``recipe.config.evolution.evaluation.forbid-residue`` : boolean : false
-       Score a run that leaves files behind 0.
-
-   ``recipe.config.evolution.evaluation.collect-failures`` : boolean : false
-       Add the prompts of each job's traces to the evaluation tasks. Startup refuses it when the evaluation tasks are task directories.
-
-   ``recipe.config.evolution.evaluation.collector`` : plugin : unset
-       The TaskCollector that picks the prompts. Startup refuses it without collect-failures.
-
-   ``recipe.config.evolution.evaluation.max-collected-tasks`` : integer : 50
-       The most prompts collection adds in total; 0 adds none.
-
-   ``recipe.config.evolution.evaluation.max-collected-per-client`` : integer : 5
-       The most prompts collection adds per tagged client (the x-reef-tag-client tag, else the session tag); 0 sets no per-client limit. Untagged traffic has no per-client limit.
-
-**recipe.config.evolution.method.config.** With ``method.module: reef.train.harness_backend.agent:AgentMethod``.
-
-.. container:: config
-
-   ``recipe.config.evolution.method.config.prompts`` : string : empty
-       The method folder: START.md, an optional RESUME.md, the agent's tree.
-
-   ``recipe.config.evolution.method.config.model`` : string : served
-       The model the agent runs on: served, or an evolution.models name.
+   ``sandbox.harness-agent`` : object : unset
+       Where a harness method's own coding agent (harness.agent) runs: provider (host, none, e2b, modal or a package.module:ClassName) and its options. Unset runs the agent in the host's sandbox where the host has one, and runs no agent where it has none.
 
 Evaluation
-----------
+~~~~~~~~~~
 
 Evaluation service and Harbor task imports.
 
@@ -786,7 +587,7 @@ Evaluation service and Harbor task imports.
        Run each e2b evaluation rollout only from the templates that its task's template item prepared; a trial then builds no template. A rollout whose template item failed reports that error and runs no trial.
 
    ``evaluation.pin-task-files`` : boolean : false
-       Use the task files selected at evaluation acceptance for all attempts of that evaluation. Startup refuses true with an evaluation.task-template-builder that does not override build_for_version.
+       Use the task files selected at evaluation acceptance for all attempts of that evaluation.
 
    ``task-import.manifest`` : string : unset
        Split manifest of the Harbor tasks that each scenario imports into its samples. Set it together with task-import.tasks-root.
@@ -795,7 +596,7 @@ Evaluation service and Harbor task imports.
        Directory that holds a Harbor task directory for each task name of task-import.manifest. Set both keys or neither.
 
 Generator
----------
+~~~~~~~~~
 
 The generator process, which writes, checks and runs Harbor tasks.
 
@@ -829,9 +630,6 @@ The generator process, which writes, checks and runs Harbor tasks.
    ``generator.harbor`` : string : unset
        The harbor command line for the oracle check; found on PATH by default.
 
-   ``generator.environment`` : string : docker
-       The Harbor environment of the checks and rollouts: docker, or e2b or modal on a host without Docker.
-
    ``generator.concurrency`` : integer : 2
        Rollouts in flight across all rollout requests.
 
@@ -842,7 +640,7 @@ The generator process, which writes, checks and runs Harbor tasks.
        The token for designer-url.
 
    ``generator.designer-model`` : string : unset
-       The served model the designer asks for; the deployment's by default.
+       The model the designer asks for; by default the model that the proposal names, else the scenario's.
 
    ``generator.designer-timeout-s`` : number : 1800
        Seconds one designer call may take; inference.timeout-s must allow it too.
@@ -857,7 +655,7 @@ The generator process, which writes, checks and runs Harbor tasks.
        Seconds reef serve waits for the generator to answer.
 
 Executors
----------
+~~~~~~~~~
 
 ``execution.<role>`` selects a worker executor:
 
@@ -893,7 +691,7 @@ Select a backend name, ``package.module:ClassName``, a profile under ``executors
        GPU allocation per worker, a finite number of at least 0 and not below the component's declared need. Omitted keeps the component's default, normally 0.
 
 Observability
--------------
+~~~~~~~~~~~~~
 
 Experiment tracking and record tracing.
 
@@ -954,3 +752,403 @@ Experiment tracking and record tracing.
 
    ``observability.tracing.service_name`` : string : reef
        The service.name resource attribute of the spans.
+
+Recipe file
+-----------
+
+The settings of the recipe file, such as ``recipe.yaml``, which a scenario mounts with ``reef scenario mount``. A ``reef serve`` flag does not set them. See `The recipe file <../user-guide/recipes/recipe-file.rst>`__ for the sections and for mounting.
+
+Recipe
+~~~~~~
+
+Recipe selection, artifact activation and pipeline stages.
+
+.. container:: config
+
+   ``recipe.implementation`` : string : recipe
+       The recipe class of a recipe file: recipe, which only records, or a package.module:ClassName. A scenario that mounts no recipe runs recipe.
+
+   ``recipe.algorithm`` : object : {}
+       Options of the recipe's algorithm, by name. The recipe puts them in the parameters of each job that trains its algorithm, as algorithm_options. On Slime, each option is the flag <algorithm>-<name> of the job's algorithm. Other backends refuse a job with algorithm options.
+
+   ``recipe.report`` : string : unset
+       The report type of the recipe, a package.module:ClassName of a Report class. Omitted is the recipe's own report type. A composite recipe sets it on each component.
+
+   ``activation`` : object : unset
+       Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated or a package.module:ClassName) and config (review_kinds for always, min_mean_score for evaluated). A recipe file without it activates each new artifact at once, unless the evaluation class of a weight recipe decides otherwise.
+
+   ``pipeline`` : object : unset
+       The recipe's samples class and jobs class as a JSON/YAML object: samples and jobs, each with an optional module, a package.module:ClassName. Without module, the class is the recipe's own. A file sets their config in recipe.samples and recipe.jobs.
+
+**recipe.config.** Every recipe has ``training-mode``.
+
+.. container:: config
+
+   ``recipe.config.training-mode`` : string : auto
+       auto starts a job when job_samples untrained samples wait; manual starts a job only for a POST /reef/train request. A request trains in both modes. A scenario runs the mode of the recipe that it mounts: mount a recipe with another mode to change it. A recipe with pipeline.procedure runs manual, and refuses auto.
+
+   ``recipe.config.job-parameters`` : object : unset
+       Job parameters that the recipe sends with every job, over its default parameters; the training component refuses a parameter it does not take.
+
+   ``recipe.config.job-parameter-kinds`` : list : ["trajectory", "task"]
+       The sample kinds whose jobs get the recipe's job parameters: trajectory, task, or both. A job of another kind trains only for a training request that gives its parameters.
+
+**recipe.jobs.** Every built-in jobs class that trains on records.
+
+.. container:: config
+
+   ``recipe.jobs.buffer-size`` : integer : unset
+       The most samples that one automatic job takes, beside the rest of a group; a positive integer, at least job-samples. Omitted takes job-samples; on the generated-task stage it takes 4 when that is more.
+
+   ``recipe.jobs.job-samples`` : integer : unset
+       The fewest samples one job trains, a positive integer. Required for weight training; the generated-task stage and a harness evolution stage default it to 1.
+
+**recipe.jobs.** The jobs classes ``TraceJobData`` and ``TrainTaskJobData`` of harness evolution.
+
+.. container:: config
+
+   ``recipe.jobs.evaluation-split`` : boolean : false
+       Whether each job names the task paths of the scenario's eval split, which a harness step evaluates on. A harness recipe sets it from evolution.evaluation.imported_tasks.
+
+**recipe.jobs.** The jobs class ``SiblingDemonstrationJobData`` of a sampling grid.
+
+.. container:: config
+
+   ``recipe.jobs.success-reward-threshold`` : number : 0.5
+       An attempt at or above this score is correct.
+
+   ``recipe.jobs.allow-own-success-as-demonstration`` : boolean : false
+       Let a correct attempt read its own response.
+
+   ``recipe.jobs.remove-thinking-from-demonstration`` : boolean : true
+       Strip <think> blocks from the demonstration.
+
+   ``recipe.jobs.include-environment-feedback`` : boolean : false
+       Add the report's teacher_context to the teacher's prompt.
+
+   ``recipe.jobs.environment-feedback-only-without-solution`` : boolean : true
+       Use the feedback only when no correct sibling exists.
+
+**recipe.samples.** The samples class ``TrajectorySamples``.
+
+.. container:: config
+
+   ``recipe.samples.trajectory-idle-seconds`` : number : 300
+       The seconds without a continuing call after which a trajectory ends and trains.
+
+**recipe.samples.** The samples class ``DistillSamples``.
+
+.. container:: config
+
+   ``recipe.samples.accept-multi-turn-policy-samples`` : boolean : false
+       Train a report's trajectory of several model calls as one multi-turn sample; otherwise the report trains only the last call of its trajectory.
+
+   ``recipe.samples.realign-threshold`` : integer : 1024
+       Tokens a multi-turn sample may realign where a later prompt rewrote an earlier response.
+
+   ``recipe.samples.scaffold-tolerance`` : integer : 0
+       Tokens at the end of a prompt that the next prompt's history may drop, such as a thinking template's scaffold; the sample keeps them, and the response after them trains.
+
+   ``recipe.samples.max-teacher-tokens`` : integer : 0
+       The longest teacher sequence the trainer scores; a longer sample does not train. 0 is no limit.
+
+**recipe.samples.** The samples class ``DemonstrationSamples``, with the keys of ``DistillSamples``.
+
+.. container:: config
+
+   ``recipe.samples.context-template`` : string : "This is an example for a response to the question:\n{context}\n\nNow answer with a response of your own, including the thinking process."
+       The text added to the final user message; {context} marks the demonstration.
+
+**recipe.samples.** The samples class ``GridSamples``.
+
+.. container:: config
+
+   ``recipe.samples.accept-multi-turn-policy-samples`` : boolean : false
+       Train a report's trajectory of several model calls as one multi-turn sample; otherwise the report trains only the last call of its trajectory.
+
+   ``recipe.samples.realign-threshold`` : integer : 1024
+       Tokens a multi-turn sample may realign where a later prompt rewrote an earlier response.
+
+   ``recipe.samples.scaffold-tolerance`` : integer : 0
+       Tokens at the end of a prompt that the next prompt's history may drop, such as a thinking template's scaffold; the sample keeps them, and the response after them trains.
+
+   ``recipe.samples.groups-per-step`` : integer : 32
+       The questions in one sampling grid.
+
+   ``recipe.samples.rollouts-per-group`` : integer : 8
+       The attempts at each question; at least 2.
+
+   ``recipe.samples.max-teacher-prompt-tokens`` : integer : 10240
+       The rendered teacher prompt is cut to this many tokens.
+
+   ``recipe.samples.max-teacher-tokens`` : integer : 18432
+       The longest teacher sequence the trainer scores; a longer sample does not train.
+
+**recipe.samples.** The samples class ``SFTSamples``.
+
+.. container:: config
+
+   ``recipe.samples.target`` : string : demonstration
+       The response to train: demonstration (the report's teacher_context) or response (the recorded response).
+
+   ``recipe.samples.max-tokens`` : integer : 0
+       The maximum tokens in a sample; a longer sample does not train. 0 disables the limit.
+
+**recipe.samples.** The samples class ``GeneratedTaskSamples``.
+
+.. container:: config
+
+   ``recipe.samples.rounds`` : integer : 0
+       The rounds of task generation; 0 generates nothing. A round counts when its generation finishes or runs out of attempts.
+
+   ``recipe.samples.jobs-per-round`` : integer : 1
+       The finished task jobs after which the next round starts; 0 starts it when the last round ends.
+
+   ``recipe.samples.source-records-per-round`` : integer : 0
+       The source sessions that each round takes, at most; 0 generates from the description only.
+
+   ``recipe.samples.min-source-records-per-round`` : integer : 0
+       A round starts only when at least this many source sessions wait; 0 starts it with the sessions that wait, or with none. At most source-records-per-round.
+
+   ``recipe.samples.collect-interval-seconds`` : number : 0
+       Above 0, a round also starts this many seconds after the last round ended, with the source sessions that wait, also fewer than min-source-records-per-round or none. So the tasks that the generator made since then train without new source sessions. 0 turns this off.
+
+   ``recipe.samples.source-tag`` : string : empty
+       The name=value tag that marks a source session: each of its model calls carries the header x-reef-tag-<name>: <value>. Required when source-records-per-round is above 0.
+
+   ``recipe.samples.refill-tasks`` : integer : unset
+       Without a training pool, the next round starts only while fewer saved tasks than this wait to train; default 1. Startup refuses it when pool-capacity is above 0.
+
+   ``recipe.samples.generator`` : object : unset
+       The TaskGenerator class (module) and its config. Required with rounds.
+
+   ``recipe.samples.description`` : string : empty
+       What the tasks are about; every generation request carries it. Required when rounds is above 0.
+
+   ``recipe.samples.generator-url`` : string : empty
+       The URL of the generator process, such as http://127.0.0.1:8910. Required when rounds is above 0.
+
+   ``recipe.samples.eval-fraction`` : number : 0
+       The fraction of new source groups that go to the eval split, from 0 to 1.
+
+   ``recipe.samples.split-seed`` : integer : 0
+       The fixed seed of the task store's train/eval split.
+
+   ``recipe.samples.generation-attempts`` : integer : 3
+       The attempts of a generation whose generator or checks fail to run.
+
+   ``recipe.samples.generation-failure-limit`` : integer : 9
+       The failed attempts of one generation, over all its rounds and restarts, that end it as failed: its pending candidates are rejected, and the next round starts a new generation.
+
+   ``recipe.samples.generation-retry-seconds`` : number : 300
+       The seconds that a round waits, after a round whose generation stayed incomplete, before it tries the generation again; a restart tries it at once.
+
+   ``recipe.samples.generation-deadline-seconds`` : number : 1800
+       The seconds that all attempts of one generation may take.
+
+   ``recipe.samples.validation-concurrency`` : integer : 1
+       The candidates that one generation checks at once.
+
+   ``recipe.samples.pool-capacity`` : integer : 0
+       Above 0, tasks train again, and rounds start only while fewer tasks than this are active.
+
+   ``recipe.samples.review-interval`` : integer : unset
+       The task jobs between two pool reviews; 0 reviews nothing; default 0. Every review key needs pool-capacity above 0.
+
+   ``recipe.samples.review-window`` : integer : unset
+       The most recent rewards of a task that a review reads, at least 2; default 2.
+
+   ``recipe.samples.review-band-low`` : number : unset
+       A review retires a task whose pass rate is below this; from 0 to review-band-high; default 0.
+
+   ``recipe.samples.review-band-high`` : number : unset
+       A review retires a task whose pass rate is above this; from review-band-low to 1; default 1.
+
+   ``recipe.samples.review-min-reward-std`` : number : unset
+       A review retires a task whose rewards have a smaller population standard deviation; 0 turns this off; default 0.
+
+Harness evolution
+~~~~~~~~~~~~~~~~~
+
+The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:HarnessEvolutionRecipe``: what each job of the recipe runs with. The deployment file's ``harness`` section gives the harness that the recipe evolves.
+
+**recipe.config.evolution.**
+
+.. container:: config
+
+   ``recipe.config.evolution.method`` : plugin : unset
+       The HarnessAlgorithm that evolves the tree, with its config: a built-in method's name (ace, gepa, meta_harness, reasoning_bank or reefine) or a package.module:ClassName. Required: a harness recipe without one refuses to load.
+
+   ``recipe.config.evolution.seed`` : string : unset
+       The directory of the first tree, relative to Reef's working directory; none starts empty. Loading refuses a tree that fails the adapter's validation, a symbolic link, and a file that is not UTF-8 text.
+
+   ``recipe.config.evolution.max-steps`` : integer : 0
+       The most jobs before Reef skips automatic jobs; request, skipped and failed jobs count, and a training request still runs. 0 sets no limit.
+
+   ``recipe.config.evolution.max-failure-streak`` : integer : 0
+       Skip automatic jobs after this many rejections in a row. 0 sets no limit.
+
+   ``recipe.config.evolution.max-model-calls-per-step`` : integer : 0
+       The most model calls of one job. 0 sets no limit.
+
+   ``recipe.config.evolution.max-runs-per-step`` : integer : 0
+       The most runs a method's services.evaluate starts in one job; reused runs and the job's own evaluation do not count. 0 sets no limit.
+
+**recipe.config.evolution.evaluation.**
+
+.. container:: config
+
+   ``recipe.config.evolution.evaluation.tasks`` : list : []
+       The evaluation tasks: instructions, or task directories for an adapter that takes a task directory.
+
+   ``recipe.config.evolution.evaluation.task-manifest`` : string : unset
+       A split manifest whose eval side names the tasks, at least one, as directories under tasks-root. The adapter needs an npm, uv or git install, or must take task directories.
+
+   ``recipe.config.evolution.evaluation.tasks-root`` : string : unset
+       The directory of the task manifest's task directories. Set it together with task-manifest.
+
+   ``recipe.config.evolution.evaluation.imported-tasks`` : boolean : false
+       Evaluate each job on the eval split of the scenario's imported tasks. The adapter needs an npm, uv or git install, or must take task directories.
+
+   ``recipe.config.evolution.evaluation.scorer`` : plugin : unset
+       The TaskScorer that scores each run. Required unless policy is none.
+
+   ``recipe.config.evolution.evaluation.policy`` : string : compare
+       The publication policy: compare (the candidate against the current tree), floor (the candidate alone against floor-score) or none (no evaluation).
+
+   ``recipe.config.evolution.evaluation.statistic`` : string : wins
+       What compare compares: wins (pairwise) or mean.
+
+   ``recipe.config.evolution.evaluation.min-margin`` : number : 0
+       The margin a compare candidate must exceed: wins minus losses, or the mean score difference. It is at least 0.
+
+   ``recipe.config.evolution.evaluation.floor-score`` : number : 1
+       The score every floor run must reach. It must be positive.
+
+   ``recipe.config.evolution.evaluation.repeats`` : integer : 1
+       The runs per task and tree.
+
+   ``recipe.config.evolution.evaluation.task-timeout-s`` : number : 600
+       The seconds one task run may take.
+
+   ``recipe.config.evolution.evaluation.agent-host`` : string : host.docker.internal
+       The host name or address at which an agent in a Harbor task's container reaches Reef. It replaces a loopback host of the served model's URL; the port stays.
+
+   ``recipe.config.evolution.evaluation.forbid-residue`` : boolean : false
+       Score a run that leaves files behind 0.
+
+   ``recipe.config.evolution.evaluation.collect-failures`` : boolean : false
+       Add the prompts of each job's traces to the evaluation tasks. Startup refuses it when the evaluation tasks are task directories.
+
+   ``recipe.config.evolution.evaluation.collector`` : plugin : unset
+       The TaskCollector that picks the prompts. Startup refuses it without collect-failures.
+
+   ``recipe.config.evolution.evaluation.max-collected-tasks`` : integer : 50
+       The most prompts collection adds in total; 0 adds none.
+
+   ``recipe.config.evolution.evaluation.max-collected-per-client`` : integer : 5
+       The most prompts collection adds per tagged client (the x-reef-tag-client tag, else the session tag); 0 sets no per-client limit. Untagged traffic has no per-client limit.
+
+**recipe.config.evolution.method.config.** With ``method.module: reef.train.harness_backend.agent.method:AgentMethod``.
+
+.. container:: config
+
+   ``recipe.config.evolution.method.config.prompts`` : string : empty
+       The method folder: START.md, an optional RESUME.md, the agent's tree.
+
+   ``recipe.config.evolution.method.config.model`` : string : served
+       The model the agent runs on: served, or an harness.models name.
+
+**recipe.config.evolution.method.config.** With the built-in ``method.module: ace``.
+
+.. container:: config
+
+   ``recipe.config.evolution.method.config.model`` : string : served
+       The model binding of the Reflector and the Curator.
+
+   ``recipe.config.evolution.method.config.sections`` : list : ["Strategies and insights", "Code and commands", "Common mistakes to avoid", "Others"]
+       The playbook's sections; each new bullet goes in one.
+
+   ``recipe.config.evolution.method.config.max-bullets`` : integer : 100
+       The most bullets that the playbook keeps.
+
+   ``recipe.config.evolution.method.config.prune-margin`` : integer : 2
+       Remove a bullet when its harmful count exceeds its helpful count by this many or more.
+
+   ``recipe.config.evolution.method.config.max-traces-per-step`` : integer : 0
+       The most runs (traces with a score or a reply) that one job reads. 0 sets no limit.
+
+**recipe.config.evolution.method.config.** With the built-in ``method.module: gepa``.
+
+.. container:: config
+
+   ``recipe.config.evolution.method.config.minibatch-size`` : integer : 3
+       The examples a parent and its child are compared on.
+
+   ``recipe.config.evolution.method.config.seed`` : integer : 0
+       The seed of the random generator that draws parents and minibatches.
+
+   ``recipe.config.evolution.method.config.skip-perfect-score`` : boolean : true
+       Skip an iteration whose parent scored perfect_score on every example.
+
+   ``recipe.config.evolution.method.config.perfect-score`` : number : 1
+       The score that counts as perfect.
+
+   ``recipe.config.evolution.method.config.max-metric-calls`` : integer : unset
+       The metric-call budget. None sets no budget.
+
+   ``recipe.config.evolution.method.config.components`` : list : ["rules", "skill"]
+       The parts of the tree GEPA may rewrite.
+
+   ``recipe.config.evolution.method.config.trainset-size`` : integer : unset
+       Plan each iteration over a training set of this size, in GEPA's order.
+
+   ``recipe.config.evolution.method.config.reflection-model`` : string : reflection
+       The model that reflects. The served model reflects when none has this name.
+
+   ``recipe.config.evolution.method.config.feedback`` : plugin : unset
+       The Feedback that explains each example to the reflection model. None restates the score.
+
+**recipe.config.evolution.method.config.** With the built-in ``method.module: meta_harness``.
+
+.. container:: config
+
+   ``recipe.config.evolution.method.config.mode`` : string : full_history
+       full_history branches from any candidate; incumbent_only from the served one.
+
+   ``recipe.config.evolution.method.config.model`` : string : proposer
+       The harness.models binding that proposes; never the served model.
+
+   ``recipe.config.evolution.method.config.components`` : list : []
+       The parts of the tree a proposal may change; none means every part.
+
+   ``recipe.config.evolution.method.config.max-files`` : integer : 32
+       The most files of one proposed tree.
+
+   ``recipe.config.evolution.method.config.max-runs`` : integer : 16
+       The most evaluation runs whose records one prompt shows.
+
+   ``recipe.config.evolution.method.config.run-chars`` : integer : 4000
+       The most characters one prompt shows of one run's records.
+
+**recipe.config.evolution.method.config.** With the built-in ``method.module: reasoning_bank``.
+
+.. container:: config
+
+   ``recipe.config.evolution.method.config.judge-model`` : string : served
+       The model that labels a run without a score.
+
+   ``recipe.config.evolution.method.config.extract-model`` : string : served
+       The model that writes the memory items of a run.
+
+   ``recipe.config.evolution.method.config.success-score`` : number : 1
+       A run scored at least this is a success, and a run with a lower score is a failure.
+
+   ``recipe.config.evolution.method.config.max-items-per-trace`` : integer : 3
+       The most memory items that one run adds.
+
+   ``recipe.config.evolution.method.config.max-items`` : integer : 50
+       The most items the bank keeps; the oldest go first. 0 sets no limit.
+
+   ``recipe.config.evolution.method.config.max-traces-per-step`` : integer : 0
+       The most runs that one job learns from, in trace order. 0 sets no limit.

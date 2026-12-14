@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import pytest
 
-from reef.api.assembly.serving import (
+from reef.config.settings import ServiceSettings
+from reef.core.errors import DeployConfigError
+from reef.core.weight_layout import ArtifactFormat
+from reef.deploy.server.serving import (
     ENGINES,
     NONE,
     TRAINER,
@@ -12,25 +15,19 @@ from reef.api.assembly.serving import (
     serving_mode,
     serving_runtime_config,
 )
-from reef.config.settings import ServiceSettings
-from reef.core.errors import DeployConfigError
-from reef.core.weight_layout import ArtifactFormat
-from reef.inference.sglang.chat import SGLangInferenceHandler
+from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.train.slime_backend.launch import SlimeDeployment
 from reef.train.tinker_backend.launch import TinkerDeployment
 
-RECIPE = "recipes.sao.recipe:SAORecipe"
 ADAPTER = ArtifactFormat("adapter", 16, ("all",))
 
 
 def tinker(**changes) -> ServiceSettings:
-    return ServiceSettings(
-        recipe=RECIPE, training_backend="tinker", training_backend_options={"state-dir": "state"}, **changes
-    )
+    return ServiceSettings(training_backend="tinker", training_backend_options={"state-dir": "state"}, **changes)
 
 
 def slime(**changes) -> ServiceSettings:
-    return ServiceSettings(recipe=RECIPE, training_backend="slime", **changes)
+    return ServiceSettings(training_backend="slime", **changes)
 
 
 def test_without_settings_each_backend_serves_in_its_default_mode():
@@ -47,7 +44,7 @@ def test_without_settings_each_backend_serves_in_its_default_mode():
         {"tensor_parallel_size": 2},
         {"inference_options": {"context-length": 4096}},
         {"inference_remote": {"url": "https://gpu-host.example"}},
-        {"inference_handler_factory": "reef.inference.sglang.chat:SGLangInferenceHandler"},
+        {"inference_handler_factory": "reef.inference.engines.sglang.chat:SGLangInferenceHandler"},
         {"inference_handler_config": {"tool_call_parser": "qwen25"}},
         {"inference_prefix_sharing": True},
         {"inference_max_loaded_adapters": 4},
@@ -87,7 +84,7 @@ def test_engine_serving_runs_the_settings_engines_for_the_components_artifact_fo
         inference_remote={"url": "https://gpu-host.example"},
         inference_max_loaded_adapters=3,
         inference_prefix_sharing=True,
-        inference_handler_factory="reef.inference.sglang.chat:SGLangInferenceHandler",
+        inference_handler_factory="reef.inference.engines.sglang.chat:SGLangInferenceHandler",
         inference_handler_config={"tool_call_parser": "qwen25"},
         inference_timeout_s=60.0,
         execution_config={"execution": {"rollout": {"backend": "ray", "options": {"queue": "gpu"}}}},
@@ -131,6 +128,57 @@ def test_engine_serving_accepts_prefix_sharing_for_both_built_in_engines(engine)
         slime(inference_backend=engine, inference_prefix_sharing="yes")
 
 
+def test_a_profile_shapes_each_engine_group_and_num_gpus_counts_the_host_s_serving_gpus():
+    options = {"mem-fraction-static": "0.85"}
+    profile = {"num-gpus": 2, "tensor-parallel-size": 2, "options": options}
+    config: dict = {"reef": {}}
+    prepare_engine_serving(config, slime(inference_num_gpus=8, inference_profiles={"qwen-7b": profile}))
+    resolved = {"num_gpus": 2, "tensor_parallel_size": 2, "options": options}
+    assert config["reef"] == {
+        "inference_backend": "sglang",
+        "inference_num_gpus": 8,
+        "inference_profiles": {"qwen-7b": resolved},
+        "tensor_parallel_size": None,
+        "inference_options": {},
+    }
+    # The resolved settings resolve to the same values again, and each engine group gets the profile's shape.
+    settings = slime(**config["reef"])
+    prepare_engine_serving(again := {"reef": {}}, settings)
+    assert again == config
+    serving = serving_runtime_config(settings, SlimeDeployment(), ArtifactFormat("full"))
+    assert (serving["num_gpus"], serving["tensor_parallel_size"], serving["options"]) == (2, 2, options)
+    # Without num-gpus the host has room for one group of the profile.
+    prepare_engine_serving(single := {"reef": {}}, slime(inference_profiles={"qwen-7b": profile}))
+    assert single["reef"]["inference_num_gpus"] == 2
+    # Without a profile, the top-level keys describe the one group, and the host has room for it alone.
+    prepare_engine_serving(top := {"reef": {}}, slime(inference_num_gpus=4, tensor_parallel_size=2))
+    assert top["reef"]["inference_num_gpus"] == 4
+    assert top["reef"]["inference_profiles"] == {"default": {"num_gpus": 4, "tensor_parallel_size": 2, "options": {}}}
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"inference_profiles": {"a": {}, "b": {}}}, "inference.profiles names one profile"),
+        ({"inference_profiles": {"a": {}}, "tensor_parallel_size": 2}, "set tensor-parallel-size and options in"),
+        ({"inference_profiles": {"a": {}}, "inference_options": {"x": 1}}, "set tensor-parallel-size and options in"),
+        ({"inference_profiles": {"a": {"gpus": 2}}}, r"inference\.profiles\.a has unknown fields: gpus"),
+        (
+            {"inference_profiles": {"a": {"num-gpus": 3, "tensor-parallel-size": 2}}},
+            r"profiles\.a\.num-gpus must be div",
+        ),
+        ({"inference_profiles": {"a": {"num-gpus": 0}}}, r"inference\.profiles\.a\.num-gpus must be positive"),
+        ({"inference_profiles": {"a": {"options": {"port": 1}}}}, r"inference\.profiles\.a\.options"),
+        ({"inference_profiles": {"a": {"num-gpus": 4}}, "inference_num_gpus": 2}, "hold at least one engine group"),
+        ({"inference_num_gpus": 0}, r"^inference\.num-gpus must be positive"),
+        ({"inference_backend": "vllm", "inference_num_gpus": 2}, "vllm serves one engine in each group"),
+    ],
+)
+def test_engine_serving_refuses_a_profile_that_no_engine_group_can_run(changes, message):
+    with pytest.raises(DeployConfigError, match=message):
+        prepare_engine_serving({"reef": {}}, slime(**changes))
+
+
 def test_engines_load_tinker_snapshots_from_their_sampler_paths():
     resolved = tinker(inference_backend="sglang", inference_num_gpus=1, tensor_parallel_size=1)
     config = serving_runtime_config(resolved, TinkerDeployment(), None)
@@ -148,12 +196,10 @@ def test_engines_load_tinker_snapshots_from_their_sampler_paths():
     }
 
 
-def test_engines_cannot_serve_snapshots_without_weight_files_or_unresolved_engine_sizes():
+def test_engines_cannot_serve_snapshots_without_weight_files_or_an_unresolved_engine():
     resolved = slime(inference_backend="sglang", inference_num_gpus=1, tensor_parallel_size=1)
     with pytest.raises(DeployConfigError, match="names no way to fetch them"):
         serving_runtime_config(resolved, SlimeDeployment(), None)
-    with pytest.raises(DeployConfigError, match=r"resolved inference\.backend, inference\.num-gpus"):
-        serving_runtime_config(tinker(inference_backend="sglang"), TinkerDeployment(), ADAPTER)
     with pytest.raises(DeployConfigError, match=r"resolved inference\.backend"):
         serving_runtime_config(tinker(inference_num_gpus=1, tensor_parallel_size=1), TinkerDeployment(), ADAPTER)
 

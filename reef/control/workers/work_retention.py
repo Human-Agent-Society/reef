@@ -11,12 +11,8 @@ from reef.artifact.repository import RepositoryBackendFactory
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.workers.scenario_deletes import DeletedScenarioCleanup
 from reef.core.errors import ScenarioNotFoundError
-from reef.evaluation.service.worker import (
-    EVALUATION_ROLLOUT_KIND,
-    EVALUATIONS_QUEUE,
-    TASK_TEMPLATE_KIND,
-    item_position,
-)
+from reef.evaluation.service.messages import EVALUATION_ROLLOUT_KIND, TASK_TEMPLATE_KIND, item_position
+from reef.evaluation.service.worker import EVALUATIONS_QUEUE
 from reef.execution.workers import ServiceWorker
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.train.service.worker import JOBS_QUEUE, discard_ended_content

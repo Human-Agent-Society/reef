@@ -12,11 +12,11 @@ from typing import Any
 from urllib.request import Request
 
 import pytest
-from tests.support.harness_jobs import evolution_config
 
 from reef.control.scenario.live_objects import LiveObjects, harness_models
+from reef.core.errors import ConfigError
 from reef.core.model_metadata import ModelMetadata
-from reef.harness.adapters import get_adapter
+from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
 from reef.harness.runs.model_binding import (
     DEFAULT_CONTEXT_WINDOW,
     NO_KEY_PLACEHOLDER,
@@ -24,12 +24,11 @@ from reef.harness.runs.model_binding import (
     ModelBindingError,
     ModelBindings,
     token_limits,
+    writes_model_metadata,
 )
 from reef.harness.tree import HarnessTree, render_tree
 from reef.inference.http import InferenceProxyRuntime
-from reef.recipe import RecipeConfigError
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.loading import load_recipe
+from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 
 class _Response(io.BytesIO):
@@ -495,9 +494,9 @@ def test_opencode_binding_gives_the_model_its_limits_from_metadata_env_or_the_de
         return data["provider"]["reef"]["models"]["served"]["limit"]
 
     binding = ModelBinding("http://up", "served", api_key="k")
-    assert limit(binding) == {"context": DEFAULT_CONTEXT_WINDOW, "output": binding.max_output_tokens}
+    assert limit(binding) == {"context": DEFAULT_CONTEXT_WINDOW, "output": DEFAULT_CONTEXT_WINDOW // 4}
     known = replace(binding, metadata=ModelMetadata(context_window=262144, reasoning=True))
-    assert limit(known) == {"context": 262144, "output": binding.max_output_tokens}
+    assert limit(known) == {"context": 262144, "output": 65536}
     configured = known.with_env_limits({"REEF_CONTEXT_WINDOW": "65536", "REEF_MAX_OUTPUT_TOKENS": "8192"})
     assert limit(configured) == {"context": 65536, "output": 8192}
     files = render_tree(HarnessTree({}), get_adapter("opencode"), configured.config_overlays(get_adapter("opencode")))
@@ -530,14 +529,38 @@ def test_a_token_limit_in_the_env_is_a_positive_integer(value: str) -> None:
     assert token_limits({"OTHER": value}) == (None, None)
 
 
-def test_recipe_binds_the_model_metadata_of_the_served_model() -> None:
+def deployment_models(runtime: InferenceProxyRuntime, environ: dict[str, str] | None = None, **harness: Any):
+    """The models of the harness runs of a deployment whose ``harness`` section is ``harness``, on ``runtime``."""
+    settings = HarnessDeploymentSettings.from_config(harness, setting="harness")
+    return harness_models(settings, LiveObjects(runtime=runtime), environ or {}, model_name=None)
+
+
+def test_the_deployment_binds_the_model_metadata_of_the_served_model() -> None:
     runtime = InferenceProxyRuntime(model_path="small", base_url="http://up")
-    config = {
-        "model": {"path": "small"},
-        **evolution_config(adapter="codex", model_metadata={"small": {"context_window": 640_000, "reasoning": True}}),
-    }
-    codex = load_recipe(HarnessEvolutionRecipe, config, {})
-    assert harness_models(codex, LiveObjects(runtime=runtime)).served().metadata.context_window == 640_000
+    metadata = {"small": {"context_window": 640_000, "reasoning": True}}
+    assert deployment_models(runtime, adapter="codex", model_metadata=metadata).served().metadata.context_window == (
+        640_000
+    )
+
+
+def test_a_scenarios_runs_call_the_model_that_the_scenario_names() -> None:
+    # A provider deployment without a model: each scenario names its own.
+    models = deployment_models(InferenceProxyRuntime(base_url="http://up"), adapter="pi")
+    assert models.served("code", "org/coder").model == "org/coder"
+    assert models.bindings("code", "org/coder").served.model == "org/coder"
+    with pytest.raises(ConfigError, match="name the scenario's model in its recipe file"):
+        models.served("plain")
+    # The scenario's model also comes before the deployment's.
+    named = deployment_models(InferenceProxyRuntime(model_path="small", base_url="http://up"), adapter="pi")
+    assert (named.served("code", "org/coder").model, named.served("plain").model) == ("org/coder", "small")
+
+
+def test_only_an_adapter_whose_binding_writes_the_metadata_binds_it() -> None:
+    assert [name for name in BUILTIN_ADAPTERS if writes_model_metadata(get_adapter(name))] == ["codex"]
+    runtime = InferenceProxyRuntime(model_path="small", base_url="http://up")
+    metadata = {"small": {"context_window": 640_000, "reasoning": True}}
+    # pi writes no metadata, so its binding neither takes the configured one nor reads the provider's /models.
+    assert deployment_models(runtime, adapter="pi", model_metadata=metadata).served().metadata is None
 
 
 def test_unknown_api_is_refused() -> None:
@@ -596,7 +619,7 @@ def test_model_bindings_expose_served_and_named_models() -> None:
     models = ModelBindings(served=served, named={"teacher": teacher})
     assert models.served is served and models["served"] is served and models["teacher"] is teacher
     assert list(models) == ["served", "teacher"] and len(models) == 2
-    with pytest.raises(KeyError, match=r"no model named 'judge'; declared under evolution.models: teacher"):
+    with pytest.raises(KeyError, match=r"no model named 'judge'; declared under harness.models: teacher"):
         models["judge"]
     with pytest.raises(ValueError, match="'served' is reserved"):
         ModelBindings(served=served, named={"served": teacher})
@@ -606,7 +629,7 @@ def test_from_config_reads_the_key_from_the_named_environment_variable() -> None
     binding = ModelBinding.from_config(
         {"url": "https://api.example/", "model": "gpt", "api_key_env": "TEACHER_KEY", "timeout_s": 30},
         {"TEACHER_KEY": "sk-teacher"},
-        where="evolution.models.teacher",
+        where="harness.models.teacher",
     )
     assert (binding.base_url, binding.model, binding.api_key, binding.api, binding.timeout_s) == (
         "https://api.example",
@@ -616,25 +639,19 @@ def test_from_config_reads_the_key_from_the_named_environment_variable() -> None
         30.0,
     )
     assert ModelBinding.from_config({"url": "http://u", "model": "m"}, {}).api_key is None
-    with pytest.raises(ValueError, match=r"evolution\.models\.t\.url must be a non-empty string"):
-        ModelBinding.from_config({"model": "m"}, {}, where="evolution.models.t")
+    with pytest.raises(ValueError, match=r"harness\.models\.t\.url must be a non-empty string"):
+        ModelBinding.from_config({"model": "m"}, {}, where="harness.models.t")
 
 
-def test_recipe_declares_named_models_under_evolution_models() -> None:
+def test_the_deployment_declares_named_models_under_harness_models() -> None:
     runtime = InferenceProxyRuntime(model_path="small", base_url="http://up")
-
-    def recipe(models: dict[str, Any], environ: dict[str, str]) -> HarnessEvolutionRecipe:
-        config = {"model": {"path": "small"}, **evolution_config(models=models)}
-        return load_recipe(HarnessEvolutionRecipe, config, environ)
-
     teacher = {"url": "http://big", "model": "large", "api_key_env": "TEACHER_KEY"}
-    built = recipe({"teacher": teacher}, {"TEACHER_KEY": "sk-t"})
-    models = harness_models(built, LiveObjects(runtime=runtime)).bindings()
+    models = deployment_models(runtime, {"TEACHER_KEY": "sk-t"}, models={"teacher": teacher}).bindings()
     assert models.served.model == "small" and models["teacher"].api_key == "sk-t"
-    with pytest.raises(RecipeConfigError, match="may not name a model 'served'"):
-        recipe({"served": {"url": "http://x", "model": "m"}}, {})
-    with pytest.raises(RecipeConfigError, match=r"evolution\.models\.t\.url"):
-        recipe({"t": {"model": "m"}}, {})
+    with pytest.raises(ValueError, match="may not name a model 'served'"):
+        deployment_models(runtime, models={"served": {"url": "http://x", "model": "m"}})
+    with pytest.raises(ValueError, match=r"harness\.models\.t\.url"):
+        deployment_models(runtime, models={"t": {"model": "m"}})
 
 
 def models_overlay(binding: ModelBinding) -> dict:
@@ -653,12 +670,12 @@ def test_a_pi_tree_carries_the_bindings_reply_budget_as_a_number() -> None:
         "contextWindow": DEFAULT_CONTEXT_WINDOW,
         "maxTokens": 32000,
     }
-    assert binding.max_output_tokens == 32000
+    assert binding.max_output_tokens is None and binding.reply_tokens == 32000
 
     smaller = models_overlay(replace(binding, max_output_tokens=8000))
     assert smaller["providers"]["reef"]["models"][0]["maxTokens"] == 8000
 
-    for bad in (0, -1, True):
+    for bad in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="max_output_tokens"):
             replace(binding, max_output_tokens=bad)
 
@@ -817,3 +834,27 @@ def test_complete_sends_once_so_artifact_endpoint_owns_retries(
         binding.complete({"messages": [{"role": "user", "content": "u"}]})
     assert attempts == 1
     assert raised.value.status == expected_status
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "window, budget",
+    [(None, 32000), (65536, 16384), (262144, 65536), (512000, 128000), (1048576, 128000)],
+)
+def test_the_default_reply_budget_is_128k_up_to_a_quarter_of_the_window(window: int | None, budget: int) -> None:
+    """A reasoning model needs a long reply budget, but an engine refuses a prompt and budget that pass its window
+    and opencode compacts at the window less the budget: the default is 128k tokens, at most a quarter of the
+    window. A budget that the run sets stands as it is."""
+    binding = ModelBinding("http://up", "served", context_window=window)
+    assert binding.reply_tokens == budget
+    assert replace(binding, max_output_tokens=200000).reply_tokens == 200000
+    assert binding.with_env_limits({"REEF_MAX_OUTPUT_TOKENS": "90000"}).reply_tokens == 90000
+    assert ModelBinding("http://up", "served", metadata=ModelMetadata(512000, True)).reply_tokens == 128000
+
+
+@pytest.mark.unit
+def test_opencode_runs_lift_its_own_32k_reply_cap() -> None:
+    """opencode asks for at most OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX tokens, 32000 when unset, whatever the
+    model's output limit: a run sets it above any budget, so the binding's budget is the one cap."""
+    env = get_adapter("opencode").env
+    assert int(env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"]) >= 1048576

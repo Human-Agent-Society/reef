@@ -54,6 +54,22 @@ class GenerationServiceError(RuntimeError):
     """A call to the generation service failed, or its answer does not have the form of the API."""
 
 
+class GenerationRefusedError(GenerationServiceError):
+    """The generation service refused a call with the HTTP status ``status``.
+
+    Values: ``status`` is a whole number from 400 to 499; the constructor raises ``ValueError`` for any other value.
+    The message names the call, the status and the start of the answer's text, for a log.
+    Purpose: ``answer`` makes it from the status of the response; the generator decides what a refused start does
+    from ``status`` alone, so the text of an answer cannot change that decision.
+    """
+
+    def __init__(self, method: str, path: str, status: int, text: str) -> None:
+        if isinstance(status, bool) or not isinstance(status, int) or not 400 <= status < 500:
+            raise ValueError(f"a refusal has a status from 400 to 499, not {status}")
+        super().__init__(f"{method} {path} was refused ({status}): {text[:500]}")
+        self.status = status
+
+
 @dataclass(frozen=True)
 class GenerationRun:
     """One run of the generation service.
@@ -281,9 +297,12 @@ class PlatformGenerationService(GenerationService):
 
 
 def answer(method: str, path: str, status: int, text: str) -> dict[str, JsonValue]:
-    """The JSON object of an answer below 500. A refusal (4xx) raises ``GenerationServiceError`` with its reason."""
+    """The JSON object of an answer. A refusal (4xx) raises ``GenerationRefusedError`` with its status; a
+    5xx answer raises ``GenerationServiceError``."""
+    if status >= 500:
+        raise GenerationServiceError(f"{method} {path} failed ({status}): {text[:500]}")
     if status >= 400:
-        raise GenerationServiceError(f"{method} {path} was refused ({status}): {text[:500]}")
+        raise GenerationRefusedError(method, path, status, text)
     try:
         document = json.loads(text) if text else {}
     except ValueError as error:

@@ -6,17 +6,21 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.inference import wait_for_inference
 
-from reef.api.app import create_app
-from reef.api.assembly.server import load_named_recipe
 from reef.artifact import Artifact, InMemoryRepositoryBackend
+from reef.config.parsing import service_config_from_mapping
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe import Recipe
+from reef.control.scenario.factory import FixedRecipe, ModelStart
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core.errors import RuntimeConfigError
+from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.served_models import ServedArtifact
+from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server.startup import deployment_objects
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler, InferenceRuntime
+from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
-from reef.recipe import Recipe
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -29,8 +33,18 @@ def test_runtime_repository_builds_all_available_runtime_types() -> None:
         model_path="Qwen/Qwen3.5-27B",
     )
 
+    local = repository.build(
+        {
+            "type": "local_engine",
+            "command": ["engine", "{model_path}", "{served_model_name}"],
+            "base_url": "http://127.0.0.1:30000",
+        },
+        model_path="",
+    )
+
     assert isinstance(proxy, InferenceProxyRuntime)
-    assert repository.names == ("inference_proxy", "none", "remote_serving", "tinker")
+    assert isinstance(local, LocalEngineRuntime) and local.serving_model is None
+    assert repository.names == ("inference_proxy", "local_engine", "none", "remote_serving", "tinker")
 
 
 @pytest.mark.unit
@@ -59,58 +73,46 @@ def test_runtime_repository_preserves_optional_recipe_context() -> None:
     assert contexts[1] is configured
 
 
-@pytest.mark.unit
-def test_recipe_rejects_unknown_runtime_before_scenario_is_created(tmp_path) -> None:
-    recipes = tmp_path / "recipes"
-    recipes.mkdir()
-    (recipes / "qwen.yaml").write_text(
-        """recipe:
-  implementation: recipe
-  runtime:
-    type: missing
-    base_url: http://runtime
-inference:
-  upstream-model: Qwen/Qwen3.5-27B
-"""
-    )
+def deployment_settings(tmp_path, runtime):
+    """The settings of a deployment whose ``inference.runtime`` section is ``runtime``."""
+    raw = {"inference": {"runtime": runtime}}
+    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
+    return service_config_from_mapping(config)
 
+
+@pytest.mark.unit
+def test_deployment_rejects_unknown_runtime_before_scenario_is_created(tmp_path) -> None:
+    with pytest.raises(DeployConfigError, match="unknown runtime type 'missing'"):
+        deployment_settings(tmp_path, {"type": "missing", "base_url": "http://runtime"})
+    settings = service_config_from_mapping({"reef": {"runtime": {"type": "missing"}}})
     with pytest.raises(RuntimeConfigError, match="unknown runtime type 'missing'"):
-        load_named_recipe("qwen", config_directory=recipes)
+        deployment_objects(settings, {}, runs_training=False)
 
 
 @pytest.mark.unit
-def test_recipe_resolution_does_not_probe_runtime(tmp_path, monkeypatch) -> None:
-    recipes = tmp_path / "recipes"
-    recipes.mkdir()
-    (recipes / "qwen.yaml").write_text(
-        """recipe:
-  implementation: recipe
-  runtime:
-    type: inference_proxy
-    base_url: http://provider
-    api_key: secret
-inference:
-  upstream-model: Qwen/Qwen3.5-27B
-"""
+def test_runtime_resolution_does_not_probe_runtime(tmp_path, monkeypatch) -> None:
+    settings = deployment_settings(
+        tmp_path, {"type": "inference_proxy", "base_url": "http://provider", "api_key": "secret"}
     )
 
     def unexpected_probe(*args, **kwargs):
         del args, kwargs
-        raise AssertionError("recipe resolution must not probe the runtime")
+        raise AssertionError("runtime resolution must not probe the runtime")
 
     monkeypatch.setattr("urllib.request.urlopen", unexpected_probe)
-    recipe, runtime = load_named_recipe("qwen", config_directory=recipes)
+    live = deployment_objects(settings, {}, runs_training=False)
     dispatcher = Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(),
-        live=LiveObjects(runtime=runtime),
+        live=live,
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
     )
 
-    scenario = dispatcher.get_or_create_scenario("math")
+    scenario = dispatcher.get_or_create_scenario("math", ModelStart("Qwen/Qwen3.5-27B"))
 
     assert scenario.runtime is not None
+    # The deployment names no model: each scenario names its own.
+    assert live.runtime.model_path == ""
 
 
 @pytest.mark.unit
@@ -148,18 +150,18 @@ def test_http_app_routes_scenarios_to_runtime_specific_inference_services(tmp_pa
                 # It loads no weights, so it binds no artifact's weights.
                 return None
 
-            def endpoint_model_name(self, scenario: str) -> str | None:
+            def endpoint_model_name(self, scenario: str, model: str | None = None) -> str | None:
                 # A record-only snapshot loads no weights: this runtime's model answers it.
                 return self.model_path
 
         backend_factory = InMemoryRepositoryBackend.factory()
         dispatchers = {
             recipe: Dispatcher(
-                Recipe(name=recipe),
                 backend_factory,
                 live=LiveObjects(runtime=RoutingRuntime(recipe)),
                 scenario_storage=SQLiteScenarioStorage(),
                 coordination=memory_coordination(),
+                recipes=FixedRecipe(Recipe(name=recipe)),
             )
             for recipe in ("qwen", "gemma")
         }
@@ -192,11 +194,11 @@ def test_a_deployment_without_an_inference_engine_serves_no_model(tmp_path, path
     async def run() -> None:
         runtime = RuntimeRegistry().build({"type": "none"}, model_path="model")
         dispatcher = Dispatcher(
-            Recipe(name="sft"),
             InMemoryRepositoryBackend.factory(),
             live=LiveObjects(runtime=runtime),
             scenario_storage=SQLiteScenarioStorage(),
             coordination=memory_coordination(),
+            recipes=FixedRecipe(Recipe(name="sft")),
         )
         dispatcher.get_or_create_scenario("roleplay")
         client = TestClient(TestServer(create_app(dispatcher)))

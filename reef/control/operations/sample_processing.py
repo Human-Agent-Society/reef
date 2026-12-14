@@ -1,11 +1,19 @@
-"""Read sample processing work without running the samples pipeline."""
+"""Read sample processing work without running the samples pipeline.
+
+The tasks are the record selections of the ``samples`` queue; its ``make_samples`` items are not tasks."""
 
 from __future__ import annotations
 
 import time
 
 from reef.control.dispatcher import Dispatcher
-from reef.samples.service import RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE, running_progress, selection_triggers
+from reef.samples.service import (
+    RECORD_SELECTION_KIND,
+    RECORD_SELECTION_KIND_CONTRACT,
+    SAMPLES_QUEUE,
+    running_progress,
+    selection_triggers,
+)
 from reef.storage.coordination.work_queue import HELD_STATES, JsonValue, WorkItem
 from reef.storage.scenario.records import RecordStore
 
@@ -53,9 +61,12 @@ def unchanged(item: WorkItem) -> bool:
 
 
 def get_processing(dispatcher: Dispatcher, scenario: str, task_id: str) -> dict[str, JsonValue] | None:
-    """Return one task of the scenario, or None when the task is unknown or belongs to another scenario."""
+    """Return one task of the scenario, or None when the task is unknown, belongs to another scenario, or is not a
+    record selection."""
     item = dispatcher.queue.read(SAMPLES_QUEUE, task_id)
-    return None if item is None or item.scenario != scenario else processing_item(item)
+    if item is None or item.scenario != scenario or item.kind != RECORD_SELECTION_KIND:
+        return None
+    return processing_item(item)
 
 
 def read_processing_log(
@@ -134,7 +145,7 @@ def list_processing(
         "records_waiting": records_waiting(dispatcher, scenario, trains, records),
         "read_at": time.time(),
         "retention_seconds": dispatcher.work_retention_seconds,
-        "counts": dict(dispatcher.queue.counts(SAMPLES_QUEUE, scenario=scenario)),
+        "counts": dict(dispatcher.queue.counts(SAMPLES_QUEUE, scenario=scenario, kind=RECORD_SELECTION_KIND)),
         "tasks": [processing_item(item) for item in rows],
         "hidden": hidden,
         "next": next_cursor,
@@ -153,7 +164,12 @@ def records_waiting(dispatcher: Dispatcher, scenario: str, trains: frozenset[str
     before: int | None = None
     for _ in range(MAX_SCANNED_TASKS // SCAN_BATCH):
         batch = dispatcher.queue.page(
-            SAMPLES_QUEUE, scenario=scenario, state="finished", before_sequence=before, limit=SCAN_BATCH
+            SAMPLES_QUEUE,
+            scenario=scenario,
+            state="finished",
+            before_sequence=before,
+            limit=SCAN_BATCH,
+            kind=RECORD_SELECTION_KIND,
         )
         for item in batch:
             component = RECORD_SELECTION_KIND_CONTRACT.payload_of(item).component
@@ -174,7 +190,12 @@ def plain_page(
 ) -> tuple[list[WorkItem], list[JsonValue], int | None]:
     """The newest ``limit`` tasks before ``before``, no hidden runs, and the cursor of the next page or None."""
     page = dispatcher.queue.page(
-        SAMPLES_QUEUE, scenario=scenario, state=state, before_sequence=before, limit=limit + 1
+        SAMPLES_QUEUE,
+        scenario=scenario,
+        state=state,
+        before_sequence=before,
+        limit=limit + 1,
+        kind=RECORD_SELECTION_KIND,
     )
     rows = list(page[:limit])
     return rows, [], rows[-1].created_sequence if len(page) > limit else None
@@ -205,7 +226,12 @@ def changed_page(
 
     while scanned < MAX_SCANNED_TASKS:
         batch = dispatcher.queue.page(
-            SAMPLES_QUEUE, scenario=scenario, state=state, before_sequence=cursor, limit=SCAN_BATCH
+            SAMPLES_QUEUE,
+            scenario=scenario,
+            state=state,
+            before_sequence=cursor,
+            limit=SCAN_BATCH,
+            kind=RECORD_SELECTION_KIND,
         )
         for item in batch:
             scanned += 1

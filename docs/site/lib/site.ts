@@ -1,6 +1,6 @@
 export const siteConfig = {
-  title: "Reef — Continual Self-Improvement for AI agents",
-  description: "Open-source continual learning infrastructure for Self-Improving Agents. Connect agent inference, feedback, model training, and versioned deployment.",
+  title: "Reef — Infrastructure for continually self-improving agents",
+  description: "Open-source infrastructure for continually self-improving agents. An agent is a harness and a model: Reef records its calls and feedback, trains new weights or a new harness, and serves each version.",
   repository: "https://github.com/Human-Agent-Society/reef",
   repoName: "Human-Agent-Society/reef",
   // The canonical origin for sitemap, robots, canonical links, and Open Graph.

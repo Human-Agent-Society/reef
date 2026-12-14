@@ -1,6 +1,7 @@
 """The docs/reference/http-api*.rst pages match the routes of the code.
 
-Each public route has one section headed ````METHOD /path```` with the same fields, and each such heading names a
+Each public route has one section that opens with an endpoint block, ``.. container:: endpoint`` holding
+````METHOD /path````, under a readable title; every section has the same fields, and each endpoint block names a
 route. Its ``**Served by:**`` names the services whose app answers the route in a split deployment. The grid tables on these pages stay aligned: the docs site drops a short row's cell and reports nothing.
 """
 
@@ -12,24 +13,24 @@ from pathlib import Path
 
 from aiohttp import web
 
-from reef.api.app import create_app, create_data_app
-from reef.api.inference.service import build_inference_app
-from reef.api.request_handling import RequestHandling
-from reef.api.routes.harness import register_harness_routes
 from reef.artifact import InMemoryRepositoryBackend
+from reef.control.api.app import create_app
+from reef.control.api.request_handling import RequestHandling
+from reef.control.api.routes.harness import register_harness_routes
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.operations.harness_imports import QueuedImports
+from reef.data.app import create_data_app
+from reef.inference.api.service import build_inference_app
 from reef.inference.interfaces import FixedEngineClients
 from reef.inference.null import NullInferenceHandler
-from reef.recipe import Recipe
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 REPOSITORY = Path(__file__).parents[2]
 HTTP_API_PAGES = sorted((REPOSITORY / "docs" / "reference").glob("http-api*.rst"))
 
-#: A section heading that names one endpoint, such as ``POST /reef/train``, and the underline below it.
-ENDPOINT_HEADING = re.compile(r"^``(GET|POST|PUT|DELETE) (/[^`\s]*)``\n([-~^])\3+$", re.MULTILINE)
+#: The endpoint block that opens a section under its title, and the route that it names, such as ``POST /reef/train``.
+ENDPOINT_HEADING = re.compile(r"^\.\. container:: endpoint\n\n   ``(GET|POST|PUT|DELETE) (/[^`\s]*)``$", re.MULTILINE)
 
 #: The fields of every endpoint section, in this order.
 ENDPOINT_FIELDS = ("**Served by:**", "**Request:**", "**Response:**")
@@ -69,8 +70,8 @@ def test_every_route_has_one_section_and_every_section_names_a_route() -> None:
     ) as dispatcher:
         # One process with every service: control's routes and the data service's routes.
         routes = documented_routes(create_app(dispatcher).router.routes())
-    # External routing adds /readyz to the inference app (reef.api.inference.routed.add_replica_routing).
-    assert 'app.router.add_get("/readyz", readiness)' in (REPOSITORY / "reef/api/inference/routed.py").read_text()
+    # External routing adds /readyz to the inference app (reef.inference.api.routed.add_replica_routing).
+    assert 'app.router.add_get("/readyz", readiness)' in (REPOSITORY / "reef/inference/api/routed.py").read_text()
     routes.add(("GET", "/readyz"))
     endpoints = page_endpoints()
     assert sorted(routes - endpoints.keys()) == [], "routes without a section on a docs/reference/http-api page"
@@ -78,8 +79,8 @@ def test_every_route_has_one_section_and_every_section_names_a_route() -> None:
     assert {endpoint: pages for endpoint, pages in endpoints.items() if len(pages) > 1} == {}
 
 
-#: A section's ``**Served by:**`` paragraph, and the services that it links to.
-SERVED_BY = re.compile(r"^\*\*Served by:\*\*(.*?)(?:\n\n|\Z)", re.MULTILINE | re.DOTALL)
+#: A section's ``**Served by:**`` paragraph, in its endpoint block, and the services that it links to.
+SERVED_BY = re.compile(r"^ *\*\*Served by:\*\*(.*?)(?:\n\n|\Z)", re.MULTILINE | re.DOTALL)
 SERVICE_LINK = re.compile(r"services\.rst#(\w+)")
 
 
@@ -87,7 +88,6 @@ def test_each_section_names_the_split_services_that_answer_its_route() -> None:
     def dispatcher(service: str) -> Dispatcher:
         # Each dispatcher closes its own stores.
         return Dispatcher(
-            Recipe(),
             InMemoryRepositoryBackend.factory(),
             scenario_storage=SQLiteScenarioStorage(),
             coordination=memory_coordination(),

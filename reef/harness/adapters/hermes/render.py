@@ -28,9 +28,9 @@ import yaml
 from reef.harness.adapters.common.frontmatter import with_skill_frontmatter
 from reef.harness.adapters.descriptor import AdapterRenderer, RenderError
 
-_CONFIG = "hermes/config.yaml"
-_MARKER = "hermes/.no-bundled-skills"
-_PLUGINS = "hermes/plugins/"
+CONFIG_PATH = "hermes/config.yaml"
+NO_BUNDLED_SKILLS_MARKER = "hermes/.no-bundled-skills"
+PLUGINS_DIR = "hermes/plugins/"
 # The commands root beside the home, HERMES_HOME/.. in a run and in a person's session on the rendered tree. A
 # config file's list replaces the one below it, so the root follows the tree's own skills.external_dirs, which hermes
 # reads as one entry when it is a string.
@@ -70,7 +70,7 @@ def string_list(value: object, key: str) -> list[str]:
     return value
 
 
-def _granted(config: dict[str, Any], plugins: list[str]) -> dict[str, Any]:
+def with_granted_plugins(config: dict[str, Any], plugins: list[str]) -> dict[str, Any]:
     section = config.get("plugins")
     entries = section.get("entries") if isinstance(section, dict) else None
     if (
@@ -98,7 +98,7 @@ def _granted(config: dict[str, Any], plugins: list[str]) -> dict[str, Any]:
 class HermesAdapterRenderer(AdapterRenderer):
     @staticmethod
     def process_config(path: str, config: dict[str, Any]) -> dict[str, Any]:
-        if path != _CONFIG:
+        if path != CONFIG_PATH:
             return config
         # skills is an object here: the descriptor's check on skills.creation_nudge_interval keeps it one.
         tree_dirs = nested_setting(config, "skills", "external_dirs")
@@ -124,15 +124,17 @@ class HermesAdapterRenderer(AdapterRenderer):
             # A rules entry adds to the agent's identity; written alone, it would be all of it.
             files[SOUL_PATH] = f"{DEFAULT_IDENTITY}\n\n{soul}"
         plugins = sorted(
-            path[len(_PLUGINS) :].split("/")[0]
+            path[len(PLUGINS_DIR) :].split("/")[0]
             for path in files
-            if path.startswith(_PLUGINS) and path.endswith("/__init__.py") and path.count("/") == 3
+            if path.startswith(PLUGINS_DIR) and path.endswith("/__init__.py") and path.count("/") == 3
         )
         for name in plugins:
-            files.setdefault(f"{_PLUGINS}{name}/plugin.yaml", f"name: {name}\nversion: '0.1'\ndescription: {name}\n")
+            files.setdefault(
+                f"{PLUGINS_DIR}{name}/plugin.yaml", f"name: {name}\nversion: '0.1'\ndescription: {name}\n"
+            )
         if plugins:
             # hermes loads a rendered plugin only when config.yaml grants it.
-            config = _granted(yaml.safe_load(files[_CONFIG]), plugins)
-            files[_CONFIG] = yaml.dump(config, sort_keys=True, default_flow_style=False, allow_unicode=True)
-        files[_MARKER] = ""
+            config = with_granted_plugins(yaml.safe_load(files[CONFIG_PATH]), plugins)
+            files[CONFIG_PATH] = yaml.dump(config, sort_keys=True, default_flow_style=False, allow_unicode=True)
+        files[NO_BUNDLED_SKILLS_MARKER] = ""
         return files

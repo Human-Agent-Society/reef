@@ -1,0 +1,12 @@
+# The recipe of weights.yaml beside this file, with an activation rule class of its own. The class is a test double
+# of this repository. The guide "Production interfaces" shows lines of this file, and
+# tests/contributing/test_guide_code_blocks.py mounts it as a scenario mounts it.
+recipe:
+  implementation: recipes.minimal.recipe:MinimalRecipe
+  jobs:
+    job-samples: 4
+activation:
+  # The activation rule: an ActivationRule class. Its from_config gets config.
+  module: tests.support.activation_rule_plugin:ComponentRule
+  config:
+    component: weights

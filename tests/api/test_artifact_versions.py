@@ -26,8 +26,10 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import live_objects
 from tests.support.serving import wait_for_serving
 
-from reef.api.app import create_app
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
+from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer import Trainer
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler
 from reef.observability import TrainFromExperimentEvent, TrainingExperimentContext, TrainingExperimentEvent
@@ -35,7 +37,6 @@ from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SavedCheckpoint, SnapshotStart
-from reef.train.jobs import JobLoopState
 
 
 class BlockingBackend(InferenceHandler):
@@ -61,12 +62,12 @@ def restart(tmp_path: Path, backend_factory) -> tuple[Dispatcher, ImportingCompo
     """A new process on the same repository and commit storage."""
     component = ImportingComponent(tmp_path / "restarted-export")
     value = Dispatcher(
-        TestPolicyRecipe(),
         backend_factory,
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "restarted-staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
     return value, component
 

@@ -18,8 +18,6 @@ from tests.support.runtime_stubs import STUB_ROOT
 from tests.support.trainers import recipe_trainer
 from tests.support.training_deployment import LocalDeployment
 
-from reef.api.assembly import server as assembly
-from reef.api.assembly.server import _training_recipe
 from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
@@ -27,29 +25,22 @@ from reef.core import plugins
 from reef.core.errors import RuntimeConfigError
 from reef.deploy import training
 from reef.deploy.inference import command_line_config
-from reef.deploy.orchestrator import resolve_deployment_config
-from reef.train.objectives import RecipeObjectives
+from reef.deploy.orchestrator import load_service_settings, resolve_deployment_config
+from reef.deploy.server.startup import DeploymentRecipes, deployment_objects
 
 BACKEND = "tests.support.training_deployment:LocalDeployment"
-RECIPE = "recipes.sao.recipe:SAORecipe"
+RECIPE = "reef.control.recipe:WeightTrainingRecipe"
 
 
 def deployment():
-    return {
-        "recipe": {"implementation": RECIPE},
-        "inference": {"model-path": "/models/test"},
-        "training": {"backend": BACKEND, "options": {"lora-rank": 8, "checkpoint-layers": True}},
-    }
+    return {"training": {"backend": BACKEND, "options": {"lora-rank": 8, "checkpoint-layers": True}}}
 
 
 def test_cli_and_yaml_select_the_same_in_process_topology_and_runtime(tmp_path):
     overrides = {
-        "recipe.implementation": RECIPE,
-        "inference.model-path": "/models/test",
         "training.backend": BACKEND,
         "training.options.lora-rank": "16",
         "training.options.checkpoint-layers": "false",
-        "pipeline.samples.config.realign_threshold": "2",
     }
     file_config, _ = resolve_deployment_config(deployment(), overrides, tmp_path / "serve.yaml")
     cli_config, _ = resolve_deployment_config(command_line_config({}), overrides, tmp_path / "cli")
@@ -58,15 +49,42 @@ def test_cli_and_yaml_select_the_same_in_process_topology_and_runtime(tmp_path):
         assert "execution" not in config
         assert not {"ray_address", "ray_namespace", "inference_handler_factory"} & config["reef"].keys()
         settings = service_config_from_mapping(config)
-        runtime, inference = connect_training_objects(settings, model_path=settings.model_path, default_parameters={})
-        assert runtime.received_model_path == "/models/test"
+        # The deployment names no model: each scenario names its own.
+        assert settings.model_path is None
+        runtime, inference = connect_training_objects(settings, model_path="")
         assert runtime.config["lora_rank"] == 16
         assert runtime.config["checkpoint_layers"] is False
         assert runtime.config["label"] == "001"
-        assert "realign_threshold" not in runtime.config
         inference.shutdown()
         runtime.close()
         assert runtime.closed
+
+
+def test_a_backend_that_trains_one_model_takes_it_from_its_options(tmp_path, monkeypatch):
+    monkeypatch.setattr(LocalDeployment, "trains_scenario_models", False)
+    with pytest.raises(DeployConfigError, match=r"trains one model, but its training\.options name none"):
+        resolve_deployment_config(deployment(), None, tmp_path / "serve.yaml")
+    # The model that the options name is the deployment's, and the component gets it.
+    monkeypatch.setattr(LocalDeployment, "configured_model", lambda self, settings: "/models/test")
+    config, _ = resolve_deployment_config(deployment(), None, tmp_path / "serve.yaml")
+    settings = service_config_from_mapping(config)
+    assert settings.model_path == "/models/test"
+    runtime, inference = connect_training_objects(settings, model_path=settings.model_path)
+    assert runtime.received_model_path == "/models/test"
+    inference.shutdown()
+    runtime.close()
+
+
+def test_a_split_service_reads_the_model_that_the_training_options_name(tmp_path, monkeypatch):
+    """A process that reads the deployment file with ``load_service_settings``, as each split service of a Cell does,
+    gets the model that ``reef serve`` gets, and one of a backend that names none gets none."""
+    path = tmp_path / "serve.yaml"
+    path.write_text(yaml.safe_dump(deployment()))
+    assert load_service_settings(path).model_path is None
+    monkeypatch.setattr(LocalDeployment, "configured_model", lambda self, settings: "/models/test")
+    assert load_service_settings(path).model_path == "/models/test"
+    config, _ = resolve_deployment_config(deployment(), None, path)
+    assert service_config_from_mapping(config).model_path == "/models/test"
 
 
 @pytest.mark.parametrize("options", [{"lora-rank": 0}, {"unknown": 1}, {"type": "ray_training"}, {"connect": "x"}])
@@ -87,7 +105,7 @@ def test_invalid_options_fail_before_constructing_runtime(tmp_path, options):
         # The backend serves its own snapshots; Reef's engines are not that serving.
         {"inference.serving": "trainer", "inference.backend": "sglang"},
         {"inference.serving": "trainer", "inference.tensor-parallel-size": "2"},
-        {"recipe.runtime.type": "ray_training"},
+        {"inference.runtime.type": "ray_training"},
     ],
 )
 def test_in_process_backend_rejects_other_topologies(tmp_path, overrides):
@@ -117,24 +135,29 @@ def test_a_component_factory_that_builds_no_training_component_is_refused(monkey
     runtime = InferenceProxyRuntime(base_url="http://unused")
     monkeypatch.setattr(type(component_factory), "__call__", lambda *args: runtime)
     with pytest.raises(TypeError, match="must build a TrainingComponent"):
-        connect_training_objects(
-            ServiceSettings(recipe=RECIPE, training_backend=BACKEND), model_path="demo", default_parameters={}
-        )
+        connect_training_objects(ServiceSettings(training_backend=BACKEND), model_path="demo")
 
 
 def test_recipe_build_submits_jobs_to_the_backend_component_and_preserves_cleanup(tmp_path):
-    from recipes.sao.recipe import SAORecipe
+    from reef.control.recipe import WeightTrainingRecipe
 
-    config, _ = resolve_deployment_config(
-        {**deployment(), "pipeline": {"sample2job": {"config": {"job_samples": 2}}}}, None, tmp_path / "serve.yaml"
+    config, _ = resolve_deployment_config(deployment(), None, tmp_path / "serve.yaml")
+    settings = service_config_from_mapping(config)
+    recipe = DeploymentRecipes(settings, {}).load(
+        {
+            "implementation": RECIPE,
+            "config": {"job-parameters": {"objective": "sao"}},
+            "pipeline": {"jobs": {"config": {"job_samples": 2}}},
+        }
     )
-    recipe, live = _training_recipe(SAORecipe, service_config_from_mapping(config), {}, runs_training=True)
+    live = deployment_objects(settings, {}, runs_training=True)
     records = memory_records("scenario")
     try:
         trainer = recipe_trainer(recipe, live, "scenario", records, root=STUB_ROOT)
         assert trainer.job_loop.component is live.training_component
+        assert isinstance(recipe, WeightTrainingRecipe)
         assert type(live.training_component).__name__ == "LocalRuntime"
-        # The deployment's pipeline section sets the job size.
+        # The mounted recipe's pipeline section sets the job size.
         assert trainer.job_samples == 2
     finally:
         live.runtime.shutdown()
@@ -142,26 +165,20 @@ def test_recipe_build_submits_jobs_to_the_backend_component_and_preserves_cleanu
         records.close()
 
 
-def test_a_failed_recipe_build_closes_the_component_and_shuts_down_its_runtime(tmp_path, monkeypatch):
-    from tests.support.runtime_stubs import StubInferenceRuntime
-
-    from recipes.sao.recipe import SAORecipe
-
+def test_a_failed_runtime_build_closes_the_training_component(tmp_path, monkeypatch):
     raw = deployment()
     marker = tmp_path / "runtime"
     raw["training"]["options"]["marker"] = str(marker)
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
-    shutdowns = []
-    monkeypatch.setattr(StubInferenceRuntime, "shutdown", lambda runtime: shutdowns.append(runtime))
 
     def refuse(*args, **kwargs):
-        raise ValueError("bad recipe config")
+        raise ValueError("bad runtime config")
 
-    monkeypatch.setattr("reef.api.assembly.server.load_recipe", refuse)
-    with pytest.raises(ValueError, match="bad recipe config"):
-        _training_recipe(SAORecipe, service_config_from_mapping(config), {}, runs_training=True)
+    monkeypatch.setattr("reef.deploy.server.startup.RuntimeRegistry.build", refuse)
+    with pytest.raises(ValueError, match="bad runtime config"):
+        deployment_objects(service_config_from_mapping(config), {}, runs_training=True)
+    assert marker.exists()
     assert Path(f"{marker}.closed").exists()
-    assert len(shutdowns) == 1
 
 
 def test_in_process_serving_boots_on_cpu_without_loading_slime_or_ray(tmp_path):
@@ -176,14 +193,11 @@ def test_in_process_serving_boots_on_cpu_without_loading_slime_or_ray(tmp_path):
     raw = deployment()
     raw["training"]["backend"] = "test-mlx"
     raw["training"]["options"]["marker"] = str(marker)
-    model = tmp_path / "model"
-    model.mkdir()
-    raw["inference"]["model-path"] = str(model)
     # reef serve binds a free port for port 0 before it starts any process, so no other process can take it.
     raw["reef"] = {"port": 0, "ready-timeout": 10}
     config_path = tmp_path / "serve.yaml"
     config_path.write_text(yaml.safe_dump(raw))
-    # The recipe names its Slime algorithm class: the service imports at most the modules of the algorithm's base
+    # A mounted recipe may name a Slime algorithm class: the service imports at most the modules of the algorithm's base
     # class and of Slime's objectives, which load no torch, and nothing else of the Slime backend.
     script = """
 import sys
@@ -221,7 +235,8 @@ main(sys.argv[1:])
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(f"{base_url}/healthz", timeout=5) as response:
                 assert response.status == 200
-            assert json.loads(marker.read_text())["model_path"] == str(model)
+            # The deployment names no model: each scenario names its own.
+            assert json.loads(marker.read_text())["model_path"] == ""
         finally:
             process.send_signal(signal.SIGTERM)
             try:
@@ -249,19 +264,17 @@ class NoTrainingStack:
         if fullname.split('.')[0] in BLOCKED:
             raise RuntimeError('unexpected training dependency: ' + fullname)
 sys.meta_path.insert(0, NoTrainingStack())
-from reef.api.assembly.services import build_service_app
-from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server.services import build_service_app
+from reef.deploy.orchestrator import load_service_settings, resolve_deployment_config
 from reef.config.parsing import service_config_from_mapping
 directory = Path(sys.argv[1])
 raw = {
-    'recipe': {'implementation': 'recipes.sao.recipe:SAORecipe'},
-    'inference': {'model-path': '/models/demo', 'num-gpus': 2},
+    'inference': {'num-gpus': 2},
     'training': {
         'backend': 'slime',
         'ray-address': 'ray://head:10001',
-        'options': {'global-batch-size': 4, 'lr': 1e-6, 'megatron-lora-rank': 8},
+        'options': {'micro-batch-size': 1, 'megatron-lora-rank': 8},
     },
-    'pipeline': {'sample2job': {'config': {'job_samples': 2}}},
 }
 config, _ = resolve_deployment_config(raw, None, directory / 'serve.yaml')
 settings = replace(
@@ -286,44 +299,3 @@ assert 'reef.train.slime_backend.facts' in sys.modules
         text=True,
     )
     assert result.returncode == 0, result.stderr
-
-
-class ComponentConfigReadError(Exception):
-    """Raised by ``RecordingDeployment`` with the objectives that it was given."""
-
-
-class RecordingDeployment:
-    """A training deployment that stops at its component config and reports the objectives it got."""
-
-    def component_config(self, settings, *, default_parameters, objectives):
-        raise ComponentConfigReadError(objectives)
-
-
-def test_training_objectives_replace_the_recipe_s_objectives(monkeypatch):
-    monkeypatch.setattr(assembly, "training_deployment_for", lambda name: RecordingDeployment())
-    configured = {"objectives": {"mine": "my_pkg.algorithm:MyAlgorithm"}, "loss_families": {}}
-    settings = ServiceSettings(recipe="recipe", model_path="model", training_objectives={"slime": configured})
-    declared = {"slime": RecipeObjectives({"other": "my_pkg.algorithm:OtherAlgorithm"})}
-    with pytest.raises(ComponentConfigReadError) as read:
-        assembly.connect_weight_objects(
-            settings, model_path="model", default_parameters={}, objectives=declared, runs_training=False
-        )
-    assert read.value.args[0] == {"slime": RecipeObjectives({"mine": "my_pkg.algorithm:MyAlgorithm"})}
-    # Without training.objectives, the recipe's own reach the component.
-    with pytest.raises(ComponentConfigReadError) as read:
-        assembly.connect_weight_objects(
-            ServiceSettings(recipe="recipe", model_path="model"),
-            model_path="model",
-            default_parameters={},
-            objectives=declared,
-            runs_training=False,
-        )
-    assert read.value.args[0] == declared
-    with pytest.raises(ValueError, match=r"training\.objectives\.slime must be an object"):
-        assembly.connect_weight_objects(
-            ServiceSettings(recipe="recipe", model_path="model", training_objectives={"slime": "mine"}),
-            model_path="model",
-            default_parameters={},
-            objectives=declared,
-            runs_training=False,
-        )

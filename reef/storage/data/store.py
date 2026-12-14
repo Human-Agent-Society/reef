@@ -13,6 +13,7 @@ This module defines the item values, the metadata rules, the ``DataStore`` plugi
 from __future__ import annotations
 
 import copy
+import logging
 import math
 import re
 import shutil
@@ -28,23 +29,24 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, Literal, Self, get_args
 
-from reef.core.errors import ReefError
+from reef.core.errors import MissingResourceError, ReefError, ResourceConflictError
 from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTotals
-from reef.core.job_data import JobData, Sample, TaskFiles
+from reef.core.job_data import JobData, TaskFiles
 from reef.core.plugins import Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType, stored_record_artifact_id
-from reef.core.trajectory.index import TrajectoryIndex
+from reef.core.trajectory.index import RecordLink, TrajectoryIndex, declared_parent
 from reef.core.values import canonical_json, require_integer
 from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference, task_partition
 from reef.storage.data.job_data import (
     JOB_DATA_PREFIX,
     JobDataReader,
     JobDataRef,
+    SampleBatches,
     job_data_key,
     job_data_kind,
     job_task_files,
     write_job_data,
-    write_job_data_rows,
+    write_job_data_batches,
 )
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
 from reef.storage.data.task_collections import TaskCollection, check_names
@@ -63,14 +65,24 @@ MAX_QUERY_LIMIT = 1000
 #: The task directories that a data store reads from the task file store at the same time. A remote store downloads
 #: each directory, and one download at a time takes minutes for some thousand tasks.
 TASK_PATH_READERS = 8
+#: The batches of a job's samples that a data store reads at the same time by default (``storage.job_data_writers``,
+#: ``write_job_directory_batches``). Each holds its batch in memory until it is written.
+JOB_DATA_WRITERS = 4
 
 
-class ItemConflictError(ReefError):
+logger = logging.getLogger(__name__)
+
+
+class ItemConflictError(ResourceConflictError):
     """An item ID that the owner already stores with other content."""
 
 
-class ItemNotFoundError(ReefError):
+class ItemNotFoundError(MissingResourceError):
     """An item ID that the owner does not store."""
+
+
+class SetNotFoundError(MissingResourceError):
+    """A set name of a kind that the owner has no stored set for (``StoredSet``)."""
 
 
 class ScenarioArchivedError(ReefError):
@@ -218,6 +230,13 @@ def sum_evaluation_calls(metadata: Iterable[Mapping[str, Any]]) -> dict[tuple[st
             (0 if found is None else found.completion_tokens) + (call.get("completion_tokens") or 0),
         )
     return summed
+
+
+def declared_item_id(payload: Mapping[str, Any], metadata: Mapping[str, Any]) -> str | None:
+    """The item ID of the record that a record item's call says it follows (``declared_parent``): the record of the
+    same origin scenario with that receipt, or None. A store links the call to it when the content continues it."""
+    parent = declared_parent(payload)
+    return None if parent is None else f"{metadata['origin']['scenario']}/{parent}"
 
 
 def record_link_scope(metadata: Mapping[str, Any]) -> str:
@@ -477,6 +496,97 @@ HOLD_ITEM_KINDS: Mapping[str, ItemKind] = {"benchmark": "task", "trajectory_set"
 SET_KEYS: Mapping[str, str] = {"benchmark": "benchmarks", "trajectory_set": "trajectory_sets"}
 
 
+#: The most bytes of the canonical JSON of the attributes of a stored set.
+MAX_SET_ATTRIBUTES_BYTES = 16384
+
+
+def check_set_attributes(attributes: object) -> dict[str, Any]:
+    """Return ``attributes`` as a dict if it is the attributes of a ``StoredSet``: a JSON object of at most
+    ``MAX_SET_ATTRIBUTES_BYTES`` bytes as canonical JSON, whose ``title``, when present, is a non-empty string, and
+    whose ``source``, when present, is an object with a non-empty string ``kind``. Raise ``ValueError`` otherwise."""
+    if not isinstance(attributes, Mapping) or not all(isinstance(key, str) for key in attributes):
+        raise ValueError("a set's attributes are a JSON object")
+    checked = dict(attributes)
+    try:
+        size = len(canonical_json(checked).encode("utf-8"))
+    except (TypeError, ValueError) as error:
+        raise ValueError("a set's attributes are a JSON object") from error
+    if size > MAX_SET_ATTRIBUTES_BYTES:
+        raise ValueError(f"a set's attributes have at most {MAX_SET_ATTRIBUTES_BYTES} bytes as JSON")
+    title = checked.get("title")
+    if "title" in checked and (not isinstance(title, str) or not title):
+        raise ValueError("attributes.title is a non-empty string")
+    source = checked.get("source")
+    if "source" in checked and (
+        not isinstance(source, Mapping) or not isinstance(source.get("kind"), str) or not source["kind"]
+    ):
+        raise ValueError("attributes.source is an object with a non-empty string kind")
+    return checked
+
+
+def check_set_key(kind: object, name: object, source_key: object) -> None:
+    """Raise ``ValueError`` unless ``kind`` is a key of ``HOLD_ITEM_KINDS``, and ``name`` and ``source_key`` are each
+    None or a non-empty string."""
+    if kind not in HOLD_ITEM_KINDS:
+        raise ValueError(f"a set's kind is one of {', '.join(HOLD_ITEM_KINDS)}")
+    for label, value in (("name", name), ("source_key", source_key)):
+        if value is not None and (not isinstance(value, str) or not value):
+            raise ValueError(f"a set's {label} is a non-empty string")
+
+
+@dataclass(frozen=True)
+class StoredSet:
+    """A set of items as a stored object of the data store (RFC #2047): a benchmark or a trajectory set that exists
+    apart from its items and from where they come.
+
+    Values: ``kind`` is ``benchmark`` or ``trajectory_set`` (``HOLD_ITEM_KINDS``). ``name`` is a non-empty string, the
+    set's ID: the string in ``benchmarks`` or ``trajectory_sets`` of the metadata of each of its items
+    (``held_sets``). The store gives a new set a UUID as its name unless the caller gives one, so the name says
+    nothing about the set's source. ``source_key`` is None or a non-empty string that names the one thing that the
+    set is for; an owner has at most one set of a kind with a given ``source_key``. ``attributes`` is a JSON object
+    (``check_set_attributes``): ``title`` is the set's shown name, ``source`` says where its items come from, and
+    Reef reads no other key. ``created_at`` is the time of the create, in seconds since the epoch.
+
+    A set can have no item. A set of items that no create made has no ``StoredSet``: it is only the name in the
+    metadata of its items, as before RFC #2047.
+
+    Purpose: ``DataStore.create_set``, ``DataStore.stored_sets`` and ``DataStore.update_set`` return it. A writer
+    finds the set of a source with ``source_key`` and builds no name, and a reader gets the source from
+    ``attributes`` and parses no name.
+    """
+
+    kind: str
+    name: str
+    source_key: str | None
+    attributes: Mapping[str, Any]
+    created_at: float
+
+    def __post_init__(self) -> None:
+        check_set_key(self.kind, self.name, self.source_key)
+        if self.name is None:
+            raise ValueError("a set's name is a non-empty string")
+        check_set_attributes(self.attributes)
+        if isinstance(self.created_at, bool) or not isinstance(self.created_at, int | float):
+            raise ValueError("a set's created_at is a number of seconds")
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "name": self.name,
+            "source_key": self.source_key,
+            "attributes": dict(self.attributes),
+            "created_at": self.created_at,
+        }
+
+
+def existing_set(named: StoredSet | None, keyed: StoredSet | None) -> StoredSet | None:
+    """The stored set that a create finds: ``named`` has the create's name and ``keyed`` its ``source_key``, each
+    None when the owner has no such set. Raise ``ValueError`` when they are two different sets."""
+    if named is not None and keyed is not None and named.name != keyed.name:
+        raise ValueError(f"the set {named.name!r} and the set of this source_key, {keyed.name!r}, are two sets")
+    return named or keyed
+
+
 def held_sets(metadata: Mapping[str, Any]) -> tuple[str, tuple[str, ...]] | None:
     """The sets that an item with ``metadata`` is in, with their kind (a key of ``HOLD_ITEM_KINDS``): the names under
     the kind's key of ``SET_KEYS``, none when the key is missing. None for an item of a kind that no set has."""
@@ -552,30 +662,6 @@ class ScenarioHold:
         }
 
 
-@dataclass(frozen=True)
-class RecordLink:
-    """The place of one record item in its owner's trajectory tree (RFC #1054).
-
-    Values: ``parent`` is None or a non-empty item ID: the item of the nearest ancestor of the item's trajectory node
-    whose item the owner still stores, None when there is none. ``entry_count`` is a non-negative int, the number of
-    ATIF entries of the item's request (``CallKey.entry_count``). An ancestor's ``entry_count`` is at most its
-    descendant's; it is equal when the descendant retries the ancestor's request.
-
-    Purpose: ``DataStore.record_links`` returns it. A reader of record items forms each trajectory from the links:
-    an end is a call that no stored call names as ``parent``, and its calls are
-    ``reef.core.trajectory.index.trajectory_calls`` of the path of ``(item ID, entry_count)`` from the root to it.
-    """
-
-    parent: str | None
-    entry_count: int
-
-    def __post_init__(self) -> None:
-        if self.parent is not None and (not isinstance(self.parent, str) or not self.parent):
-            raise ValueError("a record link's parent is None or a non-empty item ID")
-        if isinstance(self.entry_count, bool) or not isinstance(self.entry_count, int) or self.entry_count < 0:
-            raise ValueError("a record link's entry_count is a non-negative int")
-
-
 #: How long a data store keeps a job data directory that no job used: 7 days.
 JOB_DIRECTORY_TTL_SECONDS = 7 * 24 * 3600.0
 #: How long a data store keeps a deleted item before ``maintain`` purges it: 30 days.
@@ -636,15 +722,34 @@ class DataStore(Plugin, JobDataReader, ABC):
     * ``release(owner, scenario, kind, name, split)`` ends the hold in ``split`` and its uses, and returns True, or
       returns False when the scenario does not hold the set in that split.
     * ``holds(owner, scenario)`` returns the holds of ``scenario``, in the order of their kinds and names.
-    * ``sets(owner, kind, scenario, before, limit)`` returns the sets of ``kind`` (a key of ``HOLD_ITEM_KINDS``) that
-      have an item of ``owner``, as ``ItemGroup`` with the set's name as ``value``: newest first by
-      ``first_sequence``, only those with ``first_sequence < before`` when ``before`` is given, at most ``limit``.
-      With ``scenario``, a set has only the items that the scenario uses, and a set without one is left out.
+    * ``sets(owner, kind, scenario, before, before_name, limit)`` returns the sets of ``kind`` (a key of
+      ``HOLD_ITEM_KINDS``) that have an item of ``owner``, as ``ItemGroup`` with the set's name as ``value``, at most
+      ``limit``. The order is newest first by ``first_sequence``, then by name in code point order: an item in
+      several sets is the first item of each of them. With ``before``, it returns only the sets with
+      ``first_sequence < before``. With ``before_name`` too, it also returns the sets with ``first_sequence ==
+      before`` whose name follows ``before_name``. A caller that gives the ``first_sequence`` and the name of the last
+      set of each page as ``before`` and ``before_name`` gets each set once. With ``scenario``, a set has only the
+      items that the scenario uses, and a set without one is left out. The set listing route gives ``before_name``
+      only when its client sends it, so an override of ``sets`` without it serves each other listing.
+    * ``create_set(owner, kind, name, source_key, attributes)`` makes the stored set (``StoredSet``, RFC #2047)
+      and returns it with True. ``name`` None gives the set a new UUID as its name. When the owner has a set of
+      ``kind`` with ``source_key`` already, or with ``name``, the store writes nothing and returns that set with
+      False: a create is safe to send again, and the writers of one source get one set. A ``name`` and a
+      ``source_key`` that two different sets have are a ``ValueError``. The set needs no item, and the create writes
+      no item.
+    * ``stored_sets(owner, kind, names, source_key)`` returns the stored sets of ``kind`` of ``owner`` in name
+      order: only those in ``names`` when it is given, and only the one with ``source_key`` when it is given.
+    * ``update_set(owner, kind, name, attributes)`` replaces the attributes of the stored set and returns it, or
+      returns None when the owner has no such stored set.
     * ``holding_scenarios(owner, kind, names)`` returns the scenarios that hold one of the sets ``names`` of
       ``kind``, in name order. A write that changes the items of a set wakes them.
     * ``last_use_sequence(owner, scenario)`` returns the sequence of the newest use by ``scenario``, or 0.
     * ``scenarios_with_records(owner)`` returns each scenario that uses a record item of ``owner``. A durable reader of record items keeps one cursor for each: a
       ``sequence`` orders the items of one scenario, and it does not order the items of several (RFC #1219).
+    * ``record_watermarks(owner)`` maps each scenario of ``scenarios_with_records(owner)`` to the largest item
+      ``sequence`` of the record items that it uses: the ``last_sequence(owner, kind="record", scenario=...)`` of each,
+      in one read. A reader that keeps a cursor for each scenario queries only the scenarios whose watermark is past
+      its cursor (RFC #1842).
     * ``update(owner, item_ids, patch)`` applies one JSON merge patch to the metadata of each item, all or none
       (``patched_metadata``). An unknown ID is an ``ItemNotFoundError``. It returns the updated items, without content.
     * ``replace_task(owner, item_id, files)`` gives the task item ``item_id`` new files. ``files`` is a task
@@ -730,8 +835,9 @@ class DataStore(Plugin, JobDataReader, ABC):
 
     * ``write_job_directory(data)`` writes the directory of ``data`` if the store does not hold it, records its use,
       and returns its reference.
-    * ``write_job_directory_rows(data_id, rows)`` does the same for the samples of ``rows``, which it reads once and
-      one at a time. The caller gives an iterator when the job's samples do not fit in memory together.
+    * ``write_job_directory_batches(data_id, batches, workers)`` does the same for the samples of ``batches``, which
+      ``workers`` threads read at once, one batch each. The caller gives batches when the job's samples do not fit
+      in memory together.
     * ``open_job_directory(value)`` gives the reference that ``JobDataRef.to_dict`` wrote, and records its use. It
       reads and copies no file.
     * The store is the ``JobDataReader`` of these references. ``job_directory(uri)`` gives the local copy of a
@@ -765,6 +871,7 @@ class DataStore(Plugin, JobDataReader, ABC):
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> Self:
         """Build the store a deployment names.
 
@@ -773,7 +880,7 @@ class DataStore(Plugin, JobDataReader, ABC):
         partition of each owner (``task_partition``); the caller owns it and closes it. ``segments`` is the
         ``storage.segment_backend`` store, or None when it is unset; a store can keep large content there, in the
         partition of each owner. The data store owns it and closes it with itself. ``job_directory_ttl_seconds`` is
-        ``storage.job_directory_ttl_s``.
+        ``storage.job_directory_ttl_s``, and ``job_data_writers`` is ``storage.job_data_writers``.
         """
 
     @abstractmethod
@@ -895,10 +1002,32 @@ class DataStore(Plugin, JobDataReader, ABC):
     def holding_scenarios(self, owner: str, kind: str, names: Sequence[str]) -> tuple[str, ...]: ...
 
     @abstractmethod
+    def create_set(
+        self,
+        owner: str,
+        kind: str,
+        *,
+        name: str | None = None,
+        source_key: str | None = None,
+        attributes: Mapping[str, Any] | None = None,
+    ) -> tuple[StoredSet, bool]: ...
+
+    @abstractmethod
+    def stored_sets(
+        self, owner: str, kind: str, *, names: Sequence[str] | None = None, source_key: str | None = None
+    ) -> tuple[StoredSet, ...]: ...
+
+    @abstractmethod
+    def update_set(self, owner: str, kind: str, name: str, attributes: Mapping[str, Any]) -> StoredSet | None: ...
+
+    @abstractmethod
     def last_use_sequence(self, owner: str, scenario: str) -> int: ...
 
     @abstractmethod
     def scenarios_with_records(self, owner: str) -> tuple[str, ...]: ...
+
+    @abstractmethod
+    def record_watermarks(self, owner: str) -> dict[str, int]: ...
 
     @abstractmethod
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]: ...
@@ -1001,11 +1130,12 @@ class DataStore(Plugin, JobDataReader, ABC):
         *,
         scenario: str | None = None,
         before: int | None = None,
+        before_name: str | None = None,
         limit: int = MAX_QUERY_LIMIT,
     ) -> tuple[ItemGroup, ...]:
         """The sets of ``kind`` that have an item of ``owner`` (see the class). The default reads every page of
         ``query`` of the set's item kind without content; a store can read the sets at once."""
-        check_sets(owner, kind, scenario, before, limit)
+        check_sets(owner, kind, scenario, before, before_name, limit)
         found: dict[str, ItemGroup] = {}
         after = 0
         while page := self.query(owner, kind=HOLD_ITEM_KINDS[kind], scenario=scenario, after=after, content=False):
@@ -1018,8 +1148,14 @@ class DataStore(Plugin, JobDataReader, ABC):
                         else replace(group, item_count=group.item_count + 1, last_sequence=item.sequence)
                     )
             after = page[-1].sequence
-        newest = sorted(found.values(), key=lambda group: group.first_sequence, reverse=True)
-        return tuple(group for group in newest if before is None or group.first_sequence < before)[:limit]
+        in_order = sorted(found.items(), key=lambda named: (-named[1].first_sequence, named[0]))
+        return tuple(
+            group
+            for name, group in in_order
+            if before is None
+            or group.first_sequence < before
+            or (before_name is not None and group.first_sequence == before and name > before_name)
+        )[:limit]
 
     def maintain(self) -> None:
         """Do the store's periodic work: delete the job data directories that no job used for the time to live, and
@@ -1034,6 +1170,8 @@ class DataStore(Plugin, JobDataReader, ABC):
     task_files: TaskFileStore
     #: How long the store keeps a job data directory that no job used, in seconds.
     job_directory_ttl_seconds: float
+    #: The batches that ``write_job_directory_batches`` reads at the same time, a positive int.
+    job_data_writers: int
 
     @abstractmethod
     def write_job_directory_use(self, key: str, time: float) -> None: ...
@@ -1080,19 +1218,21 @@ class DataStore(Plugin, JobDataReader, ABC):
                     uri = self.job_directories.write_directory(name, directory)
         return JobDataRef(uri, key, data.data_id, data.sample_count, job_data_kind(data), self)
 
-    def write_job_directory_rows(self, data_id: str, rows: Iterable[Sample]) -> JobDataRef:
-        """The reference of the job data directory of ``rows``, under the data ID ``data_id``.
+    def write_job_directory_batches(
+        self, data_id: str, batches: SampleBatches, workers: int | None = None
+    ) -> JobDataRef:
+        """The reference of the job data directory of ``batches``, under the data ID ``data_id``.
 
-        The samples of ``rows`` are read once, in job order, and one at a time, so the call holds no more of them
-        than its caller does. Their key is known only after the last row, so the call always writes a local
+        ``workers`` threads, or ``job_data_writers`` when it is None, read the batches at once (``write_job_data_batches``), so the call holds at most
+        ``workers`` batches. The key is known only after the last batch, so the call always writes a local
         directory, and keeps it in the segment store only when the store does not hold that key yet
         (``job_directory_use``).
 
-        It raises what ``write_job_data_rows`` raises, and then writes nothing to the segment store.
+        It raises what ``write_job_data_batches`` raises, and then writes nothing to the segment store.
         """
         with tempfile.TemporaryDirectory() as staging:
             directory = Path(staging) / "job-data"
-            written = write_job_data_rows(rows, directory)
+            written = write_job_data_batches(batches, directory, self.job_data_writers if workers is None else workers)
             name = f"{JOB_DATA_PREFIX}/{written.key}"
             with self.job_directory_use(written.key):
                 uri = self.job_directories.read_directory_uri(name)
@@ -1110,6 +1250,13 @@ class DataStore(Plugin, JobDataReader, ABC):
         if not isinstance(digest, str) or FILES_DIGEST_PATTERN.fullmatch(digest) is None:
             raise ValueError(f"{digest!r} is not a files digest")
         return self.task_files.path(task_partition(owner), digest)
+
+    def stored_task_path_for_digest(self, owner: str, digest: str) -> Path:
+        """As ``task_path_for_digest``, the directory of the stored files (``TaskFileStore.stored_path``)."""
+        check_owner(owner)
+        if not isinstance(digest, str) or FILES_DIGEST_PATTERN.fullmatch(digest) is None:
+            raise ValueError(f"{digest!r} is not a files digest")
+        return self.task_files.stored_path(task_partition(owner), digest)
 
     def item_task_files(self, item: StoredItem) -> TaskFiles:
         """The name in the task file store of the directory of the task item ``item``, which ``task_path`` returns."""
@@ -1175,13 +1322,15 @@ def in_set(metadata: Mapping[str, Any], set_kind: str, name: str) -> bool:
     return found is not None and found[0] == set_kind and name in found[1]
 
 
-def check_sets(owner: str, kind: object, scenario: object, before: object, limit: object) -> None:
+def check_sets(owner: str, kind: object, scenario: object, before: object, before_name: object, limit: object) -> None:
     """Raise ``ValueError`` unless the arguments of ``DataStore.sets`` are valid."""
     check_filters(owner, None, scenario, None, None, 0)
     if kind not in HOLD_ITEM_KINDS:
         raise ValueError(f"a set kind is one of {', '.join(HOLD_ITEM_KINDS)}, got {kind!r}")
     if before is not None and (isinstance(before, bool) or not isinstance(before, int) or before < 1):
         raise ValueError("before must be a positive int")
+    if before_name is not None and (before is None or not isinstance(before_name, str) or not before_name):
+        raise ValueError("before_name must be a non-empty string, and it needs before")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_QUERY_LIMIT:
         raise ValueError(f"limit must be an int from 1 to {MAX_QUERY_LIMIT}")
 
@@ -1340,18 +1489,23 @@ class MemoryDataStore(DataStore):
     """
 
     def __init__(
-        self, task_files: TaskFileStore, job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS
+        self,
+        task_files: TaskFileStore,
+        job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
         self.task_files = task_files
         self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
         self.job_directories = LocalSegmentStore(self.private_job_directory)
         self.job_directory_lock = RLock()
         self.job_directory_ttl_seconds = job_directory_ttl_seconds
+        self.job_data_writers = job_data_writers
         self.job_directory_uses: dict[str, float] = {}
         self.items: dict[str, dict[str, StoredItem]] = {}
         self.trajectories: dict[tuple[str, str], TrajectoryIndex] = {}
         self.uses: dict[tuple[str, str, str, str, str], int] = {}
         self.held: set[tuple[str, str, str, str, str]] = set()
+        self.set_objects: dict[tuple[str, str, str], StoredSet] = {}
         self.generations: dict[tuple[str, str], str] = {}
         self.losses: dict[tuple[str, str], RecordLoss] = {}
         self.stored_collections: dict[str, dict[str, TaskCollection]] = {}
@@ -1436,6 +1590,51 @@ class MemoryDataStore(DataStore):
             )
         )
 
+    def create_set(
+        self,
+        owner: str,
+        kind: str,
+        *,
+        name: str | None = None,
+        source_key: str | None = None,
+        attributes: Mapping[str, Any] | None = None,
+    ) -> tuple[StoredSet, bool]:
+        check_owner(owner)
+        check_set_key(kind, name, source_key)
+        checked = check_set_attributes({} if attributes is None else attributes)
+        named = None if name is None else self.set_objects.get((owner, kind, name))
+        keyed = self.stored_sets(owner, kind, source_key=source_key) if source_key is not None else ()
+        found = existing_set(named, keyed[0] if keyed else None)
+        if found is not None:
+            return found, False
+        made = StoredSet(kind, name or str(uuid.uuid4()), source_key, checked, time.time())
+        self.set_objects[(owner, kind, made.name)] = made
+        return made, True
+
+    def stored_sets(
+        self, owner: str, kind: str, *, names: Sequence[str] | None = None, source_key: str | None = None
+    ) -> tuple[StoredSet, ...]:
+        check_owner(owner)
+        check_set_key(kind, None, source_key)
+        wanted = None if names is None else set(names)
+        return tuple(
+            stored
+            for (set_owner, set_kind, name), stored in sorted(self.set_objects.items())
+            if (set_owner, set_kind) == (owner, kind)
+            and (wanted is None or name in wanted)
+            and (source_key is None or stored.source_key == source_key)
+        )
+
+    def update_set(self, owner: str, kind: str, name: str, attributes: Mapping[str, Any]) -> StoredSet | None:
+        check_owner(owner)
+        check_set_key(kind, name, None)
+        checked = check_set_attributes(attributes)
+        stored = self.set_objects.get((owner, kind, name))
+        if stored is None:
+            return None
+        self.set_objects[(owner, kind, name)] = replace(stored, attributes=checked)
+        return self.set_objects[(owner, kind, name)]
+
     @classmethod
     def from_config(
         cls,
@@ -1445,10 +1644,11 @@ class MemoryDataStore(DataStore):
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> Self:
         if config:
             raise PluginConfigError(f"MemoryDataStore takes no config, got {', '.join(sorted(map(str, config)))}")
-        return cls(task_files, job_directory_ttl_seconds)
+        return cls(task_files, job_directory_ttl_seconds, job_data_writers)
 
     def write_job_directory_use(self, key: str, time: float) -> None:
         with self.job_directory_lock:
@@ -1498,7 +1698,8 @@ class MemoryDataStore(DataStore):
                         payload=content["payload"],
                         agent_record_id=item.item_id,
                         artifact_id=stored_record_artifact_id(content, content["payload"]),
-                    )
+                    ),
+                    named_parent=declared_item_id(content["payload"], metadata),
                 )
             result.append(replace(created, inserted=True))
         return tuple(item_snapshot(item, content=False) for item in result)
@@ -1660,6 +1861,15 @@ class MemoryDataStore(DataStore):
                 }
             )
         )
+
+    def record_watermarks(self, owner: str) -> dict[str, int]:
+        check_owner(owner)
+        stored = self.items.get(owner, {})
+        watermarks: dict[str, int] = {}
+        for use_owner, item_id, use_scenario, _, _ in self.uses:
+            if use_owner == owner and stored[item_id].kind == "record":
+                watermarks[use_scenario] = max(watermarks.get(use_scenario, 0), stored[item_id].sequence)
+        return dict(sorted(watermarks.items()))
 
     def last_use_sequence(self, owner: str, scenario: str) -> int:
         return max(

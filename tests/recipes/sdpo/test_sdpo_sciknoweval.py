@@ -14,6 +14,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.support.config_helpers import offline_pipeline
+
+from reef.core.reports import GridRolloutReport
+from reef.samples.grid import GridSamples
+from reef.train.jobs.grid import SiblingDemonstrationJobData
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = REPO_ROOT / "recipes" / "sdpo" / "examples" / "sciknoweval"
@@ -131,3 +136,36 @@ def test_evaluation_is_unreported_and_asks_one_choice_per_request(chemistry) -> 
     assert len(asked) == 8
     assert all("n" not in payload for payload in asked)
     assert all(payload["temperature"] == 0.6 and payload["top_p"] == 0.95 for payload in asked)
+
+
+@pytest.mark.unit
+def test_the_recipe_file_names_the_sdpo_algorithm_and_the_grid_stages(monkeypatch) -> None:
+    monkeypatch.setenv("SDPO_MODEL_PATH", "/models/qwen3-8b")
+    monkeypatch.setenv("SDPO_RUN_DIR", "/tmp/reef-sdpo-recipe-test")
+    # The stack binds every address, so it needs a token to start.
+    monkeypatch.setenv("REEF_TOKEN", "test-token")
+    pipeline = offline_pipeline(EXAMPLE / "serve.yaml")
+
+    assert pipeline.recipe.report_type is GridRolloutReport
+    samples, jobs = pipeline.pipeline.samples, pipeline.pipeline.jobs
+    assert isinstance(samples, GridSamples) and isinstance(jobs, SiblingDemonstrationJobData)
+    assert (samples.settings.groups_per_step, samples.settings.rollouts_per_group) == (32, 8)
+    assert (jobs.job_samples, jobs.max_job_samples) == (256, 256)
+    assert jobs.settings.success_reward_threshold == 0.5
+    # On-policy: a grid of an artifact that no longer serves does not train.
+    assert pipeline.recipe.max_artifact_lag == 0
+    # Every sample kind gets the job parameters: Slime's built-in sdpo algorithm with its options.
+    parameters = pipeline.pipeline.context.job_parameters
+    assert set(parameters) == {"trajectory", "task"}
+    assert parameters["trajectory"]["objective"] == "sdpo"
+    assert parameters["trajectory"]["algorithm_options"] == {
+        "teacher": "self",
+        "divergence": "jsd",
+        "jsd-beta": "0.5",
+        "top-k": "100",
+        "top-k-source": "student",
+        "top-k-distribution": "tail",
+        "teacher-update-rate": "0.05",
+        "importance-sampling-level": "token",
+        "importance-sampling-cap": "2.0",
+    }

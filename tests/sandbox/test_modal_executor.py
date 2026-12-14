@@ -108,7 +108,7 @@ def test_the_settings_take_the_modal_options_and_refuse_the_local_sandboxs() -> 
 @pytest.mark.unit
 def test_the_factory_builds_each_provider_from_its_own_options(monkeypatch) -> None:
     monkeypatch.setattr(ModalExecutor, "preflight", lambda self: None)
-    built = build_executor({"executor": "modal", "sandbox": {"modal_app": "reef-y"}})
+    built = build_executor({"provider": "modal", "modal_app": "reef-y"})
     assert isinstance(built, ModalExecutor) and built.app_name == "reef-y"
     # A caller's own settings beside the provider's options are not the provider's to read.
     chosen = remote_executor(
@@ -118,8 +118,8 @@ def test_the_factory_builds_each_provider_from_its_own_options(monkeypatch) -> N
     assert chosen.owner == deployment_owner(Path("/x"))
     with pytest.raises(SandboxUnavailableError, match="unknown cloud sandbox 'docker'"):
         remote_executor("docker", {}, {})
-    with pytest.raises(Exception, match="use one of 'local', 'sandbox', 'e2b', 'modal'"):
-        build_executor({"executor": "docker"})
+    with pytest.raises(Exception, match="use one of 'none', 'host', 'e2b', 'modal'"):
+        build_executor({"provider": "docker"})
 
 
 @pytest.mark.unit

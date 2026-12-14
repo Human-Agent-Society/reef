@@ -182,7 +182,7 @@ def test_a_vendor_install_that_lands_no_binary_points_at_the_manual_escape_hatch
     log = tmp_path / "npm.log"
     on_path(_npm_shim(tmp_path, log))
 
-    with pytest.raises(VendorInstallError, match=r"evolution\.binary"):
+    with pytest.raises(VendorInstallError, match=r"harness\.binary"):
         resolve_binary(get_adapter("pi"), prefix=tmp_path / "prefix")
 
 
@@ -200,7 +200,7 @@ def test_the_git_kind_records_its_ref_and_reinstalls_when_only_the_ref_moved(tmp
         steps.append(list(command))
         _write_executable(binary, "#!/bin/sh\necho 'Hermes Agent v0.21.0'\n")
 
-    monkeypatch.setattr("reef.harness.runs.vendor_install._run", record)
+    monkeypatch.setattr("reef.harness.runs.vendor_install.run_install_command", record)
 
     assert resolve_binary(descriptor, prefix=prefix) == str(binary)
     assert [step[0:2] for step in steps] == [
@@ -227,7 +227,7 @@ def test_the_uv_kind_installs_the_pinned_uv_from_pypi_into_a_venv_of_its_own(tmp
                 prefix / descriptor.install.binary_path, "#!/bin/sh\necho 'uv 0.13.4 (1a2b3c 2026-10-20)'\n"
             )
 
-    monkeypatch.setattr("reef.harness.runs.vendor_install._run", record)
+    monkeypatch.setattr("reef.harness.runs.vendor_install.run_install_command", record)
 
     assert resolve_binary(descriptor, prefix=prefix) == str(prefix / "venv/bin/uv")
     assert steps == [

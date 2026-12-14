@@ -8,14 +8,13 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.inference import wait_for_inference
 
-from reef.api.app import RequestHandling, create_app
 from reef.artifact import GitLFSRepositoryBackend, InMemoryRepositoryBackend
+from reef.control.api.app import RequestHandling, create_app
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core import RequestType
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.interfaces import InferenceHandler
-from reef.recipe import Recipe
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -68,7 +67,6 @@ def test_a_report_creates_or_reuses_the_scenario(registered: bool, headers: dict
 def test_inference_answers_a_created_scenario_and_never_creates_one(tmp_path, headers: dict) -> None:
     async def run() -> None:
         dispatcher = Dispatcher(
-            Recipe(),
             InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
             live=LiveObjects(runtime=InferenceProxyRuntime(base_url="http://engine.test", model_path="reef")),
             scenario_storage=SQLiteScenarioStorage(),

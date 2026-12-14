@@ -184,8 +184,6 @@ WORKER_FUNCTION_ARGUMENTS: Mapping[str, str] = MappingProxyType(
         "at_worker_start": "reef_actor_init_hook_path",
     }
 )
-#: The key of a field's metadata in an algorithm's ``settings_type`` that lists the older spellings of its flag.
-OLDER_FLAGS = "older_flags"
 #: The type of the value of an option's flag, by the field's annotation.
 OPTION_TYPES: Mapping[str, type] = MappingProxyType({"bool": bool, "int": int, "float": float, "str": str})
 #: The form of a reference to a worker function: ``package.module:function``, a function at module level.
@@ -290,7 +288,7 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
     """The algorithm's options: a frozen dataclass, or None for an algorithm without options. A deployment sets them
     under ``recipe.algorithm``. Each field ``name`` is the Slime flag ``--<loss_family>-<name>`` (hyphens for
     underscores): a ``bool`` field is a switch, a field of another type takes one value of its type (``int``,
-    ``float`` or ``str``). A field's metadata ``OLDER_FLAGS`` lists older spellings of its flag. The dataclass checks
+    ``float`` or ``str``). The dataclass checks
     the values in ``__post_init__``. ``parse_specific_options``, ``apply_driver_options`` and ``bind`` read it, so an
     algorithm with options writes none of them."""
     settings_attribute_prefix: ClassVar[str | None] = None
@@ -461,8 +459,7 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
     def validate_specific_args(self, args: Namespace, source: str) -> None:
         """Validate algorithm-specific backend args.
 
-        ``source`` identifies the configured ``reef.recipe`` — use it in error
-        messages.
+        ``source`` names the loss family; use it in error messages.
         At minimum, ``pass`` if your algorithm has no specific requirements.
         """
 
@@ -476,7 +473,7 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
             return None, list(arguments)
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, argument_default=argparse.SUPPRESS)
         for option in dataclasses.fields(self.settings_type):
-            flags = [f"--{self.loss_family}-{option.name.replace('_', '-')}", *option.metadata.get(OLDER_FLAGS, ())]
+            flags = [f"--{self.loss_family}-{option.name.replace('_', '-')}"]
             kind = OPTION_TYPES[option.type if isinstance(option.type, str) else option.type.__name__]
             if kind is bool:
                 parser.add_argument(*flags, dest=option.name, action="store_true")
@@ -628,8 +625,8 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
 
     # --- template methods (do not override) ---
 
-    def validate_backend_args(self, args: Namespace, *, recipe: str | None = None) -> None:
-        source = f"reef.recipe={recipe}" if recipe else f"loss family {self.loss_family}"
+    def validate_backend_args(self, args: Namespace) -> None:
+        source = f"loss family {self.loss_family}"
         actual_loss = getattr(args, "loss_type", None)
         if actual_loss != self.loss_type:
             raise RuntimeError(f"{source} requires --loss-type {self.loss_type}, got {actual_loss!r}")

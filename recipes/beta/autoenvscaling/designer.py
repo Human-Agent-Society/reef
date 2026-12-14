@@ -35,7 +35,6 @@ from reef_client.provider_protocol import ANTHROPIC_CLIENT_HEADERS, response_eve
 from reef_client.serve import RECEIPT_HEADER
 
 from recipes.beta.autoenvscaling.sources import SESSION_BUDGET_CHARS, SessionSource, render_session
-from recipes.beta.reefine.agent import launch_pi, rendered_files
 from reef.core.prompts import untrusted_text
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.execution.sandbox.environment import download_directory
@@ -53,6 +52,7 @@ from reef.samples.generator.designer import (
     ReefDesigner,
 )
 from reef.train import harness_backend
+from reef.train.harness_backend.methods.reefine.agent import launch_pi, rendered_files
 
 logger = logging.getLogger(__name__)
 

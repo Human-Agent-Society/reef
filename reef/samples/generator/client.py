@@ -66,7 +66,11 @@ class WrittenTask:
 
 
 class Generator(ABC):
-    """What a stage that generates tasks asks of the generator."""
+    """What a stage that generates tasks asks of the generator.
+
+    The ``model`` of ``propose`` and ``run_rollouts`` names a model that Reef serves for ``scenario``. None asks for
+    the scenario's active model, the model that the scenario serves.
+    """
 
     @abstractmethod
     async def propose(

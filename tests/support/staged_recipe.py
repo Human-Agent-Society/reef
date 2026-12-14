@@ -6,8 +6,8 @@ from dataclasses import KW_ONLY, dataclass
 
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
-from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.stages import PipelineSpec
+from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.stages import PipelineSpec
 
 
 @dataclass(frozen=True)
@@ -18,9 +18,9 @@ class StagedRecipe(WeightTrainingRecipe):
     name: str = "staged"
 
     @classmethod
-    def default_parameters(cls):
+    def default_parameters(cls, algorithm_backend):
         return {kind: {"objective": "sft"} for kind in ("trajectory", "task")}
 
     @classmethod
     def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(samples=ThresholdSamples, sample2job=ThresholdJobData)
+        return PipelineSpec(samples=ThresholdSamples, jobs=ThresholdJobData)

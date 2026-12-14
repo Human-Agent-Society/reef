@@ -9,6 +9,7 @@ from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingCompon
 
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.core import AgentRecord
 from reef.observability import ExperimentTracker, NullExperimentLogger
 from reef.storage.sql.coordination.store import memory_coordination
@@ -98,13 +99,13 @@ def dispatcher(tmp_path, *, experiment_tracker=None, job_defaults=None):
     runtime = ImportingComponent(tmp_path / "exported", job_defaults=job_defaults)
     backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     value = Dispatcher(
-        TestPolicyRecipe(),
         backend_factory,
         live=live_objects(runtime, runtime.inference),
         local_artifact_dir=tmp_path / "staged",
         experiment_tracker=experiment_tracker,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
     return value, runtime, backend_factory
 

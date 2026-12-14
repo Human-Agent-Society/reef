@@ -1,4 +1,4 @@
-"""The report contract of the distilling recipes and SFT: one rollout and the text its teacher sees."""
+"""The report contract of distillation and SFT: one rollout and the text its teacher sees."""
 
 from dataclasses import dataclass
 
@@ -11,10 +11,10 @@ __all__ = ["TeacherContextReport"]
 class TeacherContextReport(Report):
     """One recorded request and the privileged text added to its teacher prompt.
 
-    The distilling recipes make a teacher score the student's own sample,
+    The distillation algorithms make a teacher score the student's own sample,
     and ``teacher_context`` is what the teacher reads beyond the student's request:
     for SDFT a demonstration of the response, for SDPO the environment
-    feedback the rollout produced. On-policy distillation from a separate
+    feedback the rollout produced (``GridRolloutReport``). On-policy distillation from a separate
     teacher reads no privileged text and leaves it empty. SFT trains on the
     demonstration itself, unless it is configured to train on the recorded
     response. ``score`` is optional metadata a

@@ -21,15 +21,20 @@ from tests.support.polling import written_pid
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 from reef import deploy
-from reef.api.app import create_app
 from reef.artifact import Artifact, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend, RepositoryBackendContext
-from reef.config.settings import ServiceSettings
+from reef.config.parsing import mounted_recipe_settings, recipe_settings_from_mapping
+from reef.config.settings import RecipeSettings, ServiceSettings
+from reef.config.training import training_recipe_config
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe import WeightTrainingRecipe
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
+from reef.deploy.server.startup import recipe_of
 from reef.evaluation.activation import NeverActivate
-from reef.recipe.errors import RecipeConfigError
-from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.samples.context import PipelineContext
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -38,17 +43,16 @@ from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.service.worker import JobQueueComponent
 
 OPENCLAWRL_RECIPE = "recipes.openclawrl.recipe:OpenClawRLRecipe"
-SAO_RECIPE = "recipes.sao.recipe:SAORecipe"
-GENERATED_TASK_RECIPE = "reef.recipe.generated_tasks:GeneratedTaskRecipe"
+WEIGHT_TRAINING_RECIPE = "reef.control.recipe:WeightTrainingRecipe"
 
 
 def test_configured_handler_rejects_a_function() -> None:
-    from reef.api.assembly.serving import inference_handler_factory_for
+    from reef.deploy.server.serving import inference_handler_factory_for
 
     with pytest.raises(ValueError, match="must name a class that inherits InferenceHandler"):
         inference_handler_factory_for("reef.inference.http:provider_request_headers")
     with pytest.raises(ValueError, match=r"must be 'package\.module:ClassName'"):
-        inference_handler_factory_for("reef.inference.sglang.chat.SGLangInferenceHandler")
+        inference_handler_factory_for("reef.inference.engines.sglang.chat.SGLangInferenceHandler")
 
 
 class _Process:
@@ -91,13 +95,15 @@ def example_owned(relative_path: str):
 LOCAL_TRAINING_BACKEND = "tests.support.training_deployment:LocalDeployment"
 
 
+#: The fields of a recipe's settings (``RecipeSettings``), which ``load`` takes beside the deployment's.
+RECIPE_FIELDS = frozenset(field.name for field in dataclasses.fields(RecipeSettings))
+
+
 def service_settings(**overrides) -> ServiceSettings:
-    recipe_settings = dict(overrides.pop("recipe_settings", {}))
     values = {
         "host": "0.0.0.0",
         "port": 8900,
         "tokens": ("token",),
-        "recipe": OPENCLAWRL_RECIPE,
         "ray_address": "ray-head:6379",
         "ray_namespace": "reef",
         "inference_url": "http://ray-head:30000",
@@ -111,7 +117,6 @@ def service_settings(**overrides) -> ServiceSettings:
         "artifact_work_dir": "/state/work",
         "artifact_cache_dir": "/state/cache",
         "agent_record_dir": "/state/agent-record",
-        "recipe_settings": recipe_settings,
     }
     values.update(overrides)
     return ServiceSettings(**values)
@@ -132,18 +137,28 @@ def build(tmp_path: Path, **overrides) -> Dispatcher:
     )
 
 
-@pytest.mark.unit
-def test_service_config_exposes_shared_batch_controls() -> None:
-    args = deploy.service_config_from_mapping({"reef": {"recipe": OPENCLAWRL_RECIPE, "batch_size": 4}})
+def load(**overrides):
+    """The recipe that the ``RecipeSettings`` fields of ``overrides`` describe (``recipe_of``; ``recipe`` is
+    OpenClawRL by default), with the deployment of ``service_settings`` and the other ``overrides``, as a scenario
+    that mounts it loads it."""
+    recipe = {"recipe": OPENCLAWRL_RECIPE, **{key: value for key, value in overrides.items() if key in RECIPE_FIELDS}}
+    deployment = {key: value for key, value in overrides.items() if key not in RECIPE_FIELDS}
+    return recipe_of(RecipeSettings(**recipe), service_settings(**deployment), {})
 
-    assert args.recipe == OPENCLAWRL_RECIPE
-    assert not hasattr(args, "default_recipe")
-    # Recipe config fields are not service settings fields: they pass through raw so each
+
+@pytest.mark.unit
+def test_recipe_settings_expose_shared_batch_controls() -> None:
+    recipe = recipe_settings_from_mapping({"reef": {"recipe": OPENCLAWRL_RECIPE, "batch_size": 4}})
+
+    assert recipe.recipe == OPENCLAWRL_RECIPE
+    assert not hasattr(recipe, "default_recipe")
+    # Recipe config fields are not settings fields: they pass through raw so each
     # default lives with its recipe.
-    assert not hasattr(args, "batch_size")
-    assert not hasattr(args, "groups_per_step")
-    assert args.recipe_settings["batch_size"] == 4
-    assert "groups_per_step" not in args.recipe_settings
+    assert not hasattr(recipe, "batch_size")
+    assert not hasattr(recipe, "groups_per_step")
+    assert recipe.recipe_config["batch_size"] == 4
+    assert "groups_per_step" not in recipe.recipe_config
+    args = deploy.service_config_from_mapping({"reef": {}})
     assert args.inference_handler_factory is None
     assert args.inference_handler_config == {}
 
@@ -153,7 +168,6 @@ def test_service_config_preserves_inference_handler_config() -> None:
     args = deploy.service_config_from_mapping(
         {
             "reef": {
-                "recipe": OPENCLAWRL_RECIPE,
                 "inference_handler_factory": "example:Factory",
                 "inference_handler_config": {"tool_call_parser": "qwen25"},
             }
@@ -164,35 +178,32 @@ def test_service_config_preserves_inference_handler_config() -> None:
 
 
 @pytest.mark.unit
-def test_service_config_preserves_the_activation_section() -> None:
+def test_a_recipe_file_preserves_the_activation_section() -> None:
     activation = {"module": "evaluated", "config": {"min_mean_score": 0.8}}
 
-    args = deploy.service_config_from_mapping({"reef": {"recipe": SAO_RECIPE}, "activation": activation})
+    recipe = recipe_settings_from_mapping({"reef": {"recipe": WEIGHT_TRAINING_RECIPE}, "activation": activation})
 
-    assert args.activation_settings == activation
+    assert recipe.activation_settings == activation
     with pytest.raises(ValueError, match="activation must be an object"):
-        deploy.service_config_from_mapping({"reef": {"recipe": SAO_RECIPE}, "activation": "never"})
+        recipe_settings_from_mapping({"reef": {"recipe": WEIGHT_TRAINING_RECIPE}, "activation": "never"})
 
 
 @pytest.mark.unit
-def test_service_config_reads_the_pipeline_section() -> None:
-    section = {
-        "record2sample": {"module": "reef.samples.generated_tasks:GeneratedTaskSamples", "config": {"rounds": 1}}
-    }
+def test_a_recipe_file_reads_the_pipeline_section() -> None:
+    section = {"samples": {"module": "reef.samples.generated_tasks:GeneratedTaskSamples", "config": {"rounds": 1}}}
 
-    args = deploy.service_config_from_mapping({"reef": {"recipe": SAO_RECIPE}, "pipeline": section})
+    recipe = recipe_settings_from_mapping({"reef": {"recipe": WEIGHT_TRAINING_RECIPE}, "pipeline": section})
 
-    assert args.pipeline_settings == section
+    assert recipe.pipeline_settings == section
     with pytest.raises(ValueError, match="pipeline must be an object"):
-        deploy.service_config_from_mapping({"reef": {"recipe": SAO_RECIPE}, "pipeline": "generated"})
+        recipe_settings_from_mapping({"reef": {"recipe": WEIGHT_TRAINING_RECIPE}, "pipeline": "generated"})
 
 
 @pytest.mark.unit
-def test_service_config_selects_inference_recipe_and_interpolates_settings() -> None:
+def test_service_config_interpolates_settings() -> None:
     args = deploy.service_config_from_mapping(
         {
             "reef": {
-                "recipe": "recipe",
                 "port": 9000,
                 "inference_url": "http://127.0.0.1:${provider.port}",
             },
@@ -200,30 +211,27 @@ def test_service_config_selects_inference_recipe_and_interpolates_settings() -> 
         }
     )
 
-    assert args.recipe == "recipe"
-    assert not hasattr(args, "default_recipe")
+    assert not hasattr(args, "recipe")
     assert args.port == 9000
     assert args.inference_url == "http://127.0.0.1:30000"
 
 
 @pytest.mark.unit
-def test_service_config_requires_recipe() -> None:
-    with pytest.raises(ValueError, match=r"reef\.recipe"):
-        deploy.service_config_from_mapping({"reef": {}})
+def test_a_recipe_file_names_the_record_only_recipe_by_default() -> None:
+    assert mounted_recipe_settings({}).recipe == "recipe"
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("config_name", "recipe"),
+    "config_name",
     [
-        ("recipes/basic/local-sglang.yaml", "recipe"),
-        ("recipes/basic/external-provider.yaml", "recipe"),
-        ("recipes/openclawrl/examples/openclawrl/serve.yaml", OPENCLAWRL_RECIPE),
+        "recipes/basic/local-sglang.yaml",
+        "recipes/basic/external-provider.yaml",
+        "recipes/openclawrl/examples/openclawrl/serve.yaml",
     ],
 )
 def test_cookbook_configs_launch_internal_service_from_reef_settings(
     config_name: str,
-    recipe: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config_path = deploy.PROJECT_ROOT / config_name
@@ -244,7 +252,8 @@ def test_cookbook_configs_launch_internal_service_from_reef_settings(
     assert service["command"] == [sys.executable, "-m", "reef.deploy.service_process"]
     assert "REEF_TOKEN" not in service.get("env", {})
     assert args.tokens == ("test-token",)
-    assert args.recipe == recipe
+    # A deployment file holds no recipe: its scenarios mount theirs.
+    assert "recipe" not in config["reef"]
 
 
 @pytest.mark.unit
@@ -271,7 +280,7 @@ def test_training_configs_make_checkpoint_budget_mandatory(relative_path, monkey
 
 
 @pytest.mark.unit
-def test_build_dispatcher_builds_the_training_component_and_injects_selected_recipe(monkeypatch, tmp_path) -> None:
+def test_build_dispatcher_builds_the_training_component(monkeypatch, tmp_path) -> None:
     backend = {}
 
     def factory(config, *, context):
@@ -285,8 +294,7 @@ def test_build_dispatcher_builds_the_training_component_and_injects_selected_rec
         environ={},
     )
 
-    assert dispatcher.recipe.name == "openclawrl"
-    # The recipe's trainers add their jobs to the jobs queue; the training worker runs them on the component.
+    # A mounted recipe's trainers add their jobs to the jobs queue; the training worker runs them on the component.
     queued = dispatcher.live.training_component
     assert isinstance(queued, JobQueueComponent)
     (component,) = dispatcher.job_components
@@ -302,48 +310,48 @@ def test_build_dispatcher_builds_the_training_component_and_injects_selected_rec
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("recipe", ["recipe", "reef.recipe.base:Recipe"], ids=["preset", "dotted-reference"])
-def test_build_dispatcher_loads_recipe_for_inference_service_under_the_recipe_name(
-    stub_repository, tmp_path, recipe
-) -> None:
-    assert build(tmp_path, recipe=recipe).recipe.name == "recipe"
+@pytest.mark.parametrize(
+    "recipe", ["recipe", "reef.control.recipe.base:Recipe"], ids=["bare-name", "dotted-reference"]
+)
+def test_a_recipe_that_trains_nothing_loads_under_the_recipe_name(recipe) -> None:
+    assert load(recipe=recipe).name == "recipe"
 
 
 @pytest.mark.unit
 def test_build_dispatcher_passes_recipe_settings_to_a_dotted_reference(stub_repository, tmp_path) -> None:
-    dispatcher = build(
-        tmp_path,
-        recipe="reef.recipe.harness:HarnessEvolutionRecipe",
-        recipe_settings=evolution_config(adapter="pi", state_dir=str(tmp_path / "state")),
-    )
+    settings = {
+        "harness_settings": {"adapter": "pi", "state_dir": str(tmp_path / "state")},
+        # A harness deployment trains no weights.
+        "training_backend": None,
+    }
+    dispatcher = build(tmp_path, **settings)
 
-    recipe = dispatcher.recipe
-    assert isinstance(recipe, HarnessEvolutionRecipe) and recipe.evolution.adapter == "pi"
+    recipe = load(
+        recipe="reef.control.recipe.harness:HarnessEvolutionRecipe", recipe_config=evolution_config(), **settings
+    )
+    assert isinstance(recipe, HarnessEvolutionRecipe) and recipe.adapter == "pi"
     # The dispatcher's live objects hold the jobs queue's view; the training workers hold the component that the
     # service built.
     assert isinstance(dispatcher.live.harness_component, JobQueueComponent)
     (harness,) = dispatcher.job_components
-    assert isinstance(harness, HarnessTrainingComponent) and isinstance(harness.method, IdleMethod)
+    assert isinstance(harness, HarnessTrainingComponent)
+    assert isinstance(harness.job_objects(recipe.job_settings()).method, IdleMethod)
     assert recipe.configured_tasks() == ("t",)
 
 
 @pytest.mark.unit
-def test_build_dispatcher_applies_common_recipe_controls(stub_repository, tmp_path) -> None:
-    dispatcher = build(
-        tmp_path, recipe=OPENCLAWRL_RECIPE, pipeline_settings={"sample2job": {"config": {"buffer_size": 4}}}
-    )
-    assert TrainingPipeline.of(dispatcher.recipe.stages(), PipelineContext("s")).buffer_size == 4
+def test_a_recipe_applies_common_recipe_controls() -> None:
+    recipe = load(recipe=OPENCLAWRL_RECIPE, pipeline_settings={"jobs": {"config": {"buffer_size": 4}}})
+    assert TrainingPipeline.of(recipe.stages(), PipelineContext("s")).buffer_size == 4
 
 
 @pytest.mark.unit
-def test_a_sample2job_batch_size_is_an_unknown_stage_key(stub_repository, tmp_path) -> None:
+def test_a_jobs_batch_size_is_an_unknown_stage_key() -> None:
     # The training backend owns the batch size; the stage config has no batch_size key and no fallback.
-    dispatcher = build(
-        tmp_path, recipe=OPENCLAWRL_RECIPE, pipeline_settings={"sample2job": {"config": {"batch_size": 4}}}
-    )
+    recipe = load(recipe=OPENCLAWRL_RECIPE, pipeline_settings={"jobs": {"config": {"batch_size": 4}}})
     # Stage configs are checked when a scenario builds its pipeline.
     with pytest.raises(PluginConfigError, match="unknown config fields: batch_size"):
-        TrainingPipeline.of(dispatcher.recipe.stages(), PipelineContext("s"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
 
 
 @pytest.mark.unit
@@ -356,43 +364,31 @@ def test_a_sample2job_batch_size_is_an_unknown_stage_key(stub_repository, tmp_pa
             ComponentRule,
         ),
         # A recipe that trains no weights reads the section too.
-        ("reef.recipe.base:Recipe", {"module": "never"}, NeverActivate),
+        ("reef.control.recipe.base:Recipe", {"module": "never"}, NeverActivate),
     ],
 )
-def test_build_dispatcher_hands_the_activation_section_to_the_recipe(
-    stub_repository, tmp_path, recipe, activation, rule_type
-) -> None:
-    assert isinstance(
-        build(tmp_path, recipe=recipe, activation_settings=activation).recipe.activation_rule(), rule_type
-    )
+def test_the_activation_section_reaches_the_recipe(recipe, activation, rule_type) -> None:
+    assert isinstance(load(recipe=recipe, activation_settings=activation).activation_rule(), rule_type)
 
 
 @pytest.mark.unit
-def test_build_dispatcher_refuses_an_activation_section_for_a_preset(stub_repository, tmp_path) -> None:
-    with pytest.raises(ValueError, match="pipeline and activation sections in the preset file"):
-        build(tmp_path, recipe="recipe", activation_settings={"module": "never"})
-
-
-@pytest.mark.unit
-def test_build_dispatcher_hands_the_pipeline_section_to_the_recipe(stub_repository, tmp_path) -> None:
-    generator = {"module": "tests.recipe.test_generated_tasks:ScriptedGenerator", "config": {"count": 1}}
+def test_the_pipeline_section_reaches_the_recipe() -> None:
+    generator = {"module": "tests.control.recipe.test_generated_tasks:ScriptedGenerator", "config": {"count": 1}}
     pipeline = {
-        "record2sample": {
+        "samples": {
             "module": "reef.samples.generated_tasks:GeneratedTaskSamples",
             "config": {"generator": generator},
         },
+        "jobs": {"module": "reef.train.jobs.generated_tasks:GeneratedTaskJobData"},
     }
 
     # The recipe trains task jobs, so its jobs carry the training component's rollout settings.
-    recipe_settings = {"job_parameters": {"rollout": {"rollouts_per_task": 2}}}
-    dispatcher = build(
-        tmp_path, recipe=GENERATED_TASK_RECIPE, pipeline_settings=pipeline, recipe_settings=recipe_settings
-    )
+    recipe_config = {"job_parameters": {"rollout": {"rollouts_per_task": 2}}}
+    recipe = load(recipe=WEIGHT_TRAINING_RECIPE, pipeline_settings=pipeline, recipe_config=recipe_config)
 
-    stages = dispatcher.recipe.pipeline_stages
-    # A stage the section leaves out is the recipe's own, with no config.
-    assert stages is not None and stages.sample2job.plugin_class.__name__ == "GeneratedTaskJobData"
-    assert stages.sample2job.config == {}
+    stages = recipe.pipeline_stages
+    assert stages is not None and stages.jobs.plugin_class.__name__ == "GeneratedTaskJobData"
+    assert stages.jobs.config == {}
     assert stages.samples is not None and stages.samples.plugin_class.__name__ == "GeneratedTaskSamples"
     assert stages.samples.config == {"generator": generator}
 
@@ -403,37 +399,33 @@ def test_build_dispatcher_hands_the_pipeline_section_to_the_recipe(stub_reposito
     [
         (OPENCLAWRL_RECIPE, RecipeConfigError, "must name a class that inherits Samples"),
         # A recipe that trains no weights reads the section too, and refuses the same mistake.
-        ("reef.recipe.base:Recipe", RecipeConfigError, "must name a class that inherits Samples"),
-        # A preset sets its pipeline section in its own file.
-        ("recipe", ValueError, "pipeline and activation sections in the preset file"),
+        ("reef.control.recipe.base:Recipe", RecipeConfigError, "must name a class that inherits Samples"),
     ],
 )
-def test_build_dispatcher_rejects_a_pipeline_section_it_cannot_use(
-    stub_repository, tmp_path, recipe, error, message
-) -> None:
-    pipeline = {"record2sample": {"module": "tests.recipe.test_generated_tasks:ScriptedGenerator"}}
+def test_a_recipe_rejects_a_pipeline_section_it_cannot_use(recipe, error, message) -> None:
+    pipeline = {"samples": {"module": "tests.control.recipe.test_generated_tasks:ScriptedGenerator"}}
     with pytest.raises(error, match=message):
-        build(tmp_path, recipe=recipe, pipeline_settings=pipeline)
+        load(recipe=recipe, pipeline_settings=pipeline)
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("key", ["groups_per_step", "batch_size"])
-def test_build_dispatcher_rejects_recipe_settings_nothing_consumes(stub_repository, tmp_path, key) -> None:
-    """A recipe-shaped reef.* key no config field consumes must fail the boot loudly: the alternative is a
-    deployment silently running on recipe defaults. A stage setting such as batch_size belongs under its pipeline
+def test_a_recipe_rejects_recipe_settings_nothing_consumes(key) -> None:
+    """A recipe-shaped reef.* key no config field consumes must fail the recipe's load loudly: the alternative is a
+    scenario silently running on recipe defaults. A stage setting such as batch_size belongs under its pipeline
     key, not under reef.*."""
     with pytest.raises(RecipeConfigError, match=rf"OpenClawRLRecipe does not consume reef\.{key}") as excinfo:
-        build(tmp_path, recipe=OPENCLAWRL_RECIPE, recipe_settings={key: 4})
+        load(recipe=OPENCLAWRL_RECIPE, recipe_config={key: 4})
     # The error lists what the recipe would consume.
     assert "reef.training_mode" in str(excinfo.value)
 
 
 @pytest.mark.unit
 def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured_inference_handler() -> None:
-    from reef.api.assembly.serving import serving_runtime_config
     from reef.config.training import training_deployment_for
     from reef.core.weight_layout import ArtifactFormat
-    from reef.inference.sglang.chat import SGLangInferenceHandler
+    from reef.deploy.server.serving import serving_runtime_config
+    from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 
     settings = service_settings(
         training_backend="slime",
@@ -441,12 +433,12 @@ def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured
         inference_num_gpus=1,
         tensor_parallel_size=1,
         inference_remote={"url": "http://inference:8000"},
-        inference_handler_factory="reef.inference.sglang.chat:SGLangInferenceHandler",
+        inference_handler_factory="reef.inference.engines.sglang.chat:SGLangInferenceHandler",
         inference_handler_config={"tool_call_parser": "qwen25"},
     )
     backend = training_deployment_for("slime")
 
-    config = backend.component_config(dataclasses.asdict(settings), default_parameters={}, objectives={})
+    config = backend.component_config(dataclasses.asdict(settings))
     assert (config["ray_address"], config["namespace"]) == ("ray-head:6379", "reef")
     assert config["settings"]["model_path"] == "/models/demo"
     serving = serving_runtime_config(settings, backend, ArtifactFormat("full"))
@@ -455,42 +447,45 @@ def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured
 
 
 @pytest.mark.unit
-def test_build_dispatcher_treats_sao_as_training_recipe(stub_repository, tmp_path) -> None:
-    # A training recipe must route through the training-backend branch, not
-    # the inference loader; SAORecipe requires an injected TrainingComponent and
-    # would otherwise raise RecipeConfigError at load time.
-    dispatcher = build(tmp_path, recipe=SAO_RECIPE)
-
-    assert dispatcher.recipe.name == "sao"
-    # The training backend built the component (the inference branch builds none).
-    (component,) = dispatcher.job_components
+def test_a_weight_recipe_loads_as_a_training_recipe_and_the_deployment_builds_its_component(
+    stub_repository, tmp_path
+) -> None:
+    # A training recipe loads through the weight-recipe branch.
+    assert isinstance(load(recipe=WEIGHT_TRAINING_RECIPE), WeightTrainingRecipe)
+    # The deployment's training backend built the component.
+    (component,) = build(tmp_path).job_components
     assert component.received_model_path == "/models/demo"
 
 
 @pytest.mark.unit
-def test_build_dispatcher_gives_a_stage_key_to_the_record_to_sample_stage_only(stub_repository, tmp_path) -> None:
-    pipeline = {"record2sample": {"config": {"prm_m": 2}}}
-    dispatcher = build(tmp_path, recipe=OPENCLAWRL_RECIPE, pipeline_settings=pipeline)
+def test_a_stage_key_reaches_the_record_to_sample_stage_only(stub_repository, tmp_path) -> None:
+    pipeline = {"samples": {"config": {"prm_m": 2}}}
+    recipe = load(recipe=OPENCLAWRL_RECIPE, pipeline_settings=pipeline)
 
     # The key belongs to the samples class; the training component never receives it.
-    assert "prm_m" not in dispatcher.job_components[0].config
-    assert dispatcher.recipe.stages().samples.config == {"prm_m": 2}
-    TrainingPipeline.of(dispatcher.recipe.stages(), PipelineContext("s")).close()
+    assert "prm_m" not in build(tmp_path).job_components[0].config
+    assert recipe.stages().samples.config == {"prm_m": 2}
+    TrainingPipeline.of(recipe.stages(), PipelineContext("s")).close()
 
 
 @pytest.mark.unit
-def test_build_dispatcher_requires_the_model_path(stub_repository, tmp_path) -> None:
-    with pytest.raises(ValueError, match=r"reef\.model_path is required"):
-        build(tmp_path, model_path="")
+def test_a_weight_recipe_of_a_deployment_that_names_no_model_loads_without_one(stub_repository, tmp_path) -> None:
+    # Each scenario names its model (RFC #1972): the deployment's recipes load with no model of their own.
+    assert load(recipe=WEIGHT_TRAINING_RECIPE, model_path="") is not None
+    assert training_recipe_config(WeightTrainingRecipe, {}, model_path=None) == {"data": {}}
 
 
 class HeldJobComponent(StubTrainingComponent):
-    """A component whose submitted jobs run until :meth:`finish_jobs` ends them."""
+    """A component whose submitted jobs run until :meth:`finish_jobs` ends them.
+
+    A job enters ``submitted`` after its status: the test waits on ``submitted`` from another thread and then calls
+    :meth:`finish_jobs`, which reads the status and would otherwise find it missing or see a late ``running`` undo it.
+    """
 
     def submit(self, job: TrainingJob) -> None:
         if job.job_id not in self.statuses:
-            self.submitted.append(job)
             self.statuses[job.job_id] = JobStatus(job.job_id, "running")
+            self.submitted.append(job)
 
     def finish_jobs(self) -> None:
         for job in self.submitted:
@@ -524,12 +519,12 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
     component = HeldJobComponent(tmp_path / "checkpoints")
     runtime = AdapterInference(per_scenario_adapters=per_scenario_adapters)
     dispatcher = Dispatcher(
-        TestPolicyRecipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component, runtime),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
 
     async def math_status(client: TestClient) -> dict:
@@ -595,20 +590,18 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
 
 
 def test_service_tokens_merge_token_and_tokens_and_drop_empties() -> None:
-    config = {"reef": {"recipe": "openclawrl", "token": "alice", "tokens": ["bob", "", "alice", "  carol  "]}}
+    config = {"reef": {"token": "alice", "tokens": ["bob", "", "alice", "  carol  "]}}
     assert deploy.service_config_from_mapping(config).tokens == ("alice", "bob", "carol")
     with pytest.raises(ValueError, match=r"reef\.tokens must be a list"):
-        deploy.service_config_from_mapping({"reef": {"recipe": "openclawrl", "tokens": "alice,bob"}})
+        deploy.service_config_from_mapping({"reef": {"tokens": "alice,bob"}})
 
 
 def test_reef_token_is_service_owned_and_never_reaches_the_recipe() -> None:
     """``reef.token`` feeds ``ServiceSettings.tokens`` under another name; the
     recipe-owned remainder of the section must still exclude it, or every
     training recipe would reject the cookbook configs as unconsumed settings."""
-    from reef.api.assembly.server import _recipe_owned_settings
-
     config = {"reef": {"recipe": "openclawrl", "token": "secret", "tokens": ["next"], "batch_size": 2}}
-    owned = _recipe_owned_settings(deploy.service_config_from_mapping(config))
+    owned = recipe_settings_from_mapping(config).recipe_config
     assert set(owned) == {"batch_size"}
 
 
@@ -940,6 +933,7 @@ def test_second_stack_signal_skips_shutdown_grace(tmp_path: Path, monkeypatch) -
 def test_opd_example_trains_an_adapter_against_the_teacher_engine(monkeypatch, config_path) -> None:
     from tests.support.config_helpers import load_deployment
 
+    from reef.deploy.scenario_cli import recipe_object
     from reef.execution.executor.arguments import native_arguments
 
     monkeypatch.setenv("OPD_MODEL_PATH", "/models/qwen3-8b-sft")
@@ -948,12 +942,18 @@ def test_opd_example_trains_an_adapter_against_the_teacher_engine(monkeypatch, c
     monkeypatch.delenv("REEF_TOKEN", raising=False)
     config = load_deployment(deploy.PROJECT_ROOT / config_path)
     args = deploy.service_config_from_mapping(config)
-    assert args.recipe == "recipes.opd.recipe:OPDRecipe"
     assert args.teacher_model_path == "/models/qwen3-32b"
     assert args.teacher_num_gpus == 2
     flags = native_arguments(config["reef"]["training_backend_options"])
-    objective = config["reef"]["algorithm_options"]
+    # The campaign's scenario mounts the recipe file beside the deployment file.
+    recipe = recipe_object((deploy.PROJECT_ROOT / config_path).with_name("recipe.yaml"))
+    mounted = mounted_recipe_settings(recipe)
+    assert mounted.recipe == "reef.control.recipe:WeightTrainingRecipe"
+    parameters = recipe["config"]["job-parameters"]
+    assert parameters["objective"] == "opd"
+    objective = parameters["algorithm_options"]
     assert (objective["teacher"], objective["top-k"]) == ("separate", "1")
     assert "teacher-checkpoint" not in objective
-    assert "--rollout-temperature=1.0" in flags
+    # Each job carries the training hyperparameters; the deployment sets the adapter.
+    assert native_arguments(recipe["config"]["job-parameters"]["options"]).count("--rollout-temperature=1.0") == 1
     assert "--megatron-lora-rank=128" in flags

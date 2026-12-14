@@ -5,12 +5,16 @@ A harness client pulls the scenario's harness tree, runs it, and sends back the 
 pages show a step of harness evolution or a training request in a browser. Every route needs ``x-reef-scenario``;
 the pages also take ``?scenario=``. A read never creates a scenario.
 
-``GET /reef/harness``
----------------------
+Read a harness tree
+-------------------
+
+.. container:: endpoint
+
+   ``GET /reef/harness``
+
+   **Served by:** `harness <services.rst#harness>`__, `control <services.rst#control>`__
 
 Returns a harness tree: the active one by default.
-
-**Served by:** `harness <services.rst#harness>`__, `control <services.rst#control>`__
 
 **Request:** query parameters:
 
@@ -54,32 +58,42 @@ Returns a harness tree: the active one by default.
 
 **Errors:**
 
-- 400: another form, ``form=client`` without its queries or for an adapter without a layer, or an artifact that
-  cannot be restored.
-- 404: an unknown artifact, no harness component, a seed that stays empty until the first publication, or for
-  ``form=client`` a harness that calls no served model.
+.. container:: errors
+
+   400
+       Another form, ``form=client`` without its queries or for an adapter without a layer, or an artifact that cannot
+       be restored.
+   404
+       An unknown artifact, no harness component, a seed that stays empty until the first publication, or for
+       ``form=client`` a harness that calls no served model.
 
 **Example:**
 
-.. code:: bash
+.. container:: example
 
-   curl -sS "http://127.0.0.1:8900/reef/harness?form=source" \
-     -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: code-repair"
+   .. code:: bash
 
-.. code:: json
+      curl -sS "http://127.0.0.1:8900/reef/harness?form=source" \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: code-repair"
 
-   {"artifact_id": "artifact-12", "parent_artifact_id": "artifact-11",
-    "files": {"plugin/rules.md": "Run the tests first.\n"}, "evaluation": null, "requires": []}
+   .. code:: json
 
-``POST /reef/harness/import``
------------------------------
+      {"artifact_id": "artifact-12", "parent_artifact_id": "artifact-11",
+       "files": {"plugin/rules.md": "Run the tests first.\n"}, "evaluation": null, "requires": []}
+
+Import installed harness files
+------------------------------
+
+.. container:: endpoint
+
+   ``POST /reef/harness/import``
+
+   **Served by:** `harness <services.rst#harness>`__, which queues it for control and waits 30 seconds; `control
+   <services.rst#control>`__.
 
 Merges the client's installed files into the active tree, and makes the result active and the trainer's start,
 without evaluation or the activation rule. Later changes go through `training requests
 <http-api-training.rst#post-reef-train>`__.
-
-**Served by:** `harness <services.rst#harness>`__, which queues it for control and waits 30 seconds;
-`control <services.rst#control>`__.
 
 **Request:** JSON body:
 
@@ -99,17 +113,27 @@ on both sides follow the part's line or file merge rule.
 
 **Errors:**
 
-- 400: an invalid body, or a merged tree that is not valid.
-- 404: an unknown component or base artifact.
-- 409: a path that cannot merge, or another commit at the same time.
-- 503: control did not commit within 30 seconds.
+.. container:: errors
 
-``GET /reef/harness/artifacts``
--------------------------------
+   400
+       An invalid body, or a merged tree that is not valid.
+   404
+       An unknown component or base artifact.
+   409
+       A path that cannot merge, or another commit at the same time.
+   503
+       Control did not commit within 30 seconds.
+
+List harness artifacts
+----------------------
+
+.. container:: endpoint
+
+   ``GET /reef/harness/artifacts``
+
+   **Served by:** `harness <services.rst#harness>`__, `control <services.rst#control>`__
 
 Lists the harness artifacts, oldest first. Update the scenario with ``{"served": {"<id>": 100}}`` to activate one.
-
-**Served by:** `harness <services.rst#harness>`__, `control <services.rst#control>`__
 
 **Request:** no body.
 
@@ -117,25 +141,33 @@ Lists the harness artifacts, oldest first. Update the scenario with ``{"served":
 ``operation``, ``active``, ``activated``, ``metrics``, ``checkpoint`` (false for a step that published nothing) and
 ``page_path`` of its version page.
 
-``GET /reef/harness/adapters``
-------------------------------
+List harness adapters
+---------------------
+
+.. container:: endpoint
+
+   ``GET /reef/harness/adapters``
+
+   **Served by:** `harness <services.rst#harness>`__, `control <services.rst#control>`__
 
 Lists the harness adapters that load. It needs no scenario.
-
-**Served by:** `harness <services.rst#harness>`__, `control <services.rst#control>`__
 
 **Request:** no body.
 
 **Response:** 200 with ``{adapters}``; an adapter is ``{name, binary, trajectory_format, model_bindings, install}``,
 ``install`` ``{kind, package, version}`` or null.
 
-``GET /reef/harness/artifacts/{step}/page``
--------------------------------------------
+Open a step page
+----------------
+
+.. container:: endpoint
+
+   ``GET /reef/harness/artifacts/{step}/page``
+
+   **Served by:** `control <services.rst#control>`__
 
 Returns a self-contained HTML page of one catalog step, from 0: request, patch, metrics and result. Rejected steps
 have pages; the step after the last shows the running step.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** open the ``page_path`` that Reef returns: ``?scenario=<name>&key=<page key>``, or the headers, which win.
 A key opens the two pages of its scenario and does not reveal the token; without authentication, the link needs only
@@ -145,15 +177,23 @@ the scenario.
 
 **Errors:**
 
-- 401: a key with an ``x-reef-scenario`` header of another scenario.
-- 404: a step out of range.
+.. container:: errors
 
-``GET /reef/harness/artifacts/{step}/records``
-----------------------------------------------
+   401
+       A key with an ``x-reef-scenario`` header of another scenario.
+   404
+       A step out of range.
+
+Read a step's kept files
+------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/harness/artifacts/{step}/records``
+
+   **Served by:** `control <services.rst#control>`__
 
 Lists or reads the JSON and JSON Lines files that a step kept, without a change to retention.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** header ``x-reef-scenario``; query ``path`` reads one file.
 
@@ -163,16 +203,24 @@ for a step without records. Symbolic links are not listed.
 
 **Errors:**
 
-- 400: an absolute ``path``, ``..`` or a symbolic link in it, more than 1000 entries, or a file over 4 MiB.
-- 404: an unknown step, or a missing file or one that is not JSON or JSON Lines.
+.. container:: errors
 
-``GET /reef/harness/requests/{record_id}/page``
------------------------------------------------
+   400
+       An absolute ``path``, ``..`` or a symbolic link in it, more than 1000 entries, or a file over 4 MiB.
+   404
+       An unknown step, or a missing file or one that is not JSON or JSON Lines.
+
+Open a training request page
+----------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/harness/requests/{record_id}/page``
+
+   **Served by:** `control <services.rst#control>`__
 
 Returns an HTML page of a training request: state, recent activity and result. ``record_id`` is the
 ``agent_record_id`` of ``POST /reef/train``.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** as for the version page.
 
@@ -180,14 +228,21 @@ Returns an HTML page of a training request: state, recent activity and result. `
 
 **Errors:**
 
-- 404: an ID that is not a training request.
+.. container:: errors
 
-``GET /reef/harness/requests/{record_id}/progress``
----------------------------------------------------
+   404
+       An ID that is not a training request.
+
+Read training request progress
+------------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/harness/requests/{record_id}/progress``
+
+   **Served by:** `control <services.rst#control>`__
 
 Returns the state of a training request as JSON.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** header ``x-reef-scenario`` and the token; ``?key=`` returns 401.
 
@@ -198,4 +253,7 @@ an operation name or ``unknown``.
 
 **Errors:**
 
-- 404: as for the request page.
+.. container:: errors
+
+   404
+       As for the request page.

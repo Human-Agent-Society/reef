@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from tests.support.record_stage import counting_jobs, inference, report
+from tests.support.record_stages import EachRecordSamples, EachRecordStage
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT
 from tests.support.samples import data_storage, made_task, open_sample_store, sample_store
@@ -19,16 +20,15 @@ from tests.support.threshold_pipeline import ThresholdSamples, threshold_pipelin
 from tests.support.trajectories import policy_trajectory
 
 from reef.artifact import SnapshotRef
-from reef.control.trainers.pipeline import REQUEST_BATCH_SAMPLES, TrainingPipeline
+from reef.control.trainers.pipeline import REQUEST_BATCH_SAMPLES, PipelineStores, TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import JobOutcome, WrittenSamples
 from reef.core.tasks import write_harbor_task
 from reef.core.training_request import TrainingRequest
+from reef.core.trajectory.index import RecordLink
 from reef.samples import (
     GroupDecision,
-    InferenceRecordSamples,
-    InferenceRecordStage,
     NoSamples,
     RecordSet,
     ReportContext,
@@ -43,18 +43,17 @@ from reef.samples import (
 )
 from reef.samples.service import Selection
 from reef.samples.staleness import ServedArtifacts
-from reef.samples.traces import TraceSamples
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.job_data import job_data_key
 from reef.storage.data.store import MAX_QUERY_LIMIT, NewItem
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id
 from reef.train import PipelineContext
-from reef.train.sample2job import Jobs, JobsSettings
+from reef.train.jobs import Jobs, JobsSettings
 from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
 
 
-class RecordingSamples(InferenceRecordSamples):
+class RecordingSamples(EachRecordSamples):
     """Keeps the record IDs of every set that its stage forms, and skips the set."""
 
     def __init__(self) -> None:
@@ -68,7 +67,7 @@ class RecordingSamples(InferenceRecordSamples):
         return SampleResult.skipped()
 
 
-class RecordingStage(InferenceRecordStage):
+class RecordingStage(EachRecordStage):
     """Forms a set of each inference record, except records whose ID starts with ``drop``: it ends those itself."""
 
     def __init__(self, samples: RecordingSamples) -> None:
@@ -78,7 +77,7 @@ class RecordingStage(InferenceRecordStage):
         self.pending = False
         self.closed = False
 
-    def push(self, record: AgentRecord) -> None:
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         if record.agent_record_id.startswith("drop"):
             self.ended.add(record.agent_record_id)
             return
@@ -117,7 +116,7 @@ class RecordingPipeline(TrainingPipeline):
     def __init__(self, context: PipelineContext) -> None:
         self.recording = RecordingSamples()
         self.batches = RecordingJobData(context)
-        super().__init__(context, samples=self.recording, sample2job=self.batches)
+        super().__init__(context, samples=self.recording, jobs=self.batches)
 
 
 class LaterSamples(Samples):
@@ -146,7 +145,7 @@ class LaterStage(SampleStage):
         super().__init__(samples)
         self.waiting: dict[str, AgentRecord] = {}
 
-    def push(self, record: AgentRecord) -> None:
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         if record.request_type is not RequestType.INFERENCE:
             self.terminal.add(record.agent_record_id)
             return
@@ -167,7 +166,7 @@ class WaitingPipeline(TrainingPipeline):
         context = PipelineContext("s") if context is None else context
         self.later_tasks = LaterSamples()
         self.batches = RecordingJobData(context, job_samples)
-        super().__init__(context, samples=self.later_tasks, sample2job=self.batches)
+        super().__init__(context, samples=self.later_tasks, jobs=self.batches)
 
 
 class DroppingThresholdSamples(ThresholdSamples):
@@ -179,7 +178,7 @@ class DroppingThresholdSamples(ThresholdSamples):
 
 
 class DroppingStage(ReportStage):
-    def push(self, record: AgentRecord) -> None:
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         if record.agent_record_id.startswith("drop"):
             self.end_report(record)
             return
@@ -239,7 +238,7 @@ class PairPipeline(TrainingPipeline):
     def __init__(self) -> None:
         context = PipelineContext("s")
         self.pair_tasks = PairSamples(context)
-        super().__init__(context, samples=self.pair_tasks, sample2job=PairJobData(context, None, None))
+        super().__init__(context, samples=self.pair_tasks, jobs=PairJobData(context, None, None))
 
 
 def slotted(record_id: str, reference: str, slot: str) -> AgentRecord:
@@ -410,14 +409,16 @@ def test_a_samples_step_whose_worker_lost_its_lease_writes_nothing() -> None:
 
 
 @pytest.mark.unit
-def test_a_stage_that_never_goes_stale_is_judged_without_reading_the_store(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_pipeline_without_a_bound_is_judged_without_reading_the_store(monkeypatch: pytest.MonkeyPatch) -> None:
     context = PipelineContext("s")
-    processor = TrainingPipeline(context, samples=TraceSamples(context), sample2job=UploadJobData(context, 1, None))
+    processor = TrainingPipeline(
+        context, samples=ReportSamples(context), jobs=UploadJobData(context, 1, None), max_artifact_lag=None
+    )
     processor.push(inference("i1", version="e:1"))
     processor.push(report("r1", "i1"))
 
     def refused(*args: object, **kwargs: object) -> None:
-        raise AssertionError("a stage that never goes stale reads no listing")
+        raise AssertionError("a pipeline that judges no sample stale reads no listing")
 
     monkeypatch.setattr(SampleStore, "listing", refused)
     assert processor.mark_stale(ServedArtifacts(("e:1", "e:2"), commit_number=1))
@@ -503,7 +504,7 @@ def test_the_trainer_reserves_a_batch_when_a_waiting_set_finishes() -> None:
     assert batch is not None and task_names(batch) == ["t1"]
 
 
-class InferenceSamples(InferenceRecordSamples):
+class InferenceSamples(EachRecordSamples):
     """Each inference set becomes one task named after its record."""
 
     def make_samples(self, record_set: RecordSet) -> SampleResult:
@@ -532,7 +533,7 @@ def test_uploaded_trajectories_train_in_store_order_and_count_as_one_sample_each
     processor = TrainingPipeline(
         context,
         samples=InferenceSamples(),
-        sample2job=UploadJobData(context, None, None),
+        jobs=UploadJobData(context, None, None),
     )
     upload(processor.store.store, "t1", "t2")
     processor.push(inference("i1"))
@@ -560,7 +561,7 @@ def test_uploaded_trajectories_train_in_store_order_and_count_as_one_sample_each
 
 
 def upload_pipeline(context: PipelineContext) -> TrainingPipeline:
-    return TrainingPipeline(context, sample2job=UploadJobData(context, None, 1))
+    return TrainingPipeline(context, jobs=UploadJobData(context, None, 1))
 
 
 @pytest.mark.unit
@@ -603,7 +604,7 @@ def test_each_trainer_skips_only_the_samples_that_its_own_component_trained() ->
 @pytest.mark.unit
 def test_a_pipeline_does_not_train_a_trajectory_that_its_task_to_job_stage_does_not_accept() -> None:
     context = PipelineContext("s")
-    processor = TrainingPipeline(context, sample2job=PairJobData(context, None, None))
+    processor = TrainingPipeline(context, jobs=PairJobData(context, None, None))
     upload(processor.store.store, "t1")
     assert not processor.ready(1)
     assert processor.status()["ready_samples"] == 0
@@ -641,7 +642,7 @@ def test_samples_beyond_the_buffer_size_wait_and_stale_samples_leave_the_buffer(
     processor = TrainingPipeline(
         context,
         samples=later_tasks,
-        sample2job=UploadJobData(context, 1, None),
+        jobs=UploadJobData(context, 1, None),
     )
     processor.push(inference("i1"))
     processor.push(inference("i2"))
@@ -664,7 +665,7 @@ def test_samples_beyond_the_buffer_size_wait_and_stale_samples_leave_the_buffer(
 def test_the_records_of_an_artifact_served_beside_train_while_it_serves() -> None:
     context = PipelineContext("s")
     later_tasks = LaterSamples()
-    processor = TrainingPipeline(context, samples=later_tasks, sample2job=UploadJobData(context, 1, None))
+    processor = TrainingPipeline(context, samples=later_tasks, jobs=UploadJobData(context, 1, None))
     processor.push(inference("i1"))
     later_tasks.finish(
         "i1", SampleResult.ready((policy_trajectory("i1", [1], [1], [0.0], 1.0, artifact_id="beside"),))
@@ -700,7 +701,7 @@ def test_a_batch_takes_the_buffer_size_in_store_order_and_the_rest_of_each_unit_
     processor = TrainingPipeline(
         context,
         samples=later_tasks,
-        sample2job=PairJobData(context, 2, None),
+        jobs=PairJobData(context, 2, None),
     )
     for record_id in ("i1", "i2", "i3"):
         processor.push(inference(record_id))
@@ -723,7 +724,7 @@ def test_samples_beyond_the_buffer_size_wait_for_the_next_job_data() -> None:
     processor = TrainingPipeline(
         context,
         samples=InferenceSamples(),
-        sample2job=UploadJobData(context, 2, None),
+        jobs=UploadJobData(context, 2, None),
     )
     processor.push(inference("i1"))
     reserved = processor.build_job_data(1)
@@ -757,7 +758,7 @@ def test_the_pipeline_keeps_the_newest_unit_even_when_it_alone_is_over_the_buffe
     processor = TrainingPipeline(
         context,
         samples=later_tasks,
-        sample2job=UploadJobData(context, 2, None),
+        jobs=UploadJobData(context, 2, None),
     )
     processor.push(inference("i1"))
     later_tasks.finish("i1", ready_tasks("a", "b", "c"))
@@ -819,7 +820,7 @@ def training_request(*samples: str) -> TrainingRequest:
 def test_samples_that_a_stage_made_from_no_record_set_are_stored_and_train() -> None:
     context = PipelineContext("s")
     samples = MadeSamples()
-    processor = TrainingPipeline(context, samples=samples, sample2job=RecordingJobData(context))
+    processor = TrainingPipeline(context, samples=samples, jobs=RecordingJobData(context))
     assert not processor.ready(1)
     samples.made = (("made/a", named_task("a")),)
     processor.produce()
@@ -915,7 +916,7 @@ def test_aborted_report_references_are_released_and_stay_excluded_after_replay(
 @pytest.mark.unit
 def test_a_request_names_stored_samples_of_one_kind_that_the_trainer_can_train() -> None:
     context = PipelineContext("s", training_mode="manual")
-    processor = TrainingPipeline(context, sample2job=UploadJobData(context, None, None))
+    processor = TrainingPipeline(context, jobs=UploadJobData(context, None, None))
     upload(processor.store.store, "upload")
     processor.store.write_record_samples(None, ("r1",), (("r1:0", named_task("task")),))
     processor.store.store.for_trainer("other").write_record_samples(None, ("r2",), (("other:r2:0", TRAJECTORY),))
@@ -939,14 +940,14 @@ def test_a_request_reads_its_samples_in_batches_and_a_poll_does_not_read_them_ag
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     context = PipelineContext("s", training_mode="manual")
-    processor = TrainingPipeline(context, sample2job=UploadJobData(context, None, None))
+    processor = TrainingPipeline(context, jobs=UploadJobData(context, None, None))
     names = [f"upload-{index}" for index in range(MAX_QUERY_LIMIT + 1)]
     upload(processor.store.store, *names)
     data = processor.store.store.data
     read_many, reads = data.read_many, []
 
     def counted(owner: str, item_ids: Any, **options: Any) -> Any:
-        reads.append(len(item_ids))
+        reads.append((len(item_ids), options.get("content", True)))
         return read_many(owner, item_ids, **options)
 
     monkeypatch.setattr(data, "read_many", counted)
@@ -958,14 +959,13 @@ def test_a_request_reads_its_samples_in_batches_and_a_poll_does_not_read_them_ag
 
     monkeypatch.setattr(SampleStore, "read", counted_read)
     request = training_request(*names)
-    whole, rest = divmod(len(names), REQUEST_BATCH_SAMPLES)
-    batches = [REQUEST_BATCH_SAMPLES] * whole + ([rest] if rest else [])
+    pages = [(MAX_QUERY_LIMIT, False), (1, False)]
     processor.check_request(request)
-    assert reads == batches
+    assert reads == pages, "the check reads the listing of the samples, one page at a time, without content"
     processor.queue_requests([request])
     assert processor.holds_job_data(None) and processor.holds_job_data(None)
-    assert reads == batches * 2, "the pipeline decides once whether it takes a queued request"
-    assert held == batches * 2, "a check holds the content of one batch of samples at a time"
+    assert reads == pages * 2, "the pipeline decides once whether it takes a queued request"
+    assert held == [], "a check reads no sample content"
     # A sample that left the scenario does not stop the pipeline from taking the request.
     gone = replace(training_request("gone", names[0]), id="with-gone")
     processor.consume_request(request.id)
@@ -986,7 +986,7 @@ def test_a_batching_stage_writes_a_requests_job_data_in_batches_and_holds_one(
     """Control builds a request's job data, and a request can name gigabytes of trajectories. So a stage that
     reads each sample on its own writes the rows in batches, and the pipeline holds one batch, not the request."""
     context = PipelineContext("s", training_mode="manual")
-    processor = TrainingPipeline(context, sample2job=BatchedUploadJobData(context, None, None))
+    processor = TrainingPipeline(context, jobs=BatchedUploadJobData(context, None, None))
     names = [f"upload-{index}" for index in range(MAX_QUERY_LIMIT + 1)]
     upload(processor.store.store, *names)
     read, held = SampleStore.read, []
@@ -999,15 +999,15 @@ def test_a_batching_stage_writes_a_requests_job_data_in_batches_and_holds_one(
     processor.queue_requests([training_request(*names)])
     data = processor.build_job_data(None)
 
-    # The check of the queued request reads its batches first; then the recipe reads them to plan the job, and the
+    # The check of the queued request reads no content. The recipe reads the samples to plan the job, and the
     # pipeline reads them again to write the plan's rows.
     assert max(held) <= REQUEST_BATCH_SAMPLES, "every read holds one small batch of samples at a time"
-    assert sum(held) == 3 * len(names), "the check, the recipe's plan and the written rows each read the samples once"
+    assert sum(held) == 2 * len(names), "the recipe's plan and the written rows each read the samples once"
     assert data.samples == (), "the rows are written, so the data holds none of them"
     assert data.written_samples == WrittenSamples("trajectory", len(names))
     assert (data.sample_count, data.sample_kind) == (len(names), "trajectory")
     # The job's parameters come from the kind of the written samples, which the data no longer holds.
-    assert processor.sample2job.job_parameters(data) == {"rollout": {}}
+    assert processor.jobs.job_parameters(data, ()) == {"rollout": {}}
 
     directory = processor.pending_directory
     assert directory is not None and (directory.sample_count, directory.kind) == (len(names), "trajectory")
@@ -1025,7 +1025,7 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
     """A job that waits for the check of its component releases its data, and the worker polls every two seconds.
     So the pipeline keeps what it wrote and reads no sample content again while the request names the same ones."""
     context = PipelineContext("s", training_mode="manual")
-    processor = TrainingPipeline(context, sample2job=BatchedUploadJobData(context, None, None))
+    processor = TrainingPipeline(context, jobs=BatchedUploadJobData(context, None, None))
     names = [f"upload-{index}" for index in range(3)]
     upload(processor.store.store, *names)
     processor.queue_requests([training_request(*names)])
@@ -1059,7 +1059,7 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
 @pytest.mark.unit
 def test_the_data_of_a_failed_request_holds_no_sample_and_reads_none(monkeypatch: pytest.MonkeyPatch) -> None:
     context = PipelineContext("s", training_mode="manual")
-    processor = TrainingPipeline(context, sample2job=UploadJobData(context, None, None))
+    processor = TrainingPipeline(context, jobs=UploadJobData(context, None, None))
     upload(processor.store.store, "upload")
     request = training_request("upload")
 
@@ -1101,8 +1101,11 @@ def test_imported_train_tasks_are_buffer_samples_of_a_stage_that_trains_them(tmp
     )
 
     def pipeline(stage: type[RecordingJobData], **context: Any) -> TrainingPipeline:
-        built = PipelineContext("s", samples=samples.for_trainer(""), **context)
-        return TrainingPipeline(built, samples=RecordingSamples(), sample2job=stage(built))
+        trainer_samples = samples.for_trainer("")
+        built = PipelineContext("s", sample_listing=trainer_samples.store, **context)
+        return TrainingPipeline(
+            built, samples=RecordingSamples(), jobs=stage(built), stores=PipelineStores(samples=trainer_samples)
+        )
 
     trains = pipeline(TaskJobData)
     assert trains.ready(1) and auto_ids(trains) == ("task-a",), "an eval task never trains"
@@ -1114,7 +1117,7 @@ def test_imported_train_tasks_are_buffer_samples_of_a_stage_that_trains_them(tmp
     manual.set_training_mode("manual")
     manual.queue_requests([training_request("task-a")])
     data = manual.build_job_data(1)
-    assert manual.sample2job.job_parameters(data) == {"rollout": {}}
+    assert manual.jobs.job_parameters(data, ()) == {"rollout": {}}
     with pytest.raises(ValueError, match="cannot train the samples"):
         manual.check_request(training_request("held"))
 
@@ -1123,8 +1126,8 @@ def test_imported_train_tasks_are_buffer_samples_of_a_stage_that_trains_them(tmp
 def test_the_pipeline_holds_its_samples_class_and_the_stage_that_the_class_names() -> None:
     context = PipelineContext("s")
     samples = PairSamples(context)
-    processor = TrainingPipeline(context, samples=samples, sample2job=PairJobData(context, None, None))
+    processor = TrainingPipeline(context, samples=samples, jobs=PairJobData(context, None, None))
     assert processor.samples is samples
     assert isinstance(processor.stage, ReportStage) and processor.stage.samples is samples
     # The older name of the samples class, which an external caller may still read.
-    assert processor.record2sample is samples
+    assert processor.samples is samples

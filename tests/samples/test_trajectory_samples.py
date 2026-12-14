@@ -23,7 +23,7 @@ def test_a_trajectory_becomes_one_atif_sample_of_its_calls(monkeypatch) -> None:
     stage.advance(1000.0)
     (ready,) = stage.take_ready_units()
     ((set_id, (sample,)),) = ready.samples
-    assert set_id == ("trajectory", "call-3")
+    assert set_id == "call-3"
     assert sample.source_agent_record_ids == ("call-1", "call-3")
     steps = sample.trajectory["steps"]
     assert [step["source"] for step in steps] == ["system", "user", "agent", "user", "agent"]

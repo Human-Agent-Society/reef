@@ -15,15 +15,16 @@ from tests.support.samples import made_task
 
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.stages import PipelineSpec
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.reports import ScoredRolloutReport
-from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.stages import PipelineSpec
 from reef.samples import ReportSamples
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import JobData
-from reef.train.sample2job import Jobs, JobsSettings
+from reef.train.jobs import Jobs, JobsSettings
 
 
 def inference_payload(text):
@@ -50,7 +51,7 @@ class FeedbackSamples(ReportSamples):
 
 class FeedbackJobData(Jobs):
     @classmethod
-    def from_config(cls, config, *, context, record2sample, environ):
+    def from_config(cls, config, *, context, samples, environ):
         settings = JobsSettings.parse(config, plugin_class=cls)
         return cls(context, settings.buffer_size, settings.job_samples)
 
@@ -90,9 +91,9 @@ def dispatcher_for(tmp_path, recipe, live=None):
             training_facts=StubFacts(component),
         )
     return Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )

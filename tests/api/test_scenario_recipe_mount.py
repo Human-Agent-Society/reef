@@ -1,0 +1,681 @@
+"""A scenario mounts its own recipe over HTTP (RFC #1861): the deployment's assembly loads it, control checks it, and
+every service runs it after a reload. A scenario without a mount runs the record-only recipe."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import sys
+from contextlib import closing
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from aiohttp.test_utils import TestClient, TestServer
+from tests.support.harness_jobs import evolution_config
+from tests.support.recipe_files import SFT_MOUNT, WEIGHT_TRAINING_RECIPE
+from tests.support.recipe_sources import tar_gz
+
+from reef.artifact import InMemoryRepositoryBackend
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
+from reef.control.api.app import get_dispatcher
+from reef.control.recipe import WeightTrainingRecipe
+from reef.control.recipe.sources import source_digest
+from reef.core.http.auth import evaluation_token_for
+from reef.core.values import deep_merge
+from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server import startup as assembly
+from reef.train.jobs.sft import SFTJobData
+from reef.train.tinker_backend.objectives import TinkerAlgorithm
+
+MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"
+TOKEN = "service-token"
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+SFT = WEIGHT_TRAINING_RECIPE
+HARNESS = "reef.control.recipe.harness:HarnessEvolutionRecipe"
+#: A recipe that a scenario mounts: SFT with other job parameters, another training mode and another activation rule.
+MOUNTED = deep_merge(
+    SFT_MOUNT,
+    {
+        "config": {"job_parameters": {"marker": "mounted"}, "training_mode": "manual"},
+        "jobs": {"job_samples": 1},
+        "activation": {"module": "never"},
+    },
+)
+SAO_EXAMPLE = Path(__file__).parents[2] / "recipes" / "sao" / "examples" / "imo_answerbench" / "recipe.yaml"
+
+
+class TinkerOnlyAlgorithm(TinkerAlgorithm):
+    """An algorithm with a class for Tinker only."""
+
+    name = "tinker-only"
+
+    def inputs(self, rows: Any, advantages: Any, base_logprobs: Any) -> Any:
+        return {}
+
+
+@dataclass(frozen=True, kw_only=True)
+class TinkerOnlyRecipe(WeightTrainingRecipe):
+    """A weight recipe on an algorithm that a Slime backend cannot run."""
+
+    algorithm = TinkerOnlyAlgorithm
+
+
+class ManualOnlyJobData(SFTJobData):
+    """SFT job data that implements only the ``manual`` training mode."""
+
+    supported_training_modes = frozenset({"manual"})
+
+
+#: SFT whose jobs start only for a training request.
+MANUAL_ONLY = deep_merge(
+    SFT_MOUNT,
+    {
+        "config": {"training_mode": "manual"},
+        "jobs": {"job_samples": 1},
+        "pipeline": {"jobs": {"module": f"{__name__}:ManualOnlyJobData"}},
+    },
+)
+
+
+def deployment(
+    tmp_path: Path, *, backend: str = "tests.support.training_deployment:LocalDeployment"
+) -> ServiceSettings:
+    """The settings of a deployment that trains weights on the CPU training ``backend``, whose stores are under
+    ``tmp_path``."""
+    raw = {"training": {"backend": backend}}
+    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
+    return replace(
+        service_config_from_mapping(config),
+        agent_record_dir=str(tmp_path / "records"),
+        artifact_work_dir=str(tmp_path / "work"),
+        artifact_cache_dir=str(tmp_path / "cache"),
+        artifact_backend={"module": MEMORY_BACKEND, "config": {"label": "memory"}},
+        tokens=(TOKEN,),
+    )
+
+
+async def settings_of(client: TestClient, scenario: str) -> dict[str, Any]:
+    response = await client.get(f"/reef/scenarios/{scenario}/settings", headers=AUTH)
+    assert response.status == 200, await response.text()
+    return await response.json()
+
+
+@pytest.mark.unit
+def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> None:
+    app = assembly.build_app(deployment(tmp_path), environ={})
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": MOUNTED})
+            assert created.status == 201, await created.text()
+            stored = (await created.json())["recipe"]
+            assert stored["implementation"] == SFT and stored["activation"] == {"module": "never"}
+            settings = await settings_of(client, "math")
+            assert settings["recipe"] == stored
+            assert settings["job_parameters"]["trajectory"]["marker"] == "mounted"
+            assert settings["training_mode"] == "manual"
+            assert settings["effective_activation"] == {"module": "never", "config": {}}
+
+            # An update replaces the recipe, and null unmounts it. The scenario runs the new recipe's mode, the
+            # default ``auto``.
+            replaced = {
+                **MOUNTED,
+                "config": deep_merge(SFT_MOUNT["config"], {"job_parameters": {"marker": "replaced"}}),
+            }
+            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": replaced})
+            assert response.status == 200, await response.text()
+            assert (await response.json())["recipe"]["config"] == replaced["config"]
+            settings = await settings_of(client, "math")
+            assert settings["job_parameters"]["trajectory"]["marker"] == "replaced"
+            assert settings["training_mode"] == "auto"
+            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": None})
+            assert response.status == 200 and (await response.json())["recipe"] is None
+            settings = await settings_of(client, "math")
+            # The scenario runs the record-only recipe again.
+            assert settings["recipe"] is None
+            assert settings["job_parameters"] == {"trajectory": {}, "task": {}}
+            assert settings["effective_activation"] == {"module": "always", "config": {}}
+
+            # Only the service token mounts a recipe: an evaluation token does not open the route.
+            evaluation = {"Authorization": f"Bearer {evaluation_token_for((TOKEN,))}"}
+            response = await client.post("/reef/scenarios/math/update", headers=evaluation, json={"recipe": MOUNTED})
+            assert response.status == 401
+            assert get_dispatcher(app).stored_settings("math").recipe is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_the_training_mode_follows_each_mount_and_an_update_cannot_set_it(tmp_path: Path) -> None:
+    app = assembly.build_app(deployment(tmp_path), environ={})
+    auto = {**SFT_MOUNT, "jobs": {"job_samples": 1}}
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": auto})
+            assert created.status == 201, await created.text()
+            assert (await settings_of(client, "math"))["training_mode"] == "auto"
+
+            # A recipe in another mode changes the mode, in both directions. Settings and status give one mode.
+            for recipe, mode in ((MANUAL_ONLY, "manual"), (auto, "auto"), (MANUAL_ONLY, "manual")):
+                response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": recipe})
+                assert response.status == 200, await response.text()
+                assert (await settings_of(client, "math"))["training_mode"] == mode
+                status = await (await client.get("/reef/status", headers=AUTH)).json()
+                assert status["scenarios"]["math"]["training_mode"] == mode
+
+            # The recipe is the one source of the mode: an update refuses it, and changes nothing.
+            for mode in ("auto", "manual", "hybrid"):
+                response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"training_mode": mode})
+                assert response.status == 400
+                assert "mount a recipe with config.training_mode" in await response.text()
+            assert (await settings_of(client, "math"))["training_mode"] == "manual"
+            assert get_dispatcher(app).stored_settings("math").training_mode is None
+
+            # A recipe that does not implement its own mode does not mount.
+            refused = deep_merge(MANUAL_ONLY, {"config": {"training_mode": "auto"}})
+            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": refused})
+            assert response.status == 400
+            assert "does not implement training_mode='auto'" in await response.text()
+            assert (await settings_of(client, "math"))["recipe"] == MANUAL_ONLY
+
+    asyncio.run(run())
+
+
+#: A procedure that takes no step: it finishes at once.
+NO_STEPS = {"module": "tests.support.procedures:ListedSteps", "config": {"steps": []}}
+
+
+@pytest.mark.unit
+def test_a_recipe_with_a_procedure_runs_manual_and_refuses_auto(tmp_path: Path) -> None:
+    app = assembly.build_app(deployment(tmp_path), environ={})
+    procedure = deep_merge(SFT_MOUNT, {"jobs": {"job_samples": 1}, "pipeline": {"procedure": NO_STEPS}})
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": procedure})
+            assert created.status == 201, await created.text()
+            assert (await settings_of(client, "math"))["training_mode"] == "manual"
+
+            auto = deep_merge(procedure, {"config": {"training_mode": "auto"}})
+            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": auto})
+            assert response.status == 400
+            assert "pipeline.procedure runs training_mode manual" in await response.text()
+            settings = await settings_of(client, "math")
+            assert settings["recipe"] == procedure and settings["training_mode"] == "manual"
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_named_and_direct_mounts_keep_their_public_form_and_accept_the_same_commands(tmp_path: Path) -> None:
+    app = assembly.build_app(deployment(tmp_path), environ={})
+    agent = {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}
+    study = {
+        **SFT_MOUNT,
+        "jobs": {"job_samples": 1},
+        "recipes": {"advisor": agent},
+        "run_policy": {"entrypoints": ["advisor"], "kinds": ["evaluate"]},
+    }
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": study})
+            assert created.status == 201, await created.text()
+            for name, mounted, mode in (("advisor", study, "manual"), ("Directed", agent, "auto")):
+                if mounted is agent:
+                    changed = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": agent})
+                    assert changed.status == 200, await changed.text()
+                settings = await settings_of(client, "math")
+                assert settings["recipe"] == mounted
+                assert settings["training_mode"] == mode
+                route = "/reef/scenarios/math/recipe/commands"
+                start = {"command": "run", "arguments": {"name": name, "request_id": f"start-{name}"}}
+                response = await client.post(route, headers=AUTH, json=start)
+                assert response.status == 200, await response.text()
+                status = (await response.json())["status"]["procedure"]
+                assert status["status"] == "waiting" and "step" in status["available_commands"]
+                assert status["step_options"]["remaining_steps"] == 2
+                finish = {"command": "finish", "arguments": {"reason": "done"}}
+                response = await client.post(route, headers=AUTH, json=finish)
+                assert response.status == 200, await response.text()
+                assert (await response.json())["status"]["procedure"]["procedure"]["runs"][0]["status"] == "finished"
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_a_guarded_start_checks_the_mounted_recipe_before_it_uses_the_request_id(tmp_path: Path) -> None:
+    app = assembly.build_app(deployment(tmp_path), environ={})
+    recipe = {
+        **MOUNTED,
+        "recipes": {"研究": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}},
+    }
+    # The same named call and policy, but a change to the trainer that Python dict equality would miss.
+    original = deep_merge(recipe, {"config": {"job_parameters": {"marker": True}}})
+    changed = deep_merge(recipe, {"config": {"job_parameters": {"marker": 1}}})
+
+    def digest(mount: dict[str, Any]) -> str:
+        return hashlib.sha256(json.dumps(mount, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": original})
+            assert created.status == 201, await created.text()
+            updated = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": changed})
+            assert updated.status == 200, await updated.text()
+            route = "/reef/scenarios/math/recipe/commands"
+            arguments = {"request_id": "trial", "name": "研究"}
+            for stale in (digest(original), None, "invalid"):
+                start = {"command": "run", "arguments": {**arguments, "expected_recipe_sha256": stale}}
+                refused = await client.post(route, headers=AUTH, json=start)
+                assert refused.status == 400 and "expected_recipe_sha256" in await refused.text()
+            start = {
+                "command": "run",
+                "arguments": {**arguments, "inputs": {"attempt": 2}, "expected_recipe_sha256": digest(changed)},
+            }
+            accepted = await client.post(route, headers=AUTH, json=start)
+            assert accepted.status == 200, await accepted.text()
+            assert (await accepted.json())["status"]["procedure"]["procedure"]["runs"][0]["name"] == "研究"
+            unmounted = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": None})
+            assert unmounted.status == 200, await unmounted.text()
+            refused = await client.post(route, headers=AUTH, json=start)
+            assert refused.status == 400 and "expected_recipe_sha256" in await refused.text()
+
+    asyncio.run(run())
+
+
+#: The recipes that control's checks refuse before it stores anything.
+CHECKED_REFUSALS = [
+    pytest.param({"implementation": SFT, "recipes": []}, "recipes must be an object", id="non-object-recipes"),
+    pytest.param({"implementation": SFT, "run_policy": {}}, "requires recipes", id="policy-without-recipes"),
+    pytest.param(
+        {"implementation": SFT, "recipes": {"a": {"implementation": "reef.control.recipe.directed:Directed"}}},
+        "max_steps",
+        id="invalid-named-recipe",
+    ),
+    pytest.param(
+        {"implementation": "recipe", "recipes": {"fit": {"implementation": SFT}}},
+        "requires a mounted weight trainer",
+        id="training-on-a-trainer-without-jobs",
+    ),
+    pytest.param(
+        {"implementation": SFT, "recipes": {"fit": {"implementation": f"{__name__}:TinkerOnlyRecipe"}}},
+        "cannot train on the stub training backend",
+        id="named-recipe-for-another-backend",
+    ),
+    pytest.param(
+        {
+            "implementation": "reef.control.recipe.directed:Directed",
+            "config": {"max_steps": 1},
+            "run_policy": {"kinds": ["train"], "live_training": True},
+        },
+        "has no training component",
+        id="training-on-direct-agent",
+    ),
+    pytest.param({"implementation": SFT, "colour": "red"}, "takes the keys", id="unknown-key"),
+    pytest.param({"implementation": "no_such_package.recipe:Recipe"}, "cannot import", id="unknown-class"),
+    pytest.param({"implementation": SFT, "config": {"no_such_field": 1}}, "no_such_field", id="unknown-field"),
+    pytest.param(
+        {"implementation": HARNESS, "config": evolution_config()},
+        "trains the harness component, which the deployment does not declare",
+        id="harness-on-weights",
+    ),
+    pytest.param(
+        {"implementation": "reef.control.recipe.composite:CompositeRecipe"}, "'components'", id="composite-empty"
+    ),
+    pytest.param(
+        {"implementation": f"{__name__}:TinkerOnlyRecipe", "jobs": {"job_samples": 1}},
+        "cannot train on the stub training backend",
+        id="algorithm-of-another-backend",
+    ),
+]
+REFUSED = [
+    *CHECKED_REFUSALS,
+    # The trainers check the stages' config when the scenario loads again: the load fails, and the old setting stays.
+    pytest.param(dict(SFT_MOUNT), "job_samples", id="no-job-size"),
+]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("recipe", "message"), REFUSED)
+def test_a_refused_recipe_stores_nothing(tmp_path: Path, recipe: dict[str, Any], message: str) -> None:
+    app = assembly.build_app(deployment(tmp_path), environ={})
+    dispatcher = get_dispatcher(app)
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": MOUNTED})
+            assert created.status == 201, await created.text()
+            loaded = dispatcher.registry.require("math")
+            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": recipe})
+            assert response.status == 400 and message in await response.text()
+            assert dispatcher.stored_settings("math").recipe == loaded.recipe_setting
+            assert loaded.recipe_setting is not None and loaded.recipe_setting["implementation"] == SFT
+            assert dispatcher.registry.require("math") is loaded
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("recipe", "message"), CHECKED_REFUSALS)
+def test_a_scenario_that_a_refused_recipe_would_create_is_not_registered(
+    tmp_path: Path, recipe: dict[str, Any], message: str
+) -> None:
+    app = assembly.build_app(deployment(tmp_path), environ={})
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            refused = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": recipe})
+            assert refused.status == 400 and message in await refused.text()
+            assert not get_dispatcher(app).has_scenario("math")
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_a_new_scenario_whose_recipe_fails_its_first_load_runs_the_record_only_recipe(tmp_path: Path) -> None:
+    app = assembly.build_app(deployment(tmp_path), environ={})
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            refused = await client.post(
+                "/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": dict(SFT_MOUNT)}
+            )
+            assert refused.status == 400 and "job_samples" in await refused.text()
+            settings = await settings_of(client, "math")
+            assert settings["recipe"] is None
+            assert settings["job_parameters"] == {"trajectory": {}, "task": {}}
+
+    asyncio.run(run())
+
+
+def harness_deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, weights: bool = False) -> ServiceSettings:
+    """The settings of a harness deployment, whose ``harness`` section names pi and a state directory under
+    ``tmp_path``. With ``weights``, it also trains weights on the CPU training backend."""
+    monkeypatch.setattr(
+        assembly, "build_artifact_backend", lambda settings: InMemoryRepositoryBackend.factory(directory=tmp_path)
+    )
+    return replace(
+        deployment(tmp_path),
+        training_backend=deployment(tmp_path).training_backend if weights else None,
+        harness_settings={"adapter": "pi", "state_dir": str(tmp_path / "state")},
+    )
+
+
+@pytest.mark.unit
+def test_a_harness_deployment_mounts_a_harness_recipe_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each job of a scenario carries the method, the evaluation and the limits of the scenario's own recipe; the
+    deployment's harness section stays the deployment's."""
+    app = assembly.build_app(harness_deployment(tmp_path, monkeypatch), environ={})
+    mounted = {"implementation": HARNESS, "config": evolution_config(max_steps=7, evaluation={"repeats": 3})}
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "agents", "recipe": mounted})
+            assert created.status == 201, await created.text()
+            harness = (await settings_of(client, "agents"))["job_parameters"]["trajectory"]["harness"]
+            assert harness["limits"]["max_steps"] == 7 and harness["evaluation"]["repeats"] == 3
+            # A scenario without a mount runs the record-only recipe, whose jobs carry no harness.
+            default = await client.post("/reef/scenarios", headers=AUTH, json={"name": "plain"})
+            assert default.status == 201, await default.text()
+            assert (await settings_of(client, "plain"))["job_parameters"] == {"trajectory": {}, "task": {}}
+            # A weight recipe trains a weights component, which a harness deployment does not declare.
+            refused = await client.post("/reef/scenarios/agents/update", headers=AUTH, json={"recipe": MOUNTED})
+            assert refused.status == 400 and "trains the weights component" in await refused.text()
+            # A recipe that trains no component fits every deployment.
+            records = await client.post(
+                "/reef/scenarios/agents/update", headers=AUTH, json={"recipe": {"implementation": "recipe"}}
+            )
+            assert records.status == 200, await records.text()
+            # A harness key of the recipe is the deployment's.
+            moved = {"implementation": HARNESS, "config": evolution_config(adapter="codex")}
+            refused = await client.post("/reef/scenarios/agents/update", headers=AUTH, json={"recipe": moved})
+            assert refused.status == 400, await refused.text()
+
+    asyncio.run(run())
+
+
+def composite_section(**evolution: Any) -> dict[str, Any]:
+    """The ``config`` of a composite of an SFT recipe of the weights and a harness recipe that runs ``IdleMethod``
+    with ``evolution``."""
+    return {
+        "components": {
+            "weights": {
+                "implementation": SFT,
+                "report": SFT_MOUNT["report"],
+                "config": deep_merge(
+                    SFT_MOUNT["config"],
+                    {
+                        "job_parameters": {"marker": "deployment"},
+                        "pipeline": deep_merge(SFT_MOUNT["pipeline"], {"jobs": {"config": {"job_samples": 1}}}),
+                    },
+                ),
+            },
+            "harness": {"implementation": HARNESS, "config": evolution_config(**evolution)},
+        }
+    }
+
+
+@pytest.mark.unit
+def test_a_composite_deployment_mounts_a_composite_of_its_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = harness_deployment(tmp_path, monkeypatch, weights=True)
+    mounted = {
+        "implementation": "reef.control.recipe.composite:CompositeRecipe",
+        "config": composite_section(max_steps=5),
+    }
+    with closing(assembly.build_dispatcher(settings, environ={})) as dispatcher:
+        assert dispatcher.get_or_create_scenario("agents") is not None
+        dispatcher.set_recipe("agents", mounted)
+        harness = dispatcher.registry.require("agents").trainer_for("harness")
+        job_parameters = harness.pipeline.jobs.context.job_parameters
+        assert job_parameters["trajectory"]["harness"]["limits"]["max_steps"] == 5
+        # A composite of a component that the deployment does not declare does not mount.
+        other = {"implementation": "reef.control.recipe.composite:CompositeRecipe", "config": composite_section()}
+        other["config"]["components"]["tools"] = {"implementation": "recipe"}
+        with pytest.raises(ValueError, match="'tools', which the deployment does not declare"):
+            dispatcher.check_recipe("agents", other)
+
+
+@pytest.mark.unit
+def test_a_composite_runs_named_recipes_only_on_the_configured_trainer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = harness_deployment(tmp_path, monkeypatch, weights=True)
+    recipes = {"agent": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}}
+    mounted = {
+        "implementation": "reef.control.recipe.composite:CompositeRecipe",
+        "config": {**composite_section(), "training_mode": "manual"},
+    }
+    with closing(assembly.build_dispatcher(settings, environ={})) as dispatcher:
+        assert dispatcher.get_or_create_scenario("agents") is not None
+        with pytest.raises(ValueError, match="set recipes on the trainer"):
+            dispatcher.check_recipe("agents", {**mounted, "recipes": recipes})
+        mounted["config"]["components"]["weights"]["config"]["recipes"] = recipes
+        dispatcher.set_recipe("agents", mounted)
+        arguments = {"name": "agent", "request_id": "first"}
+        result = dispatcher.give_recipe_command("agents", "run", arguments, component="weights")
+        assert result["status"]["procedure"]["step_options"]["remaining_steps"] == 2
+        with pytest.raises(ValueError, match="takes no command"):
+            dispatcher.give_recipe_command("agents", "run", arguments, component="harness")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "section",
+    [
+        pytest.param({**MOUNTED, "report": "reef.core.reports:TeacherContextReport"}, id="sft"),
+        # The cookbook's SAO recipe file, with a job size in place of its reference to the training config.
+        pytest.param(
+            {**yaml.safe_load(SAO_EXAMPLE.read_text())["recipe"], "jobs": {"job-samples": 1}},
+            id="sao-cookbook",
+            marks=pytest.mark.skipif(not SAO_EXAMPLE.exists(), reason="the cookbook does not ship with the package"),
+        ),
+    ],
+)
+def test_a_mounted_recipe_loads_the_same_in_each_deployment_of_its_backend(
+    tmp_path: Path, section: dict[str, Any]
+) -> None:
+    own = assembly.DeploymentRecipes(deployment(tmp_path / "own"), {}).load(section)
+    # Another deployment's settings load the mounted recipe: only the stores differ.
+    mounted = assembly.DeploymentRecipes(deployment(tmp_path / "other"), {}).load(section)
+
+    assert type(mounted) is type(own) and mounted == own
+    assert mounted.stages() == own.stages()
+    assert mounted.report_type is own.report_type
+    assert mounted.activation == own.activation
+    assert mounted.algorithm_options == own.algorithm_options
+    assert mounted.parameters_by_kind("slime") == own.parameters_by_kind("slime")
+
+
+@pytest.mark.unit
+def test_another_process_runs_the_mounted_recipe_after_control_mounts_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
+    # The two processes reach the same artifact repository, as two processes reach one store.
+    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    monkeypatch.setattr(assembly, "build_artifact_backend", lambda settings: repository)
+    control = assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))
+    data = assembly.build_dispatcher(settings, environ={}, components=frozenset({"data"}))
+    try:
+        control.create_scenario("math")
+        before = data.scenario_settings("math")
+        assert before["recipe"] is None and before["job_parameters"] == {"trajectory": {}, "task": {}}
+
+        control.set_recipe("math", MOUNTED)
+        # The data service loads the scenario again when it reads it: control mounted the recipe without a commit.
+        after = data.scenario_settings("math")
+        assert after["recipe"] == control.stored_settings("math").recipe
+        assert after["job_parameters"]["trajectory"]["marker"] == "mounted"
+        assert after["effective_activation"] == {"module": "never", "config": {}}
+        assert after["training_mode"] == "manual"
+        with data.locked_scenario("math") as current:
+            assert current.recipe_setting == after["recipe"]
+            assert current.trainer.pipeline.training_mode == "manual"
+
+        # A mount in another mode reaches the other process at its next read.
+        control.set_recipe("math", deep_merge(MOUNTED, {"config": {"training_mode": "auto"}}))
+        assert data.scenario_settings("math")["training_mode"] == "auto"
+    finally:
+        data.close()
+        control.close()
+
+
+@pytest.mark.unit
+def test_a_restart_runs_the_recipes_mode_and_ignores_a_stored_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
+    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    monkeypatch.setattr(assembly, "build_artifact_backend", lambda settings: repository)
+    dispatcher = assembly.build_dispatcher(settings, environ={})
+    try:
+        dispatcher.create_scenario("math", recipe=MANUAL_ONLY)
+        # A mode that a release before RFC #2117 stored. Reef ignores it, and writes no mode of its own.
+        stored = replace(dispatcher.stored_settings("math"), training_mode="auto")
+        dispatcher.storage.write_settings("math", stored)
+        assert dispatcher.registry.reload("math").trainer.pipeline.training_mode == "manual"
+        assert dispatcher.scenario_settings("math")["training_mode"] == "manual"
+        assert dispatcher.stored_settings("math") == stored
+    finally:
+        dispatcher.close()
+    restarted = assembly.build_dispatcher(settings, environ={})
+    try:
+        assert restarted.scenario_settings("math")["training_mode"] == "manual"
+        with restarted.locked_scenario("math") as current:
+            assert current.trainer.pipeline.training_mode == "manual"
+    finally:
+        restarted.close()
+
+
+#: The package of an uploaded recipe source: SFT stages of its own. The test process never imports it.
+UPLOADED = "uploaded_sft_recipe_pkg"
+UPLOADED_STAGES = b'''
+from reef.samples.sft import SFTSamples
+from reef.train.jobs.sft import SFTJobData
+
+
+class UploadedSamples(SFTSamples):
+    """SFT samples of an uploaded recipe."""
+
+
+class UploadedJobs(SFTJobData):
+    """SFT jobs of an uploaded recipe."""
+
+
+class UploadedTaskJobs(SFTJobData):
+    """SFT jobs of an uploaded recipe that says each of its jobs is a task job."""
+
+    task_jobs_only = True
+'''
+
+
+def uploaded_recipe(digest: str, jobs: str = "UploadedJobs") -> dict[str, Any]:
+    """SFT with its samples and jobs classes from the recipe source ``digest``."""
+    return deep_merge(
+        SFT_MOUNT,
+        {
+            "jobs": {"job_samples": 1},
+            "pipeline": {
+                "source": {"sha256": digest},
+                "samples": {"module": f"{UPLOADED}.stages:UploadedSamples"},
+                "jobs": {"module": f"{UPLOADED}.stages:{jobs}"},
+            },
+        },
+    )
+
+
+@pytest.mark.unit
+def test_a_scenario_mounts_a_recipe_of_a_source_that_control_keeps_and_never_imports(tmp_path: Path) -> None:
+    source = tar_gz({f"{UPLOADED}/__init__.py": b"", f"{UPLOADED}/stages.py": UPLOADED_STAGES})
+    digest = source_digest(source)
+    host = {"module": "subprocess", "config": {"sources": {"module": "directory", "config": {"path": str(tmp_path)}}}}
+    app = assembly.build_app(replace(deployment(tmp_path), recipe_host=host), environ={})
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            refused = await client.post(
+                "/reef/scenarios", headers=AUTH, json={"name": "a", "recipe": uploaded_recipe(digest)}
+            )
+            assert refused.status == 400 and "keeps no recipe source" in await refused.text()
+            assert (await client.get(f"/reef/recipe-sources/{digest}", headers=AUTH)).status == 404
+            wrong = await client.put(f"/reef/recipe-sources/{source_digest(b'x')}", headers=AUTH, data=source)
+            assert wrong.status == 422
+            assert (await client.put("/reef/recipe-sources/not-a-digest", headers=AUTH, data=source)).status == 400
+            put = await client.put(f"/reef/recipe-sources/{digest}", headers=AUTH, data=source)
+            assert put.status == 200, await put.text()
+            assert (await client.get(f"/reef/recipe-sources/{digest}", headers=AUTH)).status == 200
+
+            created = await client.post(
+                "/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": uploaded_recipe(digest)}
+            )
+            assert created.status == 201, await created.text()
+            settings = await settings_of(client, "math")
+            assert settings["recipe"]["pipeline"]["source"] == {"sha256": digest}
+            # Control reads the recipe's facts, not its classes, which run in the recipe's process.
+            contract = await client.get("/reef/scenarios/math/contract", headers=AUTH)
+            assert contract.status == 200, await contract.text()
+            assert (await contract.json())["jobs"] == "UploadedJobs"
+
+            # The recipe process reports that every job is a task job: the recipe must keep task parameters.
+            tasks = await client.post(
+                "/reef/scenarios",
+                headers=AUTH,
+                json={"name": "tasks", "recipe": uploaded_recipe(digest, "UploadedTaskJobs")},
+            )
+            assert tasks.status == 400 and "job_parameter_kinds must name task" in await tasks.text()
+            missing = await client.post(
+                "/reef/scenarios", headers=AUTH, json={"name": "b", "recipe": uploaded_recipe(digest, "Missing")}
+            )
+            assert missing.status == 400 and "does not start" in await missing.text()
+
+    asyncio.run(run())
+    assert UPLOADED not in sys.modules

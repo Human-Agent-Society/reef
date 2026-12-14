@@ -9,7 +9,7 @@ test. This driver is the paper's shape at the two-node budget of serve-30b.yaml:
 keeps ``IN_FLIGHT`` requests open at all times, each on a problem drawn from a
 training pool, grades each completion with the same strict rule the Harbor
 verifier uses, and reports the score against that rollout's receipt. Reef
-trains whenever ``training.config.global_batch_size`` reports have accumulated.
+trains whenever the recipe file's ``job-samples`` reports have accumulated.
 
 Problems come from a JSONL file with ``problem_idx``, ``problem`` and ``gold``
 columns (``export_problems.py`` writes it from the Hugging Face dump). The
@@ -145,7 +145,7 @@ def serving_artifact() -> str | None:
 class TrainerPacer:
     """Hold new submissions while more than AHEAD batches are out beyond the trainer.
 
-    Reef drops rollouts that exceed recipe.samples.max_artifact_lag, and the driver
+    Reef drops rollouts that exceed recipe.algorithm.max-artifact-lag, and the driver
     cannot see that, so an idle trainer (no progress for STALL_S) releases one
     batch of credit; otherwise a burst of dropped rollouts would deadlock.
     """

@@ -19,11 +19,12 @@ from reef.artifact.sources import SourceFiles
 from reef.control import ingest
 from reef.control.candidates import ScenarioCandidates
 from reef.control.operational_metrics import OperationalMetrics
+from reef.control.recipe.host import HostedSampleWorkers, ProcessHost
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.committer import ComponentArtifact
-from reef.control.scenario.factory import ItemStart
-from reef.control.scenario.live_objects import LiveObjects, RecipeChecks, check_recipe_objects, close_runtimes
+from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader
+from reef.control.scenario.live_objects import LiveObjects, close_runtimes, deployment_checks, refuses_images
 from reef.control.scenario.registry import CommitFollower, InstanceState, ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
@@ -40,18 +41,16 @@ from reef.control.workers.training_manager import ManagedTraining, TrainingManag
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ReefError, ScenarioCapacityFullError, ScenarioNotFoundError
-from reef.core.job_data import SAMPLE_KINDS
+from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.served_models import CACHE_SECONDS
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import ItemIdentity
 from reef.core.trajectory.atif import has_image_content
-from reef.core.values import deep_merge
+from reef.core.values import JsonValue, deep_merge
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.observability import ExperimentTracker, NullExperimentTracker
-from reef.recipe.base import Recipe
-from reef.recipe.deployment import refuses_images
-from reef.samples.service import SamplesWorker, request_selection
+from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration, request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination, instance_id
@@ -60,7 +59,7 @@ from reef.storage.data.artifact_items import request_artifact_copy
 from reef.storage.data.store import DataStore, MemoryDataStore, check_owner
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.data.tasks import LocalTaskFileStore
-from reef.storage.scenario.records import RecordRetention
+from reef.storage.scenario.records import RecordAccess, RecordRetention
 from reef.storage.scenario.samples import ListedSample, StoredSample
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
 from reef.train.manager import (
@@ -87,6 +86,9 @@ from reef.train.service.worker import (
 from reef.train.training_requests import RequestCancel, TrainingRequestQueue
 
 logger = logging.getLogger(__name__)
+
+#: The generation rounds that one samples service process runs at once, each of another trainer.
+GENERATION_SLOTS = 8
 
 
 @dataclass
@@ -124,7 +126,6 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
 
     def __init__(
         self,
-        recipe: Recipe,
         backend_factory: RepositoryBackendFactory,
         *,
         live: LiveObjects | None = None,
@@ -133,6 +134,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         experiment_tracker: ExperimentTracker | None = None,
         scenario_storage: ScenarioStorage,
         record_storage: ScenarioStorage | None = None,
+        record_access: RecordAccess | None = None,
         hold_local_cycles: bool = False,
         scenario_idle_unload_seconds: float | None = None,
         scenario_admission: ScenarioAdmission | None = None,
@@ -143,11 +145,15 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         work_retention_seconds: float = 7 * 24 * 3600.0,
         training_max_jobs: int = 1,
         training_manager: TrainingManager | None = None,
+        recipes: RecipeLoader | None = None,
     ) -> None:
-        """``live``: the runtime, the job components, the data store and the served endpoint that this process
-        built for ``recipe`` (``LiveObjects``); None is a process with none of them, which fits a recipe that only
-        reads records. The dispatcher owns them. Raise ``RecipeConfigError`` when ``recipe`` needs an object that
-        ``live`` does not have (``check_recipe_objects``).
+        """``recipes`` gives each scenario its recipe: the recipe that it mounts (``ScenarioRegistry.set_recipe``),
+        or the recipe of a scenario that mounts none (``RecipeLoader.unmounted``); None loads no mounted recipe, so
+        each scenario runs the record-only ``Recipe``.
+
+        ``live``: the runtime, the job components, the data store and the served endpoint that this process built
+        (``LiveObjects``); None is a process with none of them, which fits a recipe that only reads records. The
+        dispatcher owns them.
 
         ``hold_local_cycles``: run no local cycle until :meth:`open_local_cycles`.
         Use it when the recipe calls this same service. The service does not
@@ -162,6 +168,9 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         ``record_storage``: the scenario storage that the work outside a loaded scenario uses, such as the inference
         path that appends records and the data service that copies them. It is ``scenario_storage`` without what a
         scenario's session does when it opens (the data sync); None means ``scenario_storage``.
+
+        ``record_access``: when supplied, persists accepted records and serves their audit reads. Scenario
+        creation and consumer wakeup remain in this dispatcher. None uses each loaded scenario's record store.
 
         ``control_lease``: the control lease of this instance, when it runs control. A standby waits for it before
         it builds the dispatcher (``wait_for_control_lease``); None takes the lease now, and raises ``ReefError``
@@ -201,8 +210,11 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             raise ValueError("scenario_idle_unload_seconds must be positive")
         #: The deployment's coordination store: ``served_models``, the work queues and the control lease.
         self.coordination = coordination
+        self.record_access = record_access
         #: The background workers of the services that this process runs; the dispatcher stops them first.
         self.workers = workers if workers is not None else ServiceWorkers()
+        #: The sample workers of this process's samples service, when its recipes run out of control's process.
+        self.sample_workers: HostedSampleWorkers | None = None
         #: The services that this process runs. Control runs the trainers' local workers, ``served_models`` and
         #: the store watcher.
         self.services = ServiceSet.of(components)
@@ -213,7 +225,6 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         # training service runs one worker for each of them.
         #: The store of the job data directories of the training jobs.
         live = LiveObjects() if live is None else live
-        check_recipe_objects(recipe, live)
         data_store = live.data_store
         self.job_directory_store: DataStore = (
             MemoryDataStore(LocalTaskFileStore()) if data_store is None else data_store
@@ -229,7 +240,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                         self.queue,
                         self.job_directory_store,
                         backend_factory,
-                        checks=RecipeChecks(recipe),
+                        checks=deployment_checks(live),
                         worker_id=instance_id(f"training-{component.name}"),
                         local_artifact_dir=local_artifact_dir,
                         slots=training_max_jobs,
@@ -245,12 +256,14 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                         local_artifact_dir=local_artifact_dir,
                     )
                 )
-        #: The deployment's recipe: configuration only.
-        self.recipe = recipe
         #: The live objects as the trainers see them: each component is the jobs queue's view of the backend whose
-        #: facts the process holds, and the data store is the store of the job data directories.
+        #: facts the process holds, and the data store is the store of the job data directories. The trainers send
+        #: their record sets to the samples queue, unless this process runs the samples service and the class calls
+        #: no model.
         self.live = replace(
             live,
+            sample_queue=self.queue,
+            samples_in_process=self.services.runs_samples,
             training_component=(
                 None if live.training_facts is None else JobQueueComponent(live.training_facts, self.queue)
             ),
@@ -271,7 +284,6 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         #: Opens the artifact store of a scenario.
         self.backend_factory = backend_factory
         self.registry = ScenarioRegistry(
-            recipe,
             backend_factory,
             live=self.live,
             local_artifact_dir=local_artifact_dir,
@@ -282,6 +294,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             lifecycle=self,
             served_models=coordination.served_models,
             training_requests=TrainingRequestQueue(self.queue),
+            recipes=recipes,
         )
         #: The loads of newer scenario instances, in a process that does not run control (``locked_scenario``).
         self.commit_follower = CommitFollower(self.registry)
@@ -322,14 +335,6 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             # The publisher extends the lease; it starts now, so a slow start-up does not let the lease expire.
             publisher.start()
             self.workers.add(StoreChangesWatcher(self.registry, coordination.work_queue, self))
-            # Control runs each scenario's recipe: its samples worker makes the samples of the record selections.
-            self.workers.add(
-                SamplesWorker(
-                    self.queue,
-                    LocalSampleProducers(self.registry, self.local_workers),
-                    worker_id=instance_id("samples"),
-                )
-            )
             deletions = DeletedScenarioCleanup(
                 coordination.work_queue,
                 self.registry,
@@ -357,7 +362,6 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         if self.services.runs_inference and self.live.runtime is not None and self.live.runtime.serves_requests:
             self.workers.add(
                 ServingWorker(
-                    recipe,
                     self.live,
                     backend_factory,
                     coordination,
@@ -365,9 +369,41 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                     local_artifact_dir=local_artifact_dir,
                 )
             )
+        if self.services.runs_control or self.services.runs_samples:
+            # Control runs the record selections with its loaded scenarios and wakes their trainers. The samples
+            # service makes the samples of the record sets that control queued.
+            stage_environ = {} if recipes is None else recipes.stage_environ()
+            # Where recipes run out of control's process, their samples classes run out of this one too.
+            host = self.live.recipe_host
+            self.sample_workers = (
+                HostedSampleWorkers(host) if self.services.runs_samples and isinstance(host, ProcessHost) else None
+            )
+            self.workers.add(
+                SamplesWorker(
+                    self.queue,
+                    LocalSampleProducers(self.registry, self.local_workers) if self.services.runs_control else None,
+                    worker_id=instance_id("samples"),
+                    maker=(
+                        SampleMaker(StoredSampleSources(self.record_storage), stage_environ, self.sample_workers)
+                        if self.services.runs_samples
+                        else None
+                    ),
+                )
+            )
+        if self.services.runs_samples:
+            # The rounds of the generated-task stages run on a worker of their own: a round can take minutes.
+            self.workers.add(
+                SamplesWorker(
+                    self.queue,
+                    None,
+                    worker_id=instance_id("task-generation"),
+                    generation=TaskGeneration(StoredSampleSources(self.record_storage), stage_environ),
+                    slots=GENERATION_SLOTS,
+                )
+            )
         #: What each scenario serves, and the changes to it.
         self.serving = ScenarioServing(self.registry, coordination, self.publisher, self)
-        self.training_status = TrainingStatus(recipe, self.live, self.registry, self.errors)
+        self.training_status = TrainingStatus(self.live, self.registry, self.errors)
         if self.services.runs_control and isinstance(backend_factory, EnumerableRepositoryBackendFactory):
             self.background_threads.preload_thread = Thread(
                 target=self.preload_scenarios,
@@ -399,34 +435,62 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
     def has_scenario(self, scenario: str) -> bool:
         return self.registry.has(scenario)
 
-    def get_or_create_scenario(self, scenario: str, *, allow_implicit_creation: bool | None = None) -> Scenario | None:
-        return self.registry.get_or_create(scenario, allow_implicit_creation=allow_implicit_creation)
+    def get_or_create_scenario(
+        self, scenario: str, start: ModelStart | None = None, *, allow_implicit_creation: bool | None = None
+    ) -> Scenario | None:
+        """The scenario ``scenario``, created when it does not exist and implicit creation is allowed, of the model of
+        ``start`` (``ScenarioRegistry.get_or_create``); None when creation is not allowed."""
+        return self.registry.get_or_create(scenario, start, allow_implicit_creation=allow_implicit_creation)
 
     def create_scenario(
-        self, scenario: str, start: ItemStart | None = None, *, serves: bool = True
+        self,
+        scenario: str,
+        start: ItemStart | ModelStart | None = None,
+        *,
+        serves: bool = True,
+        recipe: Mapping[str, Any] | None = None,
     ) -> tuple[Scenario, bool]:
         """The scenario ``scenario``, and True exactly when this call created it.
 
-        A new scenario's root snapshot holds the artifact item ``start``, or the recipe's default start when
-        ``start`` is ``None`` (``ScenarioFactory.load_or_create``); an existing scenario ignores ``start``. A new
+        A new scenario's root snapshot holds the artifact item ``start``, or the recipe's default start, of the model
+        of a ``ModelStart``, when ``start`` is no item (``ScenarioFactory.load_or_create``); an existing scenario
+        ignores ``start``. A new
         scenario serves its start when ``serves`` is true, and nothing when it is false, until ``ScenarioServing.set_served``
-        changes that; an existing scenario ignores ``serves``. The check
+        changes that; an existing scenario ignores ``serves``. A new scenario mounts ``recipe`` before its root is
+        written (``ScenarioRegistry.get_or_create``), which the caller checks first (``check_recipe``). The check
         and the creation hold the scenario's lock, so of several calls for one new name only one gets True. Raise as
         ``get_or_create_scenario`` does when the creation is refused, and ``ValueError`` when the item's layout or
         admission check refuses it; no scenario is registered then.
         """
         with self.registry.lock_for(scenario):
             created = not self.registry.has(scenario)
-            current = self.registry.get_or_create(scenario, start, allow_implicit_creation=True, serves=serves)
+            current = self.registry.get_or_create(
+                scenario, start, allow_implicit_creation=True, serves=serves, recipe=recipe
+            )
         if current is None:
             raise RuntimeError("scenario creation returned no scenario")
         return current, created
 
-    def set_training_mode(self, scenario: str, training_mode: str) -> dict[str, Any]:
+    def give_recipe_command(
+        self, scenario: str, command: str, arguments: Mapping[str, JsonValue], component: str | None = None
+    ) -> dict[str, Any]:
+        """Give the recipe of ``scenario`` a client's command (``Scenario.give_recipe_command``), wake the scenario's
+        workers, and return ``{scenario, status}`` with the recipe's status after the command."""
         with self.registry.lock_for(scenario):
-            current = self.registry.set_training_mode(scenario, training_mode)
+            current = self.registry.require(scenario)
+            status = current.give_recipe_command(command, arguments, component)
             self.local_workers.wake(current)
-            return {"scenario": scenario, "training_mode": current.training_mode}
+            return {"scenario": scenario, "status": dict(status)}
+
+    def read_recipe_run(
+        self, scenario: str, run_id: str | None = None, component: str | None = None, *, request_id: str | None = None
+    ) -> dict[str, JsonValue] | None:
+        """Read a recipe invocation tree from the selected trainer of an existing scenario."""
+        with self.registry.lock_for(scenario):
+            current = self.registry.require(scenario)
+            if component is None and len(current.trainers) > 1:
+                raise ValueError(f"scenario {scenario!r} has several trainers: name the component of the run")
+            return current.trainer_for(component).read_recipe_run(run_id, request_id=request_id)
 
     def list_scenarios(self) -> tuple[dict[str, Any], ...]:
         return self.registry.list()
@@ -510,11 +574,11 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
 
     def scenario_committed(self, instance: Scenario) -> None:
         """Write what ``instance`` serves now to ``served_models``, in the step of the commit that changed it, ask
-        the data service to copy the scenario's artifacts to artifact items, ask control's samples worker to read the
+        the data service to copy the scenario's artifacts to artifact items, queue a record selection that reads the
         commit, and finish the items of the requests that the commit consumed.
 
         The commit is durable already, so a failed write does not undo it: the publisher's next round writes the rows
-        again, and the next commit asks again. Control's samples worker reads job ends and train counts from the commits,
+        again, and the next commit asks again. The record selection reads job ends and train counts from the commits,
         and a stage can act on them without a new record, such as the next round of generated tasks.
         """
         try:
@@ -530,7 +594,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             instance.refresh_requests()
         except Exception:
             logger.exception(
-                "scenario %r: the commit is durable, but control's samples worker was not asked, or the requests of the "
+                "scenario %r: the commit is durable, but no record selection was queued, or the requests of the "
                 "commit were not finished",
                 instance.name,
             )
@@ -544,7 +608,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             return newest
 
     def scenario_reloaded(self, instance: Scenario) -> None:
-        """A failure rebuilt ``instance``: ask control's samples worker again for the records after its progress. Its
+        """A failure rebuilt ``instance``: queue a record selection again for the records after its progress. Its
         workers keep the failure until the samples come and the next cycle runs."""
         if self.services.runs_control:
             self.request_samples(instance, "reload")
@@ -625,6 +689,10 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         """Read retained summaries, optionally of one request type, without changing the training queue."""
         from reef.control.scenario.history import read_records
 
+        if self.record_access is not None:
+            return self.record_access.read_many(
+                scenario, after_sequence=after_sequence, limit=limit, request_type=request_type
+            )
         with self.registry.lock_for(scenario):
             return read_records(
                 self.registry.require(scenario),
@@ -637,6 +705,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         """Read a retained trace within its scenario, including consumed records."""
         from reef.control.scenario.history import read_record
 
+        if self.record_access is not None:
+            return self.record_access.read(scenario, record_id)
         with self.registry.lock_for(scenario):
             return read_record(self.registry.require(scenario), record_id)
 
@@ -665,8 +735,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             schemas = {kind: None if component is None else component.parameters_schema(kind) for kind in SAMPLE_KINDS}
             return {
                 "scenario": scenario,
-                # The class name of the recipe's jobs class.
-                "jobs": type(pipeline.sample2job).__name__,
+                # The class name of the recipe's jobs class, which the recipe reports: it may run in another process.
+                "jobs": pipeline.facts.jobs_class.rpartition(":")[2].rpartition(".")[2],
                 "training_mode": current.trainer.pipeline.training_mode,
                 "status": dict(current.trainer.pipeline_status()),
                 "required_request_types": sorted(rt.value for rt in pipeline.required_request_types),
@@ -820,7 +890,10 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             current = self.get_or_create_scenario(item.scenario)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {item.scenario!r}")
-            stored, inserted = ingest.append_record(current, item)
+            if self.record_access is not None:
+                stored, inserted = self.record_access.append(item)
+            else:
+                stored, inserted = ingest.append_record(current, item)
             if inserted:
                 self.process_accepted_records(current)
             return stored
@@ -841,7 +914,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             current = self.get_or_create_scenario(scenario, allow_implicit_creation=False)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            item = ingest.file_request(current, request_id or uuid.uuid4().hex, payload)
+            samples = self.storage.sample_store(scenario, current.store)
+            item = ingest.file_request(current, request_id or uuid.uuid4().hex, payload, samples)
             self.local_workers.wake(current)
             return item
 
@@ -862,13 +936,14 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
 
     def check_record_images(self, items: Sequence[AgentRecord]) -> None:
         """Raise ``ValueError`` for an inference record that holds an image (``has_image_content``) when the
-        deployment refuses image content (``reef.recipe.deployment.refuses_images``), before any record is stored."""
-        if not refuses_images(self.recipe):
+        deployment refuses image content (``reef.control.scenario.live_objects.refuses_images``), before any record is stored.
+        """
+        if not refuses_images(self.live):
             return
         for item in items:
             if item.request_type is RequestType.INFERENCE and has_image_content(item.payload):
                 raise ValueError(
-                    f"record {item.agent_record_id!r} holds an image, and the deployment's recipe does not train on images"
+                    f"record {item.agent_record_id!r} holds an image, and the deployment does not train on images"
                 )
 
     def accept_records(self, items: Sequence[AgentRecord]) -> tuple[AgentRecord, ...]:
@@ -883,7 +958,10 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             current = self.get_or_create_scenario(scenario)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            stored, inserted = ingest.append_records(current, items)
+            if self.record_access is not None:
+                stored, inserted = self.record_access.append_many(items)
+            else:
+                stored, inserted = ingest.append_records(current, items)
             if inserted:
                 self.process_accepted_records(current)
             return stored
@@ -938,8 +1016,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                     self.apply_sync(current, owner)
 
     def apply_sync(self, current: Scenario, owner: str) -> None:
-        """Wake the workers of the loaded scenario ``current``, which read the items that the write changed, , and ask
-        control's samples worker for a selection, which reads the record items that it uses. The caller holds the scenario's lock.
+        """Wake the workers of the loaded scenario ``current``, which read the items that the write changed, and queue
+        a record selection, which reads the record items that it uses. The caller holds the scenario's lock.
         """
         if self.data_store is None:
             raise ReefError("this dispatcher has no data store")
@@ -962,11 +1040,14 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             samples = self.storage.sample_store(scenario, current.store)
             return () if samples is None else samples.page(after_sequence=after_sequence, limit=limit)
 
-    def listed_samples(self, scenario: str, *, after_sequence: int, limit: int) -> tuple[ListedSample, ...]:
-        """The listing of the scenario's stored samples after ``after_sequence``, at most ``limit``, without content."""
+    def listed_samples(
+        self, scenario: str, *, after_sequence: int, limit: int, kind: SampleKind | None = None
+    ) -> tuple[ListedSample, ...]:
+        """The listing of the scenario's stored samples after ``after_sequence``, at most ``limit``, only ``kind``'s
+        if given, without content."""
         with self.locked_scenario(scenario) as current:
             samples = self.storage.sample_store(scenario, current.store)
-            return () if samples is None else samples.listing(after_sequence=after_sequence, limit=limit)
+            return () if samples is None else samples.listing(after_sequence=after_sequence, limit=limit, kind=kind)
 
     def locked_scenario(
         self, scenario: str, *, wait_for_newest_commit: bool = True
@@ -996,15 +1077,33 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                 "effective_serving_config": current.effective_serving_config(current.serving_config),
             }
 
-    def set_record2sample_config(self, scenario: str, config: object) -> dict[str, Any]:
+    def set_samples_config(self, scenario: str, config: object) -> dict[str, Any]:
         """Store ``config`` as the scenario's ``samples_config`` and load the scenario again with it
-        (``ScenarioRegistry.set_record2sample_config``). Return the stored setting, under ``samples_config`` and its
-        older name ``record2sample_config``. Raise ``ValueError`` for a
-        config that is not an object of objects by component, or that the registry refuses."""
+        (``ScenarioRegistry.set_samples_config``). Return the stored setting under ``samples_config``. Raise
+        ``ValueError`` for a config that is not an object of objects by component, or that the registry refuses."""
         if not isinstance(config, Mapping):
             raise ValueError("samples_config must map component names to objects")
-        current = self.registry.set_record2sample_config(scenario, config)
-        return {"samples_config": current.record2sample_config, "record2sample_config": current.record2sample_config}
+        current = self.registry.set_samples_config(scenario, config)
+        return {"samples_config": current.samples_config}
+
+    def check_recipe(self, scenario: str, recipe: object) -> None:
+        """Check that ``scenario``, which need not exist, can mount ``recipe`` (``ScenarioRegistry.check_recipe``).
+        None, which unmounts a recipe, passes. Raise ``ValueError`` for a recipe that is not an object or null, or
+        that the registry refuses."""
+        if recipe is None:
+            return
+        if not isinstance(recipe, Mapping):
+            raise ValueError("recipe must be an object or null")
+        self.registry.check_recipe(scenario, recipe)
+
+    def set_recipe(self, scenario: str, recipe: object) -> dict[str, Any]:
+        """Mount ``recipe`` on ``scenario``, or unmount its recipe for None, and load the scenario again with it
+        (``ScenarioRegistry.set_recipe``). Return the stored setting under ``recipe``. Raise ``ValueError`` for a
+        recipe that is not an object or null, or that the registry refuses."""
+        if recipe is not None and not isinstance(recipe, Mapping):
+            raise ValueError("recipe must be an object or null")
+        current = self.registry.set_recipe(scenario, recipe)
+        return {"recipe": current.recipe_setting}
 
     def stored_settings(self, scenario: str) -> ScenarioSettings:
         """The settings stored for ``scenario``; defaults when none are stored."""
@@ -1013,16 +1112,17 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
     def scenario_settings(self, scenario: str) -> dict[str, Any]:
         """The settings of an existing scenario as JSON, for ``GET /reef/scenarios/{scenario}/settings``.
 
-        ``training_mode`` is the stored mode, which control may have changed after this process loaded the
-        scenario, else the mode that the loaded scenario runs. ``artifact_evaluation`` and
+        ``training_mode`` is the mode of the recipe that the scenario runs (``Scenario.training_mode``), the mode
+        that ``/reef/status`` gives. ``artifact_evaluation`` and
         ``activation`` are the stored settings, or None. ``effective_activation`` is the rule that applies: the
         scenario's ``activation``, else the deployment's. ``serving_config`` is the stored serving config, and
         ``effective_serving_config`` the serving fields of each component with the values that the scenario serves
         with (``Scenario.effective_serving_config``): those of the stored config, which control may have changed
         after this process loaded the scenario, or the deployment's when the runtime refuses the stored config, as
         a load does. ``served`` is what the scenario serves, by component (``ScenarioServing.served_mapping``).
-        ``samples_config`` (and its older name ``record2sample_config``) is the stored
-        ``ScenarioSettings.record2sample_config``. ``job_parameters`` are the parameters of a training job by the
+        ``samples_config`` is the stored ``ScenarioSettings.samples_config``. ``recipe`` is the stored ``ScenarioSettings.recipe``: the recipe that the
+        scenario mounts, or None for the deployment's. ``model`` is the model that the scenario's root names
+        (``Scenario.model``), or None when it names none and the deployment's model answers. ``job_parameters`` are the parameters of a training job by the
         kind of its samples: the recipe's (``PipelineContext.job_parameters``) over the training component's own
         defaults (``TrainingComponent.job_defaults``), which is what a job of the kind trains with and what a
         request's ``parameters`` merge into. A kind that the recipe gives none is left out. Raise
@@ -1035,24 +1135,22 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             except ValueError:
                 effective_serving = current.effective_serving_config(ServingConfig())
             stepping = current.stepping_trainers()[0].trainer
-            job_parameters = stepping.pipeline.sample2job.context.job_parameters
+            job_parameters = stepping.pipeline.context.job_parameters
             # The job loop reads the component's defaults again when it submits a job, and they are not part of a
-            # job's ID (``reef.train.jobs.JobLoop.submit``). Here they tell a client what a job would train with.
+            # job's ID (``reef.control.trainers.job_loop.JobLoop.submit``). Here they tell a client what a job would train with.
             component = None if stepping.job_loop is None else stepping.job_loop.component
             return {
                 "scenario": scenario,
-                "training_mode": (
-                    settings.training_mode if settings.training_mode in ("auto", "manual") else current.training_mode
-                ),
+                "training_mode": current.training_mode,
                 "artifact_evaluation": settings.artifact_evaluation,
                 "activation": settings.activation,
-                "effective_activation": self.registry.effective_activation(settings),
+                "effective_activation": self.registry.effective_activation(scenario, settings),
                 "serving_config": settings.serving_config.to_json(),
                 "effective_serving_config": effective_serving,
                 "served": self.serving.served_mapping(current),
-                "samples_config": settings.record2sample_config,
-                # The older name of samples_config.
-                "record2sample_config": settings.record2sample_config,
+                "samples_config": settings.samples_config,
+                "recipe": settings.recipe,
+                "model": current.model,
                 "job_parameters": {
                     kind: (
                         dict(parameters) if component is None else deep_merge(component.job_defaults(kind), parameters)
@@ -1069,7 +1167,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
 
     def process_accepted_records(self, current: Scenario) -> None:
         """Start consumption only after the accepted records are durable."""
-        # Every component's trainer sees the record. Control's samples worker makes the samples of a trainer that
+        # Every component's trainer sees the record. A record selection makes the samples of a trainer that
         # trains, and its worker builds jobs from them. A trainer that trains nothing only advances its record
         # cursor, here.
         self.request_samples(current, "records")
@@ -1094,7 +1192,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         self.request_samples(current, "records")
 
     def samples_added(self, scenario: str) -> None:
-        """Control's samples worker stored samples of ``scenario``: its local workers build the next job from them."""
+        """A record selection stored samples of ``scenario``: its local workers build the next job from them."""
         current = self.registry.get_loaded(scenario)
         if current is not None:
             self.local_workers.wake(current)
@@ -1110,7 +1208,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         self.samples_added(scenario)
 
     def request_samples(self, current: Scenario, trigger: str) -> None:
-        """Ask control's samples worker for a selection of the new records of each trainer of ``current`` that trains,
+        """Queue a record selection of the new records of each trainer of ``current`` that trains,
         because of ``trigger`` (``reef.samples.service.TRIGGERS``)."""
         for component_trainer in current.trainers:
             if component_trainer.trainer.trains:
@@ -1178,6 +1276,11 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             self.workers.stop()
         except BaseException as exc:
             errors.append(exc)
+        if self.sample_workers is not None:
+            try:
+                self.sample_workers.close()
+            except BaseException as exc:
+                errors.append(exc)
         if self.background_threads.metrics_thread is not None:
             self.background_threads.metrics_thread.join()
             self.operational_metrics.record()
@@ -1221,11 +1324,9 @@ def build_default_dispatcher(
     scenario_storage: ScenarioStorage,
     coordination: Coordination,
 ) -> Dispatcher:
-    """Build a Dispatcher serving the core record-only ``recipe``.
+    """Build a Dispatcher whose scenarios mount no recipe, so each runs the record-only ``Recipe``.
 
-    Convenience for tests and service entrypoints that want a working
-    dispatcher. The recipe is the same base ``Recipe`` a deployment gets
-    from ``reef.recipe: recipe``.
+    Convenience for tests and service entrypoints that want a working dispatcher.
     Uses an in-memory artifact backend when ``backend_factory`` is not
     provided. Record and commit storage must be supplied explicitly through
     ``scenario_storage``, and the coordination store through ``coordination``; this helper selects neither.
@@ -1233,7 +1334,6 @@ def build_default_dispatcher(
     if backend_factory is None:
         backend_factory = InMemoryRepositoryBackend.factory()
     return Dispatcher(
-        Recipe(),
         backend_factory,
         local_artifact_dir=local_artifact_dir,
         scenario_storage=scenario_storage,

@@ -17,16 +17,17 @@ from __future__ import annotations
 
 from argparse import Namespace
 from collections.abc import Hashable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, Self
 
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.records_types import AgentRecord
 from reef.core.trajectory.atif import trajectory_reward
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples, Samples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.context import PipelineContext
-from reef.train.sample2job import Jobs, JobsSettings
+from reef.train.jobs import Jobs, JobsSettings
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
@@ -104,7 +105,7 @@ class GroupedPolicyJobData(Jobs):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Samples,
+        samples: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = JobsSettings.parse(config, plugin_class=cls)
@@ -121,5 +122,19 @@ def grouped_policy_pipeline(
     return TrainingPipeline(
         context,
         samples=ComparisonSetSamples(context),
-        sample2job=GroupedPolicyJobData(context, buffer_size, job_samples),
+        jobs=GroupedPolicyJobData(context, buffer_size, job_samples),
     )
+
+
+@dataclass(frozen=True, kw_only=True)
+class SlimeOnlyRecipe(WeightTrainingRecipe):
+    """A weight recipe whose algorithm has a Slime class only: the test family ``pg``.
+
+    Every cookbook recipe names a built-in algorithm, so the tests that need a recipe that some backend cannot train
+    name this one, as ``tests.support.grouped_pg:SlimeOnlyRecipe``.
+    """
+
+    __test__ = False
+
+    name: str = "slime_only"
+    algorithm = PgAlgorithm

@@ -30,12 +30,12 @@ from tests.routing.routing_fakes import (
     running_router,
 )
 
-from reef.api.assembly.services import build_service_app
-from reef.api.inference import routed as routed_replica
 from reef.config.settings import ServiceSettings
 from reef.core.errors import DeployConfigError
 from reef.deploy import orchestrator
 from reef.deploy.routing.cli import main as routing_cli
+from reef.deploy.server.services import build_service_app
+from reef.inference.api import routed as routed_replica
 from reef.routing.managed.renderer import EXTERNAL_IMAGE_MESSAGE, MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV
 from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import RoutingSnapshot
@@ -49,7 +49,6 @@ MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"
 
 def external_settings(tmp_path: Path, manifest: Path | None, port: int = 50053) -> ServiceSettings:
     return ServiceSettings(
-        recipe="recipe",
         agent_record_dir=str(tmp_path / "records"),
         artifact_work_dir=str(tmp_path / "work"),
         artifact_cache_dir=str(tmp_path / "cache"),
@@ -258,8 +257,7 @@ def test_external_routing_is_only_for_the_inference_component(tmp_path: Path) ->
                     "routing_manifest": str(path),
                     "routing_deployment": {"lifecycle": "external"},
                 },
-                "recipe": {"implementation": "recipe"},
-                "inference": {"upstream_url": "http://127.0.0.1:1", "upstream_model": "student"},
+                "inference": {"upstream_url": "http://127.0.0.1:1"},
             }
         ),
         encoding="utf-8",
@@ -282,8 +280,7 @@ def test_render_writes_a_router_config_bound_to_the_replica_loopback(
                     "routing_manifest": str(manifest),
                     "routing_deployment": {"lifecycle": "external", "sr_management_port": 50100},
                 },
-                "recipe": {"implementation": "recipe"},
-                "inference": {"upstream_url": "http://127.0.0.1:1", "upstream_model": "student"},
+                "inference": {"upstream_url": "http://127.0.0.1:1"},
             }
         ),
         encoding="utf-8",

@@ -24,7 +24,7 @@ from reef.execution.executor.process_guard import DEPLOYMENT_ENV
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.train_groups import SlimeTrainGroup
 
-#: The variable that loads Reef's SGLang plugin into an engine (``reef.inference.sglang.plugin``). The image's
+#: The variable that loads Reef's SGLang plugin into an engine (``reef.inference.engines.sglang.plugin``). The image's
 #: SGLang takes a weight update only inside a session that Slime does not open; the plugin opens it.
 SGLANG_PLUGIN_ENV = "SGLANG_REEF_PLUGIN"
 

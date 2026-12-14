@@ -8,7 +8,8 @@ reef-eval invokes this once per stream position. It owns the whole session:
   on the same host the deployment already allowlists for reef;
 * the **reef scenario id**, minted at position 0 and carried in
   ``$REEF_EVAL_STATE_DIR`` — one stream, one scenario, one weight chain; a
-  fresh variant starts fresh;
+  fresh variant starts fresh. The harness creates the scenario with the
+  OpenClawRL recipe of ``recipe.yaml`` mounted, as ``reef scenario mount`` does;
 * **host ownership of the state mount**: every command in the container,
   hermes included, runs as the user running reef-eval, and each position
   first hands the hermes home back to that user. reef-eval resets the live
@@ -48,9 +49,11 @@ import threading
 import time
 import uuid
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import yaml
 from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
@@ -60,6 +63,8 @@ from reef_client.serve import CaptureStore, ServeConfig, build_handler
 TOKEN = os.environ.get("REEF_TOKEN", "")  # run.sh mints one per run: the stack listens on the LAN
 MODEL = "reef"  # model name hermes sends through the shim
 SCENARIO_PREFIX = "openclawrl-stream"
+#: The recipe file that each minted scenario mounts: the OpenClawRL recipe of serve.yaml's deployment.
+RECIPE_FILE = Path(__file__).resolve().parents[1] / "recipe.yaml"
 MAX_TURNS = 8
 TURN_TIMEOUT_S = 600
 SHIM_PORT = 29101
@@ -122,6 +127,24 @@ display:
 security:
   tirith_enabled: false
 """
+
+
+def mounted_recipe() -> dict[str, Any]:
+    """The recipe object of ``RECIPE_FILE``, including any named calls and their shared policy."""
+    sections = yaml.safe_load(RECIPE_FILE.read_text())
+    mounted = dict(sections["recipe"])
+    for name in ("activation", "pipeline", "recipes", "run_policy", "run-policy"):
+        if name in sections:
+            key = name.replace("-", "_")
+            if key in mounted:
+                raise ValueError(f"duplicate recipe section: {key}")
+            mounted[key] = sections[name]
+    return mounted
+
+
+def recipe_model() -> str:
+    """The model of ``RECIPE_FILE``, which each minted scenario serves and trains: serve.yaml names none."""
+    return str(yaml.safe_load(RECIPE_FILE.read_text())["model"])
 
 
 class HermesStreamAgent(BaseAgent):
@@ -188,9 +211,13 @@ class HermesStreamAgent(BaseAgent):
         if existing:
             return existing
         minted = f"{SCENARIO_PREFIX}-{uuid.uuid4().hex[:12]}"
-        # The inference routes serve only a scenario that exists: create it before hermes calls the shim.
+        # The inference routes serve only a scenario that exists: create it, with the recipe mounted, before hermes
+        # calls the shim.
         await asyncio.to_thread(
-            ReefClient(self._reef_url, token=TOKEN).post, "/reef/scenarios", minted, {"name": minted}
+            ReefClient(self._reef_url, token=TOKEN).post,
+            "/reef/scenarios",
+            minted,
+            {"name": minted, "recipe": mounted_recipe(), "model": recipe_model()},
         )
         await self._exec(
             environment, f"mkdir -p {STATE_DIR} && printf %s {shlex.quote(minted)} > {STATE_DIR}/scenario"

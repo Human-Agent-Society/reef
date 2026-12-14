@@ -33,6 +33,9 @@ class ScenarioBinding:
     training_component: TrainingComponent | None = None
     #: The actual serving routes, or None for a scenario without them, whose served artifact is unknown.
     served_models: ServedModels | None = None
+    #: The model that the root of a scenario that names no model holds (``root_model`` of the deployment's default
+    #: start), or None when that root names none, as a record-only root does.
+    default_model: str | None = None
 
 
 def activate_snapshot(
@@ -51,5 +54,5 @@ def activate_snapshot(
         return
     runtime.activate_checkpoint(
         components.component_artifact(artifact, name),
-        scenario=scenario if runtime.per_scenario_adapters else None,
+        scenario=scenario if runtime.binds_per_scenario else None,
     )

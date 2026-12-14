@@ -17,9 +17,10 @@ from typing import Any
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.records_types import AgentRecord
 from reef.core.reports import Report
+from reef.core.trajectory.index import RecordLink
 from reef.observability import ExperimentLogger, NullExperimentLogger
-from reef.storage.data.tasks import TaskStorage
-from reef.storage.scenario.samples import TrainerSamples
+from reef.storage.data.tasks import TaskReads
+from reef.storage.scenario.samples import SampleListing
 
 
 class RecordReader(ABC):
@@ -45,6 +46,11 @@ class RecordReader(ABC):
         finally:
             self.given = None
 
+    def links(self, records: Sequence[AgentRecord]) -> dict[str, RecordLink]:
+        """The store's link of each record of ``records`` that its store linked, by record ID, read together. The
+        default reads none."""
+        return {}
+
     def gives(self, record: AgentRecord) -> bool:
         """Whether ``record`` is the record that the trainer gives from its stores now, so ``read_many`` reads it
         again."""
@@ -59,6 +65,8 @@ class RecordReader(ABC):
 @dataclass(frozen=True)
 class PipelineContext:
     """What the training pipeline and its stages read for one scenario: its report contract, logger, and mode.
+    It holds no store: the stages read through ``task_reads``, ``sample_listing`` and ``records``, and control writes
+    the stores (``reef.control.trainers.pipeline.PipelineStores``).
 
     Values: ``training_mode`` is ``auto`` or ``manual``. ``job_parameters``
     maps a subset of the sample kinds to mappings that encode as JSON; the
@@ -69,19 +77,23 @@ class PipelineContext:
 
     scenario: str
     report_type: type[Report] | None = None
-    #: The scenario's experiment logger. A stage logs finite numeric metrics under its method's namespace
-    #: (``ExperimentLogger.log``); the logger does nothing when tracking is off.
+    #: The scenario's experiment logger, which control writes to: a jobs class asks for its metrics with
+    #: ``Jobs.log_metrics``, and control logs them (``LogMetrics``). The logger does nothing when tracking is off.
     experiment_logger: ExperimentLogger = field(default_factory=NullExperimentLogger)
     training_mode: str = "auto"
     #: The contract the scenario's ingress admits, when it is wider than ``report_type``: a report it
     #: accepts and ``report_type`` refuses is another component's, and this pipeline releases it.
     admitted_report_type: type[Report] | None = None
-    #: Opens the generated task stores of the scenario. ``None`` if the trainer has no scenario session.
-    task_storage: TaskStorage | None = None
-    #: The training samples of the scenario as this trainer reads them, such as its uploads, its imported tasks and
-    #: the samples that its samples class makes. ``None`` if the trainer has no scenario session: the pipeline then
-    #: keeps its samples in memory.
-    samples: TrainerSamples | None = None
+    #: Opens the reads of the scenario's task stores, which the stages read: the data service's
+    #: (``reef.storage.scenario.data_service.ServiceTaskReads``), or control's task storage in one process. None if the
+    #: trainer has no scenario session.
+    task_reads: TaskReads | None = None
+    #: Lists the scenario's stored samples without content, which the stages read: the data service's
+    #: (``reef.storage.scenario.data_service.ServiceSampleListing``), or control's sample store in one process. None if
+    #: the trainer has no sample store.
+    sample_listing: SampleListing | None = None
+    #: The trainer whose samples the stages read: its component, or ``""`` for the only trainer of a scenario.
+    trainer: str = ""
     #: The parameters of each training job, by the kind of the job's samples (``trajectory`` or ``task``), each a
     #: mapping that encodes as JSON, which Reef does not read; the recipe gives them. Empty for a trainer without a job
     #: loop. ``Jobs.job_parameters`` reads them.

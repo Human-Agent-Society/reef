@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Rebuild the figures of the core guides and of the recipe examples: python3 docs/assets/render_recipe_guides.py
+"""Rebuild the figures of the core guides and of the algorithm examples: python3 docs/assets/render_recipe_guides.py
 
 Writes, each in a light and a dark file:
 
 - reef-loop-*.svg: one model call and its report through the services, for "Use Reef";
-- recipe-by-service-*.svg: the four classes that a recipe names at those steps, for "Write a recipe";
+- recipe-by-service-*.svg: the four parts that a recipe names at those steps, for "Write a recipe";
 - example-sdft-*.svg, example-gepa-*.svg, example-reasoning-bank-*.svg: a method's ideas at those steps, for the
-  three recipe examples;
+  examples of the algorithm sdft and the harness methods gepa and reasoning_bank ("Evolve a model" and the two
+  "Evolve a harness" pages);
 - production-choices-*.svg: where each part of a deployment can run, for "Run Reef in production";
 - production-interfaces-*.svg: the plug points of a deployment, each with its setting and its base class, for
   "Production interfaces".
@@ -31,13 +32,14 @@ LANES = [
     ("store", "Your agent"),
     ("inference", "inference"),
     ("control", "control"),
+    ("samples", "samples"),
     ("training", "training"),
 ]
 LANE_LEFT, LANE_PITCH, CARD_WIDTH, CARD_HEIGHT = 20, 152, 140, 74
 LANES_TOP, FIRST_ROW, ROW_PITCH = 92, 136, 88
 LOOP_ROWS = 7
-# A harness recipe names one more class, the evaluation policy, so its figures have one more column. Five columns
-# of this pitch are 770 px wide.
+# A harness recipe names one more class, the evaluation policy, so its figures have one more column. Six columns
+# of this pitch are 916 px wide.
 HARNESS_LANES = [*LANES, ("evaluation", "evaluation")]
 HARNESS_LANE_PITCH, HARNESS_CARD_WIDTH = 146, 134
 
@@ -49,32 +51,36 @@ LOOP_CARDS = [
     (0, 8, None, "Calls again", ["gets the", "new version"]),
     (1, 0, 1, "Answers the call", ["stores the record,", "returns its receipt"]),
     (2, 1, 2, "Checks the report", ["with the recipe's", "report type"]),
-    (2, 2, 3, "Makes samples", ["from the report", "and its calls"]),
+    (3, 2, 3, "Makes samples", ["from the report", "and its calls"]),
     (2, 3, 4, "Makes a job", ["when enough", "samples wait"]),
-    (3, 4, 5, "Trains the job", ["saves a checkpoint"]),
+    (4, 4, 5, "Trains the job", ["saves a checkpoint"]),
     (2, 5, 6, "Commits it", ["as a new version"]),
-    (4, 6, 7, "Scores it on tasks", ["only with the rule", "`evaluated"]),
+    (5, 6, 7, "Scores it on tasks", ["only with the rule", "`evaluated"]),
     (2, 7, 8, "Activates it", ["by the activation", "rule"]),
     (1, 8, 9, "Serves it", ["on the same", "endpoint"]),
 ]
 # The arrow from step 6 to step 8 is the default: the rule ``always`` asks for no evaluation.
 REEF_LOOP_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (8, 10), (10, 11), (11, 2)]
-# The classes of a recipe at the steps of the loop: the cards of "Write a recipe". The evaluation class decides
-# at step 7 whether the version of step 6 serves.
+# The parts of a recipe at the steps of the loop: the cards of "Write a recipe". Steps 2, 3 and 8 are classes that
+# the recipe names; step 5 is a built-in algorithm of the training backend, which the recipe names by its name. At
+# step 7 the evaluation service scores the version, only when the evaluation class reads scores. At step 8 control
+# asks the evaluation class whether the version serves.
 RECIPE_CARDS = [
     (0, 0, None, "Calls the model", ["through Reef"]),
     (0, 1, None, "Reports the run", ["the fields of the", "report type"]),
-    (0, 7, None, "Calls again", ["gets the", "new version"]),
+    (0, 8, None, "Calls again", ["gets the", "new version"]),
     (1, 0, 1, "Stores the call", ["nothing to write"]),
     (2, 1, 2, "report", ["`Report", "a report's fields"]),
-    (2, 2, 3, "samples", ["`make_sample", "a report's sample"]),
+    (3, 2, 3, "samples", ["`make_sample", "a report's sample"]),
     (2, 3, 4, "jobs, of samples", ["`Jobs", "a job's samples"]),
-    (3, 4, 5, "algorithm", ["`prepare_job", "or run (harness)"]),
+    (4, 4, 5, "algorithm", ["`objective: sft", "a backend built-in"]),
     (2, 5, 6, "Commits it", ["as a new version:", "nothing to write"]),
-    (4, 6, 7, "evaluation", ["`accepts", "whether it serves"]),
-    (1, 7, 8, "Serves it", ["nothing to write"]),
+    (5, 6, 7, "Scores it on tasks", ["if needed:", "nothing to write"]),
+    (2, 7, 8, "evaluation", ["`accepts", "whether it serves"]),
+    (1, 8, 9, "Serves it", ["nothing to write"]),
 ]
-RECIPE_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (10, 2)]
+# The arrow from step 6 to step 8 is the default: AlwaysActivate reads no scores, so nothing runs at step 7.
+RECIPE_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (8, 10), (10, 11), (11, 2)]
 # SDFT's ideas at the steps of the loop: the cards of "Example: SDFT".
 SDFT_CARDS = [
     (0, 0, None, "Calls the model", ["through Reef"]),
@@ -82,9 +88,9 @@ SDFT_CARDS = [
     (0, 6, None, "Calls again", ["gets the", "new version"]),
     (1, 0, 1, "The student", ["answers without", "the demonstration"]),
     (2, 1, 2, "Demonstration", ["`teacher_context", "of the report"]),
-    (2, 2, 3, "Teacher's request", ["`samples.py", "adds the block"]),
+    (3, 2, 3, "Teacher's request", ["`distill.py", "adds the block"]),
     (2, 3, 4, "A job", ["the samples", "as they come"]),
-    (3, 4, 5, "Self-teacher, KL", ["`slime/worker.py", "teacher's pass, loss"]),
+    (4, 4, 5, "Self-teacher, KL", ["`sdft/worker.py", "teacher's pass, loss"]),
     (2, 5, 6, "Commits a version", ["nothing to write"]),
     (1, 6, 7, "Serves it", ["nothing to write"]),
 ]
@@ -98,27 +104,27 @@ GEPA_CARDS = [
     (0, 7, None, "Pulls the tree", ["then steps 1 to 4:", "the next minibatch"]),
     (1, 0, 1, "Stores the call", ["nothing to write"]),
     (2, 1, 2, "A scored run", ["the default", "report type"]),
-    (2, 2, 3, "One trace", ["`TraceSamples", "the run, its score"]),
-    (2, 3, 4, "One minibatch", ["`jobs.py", "is one job"]),
-    (3, 4, 5, "Reflects, accepts", ["`GEPA.run", "on the minibatch"]),
-    (4, 5, 6, "Validation pass", ["`evaluation.py", "keeps by mean"]),
+    (3, 2, 3, "One trace", ["`ReportSamples", "the run, its score"]),
+    (2, 3, 4, "One minibatch", ["`minibatch_size", "runs, one job"]),
+    (4, 4, 5, "Reflects, accepts", ["`GEPA.run", "on the minibatch"]),
+    (5, 5, 6, "Validation pass", ["`compare", "on the mean"]),
     (2, 6, 7, "Commits the tree", ["when it is kept"]),
-    (3, 8, 8, "Archive update", ["`archive_for_job", "the Pareto fronts"]),
+    (4, 8, 8, "Archive update", ["`archive_for_job", "the Pareto fronts"]),
 ]
 GEPA_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 2), (2, 10)]
 # The two jobs of one iteration, as (first lane, last lane, first row, last row, lines).
-GEPA_BANDS = [(3, 4, 4, 5, ("job N",)), (3, 4, 8, 8, ("job N+1", "starts with the", "update of job N"))]
+GEPA_BANDS = [(4, 5, 4, 5, ("job N",)), (4, 5, 8, 8, ("job N+1", "starts with the", "update of job N"))]
 
 # ReasoningBank's ideas at the steps of the loop: the cards of "Example: ReasoningBank". No client reports.
 REASONING_BANK_CARDS = [
     (0, 0, None, "Runs a task", ["calls the model", "through Reef"]),
     (0, 7, None, "Pulls the tree", ["opens the skills", "that fit its task"]),
     (1, 0, 1, "Stores each call", ["nothing to write"]),
-    (2, 1, 2, "A finished run", ["`samples.py", "is one sample"]),
+    (3, 1, 2, "A finished run", ["`traces.py", "is one sample"]),
     (2, 2, 3, "One run, one job", ["the default", "job data"]),
-    (3, 3, 4, "Labels, extracts", ["`algorithm.py", "judge, extractor"]),
-    (3, 4, 5, "Writes the skills", ["`memory.py", "one for each item"]),
-    (4, 5, 6, "Keeps the tree", ["the default policy,", "no task runs"]),
+    (4, 3, 4, "Labels, extracts", ["`algorithm.py", "judge, extractor"]),
+    (4, 4, 5, "Writes the skills", ["`memory.py", "one for each item"]),
+    (5, 5, 6, "Keeps the tree", ["the none policy,", "no task runs"]),
     (2, 6, 7, "Commits the tree", ["nothing to write"]),
 ]
 REASONING_BANK_ARROWS = [(0, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 1)]
@@ -168,7 +174,7 @@ REEF_LOOP_LAYOUT = LoopLayout(
 RECIPE_LAYOUT = LoopLayout(
     tuple(HARNESS_LANES),
     tuple(RECIPE_ARROWS),
-    rows=8,
+    rows=9,
     lane_pitch=HARNESS_LANE_PITCH,
     card_width=HARNESS_CARD_WIDTH,
 )
@@ -319,16 +325,17 @@ def recipe_by_service(theme: str, fonts) -> str:
         theme,
         fonts,
         RECIPE_CARDS,
-        "The four classes that a recipe names, at their steps of the loop, from top to bottom. Inference stores "
+        "The four parts that a recipe names, at their steps of the loop, from top to bottom. Inference stores "
         "the call: nothing to write. Control checks each report with the class report, a Report: what a "
-        "report holds. Control calls make_sample of the class samples: the sample of a report. "
+        "report holds. The samples service calls make_sample of the class samples: the sample of a report. "
         "Control makes a job from the samples that wait with the jobs class of the samples, Jobs: by default the "
-        "samples as they come. The training service calls the class algorithm: prepare_job and then its loss for "
-        "a weight recipe, run for a harness recipe. Control commits a version: nothing to "
-        "write. Reef calls accepts of the class evaluation, which decides whether the version serves. Inference "
-        "serves it: nothing to write.",
-        "The four classes of a recipe",
-        "A recipe names one class at each of the steps 2, 3, 5 and 7; at step 4 its samples class may arrange the job.",
+        "samples as they come. The training service trains the job with the algorithm that the recipe names, such "
+        "as objective sft: a built-in of the training backend, not a class of the recipe. Control commits a "
+        "version: nothing to write. If the evaluation class reads scores, the evaluation service scores the "
+        "version on tasks: nothing to write. Control calls accepts of the class evaluation, which decides whether "
+        "the version serves. Inference serves it: nothing to write.",
+        "The four parts of a recipe",
+        "Steps 2, 3 and 8 are classes that the recipe names. Step 5 is a built-in algorithm, named by its name.",
         RECIPE_LAYOUT,
     )
 
@@ -340,8 +347,9 @@ def example_sdft(theme: str, fonts) -> str:
         SDFT_CARDS,
         "The ideas of SDFT at the steps of the loop, from top to bottom. Inference: the student answers the call "
         "without the demonstration. Control: the report holds the demonstration as its teacher_context. Samples: "
-        "samples.py makes the teacher's request, the student's request with the demonstration. Control: a job "
-        "holds the samples as they come. Training: slime/worker.py runs the self-teacher's pass and the KL loss. "
+        "DemonstrationSamples in distill.py makes the teacher's request, the student's request with the "
+        "demonstration. Control: a job holds the samples as they come. Training: the sdft algorithm's worker.py "
+        "runs the self-teacher's pass and the KL loss. "
         "Control commits a version, and inference serves it: nothing to write.",
         "SDFT on Reef",
         "The method's three ideas are at the steps 2, 3 and 5. Reef does the other steps.",
@@ -355,10 +363,10 @@ def example_gepa(theme: str, fonts) -> str:
         GEPA_CARDS,
         "The ideas of GEPA at the steps of the loop, from top to bottom. The agent runs a task with the served "
         "tree, and inference stores the call. The agent reports the run with its score. Control: the report is the "
-        "default report type, a scored run. Samples: TraceSamples makes one trace of the run and its score. "
-        "Control: jobs.py makes one job of one minibatch. Training, in job N: GEPA.run reflects on the minibatch "
-        "and accepts a child that beats its parent on the minibatch. Evaluation, in the same job N: evaluation.py "
-        "runs the validation pass and keeps the child by the mean score. Control commits the tree when it is "
+        "default report type, a scored run. Samples: ReportSamples makes one trace of the run and its score. "
+        "Control: minibatch_size runs make one job, one minibatch. Training, in job N: GEPA.run reflects on the "
+        "minibatch and accepts a child that beats its parent on the minibatch. Evaluation, in the same job N: the "
+        "compare policy on the mean runs the validation pass and keeps the child by the mean score. Control commits the tree when it is "
         "kept. The agent pulls the tree, and the steps 1 to 4 make the next minibatch. Training, in job N+1: "
         "archive_for_job updates the archive and its Pareto fronts with the validation scores of job N.",
         "GEPA on Reef",
@@ -373,10 +381,10 @@ def example_reasoning_bank(theme: str, fonts) -> str:
         fonts,
         REASONING_BANK_CARDS,
         "The ideas of ReasoningBank at the steps of the loop, from top to bottom. The agent runs a task and calls "
-        "the model through Reef. Inference stores each call. Samples: samples.py makes one sample of the call that "
+        "the model through Reef. Inference stores each call. Samples: FinishedRunSamples makes one sample of the call that "
         "ends a run: a finished run is one sample, and no client reports. Control: one run is one job, the default job data. Training: algorithm.py "
         "labels the run with the judge and extracts memory items with the extractor, and memory.py writes one "
-        "skill for each item. Evaluation: the default policy keeps the tree, and no task runs. Control commits "
+        "skill for each item. Evaluation: the none policy keeps the tree, and no task runs. Control commits "
         "the tree. The agent pulls the tree, and opens the skills that fit its task.",
         "ReasoningBank on Reef",
         "No client reports, and no step retrieves: the agent opens the skills that fit its task.",
@@ -385,13 +393,14 @@ def example_reasoning_bank(theme: str, fonts) -> str:
 
 
 # Where each part of a deployment can run: what calls Reef, Reef's services, and where each part runs; the state below.
-CHOICES_WIDTH, CHOICES_HEIGHT = 920, 738
+CHOICES_WIDTH, CHOICES_HEIGHT = 920, 808
 CHOICE_COLUMNS = (24, 330, 646)
 CHOICE_WIDTHS = (246, 260, 250)
 # The middle column: the services, each with the line that says what it does.
 SERVICES = [
     ("inference", "inference", "serves the model, stores each call"),
-    ("control", "control", "reports, samples, jobs, versions"),
+    ("control", "control", "reports, jobs, versions"),
+    ("samples", "samples", "reports into samples"),
     ("training", "training", "runs each job"),
     ("evaluation", "evaluation", "scores a version on tasks"),
     ("data", "data", "uploads and imports"),
@@ -400,13 +409,13 @@ SERVICES = [
 # The left column: what calls Reef. (title, lines, the index of the service that it calls)
 CALLERS = [
     ("Agents and apps", ["any OpenAI-compatible client", "Anthropic, Responses clients", "reef-client (Python)"], 0),
-    ("Coding agents", ["Claude Code · Codex", "OpenCode · pi", "reef-client harness connect"], 5),
+    ("Coding agents", ["Claude Code · Codex", "OpenCode · pi", "reef-client harness connect"], 6),
 ]
 # The right column: where each part runs. (palette key, title, lines, the index of the service that uses it)
 PROVIDERS = [
     ("inference", "Serving", ["SGLang or vLLM on your GPUs", "an upstream provider", "Tinker's sampler"], 0),
-    ("training", "Training", ["Slime on your GPUs", "Tinker · Spindle on Modal", "your own backend"], 2),
-    ("evaluation", "Task sandboxes", ["Docker on the host", "E2B · Modal"], 3),
+    ("training", "Training", ["Slime on your GPUs", "Tinker · Spindle on Modal", "your own backend"], 3),
+    ("evaluation", "Task sandboxes", ["Docker on the host", "E2B · Modal"], 4),
 ]
 # The band under the three columns: the state that every service reads and writes. (title, lines)
 STATE = [
@@ -425,7 +434,7 @@ def production_choices(theme: str, fonts) -> str:
         CHOICES_HEIGHT,
         "Where each part of a Reef deployment can run. Agents and apps call inference with any OpenAI-compatible, "
         "Anthropic or Responses client, or with reef-client. The coding agents Claude Code, Codex, OpenCode and pi "
-        "connect with reef-client harness connect. Reef's six services run in one process or one process each. "
+        "connect with reef-client harness connect. Reef's seven services run in one process or one process each. "
         "Serving runs on SGLang or vLLM on your GPUs, on an upstream provider, or on Tinker's sampler. Training "
         "runs on Slime on your GPUs, on Tinker, on Spindle on Modal, or on your own backend. Task sandboxes run on "
         "Docker on the host, on E2B or on Modal. Every service reads and writes the state: records and work queues "
@@ -534,23 +543,26 @@ def production_choices(theme: str, fonts) -> str:
 
 
 # The plug points of a deployment: the clients that call Reef, Reef's services, the classes that the services call,
-# and the stores below.
+# and the stores below. The deployment file selects each plug point, except the activation rule: the recipe file that
+# a scenario mounts selects it.
 INTERFACES_WIDTH, INTERFACES_HEIGHT = 920, 866
 # The left column: the clients. (title, lines, the indexes of the services that it calls) A line that starts with a
 # backquote is code.
 CLIENTS = [
     ("Any client", ["`POST /v1/chat/completions", "`POST /reef/report", "the client contract (HTTP)"], (0, 1)),
-    ("A coding agent", ["Claude Code · Codex", "OpenCode · pi", "`reef-client harness connect"], (5,)),
+    ("A coding agent", ["Claude Code · Codex", "OpenCode · pi", "`reef-client harness connect"], (6,)),
 ]
-# The right column: the plug points. (palette key, title, the setting, the base class, the index of the service
-# that calls it)
+# The right column: the plug points. (palette key, title, the setting, the file of the setting, the base class, the
+# index of the service that calls it)
 PLUG_POINTS = [
-    ("inference", "Serving runtime", "inference.serving", "RuntimeFactory", 0),
-    ("control", "Activation rule", "activation", "ActivationRule", 1),
-    ("training", "Training backend", "training.backend", "TrainingDeployment", 2),
-    ("evaluation", "Sandbox", "evolution.executor", "RemoteExecutor", 3),
-    ("harness", "Harness adapter", "evolution.adapter", "AdapterDescriptor", 5),
+    ("inference", "Serving runtime", "inference.serving", "deployment file", "RuntimeFactory", 0),
+    ("control", "Activation rule", "activation", "recipe file", "ActivationRule", 1),
+    ("training", "Training backend", "training.backend", "deployment file", "TrainingDeployment", 3),
+    ("evaluation", "Sandbox", "sandbox", "deployment file", "RemoteExecutor", 4),
+    ("harness", "Harness adapter", "harness.adapter", "deployment file", "AdapterDescriptor", 6),
 ]
+# The advance of one DM Mono character, in pixels, at the size of a card's setting (12 px): 0.6 em.
+MONO_ADVANCE_12 = 7.2
 # The band under the three columns: the stores. (name, the setting, the base class)
 STORES = [
     ("Records, commits, settings", "storage.record-backend", "ScenarioStorage"),
@@ -568,16 +580,18 @@ def production_interfaces(theme: str, fonts) -> str:
         fonts,
         INTERFACES_WIDTH,
         INTERFACES_HEIGHT,
-        "The plug points of a Reef deployment around its six services. On the left, any client calls inference "
+        "The plug points of a Reef deployment around its seven services. On the left, any client calls inference "
         "with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent "
         "connects to the harness service with reef-client harness connect. On the right, each plug point has a "
-        "setting and a base class. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control "
-        "calls the activation rule: activation, ActivationRule. Training calls the training backend: "
-        "training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: evolution.executor, "
-        "RemoteExecutor. The harness service gives the tree of the harness adapter: evolution.adapter, "
-        "AdapterDescriptor. Below, every service reads and writes the stores: storage.record-backend, "
-        "ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, "
-        "DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.",
+        "setting and a base class. The deployment file holds each setting, except activation: the recipe file "
+        "that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. "
+        "Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the "
+        "training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: "
+        "sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: "
+        "harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: "
+        "storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; "
+        "storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, "
+        "TaskFileStore.",
         "The production interfaces",
         "Each card is one plug point: the setting that selects it, and the base class of a class of your own.",
     )
@@ -640,7 +654,7 @@ def production_interfaces(theme: str, fonts) -> str:
     # Right: the plug points. Each card sits beside the service that calls it, in the color of that service.
     out.append(cap(right, top + 44, "what Reef calls", palette["muted"], size=12))
     card_height, card_gap, bottom = 86, 14, top + 62
-    for kind, name, setting, base, service in PLUG_POINTS:
+    for kind, name, setting, setting_file, base, service in PLUG_POINTS:
         y = max(bottom, service_y[service] - card_height / 2)
         bottom = y + card_height + card_gap
         out.append(
@@ -649,6 +663,9 @@ def production_interfaces(theme: str, fonts) -> str:
         )
         out.append(write(right + 16, y + 28, name, 16, palette[kind], 600))
         out.append(write(right + 16, y + 50, setting, 12, palette["ink"], mono=True))
+        if setting_file == "recipe file":
+            setting_end = right + 16 + MONO_ADVANCE_12 * len(setting)
+            out.append(write(setting_end + 6, y + 50, "in the recipe file", 12, palette[kind], 600))
         out.append(write(right + 16, y + 70, base, 12, palette["muted"], mono=True))
         start_y, target, elbow = y + card_height / 2, service_y[service], right - 20
         out.append(
@@ -657,8 +674,8 @@ def production_interfaces(theme: str, fonts) -> str:
         )
         out.append(arrow(right, start_y, "right", palette[kind]))
 
-    # Below: the stores that every service reads and writes, one row for each, under the services and the plug points.
-    band_top = max(reef_bottom, bottom - card_gap) + 40
+    # Below: the stores that every service reads and writes, one row for each.
+    band_top = reef_bottom + 40
     band_height = INTERFACES_HEIGHT - band_top - 16
     center = middle + middle_width / 2
     out.append(

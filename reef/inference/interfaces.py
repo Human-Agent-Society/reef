@@ -22,7 +22,7 @@ import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
@@ -240,13 +240,19 @@ class InferenceArtifact:
     Path supplied by local evaluation. ``served_model`` is None or the
     nonempty model name of the route that ``served_models`` selected for the
     request; a handler sends it to an engine receiver that keeps each request
-    on the weights that the name selects. This value contains no storage locator.
-    Serving and evaluation construct it; handlers read its fields without I/O.
+    on the weights that the name selects. ``serving_config`` maps string field
+    names to JSON values: the override that ``InferenceHandler.request_payload``
+    received for the same call (RFC #1097), so that a handler can apply a
+    scenario's field to the answer too. It is empty for a call that has no
+    scenario override, such as a call of ``ArtifactEndpoint``. This value
+    contains no storage locator. Serving and evaluation construct it; handlers
+    read its fields without I/O.
     """
 
     artifact_id: str
     local_path: Path | None = None
     served_model: str | None = None
+    serving_config: Mapping[str, JsonValue] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.artifact_id, str) or not self.artifact_id:
@@ -255,6 +261,10 @@ class InferenceArtifact:
             raise TypeError("inference local_path must be a Path or None")
         if self.served_model is not None and (not isinstance(self.served_model, str) or not self.served_model):
             raise ValueError("served_model must be a nonempty string or None")
+        if not isinstance(self.serving_config, Mapping) or not all(
+            isinstance(key, str) for key in self.serving_config
+        ):
+            raise TypeError("serving_config must map field names to JSON values")
 
     @classmethod
     def from_artifact(cls, artifact: Artifact) -> InferenceArtifact:
@@ -748,8 +758,8 @@ class InferenceRuntime(ABC):
         activates the snapshot, at an activation and at a start, before traffic
         routes to the snapshot; a snapshot without one gets no activation
         (``endpoint_model_name``). ``scenario`` names
-        the snapshot's scenario exactly when the runtime serves a separate
-        adapter per scenario (``per_scenario_adapters``). A raise reports a
+        the snapshot's scenario exactly when the runtime binds each scenario's
+        weights separately (``binds_per_scenario``). A raise reports a
         failed activation without promising rollback: callers cannot assume that
         the previous artifact is still loaded. Implementations document their
         recovery behavior; a cached activation alone cannot establish a binding
@@ -779,7 +789,7 @@ class InferenceRuntime(ABC):
         immutable sampler or provider revision that the activation selected; or the runtime knows an immutable
         provider revision of the artifact. This call establishes nothing and loads no weights. A runtime with one
         binding for every scenario, such as a full-weight runtime, answers from that binding whatever ``scenario`` is;
-        a runtime that binds each scenario separately (``per_scenario_adapters``) answers from ``scenario``'s binding.
+        a runtime that binds each scenario separately (``binds_per_scenario``) answers from ``scenario``'s binding.
 
         None when the runtime holds no such binding: the artifact is unknown, the binding is
         unavailable or uncertain (for example after a failed load or a restart), or the endpoint has no HTTP(S) address
@@ -798,8 +808,11 @@ class InferenceRuntime(ABC):
         engines without such a receiver (``ServingEngines.request_pinning``).
         """
 
-    def endpoint_model_name(self, scenario: str) -> str | None:
+    def endpoint_model_name(self, scenario: str, model: str | None = None) -> str | None:
         """The non-empty model name at ``base_url`` for ``scenario``'s snapshot without weights, or None.
+
+        ``model`` is the model that the scenario names (``ServeRequest.model``), or None: then the runtime's configured
+        model answers. A runtime that cannot answer for ``model`` returns None.
 
         A snapshot without a weight component (``ScenarioComponents.loaded_component`` is None), such as a record-only
         or harness snapshot, gets no activation. The inference worker routes it to this model under the snapshot's own
@@ -979,6 +992,32 @@ class InferenceRuntime(ABC):
     def per_scenario_adapters(self) -> bool:
         """Whether the runtime serves each scenario its own adapter, which requests name per scenario."""
         return False
+
+    @property
+    def serves_scenario_models(self) -> bool:
+        """Whether the runtime serves each scenario the model that the scenario names (``set_scenario_model``).
+
+        False, the default, for a runtime that serves its own one model: the deployment then gives it no scenario
+        whose weights are of another model.
+        """
+        return False
+
+    def set_scenario_model(self, scenario: str, model: str | None) -> None:
+        """Serve the weights of ``scenario`` with ``model``, the model that the scenario names, from its next
+        activation on; None serves them with the runtime's own model (``model_path``).
+
+        The inference worker calls it before each activation of a scenario with a weight component, with the
+        scenario's ``ServeRequest.model``. A scenario's model never changes. The default serves its own model and
+        ignores the call: only a runtime that ``serves_scenario_models`` gets a model other than None.
+        """
+        return
+
+    @property
+    def binds_per_scenario(self) -> bool:
+        """Whether the runtime binds each scenario's weights separately, so that ``activate_checkpoint`` needs the
+        scenario. True for a runtime that serves each scenario its own adapter (``per_scenario_adapters``), the
+        default, and for one that serves each scenario's full weights in engines of their own."""
+        return self.per_scenario_adapters
 
     @property
     def shared_by_training_scenarios(self) -> bool:

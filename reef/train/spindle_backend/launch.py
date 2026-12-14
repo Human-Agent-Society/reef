@@ -13,10 +13,11 @@ from collections.abc import Mapping
 from typing import Any
 
 from reef.core.errors import DeployConfigError
-from reef.train.component import TrainingBackendFacts, TrainingComponent
+from reef.train.component import TrainingBackendFacts, TrainingComponent, TrainingComponentFactory
+from reef.train.deployment import InProcessTrainingDeployment
 from reef.train.spindle_backend.facts import SpindleFullFacts
 from reef.train.spindle_backend.settings import SpindleFullSettings
-from reef.train.tinker_backend.launch import TinkerObjectivesDeployment, TinkerObjectivesFactory, service_settings
+from reef.train.tinker_backend.launch import service_settings, settings_values
 
 
 def spindle_full_settings(options: Mapping[str, Any]) -> SpindleFullSettings:
@@ -24,11 +25,11 @@ def spindle_full_settings(options: Mapping[str, Any]) -> SpindleFullSettings:
     return service_settings(options, SpindleFullSettings)
 
 
-class SpindleFullDeployment(TinkerObjectivesDeployment):
+class SpindleFullDeployment(InProcessTrainingDeployment):
     """Train all the parameters on a Spindle deployment in the Reef server; serve through Spindle's sampler.
 
     The deployment's model is the base's repo (``training.options.base``), which the Spindle deployment's
-    full-parameter engine names as its ``model``.
+    full-parameter engine names as its ``model``; ``inference.model-path`` may be left unset (``configured_model``).
     """
 
     component_type = "reef.train.spindle_backend.launch:spindle_full_component_factory"
@@ -40,6 +41,10 @@ class SpindleFullDeployment(TinkerObjectivesDeployment):
         if not os.environ.get(spindle.api_key_env, "").strip():
             raise DeployConfigError(f"Spindle requires the environment variable {spindle.api_key_env}")
         return super().prepare(config, settings)
+
+    def configured_model(self, settings: Mapping[str, Any]) -> str | None:
+        """The repository of ``training.options.base``."""
+        return spindle_full_settings(settings["training_backend_options"]).base_revision.repo
 
     def trainer_serving_config(self, settings: Mapping[str, Any]) -> dict[str, Any]:
         """Spindle's sampler, which serves each full-parameter snapshot with the training settings' key."""
@@ -54,7 +59,7 @@ class SpindleFullDeployment(TinkerObjectivesDeployment):
         }
 
 
-class SpindleFullComponentFactory(TinkerObjectivesFactory):
+class SpindleFullComponentFactory(TrainingComponentFactory):
     """Build the in-process Spindle full-parameter training component."""
 
     kind = SpindleFullDeployment.component_type
@@ -64,7 +69,7 @@ class SpindleFullComponentFactory(TinkerObjectivesFactory):
 
     def facts(self, config: Mapping[str, Any], model_path: str, environ: Mapping[str, str]) -> TrainingBackendFacts:
         """The ``SpindleFullFacts`` of the config's settings: no SDK client, sampler, exporter or API key."""
-        return SpindleFullFacts.of(model_path, SpindleFullSettings(**self.settings_values(config)))
+        return SpindleFullFacts.of(model_path, SpindleFullSettings(**settings_values(config)))
 
     def __call__(self, config: Mapping[str, Any], model_path: str, environ: Mapping[str, str]) -> TrainingComponent:
         from reef.integration.tinker.sampling import TinkerSDKSampler
@@ -72,7 +77,7 @@ class SpindleFullComponentFactory(TinkerObjectivesFactory):
         from reef.train.spindle_backend.export import ModalCheckpointExporter
         from reef.train.tinker_backend.client import TinkerSDKClient
 
-        settings = SpindleFullSettings(**self.settings_values(config))
+        settings = SpindleFullSettings(**settings_values(config))
         key = environ.get(settings.api_key_env)
         if not key:
             raise ValueError(f"Spindle requires the environment variable {settings.api_key_env}")
@@ -93,7 +98,6 @@ class SpindleFullComponentFactory(TinkerObjectivesFactory):
                 client,
                 ModalCheckpointExporter(settings),
                 sampler=sampler,
-                objectives=self.objectives(config),
             )
         except BaseException:
             client.close()

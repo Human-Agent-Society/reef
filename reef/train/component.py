@@ -33,7 +33,7 @@ from typing import Any, Literal, cast
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import base_root_of
-from reef.artifact.components import ArtifactLayout
+from reef.artifact.components import ArtifactLayout, ComponentSpec
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.repository import DefaultStart
 from reef.core.config import ConfiguredFactory
@@ -114,7 +114,8 @@ class TrainingJob:
     trainer names none. ``previous_job_id`` is the last job whose end the trainer committed, or None before the
     first: a component whose state advances also in a job that saves no checkpoint, such as a harness, continues the
     state after it. ``train_from_artifact_id`` is the artifact that ``start`` came from, or None when the trainer did
-    not give it. Reef's job listing reads it; a component does not need it.
+    not give it. Reef's job listing reads it; a component does not need it. ``model`` is the model that the
+    scenario names, or None for a scenario that names none; a harness binds its runs to it.
 
     Reef makes the value and names the job with ``job_id_for``, so a retry of
     the same request has the same ID. A component reads it in ``submit``.
@@ -130,6 +131,7 @@ class TrainingJob:
     component: str | None = field(default=None, kw_only=True)
     previous_job_id: str | None = field(default=None, kw_only=True)
     train_from_artifact_id: str | None = field(default=None, kw_only=True)
+    model: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.job_id, str) or not self.job_id:
@@ -144,7 +146,7 @@ class TrainingJob:
             raise TypeError("TrainingJob.data must be a JobDataRef")
         if not isinstance(self.parameters, Mapping):
             raise TypeError("TrainingJob.parameters must be a mapping")
-        for name in ("request_id", "component", "previous_job_id", "train_from_artifact_id"):
+        for name in ("request_id", "component", "previous_job_id", "train_from_artifact_id", "model"):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value):
                 raise ValueError(f"TrainingJob.{name} must be a non-empty string or None")
@@ -351,11 +353,14 @@ class TrainingBackendFacts(ABC):
     ``name``, ``artifact_format``, ``shares_scenarios`` and ``concurrent_jobs`` equal the component's,
     ``parameters_schema(kind)`` equals ``component.parameters_schema(kind)``, ``check_root_start(root)`` raises
     exactly when ``component.root_start(root)`` raises, and ``check_import_start(artifact_dir)`` exactly when
-    ``component.import_start(artifact_dir)`` raises, each with the same message. The component holds a value and
-    answers these members from it, so the two cannot differ. Only the facts state the default start: the
-    component has no ``default_start`` and no ``default_start_inputs``. ``default_start().inputs`` equals
-    ``default_start_inputs``, and ``component.root_start`` accepts a root that holds ``default_start()``: the
-    component starts training from the files that the facts write.
+    ``component.import_start(artifact_dir)`` raises, each with the same message. ``builtin_algorithms``, when it is
+    not None, holds exactly the names, without ``:``, that the component resolves as a job's ``objective``
+    (``reef.train.objectives.resolve_algorithm``). The component holds a value and answers these members from it,
+    and the facts read the built-in names from the table that the component resolves them with, so the two cannot
+    differ. Only the facts state the default start: the component has no ``default_start`` and no
+    ``default_start_inputs``. ``default_start().inputs`` equals ``default_start_inputs``, and
+    ``component.root_start`` accepts a root that holds ``default_start()``: the component starts training from the
+    files that the facts write.
 
     A member reads at most the settings, the files that a caller hands it (``check_root_start`` reads the root
     snapshot's files), and local paths that the settings name. ``check_root_start`` and ``check_import_start``
@@ -410,6 +415,29 @@ class TrainingBackendFacts(ABC):
         scenario's first job from a root that holds these files (``TrainingComponent.root_start``).
         """
 
+    @property
+    def trains_scenario_models(self) -> bool:
+        """Whether the backend trains each scenario from the model that the scenario names (``model_start``).
+
+        False, the default: every scenario starts from the model of the backend's configuration.
+        """
+        return False
+
+    def model_start(self, model: str) -> DefaultStart:
+        """The default start of a scenario that names ``model``: as ``default_start``, with ``model`` in place of
+        the configured model in its files and its ``inputs``. ``check_root_start`` accepts a root of it.
+
+        Raise ``ValueError`` when the backend trains only its configured model, as the default does.
+        """
+        raise ValueError("this training backend trains only the model of its configuration")
+
+    def component_spec(self) -> ComponentSpec:
+        """The scenario component that the backend's jobs train, as the facts alone declare it: its files, its
+        kind and its import layout. The default declares none of these; the deployment's live objects add what
+        only they know, such as the kind of the weights that the runtime serves
+        (``reef.control.scenario.live_objects.scenario_components``)."""
+        return ComponentSpec()
+
     @abstractmethod
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
         """The JSON Schema of the complete parameters of a job of ``kind`` samples, or None when the backend
@@ -428,10 +456,37 @@ class TrainingBackendFacts(ABC):
         the component answers the same.
 
         Purpose: the job loop merges the result under the parameters of each job that it submits
-        (``reef.train.jobs.JobLoop.submit``), so a job's parameters name every value that trains it. They stay out
+        (``reef.control.trainers.job_loop.JobLoop.submit``), so a job's parameters name every value that trains it. They stay out
         of the job's ID (``JobLoop.job_id``).
         """
         return {}
+
+    @property
+    def algorithm_backend(self) -> str | None:
+        """The ``WeightAlgorithm.backend`` key of the algorithm classes that the backend runs, or None for a backend
+        that runs only its built-in algorithms. The default is None.
+
+        Purpose: a weight recipe names the class of its algorithm for each backend. Control gives each job the
+        reference of the class of this key as its ``objective`` (``WeightTrainingRecipe.parameters_by_kind``), and
+        refuses a recipe that has no such class (``reef.control.scenario.live_objects.check_recipe_objects``). A
+        recipe that names its algorithm by a name needs it in ``builtin_algorithms``.
+        """
+        return None
+
+    @property
+    @abstractmethod
+    def builtin_algorithms(self) -> frozenset[str] | None:
+        """The names of the backend's built-in algorithms: each name, without ``:``, that a job's ``objective`` can
+        give; or None for a backend whose names depend on each job and that checks a job's ``objective`` only when it
+        admits the job, such as a backend whose jobs each name their own training image. A job names any other
+        algorithm by the ``package.module:Name`` reference of its class, which the backend imports when it checks
+        the job. A backend that runs no weight algorithm states an empty set.
+
+        Purpose: control refuses a recipe whose jobs name another algorithm by a name when it mounts the recipe
+        (``reef.control.scenario.live_objects.check_recipe_objects``), so the error comes before any job uses data.
+        With None, control checks no name at mount. Every backend states its names, or None: a default would refuse
+        every name, such as ``sft``, of a backend that forgot to state them.
+        """
 
     @property
     @abstractmethod

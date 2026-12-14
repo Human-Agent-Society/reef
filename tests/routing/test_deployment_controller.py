@@ -769,7 +769,6 @@ def test_partial_prepare_failure_keeps_lock_until_safe_cleanup(
     manifest = tmp_path / "manifest.yaml"
     manifest.write_text(json.dumps(routing_manifest("http://127.0.0.1:9")), encoding="utf-8")
     settings = ServiceSettings(
-        recipe="base",
         host="127.0.0.1",
         tokens=("unit-token",),
         routing_manifest=str(manifest),
@@ -803,7 +802,6 @@ def preparing_controller(
     manifest = tmp_path / "manifest.yaml"
     manifest.write_text(json.dumps(routing_manifest("http://127.0.0.1:9", image=image)), encoding="utf-8")
     settings = ServiceSettings(
-        recipe="base",
         host="127.0.0.1",
         tokens=("unit-token",),
         routing_manifest=str(manifest),
@@ -1047,7 +1045,7 @@ def test_invalid_candidate_cannot_touch_an_existing_generation(
         raise ValueError("invalid routing candidate")
 
     case.controller.service = ServiceSettings(
-        recipe="base", host="127.0.0.1", tokens=("test-token",), routing_manifest="invalid.yaml"
+        host="127.0.0.1", tokens=("test-token",), routing_manifest="invalid.yaml"
     ).routed_service()
     monkeypatch.setattr(controller_module.sys, "platform", "linux")
     monkeypatch.setattr(case.controller, "validate_candidate", invalid_candidate)
@@ -1075,7 +1073,7 @@ def test_the_open_budget_covers_each_provider_check_and_preview_with_the_childs_
     policy = RoutingDeploymentSettings(deployment_id="unit-routing", selection_timeout_seconds=7)
     controller = RoutingDeploymentController(
         policy,
-        ServiceSettings(recipe="base", inference_timeout_s=inference_timeout_s).routed_service(),
+        ServiceSettings(inference_timeout_s=inference_timeout_s).routed_service(),
         FakeRuntime([]),
         registry_root=tmp_path / "registry",
     )
@@ -1092,7 +1090,7 @@ def test_routing_requires_a_deployment_identity(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="deployment_id"):
         RoutingDeploymentController(
             RoutingDeploymentSettings(),
-            ServiceSettings(recipe="base").routed_service(),
+            ServiceSettings().routed_service(),
             FakeRuntime([]),
             registry_root=tmp_path,
         )

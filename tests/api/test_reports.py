@@ -13,17 +13,23 @@ from typing import Any
 import jsonschema
 import pytest
 
-from recipes.sdpo import SDPOReport
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTTDSettings
-from reef.api.request_handling import normalize_request_payload
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.api.request_handling import normalize_request_payload
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.base import Recipe
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
-from reef.core.reports import Report, ReportValidationError, ScoredRolloutReport, TeacherContextReport
+from reef.core.reports import (
+    GridRolloutReport,
+    Report,
+    ReportValidationError,
+    ScoredRolloutReport,
+    TeacherContextReport,
+)
 from reef.core.reports.any_component import AnyComponentReport, any_component_report
 from reef.core.reports.base import JSON_SCHEMA_DIALECT
-from reef.recipe.base import Recipe
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import PipelineContext
@@ -286,7 +292,9 @@ SHIPPED_REPORT_BODIES: dict[str, dict[str, Any]] = {
     "TTTDGroupedRolloutReport": TTTDGroupedRolloutReport(
         score=1.0, step=0, group=1, rollout=2, groups_per_step=2, rollouts_per_group=3
     ).to_dict(),
-    "SDPOReport": SDPOReport(teacher_context="feedback", score=0.5, step=0, group=1, rollout=2).to_dict(),
+    "GridRolloutReport": GridRolloutReport(
+        teacher_context="feedback", score=0.5, step=0, group=1, rollout=2
+    ).to_dict(),
 }
 
 
@@ -365,10 +373,10 @@ def test_json_schema_agrees_with_control_for_each_shipped_report_type() -> None:
 def _dispatcher(recipe: Recipe, name: str, *, record_dir: Path | None = None) -> Dispatcher:
     root = Path(tempfile.mkdtemp(prefix="reef-artifacts-"))
     return Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(directory=root / "repository"),
         scenario_storage=SQLiteScenarioStorage(record_dir),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
 
 
@@ -414,11 +422,11 @@ def test_undeclared_recipe_keeps_open_ingress_via_anyreport() -> None:
 
 def test_tttd_raises_for_grid_mismatch_and_schema_violations() -> None:
     context = PipelineContext("discovery", report_type=TTTDGroupedRolloutReport)
-    record2sample = TTTDSamples(context, TTTDSettings(groups_per_step=2, rollouts_per_group=3))
+    samples = TTTDSamples(context, TTTDSettings(groups_per_step=2, rollouts_per_group=3))
     processor = TrainingPipeline(
         context,
-        samples=record2sample,
-        sample2job=TTTDJobData(context, record2sample, None, None),
+        samples=samples,
+        jobs=TTTDJobData(context, samples, None, None),
     )
     processor.push(
         AgentRecord.create(

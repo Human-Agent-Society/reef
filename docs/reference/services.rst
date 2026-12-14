@@ -1,14 +1,14 @@
 Services
 ========
 
-A Reef deployment runs six services. ``reef serve`` runs all of them in one process, and ``reef serve --service NAME`` runs one (`Split the services <../user-guide/production.rst#split-the-services>`__). The services never call each other. They share one store, and a service asks another for work by adding an item to a work queue in that store. The other service runs the item and stores a result.
+A Reef deployment runs seven services. ``reef serve`` runs all of them in one process, and ``reef serve --service NAME`` runs one (`Split the services <../user-guide/production.rst#split-the-services>`__). A service asks another for work by adding an item to a queue. The other service runs the item and stores a result. Services use SQL directly by default. Split deployments can try the `internal domain APIs <data-service-rest/overview.rst#running-the-domain-apis>`__ on the data service.
 
 .. figure:: ../assets/services-light.svg
-   :alt: The six services around the shared store and the queues between them. Clients call inference, which forwards each call to the engine and appends its record. Control runs each scenario's recipe and its trainers, commits versions and adds the work of the other services to their queues. Training and evaluation take work from their queues; data and harness answer their routes and ask control to commit. No service calls another.
+   :alt: The seven services around the shared store and the queues between them. Clients call inference, which forwards each call to the engine and appends its record. Control runs the trainers, commits versions and adds the work of the other services to their queues. Samples, training and evaluation take work from their queues. Data and harness answer their routes and ask control to commit.
 
 ``reef serve`` also starts processes that are not services: a local inference engine, the processes of a training backend, and the generator of a ``generator`` section. They have no contract here.
 
-This page is generated from ``reef/api/contracts.py`` (``python .github/scripts/check_service_reference.py --write``). Each queue's messages are typed in the code (``reef.core.messages``), so a producer and a reader of a queue use the same fields.
+This page is generated from ``reef/data/contracts.py`` (``python .github/scripts/check_service_reference.py --write``). Each queue's messages are typed in the code (``reef.core.messages``), so a producer and a reader of a queue use the same fields.
 
 .. list-table::
    :header-rows: 1
@@ -19,13 +19,17 @@ This page is generated from ``reef/api/contracts.py`` (``python .github/scripts/
      - Takes work from
      - Adds work to
    * - `control`_
-     - Owns the scenarios and runs their recipes: it accepts records and reports, turns new records into samples, runs the trainers that turn samples into training jobs, commits new versions, decides which version serves, and queues work for the other services.
+     - Owns the scenarios: it accepts records and reports, runs the trainers, commits new versions, decides which version serves, and queues work for the other services. Each trainer reads the new records, groups them into record sets, and turns the samples of the sets into training jobs.
      - `samples`_, `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
      - `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `scenario_deletes`_
    * - `inference`_
      - Starts the engines for the versions that each scenario serves, answers model requests, and appends a record for each request.
      - `serving`_, `inference-owner`_
      - `serving`_, `inference-owner`_
+   * - `samples`_
+     - Makes the samples of the record sets that control formed, with the samples class that control names, and runs the task generation rounds of a generated-task trainer. It keeps nothing between items. In a process that also runs control, control makes the samples of a class that calls no model itself.
+     - `samples`_
+     - `samples`_
    * - `training`_
      - Runs training jobs and the checks before them on the training backend, and saves checkpoints.
      - `jobs`_, `training_checks`_
@@ -49,7 +53,7 @@ The services
 control
 ~~~~~~~
 
-Owns the scenarios and runs their recipes: it accepts records and reports, turns new records into samples, runs the trainers that turn samples into training jobs, commits new versions, decides which version serves, and queues work for the other services.
+Owns the scenarios: it accepts records and reports, runs the trainers, commits new versions, decides which version serves, and queues work for the other services. Each trainer reads the new records, groups them into record sets, and turns the samples of the sets into training jobs.
 
 - **HTTP:** The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status (HTTP API reference), and the harness routes. In one process with other services, it also answers their routes.
 - **Takes work from:** `samples`_, `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
@@ -57,11 +61,12 @@ Owns the scenarios and runs their recipes: it accepts records and reports, turns
 - **Stores:**
 
   - scenario storage: records, commits and settings
-  - data store: writes samples, and training job data
+  - task stores: writes a generated-task trainer's results; its recipe code reads them through the data service when the deployment sets data.url
+  - data store: samples and training job data
   - artifact repository: commits and activation
   - coordination store: served models, the control lease and the work queues
 
-- **What a recipe adds:** The report type (``Recipe.report``), the class that makes the samples (``Recipe.samples``) with the task generator of a generated-task recipe, and the class that makes the data of a job (``Recipe.jobs``). The deployment's activation rule decides whether a new version serves.
+- **What a recipe adds:** The report type (``Recipe.report``), the samples class's choices of which records form a set (``Recipe.samples``), when a generated-task recipe runs a task generation round, and the class that makes the data of a job (``Recipe.jobs``). The scenario's activation rule, from its recipe, decides whether a new version serves.
 - **Control lease:** Needs the control lease. Standbys wait for it; an instance that loses it stops.
 - **Scaling:** One active instance and any number of standbys. A standby takes over within 10 seconds after a normal stop, and after a crash when the 30-second control lease runs out.
 
@@ -79,9 +84,27 @@ Starts the engines for the versions that each scenario serves, answers model req
   - scenario storage: appends records
   - artifact repository: stages snapshots in ``storage.artifact-cache-dir``
 
-- **What a recipe adds:** The artifact components (``Recipe.build_components``): what a version holds and how to load it.
+- **What a recipe adds:** The artifact components (``reef.control.scenario.live_objects.scenario_components``): what a version holds and how to load it.
 - **Control lease:** No control lease. One replica holds the ``inference-owner`` item and starts the engines.
 - **Scaling:** Any number of replicas answer requests. One of them owns the engines; when it stops, another replica takes the ``inference-owner`` item and starts the engines of each scenario again.
+
+samples
+~~~~~~~
+
+Makes the samples of the record sets that control formed, with the samples class that control names, and runs the task generation rounds of a generated-task trainer. It keeps nothing between items. In a process that also runs control, control makes the samples of a class that calls no model itself.
+
+- **HTTP:** None besides ``GET /healthz``.
+- **Takes work from:** `samples`_
+- **Adds work to:** `samples`_
+- **Stores:**
+
+  - scenario storage: reads the records and the task stores of each item's scenario
+  - task store: a round writes the candidates and publishes the tasks that it generated
+  - data store: reads the records that a scenario uses from other scenarios
+
+- **What a recipe adds:** The samples class (``Recipe.samples``): its ``make_samples``, a judge that it calls there, and the task generator of a generated-task recipe. The class and the generator must be importable in the process.
+- **Control lease:** No control lease.
+- **Scaling:** Any number of replicas. They share the ``make_samples`` and ``generate_tasks`` items; the ``generate_tasks`` items of one trainer run one at a time.
 
 training
 ~~~~~~~~
@@ -124,7 +147,7 @@ data
 
 Stores the data items of each user: uploads, imports and exports, sets and collections. It also answers the read routes of each scenario.
 
-- **HTTP:** The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files, and the scenario read routes.
+- **HTTP:** The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files, the scenario read routes and optional internal REST APIs for training, evaluations, samples, records and serving under ``/internal/v1``.
 - **Takes work from:** `data`_
 - **Adds work to:** `data`_, `data_sync`_
 - **Stores:**
@@ -149,7 +172,7 @@ Answers the harness client: it gives the current harness tree and queues the tre
 
   - scenario storage and artifact repository: reads commits and artifacts
 
-- **What a recipe adds:** The harness adapter of the harness recipe. The service refuses a recipe without a harness.
+- **What a recipe adds:** Whether the scenario's recipe trains a harness: the service answers a scenario whose recipe trains none with 404. The deployment's ``harness`` section selects the adapter.
 - **Control lease:** No control lease. An import waits up to 30 seconds for control to commit it.
 - **Scaling:** Any number of replicas.
 
@@ -264,10 +287,10 @@ Hold the inference runtime: only the inference worker that holds this item start
 ``samples``
 ~~~~~~~~~~~
 
-The record selections of each trainer, one at a time per trainer; each turns new records into samples.
+The record selections of each trainer, one at a time per trainer, each of which turns new records into samples; the samples of record sets that control formed; and the jobs of a trainer's task generation rounds, one at a time per trainer.
 
-- **Added by:** `control`_
-- **Run by:** `control`_
+- **Added by:** `control`_, `samples`_
+- **Run by:** `control`_, `samples`_
 
 ``record_selection`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -290,7 +313,7 @@ Make samples of the records that one trainer has not used yet, and store them as
    ``changed`` : boolean
        whether the selection gave the trainer something new to build a job from: a new stored sample or a new training request. It is true when ``samples_created`` is more than 0.
    ``background`` : boolean
-       whether background work of the stages still runs, so that control's samples worker looks again later.
+       whether background work of the stages still runs, so that the samples service looks again later.
    ``records_read`` : integer or null
        the records that the attempt replayed, ignored records included, from 0; null when unavailable.
    ``samples_created`` : integer or null
@@ -300,9 +323,77 @@ Make samples of the records that one trainer has not used yet, and store them as
    ``record_sequences`` : list of integer or null
        ``[first, last]``, the first and last data sequence of the scenario's own records that the attempt read, with ``1 <= first <= last``; null when it read none of them.
 
+``make_samples`` items
+^^^^^^^^^^^^^^^^^^^^^^
+
+Make the samples of record sets that control formed, with the samples class that the item names.
+
+**Payload**
+
+.. container:: config
+
+   ``component`` : string
+       the non-empty name of the trainer's component.
+   ``trainer`` : string
+       the trainer's key in its scenario: empty for a scenario with one trainer, else ``component``. The samples class reads the task stores and the samples of that trainer.
+   ``samples`` : string
+       the samples class, as ``package.module:ClassName``.
+   ``samples_config`` : object
+       the config that the class parses in ``Samples.from_config``.
+   ``report_type`` : string or null
+       the recipe's report type, as ``package.module:ClassName``; null for a recipe without one.
+   ``sets`` : list of object
+       one or more ``SetToMake`` with distinct set IDs.
+   ``source`` : string or null, optional
+       the digest of the recipe source that ``samples`` is a class of (``reef.control.recipe.sources``); null or absent for an installed class. Only a sample worker builds such a class (``SampleMaker``).
+
+**Result**
+
+.. container:: config
+
+   ``sets`` : list of object
+       one ``MadeSet`` for each set of the item's ``SampleWork``, in the same order.
+
+``generate_tasks`` items
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+Run one job of a trainer's task generation rounds: a generation, or a delivery of results to the generator.
+
+**Payload**
+
+.. container:: config
+
+   ``component`` : string
+       the non-empty name of the trainer's component.
+   ``trainer`` : string
+       the trainer's key in its scenario: empty for a scenario with one trainer, else ``component``. The job uses the trainer's task store.
+   ``samples`` : string
+       the samples class, a ``GeneratedTaskSamples``, as ``package.module:ClassName``.
+   ``samples_config`` : object
+       the config that the class parses in ``Samples.from_config``.
+   ``report_type`` : string or null
+       the recipe's report type, as ``package.module:ClassName``; null for a recipe without one.
+   ``generation`` : integer or null
+       the non-negative number of the generation to run; null for a job that only sends the generator the results that it has not received.
+   ``source_record_ids`` : list of string
+       the distinct IDs of the round's source records, in the order that the generator gets them; empty for a delivery, and for a generation without sources.
+   ``generation_settings`` : object or null
+       the settings of the recipe's generation runner (``GenerationSettings``). The service builds the runner from them and builds no samples class. Null, or no key, in an item of an older control, which the service runs with the samples class.
+
+**Result**
+
+.. container:: config
+
+   ``generation`` : integer or null
+       the generation of the item's ``TaskWork``; null for a delivery.
+   ``is_complete`` : boolean
+       whether the generation is complete in the task store; true for a delivery.
+   ``error`` : string
+       empty, or the failure: of the generation's last attempt for an incomplete generation, why a complete generation ended after its failed attempts, or a delivery to the generator that failed.
+
 Metadata keys:
 
-- ``trigger:<name>``: A number: when the trigger <name> (one of TRIGGERS) first asked for the selection, in seconds since the epoch. The sample processing pages list them, and control's samples worker drops a deleted scenario when the trigger delete asked.
+- ``trigger:<name>``: A number: when the trigger <name> (one of TRIGGERS) first asked for the selection, in seconds since the epoch. The sample processing pages list them, and the samples service drops a deleted scenario when the trigger delete asked.
 - ``progress``: A SelectionProgress: the counts so far of the attempt that runs. The sample processing pages show the counts of the current attempt.
 - ``background_poll_seconds``: A number: the seconds that the selection waited before it looked again at background work. The samples worker doubles it for the next look while nothing changes.
 
@@ -339,6 +430,8 @@ Train once on what the person asked for; the item ID is the request ID, and the 
        the distinct non-empty IDs of the samples that the request's job trains; not empty when present. Left out when empty; missing reads as none.
    ``train_from`` : string
        the non-empty ID of the artifact that the request's job starts from. Left out when null; when it is missing, the job starts from the scenario's training start.
+   ``isolated`` : boolean
+       true for a recipe's candidate job. Requires ``train_from``. Its checkpoints never activate automatically. Left out when false, the default.
 
 **Result**
 
@@ -384,6 +477,8 @@ Run one training job on the named training component, and record each checkpoint
        the non-empty ID of the last job whose end the trainer committed. Missing reads as null.
    ``train_from_artifact_id`` : string or null
        the non-empty ID of the artifact that the start came from. Missing reads as null.
+   ``model`` : string or null
+       the non-empty model that the scenario names, or null for the deployment's. Missing reads as null.
 
 **Result**
 
@@ -489,8 +584,8 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
        the model that inference serves for the candidate (``PolicyModel``): ``name`` (non-empty string) and ``adapter`` (a non-empty string, the location of a LoRA adapter, or null).
    ``agent`` : object or null
        the Harbor agent configuration; null when ``tree`` is the harness.
-   ``environment`` : string
-       the non-empty Harbor environment type, such as ``docker`` or ``e2b``.
+   ``sandbox`` : string
+       the non-empty Harbor environment type of the task's sandbox, such as ``docker`` or ``e2b``. A rollout that an older Reef queued holds it as ``environment``.
    ``selection`` : object
        the artifact selection that serves the candidate: each component name mapped to an artifact ID (a string).
    ``tree`` : object or null
@@ -498,7 +593,7 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
    ``log_probs`` : boolean
        whether the model calls ask for log probabilities. Missing reads as false.
    ``owner`` : string or null
-       on ``e2b``, the non-empty owner that the scenario's record stored when control accepted the evaluation; null when the record stored none, and on every other environment. Missing reads as null.
+       on ``e2b``, the non-empty owner that the scenario's record stored when control accepted the evaluation; null when the record stored none, and on every other sandbox. Missing reads as null.
    ``requires_prepared_templates`` : boolean
        whether the rollout runs a trial only from its task's prepared templates; true only on ``e2b``. Missing reads as false.
    ``task_digest`` : string
@@ -517,7 +612,7 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
    ``trial_exception`` : string or null
        the class name of the error that ended the trial, as Harbor recorded it, such as ``AgentTimeoutError`` for a scored rollout whose agent ran out of the task's time; null for a trial with no error and for a trial with no result file. Missing reads as null.
    ``truncated_calls`` : integer or null
-       the agent calls of the attempt whose reply a token limit cut short (``TRUNCATED_REASONS``), among the calls of the attempt that the worker gave to the store: those that the attempt's ``agent_calls`` counts. Missing reads as null: the result is older than these two keys, so how its trial ended is unknown, and its null ``trial_exception`` does not mean "no error".
+       the agent calls of the attempt whose reply a token limit cut short (``TRUNCATED_FINISH_REASONS``), among the calls of the attempt that the worker gave to the store: those that the attempt's ``agent_calls`` counts. Missing reads as null: the result is older than these two keys, so how its trial ended is unknown, and its null ``trial_exception`` does not mean "no error".
 
 ``evaluation_task_template`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -546,8 +641,8 @@ Build the e2b sandbox templates of one task of an evaluation before its rollouts
        the model that inference serves for the candidate (``PolicyModel``): ``name`` (non-empty string) and ``adapter`` (a non-empty string, the location of a LoRA adapter, or null).
    ``agent`` : object or null
        the Harbor agent configuration; null when ``tree`` is the harness.
-   ``environment`` : string
-       the non-empty Harbor environment type, such as ``docker`` or ``e2b``.
+   ``sandbox`` : string
+       the non-empty Harbor environment type of the task's sandbox, such as ``docker`` or ``e2b``. A rollout that an older Reef queued holds it as ``environment``.
    ``selection`` : object
        the artifact selection that serves the candidate: each component name mapped to an artifact ID (a string).
    ``tree`` : object or null
@@ -555,7 +650,7 @@ Build the e2b sandbox templates of one task of an evaluation before its rollouts
    ``log_probs`` : boolean
        whether the model calls ask for log probabilities. Missing reads as false.
    ``owner`` : string or null
-       on ``e2b``, the non-empty owner that the scenario's record stored when control accepted the evaluation; null when the record stored none, and on every other environment. Missing reads as null.
+       on ``e2b``, the non-empty owner that the scenario's record stored when control accepted the evaluation; null when the record stored none, and on every other sandbox. Missing reads as null.
    ``requires_prepared_templates`` : boolean
        whether the rollout runs a trial only from its task's prepared templates; true only on ``e2b``. Missing reads as false.
    ``task_digest`` : string
@@ -575,6 +670,8 @@ Metadata keys:
 - ``waits_for_retry``: true on a final rollout item that runs again once max_concurrent_rollouts lets it, else false or missing. Control writes it for a retry or a resume; the evaluation worker writes it when it parks a rollout that found no capacity, whose error is then 'waiting for capacity' and which waits until its available_at. Control reads it.
 - ``retry_stopped``: on the first rollout item and each rollout item that a retry of a failure stop ran again, the number of rollouts that the stop left unstarted, which wait for a resume; false or missing otherwise. Control writes it, reads it, and sets it to false on a resume.
 - ``agent_calls``: an object of each attempt, as a decimal string, to the number of agent calls that it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls check them against it (agent_calls_kept).
+- ``sandbox_requeue_count``: number of times the worker requeued this rollout at the sandbox provider's request without consuming a retry. Defaults to 0.
+- ``sandbox_stop_record``: provider record used to stop the attempt's sandboxes and confirm they are gone before the rollout runs again. Null or absent when no stop is pending.
 
 ``data``
 ~~~~~~~~
@@ -668,7 +765,7 @@ The syncs that the data service asks control for after each data write, one for 
 ``data_sync`` items
 ^^^^^^^^^^^^^^^^^^^
 
-Sync the item's scenario, when it is loaded and has the owner, with the owner's items: wake its trainers and ask control's samples worker for a selection.
+Sync the item's scenario, when it is loaded and has the owner, with the owner's items: wake its trainers, whose record selections read the new and changed items.
 
 **Payload**
 
@@ -723,7 +820,7 @@ The cleanups of deleted scenarios, one queued item for each scenario; every serv
 ``scenario_delete`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Remove what Reef keeps of the item's scenario once its delete marked it, ask the training service to remove what it keeps, and wait for the scenario's sample selections to end.
+Remove what Reef keeps of the item's scenario once its delete marked it, and ask the training and samples services to remove what they keep.
 
 **Payload**: an empty object, ``{}``.
 

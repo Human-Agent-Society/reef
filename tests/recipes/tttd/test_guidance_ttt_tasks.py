@@ -236,11 +236,11 @@ def test_rejected_bootstrap_never_creates_an_archive(judge_endpoint, monkeypatch
 
 
 def test_configuration_rejects_grid_mismatch_before_startup(tmp_path, monkeypatch):
-    config = yaml.safe_load((EXAMPLE_DIR / "serve.yaml").read_text())
-    config["training"]["options"]["global-batch-size"] = 999
-    path = tmp_path / "serve.yaml"
-    path.write_text(yaml.safe_dump(config))
-    monkeypatch.setenv("GUIDANCE_CONFIG", str(path))
+    recipe = yaml.safe_load((EXAMPLE_DIR / "recipe.yaml").read_text())
+    recipe["recipe"]["config"]["job-parameters"]["options"]["global-batch-size"] = 999
+    path = tmp_path / "recipe.yaml"
+    path.write_text(yaml.safe_dump(recipe))
+    monkeypatch.setenv("GUIDANCE_RECIPE", str(path))
     with pytest.raises(ValueError, match="global-batch-size"):
         RunConfig.load()
 

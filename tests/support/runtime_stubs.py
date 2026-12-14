@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from reef.artifact import Artifact, DefaultStart
+from reef.artifact.components import ComponentSpec
+from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import ReefError
 from reef.core.evaluation import PolicyModel
@@ -16,10 +18,10 @@ from reef.core.served_models import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
+from reef.harness.adapters import get_adapter
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceBackend, InferenceHandler, InferenceRuntime
 from reef.inference.serving import OpenedEngines, ServingEngines
-from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.storage.data.job_data import JobDataKind
 from reef.storage.data.store import DataStore
 from reef.train.component import (
@@ -30,6 +32,8 @@ from reef.train.component import (
     TrainingComponent,
     TrainingJob,
 )
+from reef.train.harness_backend.facts import HarnessFacts
+from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS as SLIME_ALGORITHMS
 
 #: The artifact format of a stub component that does not name one.
 FULL_WEIGHTS = ArtifactFormat("full")
@@ -52,6 +56,10 @@ class StubTrainingComponent(TrainingComponent):
     for :attr:`TrainingComponent.shares_scenarios`, and ``artifact_format`` for
     :attr:`TrainingComponent.artifact_format` (full weights by default). Like
     the Tinker component, it runs task jobs that carry a ``rollout`` object.
+    ``algorithm_backend`` is the key of the algorithm classes that its facts state
+    (``StubFacts``): ``slime`` by default. ``builtin_algorithms`` are the built-in names that its facts state: the
+    names of Slime's ``BUILTIN_ALGORITHMS`` by default, or None for a backend that checks each job's objective only
+    when it admits the job.
     """
 
     def __init__(
@@ -62,9 +70,15 @@ class StubTrainingComponent(TrainingComponent):
         shares_scenarios: bool = False,
         artifact_format: ArtifactFormat | None = FULL_WEIGHTS,
         job_defaults: Mapping[str, Any] | None = None,
+        algorithm_backend: str | None = "slime",
+        builtin_algorithms: frozenset[str] | None = frozenset(SLIME_ALGORITHMS),
     ) -> None:
         self.checkpoint_root = checkpoint_root
         self.backend_name = name
+        #: The ``WeightAlgorithm.backend`` key that the component's facts state: by default, Slime's classes.
+        self.algorithm_backend = algorithm_backend
+        #: The built-in algorithm names that the component's facts state.
+        self.builtin_algorithms = builtin_algorithms
         self.scenarios_shared = shares_scenarios
         self.snapshot_format = artifact_format
         self.job_parameter_defaults = dict(job_defaults or {})
@@ -273,9 +287,10 @@ class StubInferenceRuntime(InferenceRuntime):
         except ValueError:
             return None
 
-    def endpoint_model_name(self, scenario: str) -> str | None:
-        """The configured model for a snapshot without weights; None when the stub names no model."""
-        return self.served_model_name(scenario) or None
+    def endpoint_model_name(self, scenario: str, model: str | None = None) -> str | None:
+        """The scenario's model, else the configured model, for a snapshot without weights; None when neither
+        names one, as on an inference proxy."""
+        return model or self.served_model_name(scenario) or None
 
     def serve(self, artifact: Artifact) -> str:
         # A runtime makes local the artifact that it loads, as the engines of ``reef.inference.serving`` do.
@@ -296,10 +311,15 @@ class StubFacts(TrainingBackendFacts):
     gives the facts of the backend's configuration.
     """
 
-    def __init__(self, component: StubTrainingComponent) -> None:
+    def __init__(self, component: StubTrainingComponent, spec: ComponentSpec | None = None) -> None:
         if not isinstance(component, StubTrainingComponent):
             raise TypeError("StubFacts states the facts of a StubTrainingComponent")
         self.component = component
+        self.spec = ComponentSpec() if spec is None else spec
+
+    def component_spec(self) -> ComponentSpec:
+        """The component that ``spec`` declares; the default declares none of its parts."""
+        return self.spec
 
     @property
     def name(self) -> str:
@@ -331,6 +351,14 @@ class StubFacts(TrainingBackendFacts):
         return self.component.job_defaults(kind)
 
     @property
+    def algorithm_backend(self) -> str | None:
+        return self.component.algorithm_backend
+
+    @property
+    def builtin_algorithms(self) -> frozenset[str] | None:
+        return self.component.builtin_algorithms
+
+    @property
     def start_files(self) -> tuple[str, ...] | None:
         return self.component.start_files
 
@@ -339,6 +367,77 @@ class StubFacts(TrainingBackendFacts):
 
     def check_import_start(self, artifact_dir: Path) -> None:
         self.component.check_import_start(artifact_dir)
+
+
+class DeclaredFacts(TrainingBackendFacts):
+    """The facts of a backend that runs no job and declares one component, ``spec``.
+
+    A test gives the value to ``LiveObjects.training_facts`` or ``LiveObjects.harness_facts``, so that the
+    deployment declares the component (``reef.control.scenario.live_objects.scenario_components``) and the
+    scenario's recipe trains nothing. The default start is ``start``; every root and import passes the checks.
+    """
+
+    def __init__(
+        self, spec: ComponentSpec | None = None, start: DefaultStart | None = None, *, name: str = "declared"
+    ) -> None:
+        self.spec = ComponentSpec() if spec is None else spec
+        self.start = DefaultStart() if start is None else start
+        self.backend_name = name
+
+    @property
+    def name(self) -> str:
+        return self.backend_name
+
+    @property
+    def artifact_format(self) -> ArtifactFormat | None:
+        return None
+
+    @property
+    def shares_scenarios(self) -> bool:
+        return True
+
+    @property
+    def builtin_algorithms(self) -> frozenset[str]:
+        return frozenset()
+
+    @property
+    def concurrent_jobs(self) -> bool:
+        return False
+
+    @property
+    def default_start_inputs(self) -> Mapping[str, str]:
+        return self.start.inputs
+
+    def default_start(self) -> DefaultStart:
+        return self.start
+
+    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
+        return None
+
+    def component_spec(self) -> ComponentSpec:
+        return self.spec
+
+    @property
+    def start_files(self) -> None:
+        return None
+
+    def check_root_start(self, root: ScenarioRoot) -> None:
+        return None
+
+    def check_import_start(self, artifact_dir: Path) -> None:
+        return None
+
+
+def served_weights_live(runtime: InferenceRuntime, **live: Any) -> LiveObjects:
+    """The live objects of a test deployment whose runtime serves a ``weights`` component that no job trains:
+    ``runtime`` and ``DeclaredFacts`` as the facts of the training backend, with the other fields ``live``."""
+    return LiveObjects(runtime=runtime, training_facts=DeclaredFacts(), **live)
+
+
+def served_harness_live(adapter: str = "pi", **live: Any) -> LiveObjects:
+    """The live objects of a test deployment that declares a ``harness`` component of ``adapter`` that no job
+    trains: the harness facts of the adapter, with the other fields ``live``."""
+    return LiveObjects(harness_facts=HarnessFacts(get_adapter(adapter)), **live)
 
 
 def live_objects(
@@ -372,11 +471,11 @@ def job_sized_stages(
 ) -> PipelineSettings:
     """The stages of ``spec`` configured by a deployment ``pipeline`` section, with ``job_samples`` set.
 
-    A weight recipe needs ``pipeline.sample2job.config.job_samples``; a ``job_samples`` in ``section`` wins.
+    A weight recipe needs ``pipeline.jobs.config.job_samples``; a ``job_samples`` in ``section`` wins.
     """
     stages = {key: dict(value) for key, value in (section or {}).items()}
-    sample2job = stages.setdefault("sample2job", {})
-    sample2job["config"] = {"job_samples": job_samples, **sample2job.get("config", {})}
+    jobs = stages.setdefault("jobs", {})
+    jobs["config"] = {"job_samples": job_samples, **jobs.get("config", {})}
     return PipelineSettings.from_setting(stages, spec=spec, environ={})
 
 

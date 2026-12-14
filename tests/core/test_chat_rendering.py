@@ -55,6 +55,21 @@ def test_copied_context_trains_nothing_and_the_steps_after_the_last_trained_turn
     assert rendered.loss_mask == [1]
 
 
+def test_a_turn_whose_call_ended_abnormally_is_context_and_trains_nothing() -> None:
+    truncated = {"extra": {"finish_reason": "length"}}
+    (rendered,) = render_trajectory(
+        CharTemplate(),
+        trajectory(
+            step("user", "q"),
+            step("agent", "a", metrics=truncated),
+            step("user", "r"),
+            step("agent", "b", metrics={"extra": {"finish_reason": "stop"}}),
+        ),
+    )
+    assert rendered.tokens == [2, 213, 9, 197, 2, 214, 9, 198]
+    assert rendered.loss_mask == [1]
+
+
 def test_the_agent_tools_render_with_every_part() -> None:
     template = CharTemplate()
     tools = [{"type": "function", "function": {"name": "bash", "parameters": {}}}]
@@ -66,6 +81,7 @@ def test_the_agent_tools_render_with_every_part() -> None:
     ("steps", "error"),
     [
         ((step("user", "q"), step("agent", "a", is_copied_context=True)), "agent steps to train"),
+        ((step("user", "q"), step("agent", "a", metrics={"extra": {"finish_reason": "abort"}})), "ended abnormally"),
         ((step("agent", "a"),), "before its first trained agent step"),
         ((step("user", "q"), step("agent", "a", is_copied_context="yes")), "must be a boolean"),
     ],
@@ -157,3 +173,23 @@ def test_a_sample_renders_with_the_template_arguments_of_its_recorded_request() 
     template = CharTemplate()
     _, left_out = rendered_job_data(JobData("d", (make_trajectory((record,), 1.0),)), template)
     assert left_out == () and template.arguments == {"enable_thinking": False}
+
+
+def test_a_recorded_trajectory_whose_only_reply_was_truncated_is_left_out() -> None:
+    def record(finish_reason: str) -> AgentRecord:
+        return AgentRecord.create(
+            agent_record_id=f"call-{finish_reason}",
+            scenario="s",
+            request_type=RequestType.INFERENCE,
+            payload={
+                "messages": [{"role": "user", "content": "q"}],
+                "response": {
+                    "choices": [{"message": {"role": "assistant", "content": "a"}, "finish_reason": finish_reason}]
+                },
+            },
+        )
+
+    samples = (make_trajectory((record("stop"),), 1.0), make_trajectory((record("length"),), 1.0))
+    assert samples[1].trajectory["steps"][-1]["metrics"] == {"extra": {"finish_reason": "length"}}
+    rendered, left_out = rendered_job_data(JobData("d", samples), CharTemplate())
+    assert left_out == (1,) and len(rendered.samples) == 1

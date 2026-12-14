@@ -124,10 +124,12 @@ class BuiltinEngine:
 #: The bundled engines, by the name that ``inference.backend`` gives them.
 BUILTIN_ENGINES: Mapping[str, BuiltinEngine] = {
     "sglang": BuiltinEngine(
-        "reef.inference.sglang.service:SGLangInferenceService", "reef.inference.sglang.chat:SGLangInferenceHandler"
+        "reef.inference.engines.sglang.service:SGLangInferenceService",
+        "reef.inference.engines.sglang.chat:SGLangInferenceHandler",
     ),
     "vllm": BuiltinEngine(
-        "reef.inference.vllm.service:VLLMInferenceService", "reef.inference.vllm.chat:VLLMInferenceHandler"
+        "reef.inference.engines.vllm.service:VLLMInferenceService",
+        "reef.inference.engines.vllm.chat:VLLMInferenceHandler",
     ),
 }
 

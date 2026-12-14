@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import copy
 from collections.abc import Sequence
 
-from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_args_loss_family
 from reef.train.slime_backend.objectives.score_centering import ScoreCenteringSettings, configure_score_centering
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.megatron.lora import validate_megatron_lora_args
-from reef.train.slime_backend.reef_adapters.preflight import validate_advantage_computation
 
 REEF_MEGATRON_INIT_PATH = "reef.train.slime_backend.reef_adapters.worker_hooks.initialize_megatron_objective"
 REEF_MODEL_PROVIDER_PATH = "reef.train.slime_backend.reef_adapters.megatron.model_provider.provide_actor_model"
@@ -176,48 +173,8 @@ def configure_reef_loss_args(args: SlimeArguments) -> None:
         # pg primitive: the worker swaps loss.compute_cispo_loss for the
         # function behind custom_pg_loss_function_path (worker_hooks), so no
         # Slime source patch is needed. The routing value is adapter-owned;
-        # families only declare the lane. The configured estimator is kept for
-        # a job of another family.
-        if args.reef_configured_advantage_estimator is None:
-            args.reef_configured_advantage_estimator = args.advantage_estimator
+        # families only declare the lane.
         args.advantage_estimator = "cispo"
-
-
-def loss_family_job_args(args: SlimeArguments, spec: SlimeAlgorithm, reference: str) -> SlimeArguments:
-    """The workers' arguments for a job of ``spec``, a loss family they did not start with.
-
-    ``args`` are the arguments the workers started with, and ``reference`` the ``package.module:SPEC`` reference of
-    ``spec``, which the workers import. The family brings
-    its loss type, its advantage routing, its wire keys and its default driver
-    options; every other option keeps its startup value, and the family is
-    validated against it. A family that configures the critic, which starts
-    with the workers, must be the startup family.
-    """
-    source = f"loss family {spec.loss_family!r} selected for a training job"
-    if (
-        type(spec).configure_critic_args is not SlimeAlgorithm.configure_critic_args
-        or spec.critic_value_head_zero_init
-    ):
-        raise RuntimeError(
-            f"{source} configures the critic, which starts with the workers; make its objective the recipe's "
-            "default objective"
-        )
-    job_args = copy.copy(args)
-    job_args.loss_family_ref = reference
-    job_args.loss_type = spec.loss_type
-    if args.reef_configured_advantage_estimator is not None:
-        job_args.advantage_estimator = args.reef_configured_advantage_estimator
-    # Slime's pre-train advantage pass is the family's: the families that keep
-    # it need it, the others would have it overwrite their external signals.
-    job_args.compute_advantages_and_returns = spec.allows_slime_advantage_computation
-    spec.apply_driver_options(job_args, None)
-    configure_reef_loss_args(job_args)
-    spec.validate_backend_args(job_args)
-    try:
-        validate_advantage_computation(job_args, spec)
-    except ValueError as exc:
-        raise RuntimeError(f"{source}: {exc}") from exc
-    return job_args
 
 
 __all__ = [
@@ -227,5 +184,4 @@ __all__ = [
     "add_reef_slime_arguments",
     "configure_reef_loss_args",
     "finalize_reef_slime_args",
-    "loss_family_job_args",
 ]

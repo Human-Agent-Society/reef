@@ -1,44 +1,66 @@
 SFT: supervised fine-tuning
 ===========================
 
-Supervised fine-tuning trains target responses with token cross-entropy. ``reef.recipe.sft:SFTRecipe`` ships with Reef.
+SFT trains the model's weights on target responses, with token cross-entropy. Use it for demonstrations, imported
+responses or uploaded conversations; for the model's own responses, use `SDFT <../../../recipes/sdft/README.md>`__.
+Its classes ship with Reef: a recipe file names them, with no recipe class of its own.
 
-What it trains
---------------
-
-The weights. Each report references one recorded request; the target is its ``metadata.teacher_context`` or the recorded response.
-Scores do not filter or weight targets, so report only what should train. Targets still train after new weights serve.
-
-When to use it
---------------
-
-For demonstrations, imported responses or uploaded conversations. To learn on the model's own responses, use `SDFT <../../../recipes/sdft/README.md>`__.
-
-Requirements
-------------
-
-Slime (`Train model weights <../evolve-your-model.rst>`__) or `Tinker <../production.rst#train-with-tinker>`__, and one chat template, thinking mode included,
-for serving and training.
+- **You need:** Slime (`Train model weights <../evolve-your-model.rst>`__) or
+  `Tinker <../production.rst#train-with-tinker>`__.
+- **You need:** one chat template, thinking mode included, for serving and training.
 
 Run the example
 ---------------
 
+The deployment file, ``serve.yaml``, trains with Slime:
+
+.. code:: yaml
+
+   training:
+     backend: slime
+
+The recipe file, ``recipe.yaml``, makes SFT and sets Slime's training hyperparameters of each job
+(`Set Slime's options <../../reference/configuration-training.rst#set-slime-s-options>`__). Mount it with
+``reef scenario mount my-agent recipe.yaml``
+(`Mount a recipe on a scenario <recipe-file.rst#mount-a-recipe-on-a-scenario>`__):
+
 .. code:: yaml
 
    recipe:
-     implementation: reef.recipe.sft:SFTRecipe
+     implementation: reef.control.recipe:WeightTrainingRecipe
+     report: reef.core.reports:TeacherContextReport
+     config:
+       job-parameter-kinds: [trajectory]
+       job-parameters:
+         objective: sft
+         options:
+           global-batch-size: 64
+           rollout-batch-size: 64
+           num-rollout: 100000000
+           disable-compute-advantages-and-returns: true
      samples:
        target: response
        max-tokens: 8192
      jobs:
        job-samples: 64
-   training:
-     backend: slime
-     options:
-       global-batch-size: 64
-       disable-compute-advantages-and-returns: true
+   pipeline:
+     samples:
+       module: reef.samples.sft:SFTSamples
+     jobs:
+       module: reef.train.jobs.sft:SFTJobData
 
-Write an inference record and a report that references it for each example, and import them
+What each part of SFT does:
+
+- ``report``: the reports hold a demonstration (`What it trains`_).
+- ``pipeline.samples``: ``SFTSamples`` puts the target response after the recorded request, as the only turn that
+  trains.
+- ``pipeline.jobs``: ``SFTJobData`` holds the samples as they come. It also takes uploaded trajectories and imported
+  train tasks.
+- ``job-parameters.objective``: ``sft``, the token cross-entropy of each turn that trains, on Slime or Tinker.
+- ``job-parameter-kinds``: only trajectory jobs get the parameters. An imported train task trains only for a training
+  request that gives its objective and its rollouts.
+
+Write an inference record and a report for each example
 (`file format <../../reference/http-api-records.rst#post-reef-records>`__):
 
 .. code:: jsonl
@@ -46,29 +68,45 @@ Write an inference record and a report that references it for each example, and 
    {"agent_record_id": "sft-0001", "request_type": "inference", "payload": {"model": "served-model", "messages": [{"role": "user", "content": "What is 2 + 2?"}], "response": {"choices": [{"message": {"role": "assistant", "content": "4"}}]}}}
    {"agent_record_id": "sft-0001-report", "request_type": "report", "payload": {"references": ["sft-0001"]}}
 
+Import the file:
+
 .. code:: bash
 
    reef-client import records.jsonl --url http://127.0.0.1:8900 --scenario my-agent
 
-A job starts when ``job-samples`` reports are ready. To train again, import with new record IDs.
+Result: a job starts when ``job-samples`` reports are ready. To train again, import with new record IDs.
+
+What it trains
+--------------
+
+- Each report references exactly one recorded request. The target is the report's ``metadata.teacher_context``,
+  or the recorded response.
+- Scores do not filter or weight the targets, so report only what should train.
+- Targets still train after new weights serve.
 
 Configuration
 -------------
 
-- ``recipe.samples.target``: ``demonstration`` (default) or ``response``. A report references exactly one request.
-- ``recipe.samples.max_tokens``: the longest rendered segment, prompt included, that trains; 0 sets no limit.
-- ``recipe.jobs.job_samples`` (required); ``recipe.config.job_parameters``
-  (`job parameters <../../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__).
-- Whole conversations: `upload ATIF trajectories <../../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__.
-  Agent turns train unless ``is_copied_context: true``; images are refused. A trajectory with a segment over ``max_tokens``
-  does not train, and SFT skips untrainable ones with a warning.
+These keys are in the recipe file:
 
-Results
--------
+- ``recipe.samples.target``: ``demonstration`` (default) or ``response``.
+- ``recipe.samples.max_tokens``: the longest rendered segment, prompt included, that trains. 0 sets no limit.
+- ``recipe.jobs.job_samples`` (required), and ``recipe.config.job_parameters``
+  (`job parameters <../../developer-guide/write-a-recipe.rst#the-job>`__).
 
-No measured results.
+To train on whole conversations,
+`upload ATIF trajectories <../../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__:
 
-Code
-----
+- Agent turns train, except turns with ``is_copied_context: true`` and turns whose call ended abnormally:
+  ``metrics.extra.finish_reason`` is a truncation (``length``, ``max_tokens``, ``max_output_tokens``,
+  ``model_context_window_exceeded``), ``abort``, ``content_filter``, ``refusal``, ``error``, ``failed`` or
+  ``cancelled``. These turns stay in the conversation as context. A turn without a finish reason trains.
+- Reef refuses images.
+- A trajectory with a segment over ``max_tokens`` does not train. SFT skips untrainable ones with a warning.
 
-`reef/recipe/sft.py <../../../reef/recipe/sft.py>`__ and `tests/recipe/test_sft_recipe.py <../../../tests/recipe/test_sft_recipe.py>`__.
+Results and code
+----------------
+
+No measured results yet. Code: `reef/samples/sft.py <../../../reef/samples/sft.py>`__ and
+`reef/train/jobs/sft.py <../../../reef/train/jobs/sft.py>`__; tests:
+`tests/control/recipe/test_sft_recipe.py <../../../tests/control/recipe/test_sft_recipe.py>`__.

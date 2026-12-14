@@ -16,9 +16,12 @@
 
 # Core product areas. Keep these entries separate so ownership can be
 # delegated one subsystem at a time as the maintainer group grows.
-/reef/api/ @BobbyZhouZijian @quao627
+/reef/data/ @BobbyZhouZijian @quao627
+/reef/inference/api/ @BobbyZhouZijian @quao627
+/reef/routing/lifecycle.py @BobbyZhouZijian @quao627
 /reef/deploy/ @BobbyZhouZijian @quao627
 /reef/control/ @BobbyZhouZijian @hanfeiyu
+/reef/control/api/ @BobbyZhouZijian @quao627
 /reef/control/scenario/ @BobbyZhouZijian @quao627
 /reef/control/operations/ @BobbyZhouZijian @quao627
 /reef/core/ @BobbyZhouZijian @quao627
@@ -46,7 +49,7 @@
 /reef/inference/registry.py @hanfeiyu @MikeZheng777
 /reef/inference/serving.py @hanfeiyu @MikeZheng777
 /reef/inference/residency.py @hanfeiyu @MikeZheng777
-/reef/inference/recovery.py @hanfeiyu @MikeZheng777
+/reef/inference/engines/recovery.py @hanfeiyu @MikeZheng777
 /reef/artifact/ @hanfeiyu @MikeZheng777
 /reef/artifact/components.py @Benjamin-eecs @quao627
 /recipes/openclawrl/examples/openclawrl/serve.yaml @hanfeiyu @MikeZheng777

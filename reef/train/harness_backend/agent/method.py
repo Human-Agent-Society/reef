@@ -44,12 +44,12 @@ class AgentMethodSettings(PluginSettings):
 
     Values: ``prompts`` is the path of the method folder, which holds
     ``START.md``. ``model`` names the binding the agent runs on: ``served``
-    or an ``evolution.models`` entry.
+    or an ``harness.models`` entry.
     Purpose: ``AgentMethod.from_config`` parses it.
     """
 
     prompts: str = config_option("", help="The method folder: START.md, an optional RESUME.md, the agent's tree.")
-    model: str = config_option("served", help="The model the agent runs on: served, or an evolution.models name.")
+    model: str = config_option("served", help="The model the agent runs on: served, or an harness.models name.")
 
     def __post_init__(self) -> None:
         if not self.prompts.strip():

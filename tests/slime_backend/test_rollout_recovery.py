@@ -10,7 +10,7 @@ from tests.support.stub_engine import bare_worker
 
 from reef.execution.executor.delegating import DelegatingExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
-from reef.inference.sglang.config import SGLangSettings
+from reef.inference.engines.sglang.config import SGLangSettings
 
 torch = pytest.importorskip("torch")
 
@@ -60,7 +60,7 @@ def _load_manager_module(monkeypatch: pytest.MonkeyPatch, *, serving: bool = Fal
     _install_stubs(monkeypatch)
     path = Path(__file__).parents[2] / "reef" / "train" / "slime_backend" / "reef_adapters" / "batches.py"
     if serving:
-        path = Path(__file__).parents[2] / "reef" / "inference" / "sglang" / "worker.py"
+        path = Path(__file__).parents[2] / "reef" / "inference" / "engines" / "sglang" / "worker.py"
     name = "reef.train.slime_backend.reef_adapters._rollout_manager_recovery_test"
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
@@ -91,7 +91,7 @@ class _RecordingRolloutExecutor(DelegatingExecutor):
 
 
 def test_rollout_manager_routes_entire_serving_lifecycle_through_custom_executor(monkeypatch):
-    from reef.inference.sglang.control import SGLangControl
+    from reef.inference.engines.sglang.control import SGLangControl
 
     args = SGLangSettings("model", 1, 1, 1, executor=_RecordingRolloutExecutor)
     manager = SGLangControl(args, "placement")
@@ -192,15 +192,15 @@ def test_reef_external_fields_are_tensorized_without_patching_slime(monkeypatch:
         "prm_teacher_topk_log_probs_cand": [[[[-0.1, -0.2], [-0.3, -0.4]]]],
     }
 
-    from tests.support.objectives import SLIME_OBJECTIVES
+    from tests.support.objectives import SLIME_ALGORITHMS
 
     from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
     # Each family declares its own columns; the manager applies whatever the
     # active family declared. Both sets here, so one call covers the table.
     declared = {
-        **resolve_loss_family("sao", SLIME_OBJECTIVES).rollout_tensor_dtypes,
-        **resolve_loss_family("openclawrl", SLIME_OBJECTIVES).rollout_tensor_dtypes,
+        **resolve_loss_family(SLIME_ALGORITHMS["sao"]).rollout_tensor_dtypes,
+        **resolve_loss_family("openclawrl").rollout_tensor_dtypes,
     }
     tensorize_external_fields(data, declared)
 

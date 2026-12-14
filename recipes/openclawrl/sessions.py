@@ -1,21 +1,17 @@
-"""Samples: session reconstruction from harness tags or trace matching.
+"""Samples: which turn a main turn follows, when its messages do not say so.
 
-A stable, conversation-unique ``x-reef-tag-session`` value identifies a
-conversation directly and binds its turns in arrival order. Without one, a
-session is inferred from how each main-turn request's message list relates to
-the ones seen before it. :class:`SessionIndex` is the whole mechanism; a
-:class:`Binding` is its one product — "a previous turn just received its next
-state".
+Reef links each call to the call that its messages continue, or that the client names in ``x-reef-parent``
+(``reef.core.trajectory.index``). A harness that rewrites its transcript, such as a Hermes one-shot turn, gives neither;
+it can stamp ``x-reef-tag-session``, one value for each conversation, and :class:`SessionTags` follows its turns in
+arrival order.
 
-:class:`Stats` is how that mechanism reports on itself. Correlation fails
-silently by construction — an unbound turn is simply never judged — so the
-counters are the only way the outside can tell "no session ever bound" from
-"nothing has arrived yet".
+:class:`Stats` is how correlation reports on itself. Correlation fails silently by construction (a turn that never
+gets its next state is simply never judged), so the counters are the only way the outside can tell "no turn ever
+bound" from "nothing has arrived yet".
 """
 
 from __future__ import annotations
 
-import heapq
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -25,9 +21,8 @@ from reef.core.trajectory.rendering import flatten_content
 
 logger = logging.getLogger(__name__)
 
-#: Ceiling on live sessions. The fallback opens one session per unmatched
-#: request, so without a ceiling a client it never matches grows the table
-#: with the request rate for a whole TTL, and every scan pays for it.
+#: Ceiling on live tagged sessions, so a client whose tags are not stable cannot grow the table with the request
+#: rate for a whole TTL.
 DEFAULT_MAX_SESSIONS = 4096
 
 
@@ -54,31 +49,13 @@ def request_key(messages: Sequence[Any]) -> tuple[tuple[Any, ...], ...]:
 
 
 @dataclass(frozen=True)
-class Binding:
-    """A previous turn just received its next state."""
-
-    receipt: str
-    next_state_text: str
-    next_state_role: str
-
-
-@dataclass(frozen=True)
-class Observation:
-    """What one observed main turn did to the session index."""
-
-    duplicate: bool = False
-    binding: Binding | None = None
-
-
-@dataclass(frozen=True)
 class Stats:
     """Cumulative correlation counters, for diagnosing a run from outside.
 
-    ``dropped_unbound`` is the one that matters: a session that dies without
-    ever binding a turn produced nothing trainable. A few are normal (a
-    conversation whose last turn never got a next state); many, against few
-    ``bound``, means correlation is not working — the shape a harness that
-    stamps no tag and keeps its history locally produces on every turn.
+    ``tagged`` and ``untagged`` count the main turns with and without an ``x-reef-tag-session`` tag. ``bound`` counts
+    the turns that got their next state, and so went to the judge. ``dropped_unbound`` counts the turns that ended
+    without one: a few are normal (a conversation's last turn), many against few ``bound`` means correlation is not
+    working. ``evicted`` counts the sessions that the tag table dropped at its ceiling.
     """
 
     tagged: int = 0
@@ -89,46 +66,27 @@ class Stats:
 
 
 @dataclass
-class _Session:
-    last_receipt: str
-    last_request_key: tuple[tuple[Any, ...], ...]
-    last_activity: float
-    bound: bool = False  # ever handed a turn its next state
+class TaggedTurn:
+    """The newest main turn of one tagged session: its receipt, its request's matching key, and when it arrived."""
+
+    receipt: str
+    request_key: tuple[tuple[Any, ...], ...]
+    arrived: float
 
 
-class SessionIndex:
-    """Reconstruct sessions from main-turn requests, in append order.
+class SessionTags:
+    """The newest main turn of each conversation that an ``x-reef-tag-session`` tag names, so the next turn of the
+    conversation finds the turn it follows, also when its messages do not continue it.
 
-    A request whose canonical message list strictly extends an open
-    session's last request — the served reply in the next slot (verified by
-    role), then at least one further message — is that session's next turn,
-    and its trailing message is the previous turn's next state. A request
-    *equal* to a session's last request is a client retry: the first receipt
-    keeps the slot. Only the newest turn of a session is ever unbound, so
-    the index holds one (receipt, request key) pair per session; an idle
-    session's final turn has no next state and never trains — ``expire``
-    drops it after the TTL.
+    A harness that keeps its history locally or runs each turn as a fresh process (a Hermes one-shot turn starts from
+    ``[system, user]``) cannot be linked by its messages; the tag names its conversation outright, and turns follow
+    each other in arrival order. A turn whose request equals the newest turn's request is a client retry: the first
+    turn keeps the slot (``follow`` returns it as a duplicate). A session idle past ``ttl_s`` is dropped, and above
+    ``max_sessions`` the least recently active sessions are evicted.
 
-    A harness that stamps ``x-reef-tag-session`` skips all of that: the tag
-    names the conversation outright, so turns bind in arrival order within it
-    and nothing depends on the client resending its transcript. That matters
-    for agents that keep history locally or run each turn as a fresh process
-    — a Hermes one-shot turn starts from ``[system, user]``, so no cross-turn
-    request extends the previous one and the header-free path binds only
-    within a turn, never across the user reply that carries the method's
-    whole signal.
-
-    Header-free matching has documented limits: ties between canonically
-    identical transcripts go to the most recently active session; a client
-    that rewrites its own history (compaction, sliding windows) breaks the
-    chain and the pre-rewrite turn flushes terminal; an extension carrying
-    only the assistant echo (continue-style prefill) binds nothing — a turn
-    must never be judged against its own reply.
-
-    Everything here runs on the trainer thread, which must not block
-    (``reef/control/trainers/pipeline.py``), once per record: the untagged path
-    walks the live sessions and the tagged path is a single lookup, and
-    ``max_sessions`` is what bounds the first of those.
+    Values: ``ttl_s`` and ``max_sessions`` are positive. ``sessions`` maps each live tag to its ``TaggedTurn``, least
+    recently active first.
+    Purpose: ``OpenClawRLSamples.follows`` asks it for each tagged main turn.
     """
 
     def __init__(self, ttl_s: float, *, max_sessions: int = DEFAULT_MAX_SESSIONS) -> None:
@@ -138,142 +96,32 @@ class SessionIndex:
             raise ValueError("max_sessions must be positive")
         self.ttl_s = ttl_s
         self.max_sessions = max_sessions
-        self._sessions: dict[str, _Session] = {}
-        self._counts = {"tagged": 0, "untagged": 0, "bound": 0, "dropped_unbound": 0, "evicted": 0}
+        self.sessions: dict[str, TaggedTurn] = {}
+        self.evicted = 0
 
-    @property
-    def stats(self) -> Stats:
-        """Correlation counters since this index was built."""
-        return Stats(**self._counts)
-
-    def observe(
-        self,
-        receipt: str,
-        messages: Sequence[Any],
-        now: float,
-        session_tag: str | None = None,
-    ) -> Observation:
+    def follow(self, tag: str, receipt: str, messages: Sequence[Any], now: float) -> tuple[str | None, bool]:
+        """Make the turn ``receipt`` the newest of the session ``tag``. Return the receipt of the turn that it
+        follows, or None for the session's first turn, and whether it is a retry of that turn: then the session keeps
+        its newest turn, and the retry follows nothing."""
+        self.expire(now)
         key = request_key(messages)
-        if session_tag:
-            self._counts["tagged"] += 1
-            return self._observe_tagged(session_tag, receipt, key, messages, now)
-        self._counts["untagged"] += 1
-        # One pass, no sort. This runs per record on a thread that must not
-        # block, and ordering the whole table just to read its most recent
-        # entry cost more than the comparisons it ordered. The outcome is
-        # unchanged: equality returns, so a retry still outranks every prefix
-        # match, and among prefix matches the most recently active session
-        # still wins — strict ``>`` keeps the first of equally active
-        # candidates, exactly as the stable sort did.
-        matched: _Session | None = None
-        for session in self._sessions.values():
-            if key == session.last_request_key:
-                return Observation(duplicate=True)
-            prefix = len(session.last_request_key)
-            # Cheap tests first: the O(T) prefix compare only runs for a
-            # candidate long enough to be a successor and recent enough to win.
-            if (
-                len(key) > prefix + 1
-                and (matched is None or session.last_activity > matched.last_activity)
-                and key[:prefix] == session.last_request_key
-                and key[prefix][0] == "assistant"
-            ):
-                matched = session
-        if matched is None:
-            self._open(receipt, receipt, key, now)
-            return Observation()
-        return self._advance(matched, receipt, key, messages, now)
+        previous = self.sessions.pop(tag, None)
+        if previous is not None and previous.request_key == key:
+            self.sessions[tag] = previous
+            return previous.receipt, True
+        self.sessions[tag] = TaggedTurn(receipt, key, now)
+        if len(self.sessions) > self.max_sessions:
+            self.sessions.pop(next(iter(self.sessions)))
+            self.evicted += 1
+        return (None if previous is None else previous.receipt), False
 
-    def _observe_tagged(
-        self,
-        session_tag: str,
-        receipt: str,
-        key: tuple[tuple[Any, ...], ...],
-        messages: Sequence[Any],
-        now: float,
-    ) -> Observation:
-        """Bind in arrival order inside a harness-declared conversation.
-
-        The tag is the session, so a turn needs no textual relationship to
-        the one before it — only to have arrived after it. Retries still
-        collapse on the request key, and the newest turn stays unbound until
-        the next one names its next state.
-        """
-        session = self._sessions.get(session_tag)
-        if session is None:
-            self._open(session_tag, receipt, key, now)
-            return Observation()
-        if key == session.last_request_key:
-            return Observation(duplicate=True)
-        return self._advance(session, receipt, key, messages, now)
-
-    def _open(self, slot: str, receipt: str, key: tuple[tuple[Any, ...], ...], now: float) -> None:
-        """Start a session under ``slot`` — its tag, or its own receipt."""
-        self._sessions[slot] = _Session(last_receipt=receipt, last_request_key=key, last_activity=now)
-
-    def _advance(
-        self,
-        session: _Session,
-        receipt: str,
-        key: tuple[tuple[Any, ...], ...],
-        messages: Sequence[Any],
-        now: float,
-    ) -> Observation:
-        """Move the session onto its newest turn and bind the displaced one to
-        whatever arrived next.
-
-        Every main turn is judged, whatever the next state's role. A tool result
-        is as much a next state as a user reply: upstream fires its judge on
-        ``messages[-1]`` unconditionally, and the role is an INPUT to the judge
-        rather than a filter — both prompts branch on it, and a tool error is a
-        ``\boxed{-1}``. Under the dynamic-history paradigm one LLM call is one
-        training datum, so a turn that makes N model calls yields N samples;
-        filtering to user replies here discards the tool-mechanics half of the
-        method and, measured on real traffic, ~50 out of every 51 judgments.
-        """
-        trailing = messages[-1] if messages and isinstance(messages[-1], Mapping) else {}
-        previous = session.last_receipt
-        session.last_receipt = receipt
-        session.last_request_key = key
-        session.last_activity = now
-        session.bound = True
-        self._counts["bound"] += 1
-        return Observation(
-            binding=Binding(
-                receipt=previous,
-                next_state_text=flatten_content(trailing.get("content")),
-                next_state_role=str(trailing.get("role", "user")),
-            )
-        )
-
-    def expire(self, now: float) -> tuple[str, ...]:
-        """Flush idle and overflowing sessions; return their final (never-bound) receipts.
-
-        Overflow evicts the least recently active sessions. Their pending
-        turns retire the same way an idle session's does — the ceiling costs
-        the tail of a busy table, and buys a bounded scan on the trainer
-        thread instead of one that grows with the request rate.
-        """
-        dead = [slot for slot, session in self._sessions.items() if now - session.last_activity > self.ttl_s]
-        overflow = len(self._sessions) - len(dead) - self.max_sessions
-        if overflow > 0:
-            expiring = set(dead)
-            dead += heapq.nsmallest(
-                overflow,
-                (slot for slot in self._sessions if slot not in expiring),
-                key=lambda slot: self._sessions[slot].last_activity,
-            )
-            self._counts["evicted"] += overflow
-        receipts = []
-        for slot in dead:
-            session = self._sessions.pop(slot)
-            # A session that never bound anything produced nothing trainable.
-            # Counted apart from the ordinary final turn because it is the
-            # signature of correlation not working at all.
-            if not session.bound:
-                self._counts["dropped_unbound"] += 1
-            receipts.append(session.last_receipt)
-        return tuple(receipts)
+    def expire(self, now: float) -> None:
+        """Drop the sessions idle past the TTL; they are least recently active first."""
+        while self.sessions:
+            tag, turn = next(iter(self.sessions.items()))
+            if now - turn.arrived <= self.ttl_s:
+                return
+            self.sessions.pop(tag)
 
 
 # How often a run may repeat the "nothing is binding" warning, and how many
@@ -289,7 +137,7 @@ class CorrelationWarnings:
 
     Values: ``warned_untagged`` and ``warned_evicted`` are whether the two one-time warnings were logged.
     ``last_unbound_warning`` is the monotonic time of the last warning that nothing binds.
-    Purpose: ``OpenClawRLJudging.expire`` calls ``warn`` with the ``Stats`` of its ``SessionIndex``.
+    Purpose: ``OpenClawRLSamples`` calls ``warn`` with its ``Stats`` as turns arrive and end.
     """
 
     def __init__(self) -> None:
@@ -309,19 +157,18 @@ class CorrelationWarnings:
         if stats.untagged and not self.warned_untagged:
             self.warned_untagged = True
             logger.warning(
-                "openclawrl: correlating by trace matching — this traffic carries no "
-                "x-reef-tag-session tag. Trace matching binds only agents that resend their "
+                "openclawrl: correlating by message content: this traffic carries no "
+                "x-reef-parent header and no x-reef-tag-session tag. Content links only agents that resend their "
                 "whole transcript on every request; an agent that keeps or rewrites its "
-                "history locally yields no trainable turns. Stamp x-reef-tag-session, stable "
-                "and unique per conversation, to correlate reliably."
+                "history locally yields no trainable turns. Send x-reef-parent (the receipt of the turn before), "
+                "or stamp x-reef-tag-session, stable and unique per conversation, to correlate reliably."
             )
         if stats.evicted and not self.warned_evicted:
             self.warned_evicted = True
             logger.warning(
-                "openclawrl: the session table hit max_open_sessions and is evicting the least "
-                "recently active sessions (%d so far); their pending turns retire untrained. "
-                "Unmatched requests each open a session, so this usually means correlation is "
-                "failing rather than that the traffic has that many live conversations.",
+                "openclawrl: the session tag table hit max_open_sessions and is evicting the least "
+                "recently active sessions (%d so far); their next turns follow nothing by tag. "
+                "This usually means the tags are not stable for a conversation.",
                 stats.evicted,
             )
         if (
@@ -331,9 +178,9 @@ class CorrelationWarnings:
         ):
             self.last_unbound_warning = now
             logger.warning(
-                "openclawrl: %d session(s) expired without ever binding a turn, against %d bound "
-                "turn(s). Unbound turns are never judged and never train — check that every "
-                "inference in a conversation carries the same x-reef-tag-session value.",
+                "openclawrl: %d turn(s) ended without a next state, against %d bound "
+                "turn(s). Unbound turns are never judged and never train: check that every "
+                "inference in a conversation carries x-reef-parent or the same x-reef-tag-session value.",
                 stats.dropped_unbound,
                 stats.bound,
             )

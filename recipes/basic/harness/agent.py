@@ -59,11 +59,14 @@ class HarborAgent(BaseAgent):
         return None
 
     async def setup(self, environment: BaseEnvironment) -> None:
-        """Create the scenario if it does not exist yet, then wait until inference serves its model.
+        """Create the scenario of the agent's model if it does not exist yet, then wait until inference serves it.
 
         The inference routes serve only a scenario that exists, and scenario creation does not wait for the model.
+        The deployment file names no model: the scenario names ``model_name``, the model that ``run.py`` gives.
         """
-        await asyncio.to_thread(self._client.post, "/reef/scenarios", SCENARIO, {"name": SCENARIO})
+        await asyncio.to_thread(
+            self._client.post, "/reef/scenarios", SCENARIO, {"name": SCENARIO, "model": self.model_name}
+        )
         deadline = time.monotonic() + INFERENCE_TIMEOUT_S
         while time.monotonic() < deadline:
             startup = await asyncio.to_thread(self._client.get, f"/reef/scenarios/{SCENARIO}/inference/status")

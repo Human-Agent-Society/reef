@@ -2,17 +2,14 @@
 
 - ``recipe`` — ``TTTDRecipe``: the class of each step of the loop.
 - ``report`` — control: ``TTTDGroupedRolloutReport``, one rollout's score and its place in the step's grid.
-- ``samples`` — control: ``TTTDSamples`` makes each rollout one sample and holds a step until its
+- ``samples`` — the samples service: ``TTTDSamples`` makes each rollout one sample and holds a step until its
   grid is complete (``TTTDGrouping``); ``TTTDSettings`` is the grid.
 - ``jobs`` — control: ``TTTDJobData`` makes the data of one job from one complete step, without its
   constant-reward groups.
-- ``advantages`` — the training service: the adaptive-entropic advantages of each comparison set, which both
-  backends' algorithms compute in ``prepare_job``. It names no backend.
-- ``slime`` — the training service and its GPU workers: ``TttdAlgorithm``, and the worker module with the KL
-  penalty to the frozen base model and the importance-sampling loss. Only the workers import the worker module,
-  which needs torch.
-- ``tinker`` — the training service on Tinker: ``TttdTinkerAlgorithm``, the same advantages and KL penalty on Tinker's
-  built-in importance-sampling loss. It imports no Tinker SDK.
+
+Each job trains the built-in ``tttd`` algorithm of the training backend: ``reef.train.slime_backend.objectives.tttd``
+on Slime and ``reef.train.tinker_backend.objectives.tttd`` on Tinker, both with the adaptive-entropic advantages of
+``reef.train.entropic_advantages``.
 """
 
 from recipes.tttd.jobs import TTTDJobData

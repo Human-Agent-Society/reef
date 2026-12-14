@@ -9,15 +9,14 @@ import pytest
 from aiohttp import web
 from sqlalchemy.exc import OperationalError
 
-from reef.api.assembly import server as assembly
 from reef.artifact import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
-from reef.config.settings import ServiceSettings
+from reef.config.settings import ServiceSettings, recipe_owned_config
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.scenario_deletes import DELETES_QUEUE
 from reef.core import AgentRecord, RequestType
-from reef.recipe import Recipe
+from reef.deploy.server import startup as assembly
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import LocalTaskFileStore, TaskFileStore
 from reef.storage.scenario.record_items import record_item
@@ -36,7 +35,6 @@ def trace(record_id: str, scenario: str = "math") -> AgentRecord:
 def retention_dispatcher(tmp_path, data: DataStore, task_files: TaskFileStore) -> Dispatcher:
     """A dispatcher whose scenario storage keeps its records in ``data``, which the dispatcher prunes."""
     return Dispatcher(
-        Recipe(),
         InMemoryRepositoryBackend.factory(),
         scenario_storage=SQLiteScenarioStorage(tmp_path, task_files=task_files, data=data),
         live=LiveObjects(data_store=data),
@@ -51,13 +49,14 @@ def test_retention_rejects_invalid_budgets(size):
 
 
 def test_service_config_defaults_to_twenty_gib_and_accepts_overrides():
-    defaults = service_config_from_mapping({"reef": {"recipe": "recipe"}})
+    defaults = service_config_from_mapping({"reef": {}})
     assert defaults.agent_record_retention_max_bytes == 20 * 1024**3
-    settings = service_config_from_mapping({"reef": {"recipe": "recipe", "agent_record_retention_max_bytes": 1024}})
+    section = {"agent_record_retention_max_bytes": 1024}
+    settings = service_config_from_mapping({"reef": section})
     assert settings.agent_record_retention_max_bytes == 1024
-    assert "agent_record_retention_max_bytes" not in assembly._recipe_owned_settings(settings)
+    assert "agent_record_retention_max_bytes" not in recipe_owned_config(section)
     with pytest.raises(ValueError, match="retention_max_bytes"):
-        service_config_from_mapping({"reef": {"recipe": "recipe", "agent_record_retention_max_bytes": 0}})
+        service_config_from_mapping({"reef": {"agent_record_retention_max_bytes": 0}})
 
 
 def test_service_runs_retention_retries_failure_and_stops_on_cleanup(tmp_path, monkeypatch, caplog):
@@ -65,7 +64,7 @@ def test_service_runs_retention_retries_failure_and_stops_on_cleanup(tmp_path, m
     data = SQLiteDataStore(tmp_path / "data", task_files)
     dispatcher = retention_dispatcher(tmp_path, data, task_files)
     monkeypatch.setattr(assembly, "build_dispatcher", lambda *args, **kwargs: dispatcher)
-    monkeypatch.setattr("reef.api.app._RECORD_RETENTION_INTERVAL_SECONDS", 0.005)
+    monkeypatch.setattr("reef.control.api.app._RECORD_RETENTION_INTERVAL_SECONDS", 0.005)
     original = dispatcher.prune_record_archives
     attempts = []
 
@@ -81,9 +80,7 @@ def test_service_runs_retention_retries_failure_and_stops_on_cleanup(tmp_path, m
     data.create("math", [record_item(trace("expired"))])
 
     async def run():
-        app = assembly.build_app(
-            ServiceSettings(recipe="recipe", agent_record_dir=str(tmp_path), agent_record_retention_max_bytes=1)
-        )
+        app = assembly.build_app(ServiceSettings(agent_record_dir=str(tmp_path), agent_record_retention_max_bytes=1))
         runner = web.AppRunner(app)
         await runner.setup()
         try:

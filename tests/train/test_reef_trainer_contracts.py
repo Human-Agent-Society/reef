@@ -6,13 +6,14 @@ from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent
 from tests.support.samples_service import make_samples
 from tests.support.threshold_pipeline import ThresholdJobData
 
+from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
+from reef.core.trajectory.index import RecordLink
 from reef.evaluation import UpdateCandidate
 from reef.train import JobData, PipelineContext, PreparedHarnessJob, TrainingCommit
 from reef.train.component import SavedCheckpoint, TrainingComponent, TrainingJob
-from reef.train.jobs import JobLoop, JobLoopState
 
 
 class ExamplePipeline(TrainingPipeline):
@@ -22,12 +23,12 @@ class ExamplePipeline(TrainingPipeline):
 
     def __init__(self, context: PipelineContext, events: list[str]) -> None:
         # The stage gives the job size only: one report is one job.
-        super().__init__(context, sample2job=ThresholdJobData(context, None, 1))
+        super().__init__(context, jobs=ThresholdJobData(context, None, 1))
         self.events = events
         self.items: list[AgentRecord] = []
         self.pending: JobData | None = None
 
-    def push(self, item: AgentRecord) -> None:
+    def push(self, item: AgentRecord, link: RecordLink | None = None) -> None:
         self.events.append(f"push:{item.agent_record_id}")
         self.items.append(item)
 

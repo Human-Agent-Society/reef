@@ -1,11 +1,14 @@
-"""Control's samples worker: it makes the samples of the trainers of the scenarios that control loaded.
+"""Control's record selections: each runs one step of a trainer of a loaded scenario.
 
-``LocalSampleProducers`` makes the samples of a trainer with control's loaded scenario, and then wakes the trainer's
-worker, which builds the next job from the sample store.
+``LocalSampleProducers`` runs the step of a trainer with control's loaded scenario: the trainer's stage reads the new
+records, forms record sets, and takes in their samples, which the samples service makes when it runs in another
+process (``reef.samples.service.QueuedSampleSets``). Then it wakes the trainer's worker, which builds the next job
+from the sample store.
 """
 
 from __future__ import annotations
 
+from reef.control.recipe.host import RecipeHostError
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.execution.workers import ItemFailedError
@@ -23,7 +26,7 @@ class UndeletedSelection(Selection):
     Purpose: ``LocalSampleProducers`` gives it to the trainer, so a selection that runs past a delete's mark writes
     nothing after it: ``check_lease`` raises ``ItemFailedError`` with ``SCENARIO_DELETED_ERROR``, and the item fails
     for good. A write that passed its check before the mark lands before control archives the storage, because
-    control waits for its samples worker to answer its ``delete`` selection, which runs after this one.
+    control's cleanup waits for its ``delete`` selection, which runs after this one.
     """
 
     def __init__(self, selection: Selection, registry: ScenarioRegistry, scenario: str) -> None:
@@ -45,12 +48,12 @@ class UndeletedSelection(Selection):
 
 
 class LocalSampleProducers(SampleProducers):
-    """Makes samples with the trainers of the scenarios that control holds loaded.
+    """Runs the steps of the trainers of the scenarios that ``registry`` holds loaded in this control process.
 
-    Values: ``registry`` holds control's scenarios; ``local_workers`` runs the trainers' workers, which it wakes after
-    it stores samples.
+    Values: ``registry`` holds the scenarios; ``local_workers`` runs the trainers' workers, which it wakes after a step
+    stores samples.
 
-    Purpose: control's dispatcher gives it to its samples worker.
+    Purpose: the dispatcher of a control process gives it to its samples worker.
     """
 
     def __init__(self, registry: ScenarioRegistry, local_workers: LocalTrainingWorkers) -> None:
@@ -65,7 +68,15 @@ class LocalSampleProducers(SampleProducers):
         produced = ProducedSamples(changed=False, background=False)
         for component_trainer in current.trainers:
             if component_trainer.component == component and component_trainer.trainer.trains:
-                produced = current.produce_samples(component, UndeletedSelection(selection, self.registry, scenario))
+                try:
+                    produced = current.produce_samples(
+                        component, UndeletedSelection(selection, self.registry, scenario)
+                    )
+                except RecipeHostError:
+                    # The recipe's process failed: the rebuilt instance starts the recipe again and replays the
+                    # records, and the selection, which fails as retryable, runs again on it.
+                    self.local_workers.reload_after_local_failure(current)
+                    raise
         # Only new input gives the trainer's worker something to build; a selection that brought none leaves it.
         if produced.changed:
             self.local_workers.wake(current)

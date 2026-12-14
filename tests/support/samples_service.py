@@ -1,6 +1,6 @@
 """The samples worker's step, for tests that drive trainers and scenarios without a samples worker.
 
-In Reef, control's samples worker makes a trainer's samples from its new records (``Trainer.produce_samples``); a
+In Reef, the samples service makes a trainer's samples from its new records (``Trainer.produce_samples``); a
 trainer's own cycle only reads the sample store. A test that steps a trainer or a scenario by hand stops the worker
 (``without_samples_worker``) and calls ``make_samples`` before the cycle, as the samples worker would.
 """

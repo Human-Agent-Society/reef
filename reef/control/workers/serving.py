@@ -30,7 +30,6 @@ from reef.inference.startup import (
     reporting_startup,
     serving_work,
 )
-from reef.recipe.base import Recipe
 from reef.storage.coordination.served_models import (
     INFERENCE_OWNER_QUEUE,
     REPLACED,
@@ -83,19 +82,29 @@ class QueueStartupReporter(StartupReporter):
     """Adds the startup reports of a serving work item to its progress, one progress entry each (RFC #1283).
 
     Values: ``queue`` holds ``item``, which ``worker_id`` holds; ``number`` is the next progress number. A failed write
-    is logged and lost.
+    leaves the number uncertain until the next report checks the same assignment.
 
     Purpose: ``ServingWorker.run_item`` makes one for each serving request, and binds the runtime's reports to it.
     """
 
     def __init__(self, queue: WorkQueue, item: WorkItem, worker_id: str) -> None:
         self.queue, self.item, self.worker_id = queue, item, worker_id
-        self.number = len(item.progress)
+        self.number: int | None = len(item.progress)
         self.lock = threading.Lock()
 
     def add(self, report: StartupReport) -> None:
         with self.lock:
             try:
+                if self.number is None:
+                    current = self.queue.read(self.item.queue, self.item.id)
+                    if (
+                        current is None
+                        or current.created_sequence != self.item.created_sequence
+                        or current.attempt_count != self.item.attempt_count
+                        or current.worker_id != self.worker_id
+                    ):
+                        return
+                    self.number = len(current.progress)
                 self.queue.append_progress(
                     self.item.queue,
                     self.item.id,
@@ -106,13 +115,16 @@ class QueueStartupReporter(StartupReporter):
                 )
                 self.number += 1
             except Exception:
+                # A lost reply can mean the write committed. Never reuse its number blindly.
+                self.number = None
                 logger.warning("could not report the startup of %s", self.item.id, exc_info=True)
 
 
 class ServingWorker(QueueWorker):
     """Start queued artifacts and retire unused endpoints in the inference service.
 
-    ``live`` supplies the runtime, and ``recipe`` with ``live`` each scenario's components. ``backends`` resolves durable snapshots.
+    ``live`` supplies the runtime and each scenario's components, which the deployment declares
+    (``scenario_components``), so the worker reads no scenario's settings. ``backends`` resolves durable snapshots.
     ``coordination`` owns requests and routes. ``local_artifact_dir`` holds materialized snapshots, or uses the repository default.
     A long-lived work lease gives one worker runtime ownership, including health checks and idle periods.
     Other replicas only read routes. The owner recovers completed selections before it takes new work: it queues
@@ -135,7 +147,6 @@ class ServingWorker(QueueWorker):
 
     def __init__(
         self,
-        recipe: Recipe,
         live: LiveObjects,
         backends: RepositoryBackendFactory,
         coordination: Coordination,
@@ -151,7 +162,6 @@ class ServingWorker(QueueWorker):
             worker_id=worker_id,
             slots=1 if runtime is None else runtime.serving_slots,
         )
-        self.recipe = recipe
         self.live = live
         self.backends = backends
         self.routes = coordination.served_models
@@ -453,12 +463,14 @@ class ServingWorker(QueueWorker):
         artifact_id = request.artifact_id
         repository = self.repository(item.scenario)
         artifact = repository.select(request.selection)
-        components = scenario_components(self.recipe, self.live, item.scenario)
+        components = scenario_components(self.live)
         # The runtime reports each artifact's startup phases to the item's progress (RFC #1283).
         reporter = QueueStartupReporter(self.queue, item, self.worker_id)
-        # Before the activation, so that an engine that starts for the artifact starts with the override.
+        # Before the activation, so that an engine that starts for the artifact starts with the override and with the
+        # scenario's model.
         serving_config = dict(request.serving_config)
         runtime.apply_serving_config(item.scenario, serving_config)
+        runtime.set_scenario_model(item.scenario, request.model)
         has_weight_component = components.loaded_component is not None
         # The artifacts are resolved here, so that the threads only call the runtime.
         beside_artifacts: dict[str, Artifact] = {
@@ -517,8 +529,9 @@ class ServingWorker(QueueWorker):
         if has_weight_component:
             active = runtime.served_artifact(artifact_id, item.scenario)
         else:
-            # The runtime's configured model answers the snapshot's requests; the route names no weights.
-            endpoint_model = runtime.endpoint_model_name(item.scenario)
+            # The scenario's model, or the runtime's configured one, answers the snapshot's requests; the route names no
+            # weights.
+            endpoint_model = runtime.endpoint_model_name(item.scenario, request.model)
             active = None if endpoint_model is None else ServedArtifact(artifact_id, runtime.base_url, endpoint_model)
         if active is None:
             raise ValueError("the inference runtime provides no route for the selected artifact")
@@ -552,7 +565,7 @@ class ServingWorker(QueueWorker):
         """Serve the artifact that ``candidate`` names for ``scenario``, with no route, and give its ``ServedArtifact``,
         or None for a runtime with no address that another process can call. This worker is the only one that starts
         engines, one item at a time, so a second item for a served artifact starts nothing."""
-        components = scenario_components(self.recipe, self.live, scenario)
+        components = scenario_components(self.live)
         artifact = components.component_artifact(
             self.repository(scenario).select(candidate.selection), candidate.component
         )

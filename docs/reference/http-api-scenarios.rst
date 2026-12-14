@@ -2,16 +2,20 @@ HTTP API: scenarios
 ===================
 
 A scenario is one workload: its records, trainers, artifacts and settings. Every scenario uses the deployment's
-recipe, components and runtime, and its settings survive restarts. Create it before inference, or let a report or a
+components and runtime, and its settings survive restarts. A scenario runs the recipe that it mounts, or keeps its records and trains nothing when it mounts none (`Mount a recipe on a scenario <../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__). Create it before inference, or let a report or a
 record import create it (``reef.allow-implicit-scenario-creation``). ``reef.max-scenarios`` and
 ``reef.max-loaded-scenarios`` limit scenarios (`Server settings <configuration-settings.rst#server>`__).
 
-``POST /reef/scenarios``
-------------------------
+Create a scenario
+-----------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios``
+
+   **Served by:** `control <services.rst#control>`__
 
 Creates a scenario, or returns an existing one.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** JSON body:
 
@@ -34,90 +38,169 @@ Creates a scenario, or returns an existing one.
    ``serves`` : boolean : true
        ``false``: the scenario trains but serves nothing until an update sets ``served``.
 
+   ``recipe`` : object or null
+       The recipe that the scenario mounts, as for an `update <#post-reef-scenarios-scenario-update>`__. Only the
+       service token sets it.
+
+   ``model`` : string
+       The model that the scenario serves. Required when the deployment names no model of its own, such as a
+       provider without a model or a training backend without a configured model; else the deployment's model is
+       the default. A scenario's model is set when it is created.
+
+       - On a provider, Reef sends each of the scenario's requests under this name.
+       - On engines, the model is a Hugging Face repository or a directory that the engine hosts and the training
+         host see. The scenario's engines load it, and Slime trains it in the scenario's own save root.
+       - Tinker trains a LoRA of the scenario's model, and Tinker's sampler serves it.
+       - A Spindle deployment trains only the model of its ``training.options.base``, and takes no other model.
+
 **Response:** 201 for a new scenario, 200 for an existing one, with ``{scenario, owner, components}``, and
-``artifact_id`` for one component. ``components`` maps each component to its active artifact. A new scenario's
+``artifact_id`` for one component. With ``recipe``, the answer also holds the stored ``recipe``. ``components`` maps each component to its active artifact. A new scenario's
 artifacts are also its training starts, with ``operation: creation`` and a ``source`` in history. An existing
-scenario ignores ``artifact_id``, ``component`` and ``serves``, and applies ``owner``.
+scenario ignores ``artifact_id``, ``component`` and ``serves``, and applies ``owner`` and ``recipe``. A ``model``
+must be the existing scenario's own model.
 
-**Errors:** Reef registers no scenario.
+**Errors:** Reef registers no scenario, except for a ``recipe`` that fails when the new scenario loads. The scenario
+then mounts no recipe.
 
-- 400: an unknown key or wrong type, an item that is not an artifact or has no ``source_uri``, an invalid layout, an
-  owner that cannot change, or a second scenario of a weight-training deployment that cannot share training.
-- 404: an unknown item.
-- 409: ``reef.max-scenarios`` reached, or a deleted scenario's name.
-- 503: ``reef.max-loaded-scenarios`` reached with no idle scenario to unload, with ``Retry-After``.
+.. container:: errors
+
+   400
+       An unknown key or wrong type, ``model`` with ``artifact_id``, an item that is not an artifact or has no
+       ``source_uri``, an invalid layout, an owner that cannot change, a refused ``recipe``, no ``model`` when the
+       deployment names none, a ``model`` that the deployment cannot train or serve, or a second scenario of a
+       weight-training deployment that cannot share training.
+   403
+       ``recipe`` without the service token.
+   404
+       An unknown item.
+   409
+       ``reef.max-scenarios`` reached, a deleted scenario's name, or a ``model`` other than the existing scenario's.
+   503
+       ``reef.max-loaded-scenarios`` reached with no idle scenario to unload, with ``Retry-After``.
 
 **Example:**
 
-.. code:: bash
+.. container:: example
 
-   curl -sS -X POST http://127.0.0.1:8900/reef/scenarios \
-     -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-     -d '{"name": "hello-reef"}'
+   .. code:: bash
 
-.. code:: json
+      curl -sS -X POST http://127.0.0.1:8900/reef/scenarios \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+        -d '{"name": "hello-reef"}'
 
-   {"scenario": "hello-reef", "owner": "hello-reef", "components": {"weights": "3f9c..."}, "artifact_id": "3f9c..."}
+   .. code:: json
 
-``GET /reef/scenarios``
------------------------
+      {"scenario": "hello-reef", "owner": "hello-reef", "components": {"weights": "3f9c..."}, "artifact_id": "3f9c..."}
+
+List scenarios
+--------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 Lists the scenarios.
-
-**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 **Request:** no body.
 
 **Response:** 200 with ``{scenarios}``. Each row has ``scenario``, ``loaded``, the active ``components`` when
 loaded, and the harness ``adapter`` when the recipe has a harness.
 
-``GET /reef/scenarios/{scenario}/settings``
--------------------------------------------
+Read settings
+-------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/settings``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 Reads the settings of a scenario.
 
-**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
-
 **Request:** no body.
 
-**Response:** 200 with ``Cache-Control: no-store``: the stored ``training_mode``, ``artifact_evaluation``,
-``activation``, ``serving_config`` and ``samples_config`` (also under its older name ``record2sample_config``);
-``effective_activation`` and
-``effective_serving_config`` with the deployment's values filled in (default activation ``{"module": "always",
-"config": {}}``); ``served``, each component's served artifacts and weights; and ``job_parameters``, the
-parameters of a training job by sample kind, which a request's ``parameters`` merge into: the recipe's parameters
-over the training backend's own defaults.
+**Response:** 200 with ``Cache-Control: no-store``: ``scenario``; ``training_mode``, the mode of the recipe that the
+scenario runs (the same value as in `GET /reef/status <http-api-status.rst#get-reef-status>`__); the stored
+``artifact_evaluation``, ``activation``, ``serving_config``, ``samples_config`` and
+``recipe`` (null when the scenario mounts none); ``model``, the model that the scenario named when it was created
+(null for the deployment's);
+``effective_activation``, the rule that applies: the stored ``activation``, else the rule of the scenario's
+recipe (``{"module": "always", "config": {}}`` for a scenario that mounts no recipe);
+``effective_serving_config``, the serving fields with the deployment's values filled in; ``served``, each component's served artifacts and weights; and
+``job_parameters``, the parameters of a training job by sample kind, which a request's ``parameters`` merge into:
+the scenario's recipe's parameters over the training backend's own defaults.
 
-``GET /reef/scenarios/{scenario}/contract``
--------------------------------------------
+Read the client contract
+------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/contract``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 Reads what the recipe needs from clients.
-
-**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 **Request:** no body.
 
 **Response:** 200 with ``Cache-Control: no-store`` and ``{scenario, jobs, required_request_types,
-training_mode, status, parameters_schema, report_schema}``. ``jobs`` names the recipe's jobs class;
-``sample2job`` and ``processor``, its older names, hold the same value. ``parameters_schema`` is the JSON Schema of the job parameters by
-sample kind. ``report_schema`` is the JSON Schema of the `POST /reef/report
+training_mode, status, parameters_schema, report_schema}``. ``jobs`` names the recipe's jobs class.
+``parameters_schema`` is the JSON Schema of the job parameters by sample kind. ``report_schema`` is the JSON Schema of the `POST /reef/report
 <http-api-records.rst#post-reef-report>`__ body that the recipe's report type takes, or null when the recipe has no
 report type. Reef can still refuse a valid body, for a rule between fields or for a reference.
 
-``POST /reef/scenarios/{scenario}/update``
-------------------------------------------
+Read ``status.procedure`` for the trainer's current step and commands. This field can be null before
+initialization. For a composite, read ``components.<name>.pipeline.procedure`` in the scenario's
+entry of `GET /reef/status <http-api-status.rst#get-reef-status>`__ for each trainer.
+
+- ``status`` is ``running``, ``waiting``, ``paused``, ``stopped`` or ``finished``. Check ``reason``
+  when the runner is idle or cannot proceed. ``available_commands`` lists the commands you can send.
+- ``step`` gives the current step. ``number`` identifies it, or the next step while waiting.
+  ``attempt`` counts retries. The outer ``request_id`` identifies a queued training request.
+- For `named recipes <../user-guide/recipes/recipe-file.rst#named-recipes>`__, the nested
+  ``status.procedure.procedure`` holds the current or most recent tree. Its ``request_id`` identifies
+  the start. ``entrypoints`` lists the recipes a client can start. ``active_run_id`` identifies the
+  current call, or is null when no call is active.
+- ``runs`` lists the parent and children in start order. Each has a ``status`` of ``running``,
+  ``waiting``, ``finished``, ``failed`` or ``stopped``. A parent waits while its child runs.
+  Check the first entry's ``result`` or ``error`` when the tree ends. The runner then waits for
+  another start. ``history`` lists up to ten previous trees, oldest first.
+  `Read a recipe run`_ by ID for an older result.
+- While `Directed <../user-guide/recipes/recipe-classes.rst#directed>`__ waits for a client, read
+  ``step_options`` for the allowed ``kinds``, ``remaining_steps``, ``remaining_trainings`` and
+  ``max_concurrent_rollouts``. A null limit leaves that quantity unrestricted.
+  ``status.procedure.procedure.steps`` gives the active call's step summaries. A completed
+  ``Directed`` call returns them in ``result.steps``.
+
+Update settings
+---------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/update``
+
+   **Served by:** `control <services.rst#control>`__
 
 Changes one or more settings.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** JSON body with one or more of:
 
 .. container:: config
 
-   ``training_mode`` : string
-       ``auto`` (default) starts jobs on waiting samples and on training requests; ``manual`` on requests only.
-       Running and reserved jobs go on.
+   ``recipe`` : object or null
+       The recipe that the scenario runs: ``implementation`` and the other keys of a recipe file's ``recipe``
+       section, plus ``pipeline``, ``activation``, ``recipes`` and ``run_policy``
+       (`Mount a recipe on a scenario <../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__). null unmounts it,
+       and the scenario keeps its records and trains nothing. A running job goes on. The trainers reload and replay the
+       records that no job consumed; the training start stays. Only the service token sets it.
+
+       The scenario runs the recipe's training mode, ``recipe.config.training-mode``. To change the mode, mount the
+       recipe with the other mode. Running and reserved jobs go on. In ``manual``, no job starts from the samples that
+       wait. A weight trainer with ``recipes`` defaults to ``manual``. Changing the named recipes or the
+       run policy stops an unfinished tree on restore. Stop active calls before switching to a different
+       trainer or removing the recipe.
 
    ``artifact_evaluation`` : object or null
        Evaluate each published checkpoint with the fields of `POST .../evaluations
@@ -128,7 +211,8 @@ Changes one or more settings.
        Which new artifacts become active: ``{"module": "always", "config": {"review_kinds": [...]}}`` (all but
        changes of the review kinds), ``{"module": "never"}``, or ``{"module": "evaluated", "config":
        {"min_mean_score": <n>}}`` after an automatic evaluation reaches the score; ``evaluated`` needs
-       ``artifact_evaluation``. null restores the deployment's rule. A change applies to later artifacts and
+       ``artifact_evaluation``. null restores the rule of the scenario's recipe (`The activation section
+       <../user-guide/recipes/recipe-file.rst#the-activation-section>`__). A change applies to later artifacts and
        evaluations.
 
    ``serving_config`` : object
@@ -138,9 +222,8 @@ Changes one or more settings.
        the next requests, engine fields to running engines, within seconds.
 
    ``samples_config`` : object
-       ``{<component>: {...}}`` over ``recipe.samples``. It replaces the stored mapping; ``{}``
-       restores the deployment's. The stages reload and replay the records after the committed progress.
-       ``record2sample_config``, its older name, is accepted; a request with both names is refused.
+       ``{<component>: {...}}`` over ``recipe.samples`` of the scenario's recipe. It replaces the stored mapping;
+       ``{}`` restores the recipe's own ``recipe.samples``. The stages reload and replay the records after the committed progress.
 
    ``served`` : object
        ``{<artifact_id>: <weight>}`` of one component: integers 0 to 100 that sum to 100. The largest weight (the
@@ -155,25 +238,37 @@ Changes one or more settings.
        The component of ``served``; needed with several, not allowed with ``{}``.
 
 **Response:** 200 with ``scenario`` and each changed setting (``serving_config`` also with
-``effective_serving_config``). Reef applies ``training_mode``, then ``artifact_evaluation`` and ``activation``,
-``serving_config``, ``samples_config`` and ``served``; a failed key keeps the keys before it. ``samples_config``
-is also answered under ``record2sample_config``.
+``effective_serving_config``). Reef applies ``recipe``, then ``artifact_evaluation`` and
+``activation``, ``serving_config``, ``samples_config`` and ``served``; a failed key keeps the keys before it.
 
 **Errors:**
 
-- 400: an empty body, an unknown key, an invalid value, a component without a trainer, a field that the runtime
-  refuses, ``served`` that the runtime cannot hold or whose bytes are missing, or a service without control.
-- 404: an unknown artifact in ``served``.
-- 409: ``served`` while a training commit waits.
-- 501: a training mode that the pipeline does not support.
+.. container:: errors
 
-``POST /reef/scenarios/{scenario}/restore``
--------------------------------------------
+   400
+       An empty body, an unknown key, an invalid value, ``training_mode`` (mount a recipe with
+       ``config.training_mode`` instead), a refused ``recipe`` (also a recipe whose stages do not implement its
+       training mode, or a training recipe with named calls and ``training_mode: auto``), a component without a
+       trainer, a field that the runtime refuses, ``served`` that the runtime cannot hold or whose bytes are missing,
+       or a service without control.
+   403
+       ``recipe`` without the service token.
+   404
+       An unknown artifact in ``served``.
+   409
+       ``served`` while a training commit waits.
+
+Restore a commit
+----------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/restore``
+
+   **Served by:** `control <services.rst#control>`__
 
 Makes each component's active artifact the one after a commit. Training starts, artifacts served beside and splits
 stay. Reef adds a ``restore`` row and makes no artifact.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** JSON body ``{"commit_number": <n>}``, a non-negative integer; 0 for the starting artifacts.
 
@@ -181,27 +276,238 @@ stay. Reef adds a ``restore`` row and makes no artifact.
 
 **Errors:**
 
-- 400: another body, an unknown commit, or one whose selection the kept history cannot rebuild.
-- 409: a training commit waits.
+.. container:: errors
 
-``POST /reef/scenarios/{scenario}/redeploy``
---------------------------------------------
+   400
+       Another body, an unknown commit, or one whose selection the kept history cannot rebuild.
+   409
+       A training commit waits.
+
+Keep a recipe source
+--------------------
+
+.. container:: endpoint
+
+   ``PUT /reef/recipe-sources/{sha256}``
+
+   **Served by:** `control <services.rst#control>`__
+
+Keeps a recipe source, the ``tar.gz`` of a package whose classes a recipe's ``pipeline.source`` names
+(`Classes from uploaded code <../user-guide/recipes/recipe-file.rst#classes-from-uploaded-code>`__). ``{sha256}`` is
+the SHA-256 of its bytes, as 64 lowercase hex digits. A source never changes, so a second ``PUT`` of the same bytes
+does nothing.
+
+**Request:** the bytes of the source as the body, at most 5 MiB. Only the service token.
+
+**Response:** 200 with ``{sha256, size}``.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       ``{sha256}`` is not 64 lowercase hex digits.
+   403
+       Another token.
+   413
+       A body over 5 MiB.
+   422
+       Bytes whose SHA-256 is not ``{sha256}``.
+   501
+       The deployment keeps no recipe sources: its recipe host has no ``sources``.
+
+Read whether control keeps a recipe source
+------------------------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/recipe-sources/{sha256}``
+
+   **Served by:** `control <services.rst#control>`__
+
+Says whether control keeps the recipe source ``{sha256}``.
+
+**Request:** no body. Only the service token.
+
+**Response:** 200 with ``{sha256}``.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       ``{sha256}`` is not 64 lowercase hex digits.
+   403
+       Another token.
+   404
+       Control does not keep the source.
+   501
+       The deployment keeps no recipe sources.
+
+Redeploy serving
+----------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/redeploy``
+
+   **Served by:** `control <services.rst#control>`__
 
 Replaces the scenario's serving request and starts its engines again, with the same selections.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** no body.
 
 **Response:** 200 with ``{scenario}``.
 
-``DELETE /reef/scenarios/{scenario}``
--------------------------------------
+Give the recipe a command
+-------------------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/recipe/commands``
+
+   **Served by:** `control <services.rst#control>`__
+
+Start a run, choose the next step or manage an active run. `Read the client contract`_ for available commands.
+
+**Request:**
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Field
+     - Meaning
+   * - ``command``
+     - Required. One of the recipe's command names.
+   * - ``arguments``
+     - Optional object. The recipe defines its keys. Default: ``{}``.
+   * - ``component``
+     - The component whose recipe gets the command. Required when the scenario has several trainers.
+
+To start a named recipe, send ``run`` with ``arguments.name``, ``arguments.request_id`` and an optional
+``arguments.inputs`` object. Use a new nonempty request ID of at most 256 characters for each start.
+The name must be an entrypoint. One trainer takes one tree of calls at a time.
+The example assumes the `isolated SFT recipe <../user-guide/recipes/recipe-file.rst#train-one-isolated-candidate>`__.
+
+.. code:: json
+
+   {"command": "run", "arguments": {
+     "name": "fit", "request_id": "fit-1", "inputs": {"start": "M0", "samples": ["sample-1"]}
+   }}
+
+If the response is lost, see `Find a run by request ID`_ or resend the same command. The same ID, name
+and inputs return the current status without starting another run. A different name or different inputs
+with that ID fail.
+
+To start only on a specific mount, include ``arguments.expected_recipe_sha256``. Compute it from the full
+``recipe`` object in the scenario settings. In Python, use
+``hashlib.sha256(json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode()).hexdigest()``.
+Reef checks the digest and starts the run under the same scenario lock. A different or missing mount
+returns 400 without using the request ID.
+
+For other commands on named recipes, guard the request with ``arguments.expected_run_id`` for the active
+call and ``arguments.expected_step`` for its step number. Read the current values from
+``status.procedure.procedure.active_run_id`` and ``status.procedure.number``. Both guards are optional.
+Omit ``expected_run_id`` when there is no active call. A delayed command with a stale guard fails.
+
+- ``step`` gives a waiting ``Directed`` call its next ``kind`` and ``request``, with an optional ``note``.
+  ``finish`` ends that call with a required ``reason``. A waiting parent then resumes.
+- ``retry`` makes a new attempt at a paused step and uses one more action. It can start a new job.
+- ``stop`` stops the entire tree. If you supply ``expected_run_id``, the root must be active and the
+  ID must match it. A child ID is refused. To stop the whole tree while a child is active, omit
+  ``expected_run_id``. Cancel work already in progress separately.
+- ``restart`` makes a stopped runner wait for a new start. It keeps the last tree and trigger cursor.
+  A trigger can start a new run on the next poll.
+
+For an `older single-recipe file <../user-guide/recipes/recipe-file.rst#older-recipe-files>`__,
+``step`` accepts ``expected_step``. Use ``restart`` when no step runs to start the recipe from the
+beginning. Read the new step number before sending another command.
+
+**Response:** 200 with ``{scenario, status}``. ``status`` is the recipe's status after the command.
+An accepted command can still be running. Poll the client contract to check its result.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       The recipe refuses the command or its arguments, a new start conflicts with an active call, a request
+       ID conflicts with a previous start, or the scenario has several trainers and ``component`` is absent.
+       A stale run ID or step number leaves the run unchanged.
+   404
+       Unknown scenario.
+
+Read a recipe run
+-----------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/recipe/runs/{run_id}``
+
+   **Served by:** `control <services.rst#control>`__
+
+Look up a named recipe run by its ``run_id`` from ``status.procedure.procedure.runs``. A child ID returns
+the same tree as its root ID. The lookup also works after a run leaves the ten recent summaries in
+``status.procedure.procedure.history``.
+
+**Request:** No body. The ``component`` query parameter selects the trainer and is required when the
+scenario has several trainers.
+
+**Response:** 200 with ``Cache-Control: no-store`` and ``{request_id, source, actions, runs}``.
+``source`` is ``manual`` or ``trigger``. ``actions`` counts child calls, external steps and retries across the tree.
+Each entry of ``runs`` gives ``run_id``, ``parent_run_id`` (null for the root), ``name``, ``status``, ``result`` and
+``error``. The root comes first. Control keeps recipe inputs and replay state private.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       The component has no trainer, the scenario has several trainers and ``component`` is absent, or the
+       request includes both a run ID and ``request_id``.
+   404
+       Unknown scenario or run ID on the selected trainer.
+
+Find a run by request ID
+------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/recipe/runs``
+
+   **Served by:** `control <services.rst#control>`__
+
+Recover a manual start by its original ``request_id``, even after the run leaves the ten recent summaries.
+For runs archived before request lookup was available, only those ten summaries can be searched by
+request ID. Use `Read a recipe run`_ for older runs or runs started by a trigger.
+
+**Request:** No body. Supply one ``request_id`` query parameter, for example
+``/reef/scenarios/math/recipe/runs?request_id=fit-1``. Include ``component`` when the scenario has
+several trainers.
+
+**Response:** 200 with the same tree as `Read a recipe run`_.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       Missing, repeated or invalid ``request_id``, or a missing or invalid trainer selection.
+   404
+       Unknown scenario or no matching manual run on the selected trainer.
+
+Archive a scenario
+------------------
+
+.. container:: endpoint
+
+   ``DELETE /reef/scenarios/{scenario}``
+
+   **Served by:** `control <services.rst#control>`__
 
 Archives a scenario. Running work cannot commit, training jobs end, and published snapshots stay under the archived
 ref. Afterwards, reads return 404 and the name returns 409.
-
-**Served by:** `control <services.rst#control>`__
 
 **Request:** no body.
 
@@ -209,4 +515,7 @@ ref. Afterwards, reads return 404 and the name returns 409.
 
 **Errors:**
 
-- 501: an artifact repository that cannot archive, such as one that is not a local path. Nothing changes.
+.. container:: errors
+
+   501
+       An artifact repository that cannot archive, such as one that is not a local path. Nothing changes.

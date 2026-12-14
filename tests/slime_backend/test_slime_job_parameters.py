@@ -1,4 +1,4 @@
-"""The shape of a Slime job's parameters, its JSON Schema, and the startup loss family from a recipe's defaults."""
+"""The shape of a Slime job's parameters and its JSON Schema."""
 
 from __future__ import annotations
 
@@ -8,20 +8,15 @@ from typing import Any
 import jsonschema
 import pytest
 
-from reef.core.errors import RuntimeConfigError
-from reef.recipe.dataset import DatasetRecipe
-from reef.recipe.generated_tasks import GeneratedTaskRecipe
-from reef.recipe.sft import SFTRecipe
 from reef.train.learning_rate import LearningRateSchedule
 from reef.train.slime_backend.dataset import DatasetSettings
-from reef.train.slime_backend.launch import SlimeComponentFactory, SlimeDeployment
 from reef.train.slime_backend.parameters import SlimeJobParameters, slime_parameters_schema
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import HarborSettings
 
 SCHEDULE = {"name": "warmup", "peak_learning_rate": 1e-5, "warmup_steps": 2}
 HARBOR = {
-    "environment": "docker",
+    "sandbox": "docker",
     "concurrency": 3,
     "agent": {"name": "pi"},
     "agent_host": "host.docker.internal",
@@ -50,6 +45,16 @@ def test_the_parameters_of_a_task_job_parse_into_their_typed_value() -> None:
     )
 
 
+def test_a_job_queued_before_the_sandbox_rename_names_its_sandbox_environment() -> None:
+    old = {("environment" if key == "sandbox" else key): value for key, value in HARBOR.items()}
+    parameters = SlimeJobParameters.from_parameters({"objective": "sft", "harbor": old})
+    assert parameters.harbor == HarborSettings(**HARBOR)
+    with pytest.raises(ValueError, match="takes no"):
+        SlimeJobParameters.from_parameters({"objective": "sft", "harbor": {**HARBOR, "environment": "e2b"}})
+    harbor_schema = slime_parameters_schema("task")["properties"]["harbor"]["properties"]
+    assert "sandbox" in harbor_schema and "environment" not in harbor_schema
+
+
 def test_the_parameters_of_a_dataset_job_parse_into_their_typed_value() -> None:
     parameters = SlimeJobParameters.from_parameters(
         {"objective": "slime_dataset", "dataset": {"path": "/d.jsonl", "epochs": 2}}
@@ -74,6 +79,15 @@ def test_the_parameters_of_a_dataset_job_parse_into_their_typed_value() -> None:
         ({"harbor": {"n_samples_per_prompt": 4}}, r"harbor parameter takes no \['n_samples_per_prompt'\]"),
         ({"harbor": {"rollouts_per_task": 4}}, r"harbor parameter takes no \['rollouts_per_task'\]"),
         ({"harbor": {"concurrency": 0}}, "concurrency must be an int of at least 1"),
+        ({"algorithm_options": ["lambda-alpha"]}, "algorithm_options must map non-empty option names"),
+        ({"algorithm_options": {"": 1}}, "algorithm_options must map non-empty option names"),
+        ({"algorithm_options": {"lambda-alpha": [1, 2]}}, "to strings, numbers or booleans"),
+        ({"algorithm_options": {"lambda-alpha": None}}, "to strings, numbers or booleans"),
+        ({"options": ["lr"]}, "options must map Slime flag names"),
+        ({"options": {"lr": [1, 2]}}, "options must map Slime flag names"),
+        # A job sets only training hyperparameters; the deployment sets the workers' layout and the engines.
+        ({"options": {"micro-batch-size": 1}}, r"set micro-batch-size in the deployment's training\.options"),
+        ({"options": {"global_batch_size": 4}}, r"set global_batch_size in the deployment's training\.options"),
     ],
 )
 def test_a_malformed_parameter_is_refused(overrides: dict[str, Any], message: str) -> None:
@@ -93,9 +107,16 @@ def test_the_schema_of_a_kind_says_what_the_parser_takes() -> None:
         "harbor": HARBOR,
         "save_interval": 2,
         "load_optimizer_state": False,
+        "algorithm_options": {"lambda-alpha": 0.5, "length-adaptive-lambda": True, "divergence": "jsd"},
+        "options": {"global-batch-size": 16, "lr": "1e-5", "use-tis": True},
     }
     assert task.is_valid(complete)
-    assert SlimeJobParameters.from_parameters(complete).load_optimizer_state is False
+    parsed = SlimeJobParameters.from_parameters(complete)
+    assert parsed.load_optimizer_state is False
+    assert parsed.algorithm_options == complete["algorithm_options"]
+    assert parsed.options == complete["options"]
+    assert SlimeJobParameters.from_parameters({"objective": "sft"}).algorithm_options == {}
+    assert SlimeJobParameters.from_parameters({"objective": "sft"}).options == {}
     dataset = {"objective": "slime_dataset", "dataset": {"path": "/d.jsonl", "epochs": 2}, "scheduling": {}}
     assert trajectory.is_valid(dataset)
     SlimeJobParameters.from_parameters(dataset)
@@ -108,41 +129,13 @@ def test_the_schema_of_a_kind_says_what_the_parser_takes() -> None:
     assert not task.is_valid({**complete, "harbor": {"rollouts_per_task": 4}}), "n-samples-per-prompt gives the count"
     assert task.is_valid({"objective": "slime_dataset", "harbor": {}}), "every harbor key has a default"
     assert not trajectory.is_valid({"save_interval": 2}), "a job needs its objective"
-
-
-@pytest.mark.parametrize(
-    ("parameters", "loss_family"),
-    [
-        (SFTRecipe.configured_parameters(None), "sft"),
-        (DatasetRecipe.configured_parameters(None), "slime"),
-        # The recipe names no objective: the deployment's config does.
-        (GeneratedTaskRecipe.configured_parameters({"objective": "slime_dataset"}), "slime"),
-    ],
-)
-def test_the_backend_reads_the_startup_loss_family_from_the_recipes_parameters(parameters, loss_family) -> None:
-    settings = {
-        "recipe": "r",
-        "ray_address": "",
-        "ray_namespace": "n",
-        "execution_config": {},
-        "train_timeout_s": None,
-        "model_path": "m",
-        "training_backend_options": {},
-        "algorithm_options": {},
-        "teacher_model_path": None,
-        "teacher_timeout": None,
-    }
-    config = SlimeDeployment().component_config(settings, default_parameters=parameters, objectives={})
-    assert config["loss_family"] == loss_family
+    assert not task.is_valid({**complete, "algorithm_options": {"lambda-alpha": [1]}}), "an option is a scalar"
+    assert not task.is_valid({**complete, "algorithm_options": {"": 1}}), "an option has a name"
+    assert not task.is_valid({**complete, "options": {"micro-batch-size": 1}}), "the deployment sets the layout"
+    assert not task.is_valid({**complete, "options": {"lr": [1]}}), "a flag's value is a scalar"
 
 
 def test_harbor_and_the_objective_are_independent() -> None:
     for objective in ("sft", "slime_dataset"):
         harbor = SlimeJobParameters.from_parameters({"objective": objective, "harbor": HARBOR}).harbor
         assert harbor == HarborSettings(**HARBOR)
-
-
-def test_a_recipe_without_a_default_objective_cannot_start_slime() -> None:
-    config = {"loss_family": "", "settings": {}, "ray_address": "ray://host", "train_timeout_s": None}
-    with pytest.raises(RuntimeConfigError, match="default objective"):
-        SlimeComponentFactory()(config, "m", {})

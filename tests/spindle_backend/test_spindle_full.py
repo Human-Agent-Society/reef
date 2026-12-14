@@ -12,6 +12,7 @@ from tests.support.hugging_face_hub import COMMIT, MemoryHub
 from tests.support.job_data import job_data_ref
 from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient, settings
 
+from tests.support.tinker_client import SameSampler
 from reef.artifact import (
     BASE_FILE,
     REFERENCE_FILE,
@@ -21,14 +22,15 @@ from reef.artifact import (
     HuggingFaceRevision,
     read_reference,
 )
+from reef.config.loading import DeployConfigError
 from reef.config.training import training_deployment_for
 from reef.core.evaluation import PolicyModel
 from reef.core.job_data import JobData, TrajectorySample
 from reef.core.weight_layout import ArtifactFormat
+from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.tinker import TinkerInferenceRuntime
 from reef.integration.tinker.checkpoint import MANIFEST
 from reef.train.component import TrainingArtifactLayout, TrainingJob, job_id_for
-from reef.train.objectives import RecipeObjectives
 from reef.train.spindle_backend.component import SpindleFullTrainingComponent
 from reef.train.spindle_backend.export import checkpoint_directory, checkpoint_upload
 from reef.train.spindle_backend.launch import SpindleFullDeployment, spindle_full_settings
@@ -48,10 +50,6 @@ class Objective(ImportanceSamplingLoss):
 
     def prepare_job(self, batch, state):
         return TrainingSignal("train", {}, advantages=tuple(1.0 for _ in batch.samples))
-
-
-#: The declaration of a recipe that provides ``Objective``.
-OBJECTIVES = RecipeObjectives({Objective.name: f"{__name__}:Objective"})
 
 
 @pytest.fixture
@@ -78,7 +76,7 @@ def exporter():
 
 @pytest.fixture
 def component(tmp_path, client, exporter):
-    value = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, exporter, objectives=OBJECTIVES)
+    value = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, exporter)
     value.start_jobs()
     value.start_jobs()
     yield value
@@ -110,7 +108,7 @@ def train(component, start=None):
             ),
         ),
     )
-    parameters = {"objective": Objective.name}
+    parameters = {"objective": f"{__name__}:Objective"}
     start = component.base_start if start is None else start
     job_id = job_id_for(component.name, start, data.to_dict()["samples"], parameters)
     component.submit(TrainingJob(job_id, component.name, start, job_data_ref(data), parameters, scenario="s"))
@@ -151,13 +149,11 @@ def test_the_base_is_a_reference_to_the_base_revision_and_a_job_from_it_starts_f
 @pytest.mark.unit
 def test_a_new_base_commit_replaces_the_base_reference_in_the_state_dir(tmp_path, client, exporter):
     # The deployment restarts with a later commit of the same repo in its config.
-    first = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, exporter, objectives=OBJECTIVES)
+    first = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, exporter)
     assert read_reference(Path(first.base_start)) == HuggingFaceRevision(MODEL, COMMIT)
     first.close_resources()
     later = "f" * 40
-    component = SpindleFullTrainingComponent(
-        MODEL, settings(tmp_path, base=f"hf://{MODEL}@{later}"), client, exporter, objectives=OBJECTIVES
-    )
+    component = SpindleFullTrainingComponent(MODEL, settings(tmp_path, base=f"hf://{MODEL}@{later}"), client, exporter)
     component.start_jobs()
     assert read_reference(Path(component.base_start)) == HuggingFaceRevision(MODEL, later)
     assert component.start_at(Path(component.base_start)) == FreshStart(MODEL)
@@ -221,8 +217,8 @@ def test_the_component_trains_the_repo_of_its_base_on_a_spindle_deployment(tmp_p
 
 @pytest.mark.unit
 def test_spindles_sampler_serves_the_base_as_the_base_model_and_a_snapshot_by_its_sampler(client, tmp_path):
-    runtime = TinkerInferenceRuntime(client, base_model=MODEL, service=SPINDLE, weight_kind="model")
-    lora_runtime = TinkerInferenceRuntime(client, base_model=MODEL, service=SPINDLE)
+    runtime = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL, service=SPINDLE, weight_kind="model")
+    lora_runtime = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL, service=SPINDLE)
     try:
         assert runtime.served_weight_kind == "model"
         reference = tmp_path / "reference"
@@ -370,3 +366,23 @@ def test_the_export_commits_exactly_the_checkpoints_weights_and_the_bases_tokeni
     ]
     with pytest.raises(FileNotFoundError, match="holds no Hugging Face weights"):
         upload(str(tmp_path / "volume"), "step-3/model-7", RELEASES, MODEL, COMMIT, "tinker://model-7/weights/step-3")
+
+
+@pytest.mark.unit
+def test_a_spindle_deployment_takes_its_model_from_its_base(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("TINKER_API_KEY", "spindle-key")
+    options = {"state-dir": str(tmp_path / "state"), "base-url": SPINDLE, "base": BASE, "release-repo": RELEASES}
+    raw = {"training": {"backend": "spindle_full", "options": options}}
+    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
+    assert config["reef"]["model_path"] == MODEL
+    # The base is the deployment's one model: the deployment file names none.
+    with pytest.raises(DeployConfigError, match=r"inference\.model-path was removed"):
+        resolve_deployment_config({**raw, "inference": {"model-path": MODEL}}, None, tmp_path / "other.yaml")
+
+
+@pytest.mark.unit
+def test_a_tinker_deployment_names_no_model(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("TINKER_API_KEY", "tinker-key")
+    raw = {"training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state")}}}
+    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
+    assert not config["reef"].get("model_path")

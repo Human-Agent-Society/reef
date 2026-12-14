@@ -28,7 +28,7 @@ from typing import Any
 from reef_client.sse import synthesize_sse_events
 
 from reef.core import AgentRecord, RequestType
-from reef.core.evaluation import RolloutRequest, RolloutScores
+from reef.core.evaluation import LEGACY_SANDBOX_KEY, RolloutRequest, RolloutScores
 from reef.core.job_data import TaskSample, TrajectorySample
 from reef.execution.sandbox.task_environment import task_images_from_environ
 from reef.harness.harbor.rollouts import TaskLab, TaskRollout, TaskRolloutRunner
@@ -45,14 +45,24 @@ REALIGN_THRESHOLD = 32768
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
 
 
+def harbor_values(value: Mapping[str, Any]) -> dict[str, Any]:
+    """``value``, the Harbor settings of a job's parameters or of a stored record, with the old name ``environment``
+    (``LEGACY_SANDBOX_KEY``) of ``sandbox`` read as ``sandbox``: a job queued, or a record written, before the rename
+    still names it. A value that holds both keeps both, so ``HarborSettings`` refuses it."""
+    if LEGACY_SANDBOX_KEY in value and "sandbox" not in value:
+        return {("sandbox" if key == LEGACY_SANDBOX_KEY else key): item for key, item in value.items()}
+    return dict(value)
+
+
 @dataclass(frozen=True)
 class HarborSettings:
     """How a training component runs Harbor rollouts of a task job's tasks.
 
     Values: ``agent`` is a Harbor agent config with ``{model}``, ``{base_url}`` and ``{api_key}`` placeholders, or None
-    for ``TaskRolloutRunner``'s default agent. ``environment`` is a non-empty Harbor environment type, such as
-    ``docker``, ``e2b`` or ``modal``. ``agent_host`` is the host at which an agent in the sandbox reaches the host that
-    runs the rollouts, or None for an agent on that host. ``concurrency`` is a positive int, the rollouts in flight.
+    for the component's default agent (Slime's ``TRAINING_AGENT``, otherwise ``TaskRolloutRunner``'s default).
+    ``sandbox`` is a non-empty Harbor environment type, the provider of the task sandboxes, such as ``docker``, ``e2b``
+    or ``modal``. ``agent_host`` is the host at which an agent in the sandbox reaches the host that runs the rollouts,
+    or None for an agent on that host. ``concurrency`` is a positive int, the rollouts in flight.
     ``verifier_timeout_reward`` is the reward of a rollout whose verifier timed out, or None to leave it unscored.
     ``scaffold_tolerance`` is a non-negative int, the most tokens at the end of a prompt that the next prompt's history
     may drop (a thinking template's scaffold) while the response after them still trains. Purpose: a training
@@ -60,7 +70,7 @@ class HarborSettings:
     """
 
     agent: Mapping[str, Any] | None = None
-    environment: str = "docker"
+    sandbox: str = "docker"
     agent_host: str | None = None
     concurrency: int = 2
     verifier_timeout_reward: float | None = None
@@ -75,8 +85,8 @@ class HarborSettings:
                 raise ValueError(f"{name} must be an int of at least {least}, got {value!r}")
         if self.agent is not None and not isinstance(self.agent, Mapping):
             raise ValueError("agent must be a Harbor agent config object")
-        if not isinstance(self.environment, str) or not self.environment:
-            raise ValueError("environment must be a non-empty Harbor environment type")
+        if not isinstance(self.sandbox, str) or not self.sandbox:
+            raise ValueError("sandbox must be a non-empty Harbor environment type")
         if self.agent_host is not None and (not isinstance(self.agent_host, str) or not self.agent_host):
             raise ValueError("agent_host must be a non-empty host or None")
         reward = self.verifier_timeout_reward
@@ -385,7 +395,7 @@ def run_train_tasks(
     (``task_images_from_environ``).
     """
     assembly = rollout_assembly(settings)
-    task_images = task_images_from_environ(settings.environment, os.environ)
+    task_images = task_images_from_environ(settings.sandbox, os.environ)
     with ChatEndpoint(chat) as endpoint:
         runner = TaskRolloutRunner(
             reef_url=endpoint.url,
@@ -394,7 +404,7 @@ def run_train_tasks(
             work_dir=work_dir,
             agent=settings.agent,
             agent_host=settings.agent_host,
-            environment=settings.environment,
+            environment=settings.sandbox,
             is_reporting=False,
             is_unrecorded=True,
             verifier_timeout_reward=settings.verifier_timeout_reward,

@@ -195,6 +195,7 @@ def run_agent(
             model=binding.model,
             api=binding.api,
             max_output_tokens=binding.max_output_tokens,
+            context_window=binding.context_window,
             metadata=binding.metadata,
         )
         rules = "\n\n".join(text for text in (fill(PROTOCOL, workspace), tree.files.get("rules.md", "")) if text)

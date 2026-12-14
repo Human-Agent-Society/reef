@@ -34,7 +34,7 @@ from typing import Any, cast
 
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType
-from reef.core.trajectory.index import trajectory_calls
+from reef.core.trajectory.index import RecordLink, trajectory_calls
 from reef.core.values import JsonValue
 from reef.storage.data.item_kinds import (
     copied_record,
@@ -444,6 +444,16 @@ class ItemRecordStore(RecordStore):
             path.append((item_id.removeprefix(f"{scenario}/"), link.entry_count))
             item_id = link.parent
         return trajectory_calls(path[::-1]) if path else (agent_record_id,)
+
+    def links(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, RecordLink]:
+        prefix = f"{scenario}/"
+        found = self.data.record_links(self.owner, [prefix + record_id for record_id in agent_record_ids])
+        return {
+            item_id.removeprefix(prefix): RecordLink(
+                None if link.parent is None else link.parent.removeprefix(prefix), link.entry_count
+            )
+            for item_id, link in found.items()
+        }
 
     def loss(self, scenario: str) -> RecordLoss:
         return RecordLoss() if scenario != self.scenario else self.data.record_loss(self.owner, scenario)

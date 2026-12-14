@@ -10,7 +10,7 @@ What the tests prove, and what they do not:
 - ``weight_bytes_in`` reads every file under control's directory and looks for the bytes of the weight files. It
   finds bytes that any thread or subprocess of control wrote there, in a checkout, an LFS object or a copy. It does
   not find a file that control only read from the training service's directory.
-- Control's ``evolution.state_dir`` is another directory than the training service's, and the tests check that
+- Control's ``harness.state_dir`` is another directory than the training service's, and the tests check that
   control wrote nothing there and still serves the step's records and progress: it has them from the store.
 - The tests do not prove that control opens no path of the training service. Both run in one process here, so no
   check of file access can tell them apart.
@@ -25,7 +25,7 @@ import subprocess
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 
@@ -38,22 +38,21 @@ from tests.support.runtime_stubs import VERSION_FILE, StubFacts, StubInferenceRu
 from tests.support.samples import data_storage
 
 from reef.artifact import Artifact, ArtifactValidator, GitLFSRepositoryBackend, RepositoryBackendFactory
-from reef.artifact.components import ComponentSpec, ScenarioComponents
+from reef.artifact.components import ComponentSpec
 from reef.artifact.sources import REFERENCE_FILE, DirectorySource, HuggingFaceRevision
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_import, harness_manifest, harness_step_records, step_progress
 from reef.control.operations.scenario_files import artifact_directory
-from reef.control.scenario.factory import ItemStart
-from reef.control.scenario.live_objects import LiveObjects, RecipeChecks
+from reef.control.recipe import Recipe
+from reef.control.recipe.composite import CompositeRecipe
+from reef.control.scenario.factory import FixedRecipe, ItemStart
+from reef.control.scenario.live_objects import LiveObjects, deployment_checks
 from reef.control.workers.scenario_deletes import DELETES_QUEUE
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.snapshot import ItemIdentity
 from reef.execution.workers import SERVICE_NAMES
 from reef.harness.tree import TreePatch
-from reef.recipe import Recipe
-from reef.recipe.base import WEIGHTS_COMPONENT
-from reef.recipe.composite import CompositeRecipe
-from reef.samples.service.worker import SAMPLES_QUEUE
+from reef.samples.service import MAKE_SAMPLES_KIND, SAMPLES_QUEUE
 from reef.storage.sql.coordination.store import open_coordination
 from reef.train.component import SavedCheckpoint, TrainingComponent, TrainingJob
 from reef.train.service.worker import (
@@ -107,16 +106,6 @@ class SentinelCheck(ArtifactValidator):
         self.directories.append(directory)
         if any(REFUSED in path.read_bytes() for path in directory.rglob("*") if path.is_file()):
             raise ValueError("the check refused the weights")
-
-
-@dataclass(frozen=True)
-class CheckedPolicyRecipe(TestPolicyRecipe):
-    """The policy recipe whose weights ``check`` admits."""
-
-    check: SentinelCheck = field(default_factory=SentinelCheck, compare=False)
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        return ScenarioComponents({WEIGHTS_COMPONENT: ComponentSpec(validator=self.check)})
 
 
 class PinnedWeights(DirectorySource):
@@ -184,23 +173,28 @@ def split(
     inference_apart: bool = False,
     data_apart: bool = False,
     harness_apart: bool = False,
+    samples_apart: bool = False,
     services: dict[str, Dispatcher] | None = None,
 ) -> Iterator[Dispatcher]:
     """Control over ``recipe`` with the facts of ``live`` and no training component, while the training service
     runs ``components`` from the same queue. The control process also runs the other services. With
-    ``inference_apart``, ``data_apart`` or ``harness_apart``, that service is a dispatcher of its own, with its
-    own directory ``tmp_path / <service>``; with ``inference_apart`` it has its own runtime, so the weights that it
+    ``inference_apart``, ``data_apart``, ``harness_apart`` or ``samples_apart``, that service is a dispatcher of its
+    own, with its own directory ``tmp_path / <service>``; with ``inference_apart`` it has its own runtime, so the weights that it
     loads are not under control's. ``services`` gets each dispatcher that runs apart, by its service name."""
     storage = data_storage(tmp_path / "records")
     # The work queues live beside the records, so each service opens the coordination store itself.
     coordination = open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None)
     names = {
         name
-        for name, apart in (("inference", inference_apart), ("data", data_apart), ("harness", harness_apart))
+        for name, apart in (
+            ("inference", inference_apart),
+            ("data", data_apart),
+            ("harness", harness_apart),
+            ("samples", samples_apart),
+        )
         if apart
     }
     control = Dispatcher(
-        recipe,
         git_backends(tmp_path / "control"),
         live=replace(live, training_component=None, harness_component=None, data_store=storage.data),
         local_artifact_dir=tmp_path / "control" / "staged",
@@ -208,12 +202,12 @@ def split(
         record_storage=storage.inner,
         coordination=coordination,
         components=frozenset(SERVICE_NAMES) - {"training"} - names,
+        recipes=FixedRecipe(recipe),
     )
     apart: dict[str, Dispatcher] = {} if services is None else services
     for name in sorted(names):
         service_storage = data_storage(tmp_path / "records")
         apart[name] = Dispatcher(
-            recipe,
             git_backends(tmp_path / name),
             live=replace(live, training_component=None, harness_component=None, data_store=service_storage.data),
             local_artifact_dir=tmp_path / name / "staged",
@@ -223,6 +217,7 @@ def split(
                 "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
             ),
             components=frozenset({name}),
+            recipes=FixedRecipe(recipe),
         )
     training_backends = git_backends(tmp_path / "training")
     workers: list[TrainingJobWorker | TrainingCheckWorker] = []
@@ -233,7 +228,7 @@ def split(
                 coordination.work_queue,
                 control.job_directory_store,
                 training_backends,
-                checks=RecipeChecks(recipe),
+                checks=deployment_checks(live),
                 worker_id=f"split-training-jobs-{component.name}",
                 local_artifact_dir=tmp_path / "training" / "staged",
                 poll_seconds=0.02,
@@ -287,19 +282,26 @@ def real_lfs(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("samples_apart", [False, True])
 def test_a_weight_scenario_trains_serves_and_is_deleted_with_no_weight_byte_in_control(
-    tmp_path: Path, real_lfs: None
+    tmp_path: Path, real_lfs: None, samples_apart: bool
 ) -> None:
     component = SentinelWeights(tmp_path / "training" / "checkpoints")
     live = LiveObjects(runtime=StubInferenceRuntime(), training_facts=StubFacts(component))
     # The inference service of this process is the reader of the weights; control's own steps are checked before
     # anything serves, with the services that load weights left out.
-    with split(tmp_path, TestPolicyRecipe(max_artifact_lag=4), live, (component,)) as control:
+    with split(
+        tmp_path, TestPolicyRecipe(max_artifact_lag=4), live, (component,), samples_apart=samples_apart
+    ) as control:
         scenario = control.get_or_create_scenario("math")
         root = scenario.serving_artifact_id()
         control.accept_record(token_inference("i1", artifact_id=root))
         control.accept_record(report("r1", "i1"))
         wait_until(lambda: scenario.trainer.state["finished_jobs"] == 1, "the job did not train to a commit")
+        # Control formed the report's set; the samples service apart made its sample, and control queued nothing
+        # for a samples service in its own process.
+        made = [item.state for item in control.queue.items(SAMPLES_QUEUE, scenario="math", kind=MAKE_SAMPLES_KIND)]
+        assert made == (["finished"] if samples_apart else [])
 
         # The checkpoint was committed by name, from a directory that only the training service has.
         (job,) = scenario_jobs(control.queue, "math")
@@ -340,8 +342,12 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
     directory would be one that control fetched; after each operation, none is there. A refusal still refuses: a
     refused checkpoint fails its job, and a refused import raises the check's ``ValueError``, as before."""
     component = SentinelWeights(tmp_path / "training" / "checkpoints")
-    live = LiveObjects(runtime=StubInferenceRuntime(), training_facts=StubFacts(component))
-    recipe = CheckedPolicyRecipe(max_artifact_lag=4)
+    # The facts of the training backend declare the weights that ``check`` admits.
+    check = SentinelCheck()
+    live = LiveObjects(
+        runtime=StubInferenceRuntime(), training_facts=StubFacts(component, ComponentSpec(validator=check))
+    )
+    recipe = TestPolicyRecipe(max_artifact_lag=4)
     control_directory = tmp_path / "control"
     done: list[str] = []
 
@@ -359,7 +365,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         assert trained != root
         after_training = scenario.commit_number
         # The check read the checkpoint in the training service's own directory.
-        assert [path.is_relative_to(tmp_path / "training") for path in recipe.check.directories] == [True]
+        assert [path.is_relative_to(tmp_path / "training") for path in check.directories] == [True]
         checked("a training commit")
 
         component.marker = REFUSED
@@ -387,7 +393,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
             directory=control_directory / "import-work",
         )
         # Control checked what it stored: the reference, in its own import directory.
-        assert recipe.check.directories[-1] == control_directory / "import-work"
+        assert check.directories[-1] == control_directory / "import-work"
         checked("an import")
         with pytest.raises(ValueError, match="the check refused the weights"):
             control.import_artifact(
@@ -399,7 +405,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
             )
         checked("a refused import")
 
-        checks = len(recipe.check.directories)
+        checks = len(check.directories)
         control.serving.activate("math", imported.artifact_id)
         checked("activate the import")
         control.serving.activate("math", root)
@@ -407,7 +413,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         assert control.serving.restore("math", after_training) == {"weights": trained}
         checked("restore")
         # A selection checks nothing: each artifact was admitted when it was stored.
-        assert len(recipe.check.directories) == checks
+        assert len(check.directories) == checks
         # The facts' start check of a train-from reads only the files that the facts name, and the stub's none.
         control.train_from("math", trained)
         checked("train from an earlier commit")
@@ -430,7 +436,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
 def test_a_harness_scenario_trains_shows_its_step_and_is_deleted_with_no_directory_that_control_shares(
     tmp_path: Path, real_lfs: None
 ) -> None:
-    # The two services read one configuration, and each resolves ``evolution.state_dir`` on its own disk.
+    # The two services read one configuration, and each resolves ``harness.state_dir`` on its own disk.
     for service in ("control", "training"):
         (tmp_path / service).mkdir()
     recipe, control_live = harness_recipe(tmp_path / "control", changing_rules)
@@ -518,6 +524,7 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         data_apart=True,
         inference_apart=True,
         harness_apart=True,
+        samples_apart=True,
         services=services,
     ) as control:
         scenario = control.get_or_create_scenario("demo")
@@ -535,13 +542,15 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         control.sweeper.sweep()
         # Each service ends the items of its cleanup: the training service's archive, the samples worker's drop.
         queues = (JOBS_QUEUE, CHECKS_QUEUE, SAMPLES_QUEUE, DELETES_QUEUE)
+        # The training service queues its archive only when it reads the cleanup item, so wait for the archive too:
+        # before it exists, every item that does exist can already be final.
         wait_until(
-            lambda: all(item.final for queue in queues for item in control.queue.items(queue, scenario="demo")),
+            lambda: (
+                "archive" in {item.payload.get("check") for item in control.queue.items(CHECKS_QUEUE, scenario="demo")}
+                and all(item.final for queue in queues for item in control.queue.items(queue, scenario="demo"))
+            ),
             "the services did not end the items of the deleted scenario",
         )
-        assert {item.payload.get("check") for item in control.queue.items(CHECKS_QUEUE, scenario="demo")} >= {
-            "archive"
-        }
         assert any("trigger:delete" in item.metadata for item in control.queue.items(SAMPLES_QUEUE, scenario="demo"))
         ((cleanup_state, cleanup_result),) = [
             (item.state, item.result) for item in control.queue.items(DELETES_QUEUE, scenario="demo")
@@ -704,12 +713,12 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
     recipe = Recipe()
     storage = data_storage(tmp_path / "records")
     control = Dispatcher(
-        recipe,
         git_backends(tmp_path / "control"),
         live=LiveObjects(data_store=storage.data),
         scenario_storage=storage,
         record_storage=storage.inner,
         coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None),
+        recipes=FixedRecipe(recipe),
     )
     try:
         assert control.get_or_create_scenario("demo") is not None
@@ -725,7 +734,6 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
 
         service_storage = data_storage(tmp_path / "records")
         service = Dispatcher(
-            recipe,
             git_backends(tmp_path / "data"),
             live=LiveObjects(data_store=service_storage.data),
             scenario_storage=service_storage,
@@ -734,6 +742,7 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
                 "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
             ),
             components=frozenset({"data"}),
+            recipes=FixedRecipe(recipe),
         )
         try:
             wait_until(

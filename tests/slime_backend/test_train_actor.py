@@ -116,7 +116,6 @@ def _load_train_actor(monkeypatch: pytest.MonkeyPatch):
         record_worker_metrics=lambda _metrics: None,
         reef_node_ip_and_free_port=lambda: ("127.0.0.1", 1234),
         _loss_family_spec=lambda _args: None,
-        switch_loss_family=lambda _args: None,
         resolve_tensor_dtype=lambda name: name,
     )
     name = "reef.train.slime_backend.reef_adapters._train_actor_test"
@@ -310,28 +309,17 @@ def test_the_worker_reports_its_parallel_layout_and_only_its_own_metrics(monkeyp
 
 
 @pytest.mark.unit
-def test_an_actor_switches_to_a_jobs_family_and_initializes_it_once(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_actor_switches_to_a_jobs_learning_rate_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
     module = _load_train_actor(monkeypatch)
-    initialized: list[str] = []
-    misc = importlib.import_module("slime.utils.misc")
-    monkeypatch.setattr(misc, "load_function", lambda path: lambda actor: initialized.append(path))
     actor = object.__new__(module.ReefMegatronTrainRayActor)
-    actor.args = types.SimpleNamespace(loss_family="sft", loss_type="sft_loss", reef_actor_init_hook_path=None)
-    actor.initialized_loss_families = {"sft"}
+    actor.args = types.SimpleNamespace(loss_family="sft", loss_type="sft_loss", reef_learning_rate_schedule_state=None)
     schedule_state = {"schedule": {"name": "rl"}, "completed_steps": 4}
-    worker_switch = {
-        "loss_family_args": {"loss_family": "pg", "loss_type": "policy_loss", "reef_actor_init_hook_path": "pg.init"},
-        "learning_rate_schedule_state": schedule_state,
-    }
 
-    actor.switch_training_method(worker_switch)
-    actor.switch_training_method(worker_switch)
-
-    assert (actor.args.loss_family, actor.args.loss_type) == ("pg", "policy_loss")
+    actor.set_learning_rate_schedule({"learning_rate_schedule_state": schedule_state})
     assert actor.args.reef_learning_rate_schedule_state == schedule_state
-    # A family's actor init hook runs when the actor first trains it, not on every switch.
-    assert initialized == ["pg.init"]
-    actor.switch_training_method({**worker_switch, "learning_rate_schedule_state": None})
+    # The actor keeps the loss family that it started with.
+    assert (actor.args.loss_family, actor.args.loss_type) == ("sft", "sft_loss")
+    actor.set_learning_rate_schedule({"learning_rate_schedule_state": None})
     assert actor.args.reef_learning_rate_schedule_state is None
 
 

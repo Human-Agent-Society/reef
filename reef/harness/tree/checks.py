@@ -130,7 +130,7 @@ def reject_inline_secret(data: Any, path: str) -> None:
     A tree persists verbatim in every git snapshot that holds it. No render path needs a
     credential in the tree - the served model binds through
     ``reef.upstream_api_key`` and is injected at run render, method
-    models declare ``evolution.models.<name>.api_key_env`` - so a secret
+    models declare ``harness.models.<name>.api_key_env`` - so a secret
     field here has no consumer and only a leak to persist. The name match
     (singular, plural, string or string list value) detects common inline
     credentials; all supported channels keep credentials out of the tree.
@@ -143,7 +143,7 @@ def reject_inline_secret(data: Any, path: str) -> None:
                 raise ValueError(
                     f"config field {where!r} carries an inline credential; the harness tree "
                     "never holds secrets: set reef.upstream_api_key for the served model or "
-                    "evolution.models.<name>.api_key_env for method models"
+                    "harness.models.<name>.api_key_env for method models"
                 )
             reject_inline_secret(value, where)
     elif isinstance(data, (list, tuple)):
@@ -207,7 +207,7 @@ def reject_secret_shaped_text(text: str, where: str) -> None:
         raise ValueError(
             f"{where} carries an inline credential; the harness tree never holds secrets: "
             "set reef.upstream_api_key for the served model or "
-            "evolution.models.<name>.api_key_env for method models"
+            "harness.models.<name>.api_key_env for method models"
         )
 
 

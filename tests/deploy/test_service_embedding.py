@@ -11,12 +11,13 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_backend_plugin import MemoryArtifactBackend
 from tests.support.inference import wait_for_inference
 
-from reef.api.app import get_dispatcher
-from reef.api.assembly import server as assembly
 from reef.artifact import GitLFSRepositoryBackendFactory, RepositoryBackendContext, git_lfs
 from reef.config.layout import translate_layout
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
+from reef.control.api.app import get_dispatcher
+from reef.control.scenario.factory import ModelStart
+from reef.deploy.server import startup as assembly
 from reef.inference.interfaces import InferenceHandler
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -35,7 +36,6 @@ class EchoHandler(InferenceHandler):
 
 def _settings(tmp_path: Path, **overrides) -> ServiceSettings:
     values = {
-        "recipe": "recipe",
         "agent_record_dir": str(tmp_path / "records"),
         "artifact_work_dir": str(tmp_path / "work"),
         "artifact_cache_dir": str(tmp_path / "cache"),
@@ -53,19 +53,19 @@ def no_git_lfs(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("a plugin artifact backend must not build Git LFS")
 
     monkeypatch.setattr(GitLFSRepositoryBackendFactory, "from_config", refuse)
-    monkeypatch.setattr(git_lfs, "_check_tools", refuse)
+    monkeypatch.setattr(git_lfs, "check_tools", refuse)
 
 
 @pytest.mark.unit
 def test_build_app_serves_through_an_injected_handler_and_exposes_its_dispatcher(tmp_path, no_git_lfs) -> None:
     handler = EchoHandler()
-    # The upstream gives the recipe a runtime with an HTTP engine, so a scenario has a served model; the injected
-    # handler answers for that engine.
-    settings = _settings(tmp_path, tokens=("secret",), upstream_url="http://upstream.test", upstream_model="reef")
+    # The upstream gives the recipe a runtime with an HTTP engine, and the scenario names the model that it serves; the
+    # injected handler answers for that engine.
+    settings = _settings(tmp_path, tokens=("secret",), upstream_url="http://upstream.test")
     app = assembly.build_app(settings, inference_handler=handler)
     dispatcher = get_dispatcher(app)
     # An inference call never creates a scenario.
-    dispatcher.get_or_create_scenario("math")
+    dispatcher.create_scenario("math", ModelStart("reef"))
 
     async def scenario_names(request: web.Request) -> web.Response:
         return web.json_response(get_dispatcher(request.app).list_scenarios())
@@ -112,10 +112,10 @@ def test_a_plugin_artifact_backend_gets_its_config_and_the_deployment_context(tm
 @pytest.mark.unit
 def test_service_config_reads_the_artifact_backend_from_the_storage_section() -> None:
     backend = {"module": MEMORY_BACKEND, "config": {"label": "memory"}}
-    layout = translate_layout({"recipe": {"implementation": "recipe"}, "storage": {"artifact_backend": backend}})
+    layout = translate_layout({"storage": {"artifact_backend": backend}})
 
     assert service_config_from_mapping(layout).artifact_backend == backend
-    assert service_config_from_mapping({"reef": {"recipe": "recipe"}}).artifact_backend == "git_lfs"
+    assert service_config_from_mapping({"reef": {}}).artifact_backend == "git_lfs"
 
 
 @pytest.mark.unit
@@ -132,7 +132,7 @@ def test_service_config_reads_the_artifact_backend_from_the_storage_section() ->
 )
 def test_service_config_refuses_an_unusable_artifact_backend(overrides, message) -> None:
     with pytest.raises(ValueError, match=message):
-        ServiceSettings(recipe="recipe", **overrides)
+        ServiceSettings(**overrides)
 
 
 @pytest.mark.unit

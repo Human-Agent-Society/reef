@@ -1,0 +1,2250 @@
+openapi: 3.1.0
+info:
+  title: Reef Data Service internal task API — design proposal
+  version: 0.1.0-proposal
+  description: 'Proposed HTTP+JSON boundary. See overview.rst for the subset available in split deployments. Data Service
+    alone accesses task storage. The existing SQL queue remains the scheduler behind this API; no Temporal dependency
+    is introduced. Deployment/queue/kind/operation authorization applies to every route. Workers poll or long-poll
+    for work and cancellation. Server time is authoritative. All POST operations require Idempotency-Key: retain
+    receipts for at least seven days, and leased task mutation receipts through task termination plus task retention.
+    Scope keys by principal, deployment, method and canonical path. A normalized-body mismatch is 409. Replaying
+    a successful mutation returns its original receipt before revision checks and does not reapply its effect; the
+    response may be older than a subsequent GET. Claim replay is special: an expired/replaced assignment returns
+    409 and never claims fresh work. Clients must query after the replay window instead of blindly resubmitting.
+    If the HTTP response is lost, keep the same key. Cancellation and deadlines revoke authority immediately, while
+    real backend termination remains asynchronous. Privileged Control writes additionally require the live control_claim
+    from domain-openapi.yaml. Secrets and lease tokens must not enter logs, changes or read-only responses. Authorization
+    is checked again before any replay. JSON request and response envelopes are limited to 64 MiB (67,108,864 UTF-8
+    bytes); writes must reject oversized resulting inline task representations before commit. List, change and snapshot
+    pages contain summaries; progress is separately paged. A page may contain fewer items than limit to respect
+    the byte cap. Legacy oversized rows require a documented migration disposition before rollout; the API does
+    not invent new payload references. Deadline expiry is processed by Data Service and revokes authority at the
+    server deadline even before its reaper records failed/deadline_exceeded. A fresh logical claim poll or heartbeat
+    needs a fresh idempotency key; retries of the same HTTP operation reuse its key. Claims also cap the batch by
+    the encoded response byte budget before committing any assignments. Validate task size with the single-task
+    response and lease envelope overhead included. A Task GET may observe a later revision than a change event;
+    reconciliation must use monotonic revisions and the paged immutable progress stream. Scenario names are permanently
+    reserved after archive in version 1. Scenario-scoped submission, claim, retry and live worker business writes
+    check the durable scenario tombstone in the same transaction; deleting/archived scenarios reject ordinary new
+    work and output with 409 scenario_archived. Only scenario_deletes/scenario_delete, training_checks/training_check:{component}
+    with payload.check=archive, and serving/stop_serving may perform their authorized cleanup after closure. Terminal
+    invalidation and attempt diagnostics remain available without restoring visibility. The data_import and data_export
+    kinds use scenario as their data owner for historical compatibility; enforce owner permissions rather than treating
+    that value as a scenario name. All task reads remain scoped to their admitted identity. Transport identifiers
+    are bounded as declared in their schemas. Before any business mutation or deletion commits, Data Service must
+    serialize and size-check each resulting event in a complete single-event ChangePage, including duplicated identity/summary
+    fields, cursor, next_cursor and has_more. The exact encoded UTF-8 body must fit 64 MiB; task/claim size checks
+    alone are insufficient. Allocate the prospective bounded cursor and perform this check while rollback remains
+    possible, in the transaction that writes the task and event. Reject an oversized write with 413 and no state
+    or event change. Multi-event responses may shorten pages but must never skip an unreadable event or advance
+    past one. Migration must verify every retained event and task before enabling the feed; over-limit legacy identities/events
+    need an explicit disposition. If a nonterminal execution binding exists when release, lease expiry, cancellation,
+    deadline or scenario closure revokes its task authority, Data atomically creates or coalesces a durable ExecutionCleanupIntent
+    for that exact binding in the same SQL transaction. The Control execution reconciler discovers it through GET
+    /execution-cleanup-intents in domain-openapi.yaml and uses its CAS adoption/stop protocol. Preserve adoptable
+    execution state until that protocol chooses adoption or stop; a task transition alone neither clears the binding
+    nor proves backend termination. A newer task claim cannot start another backend run merely because the previous
+    task lease ended.'
+jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+servers:
+- url: /internal/v1
+  description: Data Service internal API base; protect with TLS and service authentication.
+security:
+- ServiceBearer: []
+paths:
+  /queues/{queue}/tasks:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    - {$ref: '#/components/parameters/Queue'}
+    post:
+      operationId: submitTask
+      summary: Submit or coalesce work
+      description: 'Producer scope is required. A new durable task returns 202; an unchanged duplicate or coalesced
+        request returns 200. Existing kind names are preserved. Domain writes by Control additionally require a
+        live control_claim. Generic submission of inference-owner, serve or stop_serving is forbidden: use domain
+        lease, serving-desired or reconciliation operations. All clients receive JSON; enqueue does not wait for
+        execution.'
+      responses:
+        '202':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '200':
+          description: Existing or coalesced task; no duplicate execution was created.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskResponse'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SubmitRequest'}
+    get:
+      operationId: listTasks
+      summary: List task records
+      description: Read authorized task records. Filters never grant additional scope. Live pagination can change;
+        snapshots provide resynchronization consistency.
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/PageCursor'}
+      - {$ref: '#/components/parameters/Limit'}
+      - {$ref: '#/components/parameters/ScenarioFilter'}
+      - name: state
+        in: query
+        schema: {$ref: '#/components/schemas/TaskState'}
+      - name: kind
+        in: query
+        schema: {$ref: '#/components/schemas/KindIdentifier'}
+  /queues/{queue}/claims:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    - {$ref: '#/components/parameters/Queue'}
+    post:
+      operationId: claimTasks
+      summary: Atomically claim available work
+      description: 'Select the oldest eligible tasks whose available_at has arrived, respecting kinds, free slots
+        and serial_key ordering. Every earlier nonterminal task with the same deployment, queue and serial_key blocks
+        later tasks, including queued work delayed by available_at. There is no implicit scenario partition; callers
+        namespace serial keys where needed. Allocate attempt and lease in the same transaction. Requeue expired
+        attempts under existing retry rules before selection. Long polling is capped at 25 seconds and holds no
+        transaction while waiting. A replay never allocates more tasks: return its original assignments only while
+        all leases still match and are live, otherwise 409 lease_lost. inference-owner uses domain lease APIs instead.
+        The first claim sets started_at to its server timestamp; later claims retain the original value. Claiming
+        never changes submission_mode. Serving claims additionally require the current inference owner_claim. Claiming
+        stop_serving atomically verifies that its exact runtime endpoint is unreferenced and installs the durable
+        endpoint stop fence described in domain-openapi.yaml. A referenced or already fenced endpoint is ineligible;
+        do not return it as claimed. The fence binds the receiver URL/model_name, runtime identity and stop generation;
+        publication, reuse and new startup remain blocked until definite unload or authorized owner reconciliation.
+        Lease expiry, task cancellation or worker loss alone cannot clear it. Expiring or requeueing an old task
+        attempt does not complete its execution. Existing execution bindings remain fenced until the domain cleanup/adoption
+        protocol resolves them; a new task claim alone never authorizes a second backend start.'
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ClaimResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ClaimRequest'}
+  /queues/{queue}/tasks/{task_id}:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    - {$ref: '#/components/parameters/Queue'}
+    - {$ref: '#/components/parameters/TaskId'}
+    get:
+      operationId: getTask
+      summary: Read a task
+      description: Return current authoritative task state without a lease token.
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+  /queues/{queue}/tasks/{task_id}/start:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    - {$ref: '#/components/parameters/Queue'}
+    - {$ref: '#/components/parameters/TaskId'}
+    post:
+      operationId: startTask
+      summary: Start an assigned task
+      description: assigned becomes running under the same attempt; starting an already running owned task is unchanged.
+        Generic mutations of inference-owner are forbidden; use domain leases. started_at already records the first
+        claim and is unchanged by this action.
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/StartRequest'}
+  /queues/{queue}/tasks/{task_id}/heartbeat:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    - {$ref: '#/components/parameters/Queue'}
+    - {$ref: '#/components/parameters/TaskId'}
+    post:
+      operationId: heartbeatTask
+      summary: Renew an active task lease
+      description: Validate the token, incarnation, attempt, worker and expiry using server time. Renewal cannot
+        revive an expired/cancelled attempt or extend past a deadline. Generic mutations of inference-owner are
+        forbidden; use domain leases.
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HeartbeatResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/HeartbeatRequest'}
+  /queues/{queue}/tasks/{task_id}/progress:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    - {$ref: '#/components/parameters/Queue'}
+    - {$ref: '#/components/parameters/TaskId'}
+    post:
+      operationId: progressTask
+      summary: Append durable task progress
+      description: Atomically validate the live claim and revision, append a typed progress entry, and emit its
+        business change. Generic mutations of inference-owner are forbidden; use domain leases.
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProgressRequest'}
+    get:
+      operationId: readTaskProgress
+      summary: Read a page of task progress
+      description: Read durable checkpoint and other progress entries for an exact incarnation. Entry numbers are
+        stable across worker attempts; task recreation cannot reuse them under the old incarnation. after is exclusive.
+        Resume with after=next_number unchanged; never add one. On an empty page next_number echoes after (initially
+        -1).
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProgressPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - name: incarnation
+        in: query
+        required: true
+        schema: {type: string, format: uuid}
+      - name: after
+        in: query
+        schema: {type: integer, minimum: -1, default: -1}
+        description: Exclusive last-read number; start at -1 and pass response next_number unchanged to resume.
+      - {$ref: '#/components/parameters/Limit'}
+  /queues/{queue}/tasks/{task_id}/complete:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    - {$ref: '#/components/parameters/Queue'}
+    - {$ref: '#/components/parameters/TaskId'}
+    post:
+      operationId: completeTask
+      summary: Complete a task
+      description: Atomically set an owned assigned or running task to finished with its typed result, clear lease
+        ownership and emit a change. Generic completion rejects serving and inference-owner. Serving uses POST /serving/requests/{task_id}/publish,
+        POST /serving/stops/{task_id}/complete or POST /serving/artifacts/{task_id}/complete in domain-openapi.yaml;
+        these validate both task and inference-owner claims. Other commit-first workflows may complete a queue projection
+        afterward only when authoritative committed state makes recovery and replay deterministic. An expired or
+        cancelled attempt cannot report a late result. Execution-bound work uses the atomic POST /executions/{execution_id}/finished
+        operation; reject generic completion with 409 domain_operation_required. For generate_tasks, require result.generation
+        == submitted payload.generation, including null, or return 422 generation_mismatch.
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CompleteRequest'}
+  /queues/{queue}/tasks/{task_id}/fail:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    - {$ref: '#/components/parameters/Queue'}
+    - {$ref: '#/components/parameters/TaskId'}
+    post:
+      operationId: failTask
+      summary: Report failure before an execution reservation
+      description: Validate the live claim and revision, then atomically verify that this attempt has no execution
+        reservation/binding before applying failure classification and budget. An execution-bound success or failure
+        uses /executions/{execution_id}/finished; this route rejects it with 409 domain_operation_required, without
+        altering either projection. A cancelled, expired or superseded attempt cannot report a late result. Generic
+        mutations of inference-owner remain forbidden.
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FailRequest'}
+  /queues/{queue}/tasks/{task_id}/release:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    - {$ref: '#/components/parameters/Queue'}
+    - {$ref: '#/components/parameters/TaskId'}
+    post:
+      operationId: releaseTask
+      summary: Release work without a failure charge
+      description: Return owned work to queued for shutdown, missing capacity or explicit hand-back. Preserve all
+        recorded progress. A released token is immediately invalid. Generic mutations of inference-owner are forbidden;
+        use domain leases. An existing execution binding survives hand-back and must enter the domain cleanup/adoption
+        reconciliation flow; release does not mean the backend stopped.
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReleaseRequest'}
+  /queues/{queue}/tasks/{task_id}/cancel:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    - {$ref: '#/components/parameters/Queue'}
+    - {$ref: '#/components/parameters/TaskId'}
+    post:
+      operationId: cancelTask
+      summary: Cancel work as its producer
+      description: Check incarnation and revision before atomically setting failed/cancelled and invalidating the
+        lease. If completion won the race, return 409 state_conflict. Repeating an already cancelled outcome is
+        unchanged. Backend termination is cooperative and may finish later; every late business write is rejected.
+        Generic mutations of inference-owner are forbidden; use domain leases. If an execution is still bound, atomically
+        persist/coalesce its ExecutionCleanupIntent; the Control execution reconciler owns definite backend cleanup,
+        not this response.
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CancelRequest'}
+  /queues/{queue}/tasks/{task_id}/retry:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    - {$ref: '#/components/parameters/Queue'}
+    - {$ref: '#/components/parameters/TaskId'}
+    post:
+      operationId: retryTask
+      summary: Retry eligible final work
+      description: An authorized producer moves eligible final work to queued with history preserved. The idempotency
+        key prevents a replay from retrying a later completed attempt. Domain evaluation retry/resume determines
+        which rollout tasks are eligible. Generic mutations of inference-owner are forbidden; use domain leases.
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RetryRequest'}
+  /queues/{queue}/tasks/{task_id}/metadata:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    - {$ref: '#/components/parameters/Queue'}
+    - {$ref: '#/components/parameters/TaskId'}
+    post:
+      operationId: metadataTask
+      summary: Update typed task annotations
+      description: Validate per-kind annotation names, values and writer scope. Worker annotations require a live
+        TaskClaim. Control producer mutations require control_claim. Revisions prevent observation annotations from
+        overwriting concurrent updates. Reserved assignment fields are never client-writable. Generic mutations
+        of inference-owner are forbidden; use domain leases.
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MetadataRequest'}
+  /queues/{queue}/tasks/{task_id}/logs:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    - {$ref: '#/components/parameters/Queue'}
+    - {$ref: '#/components/parameters/TaskId'}
+    post:
+      operationId: appendTaskLogs
+      summary: Append attempt logs
+      description: Append diagnostic lines for a known task incarnation and attempt, including a completed attempt.
+        This is deliberately not a lease-protected business write and cannot revive the attempt. Retention and authenticated
+        writer checks still apply. Duplicate equal line numbers are unchanged.
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LogPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AppendLogsRequest'}
+    get:
+      operationId: readTaskLogs
+      summary: Read attempt logs
+      description: Read log lines for one exact incarnation and attempt, without exposing lease credentials. after
+        is exclusive. Resume with after=next_number unchanged; never add one. On an empty page next_number echoes
+        after (initially -1).
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LogPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - name: incarnation
+        in: query
+        required: true
+        schema: {type: string, format: uuid}
+      - name: attempt
+        in: query
+        required: true
+        schema: {type: integer, minimum: 1}
+      - name: after
+        in: query
+        schema: {type: integer, minimum: -1, default: -1}
+        description: Exclusive last-read number; start at -1 and pass response next_number unchanged to resume.
+      - {$ref: '#/components/parameters/Limit'}
+  /changes:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    get:
+      operationId: readTaskChanges
+      summary: Read ordered task changes
+      description: Read committed changes after an opaque cursor, in commit order. The cursor is bound to deployment
+        and filters, not to one Data Service replica. Use durable retention and deletion tombstones; return 410
+        if the prefix is no longer retained. Waiting holds no database transaction. Empty pages still return next_cursor.
+        A task change and its event commit atomically; lease renewals and logs produce no event.
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ChangePage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '410': {$ref: '#/components/responses/Gone'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - name: after
+        in: query
+        required: true
+        schema: {$ref: '#/components/schemas/Cursor'}
+      - {$ref: '#/components/parameters/QueueFilter'}
+      - {$ref: '#/components/parameters/ScenarioFilter'}
+      - {$ref: '#/components/parameters/Limit'}
+      - {$ref: '#/components/parameters/Wait'}
+  /snapshots:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    post:
+      operationId: createTaskSnapshot
+      summary: Create a consistent task snapshot
+      description: Freeze authorized queue records and an as_of_cursor atomically. A snapshot has a bounded lifetime,
+        reported explicitly. Its change cursor stays retained for that lifetime; otherwise reject creation. Replaying
+        an expired snapshot request returns 410, not a different snapshot under the same key.
+      responses:
+        '201':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SnapshotCreated'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '410': {$ref: '#/components/responses/Gone'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SnapshotRequest'}
+  /snapshots/{snapshot_id}:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    - name: snapshot_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    get:
+      operationId: readTaskSnapshot
+      summary: Read a consistent snapshot page
+      description: Read the immutable snapshot authorized to the creating principal and deployment. Resume changes
+        from as_of_cursor only after all pages have been applied. Expired snapshots return 410; live list pagination
+        is not a substitute.
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SnapshotPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '410': {$ref: '#/components/responses/Gone'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/PageCursor'}
+      - {$ref: '#/components/parameters/Limit'}
+  /queues/{queue}/tasks/{task_id}/failure-annotation:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    - {$ref: '#/components/parameters/Queue'}
+    - {$ref: '#/components/parameters/TaskId'}
+    post:
+      operationId: annotateTaskFailure
+      summary: Correct a failed task outcome
+      description: Require failed state and current incarnation/revision. Atomically correct the structured error,
+        terminal reason and approved producer annotations; emit one business change. Unknown keys or forbidden reason
+        transitions are 422. A retry that wins the race makes this operation 409 state_conflict.
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FailureAnnotationRequest'}
+  /queues/{queue}/tasks/{task_id}/diagnostics/agent-calls:
+    parameters:
+    - {$ref: '#/components/parameters/Deployment'}
+    - {$ref: '#/components/parameters/Queue'}
+    - {$ref: '#/components/parameters/TaskId'}
+    post:
+      operationId: recordAgentCallCount
+      summary: Record one attempt agent-call count
+      description: Only evaluations/evaluation_rollout accepts this diagnostic. Validate the original attempt credential
+        even if expired, atomically merge its own monotonic counter and emit a metadata change. Keep every other
+        attempt count and all business state unchanged. Task recreation or retention that removed the original identity
+        refuses the write.
+      responses:
+        '200':
+          description: Committed outcome.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AgentCallsResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidMessage'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AgentCallsRequest'}
+components:
+  securitySchemes:
+    ServiceBearer:
+      type: http
+      scheme: bearer
+      description: Service identity scoped to deployments and queue operations; a shared end-user token is insufficient.
+  parameters:
+    Deployment:
+      name: X-Reef-Deployment
+      in: header
+      required: true
+      schema: {$ref: '#/components/schemas/Identifier'}
+      description: Deployment scope, checked against the authenticated service grant; not an authorization mechanism
+        by itself.
+    Queue:
+      name: queue
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/QueueName'}
+    TaskId:
+      name: task_id
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/Identifier'}
+      description: Encode the entire existing item ID as one URI path segment, including embedded slash characters;
+        the server must preserve that encoding.
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: {type: string, minLength: 1, maxLength: 200}
+      description: 'Stable key for one operation. Scope: principal + deployment + method + canonical path + key.
+        Reusing it with a different normalized body is 409. Check a successful replay before revision preconditions;
+        never perform its mutation again.'
+    PageCursor:
+      name: page_cursor
+      in: query
+      schema: {$ref: '#/components/schemas/Cursor'}
+    Limit:
+      name: limit
+      in: query
+      schema: {type: integer, minimum: 1, maximum: 1000, default: 100}
+    Wait:
+      name: wait_seconds
+      in: query
+      schema: {type: integer, minimum: 0, maximum: 25, default: 0}
+    QueueFilter:
+      name: queues
+      in: query
+      required: true
+      style: form
+      explode: false
+      schema:
+        type: array
+        items: {$ref: '#/components/schemas/QueueName'}
+        minItems: 1
+        uniqueItems: true
+    ScenarioFilter:
+      name: scenario
+      in: query
+      schema: {$ref: '#/components/schemas/Identifier'}
+  responses:
+    BadRequest:
+      description: 400 malformed JSON, invalid cursor encoding or missing required headers.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unauthorized:
+      description: 401 missing or invalid service bearer credential.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Forbidden:
+      description: 403 principal cannot use this deployment, queue, kind or operation.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    NotFound:
+      description: 404 task or snapshot is absent in the authorized scope.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Conflict:
+      description: 409 code distinguishes idempotency_conflict, lease_lost, owner_lease_lost, revision_conflict,
+        incarnation_conflict, state_conflict, progress_conflict, coalesce_conflict or domain_operation_required.
+        No partial mutation.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Gone:
+      description: 410 cursor_expired or snapshot_expired. Start a consistent snapshot; do not guess a cursor.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    InvalidMessage:
+      description: 422 valid JSON violates the typed message, queue-kind relationship, metadata policy or operation
+        invariant.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unavailable:
+      description: 503 authoritative store unavailable or Data Service not ready. Keep the same idempotency key
+        when retrying an uncertain write.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+      headers:
+        Retry-After:
+          schema: {type: integer, minimum: 0}
+          description: Suggested delay in seconds.
+    Limited:
+      description: 429 service-level rate limit; respect Retry-After. This does not charge a task attempt.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+      headers:
+        Retry-After:
+          schema: {type: integer, minimum: 0}
+          description: Suggested delay in seconds.
+    TooLarge:
+      description: 413 a JSON request, resulting inline task/claim response, or complete single-event ChangePage
+        exceeds 64 MiB (67,108,864 UTF-8 bytes). Check each complete envelope before commit, including repeated
+        identifiers and page/cursor fields; reject with no business or event mutation. Never truncate content or
+        silently skip a change. Existing message shapes are preserved; no arbitrary blob-reference substitution
+        is allowed.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+  schemas:
+    QueueName: {type: string, enum: [serving, inference-owner, samples, training_requests, jobs, training_checks,
+        evaluations, data, data_sync, harness_sync, scenario_deletes]}
+    TaskState: {type: string, enum: [queued, assigned, running, finished, failed]}
+    TerminalReason: {type: [string, 'null'], enum: [permanent_error, attempts_exhausted, cancelled, deadline_exceeded,
+        null]}
+    TaskClaim:
+      type: object
+      properties:
+        token: {type: string, minLength: 16}
+        incarnation: {type: string, format: uuid}
+        attempt: {type: integer, minimum: 1}
+        worker_id: {type: string, minLength: 1, maxLength: 1024}
+      required: [token, incarnation, attempt, worker_id]
+      description: Opaque task lease credential. The server binds it to deployment, queue, task incarnation, attempt
+        and authenticated worker. A matching attempt number without this credential is insufficient. Except the
+        explicit attempt-log and agent-call diagnostic operations, mutations require an unexpired lease checked
+        inside the write transaction. Never log the token.
+      examples:
+      - token: example-training-opaque-lease-token
+        incarnation: 00000000-0000-4000-8000-000000000002
+        attempt: 1
+        worker_id: training-worker-1
+      - token: example-opaque-lease-token
+        incarnation: 00000000-0000-4000-8000-000000000001
+        attempt: 1
+        worker_id: data-worker-1
+      additionalProperties: false
+    Lease:
+      type: object
+      additionalProperties: false
+      properties:
+        token: {type: string, minLength: 16}
+        incarnation: {type: string, format: uuid}
+        attempt: {type: integer, minimum: 1}
+        worker_id: {type: string, minLength: 1, maxLength: 1024}
+        expires_at: {type: string, format: date-time}
+      required: [token, incarnation, attempt, worker_id, expires_at]
+      description: Returned only by claim and heartbeat. The token is a credential, not part of Task reads. Server
+        time governs expiry; heartbeat keeps the attempt and token.
+    FailureBudget:
+      type: object
+      additionalProperties: false
+      properties:
+        max_attempts: {type: integer, minimum: 1}
+        charged_attempts: {type: integer, minimum: 0}
+      required: [max_attempts, charged_attempts]
+      description: Claiming charges one attempt. Release for shutdown, capacity or hand-back removes that charge
+        and increments release_count. Expiry and retryable failure retain the charge. Automatic retry stops at max_attempts;
+        an authorized manual retry allows another attempt even after exhaustion, so charged_attempts can exceed
+        max_attempts.
+    Problem:
+      type: object
+      additionalProperties: false
+      properties:
+        code: {type: string, minLength: 1}
+        message: {type: string, minLength: 1}
+        retryable: {type: boolean}
+        details: {type: object, additionalProperties: true}
+      required: [code, message, retryable]
+      description: Machine-readable code is authoritative; clients never parse message text. Details may include
+        current_revision or expected_progress_number, never credentials.
+    Error:
+      type: object
+      additionalProperties: false
+      properties:
+        error: {$ref: '#/components/schemas/Problem'}
+        request_id: {type: string, minLength: 1, maxLength: 1024}
+      required: [error, request_id]
+      examples:
+      - error:
+          code: lease_lost
+          message: This attempt no longer owns the task.
+          retryable: false
+        request_id: request-example-1
+    ProgressEntry:
+      type: object
+      additionalProperties: false
+      properties:
+        entry_id: {type: string, minLength: 1, maxLength: 1024}
+        number: {type: integer, minimum: 0}
+        at: {type: string, format: date-time}
+        message: {$ref: '#/components/schemas/ProgressMessage'}
+      required: [entry_id, number, at, message]
+      description: A durable progress entry, ordered from zero across attempts of this task incarnation. entry_id
+        identifies one business output, such as a checkpoint step. The message kind must match the task kind.
+    Task:
+      type: object
+      additionalProperties: false
+      properties:
+        queue: {$ref: '#/components/schemas/QueueName'}
+        task_id: {$ref: '#/components/schemas/Identifier'}
+        incarnation: {type: string, format: uuid}
+        scenario: {type: string, minLength: 1, description: 'Scenario name, except data_import/data_export where
+            the existing envelope carries the data owner. Closed scenario names are never reused in version 1.',
+          maxLength: 1024}
+        message: {$ref: '#/components/schemas/TaskMessage'}
+        state: {$ref: '#/components/schemas/TaskState'}
+        revision: {type: integer, minimum: 1}
+        serial_key: {type: [string, 'null'], minLength: 1, maxLength: 1024}
+        available_at: {type: string, format: date-time}
+        deadline_at: {type: [string, 'null'], format: date-time}
+        created_at: {type: string, format: date-time}
+        started_at: {type: [string, 'null'], format: date-time, description: 'Time of the first successful claim,
+            not the later start action. Null iff attempt is zero; retained across release, expiry and manual retry.'}
+        ended_at: {type: [string, 'null'], format: date-time}
+        attempt: {type: integer, minimum: 0}
+        worker_id: {type: [string, 'null'], maxLength: 1024}
+        lease_expires_at: {type: [string, 'null'], format: date-time}
+        run_scope: {type: [string, 'null'], minLength: 1, maxLength: 1024}
+        failure_budget: {$ref: '#/components/schemas/FailureBudget'}
+        release_count: {type: integer, minimum: 0}
+        deferral_count: {type: integer, minimum: 0}
+        terminal_reason: {$ref: '#/components/schemas/TerminalReason'}
+        error:
+          oneOf:
+          - {$ref: '#/components/schemas/Problem'}
+          - {type: 'null'}
+        result:
+          oneOf:
+          - {$ref: '#/components/schemas/StoredResult'}
+          - {type: 'null'}
+        metadata: {type: object, additionalProperties: true}
+        progress_count: {type: integer, minimum: 0}
+        submission_mode: {$ref: '#/components/schemas/SubmissionMode'}
+      required: [queue, task_id, incarnation, scenario, message, state, revision, serial_key, available_at, deadline_at,
+        created_at, started_at, ended_at, attempt, worker_id, lease_expires_at, run_scope, failure_budget, release_count,
+        deferral_count, terminal_reason, error, result, metadata, progress_count, submission_mode]
+      description: Identity is (deployment, queue, task_id, incarnation). Recreating a purged ID gets a new incarnation.
+        Message kind and payload are immutable. Every business write increments revision; lease-only heartbeats
+        and log append do not. assigned/running record an owner and expiry; authority exists only before expiry,
+        even if the reaper has not updated the stored state. finished has a result and no terminal_reason. failed
+        has a terminal_reason and no result. Terminal states have ended_at. Cancellation revokes write authority
+        immediately; physical termination of a backend process is asynchronous. Read progress through the paginated
+        progress resource. JSON task components must fit the 64 MiB response envelope; no content is silently truncated.
+        submission_mode is immutable and remains unchanged on release or retry. started_at is stamped on the first
+        claim and never reset by start or retry. A finished result is exactly one inline ResultMessage or the narrowly
+        scoped StoredResult resource form; follow the authenticated immutable resource reference for oversized execution-bound
+        training output.
+      allOf:
+      - if:
+          properties:
+            state:
+              const: finished
+        then:
+          properties:
+            result: {$ref: '#/components/schemas/StoredResult'}
+            terminal_reason: {type: 'null'}
+            error: {type: 'null'}
+            ended_at: {type: string, format: date-time}
+      - if:
+          properties:
+            state:
+              const: failed
+        then:
+          properties:
+            terminal_reason: {type: string, enum: [permanent_error, attempts_exhausted, cancelled, deadline_exceeded]}
+            result: {type: 'null'}
+            error: {$ref: '#/components/schemas/Problem'}
+            ended_at: {type: string, format: date-time}
+      - if:
+          properties:
+            state:
+              enum:
+              - queued
+              - assigned
+              - running
+        then:
+          properties:
+            terminal_reason: {type: 'null'}
+            result: {type: 'null'}
+            ended_at: {type: 'null'}
+      - if:
+          properties:
+            state:
+              enum:
+              - assigned
+              - running
+        then:
+          properties:
+            worker_id: {type: string, minLength: 1, maxLength: 1024}
+            lease_expires_at: {type: string, format: date-time}
+            error: {type: 'null'}
+      - if:
+          properties:
+            state:
+              enum:
+              - queued
+              - finished
+              - failed
+        then:
+          properties:
+            worker_id: {type: 'null'}
+            lease_expires_at: {type: 'null'}
+      - if:
+          properties:
+            attempt:
+              const: 0
+        then:
+          properties:
+            started_at: {type: 'null'}
+      - if:
+          properties:
+            attempt:
+              minimum: 1
+        then:
+          properties:
+            started_at: {type: string, format: date-time}
+      - if:
+          properties:
+            submission_mode:
+              const: coalesce
+        then:
+          properties:
+            serial_key: {$ref: '#/components/schemas/Identifier'}
+    AppendSubmission:
+      type: object
+      additionalProperties: false
+      properties:
+        mode: {type: string, enum: [append], default: append}
+        task_id: {$ref: '#/components/schemas/Identifier'}
+        serial_key: {type: [string, 'null'], minLength: 1, maxLength: 1024}
+        scenario: {type: string, minLength: 1, description: 'Scenario name, except data_import/data_export where
+            the existing envelope carries the data owner. Closed scenario names are never reused in version 1.',
+          maxLength: 1024}
+        message: {$ref: '#/components/schemas/TaskMessage'}
+        available_at: {type: string, format: date-time}
+        deadline_at: {type: [string, 'null'], format: date-time}
+        max_attempts: {type: integer, minimum: 1, default: 3}
+        control_claim: {$ref: ./domain-openapi.yaml#/components/schemas/OwnerLeaseClaim}
+      required: [task_id, scenario, message]
+      description: Append with an explicit stable task ID. Same ID and same immutable task definition returns the
+        existing task. Changed scenario, kind, payload, serial key, deadline or retry policy conflicts; use a new
+        ID. available_at defaults to server time. Persist submission_mode=append, including when mode is omitted.
+        This task is never an absorption target for coalesce requests, even with the same serial key.
+    CoalescedSubmission:
+      type: object
+      additionalProperties: false
+      properties:
+        mode: {type: string, enum: [coalesce]}
+        serial_key: {type: string, minLength: 1, maxLength: 1024}
+        scenario: {type: string, minLength: 1, description: 'Scenario name, except data_import/data_export where
+            the existing envelope carries the data owner. Closed scenario names are never reused in version 1.',
+          maxLength: 1024}
+        message: {$ref: '#/components/schemas/TaskMessage'}
+        available_at: {type: string, format: date-time}
+        deadline_at: {type: [string, 'null'], format: date-time}
+        max_attempts: {type: integer, minimum: 1, default: 3}
+        control_claim: {$ref: ./domain-openapi.yaml#/components/schemas/OwnerLeaseClaim}
+      required: [mode, serial_key, scenario, message]
+      description: Only record_selection, data_sync, artifact_copy and scenario_delete use generic coalescing. Persist
+        submission_mode=coalesce when creating a task; never infer eligibility from a serial key. In one transaction,
+        select the oldest queued task with submission_mode=coalesce and the same deployment, queue, serial_key,
+        scenario and message kind. For data_sync, compare message.payload.owner explicitly as an additional equality
+        predicate in that transaction; the serial key is not proof of owner equality. Only the same owner can coalesce.
+        A different owner receives a separate task even if a caller reused the same serial key, preserving serial
+        ordering without discarding that owner sync. Append-mode tasks are excluded even when all other fields match.
+        If no eligible compatible task exists, create a server-assigned ID with submission_mode=coalesce. Preserve
+        the selected task original payload and advance available_at only earlier. Preserve its deadline and retry
+        budget; explicitly different values conflict while omitted values leave them unchanged. Assigned/running
+        tasks never absorb a request. Serial ordering still includes append-mode tasks, so a new coalesced task
+        cannot jump over earlier work. Legacy rows require explicit eligibility backfill before coalescing is enabled;
+        unknown origin defaults to append.
+      examples:
+      - mode: coalesce
+        serial_key: data_sync:demo/example
+        scenario: demo
+        message:
+          kind: data_sync
+          payload:
+            owner: example
+    SubmitRequest:
+      oneOf:
+      - {$ref: '#/components/schemas/AppendSubmission'}
+      - {$ref: '#/components/schemas/CoalescedSubmission'}
+      examples:
+      - mode: append
+        task_id: job:demo:1
+        scenario: demo
+        message:
+          kind: training_job:tinker
+          payload:
+            backend: tinker
+            start: snapshot:{"revision":"artifact-a1","root":null}
+            data:
+              data_id: demo:data:1
+              uri: s3://reef-example/job-data
+              key: demo/data/1
+              sample_count: 1
+              kind: trajectory
+            parameters: {}
+            request: null
+            component: weights
+            previous_job_id: null
+            train_from_artifact_id: artifact-a1
+            model: null
+        serial_key: demo:weights
+        max_attempts: 3
+        control_claim:
+          holder_id: control-1
+          epoch: 7
+          token: example-control-owner-token
+      - task_id: import:abc
+        scenario: workspace-a
+        message:
+          kind: data_import
+          payload:
+            owner: workspace-a
+            uri: s3://example-bucket/source
+            metadata:
+              kind: trajectory
+        serial_key: null
+        max_attempts: 3
+    TaskResponse:
+      type: object
+      additionalProperties: false
+      properties:
+        task: {$ref: '#/components/schemas/Task'}
+      required: [task]
+      examples:
+      - task:
+          queue: jobs
+          task_id: job:demo:1
+          incarnation: 00000000-0000-4000-8000-000000000002
+          scenario: demo
+          message:
+            kind: training_job:tinker
+            payload:
+              backend: tinker
+              start: snapshot:{"revision":"artifact-a1","root":null}
+              data:
+                data_id: demo:data:1
+                uri: s3://reef-example/job-data
+                key: demo/data/1
+                sample_count: 1
+                kind: trajectory
+              parameters: {}
+              request: null
+              component: weights
+              previous_job_id: null
+              train_from_artifact_id: artifact-a1
+              model: null
+          state: queued
+          revision: 1
+          serial_key: demo:weights
+          available_at: '2026-12-13T18:00:00Z'
+          deadline_at: null
+          created_at: '2026-12-13T18:00:00Z'
+          started_at: null
+          ended_at: null
+          attempt: 0
+          worker_id: null
+          lease_expires_at: null
+          run_scope: null
+          failure_budget:
+            max_attempts: 3
+            charged_attempts: 0
+          release_count: 0
+          deferral_count: 0
+          terminal_reason: null
+          error: null
+          result: null
+          metadata: {}
+          progress_count: 0
+          submission_mode: append
+      - task:
+          queue: jobs
+          task_id: job:demo:1
+          incarnation: 00000000-0000-4000-8000-000000000002
+          scenario: demo
+          message:
+            kind: training_job:tinker
+            payload:
+              backend: tinker
+              start: snapshot:{"revision":"artifact-a1","root":null}
+              data:
+                data_id: demo:data:1
+                uri: s3://reef-example/job-data
+                key: demo/data/1
+                sample_count: 1
+                kind: trajectory
+              parameters: {}
+              request: null
+              component: weights
+              previous_job_id: null
+              train_from_artifact_id: artifact-a1
+              model: null
+          state: running
+          revision: 3
+          serial_key: demo:weights
+          available_at: '2026-12-13T18:00:00Z'
+          deadline_at: null
+          created_at: '2026-12-13T18:00:00Z'
+          started_at: '2026-12-13T18:00:00Z'
+          ended_at: null
+          attempt: 1
+          worker_id: training-worker-1
+          lease_expires_at: '2026-12-13T18:01:00Z'
+          run_scope: tinker:demo
+          failure_budget:
+            max_attempts: 3
+            charged_attempts: 1
+          release_count: 0
+          deferral_count: 0
+          terminal_reason: null
+          error: null
+          result: null
+          metadata: {}
+          progress_count: 0
+          submission_mode: append
+      - task:
+          queue: jobs
+          task_id: job:demo:1
+          incarnation: 00000000-0000-4000-8000-000000000002
+          scenario: demo
+          message:
+            kind: training_job:tinker
+            payload:
+              backend: tinker
+              start: snapshot:{"revision":"artifact-a1","root":null}
+              data:
+                data_id: demo:data:1
+                uri: s3://reef-example/job-data
+                key: demo/data/1
+                sample_count: 1
+                kind: trajectory
+              parameters: {}
+              request: null
+              component: weights
+              previous_job_id: null
+              train_from_artifact_id: artifact-a1
+              model: null
+          state: running
+          revision: 4
+          serial_key: demo:weights
+          available_at: '2026-12-13T18:00:00Z'
+          deadline_at: null
+          created_at: '2026-12-13T18:00:00Z'
+          started_at: '2026-12-13T18:00:00Z'
+          ended_at: null
+          attempt: 1
+          worker_id: training-worker-1
+          lease_expires_at: '2026-12-13T18:01:00Z'
+          run_scope: tinker:demo
+          failure_budget:
+            max_attempts: 3
+            charged_attempts: 1
+          release_count: 0
+          deferral_count: 0
+          terminal_reason: null
+          error: null
+          result: null
+          metadata: {}
+          progress_count: 1
+          submission_mode: append
+      - task:
+          queue: jobs
+          task_id: job:demo:1
+          incarnation: 00000000-0000-4000-8000-000000000002
+          scenario: demo
+          message:
+            kind: training_job:tinker
+            payload:
+              backend: tinker
+              start: snapshot:{"revision":"artifact-a1","root":null}
+              data:
+                data_id: demo:data:1
+                uri: s3://reef-example/job-data
+                key: demo/data/1
+                sample_count: 1
+                kind: trajectory
+              parameters: {}
+              request: null
+              component: weights
+              previous_job_id: null
+              train_from_artifact_id: artifact-a1
+              model: null
+          state: finished
+          revision: 5
+          serial_key: demo:weights
+          available_at: '2026-12-13T18:00:00Z'
+          deadline_at: null
+          created_at: '2026-12-13T18:00:00Z'
+          started_at: '2026-12-13T18:00:00Z'
+          ended_at: '2026-12-13T18:00:10Z'
+          attempt: 1
+          worker_id: null
+          lease_expires_at: null
+          run_scope: tinker:demo
+          failure_budget:
+            max_attempts: 3
+            charged_attempts: 1
+          release_count: 0
+          deferral_count: 0
+          terminal_reason: null
+          error: null
+          result:
+            kind: training_job:tinker
+            result:
+              state: finished
+              metrics:
+                loss: 0.25
+          metadata: {}
+          progress_count: 1
+          submission_mode: append
+      - task:
+          queue: data
+          task_id: import:abc
+          incarnation: 00000000-0000-4000-8000-000000000001
+          scenario: workspace-a
+          message:
+            kind: data_import
+            payload:
+              owner: workspace-a
+              uri: s3://example-bucket/source
+              metadata:
+                kind: trajectory
+          state: queued
+          revision: 1
+          serial_key: null
+          available_at: '2026-12-13T18:00:00Z'
+          deadline_at: null
+          created_at: '2026-12-13T18:00:00Z'
+          started_at: null
+          ended_at: null
+          attempt: 0
+          worker_id: null
+          lease_expires_at: null
+          run_scope: null
+          failure_budget:
+            max_attempts: 3
+            charged_attempts: 0
+          release_count: 0
+          deferral_count: 0
+          terminal_reason: null
+          error: null
+          result: null
+          metadata: {}
+          progress_count: 0
+          submission_mode: append
+      - task:
+          queue: data
+          task_id: import:abc
+          incarnation: 00000000-0000-4000-8000-000000000001
+          scenario: workspace-a
+          message:
+            kind: data_import
+            payload:
+              owner: workspace-a
+              uri: s3://example-bucket/source
+              metadata:
+                kind: trajectory
+          state: finished
+          revision: 5
+          serial_key: null
+          available_at: '2026-12-13T18:00:00Z'
+          deadline_at: null
+          created_at: '2026-12-13T18:00:00Z'
+          started_at: '2026-12-13T18:00:00Z'
+          ended_at: '2026-12-13T18:00:10Z'
+          attempt: 1
+          worker_id: null
+          lease_expires_at: null
+          run_scope: null
+          failure_budget:
+            max_attempts: 3
+            charged_attempts: 1
+          release_count: 0
+          deferral_count: 0
+          terminal_reason: null
+          error: null
+          result:
+            kind: data_import
+            result:
+              items: 3
+          metadata: {}
+          progress_count: 1
+          submission_mode: append
+      - task:
+          queue: data
+          task_id: import:abc
+          incarnation: 00000000-0000-4000-8000-000000000001
+          scenario: workspace-a
+          message:
+            kind: data_import
+            payload:
+              owner: workspace-a
+              uri: s3://example-bucket/source
+              metadata:
+                kind: trajectory
+          state: running
+          revision: 3
+          serial_key: null
+          available_at: '2026-12-13T18:00:00Z'
+          deadline_at: null
+          created_at: '2026-12-13T18:00:00Z'
+          started_at: '2026-12-13T18:00:00Z'
+          ended_at: null
+          attempt: 1
+          worker_id: data-worker-1
+          lease_expires_at: '2026-12-13T18:01:00Z'
+          run_scope: null
+          failure_budget:
+            max_attempts: 3
+            charged_attempts: 1
+          release_count: 0
+          deferral_count: 0
+          terminal_reason: null
+          error: null
+          result: null
+          metadata: {}
+          progress_count: 0
+          submission_mode: append
+      - task:
+          queue: data
+          task_id: import:abc
+          incarnation: 00000000-0000-4000-8000-000000000001
+          scenario: workspace-a
+          message:
+            kind: data_import
+            payload:
+              owner: workspace-a
+              uri: s3://example-bucket/source
+              metadata:
+                kind: trajectory
+          state: running
+          revision: 4
+          serial_key: null
+          available_at: '2026-12-13T18:00:00Z'
+          deadline_at: null
+          created_at: '2026-12-13T18:00:00Z'
+          started_at: '2026-12-13T18:00:00Z'
+          ended_at: null
+          attempt: 1
+          worker_id: data-worker-1
+          lease_expires_at: '2026-12-13T18:01:00Z'
+          run_scope: null
+          failure_budget:
+            max_attempts: 3
+            charged_attempts: 1
+          release_count: 0
+          deferral_count: 0
+          terminal_reason: null
+          error: null
+          result: null
+          metadata: {}
+          progress_count: 1
+          submission_mode: append
+    TaskPage:
+      type: object
+      additionalProperties: false
+      properties:
+        tasks:
+          type: array
+          items: {$ref: '#/components/schemas/TaskSummary'}
+        next_cursor: {type: [string, 'null'], maxLength: 2048}
+      required: [tasks, next_cursor]
+      description: A live listing, not a consistent snapshot across pages. A cursor is bound to deployment and filters.
+        Use snapshots for recovery after losing a change cursor.
+    ClaimRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        worker_id: {type: string, minLength: 1, maxLength: 1024}
+        kinds:
+          type: array
+          items: {$ref: '#/components/schemas/KindIdentifier'}
+          minItems: 1
+          uniqueItems: true
+        limit: {type: integer, minimum: 1, maximum: 16, default: 1}
+        wait_seconds: {type: integer, minimum: 0, maximum: 25, default: 0}
+        lease_seconds: {type: integer, minimum: 10, maximum: 300, default: 60}
+        run_scope: {type: [string, 'null'], minLength: 1, maxLength: 1024}
+        control_claim: {$ref: ./domain-openapi.yaml#/components/schemas/OwnerLeaseClaim}
+        owner_claim: {$ref: ./domain-openapi.yaml#/components/schemas/OwnerLeaseClaim}
+      required: [worker_id, kinds]
+      description: Claim at most the worker free slots. Authorized kinds must belong to this queue. run_scope identifies
+        workers able to adopt/cancel the same backend runs; the server stores it with the attempt. Server policy
+        may lower limit or lease_seconds. The long poll holds no database transaction or connection while waiting.
+        Claims in the serving queue require owner_claim for the current inference owner. Validate it in the same
+        transaction as task assignment and any endpoint stop fence; mere service authentication is insufficient.
+        Other queues do not require an inference owner claim.
+      examples:
+      - worker_id: training-worker-1
+        kinds:
+        - training_job:tinker
+        limit: 1
+        wait_seconds: 25
+        lease_seconds: 60
+        run_scope: tinker:demo
+      - worker_id: data-worker-1
+        kinds:
+        - data_import
+        limit: 1
+        wait_seconds: 25
+        lease_seconds: 60
+    ClaimedTask:
+      type: object
+      additionalProperties: false
+      properties:
+        task: {$ref: '#/components/schemas/Task'}
+        lease: {$ref: '#/components/schemas/Lease'}
+      required: [task, lease]
+    ClaimResponse:
+      type: object
+      additionalProperties: false
+      properties:
+        tasks:
+          type: array
+          items: {$ref: '#/components/schemas/ClaimedTask'}
+          maxItems: 16
+        server_time: {type: string, format: date-time}
+        poll_after_seconds: {type: number, minimum: 0}
+      required: [tasks, server_time, poll_after_seconds]
+      description: Empty tasks is a normal 200 response after the wait expires. Claim and attempt allocation are
+        atomic; two workers cannot hold the same attempt. Clients wait poll_after_seconds before another empty poll.
+      examples:
+      - tasks:
+        - task:
+            queue: jobs
+            task_id: job:demo:1
+            incarnation: 00000000-0000-4000-8000-000000000002
+            scenario: demo
+            message:
+              kind: training_job:tinker
+              payload:
+                backend: tinker
+                start: snapshot:{"revision":"artifact-a1","root":null}
+                data:
+                  data_id: demo:data:1
+                  uri: s3://reef-example/job-data
+                  key: demo/data/1
+                  sample_count: 1
+                  kind: trajectory
+                parameters: {}
+                request: null
+                component: weights
+                previous_job_id: null
+                train_from_artifact_id: artifact-a1
+                model: null
+            state: assigned
+            revision: 2
+            serial_key: demo:weights
+            available_at: '2026-12-13T18:00:00Z'
+            deadline_at: null
+            created_at: '2026-12-13T18:00:00Z'
+            started_at: '2026-12-13T18:00:00Z'
+            ended_at: null
+            attempt: 1
+            worker_id: training-worker-1
+            lease_expires_at: '2026-12-13T18:01:00Z'
+            run_scope: tinker:demo
+            failure_budget:
+              max_attempts: 3
+              charged_attempts: 1
+            release_count: 0
+            deferral_count: 0
+            terminal_reason: null
+            error: null
+            result: null
+            metadata: {}
+            progress_count: 0
+            submission_mode: append
+          lease:
+            token: example-training-opaque-lease-token
+            incarnation: 00000000-0000-4000-8000-000000000002
+            attempt: 1
+            worker_id: training-worker-1
+            expires_at: '2026-12-13T18:01:00Z'
+        server_time: '2026-12-13T18:00:00Z'
+        poll_after_seconds: 0
+      - tasks: []
+        server_time: '2026-12-13T18:00:00Z'
+        poll_after_seconds: 0.2
+      - tasks:
+        - task:
+            queue: data
+            task_id: import:abc
+            incarnation: 00000000-0000-4000-8000-000000000001
+            scenario: workspace-a
+            message:
+              kind: data_import
+              payload:
+                owner: workspace-a
+                uri: s3://example-bucket/source
+                metadata:
+                  kind: trajectory
+            state: assigned
+            revision: 2
+            serial_key: null
+            available_at: '2026-12-13T18:00:00Z'
+            deadline_at: null
+            created_at: '2026-12-13T18:00:00Z'
+            started_at: '2026-12-13T18:00:00Z'
+            ended_at: null
+            attempt: 1
+            worker_id: data-worker-1
+            lease_expires_at: '2026-12-13T18:01:00Z'
+            run_scope: null
+            failure_budget:
+              max_attempts: 3
+              charged_attempts: 1
+            release_count: 0
+            deferral_count: 0
+            terminal_reason: null
+            error: null
+            result: null
+            metadata: {}
+            progress_count: 0
+            submission_mode: append
+          lease:
+            token: example-opaque-lease-token
+            incarnation: 00000000-0000-4000-8000-000000000001
+            attempt: 1
+            worker_id: data-worker-1
+            expires_at: '2026-12-13T18:01:00Z'
+        server_time: '2026-12-13T18:00:00Z'
+        poll_after_seconds: 0
+    StartRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        claim: {$ref: '#/components/schemas/TaskClaim'}
+        expected_revision: {type: integer, minimum: 1}
+        control_claim: {$ref: ./domain-openapi.yaml#/components/schemas/OwnerLeaseClaim}
+      required: [claim, expected_revision]
+      examples:
+      - claim:
+          token: example-training-opaque-lease-token
+          incarnation: 00000000-0000-4000-8000-000000000002
+          attempt: 1
+          worker_id: training-worker-1
+        expected_revision: 2
+      - claim:
+          token: example-opaque-lease-token
+          incarnation: 00000000-0000-4000-8000-000000000001
+          attempt: 1
+          worker_id: data-worker-1
+        expected_revision: 2
+    HeartbeatRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        claim: {$ref: '#/components/schemas/TaskClaim'}
+        lease_seconds: {type: integer, minimum: 10, maximum: 300, default: 60}
+        control_claim: {$ref: ./domain-openapi.yaml#/components/schemas/OwnerLeaseClaim}
+      required: [claim]
+      description: Extend from server time, never past deadline_at. An expired lease cannot be resurrected even
+        when no replacement has claimed it. Business revision is deliberately not a heartbeat precondition.
+    HeartbeatResponse:
+      type: object
+      additionalProperties: false
+      properties:
+        lease: {$ref: '#/components/schemas/Lease'}
+        task_revision: {type: integer, minimum: 1}
+        server_time: {type: string, format: date-time}
+      required: [lease, task_revision, server_time]
+    ProgressRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        claim: {$ref: '#/components/schemas/TaskClaim'}
+        expected_revision: {type: integer, minimum: 1}
+        control_claim: {$ref: ./domain-openapi.yaml#/components/schemas/OwnerLeaseClaim}
+        entry_id: {type: string, minLength: 1, maxLength: 1024}
+        number: {type: integer, minimum: 0}
+        message: {$ref: '#/components/schemas/ProgressMessage'}
+      required: [claim, expected_revision, entry_id, number, message]
+      description: Append one durable progress entry under the lease in the same transaction. A duplicate entry_id
+        with identical content is unchanged; differing content or a gap in number is 409. Checkpoint/object references
+        must already be durable. record_selection counts belong to metadata.progress, not this progress stream.
+      examples:
+      - claim:
+          token: example-training-opaque-lease-token
+          incarnation: 00000000-0000-4000-8000-000000000002
+          attempt: 1
+          worker_id: training-worker-1
+        expected_revision: 3
+        entry_id: checkpoint:1
+        number: 0
+        message:
+          kind: training_job:tinker
+          progress:
+            step: 1
+            path: /training/checkpoints/1
+            content: checkpoint-content-1
+            metrics:
+              loss: 0.25
+            changed_parts:
+            - weights
+      - claim:
+          token: example-opaque-lease-token
+          incarnation: 00000000-0000-4000-8000-000000000001
+          attempt: 1
+          worker_id: data-worker-1
+        expected_revision: 3
+        entry_id: imported-batch:0
+        number: 0
+        message:
+          kind: data_import
+          progress:
+            items: 3
+    CompleteRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        claim: {$ref: '#/components/schemas/TaskClaim'}
+        expected_revision: {type: integer, minimum: 1}
+        control_claim: {$ref: ./domain-openapi.yaml#/components/schemas/OwnerLeaseClaim}
+        message: {$ref: '#/components/schemas/ResultMessage'}
+      required: [claim, expected_revision, message]
+      description: 'An owned assigned or running task may finish directly; an explicit start is optional. The result
+        kind must match the task. Completion records the queue outcome. Serving operations explicitly require their
+        atomic domain completion endpoint. Other workflows may commit authoritative business state first, then finish
+        a queue projection, only when replay can derive the same result from that durable commit without repeating
+        its effect. A task with an execution binding must instead finish through POST /executions/{execution_id}/finished
+        in domain-openapi.yaml, which stores the typed outcome and matching task outcome atomically; generic completion
+        returns 409 domain_operation_required. A worker crash after that transaction cannot consume another attempt
+        or turn its committed success into attempts_exhausted. For generate_tasks, Data Service compares result.generation
+        to the immutable submitted payload.generation inside the completion transaction: they must be exactly equal,
+        including null for delivery-only work; a mismatch returns 422 generation_mismatch without mutation. This
+        generic request accepts only an inline canonical ResultMessage; the resource-backed StoredResult arm is
+        produced exclusively by the atomic execution-finished domain operation.'
+      examples:
+      - claim:
+          token: example-training-opaque-lease-token
+          incarnation: 00000000-0000-4000-8000-000000000002
+          attempt: 1
+          worker_id: training-worker-1
+        expected_revision: 4
+        message:
+          kind: training_job:tinker
+          result:
+            state: finished
+            metrics:
+              loss: 0.25
+      - claim:
+          token: example-opaque-lease-token
+          incarnation: 00000000-0000-4000-8000-000000000001
+          attempt: 1
+          worker_id: data-worker-1
+        expected_revision: 4
+        message:
+          kind: data_import
+          result:
+            items: 3
+    FailRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        claim: {$ref: '#/components/schemas/TaskClaim'}
+        expected_revision: {type: integer, minimum: 1}
+        control_claim: {$ref: ./domain-openapi.yaml#/components/schemas/OwnerLeaseClaim}
+        error: {$ref: '#/components/schemas/Problem'}
+      required: [claim, expected_revision, error]
+      description: 'Only a current attempt without an execution reservation/binding may use generic failure, including
+        a pre-reservation error or work that never uses a backend execution. Data Service checks that absence in
+        the same transaction as the task mutation; otherwise return 409 domain_operation_required. A reserved backend
+        success or failure must use the atomic /executions/{execution_id}/finished endpoint; its failure outcome
+        reuses the classification and budget policy below, not this route. Invalid typed input and permanent domain
+        refusals report retryable=false; transient failures may report true. Data Service alone applies the stored
+        budget: retryable errors return to queued while budget remains, otherwise failed/attempts_exhausted; permanent
+        errors give failed/permanent_error. HTTP or database unavailability, lease expiry and release do not establish
+        a backend outcome or prove its termination.'
+    ReleaseRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        claim: {$ref: '#/components/schemas/TaskClaim'}
+        expected_revision: {type: integer, minimum: 1}
+        control_claim: {$ref: ./domain-openapi.yaml#/components/schemas/OwnerLeaseClaim}
+        reason: {type: string, enum: [shutdown, capacity, handed_back]}
+        available_at: {type: string, format: date-time}
+        metadata: {type: object, additionalProperties: true}
+      required: [claim, expected_revision, reason]
+      description: Give work back without charging a failed attempt. Capacity increases deferral_count and uses
+        the configured bounded exponential delay; shutdown/hand-back do not increase that delay. The attempt number
+        is never reused. Metadata keys follow the per-kind allowlist; the run-scope key is server-owned. Release
+        relinquishes task authority, not execution ownership or proof of backend termination. Preserve any execution
+        binding for durable domain cleanup/adoption reconciliation; never infer a successful or failed backend outcome
+        from hand-back. The same transaction persists/coalesces ExecutionCleanupIntent; the Control execution reconciler
+        consumes GET /execution-cleanup-intents and resolves adoption versus stop with the domain CAS protocol.
+    CancelRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        incarnation: {type: string, format: uuid}
+        expected_revision: {type: integer, minimum: 1}
+        control_claim: {$ref: ./domain-openapi.yaml#/components/schemas/OwnerLeaseClaim}
+        reason: {type: string, minLength: 1}
+      required: [incarnation, expected_revision, reason]
+      description: Producer-authorized cancellation sets failed/cancelled and revokes the current lease atomically.
+        Repeated cancellation is unchanged. Finished work is not rewritten as cancelled. A worker learns cancellation
+        through its next heartbeat, task read or change poll and stops the external run; logical cancellation does
+        not assert that process has stopped.
+    RetryRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        incarnation: {type: string, format: uuid}
+        expected_revision: {type: integer, minimum: 1}
+        control_claim: {$ref: ./domain-openapi.yaml#/components/schemas/OwnerLeaseClaim}
+        keep_deferrals: {type: boolean, default: false}
+        metadata: {type: object, additionalProperties: true}
+        deadline_at: {type: [string, 'null'], format: date-time}
+      required: [incarnation, expected_revision]
+      description: Only a producer can retry an eligible final task. Preserve task identity, payload, progress and
+        attempt history; clear result, ended_at and terminal reason. Do not reset attempts. Grant at least one fresh
+        claim; failure-budget policy then applies. Reset deferral_count unless keep_deferrals is true. Evaluation
+        retry/resume selection remains a domain operation, not a bulk retry of every rollout. An expired task deadline
+        prevents retry unless the producer explicitly supplies a new future deadline_at, or null where policy permits
+        removing it. Retrying preserves incarnation; the next claim increments attempt.
+    MetadataRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        incarnation: {type: string, format: uuid}
+        expected_revision: {type: integer, minimum: 1}
+        control_claim: {$ref: ./domain-openapi.yaml#/components/schemas/OwnerLeaseClaim}
+        claim: {$ref: '#/components/schemas/TaskClaim'}
+        updates: {type: object, additionalProperties: true}
+      required: [incarnation, expected_revision, updates]
+      description: 'Update only annotations allowed by the queue-kind contract. Worker-owned keys require claim
+        and an unexpired lease; only approved producer observation keys may omit it. Null is a stored JSON value,
+        not deletion. The server validates values (for example SelectionProgress) and rejects reserved run-scope/lease
+        fields. Updates and revision change are atomic. The allowed keys, value types and writer roles are listed
+        in messages.rst; unknown names and reserved assignment fields return 422. See the data-service-task-metadata
+        section of messages.rst. agent_calls cannot be replaced through this operation; use the dedicated attempt
+        diagnostic counter endpoint. recovery is also excluded: only the fenced POST /serving/recover operation
+        may write that marker.'
+    LogLine:
+      type: object
+      additionalProperties: false
+      properties:
+        number: {type: integer, minimum: 0}
+        at: {type: string, format: date-time}
+        level: {type: string, minLength: 1}
+        logger: {type: string, minLength: 1}
+        message: {type: string, maxLength: 4096}
+      required: [number, at, level, logger, message]
+    AppendLogsRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        claim: {$ref: '#/components/schemas/TaskClaim'}
+        lines:
+          type: array
+          items: {$ref: '#/components/schemas/LogLine'}
+          minItems: 1
+          maxItems: 500
+      required: [claim, lines]
+      description: Append-only diagnostics for the authenticated worker and this recorded attempt. Unlike business
+        mutations, a known expired attempt may flush logs after completion. It cannot change state, progress, result
+        or authority. Numbers are contiguous within the attempt; duplicate equal lines are unchanged, conflicting
+        content is 409. Cap each attempt at 2000 lines with a final truncation record.
+    LogPage:
+      type: object
+      additionalProperties: false
+      properties:
+        lines:
+          type: array
+          items: {$ref: '#/components/schemas/LogLine'}
+        next_number: {type: integer, minimum: -1, description: 'GET continuation value for the exclusive after parameter:
+            last returned number, or the request after unchanged when the page is empty. Initial empty reads return
+            -1. Do not add one. On POST append, it is the last contiguous acknowledged log number at commit; older
+            logs still require an initial GET after=-1.'}
+        truncated: {type: boolean}
+      required: [lines, next_number, truncated]
+      description: Records are returned in increasing number order, strictly greater than request after (default
+        -1). next_number is the last returned record number, not the next unread number; send it unchanged as the
+        next after. An empty page echoes the request after, including -1 for an initially empty stream, so later
+        appends remain visible. Log numbers are scoped to the exact incarnation and attempt. truncated reports the
+        per-attempt retention cap, not whether the page is empty. For append responses, next_number is the last
+        contiguous log number acknowledged at commit; use after=-1 when older logs must also be read.
+      examples:
+      - lines: []
+        next_number: -1
+        truncated: false
+      - lines:
+        - number: 0
+          at: '2026-12-13T18:00:01Z'
+          level: INFO
+          logger: reef.train
+          message: Training execution reserved.
+        next_number: 0
+        truncated: false
+      - lines: []
+        next_number: 0
+        truncated: false
+    Change:
+      type: object
+      additionalProperties: false
+      properties:
+        cursor: {type: string, minLength: 1, maxLength: 2048}
+        queue: {$ref: '#/components/schemas/QueueName'}
+        task_id: {$ref: '#/components/schemas/Identifier'}
+        incarnation: {type: string, format: uuid}
+        revision: {type: integer, minimum: 1}
+        event: {type: string, enum: [created, assigned, started, progress, finished, failed, released, cancelled,
+            retried, metadata, deleted]}
+        task:
+          oneOf:
+          - {$ref: '#/components/schemas/TaskSummary'}
+          - {type: 'null'}
+      required: [cursor, queue, task_id, incarnation, revision, event, task]
+      description: Committed business change or deletion tombstone. task is null only for deleted. No lease tokens.
+        Events are ordered by database commit order; publication of the event and the task mutation share a transaction.
+        The embedded summary is the committed revision of this event; a later GET may return a newer revision. Consumers
+        apply only increasing revisions and reconcile from the latest authoritative state. Its complete one-event
+        ChangePage representation is size-checked before the event and business mutation commit, including repeated
+        identity fields and all cursor/page fields.
+    ChangePage:
+      type: object
+      additionalProperties: false
+      properties:
+        changes:
+          type: array
+          items: {$ref: '#/components/schemas/Change'}
+        next_cursor: {type: string, minLength: 1, maxLength: 2048}
+        has_more: {type: boolean}
+      required: [changes, next_cursor, has_more]
+      description: next_cursor acknowledges the scanned committed prefix, including filtered-out changes. Persist
+        it only after applying every returned change. It is valid only with the same deployment, queues and scenario
+        filters. Heartbeats and diagnostic logs do not create task changes. Every committed event is guaranteed
+        to fit a single-event page. Do not skip an oversized event or return its cursor without the event; prospective
+        event size is an admission invariant.
+    SnapshotRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        queues:
+          type: array
+          items: {$ref: '#/components/schemas/QueueName'}
+          minItems: 1
+          uniqueItems: true
+        scenario: {type: string, minLength: 1, maxLength: 1024}
+      required: [queues]
+      description: Freeze matching task records and the corresponding change-feed cursor in one consistent database
+        view. Include terminal records still in retention. This is a recovery operation, not a claim.
+    SnapshotCreated:
+      type: object
+      additionalProperties: false
+      properties:
+        snapshot_id: {type: string, format: uuid}
+        as_of_cursor: {type: string, minLength: 1, maxLength: 2048}
+        expires_at: {type: string, format: date-time}
+      required: [snapshot_id, as_of_cursor, expires_at]
+    SnapshotPage:
+      type: object
+      additionalProperties: false
+      properties:
+        snapshot_id: {type: string, format: uuid}
+        as_of_cursor: {type: string, minLength: 1, maxLength: 2048}
+        tasks:
+          type: array
+          items: {$ref: '#/components/schemas/TaskSummary'}
+        next_page_cursor: {type: [string, 'null'], maxLength: 2048}
+        expires_at: {type: string, format: date-time}
+      required: [snapshot_id, as_of_cursor, tasks, next_page_cursor, expires_at]
+      description: Every page belongs to the same immutable view. Replace local state only after the last page,
+        then consume /changes after as_of_cursor with the original filters. Never combine pages from different snapshots.
+        Expiry or lost change retention requires a new snapshot.
+    TaskSummary:
+      type: object
+      additionalProperties: false
+      properties:
+        queue: {$ref: '#/components/schemas/QueueName'}
+        task_id: {$ref: '#/components/schemas/Identifier'}
+        incarnation: {type: string, format: uuid}
+        scenario: {type: string, minLength: 1, description: 'Scenario name, except data_import/data_export where
+            the existing envelope carries the data owner. Closed scenario names are never reused in version 1.',
+          maxLength: 1024}
+        state: {$ref: '#/components/schemas/TaskState'}
+        revision: {type: integer, minimum: 1}
+        serial_key: {type: [string, 'null'], minLength: 1, maxLength: 1024}
+        available_at: {type: string, format: date-time}
+        deadline_at: {type: [string, 'null'], format: date-time}
+        created_at: {type: string, format: date-time}
+        started_at: {type: [string, 'null'], format: date-time, description: 'Time of the first successful claim,
+            not the later start action. Null iff attempt is zero; retained across release, expiry and manual retry.'}
+        ended_at: {type: [string, 'null'], format: date-time}
+        attempt: {type: integer, minimum: 0}
+        worker_id: {type: [string, 'null'], maxLength: 1024}
+        lease_expires_at: {type: [string, 'null'], format: date-time}
+        run_scope: {type: [string, 'null'], minLength: 1, maxLength: 1024}
+        failure_budget: {$ref: '#/components/schemas/FailureBudget'}
+        release_count: {type: integer, minimum: 0}
+        deferral_count: {type: integer, minimum: 0}
+        terminal_reason: {$ref: '#/components/schemas/TerminalReason'}
+        error:
+          oneOf:
+          - {$ref: '#/components/schemas/Problem'}
+          - {type: 'null'}
+        progress_count: {type: integer, minimum: 0}
+        kind: {$ref: '#/components/schemas/KindIdentifier'}
+        has_result: {type: boolean, description: True for either inline or immutable-resource StoredResult; fetch
+            the full task to obtain that representation.}
+        submission_mode: {$ref: '#/components/schemas/SubmissionMode'}
+      required: [queue, task_id, incarnation, scenario, state, revision, serial_key, available_at, deadline_at,
+        created_at, started_at, ended_at, attempt, worker_id, lease_expires_at, run_scope, failure_budget, release_count,
+        deferral_count, terminal_reason, error, progress_count, kind, has_result, submission_mode]
+      description: Bounded task projection without payload, result, progress entries or metadata. kind equals the
+        immutable message kind. Read the task for content and progress pages for checkpoints. No lease token is
+        exposed.
+      allOf:
+      - if:
+          properties:
+            attempt:
+              const: 0
+        then:
+          properties:
+            started_at: {type: 'null'}
+      - if:
+          properties:
+            attempt:
+              minimum: 1
+        then:
+          properties:
+            started_at: {type: string, format: date-time}
+      - if:
+          properties:
+            submission_mode:
+              const: coalesce
+        then:
+          properties:
+            serial_key: {$ref: '#/components/schemas/Identifier'}
+    ProgressPage:
+      type: object
+      additionalProperties: false
+      properties:
+        entries:
+          type: array
+          items: {$ref: '#/components/schemas/ProgressEntry'}
+        next_number: {type: integer, minimum: -1, description: 'GET continuation value for the exclusive after parameter:
+            last returned number, or the request after unchanged when the page is empty. Initial empty reads return
+            -1. Do not add one.'}
+        has_more: {type: boolean}
+        task_revision: {type: integer, minimum: 1}
+      required: [entries, next_number, has_more, task_revision]
+      description: Records are returned in increasing number order, strictly greater than request after (default
+        -1). next_number is the last returned record number, not the next unread number; send it unchanged as the
+        next after. An empty page echoes the request after, including -1 for an initially empty stream, so later
+        appends remain visible. Progress numbers are immutable across attempts of this exact incarnation. has_more
+        reports whether more entries existed at this read.
+      examples:
+      - entries: []
+        next_number: -1
+        has_more: false
+        task_revision: 1
+      - entries:
+        - entry_id: checkpoint:1
+          number: 0
+          at: '2026-12-13T18:00:05Z'
+          message:
+            kind: training_job:tinker
+            progress:
+              step: 1
+              path: /training/checkpoints/1
+              content: checkpoint-content-1
+              metrics:
+                loss: 0.25
+              changed_parts:
+              - weights
+        next_number: 0
+        has_more: false
+        task_revision: 4
+      - entries: []
+        next_number: 0
+        has_more: false
+        task_revision: 4
+    FailureAnnotationRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        incarnation: {type: string, format: uuid}
+        expected_revision: {type: integer, minimum: 1}
+        control_claim: {$ref: ./domain-openapi.yaml#/components/schemas/OwnerLeaseClaim}
+        error: {$ref: '#/components/schemas/Problem'}
+        terminal_reason: {type: string, enum: [permanent_error, attempts_exhausted, cancelled, deadline_exceeded]}
+        updates: {type: object, additionalProperties: true}
+      required: [incarnation, expected_revision, error, terminal_reason, updates]
+      description: An authorized producer corrects a failed task error, terminal reason and approved metadata in
+        one transaction, preserving its state, payload, result, attempts and end time. This is the remote equivalent
+        of relabel_failed, used when evaluation settlement learns the final stop reason. It cannot turn a failed
+        task into live work.
+    AgentCallsRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        claim: {$ref: '#/components/schemas/TaskClaim'}
+        count: {type: integer, minimum: 0}
+      required: [claim, count]
+      description: Diagnostic count for this original evaluation_rollout attempt. The authenticated original worker
+        may report after its lease expired. Data Service verifies the recorded token, incarnation and attempt, then
+        merges max(stored_count,count) only into metadata.agent_calls[str(attempt)]. It cannot overwrite another
+        attempt or change state, progress, result or authority.
+    AgentCallsResponse:
+      type: object
+      additionalProperties: false
+      properties:
+        incarnation: {type: string, format: uuid}
+        attempt: {type: integer, minimum: 1}
+        count: {type: integer, minimum: 0}
+        task_revision: {type: integer, minimum: 1}
+      required: [incarnation, attempt, count, task_revision]
+    Identifier: {type: string, minLength: 1, maxLength: 1024, description: 'Transport identity, at most 1024 Unicode
+        characters. The encoded JSON byte limit is independently enforced. Existing over-limit identities need an
+        explicit migration disposition; never truncate or silently rename them.'}
+    KindIdentifier: {type: string, minLength: 1, maxLength: 2048, description: 'Registered message kind, including
+        any scenario/component suffix; at most 2048 Unicode characters.'}
+    Cursor: {type: string, minLength: 1, maxLength: 2048, description: 'Opaque server cursor, bounded to 2048 Unicode
+        characters including when embedded in event pages.'}
+    SubmissionMode: {type: string, enum: [append, coalesce], description: Persisted immutable admission mode. Only
+        a task created with coalesce is eligible to absorb a later coalesced submission. It is not inferred from
+        serial_key or task_id.}
+    TaskMessage:
+      allOf:
+      - {$ref: ./messages.schema.json#/$defs/TaskMessage}
+      - type: object
+        properties:
+          kind: {$ref: '#/components/schemas/KindIdentifier'}
+      description: Canonical typed message with the transport kind length bound. No extra wrapper fields are accepted.
+    ResultMessage:
+      allOf:
+      - {$ref: ./messages.schema.json#/$defs/ResultMessage}
+      - type: object
+        properties:
+          kind: {$ref: '#/components/schemas/KindIdentifier'}
+      description: Canonical typed message with the transport kind length bound. No extra wrapper fields are accepted.
+    ProgressMessage:
+      allOf:
+      - {$ref: ./messages.schema.json#/$defs/ProgressMessage}
+      - type: object
+        properties:
+          kind: {$ref: '#/components/schemas/KindIdentifier'}
+      description: Canonical typed message with the transport kind length bound. No extra wrapper fields are accepted.
+    StoredResult:
+      oneOf:
+      - {$ref: '#/components/schemas/ResultMessage'}
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            allOf:
+            - {$ref: '#/components/schemas/KindIdentifier'}
+            - {type: string, pattern: '^training_job:.+$'}
+          result_resource: {$ref: ./domain-openapi.yaml#/components/schemas/JobResultReference}
+        required: [kind, result_resource]
+      description: 'Exactly one stored result representation: canonical inline ResultMessage, or an execution-bound
+        training job result resource. The immutable message kind must match the task. Only the atomic execution-finished
+        domain operation may install result_resource, for an outcome exceeding the inline response budget; generic
+        complete accepts inline ResultMessage only. Data validates the finalized job-result resource, owner/scenario
+        scope, digest and canonical JobResult schema, then pins it for task/outcome retention. Read its immutable
+        result.json through authorized Data resource grants and validate it as JobResult; the transport reference
+        is never passed to the existing Message parser. A result resource does not authorize a new execution or
+        bypass completion fencing.'

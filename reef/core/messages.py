@@ -1,13 +1,13 @@
 """Messages: the typed values that services send each other through the work queues of the shared store.
 
-A service never calls another service. It adds a work item to a queue of the shared store, and the service that takes
+A producer adds a work item to a queue directly or through Data's REST API. The service that takes
 that queue's items runs the work and stores a result (``reef.storage.coordination.work_queue``). The item's payload,
 its result and its progress entries are JSON objects in the store. A ``Message`` is the typed value of one of them:
 the producer builds the message and stores ``to_json()``, and every reader parses the stored object with
 ``from_json``. No module reads the keys of a stored payload, result or progress entry by hand.
 
 ``reef.storage.coordination.contracts.QueueContract`` names the message types of each queue, and
-``reef.api.contracts`` lists every queue and every service.
+``reef.data.contracts`` lists every queue and every service.
 
 The readers below check one key of a stored object and raise ``MessageError``, a ``ValueError``, naming the key.
 A queue worker that keeps ``ValueError`` among its permanent errors, as ``QueueWorker`` does by default, fails an

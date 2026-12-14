@@ -18,7 +18,7 @@ if ! command -v "$CORAL_DEMO_RUNTIME_CLI" > /dev/null; then
     exit 1
 fi
 
-# Download the model on first run (serve.yaml expects it at work/model).
+# Download the model on first run (recipe.yaml names it at work/model).
 if [ ! -f work/model/config.json ]; then
     huggingface-cli download Qwen/Qwen3-8B --local-dir work/model
 fi
@@ -42,6 +42,9 @@ while ! curl -sf http://127.0.0.1:8900/healthz > /dev/null; do
     fi
     sleep 5
 done
+
+# The demo's scenario (run.py's SCENARIO) runs the CORAL recipe.
+python3 -m reef scenario mount coral-demo "$PWD/recipe.yaml"
 
 # CORAL runtime (agents + gateway + grader) with the reef adapter spliced in;
 # writes work/coral-demo/bundle.json.

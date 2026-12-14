@@ -9,11 +9,12 @@ import pytest
 import yaml
 
 from reef.config.loading import DeployConfigError
-from reef.config.parsing import service_config_from_mapping
+from reef.config.parsing import mounted_recipe_settings, service_config_from_mapping
 from reef.deploy import generator_process as generator_main
 from reef.deploy.execution import process_executor_selection, validate_processes
 from reef.deploy.generator import GeneratorSettings, attach_generator_process, generator_process_definition
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.scenario_cli import recipe_object
 from reef.execution.executor.config import ExecutorSettings, role_executor_settings, select_executor
 from reef.samples.generator import HarborChecks, ReefGeneratorRollouts
 
@@ -97,7 +98,7 @@ def test_the_generator_role_selects_its_own_executor() -> None:
 def test_a_versioned_deployment_with_a_generator_section_assembles_the_generator(tmp_path: Path) -> None:
     deployment = {
         "reef": {"host": "127.0.0.1", "port": 8900},
-        "inference": {"upstream-url": "http://localhost:8000", "upstream-model": "m"},
+        "inference": {"upstream-url": "http://localhost:8000"},
         "generator": {"tasks-root": str(tmp_path / "tasks"), "port": 8912},
     }
     resolved, _ = resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")
@@ -105,13 +106,14 @@ def test_a_versioned_deployment_with_a_generator_section_assembles_the_generator
     assert resolved["processes"][1]["depends_on"] == ["generator"]
     settings = service_config_from_mapping(resolved)
     assert settings.generator_settings == {"tasks-root": str(tmp_path / "tasks"), "port": 8912}
-    assert settings.upstream_model == "m"
 
 
-def test_the_generator_carries_the_designer_model_when_the_section_names_one_not_otherwise(tmp_path: Path) -> None:
+def test_the_generator_carries_the_designer_model_when_the_section_names_one(
+    tmp_path: Path,
+) -> None:
     deployment = {
         "reef": {"host": "127.0.0.1", "port": 8900},
-        "inference": {"upstream-url": "http://localhost:8000", "upstream-model": "m"},
+        "inference": {"upstream-url": "http://localhost:8000"},
         "generator": {"tasks-root": str(tmp_path / "tasks"), "designer-model": "openai/gpt-5"},
     }
     resolved, _ = resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")
@@ -119,14 +121,14 @@ def test_the_generator_carries_the_designer_model_when_the_section_names_one_not
     built = generator_main.generator_server(
         settings, GeneratorSettings.from_config(settings.generator_settings, setting="generator")
     )
-    assert built.designer_model == "openai/gpt-5" and built.default_model == "m"
+    assert built.designer_model == "openai/gpt-5"
     del deployment["generator"]["designer-model"]
     resolved, _ = resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")
     settings = service_config_from_mapping(resolved)
     built = generator_main.generator_server(
         settings, GeneratorSettings.from_config(settings.generator_settings, setting="generator")
     )
-    assert built.designer_model is None and built.default_model == "m"
+    assert built.designer_model is None
 
 
 def test_the_spade_example_selects_the_generated_task_recipe_and_the_spade_generator(
@@ -138,13 +140,14 @@ def test_the_spade_example_selects_the_generated_task_recipe_and_the_spade_gener
     example = Path(__file__).parents[2] / "recipes/beta/spade/examples/tinker/serve.yaml"
     resolved, _ = resolve_deployment_config(yaml.safe_load(example.read_text()), None, example)
     assert [service["name"] for service in resolved["processes"]] == ["generator", "reef"]
-    settings = service_config_from_mapping(resolved)
-    assert settings.recipe == "reef.recipe.generated_tasks:GeneratedTaskRecipe"
+    # The scenario that trains mounts the recipe file beside the deployment file.
+    settings = mounted_recipe_settings(recipe_object(example.with_name("recipe.yaml")))
+    assert settings.recipe == "reef.control.recipe:WeightTrainingRecipe"
     pipeline = settings.pipeline_settings
     assert pipeline is not None
     assert pipeline["jobs"]["config"]["buffer-size"] == 2
     # Tinker rolls each task job out itself, with the recipe's rollout job parameter.
-    assert settings.recipe_settings["job_parameters"]["rollout"]["rollouts_per_task"] == 4
+    assert settings.recipe_config["job_parameters"]["rollout"]["rollouts_per_task"] == 4
     assert pipeline["samples"]["config"]["rounds"] == 20
     generator = pipeline["samples"]["config"]["generator"]
     assert generator["module"] == "recipes.beta.spade:SpadeTaskGenerator"
@@ -165,7 +168,7 @@ def test_the_designer_asks_in_the_api_the_section_names_or_the_upstreams(
 ) -> None:
     deployment = {
         "reef": {"host": "127.0.0.1", "port": 8900},
-        "inference": {"upstream-url": "http://localhost:8000", "upstream-model": "m", "upstream-api": upstream_api},
+        "inference": {"upstream-url": "http://localhost:8000", "upstream-api": upstream_api},
         "generator": {"tasks-root": str(tmp_path / "tasks"), **generator},
     }
     resolved, _ = resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")
@@ -180,7 +183,7 @@ def test_the_designer_asks_in_the_api_the_section_names_or_the_upstreams(
     ("section", "environment", "needs"),
     [
         ({}, "docker", ["reef_eval", "harbor", "docker"]),
-        ({"environment": "e2b"}, "e2b", ["reef_eval", "harbor", "E2B_API_KEY", "e2b", "dockerfile_parse"]),
+        ({"provider": "e2b"}, "e2b", ["reef_eval", "harbor", "E2B_API_KEY", "e2b", "dockerfile_parse"]),
     ],
 )
 def test_the_generator_environment_reaches_the_checks_the_rollouts_and_the_readiness(
@@ -188,8 +191,9 @@ def test_the_generator_environment_reaches_the_checks_the_rollouts_and_the_readi
 ) -> None:
     deployment = {
         "reef": {"host": "127.0.0.1", "port": 8900},
-        "inference": {"upstream-url": "http://localhost:8000", "upstream-model": "m"},
-        "generator": {"tasks-root": str(tmp_path / "tasks"), **section},
+        "inference": {"upstream-url": "http://localhost:8000"},
+        "generator": {"tasks-root": str(tmp_path / "tasks")},
+        "sandbox": {"tasks": section},
     }
     resolved, _ = resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")
     settings = service_config_from_mapping(resolved)
@@ -201,6 +205,19 @@ def test_the_generator_environment_reaches_the_checks_the_rollouts_and_the_readi
     assert [probe.name for probe in built.probes] == needs
 
 
-def test_an_unknown_generator_environment_is_a_config_error() -> None:
-    with pytest.raises(DeployConfigError, match=r"generator\.environment must be docker or e2b"):
-        attach_generator_process(config(environment="singularity"))
+def test_the_generator_environment_moved_to_the_sandbox_section(tmp_path: Path) -> None:
+    deployment = {
+        "inference": {"upstream-url": "http://localhost:8000"},
+        "generator": {"tasks-root": str(tmp_path / "tasks"), "environment": "e2b"},
+    }
+    with pytest.raises(DeployConfigError, match=r"generator\.environment moved: set sandbox\.tasks\.provider"):
+        resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")
+
+
+def test_an_unknown_task_sandbox_provider_is_a_config_error(tmp_path: Path) -> None:
+    deployment = {
+        "inference": {"upstream-url": "http://localhost:8000"},
+        "sandbox": {"tasks": {"provider": "singularity"}},
+    }
+    with pytest.raises(ValueError, match=r"sandbox\.tasks\.provider must be docker or e2b"):
+        resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")

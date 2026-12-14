@@ -68,6 +68,7 @@ from reef.train.harness_backend.calls import JobCalls, call_tokens
 from reef.train.harness_backend.contract import AgentExecution, HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.records import CALLS_FILE, JobRecord
 from reef.train.harness_backend.services import JobServices
+from reef.train.harness_backend.settings import JobLimits
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import JobOutput, Workspace
 from reef.train.types import JobData, TrainingCommit
@@ -136,36 +137,6 @@ class JobProgress:
             runs_total=value["runs_total"],
             activity=tuple(dict(line) for line in value["activity"]),
         )
-
-
-@dataclass(frozen=True)
-class JobLimits:
-    """The deployment's budgets for harness jobs.
-
-    Values: every count is an integer ≥ 0, where 0 turns its limit off.
-    ``max_steps`` caps automatic jobs; ``max_failure_streak`` skips
-    automatic jobs after that many rejections in a row;
-    ``max_model_calls_per_step`` caps one job's model calls;
-    ``max_runs_per_step`` caps the runs the method's
-    ``services.evaluate`` runs in one job.
-    Purpose: ``HarnessTrainingComponent`` builds it from ``evolution``; the
-    backend reads it in every job.
-    """
-
-    max_steps: int = 0
-    max_failure_streak: int = 0
-    max_model_calls_per_step: int = 0
-    max_runs_per_step: int = 0
-
-    def __post_init__(self) -> None:
-        for label, value in (
-            ("max_steps", self.max_steps),
-            ("max_failure_streak", self.max_failure_streak),
-            ("max_model_calls_per_step", self.max_model_calls_per_step),
-            ("max_runs_per_step", self.max_runs_per_step),
-        ):
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{label} must be an integer of at least 0 (0 turns the limit off)")
 
 
 class HarnessBackend(HarnessCandidateEvaluator):
@@ -555,4 +526,4 @@ def require_harness_candidate(candidate: UpdateCandidate | None) -> HarnessCandi
     return candidate
 
 
-__all__ = ["JOB_PHASES", "HarnessBackend", "JobLimits", "JobProgress", "screened_requires"]
+__all__ = ["JOB_PHASES", "HarnessBackend", "JobProgress", "screened_requires"]

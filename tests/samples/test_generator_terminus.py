@@ -14,6 +14,7 @@ harbor_environments = pytest.importorskip("harbor.environments.base")
 harbor_llms = pytest.importorskip("harbor.llms.base")
 agent_context = pytest.importorskip("harbor.models.agent.context")
 generator_terminus = pytest.importorskip("reef.samples.generator.terminus")
+harness_terminus = pytest.importorskip("reef.harness.harbor.terminus")
 
 
 def terminal_lost() -> RuntimeError:
@@ -27,14 +28,16 @@ def terminal_lost() -> RuntimeError:
     )
 
 
-def run_raising(monkeypatch: pytest.MonkeyPatch, error: BaseException | None) -> agent_context.AgentContext:
+def run_raising(
+    monkeypatch: pytest.MonkeyPatch, error: BaseException | None, agent_class: type | None = None
+) -> agent_context.AgentContext:
     async def parent_run(self, instruction, environment, context) -> None:
         context.metadata = {"n_rollouts": 3}
         if error is not None:
             raise error
 
     monkeypatch.setattr(harbor_terminus.Terminus2, "run", parent_run)
-    agent = object.__new__(generator_terminus.VerifiedTerminus2)
+    agent = object.__new__(agent_class or generator_terminus.VerifiedTerminus2)
     agent.logger = logging.getLogger("test")
     context = agent_context.AgentContext()
     asyncio.run(agent.run("task", SimpleNamespace(), context))
@@ -56,3 +59,15 @@ def test_a_finished_run_is_unmarked_and_other_errors_still_fail_the_trial(monkey
     assert run_raising(monkeypatch, None).metadata == {"n_rollouts": 3}
     with pytest.raises(RuntimeError, match="model endpoint"):
         run_raising(monkeypatch, RuntimeError("model endpoint unreachable"))
+
+
+def test_the_context_only_agent_ends_on_a_full_context_and_still_fails_on_a_lost_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Slime's training agent: a full context reaches the verifier, and a lost terminal is still the trial's failure.
+    agent_class = harness_terminus.ContextEndedTerminus2
+    context = run_raising(monkeypatch, harbor_llms.ContextLengthExceededError(), agent_class)
+    assert context.metadata == {"n_rollouts": 3, harness_terminus.ROLLOUT_END_KEY: "context_length_exceeded"}
+    assert run_raising(monkeypatch, None, agent_class).metadata == {"n_rollouts": 3}
+    with pytest.raises(RuntimeError, match="failed to send"):
+        run_raising(monkeypatch, terminal_lost(), agent_class)

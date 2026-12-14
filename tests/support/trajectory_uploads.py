@@ -22,12 +22,13 @@ from reef.artifact import DefaultStart, InMemoryRepositoryBackend
 from reef.artifact.repository import RepositoryBackendFactory
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.data_service import DataWorker, data_jobs
 from reef.control.operations.data_transfer import ArchiveWriters
+from reef.control.recipe import Recipe
+from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.stages import PipelineSpec
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
-from reef.recipe import Recipe
-from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.stages import PipelineSpec
+from reef.data.worker import DataWorker, data_jobs
 from reef.samples import NoSamples, Samples
 from reef.samples.context import PipelineContext
 from reef.storage.data.tasks import LocalTaskFileStore
@@ -36,7 +37,7 @@ from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import JobData
-from reef.train.sample2job import Jobs, JobsSettings
+from reef.train.jobs import Jobs, JobsSettings
 
 TOKEN = "upload-test-token"
 HEADERS = {"x-reef-scenario": "s", "Authorization": f"Bearer {TOKEN}"}
@@ -91,7 +92,7 @@ class UploadJobData(Jobs):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Samples,
+        samples: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = JobsSettings.parse(config, plugin_class=cls)
@@ -174,12 +175,12 @@ def dispatcher_for(
     coordination = memory_coordination()
     storage = SQLiteScenarioStorage(tmp_path / "records", task_files=task_files, data=data)
     dispatcher = Dispatcher(
-        recipe,
         factory or InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(data_store=data) if live is None else replace(live, data_store=data),
         scenario_storage=DataScenarioStorage(storage, data),
         record_storage=storage,
         coordination=coordination,
+        recipes=FixedRecipe(recipe),
     )
     # The data service runs the data jobs, as assembly runs it.
     dispatcher.workers.add(

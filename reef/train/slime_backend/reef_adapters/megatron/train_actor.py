@@ -49,7 +49,6 @@ from reef.train.slime_backend.reef_adapters.worker_hooks import (
     record_worker_metrics,
     reef_node_ip_and_free_port,
     resolve_tensor_dtype,
-    switch_loss_family,
 )
 
 logger = logging.getLogger(__name__)
@@ -95,30 +94,17 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         self.lora_weight_iterator: MegatronToHfWeightIterator | None = None
         if role == "actor" and megatron_lora_enabled(args):
             self.lora_weight_iterator = MegatronToHfWeightIterator(args, self.model, None, None)
-        # The loss families whose actor init hook ran; a family runs its hook on its first job.
-        self.initialized_loss_families = {args.loss_family}
         if role == "actor":
             init_hook = _loss_family_hook(args, "reef_actor_init_hook_path")
             if init_hook is not None:
                 init_hook(self)
         return result
 
-    def switch_training_method(self, worker_switch: Mapping[str, Any]) -> None:
-        """Switch this actor to a job's loss family and learning-rate schedule.
+    def set_learning_rate_schedule(self, worker_switch: Mapping[str, Any]) -> None:
+        """Set the job's learning-rate schedule state on this actor.
 
-        ``loss_family_args`` are the family's job arguments, which the component
-        derived from the startup arguments. ``learning_rate_schedule_state`` is
-        the job's schedule state, or ``None`` for Slime's configured scheduler.
+        ``learning_rate_schedule_state`` is the job's schedule state, or ``None`` for Slime's configured scheduler.
         """
-        for name, value in worker_switch["loss_family_args"].items():
-            setattr(self.args, name, value)
-        switch_loss_family(self.args)
-        loss_family = self.args.loss_family
-        if loss_family not in self.initialized_loss_families:
-            init_hook = _loss_family_hook(self.args, "reef_actor_init_hook_path")
-            if init_hook is not None:
-                init_hook(self)
-            self.initialized_loss_families.add(loss_family)
         self.args.reef_learning_rate_schedule_state = worker_switch["learning_rate_schedule_state"]
 
     def check_step_plan(self, rollout_data: dict[str, Any]) -> None:
@@ -190,12 +176,11 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         self.check_step_plan(rollout_data)
         from slime.backends.megatron_utils.cp_utils import slice_log_prob_with_cp
 
-        # A job whose family or schedule state differs from the workers' current
-        # one carries a worker switch; the actor switches before its family's
-        # keys are sliced. The critic keeps the startup family.
+        # A job whose schedule state differs from the workers' current one carries a worker switch. The critic
+        # follows no schedule of a recipe.
         worker_switch = rollout_data.pop(WORKER_SWITCH_KEY, None)
         if worker_switch is not None and self.role == "actor":
-            self.switch_training_method(worker_switch)
+            self.set_learning_rate_schedule(worker_switch)
 
         device = torch.cuda.current_device()
         # Slime's own per-response-token tensors, plus the ones the loss

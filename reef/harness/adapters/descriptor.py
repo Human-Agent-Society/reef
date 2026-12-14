@@ -405,7 +405,9 @@ class AdapterDescriptor:
     task_mcp: TaskMcpServers | None = None
     #: Config templates (``target`` and ``data``) that point this harness at a model endpoint,
     #: keyed by API dialect (``openai``, ``responses``, ``anthropic``): ``{base_url}``,
-    #: ``{api_key}`` and ``{model}`` substitute into string values. Reef appends
+    #: ``{api_key}``, ``{model}``, ``{context_window}``, ``{max_output_tokens}`` and ``{model_metadata}``
+    #: substitute into string keys and values, and a string that is one placeholder becomes its value
+    #: (``ModelBinding.config_overlays``). Reef appends
     #: the matching set when it runs evaluation runs, so the served tree
     #: never carries a provider binding.
     model_binding: Mapping[str, tuple[Mapping[str, Any], ...]] = field(default_factory=dict)

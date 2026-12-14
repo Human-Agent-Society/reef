@@ -1,4 +1,4 @@
-"""``evolution.agent``: which coding agent a method runs, where, and for how long.
+"""``harness.agent`` and ``sandbox.harness-agent``: which coding agent a method runs, where, and for how long.
 
 ``agent_settings`` reads the section once per deployment; ``AgentSettings.bind``
 binds it to the agent's program once per scenario, as the evaluation's
@@ -21,15 +21,17 @@ from reef.train.harness_backend.contract import AgentExecution
 
 logger = logging.getLogger(__name__)
 
-#: The adapter a method's agent runs on when ``evolution.agent.adapter`` names none.
+#: The adapter a method's agent runs on when ``harness.agent.adapter`` names none.
 DEFAULT_ADAPTER = "pi"
-#: How long one agent run may take when ``evolution.agent.timeout_s`` says nothing.
+#: How long one agent run may take when ``harness.agent.timeout_s`` says nothing.
 DEFAULT_TIMEOUT_S = 1800.0
+#: The keys of ``harness.agent``. The agent's sandbox and its options are in ``sandbox.harness-agent``.
+AGENT_KEYS = frozenset({"adapter", "binary", "timeout_s"})
 
 
 @dataclass(frozen=True)
 class AgentSettings:
-    """``evolution.agent``, read: which coding agent a method runs, where, and for how long.
+    """``harness.agent``, read: which coding agent a method runs, where, and for how long.
 
     Values: ``adapter`` names the agent's harness adapter. ``executor`` is
     the agent's isolation, not yet bound to the adapter's program.
@@ -46,7 +48,7 @@ class AgentSettings:
 
     def __post_init__(self) -> None:
         if self.timeout_s <= 0:
-            raise ValueError("evolution.agent.timeout_s must be positive")
+            raise ValueError("harness.agent.timeout_s must be positive")
 
     def bind(self) -> AgentExecution:
         """The agent's execution: the executor bound to the adapter's program and preflighted. The binary is
@@ -57,73 +59,82 @@ class AgentSettings:
         return AgentExecution(descriptor, executor, binary, self.timeout_s)
 
 
-def agent_settings(section: Any, environ: Mapping[str, str], *, state_dir: Path) -> AgentSettings | None:
-    """``evolution.agent`` as the agent's adapter, binary, isolation and time limit; ``None`` runs no agent.
+def agent_settings(
+    section: Any, sandbox: Mapping[str, Any] | None, environ: Mapping[str, str], *, state_dir: Path
+) -> AgentSettings | None:
+    """``harness.agent`` as the agent's adapter, binary and time limit, and ``sandbox`` (``sandbox.harness-agent``)
+    as its isolation; ``None`` runs no agent.
 
-    ``adapter`` (default ``pi``) is any adapter that takes a text prompt, and
-    ``binary`` names its binary in place of the pinned install.
-    ``sandbox: bwrap`` jails the agent and gives it the internet but no host
-    port but the gateway's, and refuses to start where bwrap or pasta is
-    missing. ``sandbox: seatbelt`` does the same on macOS with a Seatbelt
-    profile, and refuses to start where sandbox-exec is missing; the host's
-    LAN addresses stay reachable there. A cloud sandbox (``sandbox: e2b``, ``sandbox: modal``, or the
-    ``package.module:ClassName`` reference of another ``RemoteExecutor`` subclass, with that provider's options
-    in the section; its image is the adapter's
-    pinned binary, built on first use, unless an option names one) runs it
-    where it reaches the gateway through a tunnel and nothing else of the
-    host, and carries the deployment that ``state_dir`` names, so a later
-    start stops the sandboxes a stopped run left. ``sandbox: none`` runs it
-    unisolated with the Reef server's privileges, and must be chosen. Left empty
-    (and ``REEF_AGENT_SANDBOX`` unset), the agent is jailed in the host's
-    local sandbox (bwrap on Linux, seatbelt on macOS) where the host can,
-    and off where it cannot. No section runs no agent. Raises
-    ValueError for a bad value.
+    ``adapter`` (default ``pi``) is any adapter that takes a text prompt, and ``binary`` names its binary in place of
+    the pinned install. ``sandbox.provider`` chooses the isolation:
+
+    - ``host`` jails the agent in the host's sandbox (``host_sandbox``): bubblewrap on Linux, which gives it the
+      internet but no host port but the gateway's, and Seatbelt on macOS, where the host's LAN addresses stay
+      reachable. It refuses to start where the host has no sandbox.
+    - A cloud sandbox (``e2b``, ``modal``, or the ``package.module:ClassName`` reference of another
+      ``RemoteExecutor`` subclass, with that provider's options beside ``provider``; its image is the adapter's
+      pinned binary, built on first use, unless an option names one) runs it where it reaches the gateway through a
+      tunnel and nothing else of the host. It carries the deployment that ``state_dir`` names, so a later start
+      stops the sandboxes that a stopped run left.
+    - ``none`` runs it unisolated with the Reef server's privileges, and must be chosen.
+
+    Without ``sandbox`` or its ``provider``, the agent runs in the host's sandbox where the host has one, and is off
+    where it has none. No ``section`` runs no agent. Raise ValueError for a bad value, for a key of ``section``
+    outside ``AGENT_KEYS``, and for options without a cloud provider.
     """
     if section is None:
         return None
     if not isinstance(section, Mapping):
-        raise ValueError("evolution.agent must be a mapping")
+        raise ValueError("harness.agent must be a mapping")
+    moved = sorted(set(section) - AGENT_KEYS)
+    if moved:
+        raise ValueError(
+            f"harness.agent takes {', '.join(sorted(AGENT_KEYS))}, not {', '.join(moved)}: the agent's sandbox and "
+            "its options are in sandbox.harness-agent"
+        )
+    if sandbox is not None and not isinstance(sandbox, Mapping):
+        raise ValueError("sandbox.harness-agent must be a mapping")
     adapter = section.get("adapter", DEFAULT_ADAPTER)
     binary = section.get("binary")
     if not isinstance(adapter, str) or not adapter.strip():
-        raise ValueError("evolution.agent.adapter must name an adapter")
+        raise ValueError("harness.agent.adapter must name an adapter")
     if binary is not None and (not isinstance(binary, str) or not binary.strip()):
-        raise ValueError("evolution.agent.binary must be the path of the agent's binary when it is set")
+        raise ValueError("harness.agent.binary must be the path of the agent's binary when it is set")
     timeout_s = section.get("timeout_s", DEFAULT_TIMEOUT_S)
     if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
-        raise ValueError("evolution.agent.timeout_s must be a positive number")
+        raise ValueError("harness.agent.timeout_s must be a positive number")
     timeout_s = float(timeout_s)
-    sandbox = str(section.get("sandbox") or environ.get("REEF_AGENT_SANDBOX") or "").strip()
-    if sandbox == "none":
+    options = {key: value for key, value in (sandbox or {}).items() if key != "provider"}
+    provider = str((sandbox or {}).get("provider") or "").strip()
+    if selects_remote_executor(provider):
+        try:
+            remote = remote_executor(provider, options, environ, timeout_s=timeout_s, owner_anchor=state_dir)
+            remote.preflight()
+        except SandboxUnavailableError as exc:
+            raise ValueError(f"sandbox.harness-agent.provider is {provider}, but {exc}") from exc
+        return AgentSettings(adapter, remote, timeout_s, binary)
+    if options:
+        raise ValueError(f"sandbox.harness-agent takes options only with a cloud provider, not {sorted(options)}")
+    if provider == "none":
         logger.warning(
-            "evolution.agent.sandbox is none: the agent runs with the Reef server's own privileges and full "
+            "sandbox.harness-agent.provider is none: the agent runs with the Reef server's own privileges and full "
             "network access, fed text from clients; use it only where you trust every client"
         )
         return AgentSettings(adapter, LocalExecutor(), timeout_s, binary)
-    if selects_remote_executor(sandbox):
-        try:
-            remote = remote_executor(sandbox, section, environ, timeout_s=timeout_s, owner_anchor=state_dir)
-            remote.preflight()
-        except SandboxUnavailableError as exc:
-            raise ValueError(f"evolution.agent.sandbox is {sandbox}, but {exc}") from exc
-        return AgentSettings(adapter, remote, timeout_s, binary)
-    local = host_sandbox()
-    if sandbox not in ("", local.kind):
-        choices = ", ".join(f"'{name}'" for name in (local.kind, *sorted(REMOTE_EXECUTORS), "none"))
-        raise ValueError(
-            f"evolution.agent.sandbox must be one of {choices} on this host, or 'package.module:ClassName'"
-        )
-    executor = local(network="isolated")
+    if provider not in ("", "host"):
+        choices = ", ".join(f"'{name}'" for name in ("host", "none", *sorted(REMOTE_EXECUTORS)))
+        raise ValueError(f"sandbox.harness-agent.provider must be one of {choices}, or 'package.module:ClassName'")
+    executor = host_sandbox()(network="isolated")
     try:
         executor.preflight()
     except SandboxUnavailableError as exc:
-        if sandbox:
-            raise ValueError(f"evolution.agent.sandbox is {sandbox}, but {exc}") from exc
+        if provider:
+            raise ValueError(f"sandbox.harness-agent.provider is host, but {exc}") from exc
         logger.warning(
-            "the agent is off: %s. Set evolution.agent.sandbox: none to run the agent without isolation", exc
+            "the agent is off: %s. Set sandbox.harness-agent.provider: none to run the agent without isolation", exc
         )
         return None
     return AgentSettings(adapter, executor, timeout_s, binary)
 
 
-__all__ = ["DEFAULT_ADAPTER", "AgentSettings", "agent_settings"]
+__all__ = ["AGENT_KEYS", "DEFAULT_ADAPTER", "AgentSettings", "agent_settings"]

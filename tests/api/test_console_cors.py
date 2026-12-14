@@ -6,11 +6,11 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from reef.api.assembly import server as assembly
-from reef.api.auth import create_authentication_middleware
-from reef.api.cors import configure_browser_access
 from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import build_default_dispatcher
+from reef.core.http.auth import create_authentication_middleware
+from reef.core.http.cors import configure_browser_access
+from reef.deploy.server import startup as assembly
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -156,13 +156,13 @@ def test_browser_access_is_disabled_by_default():
 )
 def test_config_rejects_non_origins(origins):
     with pytest.raises(ValueError):
-        service_config_from_mapping({"reef": {"recipe": "recipe", "console_origins": origins}})
+        service_config_from_mapping({"reef": {"console_origins": origins}})
 
 
 def test_config_defaults_and_explicit_origins():
-    assert service_config_from_mapping({"reef": {"recipe": "recipe"}}).console_origins == ()
+    assert service_config_from_mapping({"reef": {}}).console_origins == ()
     assert service_config_from_mapping(
-        {"reef": {"recipe": "recipe", "console_origins": [ORIGIN, "http://localhost:3000", ORIGIN]}}
+        {"reef": {"console_origins": [ORIGIN, "http://localhost:3000", ORIGIN]}}
     ).console_origins == (ORIGIN, "http://localhost:3000")
 
 
@@ -170,9 +170,7 @@ def test_serve_settings_enable_browser_access_on_real_scenario_routes(monkeypatc
     dispatcher = build_default_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination())
     dispatcher.get_or_create_scenario("existing-local")
     monkeypatch.setattr(assembly, "build_dispatcher", lambda *args, **kwargs: dispatcher)
-    settings = service_config_from_mapping(
-        {"reef": {"recipe": "recipe", "tokens": ["local-secret"], "console_origins": [ORIGIN]}}
-    )
+    settings = service_config_from_mapping({"reef": {"tokens": ["local-secret"], "console_origins": [ORIGIN]}})
 
     async def run():
         async with TestClient(TestServer(assembly.build_app(settings))) as client:

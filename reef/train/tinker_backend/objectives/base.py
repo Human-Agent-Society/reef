@@ -173,10 +173,6 @@ class TinkerAlgorithm(WeightAlgorithm, ABC):
         """
 
 
-#: The older name of ``TinkerAlgorithm``, for a recipe that still imports it.
-TinkerLoss = TinkerAlgorithm
-
-
 class TinkerCustomLoss(TinkerAlgorithm):
     """A loss family computed on the Reef host through ``forward_backward_custom``.
 

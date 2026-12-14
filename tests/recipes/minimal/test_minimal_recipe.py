@@ -1,4 +1,5 @@
-"""The minimal recipe: its example deployments load as ``reef serve`` loads them, and the runs that pass become a job.
+"""The minimal recipe: its example deployments load as ``reef serve`` loads them, their recipe files load as a scenario
+that mounts them loads them, and the runs that pass become a job.
 
 The tests need no GPU and no Tinker account. They also keep the code blocks of the guides identical to the files:
 "Use Reef" and "Write a recipe", which show the minimal recipe, and the three recipe examples.
@@ -10,6 +11,7 @@ import re
 from pathlib import Path
 
 import pytest
+from tests.support.config_helpers import offline_pipeline
 from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
 
 from recipes.minimal import MinimalRecipe, PassedRuns, RunReport
@@ -17,12 +19,12 @@ from reef.cli import main as cli_main
 from reef.core.job_data import TrajectorySample
 from reef.core.reports import ReportValidationError
 from reef.deploy import orchestrator
-from reef.testing import OfflinePipeline
-from reef.train.sample2job import DistillJobData
+from reef.train.jobs import DistillJobData
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLES = REPO_ROOT / "recipes" / "minimal" / "examples"
 EXAMPLE = EXAMPLES / "tinker" / "serve.yaml"
+MANUAL_RECIPE = EXAMPLES / "tinker" / "recipe-manual.yaml"
 SLIME_EXAMPLE = EXAMPLES / "slime" / "serve.yaml"
 CLIENT = EXAMPLES / "client.py"
 GUIDES = (
@@ -32,13 +34,19 @@ GUIDES = (
     REPO_ROOT / "docs" / "user-guide" / "evolve-your-harness.rst",
     REPO_ROOT / "docs" / "user-guide" / "evolve-your-harness-memory.rst",
 )
-# The deployment files whose lines the YAML blocks of the guides show.
+# The deployment and recipe files whose lines the YAML blocks of the guides show.
 DEPLOYMENT_FILES = (
     EXAMPLE,
+    EXAMPLES / "tinker" / "recipe.yaml",
+    MANUAL_RECIPE,
     SLIME_EXAMPLE,
+    EXAMPLES / "slime" / "recipe.yaml",
     REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart" / "serve.yaml",
-    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "gepa.yaml",
+    REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart" / "recipe.yaml",
+    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "serve.yaml",
+    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "recipe.yaml",
     REPO_ROOT / "recipes" / "reasoning_bank" / "examples" / "serve.yaml",
+    REPO_ROOT / "recipes" / "reasoning_bank" / "examples" / "recipe.yaml",
 )
 ENVIRONMENT = {"REEF_TOKEN": "test-token", "TINKER_API_KEY": "test-key", "REEF_MINIMAL_STATE_DIR": "/tmp/reef-minimal"}
 
@@ -51,10 +59,10 @@ def environment(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.unit
 def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
-    """A Python block is a run of lines of a module, and a YAML block a run of lines of a deployment file."""
+    """A Python block is a run of lines of a module, and a YAML block a run of lines of a deployment or recipe file."""
     modules = [
         path
-        for directory in ("recipes", "tests/recipes", "tests/recipe", "reef")
+        for directory in ("recipes", "tests/recipes", "tests/control/recipe", "reef")
         for path in (REPO_ROOT / directory).rglob("*.py")
     ]
     sources = {
@@ -93,24 +101,39 @@ def test_reef_serve_print_config_reads_the_example(monkeypatch, tmp_path, capsys
         cli_main(["serve", "-c", str(EXAMPLE), "--print-config"])
     assert result.value.code == 0
     lines = capsys.readouterr().out.splitlines()
-    assert "  recipe.implementation = recipes.minimal.recipe:MinimalRecipe  (file)" in lines
+    # The deployment file holds no recipe: the scenario of the client mounts the recipe file.
+    assert not any(line.startswith("  recipe.") for line in lines)
+    assert "  training.backend = tinker  (file)" in lines
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("example", [EXAMPLE, SLIME_EXAMPLE], ids=["tinker", "slime"])
 def test_the_example_loads_the_recipe_s_stages_and_the_sft_objective(environment, example) -> None:
-    pipeline = OfflinePipeline.from_deployment(example)
+    pipeline = offline_pipeline(example)
     assert isinstance(pipeline.recipe, MinimalRecipe)
     assert pipeline.recipe.report_type is RunReport
     assert isinstance(pipeline.pipeline.samples, PassedRuns)
     assert pipeline.pipeline.samples.settings.min_score == 1.0
-    assert isinstance(pipeline.pipeline.sample2job, DistillJobData)
-    assert pipeline.pipeline.sample2job.job_samples == 4
+    assert isinstance(pipeline.pipeline.jobs, DistillJobData)
+    assert pipeline.pipeline.jobs.job_samples == 4
+
+
+@pytest.mark.unit
+def test_the_manual_example_mounts_fit_for_isolated_training(environment) -> None:
+    pipeline = offline_pipeline(EXAMPLE, MANUAL_RECIPE)
+    assert isinstance(pipeline.recipe, MinimalRecipe)
+    assert pipeline.recipe.training_mode == "manual"
+    assert pipeline.recipe.stages().runs == {
+        "recipes": {"fit": {"implementation": "recipes.minimal.recipe:MinimalRecipe"}},
+        "entrypoints": ["fit"],
+        "kinds": ["train"],
+        "isolated_training": True,
+    }
 
 
 @pytest.mark.unit
 def test_a_run_trains_only_when_its_check_passes(environment) -> None:
-    pipeline = OfflinePipeline.from_deployment(EXAMPLE)
+    pipeline = offline_pipeline(EXAMPLE)
     for run in range(5):
         question = {"role": "user", "content": f"What is {run} + 2?"}
         first = pipeline.call([question], "Let me add them.")
@@ -134,7 +157,7 @@ def test_a_run_trains_only_when_its_check_passes(environment) -> None:
     job = pipeline.next_job()
     assert job is not None and len(job.data.samples) == 4
     assert job.parameters == {"objective": "sft"}
-    assert pipeline.prepare(job, "tinker").action == "train"
+    assert pipeline.prepare(job).action == "train"
 
     # Control refuses a report without a score, as RunReport requires one.
     with pytest.raises(ReportValidationError, match="score is required"):

@@ -24,9 +24,10 @@ from reef.artifact import (
     InMemoryRepositoryBackend,
     RepositoryBackendFactory,
 )
-from reef.artifact.components import ComponentChecks
+from reef.artifact.components import ComponentChecks, ScenarioComponents
 from reef.artifact.repository import StoredFiles
-from reef.control.scenario.live_objects import RecipeChecks
+from reef.control.scenario.live_objects import DeploymentChecks
+from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError
@@ -40,7 +41,6 @@ from reef.observability.base import (
     TrainingExperimentContext,
     TrainingExperimentEvent,
 )
-from reef.recipe import Recipe
 from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
 from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
@@ -53,7 +53,6 @@ from reef.train.component import (
     SnapshotStart,
     TrainingJob,
 )
-from reef.train.jobs import JobLoop, JobLoopState, RunningJob
 from reef.train.local_jobs import LocalJobComponent
 from reef.train.service.messages import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
 from reef.train.service.worker import (
@@ -81,7 +80,7 @@ from reef.train.training_requests import REQUEST_CANCELLED_ERROR, ScenarioTraini
 
 WAIT_SECONDS = 10.0
 #: The checks of a recipe that declares no component: they admit every checkpoint.
-ACCEPT_ALL = RecipeChecks(Recipe())
+ACCEPT_ALL = DeploymentChecks(ScenarioComponents())
 
 
 class StepComponent(LocalJobComponent):

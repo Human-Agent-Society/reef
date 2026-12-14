@@ -26,9 +26,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from reef.artifact.artifact import Artifact
+from reef.artifact.artifact import Artifact, ArtifactSourceError
 from reef.artifact.base_root import read_base_root
-from reef.artifact.sources import HuggingFaceSource, download_huggingface_snapshot, read_reference
+from reef.artifact.sources import HuggingFaceSource, download_huggingface_snapshot, model_directory, read_reference
 from reef.core.errors import ReefError
 from reef.core.evaluation import ArtifactKind
 from reef.core.served_models import ServedArtifact
@@ -684,18 +684,20 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
             return version
 
     def base_weight_files(self) -> WeightFiles:
-        """The base model's files, which a base root loads: the directory ``model_path``.
+        """The base model's files, which a base root loads: the directory of ``model_path`` on this host, or the
+        snapshot of the Hugging Face repository that it names (``model_directory``).
 
-        Raise ``ReefError`` when ``model_path`` is no directory on this host. The engines then cannot load the
-        base model again after another artifact, since a load sends them a directory of this host.
+        Raise ``ReefError`` when ``model_path`` is neither. The engines then cannot load the base model again after
+        another artifact, since a load sends them a directory of this host.
         """
-        directory = Path(self.model_path).expanduser()
-        if not self.model_path or not directory.is_dir():
+        if not self.model_path:
+            raise ReefError("a base root serves the base model, but the runtime names no model path")
+        try:
+            return WeightFiles(model_directory(self.model_path), "full")
+        except ArtifactSourceError as exc:
             raise ReefError(
-                f"a base root serves the base model, but the model path {self.model_path!r} is no directory on "
-                "this host, so the engines cannot load it"
-            )
-        return WeightFiles(directory, "full")
+                f"a base root serves the base model, but the engines cannot load {self.model_path!r}: {exc}"
+            ) from exc
 
     def release_checkpoint(self) -> None:
         """Stop serving the bound checkpoint and bind none, as before the first verified activation.

@@ -13,7 +13,6 @@ from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.distill import DistillAlgorithm
 from reef.train.slime_backend.objectives.loss_families import (
     UnknownLossFamilyError,
-    reset_objective_paths,
     resolve_args_loss_family,
     resolve_objective_paths,
 )
@@ -152,7 +151,7 @@ def _install_external_batch_keys(args) -> None:
         return
 
     def get_batch(data_iterator, keys, *call_args, **kwargs):
-        # Read per call: a job may switch the worker's loss family.
+        # Read per call: the hook reads the loss family that ``args`` names.
         spec = _loss_family_spec(args)
         declared = spec.external_batch_keys if spec is not None else ()
         external_keys = dict.fromkeys((*declared, *getattr(args, "reef_external_batch_keys", ())))
@@ -361,7 +360,7 @@ def _install_pg_primitive(args) -> None:
     def compute_cispo_loss(ppo_kl, log_probs, advantages, eps_clip, eps_clip_high):
         # ``advantage_estimator`` was already routed to "cispo" driver-side
         # (``configure_reef_loss_args``) for a family that registers a
-        # primitive; a job may switch to a family that does not.
+        # primitive; Slime's own CISPO runs for a family that does not.
         path = args.custom_pg_loss_function_path
         if not path:
             return current(ppo_kl, log_probs, advantages, eps_clip, eps_clip_high)
@@ -382,8 +381,8 @@ def _install_score_centering(args) -> None:
 
     from reef.train.slime_backend.objectives.score_centering.term import add_score_centering
 
-    # Installed whatever the startup family's loss type: a job may switch to a
-    # policy-loss family, and the wrapper only runs for Slime's policy loss.
+    # Installed whatever the family's loss type: the wrapper only runs for
+    # Slime's policy loss.
     current = loss.policy_loss_function
     if not getattr(current, "_reef_score_centering", False):
 
@@ -410,21 +409,6 @@ def route_score_centered_loss(args) -> None:
         return
     if args.loss_type != "policy_loss":
         raise RuntimeError(f"score centering adds to a policy-gradient loss, not --loss-type {args.loss_type}")
-
-
-def switch_loss_family(args) -> None:
-    """Re-point an actor worker's family hooks after a job switched ``args.loss_family``.
-
-    The family's job arguments are already on ``args``; this clears the
-    previous family's objective hooks, resolves the new family's, and routes
-    score centering onto its loss. Hooks installed at init read ``args`` per
-    call and follow.
-    """
-    reset_objective_paths(args)
-    args.reef_score_centering_base_loss_path = None
-    resolve_objective_paths(args)
-    if args.score_centering:
-        route_score_centered_loss(args)
 
 
 def apply_learning_rate_schedule(args, rollout_id, step_id, model, optimizer, opt_param_scheduler) -> None:

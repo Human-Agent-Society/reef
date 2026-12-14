@@ -10,13 +10,15 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
-from reef.api.app import create_app
-from reef.api.inference.service import build_inference_app
 from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.workers.serving import ServingWorker
 from reef.core.values import JsonValue
-from reef.inference.interfaces import FixedEngineClients, InferenceHandler
+from reef.inference.api.service import build_inference_app
+from reef.inference.interfaces import FixedEngineClients, InferenceArtifact, InferenceHandler
 from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, ServeArtifactRequest
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -77,17 +79,17 @@ def serving(tmp_path):
 
     def control(coordination=coordination, storage=storage) -> Dispatcher:
         return Dispatcher(
-            recipe,
             backends,
             live=live,
             scenario_storage=storage,
             coordination=coordination,
             components=frozenset({"control"}),
             local_artifact_dir=tmp_path / "control",
+            recipes=FixedRecipe(recipe),
         )
 
     worker = ServingWorker(
-        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
     inference = build_inference_app(coordination.served_models, storage, FixedEngineClients(handler), tokens=None)
     # Each test stops the worker before it closes control, which closes the coordination store.
@@ -202,22 +204,6 @@ def test_another_service_reads_the_stored_serving_config_that_control_changed(se
 
 
 @pytest.mark.unit
-def test_another_service_reads_the_training_mode_that_control_changed(serving, tmp_path):
-    control_of, worker = serving[0], serving[1]
-    control = control_of()
-    data = control_of(memory_coordination(), SQLiteScenarioStorage(tmp_path / "records"))
-    try:
-        control.create_scenario("math")
-        assert data.scenario_settings("math")["training_mode"] == "auto"
-        control.set_training_mode("math", "manual")
-        assert data.scenario_settings("math")["training_mode"] == "manual"
-    finally:
-        worker.stop()
-        data.close()
-        control.close()
-
-
-@pytest.mark.unit
 def test_an_evaluation_serves_an_artifact_with_the_config_of_the_newest_request_before_it_publishes(
     serving, monkeypatch
 ):
@@ -246,3 +232,14 @@ def test_an_evaluation_serves_an_artifact_with_the_config_of_the_newest_request_
     finally:
         worker.stop()
         control.close()
+
+
+@pytest.mark.unit
+def test_an_inference_artifact_carries_a_serving_config_that_is_empty_unless_a_call_names_one(tmp_path) -> None:
+    """A call without a scenario override, such as one of ``ArtifactEndpoint``, gives its handler an empty mapping."""
+    assert InferenceArtifact("artifact-1").serving_config == {}
+    assert InferenceArtifact.from_artifact(Artifact.local(tmp_path)).serving_config == {}
+    assert InferenceArtifact("artifact-1", serving_config={"temperature": 0.6}).serving_config == {"temperature": 0.6}
+    for value in (None, ["temperature"], {1: 0.6}):
+        with pytest.raises(TypeError, match="serving_config"):
+            InferenceArtifact("artifact-1", serving_config=value)

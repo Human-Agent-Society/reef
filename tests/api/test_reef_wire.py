@@ -2,15 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from reef.api.wire import (
-    HeaderError,
-    ReportPayload,
-    RequestHeaders,
-    contract_with_older_keys,
-    parse_request_headers,
-    status_with_older_keys,
-)
 from reef.core import AgentRecord, RequestType
+from reef.core.http.wire import HeaderError, ReportPayload, RequestHeaders, parse_request_headers, with_request_tags
 
 
 @pytest.mark.unit
@@ -106,34 +99,16 @@ def test_report_feedback_rejects_invalid_types() -> None:
         ReportPayload.from_dict({"feedback": 42})
 
 
-@pytest.mark.unit
-def test_the_status_answer_also_holds_each_pipeline_object_under_its_older_key() -> None:
-    status = {
-        "error": None,
-        "scenarios": {
-            "one": {"pipeline": {"ready_samples": 2}, "components": {"weights": {"pipeline": {"ready_samples": 1}}}},
-            "none": {"job_data_ready": False},
-        },
-    }
-    answer = status_with_older_keys(status)
-    block = answer["scenarios"]["one"]
-    assert block["pipeline"] == block["processor"] == {"ready_samples": 2}
-    component = block["components"]["weights"]
-    assert component["pipeline"] == component["processor"] == {"ready_samples": 1}
-    assert answer["scenarios"]["none"] == {"job_data_ready": False}
-    assert answer["error"] is None
-    # The value that control built holds the one key only.
-    assert "processor" not in status["scenarios"]["one"]
-    assert "processor" not in status["scenarios"]["one"]["components"]["weights"]
-
-
-@pytest.mark.unit
-def test_the_contract_answer_also_holds_the_jobs_class_under_its_older_keys() -> None:
-    contract = {"scenario": "one", "jobs": "NoJobData"}
-    assert contract_with_older_keys(contract) == {
-        "scenario": "one",
-        "jobs": "NoJobData",
-        "sample2job": "NoJobData",
-        "processor": "NoJobData",
-    }
-    assert "processor" not in contract and "sample2job" not in contract
+def test_x_reef_parent_names_the_call_that_an_inference_follows() -> None:
+    headers = {"x-reef-scenario": "math", "X-Reef-Parent": " call-1 ", "x-reef-tag-trial": "t"}
+    parsed = parse_request_headers(headers, RequestType.INFERENCE)
+    assert parsed.parent == "call-1"
+    recorded = with_request_tags({"messages": [], "metadata": {"user": "u"}}, parsed)
+    assert recorded["metadata"] == {"user": "u", "tags": {"trial": "t"}, "parent": "call-1"}
+    # A report keeps neither: both are context about a served call.
+    report = parse_request_headers(headers, RequestType.REPORT)
+    assert with_request_tags({"score": 1.0}, report) == {"score": 1.0}
+    # An empty header names nothing.
+    assert (
+        parse_request_headers({"x-reef-scenario": "math", "x-reef-parent": " "}, RequestType.INFERENCE).parent is None
+    )

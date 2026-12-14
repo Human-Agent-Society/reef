@@ -2,82 +2,73 @@ Evolve a model: the SDFT example
 ================================
 
 `SDFT <https://arxiv.org/abs/2601.19897>`__, Self-Distillation Fine-Tuning, teaches a model from demonstrations
-without training on the demonstrations themselves. The model answers a request on its own. The same model then
-reads the request with a demonstration added, and the model's own answer is trained toward what it would say with
-the demonstration in view.
+without training on the demonstrations themselves. The model first answers a request on its own: this is the
+student. The same model then reads the request with a demonstration added: this is the teacher. The loss moves the
+student's answer toward the teacher's distribution.
 
-This page shows the four classes of the SDFT recipe (`recipes/sdft/ <../../recipes/sdft/recipe.py>`__).
-`Write a recipe <../developer-guide/write-a-recipe.rst>`__ defines each class: its base class, what it implements,
-and when Reef calls it.
+This page walks through the SDFT example's recipe file
+(`recipe.yaml <../../recipes/sdft/examples/quickstart/recipe.yaml>`__), one class at a time, in the order of the loop.
+It assumes `Write a recipe <../developer-guide/write-a-recipe.rst>`__, and explains only what SDFT does differently
+from ``minimal``. Each section answers the same questions in the same order: when Reef
+calls the class, what it gets, what it returns, and the code.
 
 .. figure:: ../assets/example-sdft-light.svg
-   :alt: The ideas of SDFT at the steps of the loop. Inference: the student answers the call without the demonstration. Control: the report holds the demonstration as its teacher_context. Samples: samples.py makes the teacher's request, the student's request with the demonstration block. Control: a job holds the samples as they come. Training: slime/worker.py runs the self-teacher's pass and the KL loss. Control commits a version, and inference serves it.
+   :alt: The ideas of SDFT at the steps of the loop. Inference: the student answers the call without the demonstration. Control: the report holds the demonstration as its teacher_context. Samples: DemonstrationSamples in distill.py makes the teacher's request, the student's request with the demonstration. Control: a job holds the samples as they come. Training: the sdft algorithm's worker.py runs the self-teacher's pass and the KL loss. Control commits a version, and inference serves it.
 
-The four classes of SDFT
-------------------------
+The recipe file
+---------------
 
-SDFT writes two of the four classes itself: the samples class and the algorithm. It takes the other two from
-Reef.
+SDFT has no recipe class of its own. Its classes ship with Reef, and the recipe file names them
+(`recipe.yaml <../../recipes/sdft/examples/quickstart/recipe.yaml>`__). The ``recipe`` section names Reef's generic
+weight recipe, the report type, and the algorithm that trains each job:
 
-.. list-table::
-   :header-rows: 1
+.. code:: yaml
 
-   * - Attribute
-     - SDFT's class
-     - Written by
-     - What it does in SDFT
-   * - ``report``
-     - ``TeacherContextReport``
-     - Reef
-     - A report holds the demonstration of a good answer
-   * - ``samples``
-     - ``SDFTSamples``
-     - SDFT
-     - A report becomes the student's call and the teacher's request: the same request with the demonstration
-   * - ``algorithm``
-     - ``SdftAlgorithm``
-     - SDFT
-     - Every job trains. The loss moves the student's distribution toward the teacher's, at each token of the
-       student's answer
-   * - ``evaluation``
-     - ``AlwaysActivate``
-     - Reef
-     - Every new version serves at once
+   recipe:
+     implementation: reef.control.recipe:WeightTrainingRecipe
+     # A report holds one model call and its demonstration, as metadata.teacher_context.
+     report: reef.core.reports:TeacherContextReport
+     config:
+       job-parameters:
+         # Slime's built-in sdft algorithm trains each job.
+         objective: sdft
 
-The recipe class names them (`recipe.py <../../recipes/sdft/recipe.py>`__):
+The ``pipeline`` section names the samples class, which makes the sample of each report:
 
-.. code:: python
+.. code:: yaml
 
-   # control: what a report holds. The demonstration is the report's teacher_context; its references name the
-   # one model call that the demonstration answers.
-   report = TeacherContextReport
-   # samples: what a report becomes. SDFTSamples.make_sample keeps the student's call as the sample and adds the
-   # teacher's request: the student's request with the demonstration block.
-   samples = SDFTSamples
-   # training: SdftAlgorithm trains every job. At each optimizer step it sends each sample's teacher sequence to
-   # the GPU workers. It names their two functions: the self-teacher's pass before the step, and the KL loss.
-   algorithm = SdftAlgorithm
-   # evaluation: every new version serves at once. The deployment's activation section can name another rule.
-   evaluation = AlwaysActivate
+   pipeline:
+     # Each report becomes one sample; the teacher reads the request with the demonstration added.
+     samples:
+       module: reef.samples.distill:DemonstrationSamples
 
-1. The report (control): the demonstration
-------------------------------------------
+- control: the report holds the demonstration as its ``teacher_context``; its references name the one model call
+  that the demonstration answers.
+- samples: ``DemonstrationSamples`` keeps the student's call as the sample and adds the teacher's request: the
+  student's request with the demonstration block.
+- jobs: the recipe file names no jobs class, so a job holds the samples as they come (``DistillJobData``).
+- training: Slime's built-in ``sdft`` algorithm trains every job. At each optimizer step it sends each sample's
+  teacher sequence to the GPU workers: the self-teacher's pass before the step, and the KL loss.
+- evaluation: the recipe file names no ``activation`` section, so every new version serves at once
+  (``AlwaysActivate``).
 
-**Class:** ``TeacherContextReport``
-(`teacher_context.py <../../reef/core/reports/teacher_context.py>`__), a class that Reef has.
+The report: the demonstration
+-----------------------------
 
-**Implements:** the fields of a report
-(`definition <../developer-guide/write-a-recipe.rst#the-report-control>`__).
-
-SDFT needs one thing from the client for each answer: a demonstration of a good answer. The report type has a
-field for it, ``teacher_context``:
+In ``minimal``, a report carries a score. In SDFT, it carries a demonstration of a good answer instead. Control
+parses each report with ``TeacherContextReport``, a class that Reef has
+(`teacher_context.py <../../reef/core/reports/teacher_context.py>`__):
 
 .. code:: python
 
    teacher_context: str = ""
    score: float | None = None
 
-The client calls the model through Reef, gets the call's receipt, and reports the receipt with the demonstration
+``teacher_context`` comes from the body key ``metadata.teacher_context``. It is plain text, and the samples class
+puts it into the teacher's request. ``score`` is optional, and SDFT does not train on it. The report names exactly one
+model call in ``references``: the call that the demonstration answers.
+
+So the client calls the model through Reef, keeps the call's receipt, and reports the receipt with the demonstration
 (`client.py <../../recipes/sdft/examples/quickstart/client.py>`__):
 
 .. code:: python
@@ -86,104 +77,89 @@ The client calls the model through Reef, gets the call's receipt, and reports th
        """Report on the call ``receipt``: a demonstration of the answer, as the report's ``teacher_context``."""
        client.report(SCENARIO, {"metadata": {"teacher_context": demonstration}}, references=[receipt])
 
-2. The samples (control): the teacher's request
------------------------------------------------
+How control parses a report is in `Write a recipe <../developer-guide/write-a-recipe.rst#the-report>`__.
 
-**Class:** ``SDFTSamples`` (`samples.py <../../recipes/sdft/samples.py>`__), written by SDFT.
+The samples: the teacher's request
+----------------------------------
 
-**Implements:** ``make_sample(context)``
-(`definition <../developer-guide/write-a-recipe.rst#the-samples-control>`__).
+The samples service calls ``make_sample(context)`` of ``DemonstrationSamples`` once for each report
+(`distill.py <../../reef/samples/distill.py>`__). ``context.parsed_report`` is the ``TeacherContextReport``, and
+``context.inferences`` holds the one call that it names. ``make_sample`` returns a ``TrajectorySample`` with two
+parts:
 
-The sample of a report is the student's call, with the teacher's request beside it. ``make_sample`` does three
-things:
+- the trajectory is the student's call: the request that the served model read, and its own reply;
+- ``extra.reef.teacher`` holds the teacher's request: the same request with the demonstration block added, the
+  call's tools, and ``max_tokens``, the longest teacher sequence that trains (``TeacherRequest``,
+  `rendering.py <../../reef/core/trajectory/rendering.py>`__).
 
 .. code:: python
 
-   # 1. The student's call is the sample: the request that the served model read, and its own reply.
-   #    The teacher's distribution is the training signal, so a reported score is metadata only.
-   sample = student_sample(self.assembly, context, 0.0 if context.score is None else context.score)
-   call = student_call(sample)
+   def make_sample(self, context: ReportContext) -> TrajectorySample:
+       report = context.parsed_report
+       if not isinstance(report, TeacherContextReport):
+           raise ValueError(f"{type(self).__name__} requires the TeacherContextReport schema")
 
-   # 2. The teacher's request is the student's request with the demonstration block added. The block goes
-   #    to the end of the final user message, as the reference rewrites the question. A request that ends
-   #    with a tool result gets the block as a new user message, so the demonstration still comes right
-   #    before the reply.
-   demonstration = self.settings.context_template.replace(CONTEXT_PLACEHOLDER, report.teacher_context)
-   messages = normalize_messages_for_template(call.messages)
-   if messages and messages[-1].get("role") == "user":
-       question = str(messages[-1].get("content") or "")
-       content = f"{question}\n\n{demonstration}" if question else demonstration
-       messages[-1] = {**messages[-1], "content": content}
-   else:
-       messages.append({"role": "user", "content": demonstration})
+       # 1. The student's call is the sample: the request that the served model read, and its own reply.
+       #    The teacher's distribution is the training signal, so a reported score is metadata only.
+       sample = student_sample(self.assembly, context, 0.0 if context.score is None else context.score)
+       call = student_call(sample)
 
-   # 3. The sample holds the teacher's request in its metadata. The training service renders it and puts the
-   #    student's reply tokens after it: the teacher scores the student's own tokens. A teacher sequence
-   #    longer than ``max_teacher_tokens`` does not train.
-   teacher = TeacherRequest(messages, call.tools, max_tokens=self.settings.max_teacher_tokens)
-   return sample.with_metadata(teacher=teacher.as_json())
+       # 2. The teacher's request is the student's request with the demonstration block added. The block goes
+       #    to the end of the final user message, as the reference rewrites the question. A request that ends
+       #    with a tool result gets the block as a new user message, so the demonstration still comes right
+       #    before the reply.
+       demonstration = self.settings.context_template.replace(CONTEXT_PLACEHOLDER, report.teacher_context)
+       messages = normalize_messages_for_template(call.messages)
+       if messages and messages[-1].get("role") == "user":
+           question = str(messages[-1].get("content") or "")
+           content = f"{question}\n\n{demonstration}" if question else demonstration
+           messages[-1] = {**messages[-1], "content": content}
+       else:
+           messages.append({"role": "user", "content": demonstration})
 
-The training service later renders both requests with the model's chat template. The student's sequence is the
-request and then the reply. The teacher's sequence is the teacher's request and then the same reply tokens.
+       # 3. The sample holds the teacher's request in its metadata. The training service renders it and puts the
+       #    student's reply tokens after it: the teacher scores the student's own tokens. A teacher sequence
+       #    longer than ``max_teacher_tokens`` does not train.
+       teacher = TeacherRequest(messages, call.tools, max_tokens=self.settings.max_teacher_tokens)
 
-**The data of a job.** SDFT keeps the default
-(`definition <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__): a job holds its samples as they come.
-The deployment sets the size of a job to the batch of one optimizer step, so each job is one step
-(`serve.yaml <../../recipes/sdft/examples/quickstart/serve.yaml>`__):
+Unlike ``minimal``, SDFT skips no report: every report trains by itself. A report that is not a
+``TeacherContextReport``, that names more than one call, or whose call has no reply raises ``ValueError``. The
+training backend later renders both sequences with the model's chat template: the student's request then the
+reply, and the teacher's request then the same reply tokens. So the teacher scores the student's own tokens.
 
-.. code:: yaml
+``recipe.samples`` of the recipe file sets two settings. ``max-teacher-tokens`` is the longest teacher sequence that
+trains. ``context-template`` is the demonstration block; it must contain ``{context}``, and its default asks for "a
+response of your own, including the thinking process". The full contract of a samples class is in
+`Recipe classes <recipes/recipe-classes.rst#samples>`__.
 
-   jobs:
-     # A job starts when four reports wait: one optimizer step.
-     job-samples: ${training.config.global_batch_size}
+The job
+-------
 
-3. The algorithm (training): the self-teacher and the KL loss
--------------------------------------------------------------
+SDFT keeps the default job: control takes the samples as they come. The example sets ``recipe.jobs.job-samples`` to
+the batch of one optimizer step, so each job is one step (`Write a recipe
+<../developer-guide/write-a-recipe.rst#the-job>`__).
 
-**Class:** ``SdftAlgorithm`` (`slime/algorithm.py <../../recipes/sdft/slime/algorithm.py>`__), written by SDFT. Its
-loss is in `slime/worker.py <../../recipes/sdft/slime/worker.py>`__.
+The algorithm: the self-teacher and the KL loss
+-----------------------------------------------
 
-**Implements:** ``name`` and the loss. It keeps the default ``prepare_job``
-(`definition <../developer-guide/write-a-recipe.rst#the-algorithm-training>`__).
-
-SDFT trains on Slime, so the class is a ``SlimeAlgorithm``. It has two parts.
-
-**The class** gives the name of the algorithm and names the two functions of the loss:
+The training service trains each job with ``SdftAlgorithm``, the ``SlimeAlgorithm`` that the built-in name ``sdft``
+selects (`sdft/algorithm.py <../../reef/train/slime_backend/objectives/sdft/algorithm.py>`__). Like ``sft`` in
+``minimal``, it keeps the default
+``prepare_job``, so every job trains without advantages. Unlike ``sft``, it brings its own loss. It names two
+functions that run on the GPU workers:
 
 .. code:: python
 
    name = "sdft"
    settings_type = SdftSettings
    # GPU workers, before they train the job's samples: the self-teacher scores the student's reply of each sample.
-   before_train = "recipes.sdft.slime.worker:sdft_actor_pre_train"
+   before_train = "reef.train.slime_backend.objectives.sdft.worker:sdft_actor_pre_train"
    # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
-   loss = "recipes.sdft.slime.worker:sdft_loss"
+   loss = "reef.train.slime_backend.objectives.sdft.worker:sdft_loss"
 
-The class writes no ``prepare_job``. The default trains every job without advantages: the signal of a sample is
-its teacher's distribution, which the loss computes. ``settings_type`` holds the options of the loss, such as
-``divergence``, which a deployment sets under ``recipe.algorithm``.
-
-``before_train`` and ``loss`` each name a function as ``package.module:function``. The training service never
-imports the module, which imports torch: it reads the module's source file and checks that it defines both
-functions, so a misspelt name fails when Reef starts. Each GPU worker imports the two functions when it starts.
-
-**The loss** is those two functions in ``slime/worker.py``, which run on the GPU workers. ``before_train`` names
-``sdft_actor_pre_train``. Before a worker trains the samples of a job, the self-teacher scores the student's reply
-of each sample:
-
-.. code:: python
-
-   # 1. The self-teacher is a copy of the model's weights. Before each pass it moves toward the trained weights
-   #    by ``teacher_update_rate``: 0 keeps the weights of the start, and 1 is the trained model itself.
-   self_teacher = process_teacher_weights(settings)
-
-   # 2. One forward pass on the teacher's weights over each teacher sequence keeps the teacher's distribution
-   #    at each token of the student's reply. After the pass the model holds the trained weights again.
-   with timer("distill_teacher"):
-       compute_teacher_rows(actor, rollout_data, self_teacher, settings)
-
-``loss`` names ``sdft_loss``. At each optimizer step, the loss is the divergence between the two distributions at
-each token of the reply:
+Before the workers train a job, ``sdft_actor_pre_train`` runs one forward pass with the self-teacher's weights over
+each teacher sequence, and keeps the teacher's distribution at each token of the reply. Then ``sdft_loss`` runs at
+each optimizer step (`sdft/worker.py <../../reef/train/slime_backend/objectives/sdft/worker.py>`__):
 
 .. code:: python
 
@@ -222,47 +198,101 @@ each token of the reply:
    metrics.update(loss_metrics(loss, divergences, sample_weights, sum_of_sample_mean))
    return loss, metrics
 
-Each numbered step is a function of the distillation library that SDFT shares with the other distillation recipes
-(`reef/train/slime_backend/objectives/distill/ <../../reef/train/slime_backend/objectives/distill/objective.py>`__).
+The loss is, for each sample, the mean divergence over its reply tokens, weighted by a capped importance weight, and
+then summed over the samples. ``algorithm_options`` under ``recipe.config.job-parameters`` of the recipe file sets the
+settings that it reads:
 
-4. The evaluation (evaluation): every version serves
-----------------------------------------------------
+.. list-table::
+   :header-rows: 1
 
-**Class:** ``AlwaysActivate`` (`activation.py <../../reef/evaluation/activation.py>`__), a class that Reef has.
+   * - Setting
+     - Default
+     - Meaning
+   * - ``divergence``
+     - ``forward``
+     - The divergence at each token. ``forward`` is KL(teacher ‖ student)
+   * - ``teacher-update-rate``
+     - ``0.01``
+     - How far the self-teacher moves toward the trained weights before each pass. 0 keeps the start weights
+   * - ``importance-sampling-cap``
+     - ``2.0``
+     - The cap of the truncated importance weight of each sample. 0 gives no weights
+   * - ``skip-response-tokens``
+     - ``0``
+     - The first tokens of each reply that the loss leaves out
 
-**Implements:** ``accepts(scores)``, with no sides
-(`definition <../developer-guide/write-a-recipe.rst#the-evaluation-evaluation>`__).
+A few constraints follow from this design. A job trains its data once: the teacher is the model as the job starts, so
+a second pass would distil a teacher that the first pass already moved away from. The training service does not import
+``worker.py``, which imports torch; it reads the file and checks that both functions exist, so a misspelt name
+fails when Reef starts. SDFT runs on Slime only, because the loss reads the teacher's whole distribution at each token,
+which Tinker's losses do not take. Each function in the loss comes from the distillation library that SDFT shares
+with the other distillation algorithms
+(`objectives/distill/ <../../reef/train/slime_backend/objectives/distill/objective.py>`__). How a Slime algorithm
+names its functions is in `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__.
 
-The class accepts every version without scores. So every version that a job trains serves at once, and no
-evaluation task runs. To serve a version only after it passes tasks, name the rule ``evaluated`` in the
-deployment's ``activation`` section, or write an ``Evaluation`` that reads the scores of the new version.
+The evaluation: every version serves
+------------------------------------
+
+SDFT's recipe file names no rule, so it uses ``AlwaysActivate``, as ``minimal`` does: control accepts every new version, no evaluation task runs, and
+each version serves at once. SDFT trains on Slime, whose engines answer only from the versions that they serve, so
+Reef cannot evaluate a new version before it serves
+(`Serve only evaluated versions <operate.rst#serve-only-evaluated-versions>`__). To hold new versions back, name the
+rule ``never`` in the ``activation`` section of the recipe file, and choose what serves yourself.
 
 Run it
 ------
 
-The example runs five steps of SDFT on sums, with ``Answer: <number>`` as the demonstration. It needs two GPUs,
-one to serve the model and one to train it, inside the
+The example runs five steps of SDFT on sums, with ``Answer: <number>`` as the demonstration. It needs two GPUs, one to
+serve the model and one to train it, inside the
 `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__, with
 ``Qwen/Qwen2.5-1.5B-Instruct`` in ``~/models/``.
 
-The deployment file selects the recipe and sets the settings of its classes:
+The deployment file, `serve.yaml <../../recipes/sdft/examples/quickstart/serve.yaml>`__, trains with Slime and sets
+the architecture flags of the model. The recipe file,
+`recipe.yaml <../../recipes/sdft/examples/quickstart/recipe.yaml>`__, names the model and the classes, and sets their
+settings:
 
 .. code:: yaml
 
    recipe:
-     implementation: recipes.sdft.recipe:SDFTRecipe
+     implementation: reef.control.recipe:WeightTrainingRecipe
+     # A report holds one model call and its demonstration, as metadata.teacher_context.
+     report: reef.core.reports:TeacherContextReport
+     config:
+       job-parameters:
+         # Slime's built-in sdft algorithm trains each job.
+         objective: sdft
+         # Slime's training hyperparameters of each job; the deployment file sets the rest of Slime's flags.
+         options:
+           num-rollout: 100000000
+           rollout-batch-size: 4
+           global-batch-size: 4
+           n-samples-per-prompt: 1
+           rollout-max-response-len: 256
+           optimizer: adam
+           lr: 1e-5
+           lr-decay-style: constant
+           weight-decay: 0.0
+           clip-grad: 1.0
+           # The sdft loss computes its own signal: Slime's advantage pass stays off.
+           disable-compute-advantages-and-returns: true
+         # The sdft algorithm's options, the --sdft-* flags. SDFT's own loss: KL(teacher || student) over the whole
+         # vocabulary.
+         algorithm_options:
+           divergence: forward
      samples:
        # A teacher sequence (the request, the demonstration and the response) longer than the trainer's window
        # does not train.
        max-teacher-tokens: 2048
      jobs:
-       # A job starts when four reports wait: one optimizer step.
-       job-samples: ${training.config.global_batch_size}
-     algorithm:
-       # SDFT's own loss: KL(teacher || student) over the whole vocabulary.
-       divergence: forward
+       # A job starts when four reports wait: one optimizer step of global-batch-size above.
+       job-samples: 4
+   pipeline:
+     # Each report becomes one sample; the teacher reads the request with the demonstration added.
+     samples:
+       module: reef.samples.distill:DemonstrationSamples
 
-Start Reef, and run the client in a second terminal:
+Start Reef. In a second terminal, mount the recipe file on the client's scenario and run the client:
 
 .. code:: bash
 
@@ -272,6 +302,7 @@ Start Reef, and run the client in a second terminal:
 .. code:: bash
 
    export REEF_TOKEN=reef-local
+   reef scenario mount sdft-quickstart recipes/sdft/examples/quickstart/recipe.yaml
    python recipes/sdft/examples/quickstart/client.py
 
 For each step, the client asks four questions, reports each answer with its demonstration, and waits for the new
@@ -289,8 +320,8 @@ version:
    while (commit := new_version(commit_number)) is None:
        time.sleep(10)
 
-The client prints the loss of each step, and the model's answer to one question before and after. On two H100
-GPUs a step takes about three and a half minutes:
+The client prints the loss of each step, and the model's answer to one question before and after. On two H100 GPUs a
+step takes about three and a half minutes:
 
 .. code:: text
 
@@ -302,65 +333,56 @@ GPUs a step takes about three and a half minutes:
    step 5: commit 14, loss 0.1879480481147766
    after 5 steps: 'What is 3 + 9?' -> "Sure, let's break down the problem step by step:\n\n1. First, I need to ..."
 
-The loss is the divergence between the teacher and the student. The answer moves toward what the teacher says with
-the demonstration block in view, and the default block asks for "a response of your own, including the thinking
-process". The example shows the loop of the method. Five steps of four reports do not teach the model the format
-of the demonstration; the `skill stream <../../recipes/sdft/examples/skill_stream/README.md>`__ has the measured
-results of SDFT on Reef.
-
-Each step saves a checkpoint of about 13 GB under ``work/checkpoints``.
+The answer moves toward what the teacher says with the default demonstration block in view. Five steps of four reports
+do not teach the model the format of the demonstration. The
+`skill stream <../../recipes/sdft/examples/skill_stream/README.md>`__ has the measured results of SDFT on Reef. Each step
+saves a checkpoint of about 13 GB under ``work/checkpoints``.
 
 Test it without a GPU
 ---------------------
 
-The tests of the recipe run its classes in memory, with no server and no model. One test sends a report with a
-demonstration and checks the student's call and the teacher's request of the sample
-(`test_sdft_quickstart.py <../../tests/recipes/sdft/test_sdft_quickstart.py>`__). Another runs the loss on small
-tensors on a CPU (`test_sdft_worker.py <../../tests/recipes/sdft/test_sdft_worker.py>`__):
+The tests run the classes in memory, with no server and no model. One sends a report and checks the student's call
+and the teacher's request (`test_sdft_quickstart.py <../../tests/recipes/sdft/test_sdft_quickstart.py>`__). Another
+runs the loss on small tensors on a CPU (`test_sdft_worker.py <../../tests/slime_backend/test_sdft_worker.py>`__):
 
 .. code:: bash
 
-   python -m pytest tests/recipes/sdft -q
+   python -m pytest tests/recipes/sdft tests/slime_backend/test_sdft_pipeline.py tests/slime_backend/test_sdft_worker.py -q
 
-Use your own model and workload
--------------------------------
+Use your own model
+------------------
 
-`Choose a recipe <recipes.rst>`__ and start from its configuration; keep its GPU layout, loss flags and batch sizes.
+`Choose a recipe or an algorithm <recipes.rst>`__ and start from the two files of its example. Keep their GPU
+layout, loss flags and batch sizes.
 
-- Set ``inference.model-path`` and persistent checkpoint paths.
-- Set ``recipe.jobs.job-samples``, the stored samples per job.
-- Use one chat template for training and serving: a sample that does not render does not train.
-- Set the `checkpoint cadence <operate.rst#set-the-checkpoint-cadence>`__.
+- In ``recipe.yaml``, set ``model``. In ``serve.yaml``, set persistent checkpoint paths. An example's ``serve.yaml``
+  names no model; its architecture flags describe the model of its ``recipe.yaml``. For a model of another
+  architecture, change or remove those flags
+  (`Slime options <../reference/configuration-training.rst>`__).
+- In ``recipe.yaml``, set ``recipe.jobs.job-samples`` and the
+  `checkpoint cadence <operate.rst#set-the-checkpoint-cadence>`__. Mount the file again after each change.
+- Use one chat template for training and serving. A sample that does not render does not train.
+- Slime trains each scenario in a save root of its own, under ``reef-scenarios/`` of the deployment's save root, and
+  runs one job at a time, so the scenarios of a deployment take turns. Each job continues from its scenario's latest
+  saved checkpoint, served or not. To train from another artifact of the scenario, use
+  `train-from <operate.rst#train-from-an-artifact>`__; a checkpoint of another scenario does not start a job. See
+  `Slime training options <../reference/configuration-training.rst>`__.
 
-Slime trains one scenario per stack. Each job continues from the latest saved checkpoint, served or not; to train from
-another artifact, use `train-from <operate.rst#train-from-an-artifact>`__.
-See `Slime training options <../reference/configuration-training.rst>`__ and the recipe's README.
-
-Train a LoRA adapter
---------------------
-
-Start from the `TTT-Discover example <../../recipes/tttd/examples/tttd/README.md>`__. Reef's SGLang integration serves
-adapters; its vLLM integration serves full weights only. Each adapter load pauses generation, and
+To train a LoRA adapter instead of full weights, start from the
+`TTT-Discover example <../../recipes/tttd/examples/tttd/README.md>`__. Reef's SGLang integration serves adapters; its
+vLLM integration serves full weights only. Each adapter load pauses generation, and
 ``inference.max-loaded-adapters`` (default 1) sets how many stay loaded. An imported adapter must declare
-``peft_type``, contain weights and match the base model (`artifact imports
-<../reference/http-api-artifacts.rst#post-reef-scenarios-scenario-artifacts>`__).
-To check it, poll ``inference/status`` until the new artifact is ``ready``.
+``peft_type``, contain weights and match the base model
+(`artifact imports <../reference/http-api-artifacts.rst#post-reef-scenarios-scenario-artifacts>`__). Poll
+``inference/status`` until the new artifact is ``ready``.
 
 Limits
 ------
 
-- **Slime only.** The loss reads the teacher's whole distribution at each token, which Tinker's built-in losses do
-  not take.
-- **The teacher of a one-step job is the model as the step starts.** Each job starts its own training workers,
-  and the self-teacher is a copy of the weights that the job starts with. ``teacher-update-rate`` moves the copy
-  between the steps of one job, so it has an effect only when a job holds several steps.
-- **Options outside the method.** A separate teacher (``teacher: separate``), the teacher's values at K tokens
-  (``top-k`` above 0) and score centering are options of the shared distillation library. With one of them, the
-  two functions call the library's own.
+- The teacher of a one-step job is the model as the step starts. Each job starts its own training workers, so
+  ``teacher-update-rate`` has an effect only when a job holds several steps.
+- A separate teacher (``teacher: separate``), the teacher's values at K tokens (``top-k`` above 0) and score centering
+  are options of the shared distillation library. With one of them, the two functions call the library's own.
 
-Next steps
-----------
-
-- `Evolve a harness <evolve-your-harness.rst>`__ and `a memory <evolve-your-harness-memory.rst>`__: two recipes
-  that evolve a harness.
-- `The SDFT recipe <../../recipes/sdft/README.md>`__: its settings and its measured results.
+`Evolve a harness <evolve-your-harness.rst>`__ and `a memory <evolve-your-harness-memory.rst>`__ evolve a harness
+instead of the weights. `SDFT's page <../../recipes/sdft/README.md>`__ lists its settings and measured results.

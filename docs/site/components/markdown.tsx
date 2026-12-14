@@ -54,7 +54,11 @@ export function DocContent({ content, sourcePath }: { content: string; sourcePat
       }
 
       if (node.name === "pre") {
-        return <CodeBlock className={node.attribs.class}>{domToReact(children, options)}</CodeBlock>;
+        return (
+          <CodeBlock className={node.attribs.class} label={node.attribs["data-label"]}>
+            {domToReact(children, options)}
+          </CodeBlock>
+        );
       }
 
       if (node.name === "div" && node.attribs.class?.split(" ").includes("admonition")) {

@@ -9,7 +9,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from reef.core.components import COMPONENTS_METADATA_KEY, SnapshotComponents, snapshot_components
-from reef.core.errors import ReefError
+from reef.core.errors import MissingResourceError, ResourceConflictError, ServiceUnavailableError
 
 # Re-export the pure identity types while keeping ``reef.core`` independent of
 # storage implementations.
@@ -48,7 +48,7 @@ SNAPSHOT_METADATA_KEYS = frozenset({COMPONENTS_METADATA_KEY, "scenario_commit_re
 TRAINING_STARTS_METADATA_KEY = "training_starts"
 
 
-class ArtifactError(ReefError):
+class ArtifactError(ServiceUnavailableError):
     """Base class for artifact storage and snapshot-chain errors."""
 
 
@@ -56,11 +56,11 @@ class ArtifactSourceError(ArtifactError):
     pass
 
 
-class ArtifactNotFoundError(ArtifactError):
+class ArtifactNotFoundError(ArtifactError, MissingResourceError):
     pass
 
 
-class ArtifactConflictError(ArtifactError):
+class ArtifactConflictError(ArtifactError, ResourceConflictError):
     pass
 
 

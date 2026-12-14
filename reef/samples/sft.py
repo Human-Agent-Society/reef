@@ -1,6 +1,6 @@
 """Samples: what a report becomes in SFT, one recorded request with its target response.
 
-Control's samples worker calls ``SFTSamples.make_sample`` once for each stored report, with the report and the model
+The samples service calls ``SFTSamples.make_sample`` once for each stored report, with the report and the model
 call that it references. The sample is the recorded request with the target as the final agent turn, an ATIF
 trajectory. The target is the report's demonstration (``teacher_context``) or the recorded response. Control
 calls ``uploaded_sample`` for each uploaded ATIF trajectory, which trains with every agent turn that is not copied
@@ -59,16 +59,15 @@ class SFTSamples(ReportSamples):
     calls, for example an imported dataset example. The training component renders the sample with the model's chat
     template; a sample longer than ``max_tokens`` does not train (``extra.reef.max_tokens``).
 
-    Each valid report trains by itself and owns its inference records. A sample never goes stale (``goes_stale``):
-    staleness concerns tokens that an older model version sampled, and an SFT target is fixed text, not sampled
-    tokens.
+    Each valid report trains by itself and owns its inference records. A sample never goes stale
+    (``TrajectorySample.policy_sampled`` is false): staleness concerns tokens that an older model version sampled,
+    and an SFT target is fixed text, not sampled tokens.
 
     Values: the fields of ``ReportSamples``; ``settings`` is an ``SFTSettings``. ``target`` and ``max_tokens`` are
     the values of ``settings``.
-    Purpose: ``SFTRecipe.samples`` names it.
+    Purpose: the ``pipeline.samples`` section of an SFT recipe file names it.
     """
 
-    goes_stale = False
     settings_type = SFTSettings
     settings: SFTSettings
     # Each report owns its inference records.
@@ -89,7 +88,8 @@ class SFTSamples(ReportSamples):
         return sample.with_metadata(max_tokens=self.max_tokens) if self.max_tokens else sample
 
     def uploaded_sample(self, trajectory: TrajectorySample) -> TrajectorySample:
-        """An uploaded ATIF conversation, which trains with every agent turn that is not copied context.
+        """An uploaded ATIF conversation, which trains with every agent turn that is not copied context and whose
+        call did not end abnormally (``trained_turns``).
 
         ``ValueError``: the trajectory has no turn that trains (``trained_turns``).
         """
@@ -120,7 +120,8 @@ class SFTSamples(ReportSamples):
                 group_id=sample.group_id,
                 source_agent_record_ids=sample.source_agent_record_ids,
             )
-        return self.limited(sample)
+        # The target is fixed text, not tokens that a model sampled: the sample never goes stale.
+        return self.limited(sample).with_metadata(policy_sampled=False)
 
 
 __all__ = ["SFT_TARGETS", "SFTSamples", "SFTSettings"]

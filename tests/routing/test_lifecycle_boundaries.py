@@ -16,10 +16,10 @@ import yaml
 from aiohttp.test_utils import TestClient, TestServer
 from tests.routing.routing_fakes import ControllerCase, FakeControl, FakeRuntime, opened, routing_dispatcher
 
-from reef.api.app import create_app
-from reef.api.lifecycle import REQUEST_ACCEPTANCE
 from reef.config.settings import ServiceSettings
+from reef.control.api.app import create_app
 from reef.deploy import orchestrator
+from reef.routing.lifecycle import REQUEST_ACCEPTANCE
 from reef.routing.managed.containers import ContainerEvent
 from reef.routing.managed.deployment_controller import RoutingDeploymentController, RoutingDeploymentError
 from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingControlError
@@ -40,8 +40,7 @@ def deployment_config(directory: Path, *, managed: bool = False) -> Path:
         yaml.safe_dump(
             {
                 "reef": reef,
-                "recipe": {"implementation": "recipe"},
-                "inference": {"upstream_url": "http://127.0.0.1:8101", "upstream_model": "student"},
+                "inference": {"upstream_url": "http://127.0.0.1:8101"},
             }
         )
     )
@@ -116,7 +115,7 @@ def test_startup_stop_joins_slow_create_before_cleanup_and_second_signal_is_forc
         deployment_id="test-managed", drain_timeout_seconds=0.03, finalization_timeout_seconds=0.03
     )
     controller = RoutingDeploymentController(
-        policy, ServiceSettings(recipe="base").routed_service(), runtime, registry_root=tmp_path / "registry"
+        policy, ServiceSettings().routed_service(), runtime, registry_root=tmp_path / "registry"
     )
     controller.registry.acquire()
     controller.directory = tmp_path / "generation"

@@ -70,8 +70,8 @@ def test_only_a_harbor_task_environment_has_probes() -> None:
 
     with pytest.raises(ValueError, match="must be docker or e2b or modal"):
         checked_task_environment(EqualsDocker())
-    with pytest.raises(ValueError, match=r"^generator.environment must be docker or e2b or modal, not 'podman'$"):
-        checked_task_environment("podman", "generator.environment")
+    with pytest.raises(ValueError, match=r"^sandbox.tasks.provider must be docker or e2b or modal, not 'podman'$"):
+        checked_task_environment("podman", "sandbox.tasks.provider")
     with pytest.raises(ValueError, match="must be docker or e2b or modal, not 'podman'"):
         task_environment_probes("podman")
 
@@ -370,6 +370,20 @@ def created_on_e2b(environment: object, api: FakeE2BApi, monkeypatch: pytest.Mon
             await environment._create_sandbox()
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_a_hosted_sdk_create_leaves_a_mixed_attempt_on_its_original_worker(tmp_path, monkeypatch):
+    pytest.importorskip("e2b")
+    from reef.execution.sandbox.agentenv.attempts import SandboxAttempt, attempt_scope
+    from reef.execution.sandbox.agentenv.build import AgentEnvTemplates
+
+    attempt = SandboxAttempt(templates=AgentEnvTemplates("https://example.test", "test"), sandbox_ids={"tracked"})
+    environment = harbor_e2b_environments(tmp_path)["reef"]
+    assert attempt.can_move and not environment.creates_on_agentenv
+    with attempt_scope(attempt):
+        created_on_e2b(environment, FakeE2BApi(["create"]), monkeypatch)
+    assert not attempt.can_move and attempt.sandbox_ids == {"tracked"}
 
 
 @pytest.mark.unit
@@ -816,8 +830,8 @@ def test_a_cancelled_template_build_ends_and_is_not_built_again(
 def test_a_template_build_that_agentenv_defers_is_not_built_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """While its layer storage is full, AgentENV starts no new template build. The trial fails at once, as a trial
-    that builds no template does."""
+    """A trial whose AgentENV deployment defers new template builds fails at once, as a trial that builds no template
+    does."""
     pytest.importorskip("e2b")
     from reef.execution.sandbox import e2b as reef_e2b
     from reef.execution.sandbox.agentenv.build import AgentEnvTemplates, DockerfileBuild, TemplateBuildDeferredError

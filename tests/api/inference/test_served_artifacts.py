@@ -20,16 +20,17 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import live_objects
 from tests.support.serving import wait_for_serving
 
-from reef.api.app import create_app
-from reef.api.inference.service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
 from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.sources import DirectorySource
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.trainer import Trainer
 from reef.control.workers.serving import ServingWorker
 from reef.core.errors import ReefError
 from reef.core.served_models import ScheduledStop, ServedArtifact
+from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
 from reef.inference.interfaces import FixedEngineClients
 from reef.storage.coordination.served_models import WITHDRAWAL
 from reef.storage.sql.coordination.store import memory_coordination
@@ -99,16 +100,16 @@ def test_a_harness_artifact_served_beside_the_active_one_answers_under_its_own_i
     coordination = memory_coordination()
     storage = SQLiteScenarioStorage(tmp_path / "agent-record")
     control = Dispatcher(
-        recipe,
         backends,
         live=live,
         scenario_storage=storage,
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "staged",
+        recipes=FixedRecipe(recipe),
     )
     worker = ServingWorker(
-        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
     tree, imported = tmp_path / "tree", tmp_path / "imported"
     tree.mkdir()
@@ -302,12 +303,12 @@ def test_a_scenario_that_serves_nothing_serves_nothing_after_a_restart(tmp_path)
 
     component = NamedComponent(tmp_path / "restarted-export")
     restarted = Dispatcher(
-        TestPolicyRecipe(),
         backend_factory,
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "restarted-staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
     assert not restarted.get_or_create_scenario("math").serves
     assert restarted.publisher.desired("math") == WITHDRAWAL
@@ -357,12 +358,12 @@ def test_the_served_artifacts_survive_a_restart(tmp_path) -> None:
     component = ImportingComponent(tmp_path / "restarted-export")
     answering_each_artifact(component)
     restarted = Dispatcher(
-        TestPolicyRecipe(),
         backend_factory,
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "restarted-staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
     scenario = restarted.get_or_create_scenario("math")
     assert scenario.served_beside()[older["artifact_id"]].selection.components == {"weights": older["artifact_id"]}
@@ -499,7 +500,7 @@ def test_a_mapping_that_replaces_one_of_two_loaded_artifacts_counts_only_the_art
     # The mapping keeps the older artifact and replaces the newest one. The test covers only how control accepts the
     # final mapping, which names two artifacts, as many as the runtime keeps loaded. ``TwoSlotInference`` is a stub
     # without slots: the test does not show that a real runtime with both slots in use can make this change before
-    # the stopped artifact retires. ``CheckpointSlotsRuntime`` refuses the added artifact until then.
+    # the stopped artifact retires. ``EngineGroupsRuntime`` refuses the added artifact until then.
     mapping = {old_id: 100, root_id: 0}
     assert value.serving.set_served("math", mapping) == {"served": mapping}
     assert [record.operation for record in scenario.store.history()[-3:]] == ["serve", "activate", "stop_serving"]

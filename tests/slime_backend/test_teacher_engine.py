@@ -11,7 +11,7 @@ import pytest
 
 from reef.config.settings import ServiceSettings
 from reef.core.errors import DeployConfigError
-from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, slime_arguments, teacher_process
+from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, teacher_options, teacher_process
 from reef.train.slime_backend.objectives.distill.algorithm import (
     DistillAlgorithm,
     DistillAlgorithmSettings,
@@ -177,7 +177,7 @@ def test_family_flags_binding_and_worker_settings_preserve_engine(teacher_path):
 
 
 def test_managed_teacher_has_separate_gpu_allocation_and_scoring_endpoint():
-    config = asdict(ServiceSettings(recipe="recipe", teacher_model_path="/models/teacher", teacher_num_gpus=2))
+    config = asdict(ServiceSettings(teacher_model_path="/models/teacher", teacher_num_gpus=2))
     service = teacher_process(config)
     assert service["executor"] == "ray"
     assert service["resources"]["num_gpus"] == 2
@@ -185,17 +185,19 @@ def test_managed_teacher_has_separate_gpu_allocation_and_scoring_endpoint():
     assert service["command"][-2:] == ["--tp", "2"]
     # The Reef server, where Slime trains, receives the teacher's endpoint in its environment.
     assert SlimeDeployment().http_environment(config) == {TEACHER_URL_ENV: "${endpoints.distill-teacher}"}
-    arguments = slime_arguments(config, loss_family="opd", environ={TEACHER_URL_ENV: "http://worker:30001"})
-    assert "--opd-teacher-url=http://worker:30001" in arguments
-    assert "--opd-teacher-model-path=/models/teacher" in arguments
+    # A job's driver gives each option the prefix of the job's loss family (``job_family_arguments``).
+    assert teacher_options(config, {TEACHER_URL_ENV: "http://worker:30001"}) == {
+        "teacher-url": "http://worker:30001",
+        "teacher-model-path": "/models/teacher",
+        "teacher-timeout": config["teacher_timeout"],
+    }
+    assert teacher_options(asdict(ServiceSettings()), {}) == {}
 
 
 @pytest.mark.parametrize("flag", ["model-path", "tp", "base-gpu-id", "tokenizer-path", "enable-lora", "enable-mis"])
 def test_managed_teacher_rejects_identity_and_placement_overrides(flag):
     with pytest.raises(DeployConfigError):
-        teacher_process(
-            asdict(ServiceSettings(recipe="recipe", teacher_model_path="/teacher", teacher_options={flag: "value"}))
-        )
+        teacher_process(asdict(ServiceSettings(teacher_model_path="/teacher", teacher_options={flag: "value"})))
 
 
 @pytest.mark.parametrize("actual", ["/wrong/model", None])
@@ -213,12 +215,11 @@ def test_teacher_public_config_resolves_to_owned_dependency(tmp_path):
 
     config, _ = resolve_deployment_config(
         {
-            "inference": {"model-path": "/student", "num-gpus": 1},
+            "inference": {"num-gpus": 1},
             "teacher": {"model-path": "/teacher", "num-gpus": 2, "port": 30123},
-            "recipe": {"implementation": "recipes.opd.recipe:OPDRecipe"},
             "training": {
                 "backend": "slime",
-                "options": {"opd-teacher": "separate", "opd-top-k": 1, "global-batch-size": 1},
+                "options": {"opd-teacher": "separate", "opd-top-k": 1},
             },
         },
         None,
@@ -240,10 +241,8 @@ def test_unsupported_training_backend_rejects_teacher():
         assemble_training_processes(
             {
                 "reef": {
-                    "recipe": "recipe",
                     "training_backend": "tinker",
                     "training_backend_options": {"state-dir": "tinker-state"},
-                    "model_path": "student",
                     "teacher_model_path": "teacher",
                 }
             }
@@ -254,7 +253,7 @@ def test_provider_recipe_rejects_teacher():
     from reef.deploy.inference import assemble_provider_processes
 
     with pytest.raises(DeployConfigError, match="weight-training recipe"):
-        assemble_provider_processes({"reef": {"recipe": "recipe", "teacher_model_path": "teacher"}})
+        assemble_provider_processes({"reef": {"teacher_model_path": "teacher"}})
 
 
 def test_engine_columns_match_native_actor_columns_on_identical_logits(monkeypatch):
@@ -323,7 +322,7 @@ def test_engine_temperature_is_rejected_before_loading_models():
 
 @pytest.mark.parametrize("port", [True, "30001", 0, 65536, 8000])
 def test_teacher_rejects_invalid_or_conflicting_port(port):
-    config = asdict(ServiceSettings(recipe="recipe", port=8000, teacher_model_path="/teacher"))
+    config = asdict(ServiceSettings(port=8000, teacher_model_path="/teacher"))
     config["teacher_port"] = port
     with pytest.raises(DeployConfigError, match=r"teacher\.port"):
         teacher_process(config)

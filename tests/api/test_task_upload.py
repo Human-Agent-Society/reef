@@ -16,17 +16,17 @@ from tests.support.harness_jobs import configured_live, evolution_config
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.api.app import create_app
+from reef.control.api.app import create_app
+from reef.control.recipe import Recipe
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.loading import load_recipe
+from reef.control.recipe.stages import PipelineSettings
 from reef.core.plugins import PluginReference
 from reef.core.tasks import write_harbor_task
-from reef.recipe import Recipe
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.loading import load_recipe
-from reef.recipe.stages import PipelineSettings
 from reef.samples import NoSamples
 from reef.storage.data.item_kinds import task_partition
 from reef.train import JobData
-from reef.train.sample2job import Jobs
+from reef.train.jobs import Jobs
 
 TOKEN = "task-upload-test-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -37,7 +37,7 @@ class TaskReadingJobData(Jobs):
     accepts_imported_tasks = True
 
     @classmethod
-    def from_config(cls, config, *, context, record2sample, environ):
+    def from_config(cls, config, *, context, samples, environ):
         return cls(context, None, None)
 
     def make_job_data(self, samples, data_id):
@@ -48,12 +48,10 @@ class RecordOnlyJobData(TaskReadingJobData):
     accepts_imported_tasks = False
 
 
-def task_recipe(sample2job: type[Jobs] = TaskReadingJobData) -> Recipe:
-    """A recipe that trains nothing, whose jobs class is ``sample2job``."""
+def task_recipe(jobs: type[Jobs] = TaskReadingJobData) -> Recipe:
+    """A recipe that trains nothing, whose jobs class is ``jobs``."""
     return Recipe(
-        pipeline_stages=PipelineSettings(
-            samples=PluginReference(NoSamples, {}), sample2job=PluginReference(sample2job, {})
-        )
+        pipeline_stages=PipelineSettings(samples=PluginReference(NoSamples, {}), jobs=PluginReference(jobs, {}))
     )
 
 
@@ -195,7 +193,7 @@ def test_a_train_use_needs_a_recipe_that_reads_imported_tasks_and_an_eval_use_do
         dispatcher.close()
 
 
-OFFLINE_STAGE = {"pipeline": {"sample2job": {"module": "reef.train.sample2job.traces:TrainTaskJobData"}}}
+OFFLINE_STAGE = {"pipeline": {"jobs": {"module": "reef.train.jobs.traces:TrainTaskJobData"}}}
 
 
 @pytest.mark.parametrize(

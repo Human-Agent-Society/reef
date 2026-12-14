@@ -25,6 +25,7 @@ from reef.train.spindle_backend.component import SpindleFullTrainingComponent
 from reef.train.spindle_backend.facts import SpindleFullFacts
 from reef.train.spindle_backend.launch import SpindleFullDeployment
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
+from reef.train.tinker_backend.client import SingleModelClients
 from reef.train.tinker_backend.component import TinkerTrainingComponent
 from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.launch import TinkerDeployment
@@ -103,7 +104,9 @@ def test_the_tinker_facts_of_a_config_answer_as_the_component_of_the_same_config
         **({} if service is None else {"service": service}),
     }
     client = RemoteClient()
-    component = TinkerTrainingComponent(MODEL, TinkerSettings(state_dir=str(tmp_path / "state"), **options), client)
+    component = TinkerTrainingComponent(
+        MODEL, TinkerSettings(state_dir=str(tmp_path / "state"), **options), SingleModelClients(MODEL, client)
+    )
     try:
         assert component.facts == facts
         rank = options["lora_rank"]
@@ -114,6 +117,7 @@ def test_the_tinker_facts_of_a_config_answer_as_the_component_of_the_same_config
             manifest_root(
                 tmp_path / "rank", TinkerCheckpoint(MODEL, 4, "tinker://b/state", "tinker://b/s", service=service)
             ),
+            # A LoRA of another model trains with the clients of that model.
             manifest_root(
                 tmp_path / "model",
                 TinkerCheckpoint("other/model", rank, "tinker://c/state", "tinker://c/s", service=service),
@@ -121,7 +125,7 @@ def test_the_tinker_facts_of_a_config_answer_as_the_component_of_the_same_config
             reference_root(tmp_path / "empty", None),
             default_root(tmp_path / "default", facts),
         ]
-        assert_same_answers(facts, component, roots, [True, False, False, False, True])
+        assert_same_answers(facts, component, roots, [True, False, True, False, True])
         assert dict(facts.default_start().files) == {BASE_FILE: BaseRoot(facts.default_start_inputs).to_text()}
         # A job from the default start trains a new LoRA of the model. Nothing called the service.
         assert component.start_at(Path(component.root_start(roots[-1]))) == FreshStart(MODEL)
@@ -212,9 +216,12 @@ def test_the_facts_need_no_sdk_or_training_framework(tmp_path) -> None:
         "sys.modules.update(dict.fromkeys(('ray', 'torch', 'slime', 'sglang', 'megatron', 'tinker', 'modal'))); "
         "from reef.train.component import training_backend_facts; "
         f"tinker = {{'type': {TinkerDeployment.component_type!r}, 'state_dir': {str(tmp_path)!r}}}; "
-        f"assert training_backend_facts(tinker, model_path={MODEL!r}, environ={{}}).name == 'tinker'; "
+        f"facts = training_backend_facts(tinker, model_path={MODEL!r}, environ={{}}); "
+        "assert (facts.name, facts.builtin_algorithms) == ('tinker', {'sft', 'tttd'}), facts; "
         f"spindle = {{**tinker, 'type': {SpindleFullDeployment.component_type!r}, 'base': {BASE!r}, "
         f"'base_url': {SPINDLE!r}, 'release_repo': 'org/releases'}}; "
-        f"assert training_backend_facts(spindle, model_path={SPINDLE_MODEL!r}, environ={{}}).name == 'spindle_full'"
+        f"facts = training_backend_facts(spindle, model_path={SPINDLE_MODEL!r}, environ={{}}); "
+        # Spindle runs Tinker's job loop, and so Tinker's built-in algorithms.
+        "assert (facts.name, facts.builtin_algorithms) == ('spindle_full', {'sft', 'tttd'}), facts"
     )
     subprocess.run([sys.executable, "-c", code], check=True, text=True, capture_output=True)

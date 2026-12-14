@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import stat
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -569,12 +570,11 @@ def test_domain_labels_must_agree_between_the_classifier_files_and_the_rules(
 
 
 def test_managed_settings_parse_at_the_service_boundary() -> None:
-    default = service_config_from_mapping({"reef": {"recipe": "recipe"}})
+    default = service_config_from_mapping({"reef": {}})
     # Non-routing deployments construct default settings and need no identity.
     assert default.routing_deployment == RoutingDeploymentSettings()
     config = {
         "reef": {
-            "recipe": "recipe",
             "routing_deployment": {
                 "deployment-id": "test-routing",
                 "restart_policy": "bounded",
@@ -593,7 +593,7 @@ def test_managed_settings_parse_at_the_service_boundary() -> None:
 
 
 def test_routed_retry_deadline_follows_inference_timeout_unless_supplied() -> None:
-    config = {"reef": {"recipe": "recipe", "inference_timeout_s": 42}}
+    config = {"reef": {"inference_timeout_s": 42}}
     assert service_config_from_mapping(normalize_service_config(config)).inference_retry_timeout_s == 42
     config["reef"]["inference_retry_timeout_s"] = 12
     assert service_config_from_mapping(normalize_service_config(config)).inference_retry_timeout_s == 12
@@ -677,8 +677,7 @@ def test_the_documented_validate_command_reads_a_public_configuration_without_do
                     "routing_manifest": str(deployment_manifest),
                     "routing_deployment": {"deployment_id": "validate-test"},
                 },
-                "recipe": {"implementation": "recipe"},
-                "inference": {"upstream_url": "http://127.0.0.1:8101", "upstream_model": "provider-student"},
+                "inference": {"upstream_url": "http://127.0.0.1:8101"},
             }
         )
     )
@@ -700,13 +699,67 @@ def test_the_documented_validate_command_reads_a_public_configuration_without_do
     assert not (tmp_path / "state").exists()
 
 
+TUTORIALS = Path(__file__).resolve().parents[2] / "tutorials/semantic-router"
+
+
+def routed_reef_yaml(script: Path) -> str:
+    """The commands of ``script`` that write the routed Reef's ``reef.yaml``: its ``cat`` heredoc."""
+    lines = script.read_text().splitlines()
+    start = next(
+        i for i, line in enumerate(lines) if line.startswith("cat >") and '"$run_dir/reef.yaml" <<YAML' in line
+    )
+    return "\n".join(lines[start : lines.index("YAML", start) + 1]) + "\n"
+
+
+@pytest.mark.parametrize("script", ["qwen2.5/run.sh", "opd/run.sh"])
+def test_the_routed_reef_yaml_of_each_tutorial_passes_the_validate_command(
+    deployment_manifest: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    script: str,
+) -> None:
+    from reef.deploy.routing import cli
+
+    def no_docker(*args: object, **kwargs: object) -> None:
+        pytest.fail("validate must not use Docker")
+
+    for method in ("ensure_available", "run", "resolve_image", "build_image"):
+        monkeypatch.setattr(cli.DockerComposeRuntime, method, no_docker)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "manifest.yaml").write_bytes(deployment_manifest.read_bytes())
+    # The environment that each script exports before it starts reef serve.
+    for name in ("QWEN_RUN_DIR", "OPD_ROUTING_RUN_DIR"):
+        monkeypatch.setenv(name, str(run_dir))
+    for name in ("REEF_TOKEN", "ROUTER_TOKEN"):
+        monkeypatch.setenv(name, "tutorial-test-token")
+    monkeypatch.setenv("ROUTER_RECORD_DIR", str(run_dir / "records"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    # The script's own heredoc, with the values that its earlier steps compute; set -u refuses any other variable.
+    subprocess.run(
+        [
+            "bash",
+            "-c",
+            "set -eu; run_dir=$1 deployment_id=tutorial-test reef_port=18900 sr_port=50999 student_port=18101 "
+            'STUDENT_BRIDGE_PORT=18101; eval "$(cat)"',
+            "render",
+            str(run_dir),
+        ],
+        input=routed_reef_yaml(TUTORIALS / script),
+        text=True,
+        check=True,
+    )
+    cli.main(["validate", "--config", str(run_dir / "reef.yaml")])
+    assert json.loads(capsys.readouterr().out)["valid"] is True
+
+
 def test_validate_checks_a_source_without_an_image_as_fully_as_a_render(tmp_path: Path) -> None:
     classifier = write_domain_classifier(tmp_path / "vela-domain")
     manifest = policy_manifest(tmp_path / "manifest.json", classifier)
     without_image(manifest)
     (tmp_path / "vela-domain" / "model.safetensors").write_text("other weights")
     settings = ServiceSettings(
-        recipe="base",
         host="127.0.0.1",
         tokens=("unit-token",),
         routing_manifest=str(manifest),

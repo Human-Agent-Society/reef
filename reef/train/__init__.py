@@ -3,25 +3,26 @@
 One package, mirroring how a well-scoped training subsystem is usually
 organized. Control's trainer (``reef.control.trainers.trainer``) turns a
 scenario's records into job data and submits each job's data to a training
-component through ``reef.train.jobs.JobLoop``; a harness evolution step is a
+component through ``reef.control.trainers.job_loop.JobLoop``; a harness evolution step is a
 job of the harness training component (``reef.train.harness_backend.component``).
 The GPU stack is reached by full path so importing ``reef.train`` itself stays light.
 
 Each training component owns, in its own package, its job parameters, its
 algorithm base class and built-in algorithms, and how the component cuts the
 data into optimizer steps (``schedule``). The Slime and Tinker packages share
-two modules. ``reef.train.objectives`` holds the base class ``WeightAlgorithm``,
-what its ``prepare_job`` returns (``TrainingSignal``), the form of a recipe's
-declaration (``RecipeObjectives``) and the resolution of a job's algorithm by
-name (``resolve_algorithm``). ``reef.train.step_scheduling`` holds a job's
+three modules. ``reef.train.objectives`` holds the base class ``WeightAlgorithm``,
+what its ``prepare_job`` returns (``TrainingSignal``), the ``objective`` of a
+job that trains a recipe's algorithm (``job_objective``) and the resolution of a
+job's algorithm by name or reference (``resolve_algorithm``). ``reef.train.step_scheduling`` holds a job's
 ``StepScheduling`` and the parts of a schedule that do not depend on the
 backend: the rollouts of the data, their packing by tokens, and the shuffle
-seed.
+seed. ``reef.train.entropic_advantages`` holds TTT-Discover's advantages, which
+the built-in ``tttd`` algorithm of each backend computes.
 A harness step runs the recipe's candidate evaluation (``reef.evaluation``)
 inside its job, between prepare and settle.
 
 The package does not import recipes, service assembly or ``reef.inference``.
-The harness evolution recipe lives in ``reef.recipe.harness``.
+The harness evolution recipe lives in ``reef.control.recipe.harness``.
 ``reef.train.component`` defines ``TrainingComponent`` and ``TrainingJob``, and
 builds a component from its config. ``slime_backend.component``,
 ``tinker_backend.component`` and ``spindle_backend.component`` are training
@@ -31,8 +32,9 @@ on a Spindle deployment. Each component
 saves checkpoints, and an inference runtime serves the published ones:
 Tinker's sampler (``reef.inference.tinker``) reads the checkpoint manifest of
 a snapshot, and ``reef.inference.serving`` loads a snapshot's weight files.
-Tinker SDK imports stay inside its client adapter, and method loss policy
-remains in the recipe package.
+Tinker SDK imports stay inside its client adapter. A backend's built-in
+algorithms, such as ``tttd``, live in its ``objectives`` package; the loss of a
+recipe's own algorithm class remains in the recipe package.
 
 Tests and deployment configuration stay at repository level, never inside an
 integration subtree: ``tests/slime_backend/`` for runtime internals,
@@ -43,7 +45,7 @@ packages.
 
 from reef.samples.context import PipelineContext
 from reef.train.backend import PreparedHarnessJob
-from reef.train.sample2job import Jobs, Sample2Job
+from reef.train.jobs import Jobs
 from reef.train.types import JobData, Sample, TaskSample, TrainingCommit, TrajectorySample
 
 __all__ = [
@@ -52,7 +54,6 @@ __all__ = [
     "PipelineContext",
     "PreparedHarnessJob",
     "Sample",
-    "Sample2Job",
     "TaskSample",
     "TrainingCommit",
     "TrajectorySample",

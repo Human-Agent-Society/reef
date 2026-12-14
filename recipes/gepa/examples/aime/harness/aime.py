@@ -1,7 +1,7 @@
 """The AIME benchmark as the GEPA method's task side: pins, scorer, feedback.
 
 Everything the method needs to know about AIME lives here, and nothing here
-knows about GEPA beyond its ``Feedback`` hook: ``gepa.yaml`` names the scorer
+knows about GEPA beyond its ``Feedback`` hook: ``recipe.yaml`` names the scorer
 as ``evolution.evaluation.scorer`` and the feedback as the method's
 ``feedback``, and Reef calls them with a task prompt and a run result.
 The answer table is keyed by the prompt text because that is all a run
@@ -14,7 +14,7 @@ method matching GEPA's published numbers, so a runtime dependency on the
 package under comparison would defeat it. The original is
 ``gepa.adapters.default_adapter.ContainsAnswerEvaluator`` at the v0.1.2 tag
 (commit 92dadfff), MIT licensed, copyright Lakshya A Agrawal and the GEPA
-contributors. The minibatch order is the method's (``recipes/gepa/archive.py``),
+contributors. The minibatch order is the method's (``reef/train/harness_backend/methods/gepa/archive.py``),
 drawn from the same generator as its parent choice, as upstream draws it.
 """
 
@@ -27,9 +27,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypedDict, cast
 
-from recipes.gepa import Feedback
 from reef.evaluation.harness import TaskScorer
 from reef.harness.runs.run import TaskResult
+from reef.train.harness_backend.methods.gepa import Feedback
 
 # The Pi release the retained record ran and the example still targets; run.py
 # refuses any other binary version before it spends anything.

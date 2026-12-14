@@ -8,6 +8,7 @@ from tests.support.runtime_stubs import STUB_ROOT, RecordingComponent
 from tests.support.samples_service import make_samples
 from tests.support.trainers import give_requests
 
+from reef.control.trainers.job_loop import JobLoop
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core.messages import MessageError
@@ -16,8 +17,7 @@ from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.sql.coordination.store import memory_coordination
-from reef.train.jobs import JobLoop
-from reef.train.sample2job import Jobs
+from reef.train.jobs import Jobs
 from reef.train.training_requests import (
     REQUEST_CANCELLED_ERROR,
     TRAINING_REQUEST_KIND_CONTRACT,
@@ -48,6 +48,20 @@ def test_a_request_is_filed_once_and_another_payload_under_its_id_conflicts() ->
     assert training_requests.get("one") == first
 
 
+def test_a_candidate_request_requires_an_explicit_start_and_a_retry_cannot_change_isolation() -> None:
+    queue = TrainingRequestQueue(memory_coordination().work_queue).of("s")
+    body = request("trial").to_json()
+    with pytest.raises(MessageError, match="train_from"):
+        TrainingRequest.from_json({**body, "isolated": True})
+    with pytest.raises(MessageError, match="boolean"):
+        TrainingRequest.from_json({**body, "isolated": 1, "train_from": "a1"})
+    live = TrainingRequest.from_json({**body, "train_from": "a1"}, request_id="trial")
+    candidate = TrainingRequest.from_json({**live.to_json(), "isolated": True}, request_id="trial")
+    assert request_of(queue.file(candidate)) == candidate
+    with pytest.raises(RecordConflictError, match="different content"):
+        queue.file(live)
+
+
 def test_settling_finishes_the_consumed_requests_oldest_first_and_leaves_other_scenarios() -> None:
     queue = TrainingRequestQueue(memory_coordination().work_queue)
     training_requests, other = queue.of("s"), queue.of("t")
@@ -76,7 +90,7 @@ def test_a_trainer_gets_the_queued_requests_and_a_commit_settles_the_one_it_cons
     trainer = Trainer.build(
         "s",
         records,
-        pipeline_factory=lambda context: TrainingPipeline(context, sample2job=RequestJobData(context, None, 1)),
+        pipeline_factory=lambda context: TrainingPipeline(context, jobs=RequestJobData(context, None, 1)),
         job_loop=JobLoop(component, scenario="s"),
         training_mode="manual",
         root=STUB_ROOT,

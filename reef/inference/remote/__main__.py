@@ -66,6 +66,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--ray-num-gpus", type=int, default=None, help="GPUs the started Ray session declares (default: detected)"
     )
+    parser.add_argument(
+        "--num-gpus",
+        type=int,
+        default=None,
+        help=(
+            "GPUs that the engine groups of this component hold together; a start that needs more is refused "
+            "(default: no limit, and a start waits for Ray to place its GPUs)"
+        ),
+    )
     arguments = parser.parse_args(argv)
     tokens = []
     for variable in (arguments.control_token_env, arguments.inference_token_env):
@@ -75,6 +84,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         tokens.append(token)
     if tokens[0] == tokens[1]:
         parser.error("the control and inference tokens must differ")
+    if arguments.num_gpus is not None and arguments.num_gpus <= 0:
+        parser.error("--num-gpus must be positive")
     if arguments.port == 0:
         try:
             ipaddress.ip_address(arguments.host)
@@ -99,6 +110,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             control_token=tokens[0],
             inference_token=tokens[1],
             work_dir=arguments.work_dir.resolve(),
+            num_gpus=arguments.num_gpus,
             shared_filesystem=arguments.shared_filesystem,
         )
         if arguments.port == 0:

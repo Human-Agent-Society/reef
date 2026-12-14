@@ -1,0 +1,21 @@
+# The deployment holds no recipe or model: run.py mounts recipe.yaml on each
+# scenario that it creates.
+reef:
+  host: 127.0.0.1
+  port: 8900
+  token: ${REEF_TOKEN}
+  run-dir: ${REEF_WORK}/run
+
+harness:
+  adapter: pi
+  state_dir: ${REEF_WORK}/harness
+
+inference:
+  upstream-url: ${REEF_UPSTREAM_URL:?}
+  upstream-api-key: ${REEF_UPSTREAM_API_KEY}
+
+storage:
+  agent-record-dir: ${REEF_WORK}/records
+  artifact-repository: ${REEF_WORK}/artifacts.git
+  artifact-work-dir: ${REEF_WORK}/artifact-work
+  artifact-cache-dir: ${REEF_WORK}/artifact-cache

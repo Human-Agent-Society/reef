@@ -56,6 +56,11 @@ class Registry:
             ),
             served_beside=dict,
             served_serving_config=lambda: {"temperature": 0.6},
+            # A scenario of weights, whose root names the training backend's model.
+            components=SimpleNamespace(loaded_component="weights"),
+            model="base-model",
+            # The scenario uses the deployment's model.
+            named_model=None,
         )
 
     def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:

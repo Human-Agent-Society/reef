@@ -3,7 +3,7 @@
 
 The page says, for each service, what it does, its HTTP routes, its stores, the queues it takes work from and adds
 work to, what a recipe adds to it, and how it scales. For each work queue it lists the kinds of items and the fields
-of their payload, result and progress messages. It is written from ``reef.api.contracts`` (``SERVICES`` and
+of their payload, result and progress messages. It is written from ``reef.data.contracts`` (``SERVICES`` and
 ``QUEUES``) and from the docstrings of the message types, so the page cannot differ from the code.
 
 Run ``python .github/scripts/check_service_reference.py --write`` after you change a service or a queue contract.
@@ -18,8 +18,8 @@ import re
 import sys
 from pathlib import Path
 
-from reef.api.contracts import QUEUES, SERVICES, ServiceContract
 from reef.core.messages import EmptyMessage, Message
+from reef.data.contracts import QUEUES, SERVICES, ServiceContract
 from reef.storage.coordination.contracts import AnyWorkKind, QueueContract
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -117,23 +117,23 @@ def render() -> str:
         "Services",
         "========",
         "",
-        "A Reef deployment runs six services. ``reef serve`` runs all of them in one process, and "
+        "A Reef deployment runs seven services. ``reef serve`` runs all of them in one process, and "
         "``reef serve --service NAME`` runs one (`Split the services "
-        "<../user-guide/production.rst#split-the-services>`__). The services never call each other. They share one store, and a "
-        "service asks another for work by adding an item to a work queue in that store. The other service runs the "
-        "item and stores a result.",
+        "<../user-guide/production.rst#split-the-services>`__). A service asks another for work by adding an item "
+        "to a queue. The other service runs the item and stores a result. Services use SQL directly by default. "
+        "Split deployments can try the `internal domain APIs "
+        "<data-service-rest/overview.rst#running-the-domain-apis>`__ on the data service.",
         "",
         ".. figure:: ../assets/services-light.svg",
-        "   :alt: The six services around the shared store and the queues between them. Clients call inference, "
-        "which forwards each call to the engine and appends its record. Control runs each scenario's recipe and its "
-        "trainers, commits versions and adds the work of the other services to their queues. Training and "
-        "evaluation take work from "
-        "their queues; data and harness answer their routes and ask control to commit. No service calls another.",
+        "   :alt: The seven services around the shared store and the queues between them. Clients call inference, "
+        "which forwards each call to the engine and appends its record. Control runs the trainers, commits versions "
+        "and adds the work of the other services to their queues. Samples, training and evaluation take work from "
+        "their queues. Data and harness answer their routes and ask control to commit.",
         "",
         "``reef serve`` also starts processes that are not services: a local inference engine, the processes of a "
         "training backend, and the generator of a ``generator`` section. They have no contract here.",
         "",
-        "This page is generated from ``reef/api/contracts.py`` (``" + COMMAND + "``). Each queue's messages are "
+        "This page is generated from ``reef/data/contracts.py`` (``" + COMMAND + "``). Each queue's messages are "
         "typed in the code (``reef.core.messages``), so a producer and a reader of a queue use the same fields.",
         "",
         ".. list-table::",

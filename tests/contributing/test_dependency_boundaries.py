@@ -5,11 +5,18 @@ import importlib
 import inspect
 import subprocess
 import sys
-from graphlib import CycleError, TopologicalSorter
-from itertools import pairwise
 from pathlib import Path
+from types import ModuleType
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture
+def structure(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    monkeypatch.syspath_prepend(str(REPO_ROOT / ".github/scripts"))
+    return importlib.import_module("check_codebase_structure")
 
 
 def _assert_isolated_import(code: str) -> None:
@@ -77,32 +84,65 @@ def test_infra_never_imports_a_method_package() -> None:
 
 
 def test_routing_never_imports_the_entry_layer() -> None:
-    # ``reef.api`` and ``reef.deploy`` import the Semantic Router integration, never the reverse (RFC #1570).
+    # Service HTTP adapters and process assembly import routing; routing uses only model-level inference.
     offenders: list[str] = []
     for path in sorted((REPO_ROOT / "reef" / "routing").rglob("*.py")):
         package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
         imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
         offenders.extend(
             f"{path.relative_to(REPO_ROOT)} -> {target}"
-            for layer in ("reef.api", "reef.deploy")
+            for layer in ("reef.deploy", "reef.data", "reef.control.api", "reef.inference.api")
             for target in _imports_of(imported, layer)
         )
     assert offenders == []
 
 
-def test_control_never_imports_the_entry_layer_or_aiohttp() -> None:
-    # Operations are what a client asks for, without HTTP: a route adapts each one. The dispatcher, the scenario
-    # package and the workers do not call operations.
-    control = REPO_ROOT / "reef" / "control"
+def control_import_violations(root: Path) -> list[str]:
+    """Control domain code cannot depend on HTTP, and only operations and API routes may call operations."""
+    control = root / "reef" / "control"
+    errors: list[str] = []
     for path in sorted(control.rglob("*.py")):
-        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
+        if control / "api" in path.parents:
+            continue
+        package = ".".join(path.parent.relative_to(root).parts)
         imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
-        name = str(path.relative_to(REPO_ROOT))
-        assert _imports_of(imported, "reef.api") == [], name
-        assert _imports_of(imported, "reef.deploy") == [], name
-        assert _imports_of(imported, "aiohttp") == [], name
+        forbidden = [
+            "reef.deploy",
+            "reef.data",
+            "reef.control.api",
+            "reef.inference.api",
+            "aiohttp",
+        ]
         if control / "operations" not in path.parents:
-            assert _imports_of(imported, "reef.control.operations") == [], name
+            forbidden.append("reef.control.operations")
+        errors.extend(
+            f"{path.relative_to(root)} -> {target}" for prefix in forbidden for target in _imports_of(imported, prefix)
+        )
+    return errors
+
+
+def test_control_never_imports_the_entry_layer_or_aiohttp() -> None:
+    assert control_import_violations(REPO_ROOT) == []
+
+
+def test_control_http_exception_covers_only_the_api_subtree(tmp_path: Path) -> None:
+    sources = {
+        "control/api/routes.py": "from aiohttp import web\nfrom reef.control.operations import scenarios\n",
+        "control/operations/scenarios.py": "from reef.control.operations import records\n",
+        "control/scenario/http.py": "from aiohttp import web\nfrom ..api import routes\n",
+        "control/workers/updates.py": "from reef.control.operations import records\n",
+        "control/api_helpers.py": "from aiohttp import web\n",
+    }
+    for relative, code in sources.items():
+        path = tmp_path / "reef" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(code)
+    assert control_import_violations(tmp_path) == [
+        "reef/control/api_helpers.py -> aiohttp.web",
+        "reef/control/scenario/http.py -> reef.control.api.routes",
+        "reef/control/scenario/http.py -> aiohttp.web",
+        "reef/control/workers/updates.py -> reef.control.operations.records",
+    ]
 
 
 def test_scenario_domain_does_not_depend_on_recipes() -> None:
@@ -241,14 +281,14 @@ def test_dispatcher_does_not_select_a_record_backend() -> None:
 
 
 def test_http_app_requires_dispatcher_without_selecting_storage() -> None:
-    module = importlib.import_module("reef.api.app")
-    imported = _imported_modules(ast.parse(inspect.getsource(module)), package="reef.api")
+    module = importlib.import_module("reef.control.api.app")
+    imported = _imported_modules(ast.parse(inspect.getsource(module)), package="reef.control.api")
     assert all(
         target == "reef.storage.scenario.records" or target.startswith("reef.storage.scenario.records.")
         for target in _imports_of(imported, "reef.storage")
     )
     assert _imports_of(imported, "reef.control.dispatcher.build_default_dispatcher") == []
-    assert _imports_of(imported, "reef.api.assembly.server") == []
+    assert _imports_of(imported, "reef.deploy.server.startup") == []
     assert inspect.signature(module.create_app).parameters["dispatcher"].default is inspect.Parameter.empty
 
 
@@ -296,12 +336,18 @@ def test_scenario_state_enters_only_through_injected_storage() -> None:
         package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
         imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
         # Scenario state and served routes enter through injected storage readers. The data store of the job data
-        # directories is injected too: the process gives it in its ``LiveObjects``.
+        # directories, the queue of the samples service and the data service's reads are injected too: the process
+        # gives them in its ``LiveObjects``.
         storage_imports = set(_imports_of(imported, "reef.storage")) - set(
             _imports_of(imported, "reef.storage.scenario.records")
             + _imports_of(imported, "reef.storage.scenario.store")
             + _imports_of(imported, "reef.storage.scenario.commits")
-            + ["reef.storage.coordination.served_models.ServedModels", "reef.storage.data.store.DataStore"]
+            + [
+                "reef.storage.coordination.served_models.ServedModels",
+                "reef.storage.data.store.DataStore",
+                "reef.storage.coordination.work_queue.WorkQueue",
+                "reef.storage.scenario.data_service.DataServiceReads",
+            ]
         )
         assert storage_imports == set(), str(path.relative_to(REPO_ROOT))
         for dependency in ("sqlite3", "sqlalchemy"):
@@ -320,12 +366,14 @@ def test_backend_agnostic_core_never_imports_slime_backend_at_module_scope() -> 
     core_packages = (
         "reef/core",
         "reef/control",
-        "reef/api",
+        "reef/deploy/server",
+        "reef/data",
+        "reef/inference/api",
         "reef/storage",
         "reef/artifact",
-        "reef/recipe",
         "reef/execution",
     )
+    assert all((REPO_ROOT / package).is_dir() for package in core_packages)
     files = [path for package in core_packages for path in sorted((REPO_ROOT / package).rglob("*.py"))]
     # A method package's public half too; its ``slime`` subpackage is the
     # backend half, imported by the training driver and workers only.
@@ -370,7 +418,7 @@ def test_checkpoint_storage_import_does_not_require_ray() -> None:
     _assert_isolated_import(
         "import sys; sys.modules['ray'] = None; "
         "from reef.train.slime_backend.reef_adapters import RetentionSettings; "
-        "from reef.inference import recovery; "
+        "from reef.inference.engines import recovery; "
         "from reef.train.slime_backend.reef_adapters.training_job import storage"
     )
 
@@ -391,10 +439,45 @@ def test_harness_training_backend_does_not_require_gpu_dependencies() -> None:
     )
 
 
+def test_public_service_assembly_and_local_execution_do_not_load_cloud_sandbox_providers() -> None:
+    _assert_isolated_import(
+        "import sys\n"
+        "providers = ('reef.execution.sandbox.agentenv', 'reef.execution.sandbox.e2b', 'reef.execution.sandbox.modal')\n"
+        "sys.modules.update(dict.fromkeys(providers))\n"
+        "from reef.deploy.server.startup import build_dispatcher\n"
+        "from reef.execution.sandbox.config import REMOTE_EXECUTORS, build_executor, selects_remote_executor\n"
+        "from reef.execution.sandbox.process import LocalExecutor\n"
+        "assert set(REMOTE_EXECUTORS) == {'e2b', 'modal'} and selects_remote_executor('e2b')\n"
+        "assert isinstance(build_executor({'provider': 'none'}), LocalExecutor)\n"
+    )
+
+
+def test_the_e2b_program_executor_loads_without_the_agentenv_support_or_the_harbor_trial() -> None:
+    # A deployment that runs programs on hosted E2B selects only the executor; trials load the rest on first use.
+    _assert_isolated_import(
+        "import sys\n"
+        "sys.modules['reef.execution.sandbox.agentenv'] = None\n"
+        "from reef.execution.sandbox.config import REMOTE_EXECUTORS, remote_executor_class\n"
+        "from reef.execution.sandbox.e2b import E2BExecutor\n"
+        "assert REMOTE_EXECUTORS['e2b'] is E2BExecutor is remote_executor_class('e2b', setting='sandbox')\n"
+        "assert 'reef.execution.sandbox.e2b.trial' not in sys.modules\n"
+    )
+
+
+def test_e2b_keeps_its_package_exports_and_module_aliases() -> None:
+    from importlib import import_module
+
+    from reef.execution.sandbox import e2b
+
+    for alias in ("build", "compose"):
+        assert getattr(e2b, alias) is import_module(f"reef.execution.sandbox.agentenv.{alias}")
+    for alias in ("executor", "trial"):
+        assert getattr(e2b, alias) is import_module(f"reef.execution.sandbox.e2b.{alias}")
+    assert "build_image" not in e2b.__all__ and e2b.build_image is e2b.build.build_image
+
+
 def test_executor_config_and_the_e2b_module_do_not_require_the_e2b_package() -> None:
-    # The executor config imports the E2B executor for every deployment, and its package, reef.execution.sandbox.e2b,
-    # gives a subclass of Harbor's E2B environment. A base installation has no e2b package. The modules still import,
-    # a local executor is built and the E2B settings are read; only the E2B startup check names the missing extra.
+    # Selecting E2B can read its settings on a base install. Its preflight names the missing SDK.
     _assert_isolated_import(
         "import sys\n"
         "sys.modules['e2b'] = None\n"
@@ -402,7 +485,7 @@ def test_executor_config_and_the_e2b_module_do_not_require_the_e2b_package() -> 
         "from reef.execution.sandbox.e2b import E2BExecutor, KillOnTimeoutE2BEnvironment\n"
         "from reef.execution.sandbox.process import LocalExecutor, SandboxUnavailableError\n"
         "assert REMOTE_EXECUTORS['e2b'] is E2BExecutor and KillOnTimeoutE2BEnvironment.type() == 'e2b'\n"
-        "assert isinstance(build_executor({'executor': 'local'}), LocalExecutor)\n"
+        "assert isinstance(build_executor({'provider': 'none'}), LocalExecutor)\n"
         "executor = remote_executor('e2b', {'e2b_template': 'custom'}, {'E2B_API_KEY': 'key'})\n"
         "assert isinstance(executor, E2BExecutor) and executor.template == 'custom'\n"
         "try:\n"
@@ -458,7 +541,7 @@ def test_shared_trial_code_reads_prepared_images_without_a_provider_adapter() ->
     # their shared contract. Only a provider's trial environment imports the provider's adapter.
     shared = [
         path
-        for package in ("reef/evaluation", "reef/harness", "reef/train")
+        for package in ("reef/deploy/server", "reef/data", "reef/evaluation", "reef/harness", "reef/train")
         for path in sorted((REPO_ROOT / package).rglob("*.py"))
     ]
     shared += [REPO_ROOT / "reef/execution/sandbox/task_environment.py"]
@@ -490,41 +573,35 @@ def test_slime_training_component_import_does_not_load_megatron_stack() -> None:
     )
 
 
-def test_reef_package_dependencies_are_acyclic() -> None:
-    # Collapse submodules into their owning top-level Reef package. Walk all
-    # imports, including local and relative ones: delaying an import cannot
-    # turn a reversed dependency into a valid boundary.
-    graph: dict[str, set[str]] = {}
-    sources: dict[tuple[str, str], list[str]] = {}
-    root = REPO_ROOT / "reef"
-    owners = {
-        path.stem if path.is_file() else path.name for path in root.iterdir() if path.is_dir() or path.suffix == ".py"
-    }
-    for path in sorted(root.rglob("*.py")):
-        relative = path.relative_to(root)
-        owner = relative.parts[0].removesuffix(".py")
-        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
-        graph.setdefault(owner, set())
-        for target in _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package):
-            if target == "reef":
-                dependency = "__init__"
-            elif target.startswith("reef."):
-                dependency = target.split(".")[1]
-                if dependency not in owners:
-                    # Imports from the public facade depend on that facade,
-                    # even when the selected name is a class or constant.
-                    dependency = "__init__"
-            else:
-                continue
-            if dependency != owner:
-                graph[owner].add(dependency)
-                sources.setdefault((owner, dependency), []).append(f"{path.relative_to(REPO_ROOT)} -> {target}")
-    try:
-        tuple(TopologicalSorter(graph).static_order())
-    except CycleError as exc:
-        cycle = exc.args[1]
-        details = [source for left, right in pairwise(cycle) for source in sources.get((right, left), [])]
-        raise AssertionError(f"Reef package dependency cycle: {cycle}\n" + "\n".join(details)) from exc
+def test_reef_package_dependencies_are_acyclic(structure: ModuleType) -> None:
+    # Nested HTTP adapters are separate owners. Every cross-owner import still enters the graph.
+    assert structure.dependency_cycles(REPO_ROOT) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("control/domain.py", "reef.control.api.routes"),
+        ("inference/domain.py", "reef.inference.api.routes"),
+        ("control/api/routes.py", "reef.inference.api.routes"),
+    ],
+)
+def test_nested_http_ownership_keeps_reverse_edges_in_the_cycle_graph(
+    structure: ModuleType, tmp_path: Path, source: str, target: str
+) -> None:
+    for owner in ("control", "control/api", "inference", "inference/api"):
+        directory = tmp_path / "reef" / owner
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "__init__.py").write_text('"""Fixture package."""\n')
+    source_module = "reef." + source.removesuffix(".py").replace("/", ".")
+    target_path = tmp_path / (target.replace(".", "/") + ".py")
+    target_path.write_text(f"import {source_module}\n")
+    assert structure.dependency_cycles(tmp_path) == []
+    (tmp_path / "reef" / source).write_text(f"def load():\n    import {target}\n")
+    (error,) = structure.dependency_cycles(tmp_path)
+    assert "dependency cycle" in error
+    assert target in error and source_module in error
+    assert ".api" in error
 
 
 def test_storage_subpackages_import_in_one_direction() -> None:
@@ -585,7 +662,7 @@ def test_training_jobs_and_serving_import_require_no_model_framework() -> None:
         "sys.modules.update(dict.fromkeys(('ray', 'torch', 'slime', 'sglang', 'megatron'))); "
         "from reef.train.component import TrainingComponent, TrainingJob; "
         "from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime; "
-        "from reef.train.jobs import JobLoop; "
+        "from reef.control.trainers.job_loop import JobLoop; "
         "from reef.train.local_jobs import LocalJobComponent"
     )
 
@@ -594,7 +671,7 @@ def test_inference_recovery_requires_no_model_framework() -> None:
     _assert_isolated_import(
         "import sys; "
         "sys.modules.update(dict.fromkeys(('ray', 'torch', 'slime', 'sglang', 'megatron'))); "
-        "from reef.inference.recovery import InferenceControl"
+        "from reef.inference.engines.recovery import InferenceControl"
     )
 
 
@@ -603,7 +680,7 @@ def test_inference_contracts_import_only_lower_contracts_and_no_backend() -> Non
     # contract depend on an integration or on a module above it.
     allowed = {
         "interfaces.py": (),
-        "recovery.py": (),
+        "engines/recovery.py": (),
         "residency.py": ("reef.inference.interfaces",),
         "deployment.py": ("reef.inference.interfaces",),
         "registry.py": ("reef.inference.interfaces",),
@@ -638,10 +715,10 @@ def test_inference_backends_never_import_training_implementations() -> None:
 def test_inference_and_training_contracts_import_without_loading_backends() -> None:
     _assert_isolated_import(
         "import sys; "
-        "sys.modules.update(dict.fromkeys(('ray', 'torch', 'slime', 'sglang', 'megatron', 'reef.inference.sglang'))); "
+        "sys.modules.update(dict.fromkeys(('ray', 'torch', 'slime', 'sglang', 'megatron', 'reef.inference.engines.sglang'))); "
         "import reef.inference; from reef.inference import registry, serving; from reef.train import component; "
         "assert not [name for name in sys.modules "
-        "if name.startswith(('reef.inference.sglang.', 'reef.train.slime_backend'))]"
+        "if name.startswith(('reef.inference.engines.sglang.', 'reef.train.slime_backend'))]"
     )
 
 
@@ -666,8 +743,8 @@ def test_only_the_training_service_builds_a_training_component() -> None:
                 and called.value.id == "HarnessTrainingComponent"
             ):
                 built.setdefault(str(path.relative_to(REPO_ROOT)), []).append(called.attr)
-    assert built == {"reef/api/assembly/server.py": list(builders)}
-    assembly = ast.parse((REPO_ROOT / "reef/api/assembly/server.py").read_text(encoding="utf-8"))
+    assert built == {"reef/deploy/server/startup.py": list(builders)}
+    assembly = ast.parse((REPO_ROOT / "reef/deploy/server/startup.py").read_text(encoding="utf-8"))
     guarded = [
         ast.unparse(node.test)
         for node in ast.walk(assembly)
@@ -704,9 +781,9 @@ def test_task_generation_contracts_do_not_depend_on_their_consumers() -> None:
         (
             "reef.samples.generator.inputs",
             "reef.samples.generator",
-            ("reef.train", "reef.recipe", "recipes"),
+            ("reef.train", "reef.control.recipe", "recipes"),
         ),
-        ("reef.samples.generated_tasks.generator", "reef.recipe.generated_tasks", ("reef.train", "recipes")),
+        ("reef.samples.generated_tasks.generator", "reef.samples.generated_tasks", ("reef.train", "recipes")),
     ):
         module = importlib.import_module(module_name)
         imported = _imported_modules(ast.parse(inspect.getsource(module)), package=package)
@@ -776,7 +853,7 @@ def test_task_to_job_stage_depends_only_on_contracts_below_training() -> None:
         "reef.samples",
         "reef.storage.scenario.samples",
         "reef.storage.data.tasks",
-        "reef.train.sample2job",
+        "reef.train.jobs",
     )
     paths = [
         *sorted((REPO_ROOT / "reef" / "train" / "sample2job").rglob("*.py")),
@@ -802,7 +879,7 @@ KEPT_TRAINER_CONSTRUCTION_METHODS: frozenset[tuple[str, str, str]] = frozenset()
 def test_a_recipe_builds_no_trainer_and_no_pipeline() -> None:
     # A recipe is configuration (RFC #1390): the scenario factory reads its values and builds the trainers.
     found: set[tuple[str, str, str]] = set()
-    paths = [*(REPO_ROOT / "reef" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
+    paths = [*(REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
     for path in sorted(paths):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.ClassDef):
@@ -816,7 +893,7 @@ def test_a_recipe_builds_no_trainer_and_no_pipeline() -> None:
 
 
 #: The methods that loaded a recipe, or decided for the launcher and the training service, on a recipe class
-#: before RFC #1390 moved that work to ``reef.recipe.loading`` and ``reef.deploy.training``.
+#: before RFC #1390 moved that work to ``reef.control.recipe.loading`` and ``reef.deploy.training``.
 RECIPE_LOADING_METHODS = frozenset(
     {
         "from_environment",
@@ -837,7 +914,7 @@ def test_a_recipe_class_does_not_load_itself_and_has_no_underscore_method() -> N
     # recipe packages has a loading method. A recipe class, which is a class with a base whose name ends in
     # "Recipe", has no method whose name begins with an underscore either, other than a special method.
     found: set[tuple[str, str, str]] = set()
-    paths = [*(REPO_ROOT / "reef" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
+    paths = [*(REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
     for path in sorted(paths):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if not isinstance(node, ast.ClassDef):
@@ -876,7 +953,7 @@ HARNESS_JOB_CLASSES = frozenset(
     }
 )
 
-#: The names of ``HARNESS_JOB_CLASSES`` that ``reef/recipe/harness.py`` still calls; none is left.
+#: The names of ``HARNESS_JOB_CLASSES`` that ``reef/control/recipe/harness.py`` still calls; none is left.
 KEPT_HARNESS_JOB_CALLS: frozenset[str] = frozenset()
 
 
@@ -885,7 +962,7 @@ def test_a_recipe_builds_no_harness_backend_evaluator_or_policy() -> None:
     # of its jobs from the recipe's settings, so no recipe class defines a method that builds them, and no class
     # of the recipe packages defines a hook that builds fields or rewrites the config for the loader.
     found: set[tuple[str, str, str]] = set()
-    paths = [*(REPO_ROOT / "reef" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
+    paths = [*(REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
     for path in sorted(paths):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.ClassDef):
@@ -898,7 +975,7 @@ def test_a_recipe_builds_no_harness_backend_evaluator_or_policy() -> None:
     assert found == KEPT_HARNESS_CONSTRUCTION_METHODS
     # The harness recipe's module calls none of the classes, by a name or as an attribute.
     called: set[str] = set()
-    module = ast.parse((REPO_ROOT / "reef" / "recipe" / "harness.py").read_text(encoding="utf-8"))
+    module = ast.parse((REPO_ROOT / "reef" / "control" / "recipe" / "harness.py").read_text(encoding="utf-8"))
     for node in ast.walk(module):
         if isinstance(node, ast.Call):
             function = node.func
@@ -930,13 +1007,6 @@ LIVE_OBJECT_TYPES = frozenset(
 #: ``(file, class, member)`` of each field or method of a recipe package's class whose annotation names one of
 #: ``LIVE_OBJECT_TYPES`` on purpose, with the reason.
 KEPT_LIVE_OBJECT_ANNOTATIONS: dict[tuple[str, str, str], str] = {
-    ("reef/recipe/harness.py", "HarnessEvolutionRecipe", "models"): (
-        "configuration: the parsed evolution.models entries (URL, model name and key of each named model); "
-        "none is built from a runtime"
-    ),
-    ("reef/recipe/harness.py", "NamedModels", "read"): (
-        "the config reader of that field: it parses evolution.models entries from the config and the environment"
-    ),
     ("recipes/gepa/examples/aime/run.py", "RunService", "binding"): (
         "not a recipe class: the example's own service, which owns a dispatcher; the endpoint that a run reaches it by"
     ),
@@ -947,7 +1017,8 @@ KEPT_LIVE_OBJECT_ANNOTATIONS: dict[tuple[str, str, str], str] = {
 
 #: The methods that held, swapped or asked a live object on a recipe before RFC #1390 gave the live objects to
 #: ``reef.control.scenario.live_objects.LiveObjects``, and the three methods that a recipe may only define as a pure
-#: function of its configuration.
+#: function of its configuration. The deployment declares the components (``scenario_components``), so no recipe
+#: defines ``build_components``.
 LIVE_OBJECT_METHODS = frozenset(
     {
         "job_components",
@@ -964,21 +1035,10 @@ LIVE_OBJECT_METHODS = frozenset(
 #: ``(file, class, method)`` of each such method that is kept on purpose, with the reason. Each one reads the
 #: recipe's configuration fields alone; ``reef.control.scenario.live_objects`` adds what a live object knows.
 KEPT_LIVE_OBJECT_METHODS: dict[tuple[str, str, str], str] = {
-    ("reef/recipe/base.py", "Recipe", "build_components"): (
-        "pure configuration: declares no component; a record or tree recipe overrides it with its own components"
-    ),
-    ("reef/recipe/base.py", "Recipe", "default_start"): (
+    ("reef/control/recipe/base.py", "Recipe", "default_start"): (
         "pure configuration: the empty start; a tree recipe overrides it with the seed of its configuration"
     ),
-    ("reef/recipe/base.py", "WeightTrainingRecipe", "build_components"): (
-        "pure configuration: declares the weights component without kind and layout, which scenario_components "
-        "takes from the runtime and the training component; step 6 of RFC #1390 gives both a source in "
-        "configuration"
-    ),
-    ("reef/recipe/harness.py", "HarnessEvolutionRecipe", "build_components"): (
-        "pure configuration: the harness component of the adapter that evolution.adapter names"
-    ),
-    ("reef/recipe/harness.py", "HarnessEvolutionRecipe", "default_start"): (
+    ("reef/control/recipe/harness.py", "HarnessEvolutionRecipe", "default_start"): (
         "pure configuration: the seed tree that evolution.seed names"
     ),
 }
@@ -1003,7 +1063,7 @@ def test_a_recipe_class_holds_and_returns_no_live_object() -> None:
 
     annotated: set[tuple[str, str, str]] = set()
     methods: set[tuple[str, str, str]] = set()
-    paths = [*(REPO_ROOT / "reef" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
+    paths = [*(REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
     for path in sorted(paths):
         relative = str(path.relative_to(REPO_ROOT))
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
@@ -1026,7 +1086,7 @@ def test_a_recipe_class_holds_and_returns_no_live_object() -> None:
 COMPOSITE_RECIPE_METHODS = frozenset({"__post_init__"})
 
 #: The members that answered for the recipes of a composite before RFC #1390 made the composite a mapping. No
-#: recipe class of ``reef/recipe`` defines one: ``reef.recipe.composite.component_recipes`` gives the recipes of a
+#: recipe class of ``reef/control/recipe`` defines one: ``reef.control.recipe.composite.component_recipes`` gives the recipes of a
 #: deployment, and the owner of each result asks them.
 COMPOSITE_FAN_OUT_MEMBERS = frozenset(
     {
@@ -1043,7 +1103,7 @@ def test_a_composite_recipe_is_a_mapping_of_child_recipes() -> None:
     # no recipe class keeps a member that existed to give a caller the composite's answer.
     fan_out: set[tuple[str, str]] = set()
     composite_methods: set[str] | None = None
-    for path in sorted((REPO_ROOT / "reef" / "recipe").rglob("*.py")):
+    for path in sorted((REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py")):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if not isinstance(node, ast.ClassDef):
                 continue
@@ -1059,7 +1119,7 @@ def test_only_configuration_writes_a_default_start() -> None:
     # A new scenario's root comes from configuration (RFC #1390): a recipe's own ``default_start`` or the
     # ``default_start`` of a training backend's facts. No training component, and no other class of ``reef``,
     # defines the method, so no running component makes a root.
-    recipes = {("reef/recipe/base.py", "Recipe"), ("reef/recipe/harness.py", "HarnessEvolutionRecipe")}
+    recipes = {("reef/control/recipe/base.py", "Recipe"), ("reef/control/recipe/harness.py", "HarnessEvolutionRecipe")}
     others: list[tuple[str, str]] = []
     for path in sorted((REPO_ROOT / "reef").rglob("*.py")):
         relative = str(path.relative_to(REPO_ROOT))

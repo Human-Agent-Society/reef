@@ -3,7 +3,7 @@
 When sibling groups are ready (``samples.py``), the trainer of the scenario calls ``make_job_data`` with the
 samples of the next job: up to ``buffer_size`` samples, and the rest of each group that those touch. The job's
 data holds each sample with its group as ``group_id``. Each group is one comparison set: the ``tttd`` algorithm
-computes the advantage of an attempt from the rewards of its siblings (``recipes/tttd/advantages.py``).
+computes the advantage of an attempt from the rewards of its siblings (``reef.train.entropic_advantages``).
 
 A group whose attempts all have the same reward stays in the job's data: the stage keeps it for a well-defined
 zero-gradient step. TTT-Discover's own stage leaves such a group out when another group of the step trains.
@@ -15,7 +15,7 @@ import logging
 from dataclasses import replace
 
 from reef.core.trajectory.atif import trajectory_reward
-from reef.train.sample2job import Jobs
+from reef.train.jobs import Jobs
 from reef.train.types import JobData, Sample, TrajectorySample, trajectories
 
 logger = logging.getLogger(__name__)
@@ -43,16 +43,16 @@ class CoralJobData(Jobs):
         groups: dict[str, list[TrajectorySample]] = {}
         for sample in trajectories(data):
             groups.setdefault(coral_group_id(sample), []).append(sample)
-        # 2. Log each group's rewards.
+        # 2. Log each group's rewards. A metric is a number, so the group's parent goes to the log line.
         for parent, group in groups.items():
             rewards = tuple(trajectory_reward(sample) for sample in group)
+            logger.info("CORAL group %s: %d siblings, rewards %s", parent, len(group), rewards)
             if all(reward == rewards[0] for reward in rewards[1:]):
                 # Constant-reward group: keep it for a well-defined zero-gradient
                 # step rather than starving the barrier (mirrors TTTD's fallback).
                 logger.info("CORAL group %s has constant reward %s", parent, rewards[0])
-            self.experiment_logger.log(
+            self.log_metrics(
                 {
-                    "parent": parent,
                     "siblings": len(group),
                     "reward_min": min(rewards),
                     "reward_max": max(rewards),

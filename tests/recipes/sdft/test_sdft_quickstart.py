@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from tests.support.config_helpers import offline_pipeline
 
 from reef.core.reports import ReportValidationError
 from reef.testing import OfflinePipeline
@@ -19,7 +20,7 @@ QUICKSTART = REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart"
 @pytest.fixture
 def pipeline(monkeypatch: pytest.MonkeyPatch) -> OfflinePipeline:
     monkeypatch.setenv("REEF_TOKEN", "test-token")
-    return OfflinePipeline.from_deployment(QUICKSTART / "serve.yaml")
+    return offline_pipeline(QUICKSTART / "serve.yaml")
 
 
 def reported_call(pipeline: OfflinePipeline, question: str, answer: str, demonstration: str) -> None:
@@ -58,8 +59,15 @@ def test_four_reports_make_one_job_of_the_sdft_algorithm(pipeline) -> None:
 
     reported_call(pipeline, "What is 3 + 1?", "It is 4.", "Answer: 4")
     job = pipeline.next_job()
-    assert job is not None and job.parameters == {"objective": "sdft"}
-    signal = pipeline.prepare(job, "slime")
+    # The quickstart's backend is Slime: each job names Slime's built-in sdft algorithm, with the algorithm's
+    # options and the training hyperparameters of the recipe file's job-parameters.
+    assert job is not None
+    assert {key: value for key, value in job.parameters.items() if key != "options"} == {
+        "objective": "sdft",
+        "algorithm_options": {"divergence": "forward"},
+    }
+    assert job.parameters["options"]["global-batch-size"] == 4
+    signal = pipeline.prepare(job)
     assert (signal.action, signal.metrics) == ("train", {"steps": 1, "samples": 4})
 
 
@@ -73,4 +81,4 @@ def test_a_report_with_a_demonstration_of_another_type_is_refused(pipeline) -> N
 @pytest.mark.unit
 def test_the_client_reports_as_many_calls_for_a_step_as_a_job_holds(pipeline) -> None:
     client = (QUICKSTART / "client.py").read_text(encoding="utf-8")
-    assert f"REPORTS_PER_STEP = {pipeline.pipeline.sample2job.job_samples}" in client
+    assert f"REPORTS_PER_STEP = {pipeline.pipeline.jobs.job_samples}" in client

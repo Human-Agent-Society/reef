@@ -7,9 +7,9 @@ import time
 from dataclasses import replace
 
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.trajectory_uploads import HEADERS, TOKEN, UploadRecipe, dispatcher_for, upload_trajectories
+from tests.support.trajectory_uploads import DATA, HEADERS, TOKEN, UploadRecipe, dispatcher_for, upload_trajectories
 
-from reef.api.app import create_app
+from reef.control.api.app import create_app
 from reef.samples.service import RECORD_SELECTION_KIND, RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE, RecordSelection
 from reef.storage.coordination.work_queue import WorkItem, WorkQueue
 
@@ -69,8 +69,9 @@ def test_a_client_lists_the_samples_and_a_request_trains_the_ones_that_it_names(
             next_job = await (await client.get("/reef/scenarios/s/next-job", headers=AUTH)).json()
             assert (next_job["training_mode"], ids(next_job)) == ("auto", ["t1"])
 
-            switched = await client.post("/reef/scenarios/s/update", headers=AUTH, json={"training_mode": "manual"})
-            assert switched.status == 200, await switched.text()
+            # The pipeline's own switch, as a mount of the recipe in manual gives the new instance.
+            with dispatcher.registry.lock_for("s"):
+                dispatcher.registry.get("s").trainer.set_training_mode("manual")
             await upload_trajectories(client, HEADERS, "t2", "t3")
             for body in (
                 train_body("r0", "missing"),
@@ -103,6 +104,56 @@ def test_a_client_lists_the_samples_and_a_request_trains_the_ones_that_it_names(
                 while len(recipe.batches) < 2:
                     await asyncio.sleep(0.01)
             assert [sample.trajectory["session_id"] for sample in recipe.batches[1].samples] == ["t1"]
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+def test_a_request_trains_the_trajectories_of_the_sets_that_it_names(tmp_path):
+    recipe = UploadRecipe(training_mode="manual")
+    dispatcher = dispatcher_for(tmp_path, recipe)
+    train = {"x-reef-scenario": "s", **AUTH}
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
+            await upload_trajectories(client, HEADERS, "t1", "t2", "t3", "t4")
+            named = {"ids": ["t1", "t3"], "patch": {"trajectory_sets": ["day-1"]}}
+            assert (await client.post(f"{DATA}/metadata", headers=AUTH, json=named)).status == 200
+
+            unused = [{"name": "day-1", "scenario": "other"}]
+            for sets in ([{"name": "day-9"}], unused, [{"name": "day-1"}, {"name": "day-1"}], [{}], [], "day-1"):
+                refused = await client.post("/reef/train", headers=train, json={**train_body("r0"), "sets": sets})
+                assert refused.status == 400, sets
+
+            # The request trains its named samples and the set's trajectories, each once, in store order.
+            body = {**train_body("r1", "t4", "t1"), "sets": [{"name": "day-1"}]}
+            trained = await client.post("/reef/train", headers=train, json=body)
+            assert trained.status == 200, await trained.text()
+            # A resend keeps the samples of the first send, also after the set changed.
+            joined = {"ids": ["t2"], "patch": {"trajectory_sets": ["day-1"]}}
+            assert (await client.post(f"{DATA}/metadata", headers=AUTH, json=joined)).status == 200
+            again = await client.post("/reef/train", headers=train, json=body)
+            assert (again.status, (await again.json())["agent_record_id"]) == (200, "r1")
+            other = {**body, "samples": ["t2"]}
+            assert (await client.post("/reef/train", headers=train, json=other)).status == 409
+            async with asyncio.timeout(20):
+                while not recipe.batches:
+                    await asyncio.sleep(0.01)
+            assert [sample.trajectory["session_id"] for sample in recipe.batches[0].samples] == ["t1", "t3", "t4"]
+
+            # The request listing shows each request with its state; a cancelled one keeps its error.
+            waiting = await client.post("/reef/train", headers=train, json=train_body("r2", "t2"))
+            assert waiting.status == 200, await waiting.text()
+            cancelled = await client.post("/reef/scenarios/s/requests/r2/cancel", headers=AUTH, json={})
+            assert cancelled.status == 200, await cancelled.text()
+            listing = await (await client.get("/reef/scenarios/s/requests", headers=AUTH)).json()
+            first, second = listing["requests"]
+            assert (first["id"], first["sample_count"], first["state"] in ("queued", "consumed")) == ("r1", 3, True)
+            assert (second["id"], second["state"], second["error"]) == ("r2", "failed", "cancelled by request")
+            assert (await client.get("/reef/scenarios/missing/requests", headers=AUTH)).status == 404
 
     try:
         asyncio.run(run())
@@ -269,5 +320,47 @@ def test_sample_processing_counts_the_records_after_the_last_one_that_each_train
             queue.finish(SAMPLES_QUEUE, f"read-{number}", "w", result)
         expected = records.count("s", after_sequence=1) if components else None
         assert list_processing(dispatcher, "s")["records_waiting"] == expected
+    finally:
+        dispatcher.close()
+
+
+def test_a_scenario_whose_recipe_process_dies_starts_it_again_and_trains_on(tmp_path):
+    from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
+    from tests.support.trajectory_uploads import UploadComponent
+
+    from reef.control.recipe.host import RecipeChannel, SubprocessHost
+
+    recipe = UploadRecipe()
+    runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
+    live = replace(live_objects(UploadComponent(recipe.batches, recipe.start), runtime), recipe_host=SubprocessHost())
+    dispatcher = dispatcher_for(tmp_path, recipe, live=live)
+
+    def recipe_process() -> RecipeChannel:
+        channel = dispatcher.get_or_create_scenario("s").trainer.pipeline.recipe
+        assert isinstance(channel, RecipeChannel)
+        return channel
+
+    async def jobs_reach(count: int) -> None:
+        async with asyncio.timeout(30):
+            while len(recipe.batches) < count:
+                await asyncio.sleep(0.05)
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
+            assert (await upload_trajectories(client, HEADERS, "t1", "t2")).status == 201
+            await jobs_reach(1)
+            first = recipe_process()
+            first.kill()
+            # The next use of the recipe fails, the scenario is rebuilt, and its new recipe process replays the
+            # records and trains the next uploads.
+            assert (await upload_trajectories(client, HEADERS, "t3", "t4")).status == 201
+            await jobs_reach(2)
+            second = recipe_process()
+            assert second is not first and second.alive()
+            assert [sample.trajectory["session_id"] for sample in recipe.batches[1].samples] == ["t3", "t4"]
+
+    try:
+        asyncio.run(run())
     finally:
         dispatcher.close()

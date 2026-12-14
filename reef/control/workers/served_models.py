@@ -166,6 +166,7 @@ class ServedModelsPublisher(ServiceWorker):
                 aliases,
                 dict(current.served_beside()),
                 current.served_serving_config(),
+                model=current.named_model,
             )
         )
 

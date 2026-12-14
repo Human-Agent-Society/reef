@@ -1,6 +1,6 @@
 """The AIME driver: one embedded Reef server, GEPA's search, two sealed test passes.
 
-The method is the recipe (``gepa.yaml``); this file is only the benchmark
+The method is the recipe (``recipe.yaml``); this file is only the benchmark
 around it. It owns the Reef server in process, so every problem it
 solves is real recorded traffic against the served tree and the method
 reflects on transcripts it actually produced.
@@ -39,6 +39,7 @@ import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -47,18 +48,19 @@ from aiohttp import web
 import harness
 from harness import aime
 from harness.heldout import CheckpointedEvaluator
-from recipes.gepa import GEPA
-from recipes.gepa.algorithm import ARCHIVE_FILE, archive_for_job
-from recipes.gepa.archive import Archive
-from recipes.gepa.components import texts_of
-from recipes.gepa.recipe import GEPARecipe
-from reef.api.app import create_app
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.loading import load_config
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.config import recipe_config_from_file_layout
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.loading import build_recipe
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, harness_models
+from reef.control.trainers.job_loop import JobLoopState
 from reef.core.records_types import SCENARIO_HEADER, RequestType
 from reef.evaluation.harness import History, evaluation_selection
+from reef.execution.executor.config import role_executor_settings
 from reef.harness import run_task
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor
@@ -66,18 +68,20 @@ from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.sync import HARNESS_COMPONENT
 from reef.harness.tree import HarnessTree, TreePatch, render_tree
 from reef.inference.http import HttpInferenceHandler, InferenceProxyRuntime, provider_request_headers
-from reef.recipe.config import recipe_config_from_file_layout
-from reef.recipe.loading import build_recipe
 from reef.storage.scenario.records import RecordStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.component import HISTORY_DIR, HarnessTrainingComponent
+from reef.train.harness_backend.methods.gepa import GEPA
+from reef.train.harness_backend.methods.gepa.algorithm import ARCHIVE_FILE, archive_for_job
+from reef.train.harness_backend.methods.gepa.archive import Archive
+from reef.train.harness_backend.methods.gepa.components import texts_of
+from reef.train.harness_backend.settings import HarnessDeploymentSettings
 from reef.train.harness_backend.state import HarnessState
-from reef.train.jobs import JobLoopState
 
 HERE = Path(__file__).resolve().parent
 # run.sh exports these; the defaults repeat here so the module imports (and
-# the dry run works) without it. gepa.yaml interpolates REEF_WORK, so it has
+# the dry run works) without it. serve.yaml interpolates REEF_WORK, so it has
 # to be set before load_recipe reads the file, not before this import block.
 os.environ.setdefault("REEF_WORK", str(HERE / "work"))
 os.environ.setdefault("REEF_MODEL", "gpt-4.1-mini-2025-04-14")
@@ -96,7 +100,7 @@ COMPONENTS = ["rules", "skill"] if MULTI else ["rules"]
 # rendered models.json inside the run root.
 EMBEDDED_KEY = "reef-embedded"
 RUN_TIMEOUT_S = 600.0
-# Runs are independent: the evaluation's validation pass (gepa.yaml's
+# Runs are independent: the evaluation's validation pass (serve.yaml's
 # execution.evolution.workers), the driver's minibatch, and the test passes all run this
 # many at once. It only changes wall time, never sampling or scoring.
 WORKERS = int(os.environ["REEF_GEPA_WORKERS"])
@@ -106,16 +110,16 @@ RESULTS = HERE / "results" / "quickstart-seed-0-2026-09-01" / "manifest.json"
 
 def load_recipe(
     tasks: list[str], *, api_key: str, seed: int = 0, trainset_size: int
-) -> tuple[str, GEPARecipe, LiveObjects]:
-    """The name of the recipe gepa.yaml declares, the recipe with the validation split filled in, and the live
-    objects that run it: the runtime and the harness training component.
+) -> tuple[str, HarnessEvolutionRecipe, LiveObjects]:
+    """The name of the recipe recipe.yaml declares, the recipe with the validation split filled in, and the
+    live objects that run it: the runtime and the harness training component, from serve.yaml's harness section.
 
     This driver is the deployment: it owns the provider endpoint and holds it
     as the runtime, the way ``reef.upstream_url`` does in a served
     deployment. The method never sees the endpoint or the key.
     """
-    config = load_config(HERE / "gepa.yaml")
-    sections = recipe_config_from_file_layout(config)
+    config = load_config(HERE / "serve.yaml")
+    sections = recipe_config_from_file_layout(load_config(HERE / "recipe.yaml"))
     evolution = dict(sections["evolution"])
     evolution["evaluation"] = {**evolution["evaluation"], "tasks": tasks}
     # One --seed drives both random draws, the parent sampling and the minibatch order, which the method plans
@@ -138,28 +142,30 @@ def load_recipe(
         api_key=api_key,
         inference_timeout_s=RUN_TIMEOUT_S,
     )
+    # The deployment's harness section: the recipe checks its seed tree against the adapter.
+    sections["harness"] = dict(config["harness"])
     recipe = build_recipe(str(sections["implementation"]), config=sections)
-    if not isinstance(recipe, GEPARecipe):
-        raise SystemExit("gepa.yaml must name the GEPA recipe, recipes.gepa.recipe:GEPARecipe")
-    # The recipe is configuration; the harness training component builds the method and the scorer from it. The
-    # method is GEPA: the recipe class names it.
-    built = HarnessTrainingComponent.from_settings(
-        recipe.harness_settings(), harness_models(recipe, LiveObjects(runtime=runtime)), environ=os.environ
+    if not isinstance(recipe, HarnessEvolutionRecipe) or recipe.method_reference().plugin_class is not GEPA:
+        raise SystemExit(
+            "recipe.yaml must name the harness evolution recipe, reef.control.recipe.harness:HarnessEvolutionRecipe, "
+            "with evolution.method gepa"
+        )
+    # The deployment's harness section builds the component; the component builds the method and the scorer of
+    # each job from the recipe's job settings. The method is GEPA, which the recipe file names.
+    deployment = HarnessDeploymentSettings.from_config(config["harness"], setting="harness")
+    component = HarnessTrainingComponent.from_settings(
+        deployment,
+        harness_models(deployment, LiveObjects(runtime=runtime), os.environ, model_name=None),
+        environ=os.environ,
+        worker_executor=role_executor_settings(config, "evolution"),
     )
+    built = component.job_objects(recipe.job_settings())
     # Importable classes alone do not carry the driver's registered answers into spawn or Ray workers. The
     # example's own hooks become one snapshot of the answers and contexts; a hook the config names otherwise stays.
     snapshot = aime.AIMEScorer(aime.ANSWERS, aime.CONTEXTS)
     scorer = snapshot if isinstance(built.scorer, aime.AIMEAnswerScorer) else built.scorer
     feedback = snapshot if isinstance(built.method.feedback, aime.AIMEFeedback) else built.method.feedback
-    component = HarnessTrainingComponent(
-        built.settings,
-        built.models,
-        method=GEPA(built.method.settings, feedback),
-        executor=built.executor,
-        scorer=scorer,
-        collector=built.collector,
-        agent=built.agent,
-    )
+    component.add_job_objects(replace(built, method=GEPA(built.method.settings, feedback), scorer=scorer))
     return (
         recipe.name,
         recipe,
@@ -176,16 +182,17 @@ def harness_component(live: LiveObjects) -> HarnessTrainingComponent:
 
 
 @contextmanager
-def worker_runtime(recipe: GEPARecipe, live: LiveObjects):
+def worker_runtime(recipe: HarnessEvolutionRecipe, live: LiveObjects):
     """Ship only the example's harness package; nodes provide Reef and Pi.
 
     Ray reads RAY_ADDRESS when set; without it, start a local Ray runtime.
     Do not tear down an externally owned runtime when embedding this driver.
     """
-    scorer = harness_component(live).scorer
+    component = harness_component(live)
+    scorer = component.job_objects(recipe.job_settings()).scorer
     if scorer is None:
         raise TypeError("the example's evaluation needs a scorer")
-    selection, _ = evaluation_selection(scorer, recipe.worker_executor)
+    selection, _ = evaluation_selection(scorer, component.worker_executor)
     if selection.settings.backend != "ray":
         yield
         return
@@ -230,7 +237,7 @@ class RunService:
         *,
         scenario: str,
         recipe_name: str,
-        recipe: GEPARecipe,
+        recipe: HarnessEvolutionRecipe,
         live: LiveObjects,
         run_dir: Path,
         upstream_url: str,
@@ -245,12 +252,12 @@ class RunService:
         self.port = port
         self.base_url = f"http://127.0.0.1:{port}"
         self.dispatcher = Dispatcher(
-            recipe,
             InMemoryRepositoryBackend.factory(directory=run_dir / "artifacts"),
             live=live,
             local_artifact_dir=run_dir / "staged",
             scenario_storage=SQLiteScenarioStorage(run_dir / "reef-data"),
             coordination=memory_coordination(),
+            recipes=FixedRecipe(recipe),
         )
         self.app = create_app(
             self.dispatcher,
@@ -309,7 +316,8 @@ class RunService:
 
     def history(self) -> History:
         """The scenario's harness history (every candidate, run and decision) as the latest step left it."""
-        return History(self.recipe.evolution.component_state_dir(self.scenario, HARNESS_COMPONENT) / HISTORY_DIR)
+        state_dir = harness_component(self.live).settings.component_state_dir(self.scenario, HARNESS_COMPONENT)
+        return History(state_dir / HISTORY_DIR)
 
     def records(self) -> RecordStore:
         scenario = self.dispatcher.get_or_create_scenario(self.scenario)
@@ -486,7 +494,9 @@ def search(
     print(f"stopped after {budget} rounds without reaching the metric-call budget")
 
 
-def test_passes(service: RunService, recipe: GEPARecipe, client: Any, binary: str, testset: list) -> dict[str, float]:
+def test_passes(
+    service: RunService, recipe: HarnessEvolutionRecipe, client: Any, binary: str, testset: list
+) -> dict[str, float]:
     """The sealed split, once on the seed tree and once on the served one."""
     evaluator = CheckpointedEvaluator(WORK / "heldout", workers=WORKERS)
     tasks = [str(example["input"]) for example in testset]
@@ -521,7 +531,7 @@ def main() -> None:
     trainset, valset, testset = aime.load_aime_splits()
     tasks = [str(example["input"]) for example in valset]
     if args.dry_run:
-        # A dry run proves the recipe boots from gepa.yaml with the real
+        # A dry run proves the recipe boots from recipe.yaml with the real
         # validation set; the placeholder credential is never sent anywhere.
         recipe_name, _, _ = load_recipe(tasks, api_key="dry-run", seed=args.seed, trainset_size=len(trainset))
         plan = {

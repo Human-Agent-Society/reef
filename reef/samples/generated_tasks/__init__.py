@@ -1,7 +1,8 @@
-"""Generated tasks: the samples class of the generated-task recipe, which trains on the tasks that a generator makes.
+"""Generated tasks: the samples class of a recipe that trains on the tasks that a generator makes.
 
-The recipe itself, with the jobs class that control runs, is ``reef.recipe.generated_tasks``. This package is the
-part that control's samples worker runs:
+A recipe file mounts the method: ``GeneratedTaskSamples`` and the jobs class
+``reef.train.jobs.generated_tasks.GeneratedTaskJobData`` in its pipeline. This package is the part that the samples
+service runs:
 
 - ``generator``: the contract of the task generator: ``TaskGenerator``, its
   durable state ``GeneratorState``,
@@ -14,9 +15,10 @@ part that control's samples worker runs:
   sessions, starts each task-generation round when it is due, and hands the saved train tasks
   to the sample store.
   ``StoredGeneratorState`` is the generator's state in the scenario's task store.
-- ``generation``: on the stage's worker. ``GenerationRunner`` owns
-  generation, validation, task publication and result delivery. The module also holds the generation jobs and
-  the lookups of the generations in the task store.
+- ``generation``: ``GenerationRunner`` owns generation, validation, task publication and result delivery; the
+  samples service runs it, or control in a process without that service. The module also holds the generation
+  jobs with their JSON forms, ``LaterGenerations``, where the stage keeps its jobs for control to run, and the
+  lookups of the generations in the task store.
 - ``results``: each train task's first rollout result and the generations
   delivered to the generator, kept in the task store's documents.
 - ``training``: how the stage trains its train tasks (``TaskTraining``): once

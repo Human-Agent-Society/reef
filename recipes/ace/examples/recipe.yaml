@@ -1,0 +1,28 @@
+# The recipe file of the ACE example, for serve.yaml beside this file. Once Reef serves, mount it on a scenario from
+# the repository root (the seed path is relative to it):
+#   reef scenario mount ace recipes/ace/examples/recipe.yaml
+# The model that the scenario serves and its runs call.
+model: ${ACE_MODEL:?}
+recipe:
+  # The harness evolution recipe runs Reef's built-in method ace, and keeps each valid playbook without running a
+  # task (evolution.evaluation.policy: none).
+  implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
+
+  config:
+    evolution:
+      # The first tree: base rules that the agent reads from the first
+      # snapshot. The method adds its playbook block below them and keeps
+      # them unchanged.
+      seed: recipes/ace/examples/seed
+      # One reported session is one trace. The default job_samples of 1 makes one trace one step.
+      method:
+        module: ace
+        config:
+          # As in the paper, one model plays every role: the served model is
+          # the Reflector and the Curator too.
+          model: served
+          max_bullets: 100
+          prune_margin: 2
+      # ACE has no selection step: the helpful and harmful counts remove a bad bullet.
+      evaluation:
+        policy: none

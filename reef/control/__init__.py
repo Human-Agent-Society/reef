@@ -20,7 +20,12 @@ hold the dispatcher, the process-wide owner of every scenario:
 
 ``workers`` holds the background workers that the dispatcher runs.
 
-Request handling lives in ``reef.api``; this package is transport-free.
+``recipe`` holds the recipe contract that control runs on each scenario: the base recipe classes, their loading, and
+the decision interface between control and a recipe. A scenario mounts a recipe at runtime: a recipe file over
+``WeightTrainingRecipe``, or a class of the cookbook that subclasses these classes.
+
+``api`` is the entry layer that serves HTTP requests. The dispatcher, workers,
+operations and scenarios remain transport-independent and never import it.
 
 Lock order: cycle locks, then a scenario's registry lock, then the
 coordination lock of ``workers.training``, then the training errors lock.

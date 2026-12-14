@@ -7,11 +7,10 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.objectives import SLIME_OBJECTIVES
+from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.samples import made_task
 from tests.support.trajectories import policy_trajectory, recorded_trajectory
 
-from reef.api.streaming import stream_record
 from reef.core import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.atif import (
@@ -21,6 +20,7 @@ from reef.core.trajectory.atif import (
     source_record_id,
     trajectory_reward,
 )
+from reef.inference.api.streaming import stream_record
 from reef.inference.interfaces import InferenceStream
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
@@ -78,9 +78,11 @@ def test_algorithms_consume_json_roundtripped_atif_with_identical_payloads(algor
     loaded = JobData(
         "batch", tuple(replace(item, trajectory=json.loads(json.dumps(item.trajectory))) for item in items)
     )
-    prepared = prepare_slime_job(loaded, algorithm, {}, SCHEDULING, step_size=STEP_SIZE, objectives=SLIME_OBJECTIVES)
+    prepared = prepare_slime_job(
+        loaded, SLIME_ALGORITHMS.get(algorithm, algorithm), {}, SCHEDULING, step_size=STEP_SIZE
+    )
     assert prepared == prepare_slime_job(
-        original, algorithm, {}, SCHEDULING, step_size=STEP_SIZE, objectives=SLIME_OBJECTIVES
+        original, SLIME_ALGORITHMS.get(algorithm, algorithm), {}, SCHEDULING, step_size=STEP_SIZE
     )
     assert loaded.samples[0].training["artifact_id"] == "weights-1"
 
@@ -185,7 +187,7 @@ def test_existing_algorithms_reject_tasks_without_consuming_or_changing_state(al
     batch = JobData("mixed", (replace(captured_trajectory(), group_id="a"), TaskSample(Path("tasks/example"))))
     state = {"steps": 3}
     with pytest.raises(TypeError, match="unsupported sample 1"):
-        prepare_slime_job(batch, algorithm, state, SCHEDULING, step_size=STEP_SIZE, objectives=SLIME_OBJECTIVES)
+        prepare_slime_job(batch, SLIME_ALGORITHMS.get(algorithm, algorithm), state, SCHEDULING, step_size=STEP_SIZE)
     assert state == {"steps": 3}
     assert isinstance(batch.samples[1], TaskSample)
 
@@ -193,12 +195,13 @@ def test_existing_algorithms_reject_tasks_without_consuming_or_changing_state(al
 def test_policy_backend_reports_missing_training_data_without_inventing_tokens():
     item = atif_item()
     prepared = prepare_slime_job(
-        JobData("plain", (item,)), "sao", {}, SCHEDULING, step_size=STEP_SIZE, objectives=SLIME_OBJECTIVES
+        JobData("plain", (item,)), SLIME_ALGORITHMS["sao"], {}, SCHEDULING, step_size=STEP_SIZE
     )
     from reef.train.slime_backend.data_builder import to_slime_rollout_data
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
     with pytest.raises(ValueError, match="training tensors"):
-        to_slime_rollout_data(prepared.payload, SLIME_OBJECTIVES)
+        to_slime_rollout_data(prepared.payload, resolve_loss_family(SLIME_ALGORITHMS["sao"]))
     assert item.training == {}
 
 
@@ -210,8 +213,8 @@ def test_groups_preserve_row_and_advantage_order():
     batch = JobData("groups", items)
     assert trajectories(batch) == items
     assert trajectory_groups(batch) == (items[:3], items[3:])
-    from recipes.tttd.advantages import adaptive_entropic_advantages
-    from recipes.tttd.slime.algorithm import TttdAlgorithm
+    from reef.train.entropic_advantages import adaptive_entropic_advantages
+    from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
 
     algorithm = TttdAlgorithm()
     expected = tuple(
@@ -249,7 +252,7 @@ def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job(
     from reef.control.trainers.pipeline import TrainingPipeline
     from reef.samples import ReportSamples
     from reef.samples.context import PipelineContext
-    from reef.train.sample2job import Jobs
+    from reef.train.jobs import Jobs
 
     class MixedTasks(ReportSamples):
         exclusive_sources = True
@@ -270,7 +273,7 @@ def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job(
     processor = TrainingPipeline(
         context,
         samples=MixedTasks(context),
-        sample2job=MixedJobData(context, None, None),
+        jobs=MixedJobData(context, None, None),
     )
     for index, payload in enumerate(
         ({"messages": [{"role": "user", "content": "hi"}]}, {"task_path": "tasks/example"})
@@ -308,7 +311,7 @@ def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job(
 @pytest.mark.parametrize("algorithm", ["sao", "openclawrl"])
 def test_independent_algorithms_ignore_group_metadata(algorithm):
     batch = JobData("grouped", tuple(replace(captured_trajectory(str(index)), group_id="a") for index in range(2)))
-    result = prepare_slime_job(batch, algorithm, {}, SCHEDULING, step_size=STEP_SIZE, objectives=SLIME_OBJECTIVES)
+    result = prepare_slime_job(batch, SLIME_ALGORITHMS.get(algorithm, algorithm), {}, SCHEDULING, step_size=STEP_SIZE)
     assert result.payload["rollout_ids"] == [0, 1]
     assert result.payload["producing_artifact_ids"] == ["weights-1", "weights-1"]
 
