@@ -12,7 +12,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import changed_rules, harness_recipe, rebuilt_recipe
 from tests.support.harness_service import EchoInference, harness_dispatcher
 
-from reef.api.app import create_app
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.stages import PipelineSettings

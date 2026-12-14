@@ -13,7 +13,6 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.inference import wait_for_inference
 from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
 
-from reef.api.app import RequestHandling, create_app
 from reef.artifact import (
     Artifact,
     ArtifactError,
@@ -23,6 +22,7 @@ from reef.artifact import (
     Repository,
 )
 from reef.artifact.components import ComponentSpec, ScenarioComponents
+from reef.control.api.app import RequestHandling, create_app
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.recipe import Recipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
@@ -1226,7 +1226,7 @@ def test_tag_headers_ride_the_inference_record_and_nothing_else() -> None:
     The streaming path builds its own record and carries the tags as well: a streaming agent-loop call is exactly
     the one a correlating processor needs.
     """
-    from reef.api.wire import parse_request_headers, with_request_tags
+    from reef.core.http.wire import parse_request_headers, with_request_tags
 
     headers = {
         "x-reef-scenario": "math",

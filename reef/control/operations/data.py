@@ -11,7 +11,7 @@ to a scenario, or removes one, follows the same order:
    ``SYNC_WAIT_SECONDS`` for the syncs to end. The response says whether they ended (``synced``); a sync that did
    not end runs when control takes it, or when the scenario opens.
 
-No aiohttp types appear here. ``reef.api.routes.data`` adapts it to HTTP.
+No aiohttp types appear here. ``reef.control.api.routes.data`` adapts it to HTTP.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from harbor.models.task.task import Task as HarborTaskLoader
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_archive
 from reef.control.scenario.live_objects import refuses_images
-from reef.core.errors import ReefError
+from reef.core.errors import ServiceUnavailableError
 from reef.core.job_data import TrajectorySample
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.core.trajectory.atif import has_image_content
@@ -68,7 +68,7 @@ SYNC_WAIT_SECONDS = 30.0
 SYNC_POLL_SECONDS = 0.05
 
 
-class DataStoreUnavailableError(ReefError):
+class DataStoreUnavailableError(ServiceUnavailableError):
     """The deployment has no data store, so it serves no data route."""
 
 

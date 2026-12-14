@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from reef.core.errors import ReefError
+from reef.core.errors import ResourceConflictError
 from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation
 from reef.core.values import JsonValue
 
@@ -32,11 +32,11 @@ EVALUATION_STATES: tuple[EvaluationState, ...] = ("queued", "running", "finished
 EVALUATION_STOP_REASONS = ("cancelled", "failure_stop", "service_stopped", "rollouts_lost")
 
 
-class EvaluationStateConflictError(ReefError):
+class EvaluationStateConflictError(ResourceConflictError):
     """An evaluation is not in the state that a change of state needs, or does not exist."""
 
 
-class EvaluationStartConflictError(ReefError):
+class EvaluationStartConflictError(ResourceConflictError):
     """A start ID is already in use, or its evaluation has a different request."""
 
 

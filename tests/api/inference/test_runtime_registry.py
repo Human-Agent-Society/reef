@@ -6,10 +6,9 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.inference import wait_for_inference
 
-from reef.api.app import create_app
-from reef.api.assembly.server import deployment_objects
 from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
 from reef.control.scenario.factory import FixedRecipe, ModelStart
@@ -17,6 +16,7 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.served_models import ServedArtifact
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server.startup import deployment_objects
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler, InferenceRuntime
 from reef.inference.local_engine import LocalEngineRuntime

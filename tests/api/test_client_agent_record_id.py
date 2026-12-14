@@ -13,7 +13,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.records import memory_records
 
-from reef.api.app import create_app
+from reef.control.api.app import create_app
 from reef.control.dispatcher import build_default_dispatcher
 from reef.core import AgentRecord, RequestType
 from reef.storage.scenario.records import RecordConflictError

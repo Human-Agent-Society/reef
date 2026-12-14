@@ -18,9 +18,9 @@ request carried by a job's data. ``reasoning`` splits a sampled reply into its
 reasoning and its answer for ``reef.inference.chat`` and ``reef.integration.tinker.sampling``;
 ``reef.inference`` imports ``reef.integration.tinker``, but the split is here because training
 imports ``reef.integration.tinker`` and never ``reef.inference``.
-Anything with one consumer stays in that consumer — the ``x-reef-*`` header
-parsing and the HTTP report envelope live in ``reef/api/wire.py`` — while the
-typed report *body* is ``reports/`` here because four packages parse it.
+``http/`` holds common HTTP utilities. Its ``wire`` module parses ``x-reef-*`` headers
+and report envelopes. The shared report body lives in ``reports/``.
+Importing core does not construct a service or load the web server.
 ``trajectory/`` builds, links and renders the ATIF trajectories that the samples
 classes, the stores and the training components all read.
 

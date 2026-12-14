@@ -6,6 +6,7 @@ weight-training backend.
 
 import ast
 import importlib
+import re
 import shutil
 from pathlib import Path
 from types import ModuleType
@@ -79,6 +80,72 @@ def test_a_tree_that_agrees_with_its_page_passes(structure: ModuleType, reposito
     assert structure.check(repository) == []
 
 
+@pytest.fixture
+def nested_repository(repository: Path, structure: ModuleType) -> Path:
+    page = PAGE.replace(
+        "The loaded scenarios.\n",
+        "The loaded scenarios.\n\n- **`control/`**: scenario domain.\n  - `api/`: Entry HTTP adapter.\n",
+    ).replace(
+        "The capabilities.\n",
+        "The capabilities.\n\n- **`inference/`**: model domain.\n  - `api/`: Entry HTTP adapter.\n"
+        "- **`routing/`**: model routing.\n",
+    )
+    write(repository / structure.PAGE, page)
+    for name in ("control", "control/api", "inference", "inference/api", "routing"):
+        write(repository / "reef" / name / "__init__.py", '"""Fixture package."""\n')
+    for name in ("control", "inference", "routing"):
+        write(repository / "reef" / name / "domain.py", "from reef.core import values\n")
+    write(repository / "reef/control/api/routes.py", "from reef.control import domain\n")
+    write(
+        repository / "reef/inference/api/routes.py",
+        "from reef.inference import domain\nfrom reef.control import domain as control_domain\n",
+    )
+    for theme, diagram in structure.DIAGRAMS.items():
+        write(repository / diagram, structure.render(structure.read_structure(page), theme))
+    return repository
+
+
+@pytest.mark.unit
+def test_nested_http_adapters_can_import_lower_domains(structure: ModuleType, nested_repository: Path) -> None:
+    assert structure.check(nested_repository) == []
+
+
+@pytest.mark.unit
+def test_nested_http_adapter_labels_fit_their_diagram_boxes(structure: ModuleType, nested_repository: Path) -> None:
+    page = structure.read_structure((nested_repository / structure.PAGE).read_text())
+    for theme in structure.DIAGRAMS:
+        drawing = structure.render(page, theme)
+        assert drawing.count("api/ (Entry)</text>") == 2
+        widths = re.findall(r'<rect x="\d+" y="\d+" width="(\d+)" height="\d+" rx="6"', drawing)
+        assert widths
+        label_width = round(len("api/ (Entry)") * structure.PART_SIZE * structure.GLYPH_WIDTH + 28)
+        assert min(map(int, widths)) >= label_width
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("source", "statement", "owner", "adapter"),
+    [
+        ("control/domain.py", "from .api import routes", "control", "control.api"),
+        ("inference/domain.py", "from .api import routes", "inference", "inference.api"),
+        ("control/domain.py", "from reef.inference.api import routes", "control", "inference.api"),
+        ("routing/domain.py", "from reef.inference import api", "routing", "inference.api"),
+        ("control/api_helpers.py", "from reef.control.api import routes", "control", "control.api"),
+    ],
+)
+def test_domain_imports_of_nested_http_adapters_remain_upward(
+    structure: ModuleType, nested_repository: Path, source: str, statement: str, owner: str, adapter: str
+) -> None:
+    write(nested_repository / "reef" / source, "def load():\n    " + statement + "\n")
+    errors = structure.check(nested_repository)
+    assert any(
+        f"reef/{source} imports " in error
+        and f": {owner} (" in error
+        and f"{adapter} (Entry), a higher layer" in error
+        for error in errors
+    )
+
+
 @pytest.mark.unit
 def test_each_disagreement_with_the_code_is_reported(structure: ModuleType, repository: Path) -> None:
     write(repository / "reef/execution/__init__.py", '"""Workers."""\n')
@@ -89,7 +156,7 @@ def test_each_disagreement_with_the_code_is_reported(structure: ModuleType, repo
 
     errors = structure.check(repository)
 
-    assert errors == [
+    assert [error for error in errors if not error.startswith("Reef package dependency cycle:")] == [
         f"reef/execution/ is missing from {structure.PAGE}",
         f"{structure.PAGE} is missing reef/api/pages/",
         f"{structure.PAGE} names reef/api/routes/, which is not a subpackage",
@@ -98,6 +165,7 @@ def test_each_disagreement_with_the_code_is_reported(structure: ModuleType, repo
         "reef/core/facade.py imports recipes.sao: reef never imports a method or an example",
         "reef/core/upward.py imports reef.api.pages: core (Foundation) imports from api (Entry), a higher layer",
     ]
+    assert sum(error.startswith("Reef package dependency cycle:") for error in errors) == 1
 
 
 @pytest.mark.unit
@@ -155,7 +223,7 @@ def package_names(directory: Path) -> set[str]:
 
 @pytest.mark.unit
 def test_each_queue_service_defines_the_contracts_of_its_queues_in_its_service_worker() -> None:
-    from reef.api.contracts import QUEUES
+    from reef.data.contracts import QUEUES
 
     for service, path in SERVICE_WORKERS.items():
         tree = ast.parse((REPO_ROOT / path).read_text(encoding="utf-8"))

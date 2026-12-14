@@ -5,7 +5,7 @@ Reef assembles the processes it starts: the Reef server, which runs the services
 inference and training processes, and the generator of a ``generator`` section. A recipe
 reaches a server that Reef does not start through its endpoint. All processes share the
 executor lifecycle, readiness and cleanup machinery. The Reef server's app is assembled in
-:mod:`reef.api.assembly.server`.
+:mod:`reef.deploy.server.startup`.
 
 Module responsibilities (the configuration itself, its settings, loading and layout, lives in ``reef.config``):
     cli: CLI help, dotted override syntax and precedence.
@@ -14,6 +14,7 @@ Module responsibilities (the configuration itself, its settings, loading and lay
     execution: Process checks and executor selection.
     diagnostics: Resolved settings and their sources for the startup log.
     process / guard: Worker process lifecycle and remote-owner cleanup.
+    server: Builds the selected service or the combined application from resolved settings.
     orchestrator: Launch coordination and supervision. ``service_process`` is the Reef server's entrypoint.
 
 Shared type conversion lives in ``reef.core.config``; native argument encoding
@@ -29,13 +30,13 @@ from reef.deploy.orchestrator import DeployStartupError, load_service_settings, 
 
 
 def build_app(settings, **kwargs):
-    from reef.api.assembly.server import build_app as _build_app
+    from reef.deploy.server.startup import build_app as _build_app
 
     return _build_app(settings, **kwargs)
 
 
 def build_dispatcher(settings, **kwargs):
-    from reef.api.assembly.server import build_dispatcher as _build_dispatcher
+    from reef.deploy.server.startup import build_dispatcher as _build_dispatcher
 
     return _build_dispatcher(settings, **kwargs)
 

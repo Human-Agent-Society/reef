@@ -8,9 +8,9 @@ import pytest
 from tests.support.job_data import FixedBatches
 from tests.support.trajectories import policy_trajectory
 
-from reef.api.assembly.server import build_data_store
 from reef.config.settings import ServiceSettings
 from reef.core.job_data import JobData, TaskFiles, TaskSample
+from reef.deploy.server.startup import build_data_store
 from reef.storage.data.job_data import (
     JOB_FILE,
     SAMPLES_FILE,

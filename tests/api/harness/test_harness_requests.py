@@ -24,7 +24,7 @@ from tests.support.records import memory_records
 from tests.support.samples_service import make_samples
 from tests.support.trainers import recipe_trainer
 
-from reef.api.app import create_app
+from reef.control.api.app import create_app
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario import Scenario
 from reef.control.scenario.live_objects import LiveObjects

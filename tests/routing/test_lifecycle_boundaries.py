@@ -16,10 +16,10 @@ import yaml
 from aiohttp.test_utils import TestClient, TestServer
 from tests.routing.routing_fakes import ControllerCase, FakeControl, FakeRuntime, opened, routing_dispatcher
 
-from reef.api.app import create_app
-from reef.api.lifecycle import REQUEST_ACCEPTANCE
 from reef.config.settings import ServiceSettings
+from reef.control.api.app import create_app
 from reef.deploy import orchestrator
+from reef.routing.lifecycle import REQUEST_ACCEPTANCE
 from reef.routing.managed.containers import ContainerEvent
 from reef.routing.managed.deployment_controller import RoutingDeploymentController, RoutingDeploymentError
 from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingControlError

@@ -72,7 +72,7 @@ def test_recipe_symbols_are_removed_in_favor_of_processors_and_trainer() -> None
         # Alternate module spellings stay absent: the entity is AgentRecord and
         # its store is RecordStore, both exported from their canonical modules.
         "reef.core.agent_record",
-        "reef.api.routes.agent_record",
+        "reef.control.api.routes.agent_record",
         # The package holds the code of one run, not tasks: it is reef.harness.runs.
         "reef.harness.tasks",
         # The built-in recipe classes are recipe files over WeightTrainingRecipe.
@@ -136,7 +136,7 @@ def test_readme_names_are_exported() -> None:
 def test_dead_accessors_and_symbols_are_removed() -> None:
     import reef.core
     import reef.core.errors
-    from reef.api.request_handling import RequestHandling
+    from reef.control.api.request_handling import RequestHandling
     from reef.control.dispatcher import Dispatcher
     from reef.control.scenario.scenario import Scenario
 
@@ -167,14 +167,14 @@ def test_naming_unification_renames_are_complete() -> None:
     assert not hasattr(Scenario, "algorithm")
     assert not hasattr(Scenario, "objective")
     # Route registration follows the records vocabulary.
-    import reef.api.routes as routes
+    import reef.control.api.routes as routes
 
     assert not hasattr(routes, "register_agent_record_routes")
     assert hasattr(routes, "register_record_routes")
     # "Service" names a service of a deployment; the request handling of an app is not one.
-    import reef.api.app as api_app
+    import reef.control.api.app as api_app
 
-    assert importlib.util.find_spec("reef.api.request_service") is None
+    assert importlib.util.find_spec("reef.control.api.request_service") is None
     assert not hasattr(api_app, "RequestService")
     assert hasattr(api_app, "RequestHandling")
 

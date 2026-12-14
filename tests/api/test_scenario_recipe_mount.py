@@ -19,16 +19,16 @@ from tests.support.harness_jobs import evolution_config
 from tests.support.recipe_files import SFT_MOUNT, WEIGHT_TRAINING_RECIPE
 from tests.support.recipe_sources import tar_gz
 
-from reef.api.app import get_dispatcher
-from reef.api.assembly import server as assembly
-from reef.api.auth import evaluation_token_for
 from reef.artifact import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
+from reef.control.api.app import get_dispatcher
 from reef.control.recipe import WeightTrainingRecipe
 from reef.control.recipe.sources import source_digest
+from reef.core.http.auth import evaluation_token_for
 from reef.core.values import deep_merge
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server import startup as assembly
 from reef.train.jobs.sft import SFTJobData
 from reef.train.tinker_backend.objectives import TinkerAlgorithm
 

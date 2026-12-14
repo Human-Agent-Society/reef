@@ -2,13 +2,22 @@
 
 import importlib
 import re
+from contextlib import closing
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import Mock
 
 import pytest
+import yaml
 
-from reef.api.contracts import QUEUES, SERVICES
+from reef.control.dispatcher import Dispatcher
+from reef.core.http.auth import QUEUE_ROUTES
+from reef.core.http.web import service_application
+from reef.data.contracts import QUEUES, SERVICES
+from reef.data.resources import RESOURCES
+from reef.data.routes import register_internal_routes
 from reef.execution.workers import SERVICE_NAMES
+from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 #: A module-level queue contract: ``NAME = QueueContract(``.
@@ -45,7 +54,7 @@ def test_every_queue_contract_in_the_code_is_registered() -> None:
             module = ".".join(path.relative_to(REPO_ROOT).with_suffix("").parts)
             if id(getattr(importlib.import_module(module), match["name"])) not in registered:
                 unregistered.append(f"{module}.{match['name']}")
-    assert unregistered == [], "add these to reef.api.contracts.QUEUES"
+    assert unregistered == [], "add these to reef.data.contracts.QUEUES"
 
 
 @pytest.mark.unit
@@ -65,3 +74,25 @@ def test_the_services_diagram_names_every_queue_and_every_service() -> None:
     names = set(re.findall(r"[A-Za-z_-]+", words))
     missing = sorted({queue.name for queue in QUEUES} - names) + sorted(set(SERVICE_NAMES) - names)
     assert missing == [], f"the services diagram does not name {missing}"
+
+
+@pytest.mark.unit
+def test_runtime_openapi_covers_the_exact_authenticated_domain_routes() -> None:
+    """Every publicized verb and path has one handler and every internal route has one contract."""
+    directory = REPO_ROOT / "docs/reference/data-service-rest/runtime"
+    operations = [
+        (method.upper(), path)
+        for spec in directory.glob("*.yaml")
+        for path, item in yaml.safe_load(spec.read_text(encoding="utf-8"))["paths"].items()
+        for method in item
+        if method != "parameters"
+    ]
+    assert RESOURCES.keys() == {contract.name for contract in QUEUES}
+    assert len(set(operations)) == len(operations)
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        app = service_application("public")
+        register_internal_routes(
+            app, SQLWorkQueue(database), "example", {"control": "control-secret"}, dispatcher=Mock(spec=Dispatcher)
+        )
+        registered = {(route.method, route.resource.canonical) for route in app[QUEUE_ROUTES]}
+    assert set(operations) == registered

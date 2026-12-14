@@ -20,10 +20,10 @@ from uuid import uuid4
 
 from aiohttp import ClientSession, ClientTimeout, web
 
-from reef.api.inference.service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
 from reef.artifact import Artifact
 from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
 from reef.core.values import JsonValue
+from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
 from reef.inference.interfaces import EngineClients, InferenceRuntime, RuntimeContractError
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

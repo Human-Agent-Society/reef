@@ -15,10 +15,13 @@ on:
       - "docker/**/*.md"
       - "recipes/**/*.md"
       - "reef/**/*.md"
+      # Protocol validation imports the live queue registry and message parsers.
+      - "reef/**/*.py"
+      - "pyproject.toml"
       - "recipes/basic/local-sglang.yaml"
       - "reef/deploy/**"
       - "reef/routing/**"
-      - "reef/api/app.py"
+      - "reef/control/api/app.py"
       - ".github/workflows/docs-build.yml"
   workflow_dispatch:
 
@@ -53,7 +56,7 @@ jobs:
           docs=false
           while IFS= read -r file; do
             case "$file" in
-              *.md|*.rst|docs/*|recipes/basic/local-sglang.yaml|reef/deploy/*|reef/routing/*|reef/api/app.py|.github/workflows/docs-build.yml)
+              *.md|*.rst|docs/*|recipes/basic/local-sglang.yaml|reef/*.py|pyproject.toml|reef/deploy/*|reef/routing/*|.github/workflows/docs-build.yml)
                 docs=true ;;
             esac
           done <<< "$files"
@@ -89,6 +92,17 @@ jobs:
 
       - name: Check documentation links
         run: npm run check:docs
+
+      - name: Set up Python for the proposed service protocol
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Validate the proposed service protocol
+        working-directory: .
+        run: |
+          python -m pip install -e . -r docs/reference/data-service-rest/validation-requirements.txt
+          python docs/reference/data-service-rest/validate.py
 
       - name: Lint documentation site
         run: npm run lint

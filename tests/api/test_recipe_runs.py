@@ -12,10 +12,9 @@ from tests.support.recipe_files import SFT_MOUNT
 from tests.support.training_deployment import LocalRuntime
 from tests.support.trajectory_uploads import HEADERS, TOKEN, atif, upload_trajectories
 
-from reef.api.app import get_dispatcher
-from reef.api.assembly import server as assembly
 from reef.artifact import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
+from reef.control.api.app import get_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.core.evaluation import (
@@ -28,6 +27,7 @@ from reef.core.evaluation import (
 )
 from reef.core.values import deep_merge
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server import startup as assembly
 from reef.evaluation.activation import EvaluatedActivation
 
 COMMANDS = "/reef/scenarios/s/recipe/commands"
