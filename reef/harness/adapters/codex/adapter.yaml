@@ -96,6 +96,8 @@ run:
     unregister:
       - ["plugin", "remove", "reef@reef"]
       - ["plugin", "marketplace", "remove", "reef"]
+  stream_rewrites:
+    - openrouter_web_search
 # The config files the agent reads, with the defaults Reef merges first and the checks the merged
 # file must pass. A tree's config/<target>.json merges into one of them. The defaults and checks
 # are optional: a new adapter can start with the paths alone.

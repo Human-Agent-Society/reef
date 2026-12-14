@@ -21,8 +21,10 @@ declares four things and, optionally, the checks of the agent's config files:
   ``stdin``, true when the agent reads the task from stdin once its
   ``{task}`` arguments are left out (``task_on_stdin``), ``skills``, the directory under the root where the agent reads the skills
   that a Harbor task gives it, and ``mcp``, how the agent reads the MCP
-  servers that a Harbor task gives it (``TaskMcpServers``); and ``layer``,
-  how a person's machine runs the agent (``AdapterLayer``).
+  servers that a Harbor task gives it (``TaskMcpServers``); ``layer``,
+  how a person's machine runs the agent (``AdapterLayer``); and
+  ``stream_rewrites``, the named model-stream rewrites Reef applies for this
+  agent (``stream_rewrites``, e.g. ``openrouter_web_search``).
 - ``config`` (optional checks): named JSON config files with their enforced
   defaults (a ``primary`` target is required) and their checks (a key of the
   merged config and the matcher every value there must match; see
@@ -425,6 +427,8 @@ class AdapterDescriptor:
     #: How a person's machine runs the agent with a snapshot over its own configuration; ``None`` when the adapter
     #: does not run on a person's machine.
     layer: AdapterLayer | None = None
+    #: Named model-stream rewrites Reef applies when relaying SSE frames to this agent (from ``run.stream_rewrites``).
+    stream_rewrites: tuple[str, ...] = ()
 
     def place_root(self, files: Mapping[str, str], root: str) -> dict[str, str]:
         """``files`` with ``{root}`` in each config file replaced by ``root``, the directory that holds the render
@@ -486,8 +490,10 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         raise DescriptorError(f"{where} 'dirs' must map directories to the variable that moves each, or null")
     state = relative_paths([str(directory) for directory in dirs], f"{where} 'dirs'")
     run = data.get("run")
-    if not isinstance(run, Mapping) or not set(run) <= {"task", "layer"}:
-        raise DescriptorError(f"{where} requires 'run': its task command, and optionally its layer")
+    if not isinstance(run, Mapping) or not set(run) <= {"task", "layer", "stream_rewrites"}:
+        raise DescriptorError(
+            f"{where} requires 'run': its task command, and optionally its layer and stream_rewrites"
+        )
     task_run = run.get("task")
     if not isinstance(task_run, Mapping) or not set(task_run) <= {"argv", "env", "stdin", "skills", "mcp"}:
         raise DescriptorError(f"{where} run 'task' must be an object of argv, env, stdin, skills and mcp")
@@ -543,6 +549,7 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         execution_validator = validator_class()
     model_binding = parse_model_binding(data.get("model"), config_targets, where)
     layer = parse_layer(run.get("layer"), where)
+    stream_rewrites = parse_stream_rewrites(run.get("stream_rewrites"), where)
     return AdapterDescriptor(
         name=name,
         binary=require_str(data, "binary", where),
@@ -566,7 +573,23 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         model_binding=model_binding,
         execution_validator=execution_validator,
         layer=layer,
+        stream_rewrites=stream_rewrites,
     )
+
+
+#: Known model-stream rewrites an adapter's ``run.stream_rewrites`` may declare.
+STREAM_REWRITES = frozenset({"openrouter_web_search"})
+
+
+def parse_stream_rewrites(raw: Any, where: str) -> tuple[str, ...]:
+    """``run.stream_rewrites`` as a deduplicated tuple of known rewrite names."""
+    if raw is None:
+        return ()
+    names = str_list(raw, f"{where} run 'stream_rewrites'")
+    unknown = [name for name in names if name not in STREAM_REWRITES]
+    if unknown:
+        raise DescriptorError(f"{where} run 'stream_rewrites' has unknown rewrites: {', '.join(unknown)}")
+    return tuple(dict.fromkeys(names))
 
 
 def parse_task_mcp(raw: Any, config_targets: Mapping[str, ConfigTarget], where: str) -> TaskMcpServers | None:

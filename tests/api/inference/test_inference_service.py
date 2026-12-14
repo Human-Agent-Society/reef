@@ -948,7 +948,7 @@ def test_a_deployment_replica_waits_the_runtimes_timeout_and_its_proxies_send_th
                 runtime,
                 upstream_api_key="upstream-key",
                 inference_timeout_s=12.0,
-                for_codex=False,
+                stream_rewrites=(),
             )
             engines = replica.engines
             assert isinstance(engines, DeploymentEngineClients)

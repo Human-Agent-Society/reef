@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef_client.provider_protocol import SSE_DONE, frame_data, stream_events
@@ -63,6 +63,16 @@ def is_terminal_sse_event(path: str, frame: bytes) -> bool:
             return payload.get("type") == "message_stop"
         return payload.get("type") in RESPONSES_TERMINAL_EVENTS
     return False
+
+
+def rewrite_stream_frame(frame: bytes, rewrites: Sequence[str]) -> bytes:
+    """Apply the adapter's declared ``stream_rewrites`` to one SSE ``frame``."""
+    for name in rewrites:
+        if name == "openrouter_web_search":
+            frame = frame_for_codex(frame)
+        else:
+            raise ValueError(f"unknown stream rewrite {name!r}")
+    return frame
 
 
 def frame_for_codex(frame: bytes) -> bytes:
@@ -278,6 +288,7 @@ __all__ = [
     "frame_for_codex",
     "is_terminal_sse_event",
     "receipt_sse_events",
+    "rewrite_stream_frame",
     "sse_failure",
     "stream_record",
 ]

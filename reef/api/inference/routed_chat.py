@@ -7,7 +7,7 @@ import logging
 
 from aiohttp import web
 
-from reef.api.inference.service import ARTIFACT_HEADER, RECORD_HEADER, SSERelay
+from reef.api.inference.service import ARTIFACT_HEADER, RECORD_HEADER, SSERelay, adapter_stream_rewrites
 from reef.api.lifecycle import ADMITTED_ROUTING, REQUEST_ACCEPTANCE
 from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
@@ -23,7 +23,11 @@ logger = logging.getLogger(__name__)
 
 
 async def relay_routed_stream(
-    request: web.Request, routed: RoutedInference, for_codex: bool, upstream: InferenceStream, pending: RoutedAttempt
+    request: web.Request,
+    routed: RoutedInference,
+    stream_rewrites: tuple[str, ...],
+    upstream: InferenceStream,
+    pending: RoutedAttempt,
 ) -> web.StreamResponse:
     """Relay an open provider SSE stream and store its attempt before sending its receipt.
 
@@ -50,7 +54,7 @@ async def relay_routed_stream(
         response = web.StreamResponse(status=upstream.status, headers=headers)
         await response.prepare(request)
         # An external target has no Reef capture: its stream ends at its terminal frame, as an opaque proxy's does.
-        relay = SSERelay(request.path, response, for_codex=for_codex, captured_stream=False)
+        relay = SSERelay(request.path, response, stream_rewrites=stream_rewrites, captured_stream=False)
         async for chunk in upstream.chunks:
             body.extend(chunk)
             if await relay.feed(chunk):
@@ -92,7 +96,11 @@ async def relay_routed_stream(
 
 
 async def serve_routed_chat(
-    request: web.Request, routing: RoutingAdapter | None, routed: RoutedInference, *, for_codex: bool
+    request: web.Request,
+    routing: RoutingAdapter | None,
+    routed: RoutedInference,
+    *,
+    stream_rewrites: tuple[str, ...] = (),
 ) -> web.StreamResponse:
     """Select a target under ``routing``, the policy that this request keeps, call it, and store each attempt."""
     try:
@@ -117,7 +125,7 @@ async def serve_routed_chat(
         stream, pending = await routed.start_routed_stream(
             request.headers, payload, request.path, handler, decision=decision, scenario_model=scenario_model
         )
-        return await relay_routed_stream(request, routed, for_codex, stream, pending)
+        return await relay_routed_stream(request, routed, stream_rewrites, stream, pending)
     response, item = await routed.infer_routed(
         request.headers, payload, request.path, decision, handler, scenario_model=scenario_model
     )
@@ -131,7 +139,7 @@ def register_routed_chat(app: web.Application, *, request_handling: RequestHandl
             # Before the upload: a managed deployment already captured its adapter when it admitted this request.
             request.get(ADMITTED_ROUTING, request_handling.routing),
             request_handling.routed,
-            for_codex=harness_adapter(request_handling.dispatcher.live) == "codex",
+            stream_rewrites=adapter_stream_rewrites(harness_adapter(request_handling.dispatcher.live)),
         )
 
     app.router.add_post("/v1/chat/completions", chat)

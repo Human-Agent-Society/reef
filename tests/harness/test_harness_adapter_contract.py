@@ -296,3 +296,9 @@ def test_a_layer_stays_below_the_install_and_keeps_the_token_out_of_synced_files
         if TOKEN_PLACEHOLDER in text:
             assert path in config_paths and descriptor.layout.locate_render(path) is None, path
     assert all(TOKEN_PLACEHOLDER not in argument for argument in install.args)
+
+
+@pytest.mark.parametrize("adapter", BUILTIN_ADAPTERS)
+def test_each_adapter_declares_only_its_own_stream_rewrites(adapter: str) -> None:
+    expected = ("openrouter_web_search",) if adapter == "codex" else ()
+    assert get_adapter(adapter).stream_rewrites == expected
