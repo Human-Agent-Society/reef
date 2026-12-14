@@ -152,8 +152,11 @@ class ServedModelsPublisher(ServiceWorker):
 
     def desired(self, scenario: str) -> ServePayload:
         """The selected snapshot, the route names and the serving config of the served component, without opening
-        or calling an engine; ``WITHDRAWAL`` for a scenario that serves nothing (``Scenario.serves`` is false)."""
-        current = self.registry.get_loaded(scenario)
+        or calling an engine; ``WITHDRAWAL`` for a scenario that serves nothing (``Scenario.serves`` is false).
+
+        The read is not a use of the scenario (``ScenarioRegistry.touch``): ``run_once`` reads every loaded scenario
+        on each interval, and a use on each read would keep an idle scenario loaded."""
+        current = self.registry.get_optional(scenario)
         if current is None or current.runtime is None or not current.runtime.serves_requests or not current.serves:
             return WITHDRAWAL
         aliases = tuple(
