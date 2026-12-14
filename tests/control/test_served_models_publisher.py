@@ -66,7 +66,7 @@ class Registry:
     def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:
         return (self.scenario,)
 
-    def get_loaded(self, scenario: str) -> SimpleNamespace | None:
+    def get_optional(self, scenario: str) -> SimpleNamespace | None:
         return self.scenario if scenario == "math" else None
 
 
