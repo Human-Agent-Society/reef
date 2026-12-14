@@ -12,7 +12,9 @@ Routes:
 - ``/v1/chat/completions``, ``/v1/responses``, ``/v1/messages`` and ``/v1/messages/count_tokens``: a recorded call.
   ``x-reef-scenario`` names the scenario; the request's ``model`` names a row of the scenario (an artifact served
   beside the active one), and any other ``model`` means ``active``. ``x-reef-tag-*`` pairs go to the record's
-  metadata. With ``x-reef-rollout``, the call is one of Reef's own rollouts: no record.
+  metadata. With ``x-reef-rollout``, the call is one of Reef's own rollouts: no record. With
+  ``x-reef-client-records-cut``, a stream that the client cuts gets no record here: the client appends the record of
+  what it delivered (``POST /reef/records``), such as a gateway that ends a stream with its own text.
 - ``/reef/scenarios/{s}/evaluation/v1/...`` and ``/reef/scenarios/{s}/components/{c}/evaluation/v1/...``: an
   evaluation rollout's call to the active model; no record.
 - ``/reef/scenarios/{s}/artifacts/{a}/v1/...``: a recorded call to the row named ``a``;
@@ -108,6 +110,8 @@ ARTIFACT_HEADER = "x-reef-artifact-id"
 #: Optional strict-call headers: the selected binding and the caller's attempt identifier.
 BINDING_HEADER = "x-reef-binding-id"
 ATTEMPT_HEADER = "x-reef-attempt-id"
+#: The client appends the record of a stream that it cuts itself, so the replica records no such stream.
+CLIENT_RECORDS_CUT_HEADER = "x-reef-client-records-cut"
 #: The model routes that an inference replica answers: the model calls, and Anthropic's token count.
 INFERENCE_PATHS = (*MODEL_CALL_ROUTES, "/v1/messages/count_tokens")
 
@@ -784,6 +788,8 @@ class InferenceReplica:
                         record=record,
                         traffic=traffic,
                         serving_config=serving_config,
+                        client_records_cut=request.headers.get(CLIENT_RECORDS_CUT_HEADER, "").strip().lower()
+                        in ("1", "true"),
                     )
                 response = await self.forward(served, path, sent, serving_config=serving_config)
             except RuntimeLoadMismatchError as exc:
@@ -822,6 +828,7 @@ class InferenceReplica:
         record: bool,
         traffic: TrafficChoice | None = None,
         serving_config: Mapping[str, JsonValue],
+        client_records_cut: bool = False,
     ) -> web.StreamResponse:
         """Stream the engine's answer to the client and, for a recorded call, append its record at the end, once. An
         SSE stream gets the record's receipt before its terminal event. The handler gets ``serving_config``, the
@@ -837,6 +844,9 @@ class InferenceReplica:
         An exception before the client response started is raised again: an engine's 4xx keeps its status and
         message, and its refusal of the row's model name (421) is ``RuntimeLoadMismatchError``. That error leaves
         this method only then, so the caller can retry the refusal without a second response.
+        With ``client_records_cut``, a stream that the client cuts (a reset of its connection or a cancelled handler)
+        gets no record, unless the engine reported a failure first: the client appends it. A cut after the record was
+        appended, while the receipt goes out, leaves Reef's record.
         """
         handler = self.handler(served)
         deadline = asyncio.get_running_loop().time() + self.timeout_seconds
@@ -863,7 +873,9 @@ class InferenceReplica:
         complete = False
         error: str | None = None
         recorded = False
+        client_cut = False
         response: web.StreamResponse | None = None
+        relay: SSERelay | None = None
         captured_stream = upstream.record_response_pending or upstream.record_response is not None
         try:
             headers = {
@@ -924,6 +936,8 @@ class InferenceReplica:
                 elif error == INFERENCE_ABORT_ERROR:
                     await response.write(relay.terminal)
         except ConnectionResetError:
+            # The engine's stream can reset too: only a reset of the client's connection is a client cut.
+            client_cut = request.transport is None or request.transport.is_closing()
             if response is None:
                 raise
             complete = False
@@ -935,6 +949,7 @@ class InferenceReplica:
             complete = False
             error = "the engine's stream timed out" if isinstance(exc, TimeoutError) else str(exc)
         except asyncio.CancelledError:
+            client_cut = True
             complete = False
             error = "the stream was cancelled"
             raise
@@ -942,7 +957,11 @@ class InferenceReplica:
             await upstream.close()
             if error is not None:
                 logger.warning("stream of %s for %s ended early: %s", path, parsed.scenario, error)
-            if record and not recorded:
+            # A stream that the engine failed keeps its record, also when the client cut it afterwards.
+            engine_failed = (relay is not None and relay.error is not None) or (
+                upstream.record_response is not None and inference_aborted(upstream.record_response)
+            )
+            if record and not recorded and not (client_cut and client_records_cut and not engine_failed):
                 captured = stream_record(upstream, bytes(body), complete=complete, error=error)
                 try:
                     await asyncio.to_thread(
