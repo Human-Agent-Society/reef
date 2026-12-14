@@ -97,8 +97,9 @@ EVALUATIONS_QUEUE = "evaluations"
 AGENT_CALLS_METADATA = "agent_calls"
 #: The metadata of a rollout item that names why its last failed attempt with a known cause has no score:
 #: ``{"attempt": the attempt, from 1, "cause": a name of ROLLOUT_FAILURE_CAUSES}``. The change that fails the attempt
-#: sets it (``failed_attempt``), so it holds only when that attempt ended the item. A failed rollout whose last
-#: attempt is not ``attempt`` has the cause ``OTHER_FAILURE_CAUSE`` (``reef.core.evaluation``).
+#: sets it (``failed_attempt``), also when the queue lets the rollout run again, so no other end of the attempt, such
+#: as an expired lease, sets it. A failed rollout whose last attempt is not ``attempt``, or that Control ended because
+#: the queue lost a rollout of its evaluation, has the cause ``OTHER_FAILURE_CAUSE`` (``reef.core.evaluation``).
 FAILURE_CAUSE_METADATA = "failure_cause"
 #: The metadata of a final rollout item that runs again once ``max_concurrent_rollouts`` lets it: a retry or a
 #: resume chose it, or the worker parked it for want of capacity (``CAPACITY_WAIT_ERROR``).
@@ -171,7 +172,8 @@ EVALUATIONS_CONTRACT = QueueContract(
         "otherwise. Control writes it, reads it, and sets it to false on a resume.",
         FAILURE_CAUSE_METADATA: "{attempt, cause}: the last attempt, from 1, that failed with a known cause, and the "
         "cause, a name of ROLLOUT_FAILURE_CAUSES; the evaluation worker sets it in the change that fails the "
-        "attempt, and control reads it for a failed rollout whose last attempt is that attempt.",
+        "attempt, and control reads it for a failed rollout whose last attempt is that attempt and that control did "
+        "not end for lost rollouts.",
         AGENT_CALLS_METADATA: "an object of each attempt, as a decimal string, to the number of agent calls that "
         "it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls "
         "check them against it (agent_calls_kept).",

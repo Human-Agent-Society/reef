@@ -2162,6 +2162,47 @@ def test_a_running_evaluation_fails_and_runs_no_rollout_again_when_the_queue_los
     asyncio.run(run())
 
 
+def test_a_rollout_that_the_queue_loss_ended_has_no_cause_of_its_earlier_attempt(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+    evaluations = ArtifactEvaluations(dispatcher)
+    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
+    queue = dispatcher.queue
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            accepted = evaluations.start(
+                "s", {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
+            )
+            evaluation_id = accepted.evaluation_id
+            first = queue.take(EVALUATIONS_QUEUE, "first", [EVALUATION_ROLLOUT_KIND])
+            queue.fail(EVALUATIONS_QUEUE, first.id, "first", "the sandbox stopped", retryable=False)
+            evaluations.results.settle("s", evaluation_id)
+            peer = queue.take(EVALUATIONS_QUEUE, "peer", [EVALUATION_ROLLOUT_KIND])
+            # The provider fails the attempt of the peer, and the queue lets the peer run again.
+            record = {"attempt": 1, "cause": "provider_unavailable"}
+            again = queue.fail(
+                EVALUATIONS_QUEUE,
+                peer.id,
+                "peer",
+                "the provider failed",
+                retryable=True,
+                metadata={FAILURE_CAUSE_METADATA: record},
+            )
+            assert (again.state, again.attempt_count) == ("queued", 1)
+            queue.delete_final(finished_before=time.time() + 1)
+            evaluations.results.settle("s", evaluation_id)
+            # Control ended the peer because the queue lost the first rollout, not the provider.
+            rows = evaluation_reads.rollouts_json("s", evaluation_id, calls=False)
+            [row] = [row for row in rows or [] if row["state"] == "failed"]
+            assert (row["error"], row["cause"]) == (ROLLOUTS_LOST_ERROR, "harness_error")
+            with dispatcher.locked_scenario("s") as current:
+                progress = current.store.evaluations.ended_progress([evaluation_id])[evaluation_id]
+            assert progress is not None and progress["failed_by_cause"] == {"harness_error": 1}
+
+    asyncio.run(run())
+
+
 def test_retention_keeps_the_items_of_an_evaluation_until_the_retention_after_its_end(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

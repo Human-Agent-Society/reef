@@ -140,7 +140,7 @@ class ItemHandedBackError(InternalError):
 
 class ItemAttemptFailedError(InternalError):
     """``run_item`` failed with ``error``, and the change that ends the attempt also sets the keys of ``metadata``
-    (``WorkQueue.fail``), so that the keys hold only when this attempt ends the item.
+    (``WorkQueue.fail``), so that no other end of the attempt, such as an expired lease, sets the keys.
 
     Values: ``error`` is an ``ItemFailedError``, which fails the item for good, or an error that ``QueueWorker`` fails
     as any other error of ``run_item``. ``error`` is not an ``ItemAttemptFailedError``, nor an error that ends the

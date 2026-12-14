@@ -114,8 +114,11 @@ def rollout_failure_cause(item: WorkItem) -> str | None:
     A rollout that finished with a failed score has the cause of the error that ended its trial
     (``TRIAL_EXCEPTION_CAUSES``). A rollout whose item failed has the cause that the change that failed its last
     attempt recorded (``FAILURE_CAUSE_METADATA``). Each other one has ``OTHER_FAILURE_CAUSE``: a result of an older
-    Reef, a last attempt that failed with no record, such as one whose lease expired, and a name outside the list. A
-    caller does not ask for a rollout that a cancel or a stop ended (``rollout_cancelled``): its work did not fail.
+    Reef, a last attempt that failed with no record, such as one whose lease expired, a name outside the list, and a
+    rollout that Control ended because the queue lost a rollout of its evaluation (``ROLLOUTS_LOST_ERROR``). That end
+    does not change the attempt, so a record of an attempt that its worker failed and the queue let run again still
+    names it. A caller does not ask for a rollout that a cancel or a stop ended (``rollout_cancelled``): its work did
+    not fail.
     """
     if item.state == "finished":
         result = rollout_result(item)
@@ -123,7 +126,11 @@ def rollout_failure_cause(item: WorkItem) -> str | None:
             return None
         return TRIAL_EXCEPTION_CAUSES.get(result.trial_exception or "", OTHER_FAILURE_CAUSE)
     record = item.metadata.get(FAILURE_CAUSE_METADATA)
-    if not isinstance(record, dict) or record.get("attempt") != item.attempt_count:
+    if (
+        item.error == ROLLOUTS_LOST_ERROR
+        or not isinstance(record, dict)
+        or record.get("attempt") != item.attempt_count
+    ):
         return OTHER_FAILURE_CAUSE
     cause = record.get("cause")
     return cause if cause in ROLLOUT_FAILURE_CAUSES else OTHER_FAILURE_CAUSE

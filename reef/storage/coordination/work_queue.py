@@ -408,8 +408,8 @@ class WorkQueue(ABC):
         metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem:
         """End the held attempt with ``error``: the item becomes ``queued`` when ``retryable`` and it has attempts
-        left, else ``failed``, ended at ``now``. ``metadata`` sets those keys in the same change, so they hold only
-        when this attempt ends the item. Raise ``WorkLeaseLostError`` unless ``worker_id`` holds the item and, if
+        left, else ``failed``, ended at ``now``. ``metadata`` sets those keys in the same change, in either state,
+        so no other end of the attempt sets them. Raise ``WorkLeaseLostError`` unless ``worker_id`` holds the item and, if
         specified, ``attempt`` equals its attempt count."""
 
     @abstractmethod
