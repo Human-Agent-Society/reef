@@ -848,7 +848,8 @@ def test_stack_installs_signal_handlers_before_starting_watchdog(tmp_path: Path,
 def test_stack_signal_during_event_wait_does_not_deadlock(tmp_path: Path) -> None:
     # Isolate the real signal and non-reentrant Event lock: a regression must
     # time out a child process, not leave the pytest runner deadlocked.
-    program = textwrap.dedent("""
+    program = textwrap.dedent(
+        """
         import signal
         import threading
         from pathlib import Path
@@ -873,7 +874,8 @@ def test_stack_signal_during_event_wait_does_not_deadlock(tmp_path: Path) -> Non
         orchestrator.threading.Thread = Watcher
         stack.block()
         assert stack._stopping.is_set()
-        """)
+        """
+    )
     result = subprocess.run(
         [sys.executable, "-c", program], cwd=tmp_path, capture_output=True, text=True, timeout=15, check=False
     )

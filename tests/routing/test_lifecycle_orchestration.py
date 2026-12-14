@@ -24,7 +24,8 @@ pytestmark = pytest.mark.unit
 #: A managed owner run in its own process: the real ``_run_orchestrator`` and ``_Stack`` signal handling,
 #: run loop and shutdown, with a fake routing controller and no service start, so nothing touches Docker.
 #: It raises one real SIGHUP when it reaches ``phase``; a default SIGHUP there would kill the owner.
-MANAGED_OWNER_PROGRAM = textwrap.dedent("""
+MANAGED_OWNER_PROGRAM = textwrap.dedent(
+    """
     import json
     import signal
     import sys
@@ -101,7 +102,8 @@ MANAGED_OWNER_PROGRAM = textwrap.dedent("""
         "previous_calls": previous_calls,
         "orchestrator": orchestrator.__file__,
     }))
-    """)
+    """
+)
 
 
 def write_managed_config(tmp_path: Path) -> Path:
