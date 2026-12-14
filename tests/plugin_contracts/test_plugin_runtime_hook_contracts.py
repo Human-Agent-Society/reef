@@ -5,6 +5,8 @@ import inspect
 import sys
 from pathlib import Path
 
+import pytest
+
 if not __package__:
     # Direct execution (`python test_plugin_runtime_hook_contracts.py ...`)
     # imports this file as a top-level module; put the repository on sys.path so the
@@ -20,6 +22,9 @@ from tests.plugin_contracts.support import (
 )
 
 install_paths()
+
+if importlib.util.find_spec("slime") is None:
+    pytest.skip("requires the Slime runtime", allow_module_level=True)
 
 NUM_GPUS = 0
 

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import pytest
+
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 from tests.support.runtime_stubs import StubTrainingComponent
 from tests.support.slime_launch import MODEL, deployment_config, settings_of
 
