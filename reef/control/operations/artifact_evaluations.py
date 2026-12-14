@@ -276,7 +276,7 @@ class ArtifactEvaluations:
             if recipe_call is not None or not isinstance(override, Mapping):
                 raise ValueError("serving_config must be an object on a manual evaluation")
             body = dict(body)
-            del body["serving_config"]
+            body.pop("serving_config")
         if not isinstance(body, Mapping) or "start_id" not in body:
             artifact_id, settings = request_settings(body)
             return self.accept(
