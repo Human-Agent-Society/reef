@@ -192,7 +192,7 @@ class CommitExperimentObserver(RecordObserver):
                 self.run_segment, self.run_step = commit.commit_number, 0
             elif commit.operation == "training":
                 self.run_step += 1
-        if commit.operation in ("activate", "import", "sync", "serve", "stop_serving"):
+        if commit.operation in ("activate", "restore", "import", "sync", "serve", "stop_serving"):
             # These change what serves or what exists, not the training run: no tracker event.
             return
         if commit.operation == "train_from":
