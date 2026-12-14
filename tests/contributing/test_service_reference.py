@@ -10,10 +10,10 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
-from reef.api.auth import QUEUE_ROUTES
-from reef.api.contracts import QUEUES, SERVICES
-from reef.api.web import service_application
 from reef.control.dispatcher import Dispatcher
+from reef.core.http.auth import QUEUE_ROUTES
+from reef.core.http.web import service_application
+from reef.data.contracts import QUEUES, SERVICES
 from reef.data.resources import RESOURCES
 from reef.data.routes import register_internal_routes
 from reef.execution.workers import SERVICE_NAMES
@@ -54,7 +54,7 @@ def test_every_queue_contract_in_the_code_is_registered() -> None:
             module = ".".join(path.relative_to(REPO_ROOT).with_suffix("").parts)
             if id(getattr(importlib.import_module(module), match["name"])) not in registered:
                 unregistered.append(f"{module}.{match['name']}")
-    assert unregistered == [], "add these to reef.api.contracts.QUEUES"
+    assert unregistered == [], "add these to reef.data.contracts.QUEUES"
 
 
 @pytest.mark.unit

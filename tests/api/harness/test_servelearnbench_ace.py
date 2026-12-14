@@ -22,8 +22,8 @@ from tests.support.harness_service import harness_repository
 from tests.support.samples import data_storage
 from tests.support.samples_service import make_samples
 
-from reef.api.app import create_app
 from reef.config.settings import ServiceSettings
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import build_recipe, load_recipe_config
 from reef.control.recipe.harness import HarnessEvolutionRecipe

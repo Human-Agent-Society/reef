@@ -12,13 +12,13 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.queue_transport import DEPLOYMENT, TOKENS, headers, remote
 from tests.support.record_import import imported
 
-from reef.api.request_handling import RequestHandling
-from reef.api.web import service_application
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
+from reef.control.api.request_handling import RequestHandling
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.served_models import ServedModelsPublisher
+from reef.core.http.web import service_application
 from reef.core.records_types import AgentRecord, RequestType
 from reef.data.record_client import RemoteRecords
 from reef.data.records import record_operation

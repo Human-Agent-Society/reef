@@ -11,7 +11,7 @@ function read(path) {
 }
 
 const configSource = read("recipes/basic/local-sglang.yaml");
-const routesDirectory = resolve(repoRoot, "reef/api/routes");
+const routesDirectory = resolve(repoRoot, "reef/control/api/routes");
 const homeSource = read("docs/site/app/page.tsx");
 const httpApiPages = readdirSync(resolve(repoRoot, "docs/reference"))
   .filter((name) => /^http-api.*\.rst$/.test(name))
@@ -57,12 +57,12 @@ function readTerminologyFiles(directory, extensions) {
   });
 }
 
-// The routes of every app, the routes that every app shares (``reef/api/web.py``: ``/healthz``), the model routes
+// The routes of every app, the routes that every app shares (``reef/core/http/web.py``: ``/healthz``), the model routes
 // and the routed inference app's ``/readyz``. tests/contributing/test_http_api_docs.py checks the routes of the
 // built apps, which include the routes that this scan of literal paths cannot read.
 const routeFiles = [
   ...readRouteFiles(routesDirectory),
-  ...["reef/api/web.py", "reef/api/inference/service.py", "reef/api/inference/routed.py"].map((path) =>
+  ...["reef/core/http/web.py", "reef/inference/api/service.py", "reef/inference/api/routed.py"].map((path) =>
     resolve(repoRoot, path),
   ),
 ];
@@ -88,7 +88,7 @@ const routes = [
 ].flatMap(([, method, path]) =>
   documentedPaths(path).map((documented) => ({ method: method.toUpperCase(), path: documented })),
 );
-if (!routes.length) throw new Error("Could not derive aiohttp routes from reef/api/routes");
+if (!routes.length) throw new Error("Could not derive aiohttp routes from reef/control/api/routes");
 
 const health = routes.find(({ method, path }) => method === "GET" && path.includes("health"))?.path;
 if (!health) throw new Error("Could not derive the Reef health route");

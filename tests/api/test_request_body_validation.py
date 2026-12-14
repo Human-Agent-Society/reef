@@ -8,9 +8,9 @@ import json
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from reef.api.app import create_app
-from reef.api.wire import ReportPayload
+from reef.control.api.app import create_app
 from reef.control.dispatcher import build_default_dispatcher
+from reef.core.http.wire import ReportPayload
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

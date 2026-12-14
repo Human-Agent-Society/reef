@@ -11,9 +11,9 @@ import time
 from itertools import pairwise
 from typing import Any
 
-from reef.api.contracts import QUEUES
 from reef.core.messages import read_bool, read_int, read_number, read_optional_text, read_text, read_texts
 from reef.core.values import JsonValue
+from reef.data.contracts import QUEUES
 from reef.data.resources import RESOURCES
 from reef.data.wire import (
     closed_fields,

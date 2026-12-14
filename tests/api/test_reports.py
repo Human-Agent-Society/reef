@@ -14,8 +14,8 @@ import jsonschema
 import pytest
 
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTTDSettings
-from reef.api.request_handling import normalize_request_payload
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.api.request_handling import normalize_request_payload
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.scenario.factory import FixedRecipe

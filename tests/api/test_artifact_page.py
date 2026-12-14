@@ -25,9 +25,9 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import UNCHANGED, harness_recipe
 from tests.support.harness_service import catalog, harness_dispatcher, report_records, wait_for_rows
 
-from reef.api.app import create_app
-from reef.api.pages.artifact import build_artifact_page, served_step
-from reef.api.pages.layout import status_label
+from reef.control.api.app import create_app
+from reef.control.api.pages.artifact import build_artifact_page, served_step
+from reef.control.api.pages.layout import status_label
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import before_artifact_id, result_of
 from reef.core.plugins import PluginReference

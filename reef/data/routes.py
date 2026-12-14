@@ -12,10 +12,10 @@ from typing import cast
 
 from aiohttp import web
 
-from reef.api.auth import QUEUE_ROUTES
-from reef.api.web import MAX_REQUEST_BYTES
 from reef.control.dispatcher import Dispatcher
 from reef.core.errors import ReefError, ScenarioNotFoundError
+from reef.core.http.auth import QUEUE_ROUTES
+from reef.core.http.web import MAX_REQUEST_BYTES
 from reef.core.messages import read_int, read_text, read_texts
 from reef.core.values import JsonValue, canonical_json, require_text, strict_json_object
 from reef.data.assignments import worker_operation

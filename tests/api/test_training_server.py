@@ -21,11 +21,11 @@ from tests.support.polling import written_pid
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 from reef import deploy
-from reef.api.app import create_app
 from reef.artifact import Artifact, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend, RepositoryBackendContext
 from reef.config.parsing import mounted_recipe_settings, recipe_settings_from_mapping
 from reef.config.settings import RecipeSettings, ServiceSettings
 from reef.config.training import training_recipe_config
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError

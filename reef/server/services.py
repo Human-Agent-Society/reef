@@ -6,17 +6,17 @@ processes on several hosts, SQLite for processes on one host. The services are:
 - ``control``: owns the scenarios. It answers the Reef HTTP API, commits new versions, decides which version serves,
   and queues work for the other services.
 - ``inference``: starts selected artifacts, writes ``served_models``, answers model requests, and appends their records
-  (``reef.api.inference.service``).
+  (``reef.inference.api.service``).
 - ``samples``: makes the samples of record selections from the samples queue.
 - ``training``: runs the jobs of the jobs queue on the training component.
 - ``evaluation``: runs the evaluation rollouts of the evaluations queue; it asks inference to serve each candidate.
 - ``data``: the data routes and the reads of each scenario, record copies, imports and exports
   (``reef.data.app.create_data_app``). It needs no control lease.
-- ``harness``: the routes that a harness client calls (``reef.api.routes.harness``); control commits each
+- ``harness``: the routes that a harness client calls (``reef.control.api.routes.harness``); control commits each
   import (``reef.control.operations.harness_imports``). It needs no control lease.
 
 A service that only takes work from a queue answers ``/healthz`` alone. ``reef serve`` without ``--service`` runs
-all of them in one process, on the same interfaces. ``reef.api.contracts`` describes each service and each work
+all of them in one process, on the same interfaces. ``reef.data.contracts`` describes each service and each work
 queue between them.
 """
 
@@ -32,17 +32,17 @@ from pathlib import Path
 
 from aiohttp import web
 
-from reef.api.app import create_harness_app
-from reef.api.auth import evaluation_token_for
-from reef.api.inference.routed import ReplicaRecords, add_replica_routing
-from reef.api.inference.service import ServedModelsCache, add_inference_routes, deployment_replica
-from reef.api.web import service_application
 from reef.config.settings import ServiceSettings
+from reef.control.api.app import create_harness_app
 from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, deployment_checks, harness_adapter
 from reef.control.workers.serving import ServingWorker
+from reef.core.http.auth import evaluation_token_for
+from reef.core.http.web import service_application
 from reef.data.app import create_data_app
 from reef.data.transport import configure_queue_transport, data_queue_settings
 from reef.execution.workers import SERVICE_NAMES
+from reef.inference.api.routed import ReplicaRecords, add_replica_routing
+from reef.inference.api.service import ServedModelsCache, add_inference_routes, deployment_replica
 from reef.observability import build_record_observer
 from reef.server.startup import (
     build_app,
@@ -121,12 +121,16 @@ class InferenceApp(ServiceApp):
         )
         if settings.routing_manifest is not None:
             try:
+                if live.training_facts is not None or live.harness_facts is not None:
+                    raise ValueError(
+                        "routing requires a deployment that trains nothing: no training.backend and no harness section"
+                    )
                 add_replica_routing(
                     app,
                     settings,
-                    live,
                     ReplicaRecords(ServedModelsCache(coordination.served_models), storage),
-                    environ,
+                    for_codex=harness_adapter(live) == "codex",
+                    environ=environ,
                 )
             except BaseException:
                 data_store.close()

@@ -6,10 +6,10 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from reef.api.auth import create_authentication_middleware
-from reef.api.cors import configure_browser_access
 from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import build_default_dispatcher
+from reef.core.http.auth import create_authentication_middleware
+from reef.core.http.cors import configure_browser_access
 from reef.server import startup as assembly
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

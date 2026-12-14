@@ -9,7 +9,7 @@ from tests.support.commanded_recipe import PausedRecipe, use_recipe
 from tests.support.runtime_stubs import job_sized_stages
 from tests.support.trajectory_uploads import UploadRecipe, dispatcher_for
 
-from reef.api.app import create_app
+from reef.control.api.app import create_app
 from reef.control.recipe import Recipe
 
 TOKEN = "secret"

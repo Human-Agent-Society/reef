@@ -13,14 +13,14 @@ from pathlib import Path
 
 from aiohttp import web
 
-from reef.api.app import create_app
-from reef.api.inference.service import build_inference_app
-from reef.api.request_handling import RequestHandling
-from reef.api.routes.harness import register_harness_routes
 from reef.artifact import InMemoryRepositoryBackend
+from reef.control.api.app import create_app
+from reef.control.api.request_handling import RequestHandling
+from reef.control.api.routes.harness import register_harness_routes
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.operations.harness_imports import QueuedImports
 from reef.data.app import create_data_app
+from reef.inference.api.service import build_inference_app
 from reef.inference.interfaces import FixedEngineClients
 from reef.inference.null import NullInferenceHandler
 from reef.storage.sql.coordination.store import memory_coordination
@@ -70,8 +70,8 @@ def test_every_route_has_one_section_and_every_section_names_a_route() -> None:
     ) as dispatcher:
         # One process with every service: control's routes and the data service's routes.
         routes = documented_routes(create_app(dispatcher).router.routes())
-    # External routing adds /readyz to the inference app (reef.api.inference.routed.add_replica_routing).
-    assert 'app.router.add_get("/readyz", readiness)' in (REPOSITORY / "reef/api/inference/routed.py").read_text()
+    # External routing adds /readyz to the inference app (reef.inference.api.routed.add_replica_routing).
+    assert 'app.router.add_get("/readyz", readiness)' in (REPOSITORY / "reef/inference/api/routed.py").read_text()
     routes.add(("GET", "/readyz"))
     endpoints = page_endpoints()
     assert sorted(routes - endpoints.keys()) == [], "routes without a section on a docs/reference/http-api page"

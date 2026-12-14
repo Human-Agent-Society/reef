@@ -14,6 +14,6 @@ reads a mounted recipe object into ``RecipeSettings``.
   components declare.
 - ``parsing``: turn a resolved configuration into ``ServiceSettings``, and a resolved recipe into ``RecipeSettings``.
 
-``reef.deploy`` reads a file with these modules when ``reef serve`` starts, and ``reef.api`` builds each service
+``reef.deploy`` reads a file with these modules when ``reef serve`` starts, and ``reef.server`` builds each service
 from the resulting ``ServiceSettings``.
 """

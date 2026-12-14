@@ -22,9 +22,9 @@ from tests.support.trajectory_uploads import (
     upload_trajectories,
 )
 
-from reef.api.app import create_app
 from reef.artifact import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data import DataAccess, set_listing
 from reef.control.recipe import Recipe

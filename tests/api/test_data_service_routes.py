@@ -25,13 +25,13 @@ from tests.support.trajectory_uploads import (
     upload_trajectories,
 )
 
-from reef.api.app import create_app
 from reef.artifact.artifact import SnapshotRef
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.repository import DefaultStart, FileDownload
 from reef.artifact.sources import ArtifactSources
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations import data_transfer
 from reef.core.job_data import JobData

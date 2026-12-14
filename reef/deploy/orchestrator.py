@@ -889,7 +889,7 @@ def run_service(config_path: str | Path | None = None) -> int:
     if selected_config is None:
         raise SystemExit("[reef] ERROR: the Reef server process requires REEF_CONFIG")
     settings = service_config_from_mapping(load_config(selected_config))
-    from reef.api.lifecycle import LifecycleSettings
+    from reef.routing.lifecycle import LifecycleSettings
     from reef.server.startup import build_app
 
     control_file = os.environ.get("REEF_ROUTING_CONTROL_FILE")
@@ -909,8 +909,8 @@ def run_service(config_path: str | Path | None = None) -> int:
         return 0
     import asyncio
 
-    from reef.api.app import CONTROL_APPLICATION
-    from reef.api.lifecycle import serve_managed
+    from reef.control.api.app import CONTROL_APPLICATION
+    from reef.routing.lifecycle import serve_managed
 
     # Private control on its Unix socket first, then the public listener; requests cancel on disconnect.
     asyncio.run(

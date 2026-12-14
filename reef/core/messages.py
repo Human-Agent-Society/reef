@@ -7,7 +7,7 @@ the producer builds the message and stores ``to_json()``, and every reader parse
 ``from_json``. No module reads the keys of a stored payload, result or progress entry by hand.
 
 ``reef.storage.coordination.contracts.QueueContract`` names the message types of each queue, and
-``reef.api.contracts`` lists every queue and every service.
+``reef.data.contracts`` lists every queue and every service.
 
 The readers below check one key of a stored object and raise ``MessageError``, a ``ValueError``, naming the key.
 A queue worker that keeps ``ValueError`` among its permanent errors, as ``QueueWorker`` does by default, fails an

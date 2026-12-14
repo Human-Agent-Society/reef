@@ -28,10 +28,10 @@ from tests.routing.routing_fakes import (
     running_router,
 )
 
-from reef.api.app import CONTROL_APPLICATION, create_app
-from reef.api.lifecycle import LifecycleSettings
-from reef.api.streaming import is_terminal_sse_event, receipt_sse_events
+from reef.control.api.app import CONTROL_APPLICATION, create_app
 from reef.control.dispatcher import Dispatcher
+from reef.inference.api.streaming import is_terminal_sse_event, receipt_sse_events
+from reef.routing.lifecycle import LifecycleSettings
 
 pytestmark = pytest.mark.unit
 CHAT_PATH = "/v1/chat/completions"

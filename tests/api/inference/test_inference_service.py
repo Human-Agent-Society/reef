@@ -13,16 +13,16 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.serving import serve_payload
 from tests.support.tokenizers import FakeTokenizer
 
-from reef.api.inference.service import (
+from reef.core.records_types import RequestType
+from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
+from reef.core.snapshot import SnapshotRef
+from reef.inference.api.service import (
     ARTIFACT_HEADER,
     ATTEMPT_HEADER,
     BINDING_HEADER,
     RECORD_HEADER,
     build_inference_app,
 )
-from reef.core.records_types import RequestType
-from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
-from reef.core.snapshot import SnapshotRef
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import (
@@ -466,8 +466,8 @@ def test_inference_records_do_not_need_snapshot_history(tmp_path):
     storage = SQLiteScenarioStorage(tmp_path / "records")
     coordination = memory_coordination()
     try:
-        from reef.api.inference.service import InferenceReplica, ServedModelsCache
-        from reef.api.wire import RequestHeaders
+        from reef.core.http.wire import RequestHeaders
+        from reef.inference.api.service import InferenceReplica, ServedModelsCache
 
         replica = InferenceReplica(ServedModelsCache(coordination.served_models), storage, Engines())
         receipt = replica.record(
@@ -934,7 +934,7 @@ def test_bound_request_keeps_its_target_during_activation(tmp_path: Path) -> Non
 
 @pytest.mark.unit
 def test_a_deployment_replica_waits_the_runtimes_timeout_and_its_proxies_send_the_upstream_key(tmp_path):
-    from reef.api.inference.service import deployment_replica
+    from reef.inference.api.service import deployment_replica
     from reef.inference.engine_clients import DeploymentEngineClients
     from reef.inference.null import NullInferenceRuntime
 

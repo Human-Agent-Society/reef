@@ -3,7 +3,7 @@
 
 The page says, for each service, what it does, its HTTP routes, its stores, the queues it takes work from and adds
 work to, what a recipe adds to it, and how it scales. For each work queue it lists the kinds of items and the fields
-of their payload, result and progress messages. It is written from ``reef.api.contracts`` (``SERVICES`` and
+of their payload, result and progress messages. It is written from ``reef.data.contracts`` (``SERVICES`` and
 ``QUEUES``) and from the docstrings of the message types, so the page cannot differ from the code.
 
 Run ``python .github/scripts/check_service_reference.py --write`` after you change a service or a queue contract.
@@ -18,8 +18,8 @@ import re
 import sys
 from pathlib import Path
 
-from reef.api.contracts import QUEUES, SERVICES, ServiceContract
 from reef.core.messages import EmptyMessage, Message
+from reef.data.contracts import QUEUES, SERVICES, ServiceContract
 from reef.storage.coordination.contracts import AnyWorkKind, QueueContract
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -133,7 +133,7 @@ def render() -> str:
         "``reef serve`` also starts processes that are not services: a local inference engine, the processes of a "
         "training backend, and the generator of a ``generator`` section. They have no contract here.",
         "",
-        "This page is generated from ``reef/api/contracts.py`` (``" + COMMAND + "``). Each queue's messages are "
+        "This page is generated from ``reef/data/contracts.py`` (``" + COMMAND + "``). Each queue's messages are "
         "typed in the code (``reef.core.messages``), so a producer and a reader of a queue use the same fields.",
         "",
         ".. list-table::",

@@ -14,9 +14,9 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.job_data import job_data_ref
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
 
-from reef.api.app import get_dispatcher
 from reef.artifact import Artifact
 from reef.config.settings import ServiceSettings
+from reef.control.api.app import get_dispatcher
 from reef.control.recipe import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.served_models import ServedModelsPublisher

@@ -12,9 +12,9 @@ from tests.support.recipe_files import SFT_MOUNT
 from tests.support.training_deployment import LocalRuntime
 from tests.support.trajectory_uploads import HEADERS, TOKEN, atif, upload_trajectories
 
-from reef.api.app import get_dispatcher
 from reef.artifact import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
+from reef.control.api.app import get_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.core.evaluation import (

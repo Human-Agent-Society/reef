@@ -424,9 +424,9 @@ The readable public contracts are
 `Data items and sets <../http-api-data-items.rst>`__ and
 `Data upload and transfer <../http-api-data-upload.rst>`__.
 Their concrete request/response handling is defined in
-`data routes <https://github.com/Human-Agent-Society/reef/blob/main/reef/api/routes/data.py>`_,
+`data routes <https://github.com/Human-Agent-Society/reef/blob/main/reef/control/api/routes/data.py>`_,
 `data operations <https://github.com/Human-Agent-Society/reef/blob/main/reef/control/operations/data.py>`_,
-`sample routes <https://github.com/Human-Agent-Society/reef/blob/main/reef/api/routes/samples.py>`_,
+`sample routes <https://github.com/Human-Agent-Society/reef/blob/main/reef/control/api/routes/samples.py>`_,
 and the existing
 `DataServiceReads adapter <https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/scenario/data_service.py>`_.
 Item-kind validation stays in

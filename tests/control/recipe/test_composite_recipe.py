@@ -29,11 +29,11 @@ from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
-from reef.api.app import create_app
 from reef.artifact import Artifact, DefaultStart, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.artifact.artifact import ArtifactValidator
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.composite import compose_snapshot
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
 from reef.control.recipe import CompositeRecipe, Recipe, RecipeConfigError, WeightTrainingRecipe, build_recipe

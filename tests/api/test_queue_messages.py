@@ -15,8 +15,8 @@ import pytest
 from aiohttp import ClientSession
 from tests.support.queue_transport import headers, queue_server
 
-from reef.api.contracts import QUEUES
 from reef.core.values import JsonValue
+from reef.data.contracts import QUEUES
 from reef.data.resources import RESOURCES
 from reef.data.wire import (
     claim_for,

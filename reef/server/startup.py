@@ -20,15 +20,12 @@ from typing import Any
 
 from aiohttp import web
 
-from reef.api.app import create_app
-from reef.api.auth import evaluation_token_for
-from reef.api.lifecycle import LifecycleSettings
-from reef.api.routed_inference import InferenceRetryPolicy
 from reef.artifact.repository import ConfigurableRepositoryBackendFactory, RepositoryBackendContext
 from reef.artifact.sources import ArtifactSources
 from reef.config.parsing import mounted_recipe_settings
 from reef.config.settings import RecipeSettings, ServiceSettings
 from reef.config.training import training_deployment_for, training_recipe_config
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations, NewArtifacts
 from reef.control.operations.artifact_imports import ArtifactImports
@@ -55,6 +52,7 @@ from reef.control.scenario.live_objects import (
 from reef.control.trainers.recipe_calls import RecipeCalls
 from reef.control.workers.served_models import wait_for_control_lease
 from reef.core.errors import ConfigError
+from reef.core.http.auth import evaluation_token_for
 from reef.data.client import RemoteWorkQueue
 from reef.data.record_client import RemoteRecords
 from reef.data.transport import configure_queue_transport
@@ -65,10 +63,12 @@ from reef.evaluation.service.trials import TrialObserver
 from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
 from reef.execution.executor.config import ExecutorSettings, role_executor_settings
 from reef.execution.workers import SERVICE_NAMES, ServiceSet
+from reef.inference.api.routed_inference import InferenceRetryPolicy
 from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.inference.registry import RuntimeRegistry
 from reef.observability import build_experiment_tracker, build_record_observer
+from reef.routing.lifecycle import LifecycleSettings
 from reef.routing.manifest import RoutingAdapter
 from reef.routing.preview import PreviewSettings
 from reef.server.serving import serving_runtime_config

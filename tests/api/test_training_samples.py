@@ -9,7 +9,7 @@ from dataclasses import replace
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.trajectory_uploads import DATA, HEADERS, TOKEN, UploadRecipe, dispatcher_for, upload_trajectories
 
-from reef.api.app import create_app
+from reef.control.api.app import create_app
 from reef.samples.service import RECORD_SELECTION_KIND, RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE, RecordSelection
 from reef.storage.coordination.work_queue import WorkItem, WorkQueue
 

@@ -19,7 +19,10 @@ checks this page, the diagram and the imports against the code. To see how the s
 
 ### Entry
 
-Starts Reef and receives its requests.
+Starts Reef and receives its requests. Two entry packages live next to the domains they serve.
+`control/api/` and `inference/api/` may import their domain implementations. The implementations
+cannot import either HTTP package. Reusable HTTP utilities live in `core/http/` and depend only on Core
+within Reef.
 
 - **`config/`**: the deployment configuration: its settings, and reading and resolving the file. It is fixed once `reef serve`
   starts.
@@ -28,10 +31,6 @@ Starts Reef and receives its requests.
 - **`server/`**: selects services in `services.py` and builds their dispatchers and configured stores in `startup.py`.
 - **`data/`**: the Data Service. Start at `app.py` for the HTTP application and `routes.py`
   for internal REST endpoints. `resources.py` names the business collections. `worker.py` executes transfers.
-- **`api/`**: HTTP handling shared by Reef services, including Control and Inference.
-  - `routes/`: public scenario and service routes.
-  - `inference/`: the HTTP process of the inference service.
-  - `pages/`: the HTML pages of the harness.
 - **`testing/`**: runs a recipe's pipeline in memory for the recipe's tests, with no server or GPU.
 
 ### Control
@@ -39,6 +38,7 @@ Starts Reef and receives its requests.
 Manages the scenarios and runs their training in the background.
 
 - **`control/`**: loads scenarios, accepts records and reports the training status.
+  - `api/`: Entry layer for Control, the combined service and Harness. `routes/` contains public endpoints and `pages/` renders harness pages.
   - `scenario/`: keeps and recovers the state of one scenario.
   - `trainers/`: the trainers of a scenario: they turn its records into samples and samples into the data of each
     job, and each job's progress into commits.
@@ -70,6 +70,7 @@ The features: samples, training, evaluation, serving and agents.
   - `service/`: the evaluation service.
   - `harness/`: scores harness candidates and keeps their scores.
 - **`inference/`**: serves model requests with the published weights.
+  - `api/`: Entry layer for model routes, routed inference, streaming responses and receipts.
   - `engines/`: runs serving engines on this machine: `sglang/` and `vllm/`, on a shared engine control, worker
     and process launch.
   - `remote/`: controls engines on another machine.
@@ -87,6 +88,7 @@ The features: samples, training, evaluation, serving and agents.
 Shared building blocks that the layers above use.
 
 - **`core/`**: shared data types, config parsing and errors.
+  - `http/`: shared web server setup, authentication, CORS, JSON parsing, headers and error responses.
   - `reports/`: data types of feedback reports.
   - `tasks/`: data types of Harbor tasks.
   - `trajectory/`: agent trajectories in ATIF, and the rules that link and render them.

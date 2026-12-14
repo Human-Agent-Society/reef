@@ -1,6 +1,6 @@
 """The operations that a client can ask of Reef, without HTTP.
 
-An operation reads and changes scenarios through the dispatcher and the stores. A route in ``reef.api.routes``
+An operation reads and changes scenarios through the dispatcher and the stores. A route in ``reef.control.api.routes``
 reads the request, calls one operation, and writes the response.
 
 - ``data`` creates, reads, queries, updates and deletes the data items of one owner. ``collections`` handles its
@@ -19,7 +19,7 @@ reads the request, calls one operation, and writes the response.
 - ``harness`` holds the harness operations: the tree that a client pulls, the sync of a person's files, and the
   steps of a scenario. ``harness_imports`` commits a sync in control, for control's app and for the harness service.
 
-Nothing here imports ``reef.api``, ``reef.deploy`` or aiohttp. The dispatcher, the scenario package and the workers do not
+Nothing here imports ``reef.control.api``, ``reef.deploy`` or aiohttp. The dispatcher, the scenario package and the workers do not
 import this package.
 
 Import each module directly; this package exports nothing.

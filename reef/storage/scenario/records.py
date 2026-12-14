@@ -11,13 +11,13 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from reef.core.errors import ReefError
+from reef.core.errors import ResourceConflictError
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType
 from reef.core.trajectory.index import RecordLink
 from reef.core.values import JsonValue
 
 
-class RecordConflictError(ReefError):
+class RecordConflictError(ResourceConflictError):
     """A record id already identifies different content."""
 
 

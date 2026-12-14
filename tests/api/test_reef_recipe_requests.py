@@ -8,8 +8,8 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.inference import wait_for_inference
 
-from reef.api.app import RequestHandling, create_app
 from reef.artifact import GitLFSRepositoryBackend, InMemoryRepositoryBackend
+from reef.control.api.app import RequestHandling, create_app
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core import RequestType

@@ -50,7 +50,7 @@ Where the code lives
 --------------------
 
 * `Data app <../../../reef/data/app.py>`__ builds the Data Service.
-  `Public routes <../../../reef/api/routes/data.py>`__ expose owner data.
+  `Public routes <../../../reef/control/api/routes/data.py>`__ expose owner data.
   `Internal routes <../../../reef/data/routes.py>`__ register the methods for
   each `collection <../../../reef/data/resources.py>`__.
 * `Submissions and results <../../../reef/data/tasks.py>`__,

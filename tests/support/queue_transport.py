@@ -6,7 +6,7 @@ from pathlib import Path
 
 from aiohttp.test_utils import TestServer
 
-from reef.api.web import service_application
+from reef.core.http.web import service_application
 from reef.data.client import RemoteWorkQueue
 from reef.data.routes import register_internal_routes
 from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue

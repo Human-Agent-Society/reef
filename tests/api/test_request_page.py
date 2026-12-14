@@ -24,12 +24,12 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import UNCHANGED, harness_recipe
 from tests.support.harness_service import harness_dispatcher
 
-from reef.api.app import create_app
-from reef.api.auth import page_key_for_digest
-from reef.api.pages.artifact import build_artifact_page
-from reef.api.pages.request import MAX_ACTIVITY_SHOWN, REFRESH_SECONDS, build_request_page
+from reef.control.api.app import create_app
+from reef.control.api.pages.artifact import build_artifact_page
+from reef.control.api.pages.request import MAX_ACTIVITY_SHOWN, REFRESH_SECONDS, build_request_page
 from reef.control.operations.harness import STATE_WORDS, RequestView, settled_step
 from reef.core import AgentRecord, RequestType
+from reef.core.http.auth import page_key_for_digest
 from reef.core.training_request import TrainingRequest
 from reef.harness.tree import TreePatch
 from reef.train.harness_backend.backend import JobProgress

@@ -11,20 +11,20 @@ from collections.abc import Iterable, Mapping
 
 from aiohttp import web
 
-from reef.api.app import REQUEST_HANDLING_KEY, maintain_data_store
-from reef.api.cors import configure_browser_access
-from reef.api.request_handling import RequestHandling
-from reef.api.routes.data import register_data_routes
-from reef.api.routes.evaluations import register_evaluation_reads
-from reef.api.routes.samples import register_sample_reads
-from reef.api.routes.scenario_files import register_scenario_file_routes
-from reef.api.routes.scenarios import register_scenario_reads
-from reef.api.routes.tasks import register_task_routes
-from reef.api.web import service_application
+from reef.control.api.app import REQUEST_HANDLING_KEY, maintain_data_store
+from reef.control.api.request_handling import RequestHandling
+from reef.control.api.routes.data import register_data_routes
+from reef.control.api.routes.evaluations import register_evaluation_reads
+from reef.control.api.routes.samples import register_sample_reads
+from reef.control.api.routes.scenario_files import register_scenario_file_routes
+from reef.control.api.routes.scenarios import register_scenario_reads
+from reef.control.api.routes.tasks import register_task_routes
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
+from reef.core.http.cors import configure_browser_access
+from reef.core.http.web import service_application
 from reef.data.routes import register_internal_routes
 
 

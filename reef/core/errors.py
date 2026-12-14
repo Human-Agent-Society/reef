@@ -22,6 +22,59 @@ class ReefError(Exception):
     """Base class for all Reef-raised exceptions."""
 
 
+class MissingResourceError(ReefError):
+    """The requested resource does not exist; shared HTTP handling answers 404.
+
+    Concrete domain errors retain their own identities and constructors. This marker lets callers recognize
+    missing resources without importing each store or service that can report one.
+    """
+
+
+class ResourceConflictError(ReefError):
+    """The requested change conflicts with existing state; shared HTTP handling answers 409.
+
+    Concrete domain errors inherit this marker so transport code can recognize conflicts without importing
+    the implementation that refused the change.
+    """
+
+
+class ServiceUnavailableError(ReefError):
+    """The operation needs an unavailable service or storage capability; shared HTTP handling answers 503.
+
+    Concrete domain errors inherit this marker. An error that also marks a missing resource or a conflict uses
+    that more specific answer, while an InternalError remains an untranslated internal failure.
+    """
+
+
+#: Explicit request statuses that shared HTTP handling translates with a machine-readable code.
+REQUEST_ERROR_STATUSES = frozenset({400, 403, 409, 413, 429, 502, 503, 504})
+
+
+class RequestStatusError(ReefError):
+    """A request refusal with an explicit status and machine-readable code.
+
+    ``status`` is an int in ``REQUEST_ERROR_STATUSES`` and ``code`` is a non-empty string. ``max_body_bytes``
+    is a positive int exactly when status is 413, and None otherwise. Shared HTTP handling returns the status
+    with ``"<code>: <message>"``; the 413 also carries the producer's body limit. Domain subclasses can narrow
+    these values while keeping transport code independent of their implementation.
+    """
+
+    def __init__(self, message: str, *, code: str, status: int, max_body_bytes: int | None = None) -> None:
+        if not isinstance(code, str) or not code:
+            raise ValueError("request error code must be a non-empty string")
+        if type(status) is not int or status not in REQUEST_ERROR_STATUSES:
+            raise ValueError(f"request error status must be one of {sorted(REQUEST_ERROR_STATUSES)}")
+        if status == 413:
+            if type(max_body_bytes) is not int or max_body_bytes <= 0:
+                raise ValueError("a 413 request error requires a positive max_body_bytes")
+        elif max_body_bytes is not None:
+            raise ValueError("max_body_bytes is only set on a 413 request error")
+        super().__init__(message)
+        self.code = code
+        self.status = status
+        self.max_body_bytes = max_body_bytes
+
+
 class InternalError(ReefError):
     """A failure inside Reef or its environment that the caller's request did not cause.
 
@@ -31,20 +84,20 @@ class InternalError(ReefError):
     """
 
 
-class ScenarioNotFoundError(ReefError):
+class ScenarioNotFoundError(MissingResourceError):
     """The scenario does not exist and the caller may not create it implicitly."""
 
 
-class ScenarioDeletedError(ReefError):
+class ScenarioDeletedError(ResourceConflictError):
     """The scenario ID belonged to a scenario that was deleted. A scenario ID is never used again after its delete,
     so a new scenario needs a new ID."""
 
 
-class ScenarioLimitReachedError(ReefError):
+class ScenarioLimitReachedError(ResourceConflictError):
     """The service holds its maximum number of registered scenarios. It refuses a new scenario."""
 
 
-class ScenarioCapacityFullError(ReefError):
+class ScenarioCapacityFullError(ServiceUnavailableError):
     """The service holds its maximum number of loaded scenarios, and too few of them are idle to unload."""
 
     def __init__(self, message: str, *, retry_after_seconds: int = 30) -> None:
@@ -64,11 +117,11 @@ class DeployConfigError(ConfigError):
     """A ``reef serve`` deployment config cannot be loaded or is invalid."""
 
 
-class InferenceUnavailableError(ReefError):
+class InferenceUnavailableError(ServiceUnavailableError):
     """The deployment serves no inference requests, for example one with ``inference.backend: none``."""
 
 
-class CommitPendingError(ReefError):
+class CommitPendingError(ResourceConflictError):
     """A training result waits for its scenario commit, so an activation or a new training start must wait too."""
 
 
@@ -87,7 +140,7 @@ class UpstreamLimit(Enum):
 
     Purpose: ``reef.inference.http.upstream_limit`` makes it from a provider's reply. The evaluation endpoint sends a
     call that ``RATE`` refused again, and sends no call again that ``PAYMENT`` or ``ACCESS`` refused.
-    ``reef.api.errors`` relays it to the caller of a service route as that error ``code``.
+    ``reef.core.http.errors`` relays it to the caller of a service route as that error ``code``.
     """
 
     RATE = "rate_limit"

@@ -136,7 +136,7 @@ STORE_ROWS = [
     ("training_requests · scenario_deletes", "control → control"),
 ]
 ROW_HEIGHT, ROW_GAP, ROWS_TOP = 54, 8, 174
-# The rows from this index on are queues (reef.api.contracts.QUEUES); a caption above them takes QUEUE_GAP.
+# The rows from this index on are queues (reef.data.contracts.QUEUES); a caption above them takes QUEUE_GAP.
 FIRST_QUEUE, QUEUE_GAP = 5, 18
 
 

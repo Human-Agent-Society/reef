@@ -11,7 +11,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import harness_recipe
 from tests.support.harness_service import harness_dispatcher
 
-from reef.api.app import create_app
+from reef.control.api.app import create_app
 from reef.core import AgentRecord, RequestType
 
 TEXT = "add a skill that runs the tests before it answers"

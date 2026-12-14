@@ -20,8 +20,8 @@ from jsonschema import Draft202012Validator, FormatChecker
 from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
-from reef.api.contracts import QUEUES
 from reef.core.values import JsonValue
+from reef.data.contracts import QUEUES
 from reef.data.record_client import record_from_json
 from reef.data.resources import RESOURCES
 from reef.data.tasks import read_tasks, submit_task
