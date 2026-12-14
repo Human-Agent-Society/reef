@@ -1623,6 +1623,9 @@ def test_coalescing_requires_admission_mode_scenario_kind_and_data_owner(open_co
     assert first.submission_mode == repeated.submission_mode == "coalesce"
     assert first.id == repeated.id and repeated.available_at == 5
     assert queue.read("data_sync", appended.id).payload == {"owner": "a"}
+    spaced = queue.request("data_sync", "s", "data_sync", "shared", {"owner": " a"}, now=6)
+    assert spaced.id != first.id
+    assert queue.request("data_sync", "s", "data_sync", "shared", {"owner": " a"}, now=7).id == spaced.id
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
@@ -1688,7 +1691,7 @@ def test_queue_request_prunes_expired_receipts_in_bounded_batches(open_coordinat
     )
     with queue.database.read() as connection:
         remaining = connection.execute(sqlalchemy.select(sqlalchemy.func.count()).select_from(table)).scalar_one()
-    assert 1 < remaining < 205
+    assert remaining == 205 - 100 + 1
     assert queue.request_transaction(
         "worker", "POST", "/tasks", "fresh", REQUEST_FINGERPRINT, lambda transaction: {"expired": True}, now=3
     ) == ({"expired": True}, False)

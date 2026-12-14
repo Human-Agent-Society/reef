@@ -205,7 +205,7 @@ SERVICES: tuple[ServiceContract, ...] = (
         ),
         http=(
             "The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files, the scenario read routes "
-            "and the optional internal queue API under ``/internal/v1/queues``."
+            "and optional internal REST APIs for training, evaluations, samples, records and serving under ``/internal/v1``."
         ),
         stores=(
             "data store: items, sets and collections",

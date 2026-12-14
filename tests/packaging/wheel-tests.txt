@@ -141,6 +141,8 @@ tests/api/test_async_pipeline_core.py
 tests/api/test_auth.py
 tests/api/test_client_agent_record_id.py
 tests/api/test_console_cors.py
+tests/api/test_domain_records.py
+tests/api/test_domain_results.py
 tests/api/test_error_translation.py
 tests/api/test_learning_inspection.py
 tests/api/test_manual_training.py

@@ -17,7 +17,7 @@ from tests.support.queue_transport import headers, queue_server, remote
 
 from reef.core.values import JsonValue
 from reef.execution.workers import QueueWorker
-from reef.storage.coordination.queue_wire import work_item
+from reef.observability.base import ExperimentRun
 from reef.storage.coordination.work_queue import (
     NewWork,
     WorkConflictError,
@@ -27,7 +27,7 @@ from reef.storage.coordination.work_queue import (
     WorkQueue,
 )
 from reef.train.service.messages import JobPayload, JobResult, StoredCheckpoint
-from reef.train.service.worker import JOB_KIND_CONTRACT
+from reef.train.service.worker import JOB_KIND_CONTRACT, JobMetadata
 
 KIND = "training_job:tinker"
 
@@ -57,12 +57,146 @@ def checkpoint() -> dict[str, JsonValue]:
 
 def submission(item: NewWork) -> dict[str, JsonValue]:
     return {
-        "task_id": item.id,
+        "job_id": item.id,
         "scenario": item.scenario,
-        "message": {"kind": item.kind, "payload": dict(item.payload)},
-        "serial_key": item.serial_key,
+        **item.payload,
+        "ordering_key": item.serial_key,
         "max_attempts": 3,
     }
+
+
+def test_training_job_rest_contract_uses_business_inputs_and_flat_results(tmp_path):
+    async def run() -> None:
+        async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
+            request = {
+                "job_id": "readable-job",
+                "scenario": "demo",
+                "backend": "tinker",
+                "start": "snapshot:0",
+                "data": {
+                    "data_id": "data-1",
+                    "uri": "file:///data/job-1",
+                    "key": "job-1",
+                    "sample_count": 3,
+                    "kind": "trajectory",
+                },
+                "parameters": {"learning_rate": 0.001},
+                "component": "weights",
+                "ordering_key": "training:demo:weights",
+            }
+            path = "/internal/v1/training/jobs"
+            response = await client.post(path, headers=headers(), json=request)
+            assert response.status == 202, await response.text()
+            created = await response.json()
+            expected_fields = {
+                "job_id",
+                "scenario",
+                "job",
+                "operation",
+                "status",
+                "incarnation",
+                "revision",
+                "ordering_key",
+                "available_at",
+                "created_at",
+                "started_at",
+                "ended_at",
+                "attempt",
+                "worker_id",
+                "lease_expires_at",
+                "run_scope",
+                "failure_budget",
+                "release_count",
+                "deferral_count",
+                "terminal_reason",
+                "error",
+                "result",
+                "metadata",
+                "progress",
+                "progress_count",
+                "submission_mode",
+                "created_sequence",
+                "changed_sequence",
+            }
+            assert set(created) == expected_fields
+            assert created["job_id"] == "readable-job"
+            assert created["job"] == job().payload
+            assert created["operation"] == "tinker" and created["status"] == "queued"
+            assert created["ordering_key"] == "training:demo:weights"
+            assert created["result"] is None and created["progress"] == []
+            assert created["failure_budget"] == {"max_attempts": 3, "charged_attempts": 0}
+            assert created["revision"] == created["changed_sequence"] == created["created_sequence"]
+            assert isinstance(created["created_at"], (int, float)) and created["created_at"] > 0
+            assert created["started_at"] is None and created["ended_at"] is None
+
+            response = await client.post(
+                path + "/claim",
+                headers=headers("training", "claim-readable"),
+                json={"worker_id": "trainer-1", "backends": ["tinker"]},
+            )
+            assert response.status == 200, await response.text()
+            claimed = await response.json()
+            assert set(claimed) == {"assignments", "server_time", "poll_after_seconds"}
+            (assignment,) = claimed["assignments"]
+            assert set(assignment) == expected_fields | {"lease"}
+            assert assignment["job"] == created["job"] and assignment["job_id"] == created["job_id"]
+            assert assignment["status"] == "assigned" and assignment["attempt"] == 1
+            assert assignment["worker_id"] == "trainer-1"
+            assert set(assignment["lease"]) == {"token", "incarnation", "attempt", "worker_id", "expires_at"}
+            claim = {name: value for name, value in assignment["lease"].items() if name != "expires_at"}
+            resource = path + "/readable-job"
+            response = await client.post(
+                resource + "/start", headers=headers("training", "start-readable"), json={"claim": claim}
+            )
+            assert response.status == 200, await response.text()
+            assert (await response.json())["status"] == "running"
+            response = await client.post(
+                resource + "/progress",
+                headers=headers("training", "progress-readable"),
+                json={"claim": claim, "number": 0, "progress": checkpoint()},
+            )
+            assert response.status == 200, await response.text()
+            progressed = await response.json()
+            assert progressed["progress"] == [checkpoint()] and progressed["progress_count"] == 1
+            result = {"state": "finished", "metrics": {"trained_samples": 3}}
+            body = {"claim": claim, "result": result}
+            response = await client.post(
+                resource + "/complete", headers=headers("training", "finish-readable"), json=body
+            )
+            assert response.status == 200, await response.text()
+            completed = await response.json()
+            assert set(completed) == expected_fields
+            assert completed["status"] == "finished" and completed["result"] == result
+            assert completed["progress"] == [checkpoint()]
+            assert completed["worker_id"] is None and completed["lease_expires_at"] is None
+            assert completed["revision"] > progressed["revision"]
+            response = await client.get(resource, headers=headers())
+            assert response.status == 200 and await response.json() == completed
+            response = await client.post(
+                resource + "/complete", headers=headers("training", "finish-readable"), json=body
+            )
+            assert response.status == 200 and await response.json() == completed
+
+            minimal = {name: request[name] for name in ("scenario", "backend", "start", "data", "parameters")}
+            response = await client.post(path, headers=headers(key="generated-job"), json=minimal)
+            assert response.status == 202, await response.text()
+            generated = await response.json()
+            assert isinstance(generated["job_id"], str) and generated["job_id"]
+            assert generated["job_id"] != created["job_id"]
+            assert generated["job"]["component"] is None and generated["ordering_key"] is None
+            response = await client.post(path, headers=headers(key="generated-job"), json=minimal)
+            assert response.status == 202 and await response.json() == generated
+            assert len(local.items("jobs")) == 2
+            assert all(
+                route.resource is None or not route.resource.canonical.startswith("/internal/v1/queues")
+                for route in server.app.router.routes()
+            )
+            response = await client.get(
+                "/internal/v1/queues/jobs/tasks/readable-job", headers={"Authorization": "Bearer public-secret"}
+            )
+            assert response.status == 404
+
+    asyncio.run(run())
 
 
 class CheckpointWorker(QueueWorker):
@@ -102,7 +236,7 @@ class LostClaimReply(httpx.HTTPTransport):
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         response = super().handle_request(request)
-        if request.url.path.endswith("/claims"):
+        if request.url.path.endswith("/claim"):
             self.keys.append(request.headers["Idempotency-Key"])
             if response.status_code == 200 and not self.lost:
                 self.lost = True
@@ -213,6 +347,42 @@ def test_control_cannot_coalesce_two_trainers_or_write_untyped_annotations(tmp_p
     asyncio.run(run())
 
 
+def test_job_experiment_metadata_uses_the_same_parser_for_workers_and_producers(tmp_path):
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local):
+            with closing(remote(server, "control")) as control, closing(remote(server, "training")) as training:
+                queued = await asyncio.to_thread(control.append, job())
+                with pytest.raises(ValueError):
+                    await asyncio.to_thread(control.write_metadata, "jobs", queued.id, "experiment", {})
+                assert local.read("jobs", queued.id) == queued
+                claim = await asyncio.to_thread(training.take, "jobs", "worker-1", [KIND])
+                assert claim is not None
+                with pytest.raises(ValueError):
+                    await asyncio.to_thread(training.write_metadata, "jobs", claim.id, "experiment", {}, lease=claim)
+                assert local.read("jobs", claim.id) == claim
+                run = ExperimentRun("wandb", "training", "run-1")
+                updated = await asyncio.to_thread(
+                    training.write_metadata, "jobs", claim.id, "experiment", run.to_dict(), lease=claim
+                )
+                assert JobMetadata.of(updated).experiment == run
+                cleared = await asyncio.to_thread(
+                    training.write_metadata, "jobs", claim.id, "experiment", None, lease=claim
+                )
+                assert JobMetadata.of(cleared).experiment is None
+                failed = await asyncio.to_thread(
+                    training.fail, "jobs", claim.id, "worker-1", "retry later", retryable=False, claim=claim
+                )
+                with pytest.raises(ValueError):
+                    await asyncio.to_thread(control.retry, "jobs", claim.id, metadata={"experiment": {}})
+                assert local.read("jobs", claim.id) == failed
+                retried = await asyncio.to_thread(
+                    control.retry, "jobs", claim.id, metadata={"experiment": run.to_dict()}
+                )
+                assert retried.state == "queued" and JobMetadata.of(retried).experiment == run
+
+    asyncio.run(run())
+
+
 def test_expired_claim_cannot_renew_or_overwrite_a_new_attempt_with_the_same_worker_id(tmp_path):
     async def run() -> None:
         async with queue_server(tmp_path / "coordination", lease_seconds=2) as (server, local):
@@ -265,16 +435,14 @@ def test_service_roles_and_deployment_are_required_before_any_queue_mutation(tmp
                 ({"Authorization": "Bearer samples-secret"}, 403),
                 ({"X-Reef-Deployment": "different-deployment"}, 403),
             ):
-                response = await client.post(
-                    "/internal/v1/queues/jobs/tasks", headers={**headers(), **changes}, json=body
-                )
+                response = await client.post("/internal/v1/training/jobs", headers={**headers(), **changes}, json=body)
                 assert response.status == status, await response.text()
                 assert "error" in await response.json()
                 assert local.items("jobs") == ()
             response = await client.post(
-                "/internal/v1/queues/jobs/claims",
+                "/internal/v1/training/jobs/claim",
                 headers=headers("samples"),
-                json={"worker_id": "samples-1", "kinds": [KIND]},
+                json={"worker_id": "samples-1", "backends": ["tinker"]},
             )
             assert response.status == 403
             assert local.items("jobs") == ()
@@ -285,9 +453,9 @@ def test_service_roles_and_deployment_are_required_before_any_queue_mutation(tmp
 def test_rejected_submit_does_not_poison_the_idempotency_key_and_conflicting_replay_is_rejected(tmp_path):
     async def run() -> None:
         async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
-            path = "/internal/v1/queues/jobs/tasks"
+            path = "/internal/v1/training/jobs"
             body = submission(job())
-            malformed = {**body, "message": {"kind": KIND, "payload": {"backend": "tinker"}}}
+            malformed = {**body, "data": {"sample_count": "three"}}
             response = await client.post(path, headers=headers(), json=malformed)
             assert response.status == 422, await response.text()
             assert local.items("jobs") == ()
@@ -295,7 +463,7 @@ def test_rejected_submit_does_not_poison_the_idempotency_key_and_conflicting_rep
             assert response.status == 202, await response.text()
             accepted = await response.json()
             response = await client.post(path, headers=headers(), json=body)
-            assert response.status in (200, 202)
+            assert response.status == 202
             assert await response.json() == accepted
             changed = {**body, "scenario": "other"}
             response = await client.post(path, headers=headers(), json=changed)
@@ -317,28 +485,28 @@ def test_rejected_submit_does_not_poison_the_idempotency_key_and_conflicting_rep
 def test_claim_receipt_and_credentials_survive_data_service_and_database_restart(tmp_path):
     async def run() -> None:
         path = tmp_path / "coordination"
-        claim = {"worker_id": "worker-1", "kinds": [KIND], "limit": 1, "lease_seconds": 60}
+        claim = {"worker_id": "worker-1", "backends": ["tinker"], "limit": 1, "lease_seconds": 60}
         async with queue_server(path) as (server, local), TestClient(server) as client:
-            response = await client.post("/internal/v1/queues/jobs/tasks", headers=headers(), json=submission(job()))
+            response = await client.post("/internal/v1/training/jobs", headers=headers(), json=submission(job()))
             assert response.status == 202, await response.text()
             response = await client.post(
-                "/internal/v1/queues/jobs/claims", headers=headers("training", "durable-claim"), json=claim
+                "/internal/v1/training/jobs/claim", headers=headers("training", "durable-claim"), json=claim
             )
             assert response.status == 200, await response.text()
             first = await response.json()
             before = local.read("jobs", job().id)
         async with queue_server(path) as (server, local), TestClient(server) as client:
             response = await client.post(
-                "/internal/v1/queues/jobs/claims", headers=headers("training", "durable-claim"), json=claim
+                "/internal/v1/training/jobs/claim", headers=headers("training", "durable-claim"), json=claim
             )
             assert response.status == 200, await response.text()
             assert await response.json() == first
             assert local.read("jobs", job().id) == before
-            credential = {key: value for key, value in first["tasks"][0]["lease"].items() if key != "expires_at"}
+            credential = {key: value for key, value in first["assignments"][0]["lease"].items() if key != "expires_at"}
             response = await client.post(
-                f"/internal/v1/queues/jobs/tasks/{quote(job().id, safe='')}/complete",
+                f"/internal/v1/training/jobs/{quote(job().id, safe='')}/complete",
                 headers=headers("training", "finish-after-restart"),
-                json={"claim": credential, "message": {"kind": KIND, "result": JobResult().to_json()}},
+                json={"claim": credential, "result": JobResult().to_json()},
             )
             assert response.status == 200, await response.text()
             finished = local.read("jobs", job().id)
@@ -355,19 +523,19 @@ def test_expired_claim_receipt_cannot_allocate_another_task(tmp_path):
         ):
             for index, item in enumerate((job("first"), replace(job("second"), serial_key="training:other"))):
                 response = await client.post(
-                    "/internal/v1/queues/jobs/tasks", headers=headers(key=f"submit-{index}"), json=submission(item)
+                    "/internal/v1/training/jobs", headers=headers(key=f"submit-{index}"), json=submission(item)
                 )
                 assert response.status == 202, await response.text()
-            claim = {"worker_id": "worker-1", "kinds": [KIND], "limit": 1, "lease_seconds": 1}
+            claim = {"worker_id": "worker-1", "backends": ["tinker"], "limit": 1, "lease_seconds": 1}
             response = await client.post(
-                "/internal/v1/queues/jobs/claims", headers=headers("training", "expired-claim"), json=claim
+                "/internal/v1/training/jobs/claim", headers=headers("training", "expired-claim"), json=claim
             )
             assert response.status == 200, await response.text()
             assigned = local.read("jobs", "first")
             assert assigned is not None and assigned.lease_expires_at is not None
             await asyncio.sleep(max(0, assigned.lease_expires_at - time.time()) + 0.03)
             response = await client.post(
-                "/internal/v1/queues/jobs/claims", headers=headers("training", "expired-claim"), json=claim
+                "/internal/v1/training/jobs/claim", headers=headers("training", "expired-claim"), json=claim
             )
             assert response.status == 409, await response.text()
             assert (await response.json())["error"]["code"] == "lease_lost"
@@ -380,21 +548,21 @@ def test_expired_claim_receipt_cannot_allocate_another_task(tmp_path):
 def test_response_limit_rolls_back_completion_and_its_receipt(tmp_path, monkeypatch):
     async def run() -> None:
         async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
-            response = await client.post("/internal/v1/queues/jobs/tasks", headers=headers(), json=submission(job()))
+            response = await client.post("/internal/v1/training/jobs", headers=headers(), json=submission(job()))
             assert response.status == 202, await response.text()
             response = await client.post(
-                "/internal/v1/queues/jobs/claims",
+                "/internal/v1/training/jobs/claim",
                 headers=headers("training", "claim"),
-                json={"worker_id": "worker-1", "kinds": [KIND]},
+                json={"worker_id": "worker-1", "backends": ["tinker"]},
             )
             assert response.status == 200, await response.text()
-            assigned = (await response.json())["tasks"][0]
+            assigned = (await response.json())["assignments"][0]
             before = local.read("jobs", job().id)
             body = {
                 "claim": {key: value for key, value in assigned["lease"].items() if key != "expires_at"},
-                "message": {"kind": KIND, "result": JobResult({"trained_samples": 3}).to_json()},
+                "result": JobResult({"trained_samples": 3}).to_json(),
             }
-            path = f"/internal/v1/queues/jobs/tasks/{quote(job().id, safe='')}/complete"
+            path = f"/internal/v1/training/jobs/{quote(job().id, safe='')}/complete"
             with monkeypatch.context() as budget:
                 budget.setattr("reef.api.routes.queues.MAX_REQUEST_BYTES", 512)
                 response = await client.post(path, headers=headers("training", "complete"), json=body)
@@ -446,22 +614,22 @@ def test_long_poll_allows_another_http_request_to_submit_work(tmp_path):
         async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
             poll = asyncio.create_task(
                 client.post(
-                    "/internal/v1/queues/jobs/claims",
+                    "/internal/v1/training/jobs/claim",
                     headers=headers("training", "waiting-claim"),
-                    json={"worker_id": "worker-1", "kinds": [KIND], "wait_seconds": 3},
+                    json={"worker_id": "worker-1", "backends": ["tinker"], "wait_seconds": 3},
                 )
             )
             try:
                 await asyncio.sleep(0.15)
                 assert not poll.done()
                 submitted = await asyncio.wait_for(
-                    client.post("/internal/v1/queues/jobs/tasks", headers=headers(), json=submission(job())), timeout=2
+                    client.post("/internal/v1/training/jobs", headers=headers(), json=submission(job())), timeout=2
                 )
                 assert submitted.status == 202, await submitted.text()
                 claimed = await asyncio.wait_for(poll, timeout=2)
                 assert claimed.status == 200, await claimed.text()
-                tasks = (await claimed.json())["tasks"]
-                assert len(tasks) == 1 and tasks[0]["task"]["task_id"] == job().id
+                assignments = (await claimed.json())["assignments"]
+                assert len(assignments) == 1 and assignments[0]["job_id"] == job().id
                 assert local.read("jobs", job().id).attempt_count == 1
             finally:
                 if not poll.done():
@@ -475,14 +643,12 @@ def test_inference_owner_rejects_an_append_that_bypasses_the_singleton(tmp_path)
     async def run() -> None:
         async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
             response = await client.post(
-                "/internal/v1/queues/inference-owner/tasks",
+                "/internal/v1/serving/owners",
                 headers=headers("inference"),
                 json={
-                    "task_id": "rogue-owner",
+                    "owner_id": "rogue-owner",
                     "scenario": "inference",
-                    "message": {"kind": "inference-owner", "payload": {}},
-                    "serial_key": "inference-owner",
-                    "mode": "append",
+                    "ordering_key": "inference-owner",
                 },
             )
             assert response.status == 422, await response.text()
@@ -503,30 +669,28 @@ def test_bulk_http_reads_page_by_creation_or_change_sequence_and_bound_batches(t
                 ("search", "created_sequence", ["first", "second", "third"]),
                 ("changes", "changed_sequence", ["second", "third", "first"]),
             ):
-                path = f"/internal/v1/queues/jobs/tasks/{action}"
+                path = f"/internal/v1/training/jobs/{action}"
                 response = await client.post(path, headers=headers(), json={"after_sequence": 0, "limit": 2})
                 assert response.status == 200, await response.text()
                 page = await response.json()
-                items = [work_item(value) for value in page["items"]]
-                assert [item.id for item in items] == expected[:2]
+                items = page["items"]
+                assert [item["job_id"] for item in items] == expected[:2]
                 assert page["has_more"] is True
                 response = await client.post(
-                    path, headers=headers(), json={"after_sequence": getattr(items[-1], sequence), "limit": 2}
+                    path, headers=headers(), json={"after_sequence": items[-1][sequence], "limit": 2}
                 )
                 assert response.status == 200, await response.text()
                 page = await response.json()
-                assert [work_item(value).id for value in page["items"]] == expected[2:]
+                assert [value["job_id"] for value in page["items"]] == expected[2:]
                 assert page["has_more"] is False
-            path = "/internal/v1/queues/jobs/tasks/read-batch"
-            response = await client.post(
-                path, headers=headers(), json={"task_ids": ["first", "missing", "third", "first"]}
-            )
+            path = "/internal/v1/training/jobs/read-batch"
+            response = await client.post(path, headers=headers(), json={"ids": ["first", "missing", "third", "first"]})
             assert response.status == 200, await response.text()
-            assert [work_item(value).id for value in (await response.json())["items"]] == ["first", "third", "first"]
-            response = await client.post(path, headers=headers(), json={"task_ids": ["first"] * 200})
+            assert [value["job_id"] for value in (await response.json())["items"]] == ["first", "third", "first"]
+            response = await client.post(path, headers=headers(), json={"ids": ["first"] * 200})
             assert response.status == 200, await response.text()
             assert len((await response.json())["items"]) == 200
-            response = await client.post(path, headers=headers(), json={"task_ids": ["first"] * 201})
+            response = await client.post(path, headers=headers(), json={"ids": ["first"] * 201})
             assert response.status == 422, await response.text()
             assert [item.created_sequence for item in local.items("jobs")] == [
                 item.created_sequence for item in submitted
@@ -564,5 +728,26 @@ def test_release_returns_the_slot_and_control_can_retry_a_failed_attempt(tmp_pat
                 )
                 assert finished.state == "finished" and finished.deferred_attempt_count == 1
                 assert local.read("jobs", first.id) == finished
+
+    asyncio.run(run())
+
+
+def test_recovery_splits_a_batch_that_exceeds_the_response_budget(tmp_path, monkeypatch):
+    async def run() -> None:
+        async with queue_server(tmp_path / "coordination") as (server, local):
+            jobs = []
+            for number in range(3):
+                work = job(f"job-{number}")
+                payload = {**work.payload, "parameters": {"text": "x" * 3000}}
+                local.append(replace(work, serial_key=None, payload=payload), now=1)
+                jobs.append(local.take("jobs", f"training-{number}", [KIND], now=2))
+            # Each resource fits on its own. Rolling back all three must not stall the reaper.
+            monkeypatch.setattr("reef.api.routes.queues.MAX_REQUEST_BYTES", 5000)
+            with closing(remote(server, "training")) as training:
+                recovered = await asyncio.to_thread(training.requeue_expired)
+                assert [item.id for item in recovered] == [item.id for item in jobs]
+                assert all(item.state == "queued" for item in recovered)
+                assert await asyncio.to_thread(training.requeue_expired) == ()
+            assert local.items("jobs") == recovered
 
     asyncio.run(run())

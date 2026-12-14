@@ -85,7 +85,7 @@ each service in its own process, with the same deployment file:
 
 Control holds the control lease and puts work in shared queues. By default each service opens those queues
 directly. For an isolated trial, split services can use the
-`Data Service queue API <../reference/data-service-rest/overview.rst#running-the-queue-api>`__.
+`Data Service domain APIs <../reference/data-service-rest/overview.rst#running-the-domain-apis>`__.
 The other services take work from their queues, so you can run several copies of them:
 
 .. list-table::

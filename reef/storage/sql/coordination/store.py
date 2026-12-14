@@ -65,7 +65,7 @@ from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateSchema
 
 from reef.core.errors import ReefError
-from reef.core.messages import EmptyMessage
+from reef.core.messages import EmptyMessage, read_text
 from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
 from reef.core.values import canonical_json, require_integer, require_text
 from reef.storage.coordination.control_lease import ControlLease, ControlLeaseState
@@ -1317,7 +1317,7 @@ class SQLWorkQueue(WorkQueue):
         )
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             if kind == "data_sync":
-                owner = require_text(payload.get("owner"), "data_sync owner")
+                owner = read_text(payload, "owner")
                 if connection.dialect.name == "sqlite":
                     waiting = waiting.where(func.json_extract(self.table.c.payload_json, "$.owner") == owner)
                 else:
@@ -1759,11 +1759,16 @@ class SQLWorkQueue(WorkQueue):
                 connection, counter, item, moment, metadata_json=canonical_json({**item.metadata, name: value})
             )
 
-    def requeue_expired(self, *, now: float | None = None) -> tuple[WorkItem, ...]:
+    def requeue_expired(self, *, now: float | None = None, limit: int | None = None) -> tuple[WorkItem, ...]:
+        """Recover expired leases, optionally bounding the transaction for a REST response."""
         moment = clock(now)
         query = select(self.table).where(
             self.table.c.state.in_(sorted(HELD_STATES)), self.table.c.lease_expires_at < moment
         )
+        if limit is not None:
+            if limit < 1:
+                raise ValueError("the recovery limit must be positive")
+            query = query.order_by(self.table.c.lease_expires_at, self.table.c.created_sequence).limit(limit)
         # As in ``take``: no write lock when no lease expired.
         with self.database.read() as connection:
             if connection.execute(query.limit(1)).first() is None:

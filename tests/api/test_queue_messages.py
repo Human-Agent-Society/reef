@@ -19,6 +19,7 @@ from reef.api.contracts import QUEUES
 from reef.core.values import JsonValue
 from reef.storage.coordination.queue_wire import (
     claim_for,
+    log_line,
     parse_log_line,
     parse_time,
     task_incarnation,
@@ -27,7 +28,9 @@ from reef.storage.coordination.queue_wire import (
     verify_log_claim,
     work_item,
 )
-from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkLeaseLostError
+from reef.storage.coordination.resources import RESOURCES
+from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError, WorkLogLine
+from reef.storage.data.queue import DataExportRequest, DataImportRequest
 
 MESSAGES: list[dict[str, JsonValue]] = [
     {
@@ -171,6 +174,16 @@ MESSAGES: list[dict[str, JsonValue]] = [
         "kind": "data_export",
         "payload": {"owner": "example", "uri": "s3://reef-example/export.tar.gz", "ids": ["item-1"]},
     },
+    {
+        "kind": "data_export",
+        "payload": DataExportRequest("example", "s3://reef-example/export.tar.gz", null_keys=("scenario",)).to_json(),
+    },
+    {
+        "kind": "data_export",
+        "payload": DataExportRequest(
+            "example", "s3://reef-example/export.tar.gz", scenario="filtered-scenario"
+        ).to_json(),
+    },
     {"kind": "data_sync", "payload": {"owner": "example"}},
     {
         "kind": "harness_sync",
@@ -203,48 +216,56 @@ def test_registered_messages_cross_the_http_boundary(tmp_path: Path, message: di
     contract = next(queue for queue in QUEUES if any(work.matches(kind) for work in queue.kinds))
     payload = message["payload"]
     assert isinstance(payload, dict)
-    scenario = str(payload["owner"]) if kind in {"data_import", "data_export"} else "demo"
+    work = contract.work_kind(kind)
+    parsed = work.payload.from_json(payload)
+    scenario = parsed.owner if isinstance(parsed, DataImportRequest | DataExportRequest) else "demo"
     if kind == "inference-owner":
         scenario = "inference"
     producer = {"stop_serving": "inference", "serve_artifact": "evaluation"}.get(kind, contract.producers[0])
     consumer = "samples" if kind in {"make_samples", "generate_tasks"} else contract.consumers[0]
-    task_id = f"task:{kind}"
-    path = f"/internal/v1/queues/{quote(contract.name, safe='')}/tasks"
+    resource = RESOURCES[contract.name]
+    item_id = f"resource:{kind}"
+    path = f"/internal/v1{resource.path}"
 
     async def run() -> None:
         async with queue_server(tmp_path / "coordination") as (server, queue), ClientSession() as client:
             response = await client.post(
                 server.make_url(path),
                 headers=headers(producer, "submit"),
-                json=(
-                    {"mode": "coalesce", "serial_key": kind, "scenario": scenario, "message": message}
-                    if kind == "inference-owner"
-                    else {"mode": "append", "task_id": task_id, "scenario": scenario, "message": message}
+                json=resource.submission(
+                    kind,
+                    scenario,
+                    parsed.to_json(),
+                    item_id=None if contract.name == "evaluations" or kind == "inference-owner" else item_id,
+                    serial_key="inference-owner" if kind == "inference-owner" else None,
+                    available_at=None,
+                    max_attempts=queue.attempts_allowed(contract.name),
                 ),
             )
             if kind == "serve":
                 # Route publication remains a domain transaction. Generic submission must not bypass it;
                 # the Data API can still read and deliver existing domain-created requests.
                 assert response.status == 403, await response.text()
-                assert queue.read(contract.name, task_id) is None
-                queue.append(NewWork(contract.name, task_id, scenario, kind, payload))
+                assert queue.read(contract.name, item_id) is None
+                queue.append(work.new_work(contract.name, item_id, scenario, kind, parsed))
                 response = await client.get(
-                    server.make_url(f"{path}/{quote(task_id, safe='')}"), headers=headers(consumer)
+                    server.make_url(f"{path}/{quote(item_id, safe='')}"), headers=headers(consumer)
                 )
             else:
                 assert response.status == (200 if kind == "inference-owner" else 202), await response.text()
             encoded = await response.json()
-            assert encoded["task"]["message"] == message
-            assert "lease" not in encoded
+            assert encoded[resource.input_field] == parsed.to_json()
+            assert encoded["operation"] == resource.operation(kind)
+            assert not {"queue", "task", "task_id", "message", "kind", "reef", "lease"} & encoded.keys()
             assert work_item(encoded) == queue.read(contract.name, work_item(encoded).id)
 
             claimed = await client.post(
-                server.make_url(f"/internal/v1/queues/{contract.name}/claims"),
+                server.make_url(f"{path}/claim"),
                 headers=headers(consumer, "claim"),
-                json={"worker_id": "worker-1", "kinds": [kind]},
+                json={"worker_id": "worker-1", resource.filter_field: [resource.operation(kind)]},
             )
             assert claimed.status == 200, await claimed.text()
-            assignments = (await claimed.json())["tasks"]
+            assignments = (await claimed.json())["assignments"]
             assert len(assignments) == 1
             assignment = assignments[0]
             item = work_item(assignment)
@@ -287,11 +308,57 @@ def test_wire_round_trip_preserves_legacy_times_progress_and_metadata() -> None:
     )
     response = task_response(item, max_attempts=4)
     assert work_item(response) == item
-    assert response["reef"]["times"]["created_at"] == item.created_at
-    altered = dict(response)
-    altered["task"] = {**response["task"], "revision": 24}
+    assert response["created_at"] == item.created_at
+    assert response["started_at"] is None
+    assert response["error"] == item.error
+    assert response["progress"] == list(item.progress)
+    assert response["metadata"] == item.metadata
+    assert not {"queue", "task", "task_id", "message", "kind", "reef", "serial_key"} & response.keys()
+    altered = {**response, "revision": 24}
     with pytest.raises(ValueError, match="projection"):
         work_item(altered)
+
+
+def test_resource_decoding_rejects_ambiguous_identity_and_legacy_wrappers() -> None:
+    item = WorkItem(queue="jobs", id="job:1", scenario="demo", kind="training_job:tinker", payload={})
+    encoded = task_response(item)
+    with pytest.raises(ValueError, match="exactly one registered resource"):
+        work_item({**encoded, "check_id": "check:1"})
+    with pytest.raises(ValueError, match="exactly one registered resource"):
+        work_item({"task": {}, "reef": {}})
+    with pytest.raises(ValueError, match="invalid object fields"):
+        work_item({**encoded, "message": {"kind": item.kind, "payload": {}}})
+    with pytest.raises(ValueError, match="unsupported operation"):
+        work_item({**task_response(WorkItem("data", "transfer:1", "demo", "data_import", {})), "operation": "tinker"})
+    # JSON integers and fractional Unix seconds both retain their numerical meaning.
+    assert work_item({**encoded, "created_at": 0}) == item
+
+
+def test_raw_resource_endpoints_reject_generic_queue_envelopes(tmp_path: Path) -> None:
+    async def run() -> None:
+        async with queue_server(tmp_path / "coordination") as (server, queue), ClientSession() as client:
+            old = {
+                "mode": "append",
+                "task_id": "legacy",
+                "scenario": "demo",
+                "message": {
+                    "kind": "record_selection",
+                    "payload": {"scenario": "demo", "component": "weights"},
+                },
+            }
+            response = await client.post(
+                server.make_url("/internal/v1/queues/samples/tasks"),
+                headers={**headers("control", "old-path"), "Authorization": "Bearer public-secret"},
+                json=old,
+            )
+            assert response.status == 404
+            response = await client.post(
+                server.make_url("/internal/v1/samples/generations"), headers=headers("control", "old-body"), json=old
+            )
+            assert response.status == 422, await response.text()
+            assert queue.items("samples") == ()
+
+    asyncio.run(run())
 
 
 def test_claims_are_bound_to_principal_allocation_worker_and_attempt() -> None:
@@ -335,3 +402,18 @@ def test_claims_are_bound_to_principal_allocation_worker_and_attempt() -> None:
 def test_request_times_require_real_utc_rfc3339(value: object) -> None:
     with pytest.raises(ValueError):
         parse_time(value, "available_at")
+
+
+@pytest.mark.parametrize("logger", ["reef.worker ", " reef.worker", "", " "])
+def test_log_logger_names_round_trip_without_normalization(logger: str) -> None:
+    line = WorkLogLine(0, 1.5, "INFO", logger, "Completed")
+    assert parse_log_line(log_line(line)) == line
+
+
+@pytest.mark.parametrize("logger", [None, 1, False, [], {}])
+def test_log_logger_names_must_be_strings(logger: object) -> None:
+    line = WorkLogLine(0, 1.5, "INFO", "reef.worker", "Completed")
+    with pytest.raises(ValueError, match="log logger must be a string"):
+        parse_log_line({**log_line(line), "logger": logger})
+    with pytest.raises(ValueError, match="log logger must be a string"):
+        log_line(replace(line, logger=logger))

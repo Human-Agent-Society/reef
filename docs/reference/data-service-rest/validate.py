@@ -597,8 +597,10 @@ def validate_boundaries(documents: dict[Path, dict[str, JsonValue]], registry: R
 def main() -> None:
     """Load only the local specification files and fail on their first invalid contract."""
     documents = {}
-    for name in ("openapi.yaml", "domain-openapi.yaml", "messages.schema.json"):
-        path = DIRECTORY / name
+    for path in [
+        *(DIRECTORY / name for name in ("openapi.yaml", "domain-openapi.yaml", "messages.schema.json")),
+        *sorted((DIRECTORY / "runtime").glob("*.yaml")),
+    ]:
         text = path.read_text()
         documents[path] = cast(
             dict[str, JsonValue], json.loads(text) if path.suffix == ".json" else yaml.safe_load(text)
@@ -609,6 +611,10 @@ def main() -> None:
     examples = validate_documents(documents, registry)
     parsed = validate_messages(documents[DIRECTORY / "messages.schema.json"], registry)
     boundary_probes = validate_boundaries(documents, registry)
+    from runtime.validate import validate_runtime, validate_training_walkthrough
+
+    runtime_examples, runtime_probes = validate_runtime(documents, registry)
+    runtime_walkthrough = validate_training_walkthrough(documents, registry)
     walkthrough = re.findall(
         r"^\.\. code-block:: json\n\n((?:[ \t]+[^\n]*\n|\n)+)",
         (DIRECTORY / "walkthrough.rst").read_text(),
@@ -627,7 +633,13 @@ def main() -> None:
             raise ValueError(f"walkthrough.rst JSON block {index} is absent from the validated transport examples")
     print(f"Matched {len(walkthrough)} documented HTTP bodies to the validated transport examples.")
     print(f"Checked {boundary_probes} protocol boundary probes and rejected unexpected message wrapper fields.")
-    print(f"Validated 2 OpenAPI documents, all references, {examples} examples, and {parsed} existing message parses.")
+    document_count = sum("openapi" in document for document in documents.values())
+    print(
+        f"Validated {document_count} OpenAPI documents, all references, {examples} examples, and {parsed} existing message parses."
+    )
+    print(
+        f"Checked {runtime_examples} runtime source examples, {runtime_probes} boundaries, and {runtime_walkthrough} HTTP bodies."
+    )
     print(f"Matched {len(QUEUES)} queues and {sum(len(queue.kinds) for queue in QUEUES)} kind families to source.")
 
 

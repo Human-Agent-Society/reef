@@ -1,4 +1,4 @@
-"""A real Data Service queue endpoint and role credentials for HTTP contract tests."""
+"""Real Data Service business resources and role credentials for HTTP contract tests."""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
@@ -21,7 +21,7 @@ DEPLOYMENT = "queue-test"
 async def queue_server(
     path: Path, *, port: int = 0, lease_seconds: float = 60
 ) -> AsyncIterator[tuple[TestServer, SQLWorkQueue]]:
-    """Serve a file-backed SQLite queue on an allocated port; close server and store on exit."""
+    """Serve business resources over a file-backed SQLite store; close server and store on exit."""
     with closing(SQLiteCoordinationDatabase(path)) as database:
         queue = SQLWorkQueue(database, lease_seconds=lease_seconds, max_attempts={"jobs": 3})
         app = service_application("public-secret")

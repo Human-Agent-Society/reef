@@ -175,7 +175,7 @@ class DataApp(ServiceApp):
             )
             if queue_settings is not None:
                 deployment, tokens = queue_settings
-                add_queue_routes(app, dispatcher.queue, deployment=deployment, tokens=tokens)
+                add_queue_routes(app, dispatcher.queue, deployment=deployment, tokens=tokens, dispatcher=dispatcher)
             return app
         except BaseException:
             dispatcher.close()

@@ -3,15 +3,16 @@
 import json
 import threading
 from contextlib import closing
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
 
-from reef.storage.coordination.queue_wire import task_response
+from reef.storage.coordination.queue_wire import claim_for, task_response
 from reef.storage.coordination.remote import RemoteQueueSizeError, RemoteQueueUnavailableError, RemoteWorkQueue
 from reef.storage.coordination.served_models import ControlLeaseConflictError
-from reef.storage.coordination.work_queue import NewWork, WorkItem
+from reef.storage.coordination.work_queue import NewWork, WorkConflictError, WorkItem
 
 
 @pytest.mark.parametrize(
@@ -113,7 +114,7 @@ def test_base_prefix_and_literal_reserved_identifier_characters_are_preserved():
         )
     ) as queue:
         assert queue.read("jobs", "job/part %2e?x#y") is None
-    assert paths == [b"/deployment/internal/v1/queues/jobs/tasks/job%2Fpart%20%252e%3Fx%23y"]
+    assert paths == [b"/deployment/internal/v1/training/jobs/job%2Fpart%20%252e%3Fx%23y"]
 
 
 def test_transient_and_invalid_responses_release_the_single_pooled_connection():
@@ -197,8 +198,8 @@ def test_search_walks_creation_order_and_preserves_filters_on_each_page():
     assert found == stored
     assert [(body["after_sequence"], body["limit"]) for body in requests] == [(0, 200), (200, 200)]
     assert all(
-        (body["scenario"], body["kind"], body["id_prefix"], body["payload"])
-        == ("scenario", "training_job:tinker", "job-", False)
+        (body["scenario"], body["operation"], body["id_prefix"], body["payload"])
+        == ("scenario", "tinker", "job-", False)
         for body in requests
     )
 
@@ -224,6 +225,35 @@ def test_changes_uses_change_order_and_never_exceeds_the_total_requested_limit()
     ) as queue:
         assert queue.read_changes("jobs", 1000, limit=250) == stored[:250]
     assert [(body["after_sequence"], body["limit"]) for body in requests] == [(1000, 200), (1200, 50)]
+
+
+def test_changes_keeps_the_latest_row_when_an_item_changes_between_pages():
+    first_page = tuple(queued_item(sequence) for sequence in range(1, 201))
+    updated = replace(first_page[0], changed_sequence=1201, metadata={"observed": "latest"})
+    next_item = replace(queued_item(201), changed_sequence=1202)
+    last_item = replace(queued_item(202), changed_sequence=1203)
+    pages = {1000: first_page, 1200: (updated, next_item), 1202: (last_item,)}
+    requests = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append((body["after_sequence"], body["limit"]))
+        page = pages[body["after_sequence"]]
+        return httpx.Response(
+            200,
+            json={
+                "items": [task_response(item) for item in page],
+                "has_more": body["after_sequence"] != 1202,
+            },
+        )
+
+    with closing(
+        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
+    ) as queue:
+        found = queue.read_changes("jobs", 1000, limit=202)
+    assert found == (*first_page[1:], updated, next_item, last_item)
+    assert len({item.id for item in found}) == len(found) == 202
+    assert requests == [(1000, 200), (1200, 2), (1202, 1)]
 
 
 @pytest.mark.parametrize("action", ["search", "changes"])
@@ -270,7 +300,7 @@ def test_batch_reads_split_oversized_batches_and_keep_repeated_ids_in_input_orde
 
     def respond(request):
         body = json.loads(request.content)
-        batch = body["task_ids"]
+        batch = body["ids"]
         batches.append(batch)
         assert body["payload"] is False
         if len(batch) > 80:
@@ -294,7 +324,7 @@ def test_one_oversized_item_stops_size_retries(action):
 
     def respond(request):
         body = json.loads(request.content)
-        limits.append(len(body["task_ids"]) if action == "read-batch" else body["limit"])
+        limits.append(len(body["ids"]) if action == "read-batch" else body["limit"])
         return httpx.Response(413, content=b"item too large")
 
     with (
@@ -351,3 +381,279 @@ def test_a_response_without_has_more_is_one_final_page():
     ) as queue:
         assert queue.items("jobs") == (queued_item(1),)
     assert calls == 1
+
+
+@pytest.mark.parametrize(
+    ("queue_name", "kinds", "path", "selector", "operations"),
+    [
+        ("jobs", ["training_job:tinker"], "/training/jobs", "backends", ["tinker"]),
+        ("training_checks", ["training_check:tinker"], "/training/checks", "backends", ["tinker"]),
+        ("training_requests", ["training_request:demo"], "/training/requests", "scenarios", ["demo"]),
+        (
+            "evaluations",
+            ["evaluation_rollout", "evaluation_task_template"],
+            "/evaluations",
+            "operations",
+            ["rollout", "template"],
+        ),
+        (
+            "samples",
+            ["record_selection", "make_samples", "generate_tasks"],
+            "/samples/generations",
+            "operations",
+            ["record_selection", "make_samples", "generate_tasks"],
+        ),
+        (
+            "serving",
+            ["serve", "stop_serving", "serve_artifact"],
+            "/serving/requests",
+            "operations",
+            ["serve", "stop", "candidate"],
+        ),
+        ("inference-owner", ["inference-owner"], "/serving/owners", "operations", ["acquire"]),
+        (
+            "data",
+            ["data_import", "data_export", "artifact_copy"],
+            "/data/transfers",
+            "operations",
+            ["import", "export", "copy_artifacts"],
+        ),
+        ("data_sync", ["data_sync"], "/data/syncs", "operations", ["sync"]),
+        ("harness_sync", ["harness_sync"], "/harness/imports", "operations", ["import"]),
+        ("scenario_deletes", ["scenario_delete"], "/scenarios/deletions", "operations", ["delete"]),
+    ],
+)
+def test_claims_name_domain_resources_and_business_operations(queue_name, kinds, path, selector, operations):
+    requests = []
+
+    def respond(request):
+        requests.append((request.method, request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={"assignments": []})
+
+    with closing(
+        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
+    ) as queue:
+        assert queue.take(queue_name, "worker-1", kinds, run_scope="example-run") is None
+    assert requests == [
+        (
+            "POST",
+            "/internal/v1" + path + "/claim",
+            {
+                "worker_id": "worker-1",
+                selector: operations,
+                "limit": 1,
+                "wait_seconds": 0,
+                "lease_seconds": 60,
+                "run_scope": "example-run",
+            },
+        )
+    ]
+
+
+def test_job_submission_progress_and_completion_have_domain_request_bodies():
+    payload = {
+        "backend": "tinker",
+        "start": "snapshot:0",
+        "data": {
+            "data_id": "data-1",
+            "uri": "file:///data/job-1",
+            "key": "job-1",
+            "sample_count": 3,
+            "kind": "trajectory",
+        },
+        "parameters": {"learning_rate": 0.001},
+        "request": None,
+        "component": "weights",
+        "previous_job_id": None,
+        "train_from_artifact_id": None,
+        "model": None,
+    }
+    queued = replace(queued_item(1), payload=payload, serial_key="trainer:demo")
+    assigned = replace(
+        queued, state="assigned", worker_id="worker-1", attempt_count=1, started_at=1, lease_expires_at=60
+    )
+    progress = {
+        "step": 1,
+        "path": "/worker/checkpoint-1",
+        "content": "checkpoint-1",
+        "metrics": {"loss": 0.5},
+        "changed_parts": ["weights"],
+    }
+    progressed = replace(assigned, state="running", progress=(progress,))
+    result = {"state": "finished", "metrics": {"loss": 0.5}}
+    finished = replace(progressed, state="finished", worker_id=None, lease_expires_at=None, result=result, ended_at=2)
+    credential = claim_for(assigned, "example-signing-secret")
+    requests = []
+
+    def respond(request):
+        path = request.url.path
+        requests.append((path, json.loads(request.content)))
+        if path == "/internal/v1/training/jobs":
+            return httpx.Response(202, json=task_response(queued))
+        if path == "/internal/v1/training/jobs/claim":
+            return httpx.Response(200, json={"assignments": [{**task_response(assigned), "lease": credential}]})
+        if path.endswith("/progress"):
+            return httpx.Response(200, json=task_response(progressed))
+        if path.endswith("/complete"):
+            return httpx.Response(200, json=task_response(finished))
+        pytest.fail(f"unexpected endpoint {path}")
+
+    with closing(
+        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
+    ) as queue:
+        work = NewWork("jobs", queued.id, queued.scenario, queued.kind, payload, serial_key=queued.serial_key)
+        assert queue.append(work) == queued
+        assert queue.take("jobs", "worker-1", [queued.kind]) == assigned
+        assert queue.append_progress("jobs", queued.id, "worker-1", progress, number=0, claim=assigned) == progressed
+        assert queue.finish("jobs", queued.id, "worker-1", result, claim=assigned) == finished
+    assert requests[0] == (
+        "/internal/v1/training/jobs",
+        {
+            **payload,
+            "job_id": queued.id,
+            "scenario": queued.scenario,
+            "ordering_key": queued.serial_key,
+            "max_attempts": 3,
+        },
+    )
+    assert requests[2] == (
+        "/internal/v1/training/jobs/job-1/progress",
+        {
+            "claim": credential,
+            "number": 0,
+            "entry_id": "1:0",
+            "progress": progress,
+        },
+    )
+    assert requests[3] == ("/internal/v1/training/jobs/job-1/complete", {"claim": credential, "result": result})
+
+
+def test_coalesced_sync_submission_uses_a_domain_body_without_a_task_id_or_mode():
+    stored = WorkItem(
+        "data_sync",
+        "generated-sync-id",
+        "scenario",
+        "data_sync",
+        {"owner": "owner-1"},
+        serial_key="sync:scenario",
+        available_at=1,
+        submission_mode="coalesce",
+    )
+    requests = []
+
+    def respond(request):
+        requests.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(202, json=task_response(stored))
+
+    with closing(
+        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
+    ) as queue:
+        assert (
+            queue.request("data_sync", "scenario", "data_sync", "sync:scenario", stored.payload, available_at=1)
+            == stored
+        )
+    assert requests == [
+        (
+            "/internal/v1/data/syncs",
+            {
+                "owner": "owner-1",
+                "scenario": "scenario",
+                "ordering_key": "sync:scenario",
+                "available_at": "1970-01-01T00:00:01.000000Z",
+                "max_attempts": 3,
+            },
+        )
+    ]
+
+
+def test_maintenance_uses_resource_paths_and_bulk_cancellation_uses_ids():
+    requests = []
+
+    def respond(request):
+        requests.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(
+            200, json={"items": []} if request.url.path.endswith("requeue-expired") else {"count": 2}
+        )
+
+    with closing(
+        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
+    ) as queue:
+        assert queue.delete_final(finished_before=0, keep={"jobs": ["job-1"], "evaluations": ["rollout-1"]}) == 2
+        assert queue.cancel_items("jobs", ["job-1", "job-2"], "scenario removed") == 2
+        assert queue.requeue_expired() == ()
+    assert requests == [
+        (
+            "/internal/v1/maintenance/retention",
+            {
+                "finished_before": "1970-01-01T00:00:00.000000Z",
+                "keep": {"/training/jobs": ["job-1"], "/evaluations": ["rollout-1"]},
+            },
+        ),
+        ("/internal/v1/training/jobs/cancel-batch", {"ids": ["job-1", "job-2"], "reason": "scenario removed"}),
+        ("/internal/v1/maintenance/requeue-expired", {}),
+    ]
+
+
+def test_unregistered_queues_have_no_generic_http_fallback():
+    def unexpected(request):
+        pytest.fail("unregistered resources must not reach HTTP")
+
+    with closing(
+        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(unexpected))
+    ) as queue:
+        with pytest.raises(ValueError, match="registered domain resource"):
+            queue.read("unknown", "item-1")
+        with pytest.raises(ValueError, match="registered domain resource"):
+            queue.items("unknown", kind="unknown")
+        with pytest.raises(ValueError, match="registered domain resource"):
+            queue.take("unknown", "worker-1", ["unknown"])
+        with pytest.raises(ValueError, match="registered domain resource"):
+            queue.read_items("unknown", [])
+
+
+@pytest.mark.parametrize("race", ["claimed", "same_field", "replacement", "constant_changes"])
+def test_metadata_retry_preserves_concurrent_edits_and_resource_identity(race):
+    original = replace(queued_item(1), queue="training_checks", kind="training_check:tinker")
+    writes = []
+
+    def respond(request):
+        if request.method == "GET":
+            item = original
+            if writes:
+                item = replace(original, changed_sequence=original.changed_sequence + len(writes))
+                if race == "same_field":
+                    item = replace(item, metadata={"asked_at": 200})
+                elif race == "replacement":
+                    item = replace(item, created_sequence=2)
+                else:
+                    item = replace(item, worker_id="trainer", attempt_count=1, state="running", lease_expires_at=42.0)
+            return httpx.Response(200, json=task_response(item))
+        writes.append((request.headers["Idempotency-Key"], json.loads(request.content)))
+        if len(writes) == 1 or race == "constant_changes":
+            return httpx.Response(409, json={"error": {"code": "revision_conflict", "message": "revision changed"}})
+        return httpx.Response(200, json=task_response(replace(original, metadata={"asked_at": 100})))
+
+    with closing(
+        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
+    ) as queue:
+        if race == "claimed":
+            result = queue.write_metadata(original.queue, original.id, "asked_at", 100)
+            assert result.metadata == {"asked_at": 100}
+            assert writes[0][0] != writes[1][0]
+            assert writes[1][1] == {**writes[0][1], "expected_revision": original.changed_sequence + 1}
+        else:
+            with pytest.raises(WorkConflictError):
+                queue.write_metadata(original.queue, original.id, "asked_at", 100)
+            assert len(writes) == (4 if race == "constant_changes" else 1)
+
+
+@pytest.mark.parametrize("host", ["data.example.test", "192.168.1.20", "127.0.0.1.example.test", "[2001:db8::1]"])
+def test_domain_credentials_require_tls_outside_loopback(host):
+    with pytest.raises(ValueError, match="requires HTTPS"):
+        RemoteWorkQueue(f"http://{host}:8901", token="example")
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
+def test_local_data_service_allows_plaintext_for_loopback(host):
+    with closing(RemoteWorkQueue(f"http://{host}:8901", token="example")) as queue:
+        assert queue.base_url.startswith("http://")

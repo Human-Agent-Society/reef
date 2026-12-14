@@ -1,4 +1,4 @@
-"""Authenticated REST access to Data Service's SQL work queue for split deployments."""
+"""Register Data Service's authenticated domain REST APIs for split deployments."""
 
 from __future__ import annotations
 
@@ -13,21 +13,25 @@ from typing import cast
 from aiohttp import web
 
 from reef.api.auth import QUEUE_ROUTES
+from reef.api.routes.domain_records import record_operation
 from reef.api.routes.queue_serving import serving_operation
 from reef.api.routes.queue_tasks import (
     CONTRACTS,
     READS,
     TaskNotFoundError,
     check_fields,
+    evaluation_results,
     producer_operation,
     read_tasks,
+    resource_result,
     retain_tasks,
     submit_task,
     task_list,
 )
 from reef.api.routes.queue_workers import worker_operation
 from reef.api.web import MAX_REQUEST_BYTES
-from reef.core.errors import ReefError
+from reef.control.dispatcher import Dispatcher
+from reef.core.errors import ReefError, ScenarioNotFoundError
 from reef.core.messages import read_int, read_text, read_texts
 from reef.core.values import JsonValue, canonical_json, require_text, strict_json_object
 from reef.execution.workers import SERVICE_NAMES
@@ -39,14 +43,18 @@ from reef.storage.coordination.queue_wire import (
     utc_time,
     work_item,
 )
+from reef.storage.coordination.remote import RevisionConflictError
+from reef.storage.coordination.resources import RESOURCES
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue, check_log_page
+from reef.storage.scenario.records import RecordConflictError
 from reef.storage.sql.coordination.store import SQLWorkQueue, WorkRequestConflictError
 
 WORKER_ACTIONS = ("claims", "start", "heartbeat", "progress", "complete", "fail", "release", "logs")
 PRODUCER_ACTIONS = ("cancel", "retry", "failure-annotation", "metadata")
 SERVING_ACTIONS = ("request", "current-request", "publish", "complete-stop", "recover")
-ROOT = "/internal/v1/queues"
+ROOT = "/internal/v1"
+RESOURCE_READS = ("read", "read-logs", "read-progress", "read-results")
 
 
 class EmptyPollError(ReefError):
@@ -76,14 +84,14 @@ def authorize(role: str, name: str, action: str, body: dict[str, JsonValue]) -> 
     contract = CONTRACTS.get(name)
     if contract is None:
         raise TaskNotFoundError
-    if action in (*READS, "read", "read-logs", "read-progress"):
+    if action in (*READS, *RESOURCE_READS):
         # Every dispatcher follows scenario deletions, including the non-Control replicas.
         if role in ("control", *contract.producers, *contract.consumers) or name == "scenario_deletes":
             return
     elif action in WORKER_ACTIONS or (action == "metadata" and "claim" in body):
         if role in contract.consumers:
             if name == "samples" and action == "claims":
-                for kind in read_texts(body, "kinds"):
+                for kind in read_texts(body, "operations"):
                     if (kind == "record_selection") != (role == "control"):
                         raise PermissionError
             return
@@ -108,6 +116,8 @@ def read_task(
         raise WorkConflictError("task incarnation changed")
     if action == "read":
         return task_response(item, max_attempts=queue.attempts_allowed(name))
+    if action == "read-results":
+        return resource_result(item)
     after = int(query.get("after", "-1"))
     limit = int(query.get("limit", "500"))
     check_log_page(after, limit)
@@ -118,14 +128,19 @@ def read_task(
         lines = queue.read_log(name, item_id, attempt, after=after, limit=limit)
         last = lines[-1].number if lines else after
         more = len(lines) == limit and bool(queue.read_log(name, item_id, attempt, after=last, limit=1))
+        # The log reads may use separate connections. If retention recycled this ID
+        # between reads, discard the whole page instead of mixing two allocations.
+        current = queue.read(name, item_id)
+        if current is None or current.created_sequence != item.created_sequence:
+            raise WorkConflictError("resource incarnation changed")
         return {"lines": [log_line(line) for line in lines], "next_number": last, "has_more": more}
     entries: list[JsonValue] = [
-        {"number": number, "message": {"kind": item.kind, "progress": dict(entry)}}
+        {"number": number, "progress": dict(entry)}
         for number, entry in enumerate(item.progress[after + 1 : after + 1 + limit], start=after + 1)
     ]
     return {
         "entries": entries,
-        "task_revision": item.changed_sequence,
+        "revision": item.changed_sequence,
         "next_number": after + len(entries),
         "has_more": after + 1 + len(entries) < len(item.progress),
     }
@@ -168,13 +183,29 @@ def queue_request(
     query: Mapping[str, str],
 ) -> tuple[int, bytes]:
     """Run authorization and SQL on a worker thread."""
+    original = body
+    if action == "claims" and "operations" not in body and RESOURCES[name].operations:
+        # A fixed family has an enumerable default. Samples and Control share a
+        # collection but can never take each other's operations.
+        body = {
+            **body,
+            "operations": [
+                operation
+                for operation in RESOURCES[name].operations
+                if name != "samples" or (operation == "record_selection") == (role == "control")
+            ],
+        }
     authorize(role, name, action, body)
-    if action in ("read", "read-progress", "read-logs"):
+    if action == "read-results" and name == "evaluations":
+        return 200, encode_response(evaluation_results(queue, item_id, query))
+    if action in RESOURCE_READS:
         return 200, encode_response(read_task(queue, name, item_id, action, query))
     if action in READS:
         return 200, encode_response(read_tasks(queue, name, action, body))
     if action == "current-request":
         return 200, encode_response(serving_operation(queue, action, body, secret))
+
+    recovery_limit = 16
 
     def mutate(bound: SQLWorkQueue) -> dict[str, JsonValue]:
         status = 200
@@ -186,38 +217,47 @@ def queue_request(
             reply = retain_tasks(bound, body)
         elif action == "requeue-expired":
             check_fields(body)
-            expired = bound.requeue_expired()
+            expired = bound.requeue_expired(limit=recovery_limit)
             if not expired:
                 raise EmptyPollError
             visible = [item for item in expired if item.queue in CONTRACTS and role in CONTRACTS[item.queue].consumers]
-            reply = task_list(bound, visible)
+            reply = {**task_list(bound, visible), "has_more": len(expired) == recovery_limit}
         elif action == "cancel-batch":
-            check_fields(body, "task_ids", "reason")
-            reply = {"count": bound.cancel_items(name, read_texts(body, "task_ids"), read_text(body, "reason"))}
+            check_fields(body, "ids", "reason")
+            reply = {"count": bound.cancel_items(name, read_texts(body, "ids"), read_text(body, "reason"))}
         elif action in WORKER_ACTIONS or (action == "metadata" and "claim" in body):
             reply = worker_operation(bound, name, item_id or None, action, body, secret)
-            if action == "claims" and not reply["tasks"]:
+            if action == "claims" and not reply["assignments"]:
                 raise EmptyPollError
         else:
             reply = producer_operation(bound, name, item_id, action, role, body)
         # Budget the actual wire body, including private lease fields, while rollback is still possible.
         encoded_reply = dict(reply)
         if action == "claims":
-            assignments = [dict(entry) for entry in cast(list[dict[str, JsonValue]], reply["tasks"])]
+            assignments = [dict(entry) for entry in cast(list[dict[str, JsonValue]], reply["assignments"])]
             for assignment in assignments:
                 attach_lease(assignment, secret, replay_queue=None)
-            encoded_reply["tasks"] = cast(list[JsonValue], assignments)
+            encoded_reply["assignments"] = cast(list[JsonValue], assignments)
         elif action == "heartbeat":
             attach_lease(encoded_reply, secret, replay_queue=None)
         encode_response(encoded_reply)
         return {"status": status, "body": reply}
 
-    fingerprint = hashlib.sha256(canonical_json(body).encode()).hexdigest()
-    path = "/" + canonical_json([name, item_id, action])
-    receipt, replayed = queue.request_transaction(principal, "POST", path, key, fingerprint, mutate)
+    fingerprint = hashlib.sha256(canonical_json(original).encode()).hexdigest()
+    # Keep receipt identities distinct from any earlier, differently shaped transport.
+    path = ROOT + canonical_json([name, item_id, action])
+    try:
+        receipt, replayed = queue.request_transaction(principal, "POST", path, key, fingerprint, mutate)
+    except QueueResponseTooLargeError:
+        if action != "requeue-expired":
+            raise
+        # The rejected batch rolled back. Commit a single resource so several individually
+        # valid large jobs cannot block lease recovery for the entire deployment.
+        recovery_limit = 1
+        receipt, replayed = queue.request_transaction(principal, "POST", path, key, fingerprint, mutate)
     result = cast(dict[str, JsonValue], receipt["body"])
     if action == "claims":
-        for assignment in cast(list[dict[str, JsonValue]], result["tasks"]):
+        for assignment in cast(list[dict[str, JsonValue]], result["assignments"]):
             attach_lease(assignment, secret, replay_queue=queue if replayed else None)
     elif action == "heartbeat":
         attach_lease(result, secret, replay_queue=queue if replayed else None)
@@ -234,7 +274,39 @@ def problem(status: int, code: str, message: str) -> web.Response:
     )
 
 
-def add_queue_routes(app: web.Application, queue: WorkQueue, deployment: str, tokens: Mapping[str, str]) -> None:
+def records_request(
+    dispatcher: Dispatcher,
+    role: str,
+    action: str,
+    item_id: str,
+    query: Mapping[str, str],
+    body: dict[str, JsonValue],
+) -> bytes:
+    """Keep record identity and transaction ownership in the scenario store."""
+    if role != "control":
+        raise PermissionError
+    if action in ("read", "list"):
+        if "record_id" in query:
+            raise ValueError("record_id belongs in the path")
+        body = {key: int(value) if key in ("limit", "after_sequence") else value for key, value in query.items()}
+        if action == "read":
+            body["record_id"] = item_id
+    elif query:
+        raise ValueError("send record fields in the JSON body")
+    result = record_operation(dispatcher, action, body)
+    if result is None:
+        raise TaskNotFoundError
+    return encode_response(result)
+
+
+def add_queue_routes(
+    app: web.Application,
+    queue: WorkQueue,
+    deployment: str,
+    tokens: Mapping[str, str],
+    *,
+    dispatcher: Dispatcher | None = None,
+) -> None:
     """Expose the queue on a split Data app. One credential names one role in one deployment."""
     if not isinstance(queue, SQLWorkQueue):
         raise ValueError("the REST queue requires transactional SQL storage")
@@ -247,6 +319,7 @@ def add_queue_routes(app: web.Application, queue: WorkQueue, deployment: str, to
     signing_key = queue.signing_key().encode()
     routes: set[web.AbstractRoute] = set()
     app[QUEUE_ROUTES] = routes
+    operations: dict[web.AbstractRoute, tuple[str, str]] = {}
 
     async def handle(request: web.Request) -> web.Response:
         scheme, _, token = request.headers.get("Authorization", "").partition(" ")
@@ -258,12 +331,8 @@ def add_queue_routes(app: web.Application, queue: WorkQueue, deployment: str, to
             return problem(403, "forbidden", "deployment is outside the credential's scope")
         principal = canonical_json([deployment, role, presented.hex()])
         secret = hmac.new(signing_key, principal.encode(), hashlib.sha256).hexdigest()
-        name = request.match_info.get("queue", "")
-        item_id = request.match_info.get("task_id", "")
-        action = request.match_info.route.name
-        if action is None:
-            raise RuntimeError("a queue route needs a name")
-        action = action.removeprefix("queue_").replace("_", "-")
+        name, action = operations[request.match_info.route]
+        item_id = next(iter(request.match_info.values()), "")
         key = request.headers.get("Idempotency-Key", "")
         raw = b""
         if request.method == "POST":
@@ -279,6 +348,11 @@ def add_queue_routes(app: web.Application, queue: WorkQueue, deployment: str, to
                 return problem(400, "invalid_request", "send a JSON object")
         try:
             body = cast(dict[str, JsonValue], await asyncio.to_thread(strict_json_object, raw)) if raw else {}
+            if name == "records" and dispatcher is not None:
+                encoded = await asyncio.to_thread(
+                    records_request, dispatcher, role, action, item_id, dict(request.query), body
+                )
+                return web.Response(body=encoded, content_type="application/json")
             wait = read_int(body, "wait_seconds", default=0) if action == "claims" else 0
             deadline = time.monotonic() + wait
             while True:
@@ -299,26 +373,28 @@ def add_queue_routes(app: web.Application, queue: WorkQueue, deployment: str, to
                     break
                 except EmptyPollError:
                     if action == "requeue-expired":
-                        return web.json_response({"items": []})
+                        return web.json_response({"items": [], "has_more": False})
                     # A poll without a claim changes no state. Never hold a connection or write
                     # seven days of receipts for every idle 200 ms worker tick.
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return web.json_response(
-                            {"tasks": [], "server_time": utc_time(time.time()), "poll_after_seconds": 0.2}
+                            {"assignments": [], "server_time": utc_time(time.time()), "poll_after_seconds": 0.2}
                         )
                     await asyncio.sleep(min(0.2, remaining))
         except PermissionError:
             return problem(403, "forbidden", "the role cannot perform this operation")
-        except TaskNotFoundError:
-            return problem(404, "not_found", "unknown queue or task")
+        except (TaskNotFoundError, ScenarioNotFoundError):
+            return problem(404, "not_found", "unknown resource or scenario")
         except WorkLeaseLostError:
             return problem(409, "lease_lost", "the assignment is no longer current")
         except ControlLeaseConflictError:
             return problem(409, "control_lease_lost", "the Control lease is no longer current")
         except WorkRequestConflictError:
             return problem(409, "idempotency_conflict", "the key already names a different request")
-        except WorkConflictError as exc:
+        except RevisionConflictError as exc:
+            return problem(409, "revision_conflict", str(exc))
+        except (WorkConflictError, RecordConflictError) as exc:
             return problem(409, "conflict", str(exc))
         except QueueResponseTooLargeError:
             return problem(413, "limit_exceeded", "queue response exceeds the size limit")
@@ -328,22 +404,30 @@ def add_queue_routes(app: web.Application, queue: WorkQueue, deployment: str, to
             return problem(503, "unavailable", "queue storage is unavailable")
         return web.Response(body=encoded, status=status, content_type="application/json")
 
-    def register(method: str, path: str, action: str) -> None:
-        route = app.router.add_route(method, ROOT + path, handle, name="queue_" + action.replace("-", "_"))
+    def register(method: str, path: str, name: str, action: str) -> None:
+        route = app.router.add_route(method, ROOT + path, handle)
+        operations[route] = (name, action)
         routes.add(route)
 
-    tasks = "/{queue}/tasks"
-    task = tasks + "/{task_id}"
-    register("POST", tasks, "submit")
-    register("POST", "/{queue}/claims", "claims")
-    register("GET", task, "read")
-    register("GET", task + "/logs", "read-logs")
-    register("GET", task + "/progress", "read-progress")
-    for action in (*READS, "cancel-batch"):
-        register("POST", tasks + "/" + action, action)
-    for action in (*WORKER_ACTIONS[1:], *PRODUCER_ACTIONS):
-        register("POST", task + "/" + action, action)
+    for name, resource in RESOURCES.items():
+        collection = resource.path
+        item = collection + "/{" + resource.id_field + "}"
+        register("POST", collection, name, "submit")
+        register("POST", collection + "/claim", name, "claims")
+        register("GET", item, name, "read")
+        for suffix in ("logs", "progress", "results"):
+            path = collection + "/{evaluation_id}" if name == "evaluations" and suffix == "results" else item
+            register("GET", path + "/" + suffix, name, "read-" + suffix)
+        for action in (*READS, "cancel-batch"):
+            register("POST", collection + "/" + action, name, action)
+        for action in (*WORKER_ACTIONS[1:], *PRODUCER_ACTIONS):
+            register("POST", item + "/" + action, name, action)
     for action in ("retention", "requeue-expired"):
-        register("POST", "/" + action, action)
+        register("POST", "/maintenance/" + action, "maintenance", action)
     for action in SERVING_ACTIONS:
-        register("POST", "/serving/" + action, action)
+        register("POST", "/serving/" + action, "serving", action)
+    if dispatcher is not None:
+        register("POST", "/records", "records", "append")
+        register("POST", "/records/batch", "records", "append-batch")
+        register("GET", "/records", "records", "list")
+        register("GET", "/records/{record_id}", "records", "read")

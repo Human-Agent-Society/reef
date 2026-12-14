@@ -4,29 +4,41 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.job_data import job_data_ref
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
 
 from reef.api.app import get_dispatcher
 from reef.api.assembly import server, services
 from reef.api.assembly.queue_transport import QueueTransportResources, configure_queue_transport, data_queue_settings
+from reef.artifact import Artifact
 from reef.config.settings import ServiceSettings
 from reef.control.recipe import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.serving import ServingWorker
 from reef.core.errors import ReefError
+from reef.core.job_data import JobData
 from reef.execution.workers import SERVICE_NAMES, QueueWorker, ServiceWorkers
 from reef.samples.service import SAMPLES_QUEUE, request_selection
 from reef.storage.coordination.remote import RemoteWorkQueue
 from reef.storage.coordination.remote_serving import RemoteServedModels
 from reef.storage.coordination.store import CoordinationResource
 from reef.storage.sql.coordination.store import memory_coordination
-from reef.train.service.worker import CHECKS_QUEUE, JobQueueComponent, TrainingCheckWorker, TrainingJobWorker
+from reef.train.component import JobCheckPendingError, TrainingJob
+from reef.train.service.worker import (
+    CHECKS_QUEUE,
+    JOBS_QUEUE,
+    JobQueueComponent,
+    TrainingCheckWorker,
+    TrainingJobWorker,
+)
 
 CLIENT_ENV = {
     "REEF_QUEUE_URL": "https://data.example.test/reef",
@@ -247,7 +259,7 @@ def test_data_app_only_registers_internal_routes_when_configured(
         async with TestClient(TestServer(app)) as client:
             assert (await client.get("/healthz")).status == 200
             if enabled:
-                internal = "/internal/v1/queues/jobs/tasks/missing"
+                internal = "/internal/v1/training/jobs/missing"
                 queue_headers = {
                     "Authorization": "Bearer queue-control",
                     "X-Reef-Deployment": "example",
@@ -270,12 +282,22 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
 ) -> None:
     monkeypatch.setattr(ServiceWorkers, "start", lambda self: None)
     monkeypatch.setattr(ServedModelsPublisher, "start", lambda self: None)
-    component = StubTrainingComponent()
+    component = StubTrainingComponent(tmp_path / "checkpoints")
     facts = StubFacts(component)
     checked = []
     monkeypatch.setattr(component, "check_remote_artifact", checked.append)
     live = LiveObjects(training_component=component, training_facts=facts)
     monkeypatch.setattr(services, "deployment_objects", lambda settings, environ, runs_training: live)
+    backends = server.build_artifact_backend(service_settings(tmp_path / "artifacts"))
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "config.json").write_text("{}")
+    backends("demo").register(Artifact.local(root), metadata={})
+    monkeypatch.setattr(services, "build_artifact_backend", lambda settings: backends)
+    requests: list[tuple[str, str]] = []
+
+    async def record_request(request: web.Request, response: web.StreamResponse) -> None:
+        requests.append((request.method, request.path))
 
     async def run() -> None:
         data_app = services.build_service_app(
@@ -287,6 +309,7 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
             },
         )
         data = get_dispatcher(data_app)
+        data_app.on_response_prepare.append(record_request)
         async with TestServer(data_app) as data_server:
             control = server.build_dispatcher(
                 service_settings(tmp_path / "control"),
@@ -326,6 +349,35 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
                     (answer,) = data.queue.items(CHECKS_QUEUE)
                     assert answer.state == "finished" and answer.attempt_count == 1
                     assert not control.queue.lock_queue.items(CHECKS_QUEUE)
+                    job = TrainingJob(
+                        "assembled-job",
+                        component.name,
+                        component.base_start,
+                        job_data_ref(JobData("training-data")),
+                        {},
+                        scenario="demo",
+                    )
+                    deadline = asyncio.get_running_loop().time() + 15
+                    while data.queue.read(JOBS_QUEUE, job.job_id) is None:
+                        assert asyncio.get_running_loop().time() < deadline, "Training did not admit Control's job"
+                        with suppress(JobCheckPendingError):
+                            await asyncio.to_thread(producer.submit, job)
+                        await asyncio.sleep(0.02)
+                    while (status := await asyncio.to_thread(producer.status, job.job_id)).state != "finished":
+                        assert status.state != "failed", status.error
+                        assert asyncio.get_running_loop().time() < deadline, "Training did not finish Control's job"
+                        await asyncio.sleep(0.02)
+                    assert component.submitted[0].job_id == job.job_id
+                    assert len(status.checkpoints) == 1
+                    assert not control.queue.lock_queue.items(JOBS_QUEUE)
+                    assert ("POST", "/internal/v1/samples/generations") in requests
+                    assert ("POST", "/internal/v1/training/checks") in requests
+                    assert ("POST", "/internal/v1/training/checks/claim") in requests
+                    assert ("POST", "/internal/v1/training/jobs") in requests
+                    assert ("POST", "/internal/v1/training/jobs/claim") in requests
+                    assert ("POST", "/internal/v1/training/jobs/assembled-job/progress") in requests
+                    assert ("POST", "/internal/v1/training/jobs/assembled-job/complete") in requests
+                    assert all(not path.startswith("/internal/v1/queues") for _method, path in requests)
             finally:
                 await asyncio.to_thread(control.close)
 

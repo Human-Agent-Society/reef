@@ -14,6 +14,7 @@ from typing import Any
 from reef.api.contracts import QUEUES
 from reef.core.messages import read_bool, read_int, read_number, read_optional_text, read_text, read_texts
 from reef.core.values import JsonValue
+from reef.observability.base import ExperimentRun
 from reef.samples.service.generating import GeneratedTasks, TaskWork
 from reef.samples.service.worker import TRIGGERS, SelectionProgress
 from reef.storage.coordination.contracts import QueueContract
@@ -28,6 +29,7 @@ from reef.storage.coordination.queue_wire import (
     verify_claim,
     verify_log_claim,
 )
+from reef.storage.coordination.resources import RESOURCES
 from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
 from reef.storage.coordination.work_queue import (
     MAX_LOG_LINES,
@@ -66,6 +68,8 @@ def checked_metadata(contract: QueueContract, item: WorkItem, value: object) -> 
             progress = SelectionProgress.from_json(object_value(entry, key))
             if progress.attempt != item.attempt_count:
                 raise WorkLeaseLostError("selection progress belongs to another attempt")
+        elif key == "experiment" and contract.name == "jobs" and entry is not None:
+            ExperimentRun.from_dict(object_value(entry, key))
         elif entry is not None:
             object_value(entry, key)
     return updates
@@ -131,11 +135,14 @@ def worker_operation(
     if action == "claims":
         if item_id is not None:
             raise ValueError("claims does not identify one task")
-        closed_fields(body, {"worker_id", "kinds"}, {"limit", "wait_seconds", "lease_seconds", "run_scope"})
+        resource = RESOURCES[name]
+        closed_fields(
+            body, {"worker_id", resource.filter_field}, {"limit", "wait_seconds", "lease_seconds", "run_scope"}
+        )
         worker = read_text(body, "worker_id")
-        kinds = read_texts(body, "kinds")
+        kinds = [resource.kind(operation) for operation in read_texts(body, resource.filter_field)]
         if not kinds or len(set(kinds)) != len(kinds):
-            raise ValueError("kinds must contain distinct registered kinds")
+            raise ValueError(f"{resource.filter_field} must contain distinct supported operations")
         for kind in kinds:
             contract.work_kind(kind)
         limit = read_int(body, "limit", minimum=1, default=1)
@@ -146,14 +153,18 @@ def worker_operation(
         if "lease_seconds" in body and read_number(body, "lease_seconds") != queue.lease_seconds:
             raise ValueError("lease_seconds must match this queue's configured lease")
         run_scope = read_optional_text(body, "run_scope")
-        tasks: list[dict[str, JsonValue]] = []
-        while len(tasks) < limit:
+        assignments: list[dict[str, JsonValue]] = []
+        while len(assignments) < limit:
             taken = queue.take(name, worker, kinds, run_scope=run_scope)
             if taken is None:
                 break
             contract.work_kind(taken.kind).payload_of(taken)
-            tasks.append(task_response(taken, max_attempts=queue.attempts_allowed(name)))
-        return {"tasks": tasks, "server_time": utc_time(time.time()), "poll_after_seconds": 0 if tasks else 0.2}
+            assignments.append(task_response(taken, max_attempts=queue.attempts_allowed(name)))
+        return {
+            "assignments": assignments,
+            "server_time": utc_time(time.time()),
+            "poll_after_seconds": 0 if assignments else 0.2,
+        }
 
     if item_id is None:
         raise ValueError(f"{action} requires a task ID")
@@ -167,8 +178,8 @@ def worker_operation(
     fields = {
         "start": set(),
         "heartbeat": {"lease_seconds"},
-        "progress": {"number", "entry_id", "message"},
-        "complete": {"message"},
+        "progress": {"number", "entry_id", "progress"},
+        "complete": {"result"},
         "fail": {"error"},
         "release": {"reason", "available_at", "error", "deferred", "final", "metadata"},
         "metadata": {"incarnation", "updates"},
@@ -197,14 +208,11 @@ def worker_operation(
         updated = queue.extend_lease(name, item_id, worker, claim=item)
     elif action in {"progress", "complete"}:
         field = "progress" if action == "progress" else "result"
-        message = object_value(body.get("message"), "message")
-        closed_fields(message, {"kind", field})
-        if read_text(message, "kind") != item.kind:
-            raise ValueError("message kind does not match the task")
         work_kind = contract.work_kind(item.kind)
-        value = object_value(message.get(field), field)
+        value = object_value(body.get(field), field)
         if action == "progress":
-            value = work_kind.progress.from_json(value).to_json()
+            if work_kind.progress.from_json(value).to_json() != value:
+                raise ValueError("progress must use this operation's canonical format")
             number = read_int(body, "number")
             if "entry_id" in body:
                 read_text(body, "entry_id")
@@ -213,6 +221,8 @@ def worker_operation(
             updated = queue.append_progress(name, item_id, worker, value, number=number, claim=item)
         else:
             result = work_kind.result.from_json(value)
+            if result.to_json() != value:
+                raise ValueError("result must use this operation's canonical format")
             if isinstance(result, GeneratedTasks):
                 payload = work_kind.payload_of(item)
                 if not isinstance(payload, TaskWork) or result.generation != payload.generation:

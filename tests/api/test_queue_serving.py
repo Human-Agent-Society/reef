@@ -107,15 +107,36 @@ def test_serving_idempotency_and_stale_owner_do_not_republish(tmp_path: Path) ->
             holder = lease.acquire("control-1")
             assert holder is not None
             local = SQLServedModels(queue.database, lease)
-            path = server.make_url("/internal/v1/queues/serving/request")
+            path = server.make_url("/internal/v1/serving/request")
             body = {
                 "scenario": "demo",
-                "payload": selection("a1", redeploy=1).to_json(),
+                "configuration": selection("a1", redeploy=1).to_json(),
                 "control_lease_number": holder.number,
             }
+            legacy = await client.post(
+                path,
+                headers=headers("control", "legacy-payload"),
+                json={
+                    "scenario": "demo",
+                    "payload": body["configuration"],
+                    "control_lease_number": holder.number,
+                },
+            )
+            assert legacy.status == 422, await legacy.text()
+            invalid = await client.post(
+                path,
+                headers=headers("control", "invalid-configuration"),
+                json={**body, "configuration": {**body["configuration"], "unknown": True}},
+            )
+            assert invalid.status == 422, await invalid.text()
+            assert queue.items("serving") == ()
             first = await client.post(path, headers=headers("control", "redeploy-once"), json=body)
             assert first.status == 200, await first.text()
             result = await first.json()
+            assert not {"task", "reef", "queue", "kind", "message", "payload"} & result.keys()
+            assert result["configuration"] == body["configuration"]
+            assert result["status"] == "queued"
+            assert result["serving_request_id"] == queue.items("serving")[0].id
             replay = await client.post(path, headers=headers("control", "redeploy-once"), json=body)
             assert replay.status == 200 and await replay.json() == result
             conflict = await client.post(
@@ -208,8 +229,8 @@ def test_failed_withdrawal_rolls_back_routes_work_and_receipt(tmp_path: Path, mo
                 original(self, connection, counter, scenario, serving_config)
                 raise ValueError("injected failure after route withdrawal")
 
-            path = server.make_url("/internal/v1/queues/serving/request")
-            body = {"scenario": "demo", "payload": {}, "control_lease_number": holder.number}
+            path = server.make_url("/internal/v1/serving/request")
+            body = {"scenario": "demo", "configuration": {}, "control_lease_number": holder.number}
             with monkeypatch.context() as patch:
                 patch.setattr(SQLServedModels, "write_serving_config", fail_after_routes)
                 failed = await client.post(path, headers=headers("control", "withdraw-once"), json=body)
@@ -221,11 +242,49 @@ def test_failed_withdrawal_rolls_back_routes_work_and_receipt(tmp_path: Path, mo
             retried = await client.post(path, headers=headers("control", "withdraw-once"), json=body)
             assert retried.status == 200, await retried.text()
             response = await retried.json()
-            assert response["task"]["state"] == "finished"
+            assert response["status"] == "finished"
             assert local.read_scenario("demo") == {}
             assert len(queue.items("serving")) == 1
             replay = await client.post(path, headers=headers("control", "withdraw-once"), json=body)
             assert await replay.json() == response
             assert len(queue.items("serving")) == 1
+
+    asyncio.run(run())
+
+
+def test_candidate_completion_uses_canonical_result_without_a_message_wrapper(tmp_path: Path) -> None:
+    async def run() -> None:
+        async with queue_server(tmp_path / "coordination") as (server, queue), ClientSession() as client:
+            queue.append(
+                NewWork(
+                    "serving",
+                    "candidate-1",
+                    "demo",
+                    "serve_artifact",
+                    {"selection": {"weights": "a1"}, "component": "weights"},
+                )
+            )
+            with closing(remote(server, "inference")) as inference:
+                item = await asyncio.to_thread(inference.take, "serving", "worker", ["serve_artifact"])
+                assert item is not None
+                _, claim = await asyncio.to_thread(inference.held_claim, "serving", item.id, "worker", item)
+                path = server.make_url("/internal/v1/serving/requests/candidate-1/complete")
+                for suffix, fields in (
+                    ("legacy", {"message": {"kind": "serve_artifact", "result": {"served": None}}}),
+                    ("extra-field", {"result": {"served": None, "unknown": True}}),
+                ):
+                    rejected = await client.post(
+                        path, headers=headers("inference", suffix), json={"claim": claim, **fields}
+                    )
+                    assert rejected.status == 422, await rejected.text()
+                    assert queue.read("serving", item.id).state == "assigned"
+                completed = await client.post(
+                    path, headers=headers("inference", "complete"), json={"claim": claim, "result": {"served": None}}
+                )
+                assert completed.status == 200, await completed.text()
+                response = await completed.json()
+                assert response["serving_request_id"] == item.id
+                assert response["status"] == "finished"
+                assert response["result"] == {"served": None}
 
     asyncio.run(run())

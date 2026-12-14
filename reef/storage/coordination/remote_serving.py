@@ -32,12 +32,10 @@ class RemoteServedModels(ServedModelsWriter):
         if owner is None or owner.queue != "inference-owner" or owner.kind != "inference-owner":
             raise WorkLeaseLostError("HTTP serving operations require the inference owner")
         _item, credential = self.queue.held_claim(owner.queue, owner.id, worker_id, owner)
-        return {"task_id": owner.id, "claim": credential}
+        return {"owner_id": owner.id, "claim": credential}
 
     def current_request(self, scenario: str) -> WorkItem | None:
-        response = self.queue.request_json(
-            "POST", self.queue.queue_path("serving") + "/current-request", {"scenario": scenario}
-        )
+        response = self.queue.request_json("POST", "/serving/current-request", {"scenario": scenario})
         if response is None or "current" not in response:
             raise ValueError("serving response must contain current")
         current = response["current"]
@@ -56,10 +54,10 @@ class RemoteServedModels(ServedModelsWriter):
     ) -> WorkItem:
         response = self.queue.request_json(
             "POST",
-            self.queue.queue_path("serving") + "/request",
+            "/serving/request",
             {
                 "scenario": scenario,
-                "payload": payload.to_json(),
+                "configuration": payload.to_json(),
                 "control_lease_number": control_lease_number,
                 "stop_delay_seconds": stop_delay_seconds,
                 "retry_failed": retry_failed,
@@ -82,13 +80,13 @@ class RemoteServedModels(ServedModelsWriter):
         _item, credential = self.queue.held_claim(item.queue, item.id, worker_id, item)
         response = self.queue.request_json(
             "POST",
-            self.queue.queue_path("serving") + "/publish",
+            "/serving/publish",
             {
-                "task_id": item.id,
+                "serving_request_id": item.id,
                 "claim": credential,
                 "owner": self.owner_claim(owner, worker_id),
-                "models": {name: model.to_json() for name, model in models.items()},
-                "serving_config": dict(serving_config),
+                "routes": {name: model.to_json() for name, model in models.items()},
+                "configuration": dict(serving_config),
                 "stop_delay_seconds": stop_delay_seconds,
             },
         )
@@ -106,9 +104,9 @@ class RemoteServedModels(ServedModelsWriter):
         _item, credential = self.queue.held_claim(item.queue, item.id, worker_id, item)
         response = self.queue.request_json(
             "POST",
-            self.queue.queue_path("serving") + "/complete-stop",
+            "/serving/complete-stop",
             {
-                "task_id": item.id,
+                "serving_request_id": item.id,
                 "claim": credential,
                 "owner": self.owner_claim(owner, worker_id),
                 "stop": stop.to_json(),
@@ -127,10 +125,10 @@ class RemoteServedModels(ServedModelsWriter):
     ) -> None:
         self.queue.request_json(
             "POST",
-            self.queue.queue_path("serving") + "/recover",
+            "/serving/recover",
             {
                 "owner": self.owner_claim(owner, worker_id),
-                "kept": [model.to_json() for model in kept],
+                "retained_routes": [model.to_json() for model in kept],
                 "stop_delay_seconds": stop_delay_seconds,
             },
         )

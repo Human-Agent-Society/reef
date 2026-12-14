@@ -1,7 +1,8 @@
-"""Data Service operations on the existing typed work queues, including Control's batched reads."""
+"""Translate domain resources to typed work and expose Control's reads and producer actions."""
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
@@ -18,6 +19,14 @@ from reef.core.messages import (
     read_texts,
 )
 from reef.core.values import JsonValue, require_text
+from reef.evaluation.service.messages import (
+    EVALUATION_ROLLOUT_KIND,
+    TASK_TEMPLATE_KIND,
+    EvaluationRollout,
+    rollout_item_id,
+    template_item_id,
+)
+from reef.evaluation.service.worker import rollout_of
 from reef.samples.service.worker import TRIGGERS, RecordSelection, selection_key
 from reef.storage.coordination.queue_wire import (
     closed_fields,
@@ -26,7 +35,8 @@ from reef.storage.coordination.queue_wire import (
     task_incarnation,
     task_response,
 )
-from reef.storage.coordination.remote import check_path_identifier
+from reef.storage.coordination.remote import RevisionConflictError, check_path_identifier
+from reef.storage.coordination.resources import RESOURCES
 from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, WorkConflictError, WorkItem, WorkQueue
 from reef.storage.data.artifact_items import artifact_copy_key
 from reef.storage.data.queue import DataExportRequest, DataImportRequest, DataSyncRequest
@@ -50,12 +60,21 @@ def check_fields(body: Mapping[str, JsonValue], *names: str) -> None:
 def submit_task(
     queue: WorkQueue, name: str, role: str, body: dict[str, JsonValue]
 ) -> tuple[int, dict[str, JsonValue]]:
-    """Validate the envelope and canonical message before allocating a queue sequence."""
-    check_fields(body, "mode", "task_id", "message", "serial_key", "available_at", "max_attempts", "scenario")
-    message = read_object(body, "message")
-    check_fields(message, "kind", "payload")
-    kind = read_text(message, "kind")
-    scenario = require_text(body.get("scenario"), "scenario")
+    """Resolve one business request to its registered typed message and durable identity.
+
+    The collection selects the message family. Selectors shared with the input (a job's
+    backend or a rollout's scenario) have a single value on the wire. The caller cannot
+    supply a second envelope to override these values.
+    """
+    resource = RESOURCES[name]
+    operation = (
+        read_text(body, resource.selector)
+        if resource.prefix or len(resource.operations) > 1
+        else next(iter(resource.operations))
+    )
+    kind = resource.kind(operation)
+    scope = "owner" if kind in ("data_import", "data_export") else "scenario"
+    scenario = require_text(body.get(scope), scope)
     if max(len(kind), len(scenario)) > 1024:
         raise ValueError("scenario and kind must fit the identifier limit")
     if name == "serving" and (role, kind) not in {("inference", "stop_serving"), ("evaluation", "serve_artifact")}:
@@ -63,70 +82,141 @@ def submit_task(
     if name == "samples" and role == "samples" and kind != "record_selection":
         raise PermissionError("the samples service may only request a record selection")
     contract = CONTRACTS[name].work_kind(kind)
-    payload = read_object(message, "payload")
+    control_fields = {resource.id_field, "scenario", "available_at", "max_attempts", "ordering_key"}
+    if name == "training_checks":
+        control_fields.add("backend")
+    if len(resource.operations) > 1:
+        control_fields.add("operation")
+    if kind in ("record_selection", "data_export") or name == "evaluations":
+        control_fields.remove("scenario")
+    payload = {field: value for field, value in body.items() if field not in control_fields}
     parsed = contract.payload.from_json(payload)
-    if parsed.to_json() != payload:
-        raise ValueError("payload must use the queue's canonical message format")
-    if isinstance(parsed, JobPayload) and kind != f"training_job:{parsed.backend}":
-        raise ValueError("training backend does not match the job kind")
+    canonical = parsed.to_json()
+    if isinstance(parsed, JobPayload):
+        # These nullable fields have explicit defaults in the training job contract.
+        for field in ("component", "request", "previous_job_id", "train_from_artifact_id", "model"):
+            payload.setdefault(field, None)
+    if canonical != payload:
+        raise ValueError(f"unexpected or noncanonical fields for {resource.path}")
     if (
         isinstance(parsed, CheckPayload)
         and isinstance(parsed.check, JobCheckPayload)
         and kind != f"training_check:{parsed.check.job.backend}"
     ):
         raise ValueError("training backend does not match the check kind")
-    if isinstance(parsed, RecordSelection) and parsed.scenario != scenario:
-        raise ValueError("record selection names a different scenario")
     if isinstance(parsed, DataImportRequest | DataExportRequest) and parsed.owner != scenario:
         raise ValueError("transfer names a different data owner")
-    if name == "training_requests" and kind != f"training_request:{scenario}":
-        raise ValueError("training request names a different scenario")
     attempts = queue.attempts_allowed(name)
     if read_int(body, "max_attempts", minimum=1, default=attempts) != attempts:
         raise ValueError("max_attempts must match the deployment's queue policy")
     available = optional_time(body.get("available_at"), "available_at")
-    serial = read_optional_text(body, "serial_key")
-    if serial is not None and len(serial) > 1024:
-        raise ValueError("serial key exceeds the identifier limit")
-    mode = body.get("mode", "append")
-    if name == "inference-owner" and (mode, scenario, serial) != ("coalesce", "inference", "inference-owner"):
-        raise ValueError("inference ownership requires the single deployment-wide serial key")
-    status = 202
-    if mode == "coalesce":
-        keys = {
+    serial = read_optional_text(body, "ordering_key")
+    if serial is not None:
+        check_path_identifier(serial, "ordering_key")
+        if len(serial) > 1024:
+            raise ValueError("ordering_key exceeds the identifier limit")
+    item_id = read_text(body, resource.id_field) if resource.id_field in body else None
+    if name == "inference-owner" and (scenario != "inference" or item_id is not None):
+        raise ValueError("inference ownership is a single deployment-wide resource")
+    if item_id is None:
+        # A repeat of one of these requests wakes existing pending work, even with a new HTTP key.
+        shared_key = {
             "scenario_delete": f"scenario:{scenario}",
             "inference-owner": "inference-owner",
             "artifact_copy": artifact_copy_key(scenario),
-        }
+        }.get(kind)
         if isinstance(parsed, RecordSelection):
-            keys[kind] = selection_key(scenario, parsed.component)
+            shared_key = selection_key(scenario, parsed.component)
         elif isinstance(parsed, DataSyncRequest):
-            keys[kind] = data_sync_key(scenario, parsed.owner)
-        if "task_id" in body or serial is None or serial != keys.get(kind):
-            raise ValueError("this request cannot be coalesced")
-        item = queue.request(name, scenario, kind, serial, parsed.to_json(), available_at=available)
-        status = 200
-    elif mode == "append":
-        item_id = read_text(body, "task_id")
-        check_path_identifier(item_id, "task_id")
-        if len(item_id) > 1024:
-            raise ValueError("invalid task ID")
-        existing = queue.read(name, item_id)
-        if existing is not None:
-            if (existing.scenario, existing.serial_key, existing.kind, existing.submission_mode) != (
-                scenario,
-                serial,
-                kind,
-                mode,
-            ):
-                raise WorkConflictError("task ID already has a different envelope")
-            status = 200
-        item = queue.append(
-            contract.new_work(name, item_id, scenario, kind, parsed, serial_key=serial, available_at=available)
+            shared_key = data_sync_key(scenario, parsed.owner)
+        if shared_key is not None:
+            if serial is not None and serial != shared_key:
+                raise ValueError("the ordering key does not identify this resource")
+            check_path_identifier(shared_key, "ordering_key")
+            item = queue.request(name, scenario, kind, shared_key, canonical, available_at=available)
+            return 200, task_response(item, max_attempts=attempts)
+    if isinstance(parsed, EvaluationRollout):
+        if kind == TASK_TEMPLATE_KIND and parsed.repeat != 0:
+            raise ValueError("a template uses the first rollout of its task")
+        expected_id = (
+            template_item_id(parsed.evaluation_id, parsed.task_index)
+            if kind == TASK_TEMPLATE_KIND
+            else parsed.item_id()
         )
-    else:
-        raise ValueError("submission mode must be append or coalesce")
-    return status, task_response(item, max_attempts=attempts)
+        if item_id is not None and item_id != expected_id:
+            raise ValueError("rollout_id does not match the evaluation, task and repeat")
+        item_id = expected_id
+    if item_id is None:
+        item_id = uuid.uuid4().hex
+    check_path_identifier(item_id, resource.id_field)
+    if len(item_id) > 1024:
+        raise ValueError(f"{resource.id_field} exceeds the identifier limit")
+    existing = queue.read(name, item_id)
+    if existing is not None and (existing.scenario, existing.serial_key, existing.kind, existing.submission_mode) != (
+        scenario,
+        serial,
+        kind,
+        "append",
+    ):
+        raise WorkConflictError(f"{resource.id_field} already identifies a different request")
+    item = queue.append(
+        contract.new_work(name, item_id, scenario, kind, parsed, serial_key=serial, available_at=available)
+    )
+    return (202 if existing is None else 200), task_response(item, max_attempts=attempts)
+
+
+def resource_result(item: WorkItem) -> dict[str, JsonValue]:
+    """A small result view independent of potentially large inputs and progress history."""
+    return {
+        RESOURCES[item.queue].id_field: item.id,
+        "scenario": item.scenario,
+        "status": item.state,
+        "revision": item.changed_sequence,
+        "result": None if item.result is None else dict(item.result),
+        "error": item.error,
+    }
+
+
+def evaluation_results(queue: SQLWorkQueue, evaluation_id: str, query: Mapping[str, str]) -> dict[str, JsonValue]:
+    """Page rollouts of one scenario's evaluation, excluding template preparation."""
+    scenario = require_text(query.get("scenario"), "scenario")
+    limit = int(query.get("limit", "100"))
+    cursor = int(query.get("after_sequence", "0"))
+    if cursor < 0 or not 1 <= limit <= 200:
+        raise ValueError("after_sequence must be nonnegative and limit must be 1 to 200")
+    prefix = rollout_item_id(evaluation_id, 0, 0).rsplit(":", 2)[0] + ":"
+    results: list[JsonValue] = []
+    # A longer evaluation ID may contain this ID and a colon. Verify each decoded rollout.
+    while True:
+        page = queue.items(
+            "evaluations",
+            scenario=scenario,
+            kind=EVALUATION_ROLLOUT_KIND,
+            id_prefix=prefix,
+            after_sequence=cursor,
+            limit=limit + 1,
+        )
+        for item in page:
+            rollout = rollout_of(item)
+            if rollout.evaluation_id == evaluation_id:
+                if len(results) == limit:
+                    return {
+                        "evaluation_id": evaluation_id,
+                        "scenario": scenario,
+                        "items": results,
+                        "next_sequence": cursor,
+                        "has_more": True,
+                    }
+                results.append({**resource_result(item), "task_index": rollout.task_index, "repeat": rollout.repeat})
+            cursor = item.created_sequence
+        if len(page) <= limit:
+            return {
+                "evaluation_id": evaluation_id,
+                "scenario": scenario,
+                "items": results,
+                "next_sequence": cursor,
+                "has_more": False,
+            }
 
 
 def task_list(queue: WorkQueue, items: Sequence[WorkItem]) -> dict[str, JsonValue]:
@@ -135,17 +225,18 @@ def task_list(queue: WorkQueue, items: Sequence[WorkItem]) -> dict[str, JsonValu
 
 def read_tasks(queue: SQLWorkQueue, name: str, action: str, body: dict[str, JsonValue]) -> dict[str, JsonValue]:
     """Preserve creation order, repeated batch IDs, and the SQL queue's change sequence."""
-    kind = read_optional_text(body, "kind")
+    operation = read_optional_text(body, "operation")
+    kind = RESOURCES[name].kind(operation) if operation is not None else None
     payload = read_bool(body, "payload", True)
     if action == "counts":
-        check_fields(body, "scenario", "kind")
+        check_fields(body, "scenario", "operation")
         return {"counts": dict(queue.counts(name, scenario=read_text(body, "scenario"), kind=kind))}
     if action == "prefix-state-counts":
-        check_fields(body, "scenario", "kind", "id_prefix", "marker")
+        check_fields(body, "scenario", "operation", "id_prefix", "marker")
         counts = queue.prefix_state_counts(
             name,
             scenario=read_text(body, "scenario"),
-            kind=read_text(body, "kind"),
+            kind=RESOURCES[name].kind(read_text(body, "operation")),
             id_prefix=read_text(body, "id_prefix"),
             marker=read_text(body, "marker"),
         )
@@ -158,13 +249,13 @@ def read_tasks(queue: SQLWorkQueue, name: str, action: str, body: dict[str, Json
         items = queue.read_changes(name, read_int(body, "after_sequence"), limit=limit + 1)
         return {**task_list(queue, items[:limit]), "has_more": len(items) > limit}
     if action == "read-batch":
-        check_fields(body, "task_ids", "payload")
-        ids = read_texts(body, "task_ids")
+        check_fields(body, "ids", "payload")
+        ids = read_texts(body, "ids")
         if len(ids) > 200:
             raise ValueError("at most 200 IDs per batch")
         items = queue.read_items(name, ids, payload=payload)
     elif action == "page":
-        check_fields(body, "scenario", "state", "before_sequence", "limit", "kind")
+        check_fields(body, "scenario", "state", "before_sequence", "limit", "operation")
         items = queue.page(
             name,
             scenario=read_text(body, "scenario"),
@@ -174,7 +265,7 @@ def read_tasks(queue: SQLWorkQueue, name: str, action: str, body: dict[str, Json
             kind=kind,
         )
     else:
-        check_fields(body, "scenario", "kind", "id_prefix", "payload", "after_sequence", "limit")
+        check_fields(body, "scenario", "operation", "id_prefix", "payload", "after_sequence", "limit")
         limit = read_int(body, "limit", minimum=1, default=200)
         if limit > 200:
             raise ValueError("at most 200 tasks per search page")
@@ -205,7 +296,7 @@ def producer_operation(
     if read_text(body, "incarnation") != task_incarnation(item):
         raise WorkConflictError("task incarnation changed")
     if read_int(body, "expected_revision", minimum=1) != item.changed_sequence:
-        raise WorkConflictError("task revision changed")
+        raise RevisionConflictError("resource revision changed")
     preconditions = ("incarnation", "expected_revision")
     if action == "cancel":
         check_fields(body, *preconditions, "reason")
@@ -264,11 +355,12 @@ def producer_operation(
 def retain_tasks(queue: WorkQueue, body: dict[str, JsonValue]) -> dict[str, JsonValue]:
     check_fields(body, "finished_before", "keep")
     keep = read_object(body, "keep", {})
-    if keep.keys() - CONTRACTS.keys():
-        raise ValueError("unknown retention queue")
+    by_path = {resource.path: name for name, resource in RESOURCES.items()}
+    if keep.keys() - by_path.keys():
+        raise ValueError("unknown retention resource")
     return {
         "count": queue.delete_final(
             finished_before=parse_time(body.get("finished_before"), "finished_before"),
-            keep={name: read_texts(keep, name) for name in keep},
+            keep={by_path[path]: read_texts(keep, path) for path in keep},
         )
     }

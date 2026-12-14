@@ -1,0 +1,727 @@
+openapi: 3.1.0
+info:
+  title: Harness Imports
+  version: 1.0.0
+  description: Harness submits business requests to Data; Control claims and executes them. Input fields are flattened
+    on submission and returned as a named typed object. Read status or results asynchronously. Worker writes require
+    the current claim; producer changes require incarnation and revision. The URL selects this business resource;
+    requests do not expose storage queue names or message envelopes.
+security:
+- ServiceToken: []
+  Deployment: []
+paths:
+  /internal/v1/harness/imports:
+    post:
+      operationId: runtimeHarnessImportsSubmit
+      summary: Submit harness imports
+      responses:
+        '202': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+        '200': {$ref: '#/components/responses/Resource'}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Submit'}
+  /internal/v1/harness/imports/{import_id}:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    get:
+      operationId: runtimeHarnessImportsRead
+      summary: Read status, input, progress and result
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+  /internal/v1/harness/imports/{import_id}/results:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    get:
+      operationId: runtimeHarnessImportsResults
+      summary: Read the asynchronous result
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Results'}
+        default: {$ref: common.yaml#/components/responses/Error}
+  /internal/v1/harness/imports/claim:
+    post:
+      operationId: runtimeHarnessImportsClaim
+      summary: Claim work permitted for this service
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Assignments'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ClaimRequest'}
+  /internal/v1/harness/imports/{import_id}/start:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeHarnessImportsStart
+      summary: Mark the assignment running
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/WorkerRequest}
+  /internal/v1/harness/imports/{import_id}/heartbeat:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeHarnessImportsHeartbeat
+      summary: Renew the current assignment
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/HeartbeatRequest}
+  /internal/v1/harness/imports/{import_id}/progress:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeHarnessImportsProgress
+      summary: Append typed progress at the next number
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProgressRequest'}
+    get:
+      operationId: runtimeHarnessImportsReadProgress
+      summary: Read progress
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProgressPage'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      description: after is exclusive, starts at -1, and resumes from next_number without adding one. An empty page
+        echoes after.
+      parameters:
+      - name: after
+        in: query
+        schema: {type: integer, minimum: -1, default: -1}
+      - name: limit
+        in: query
+        schema: {type: integer, minimum: 1, maximum: 1000, default: 500}
+      - name: incarnation
+        in: query
+        schema: {type: string, format: uuid}
+  /internal/v1/harness/imports/{import_id}/complete:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeHarnessImportsComplete
+      summary: Complete with the typed result
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CompleteRequest'}
+  /internal/v1/harness/imports/{import_id}/fail:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeHarnessImportsFail
+      summary: Record failure and optionally retry
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/FailRequest}
+  /internal/v1/harness/imports/{import_id}/release:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeHarnessImportsRelease
+      summary: Return the assignment
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/ReleaseRequest}
+  /internal/v1/harness/imports/{import_id}/cancel:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeHarnessImportsCancel
+      summary: Cancel the resource at the observed revision
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/CancelRequest}
+  /internal/v1/harness/imports/{import_id}/retry:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeHarnessImportsRetry
+      summary: Retry a failed resource at the observed revision
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/RetryRequest}
+  /internal/v1/harness/imports/search:
+    post:
+      operationId: runtimeHarnessImportsSearch
+      summary: Search resources
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ResourcePage'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SearchRequest'}
+      description: after_sequence is exclusive creation order. Continue from the last item created_sequence.
+  /internal/v1/harness/imports/changes:
+    post:
+      operationId: runtimeHarnessImportsChanges
+      summary: Read changed resources
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ResourcePage'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChangesRequest'}
+      description: after_sequence is exclusive change order. Continue from the last item changed_sequence. This
+        lists current resources, not every historical transition.
+  /internal/v1/harness/imports/read-batch:
+    post:
+      operationId: runtimeHarnessImportsReadBatch
+      summary: Read resources by ID
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BatchResponse'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BatchRequest'}
+      description: Preserves requested ID order and repetitions; missing IDs are omitted.
+  /internal/v1/harness/imports/{import_id}/logs:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeHarnessImportsLogs
+      summary: Logs
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: common.yaml#/components/schemas/LogReceipt}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/LogRequest}
+    get:
+      operationId: runtimeHarnessImportsReadLogs
+      summary: Read logs
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: common.yaml#/components/schemas/LogPage}
+        default: {$ref: common.yaml#/components/responses/Error}
+      description: after is exclusive, starts at -1, and resumes from next_number without adding one. An empty page
+        echoes after.
+      parameters:
+      - name: after
+        in: query
+        schema: {type: integer, minimum: -1, default: -1}
+      - name: limit
+        in: query
+        schema: {type: integer, minimum: 1, maximum: 1000, default: 500}
+      - name: incarnation
+        in: query
+        schema: {type: string, format: uuid}
+      - name: attempt
+        in: query
+        required: true
+        schema: {type: integer, minimum: 1}
+  /internal/v1/harness/imports/{import_id}/metadata:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeHarnessImportsMetadata
+      summary: Metadata
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+              - {$ref: common.yaml#/components/schemas/MetadataRequest}
+              - {$ref: common.yaml#/components/schemas/WorkerMetadataRequest}
+  /internal/v1/harness/imports/{import_id}/failure-annotation:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeHarnessImportsFailureAnnotation
+      summary: Failure annotation
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/FailureAnnotationRequest}
+  /internal/v1/harness/imports/cancel-batch:
+    post:
+      operationId: runtimeHarnessImportsCancelBatch
+      summary: Cancel batch
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: common.yaml#/components/schemas/Count}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/CancelBatch}
+  /internal/v1/harness/imports/counts:
+    post:
+      operationId: runtimeHarnessImportsCounts
+      summary: Counts
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: common.yaml#/components/schemas/Counts}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/CountsRequest}
+  /internal/v1/harness/imports/prefix-state-counts:
+    post:
+      operationId: runtimeHarnessImportsPrefixStateCounts
+      summary: Prefix state counts
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: common.yaml#/components/schemas/PrefixCounts}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/PrefixCountsRequest}
+  /internal/v1/harness/imports/page:
+    post:
+      operationId: runtimeHarnessImportsPage
+      summary: Page
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PageResponse'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/PageRequest}
+components:
+  securitySchemes:
+    ServiceToken:
+      type: http
+      scheme: bearer
+      description: Dedicated service-role credential.
+    Deployment:
+      type: apiKey
+      in: header
+      name: X-Reef-Deployment
+  schemas:
+    Submit:
+      type: object
+      properties:
+        files: {$ref: ../messages.schema.json#/$defs/HarnessSyncRequest/properties/files}
+        base_artifact_id: {$ref: ../messages.schema.json#/$defs/HarnessSyncRequest/properties/base_artifact_id}
+        scenario: {$ref: common.yaml#/components/schemas/Identifier}
+        import_id: {$ref: common.yaml#/components/schemas/Identifier}
+        ordering_key: {$ref: common.yaml#/components/schemas/Identifier}
+        available_at: {$ref: common.yaml#/components/schemas/UtcTime}
+        max_attempts: {type: integer, minimum: 1}
+      required: [files, scenario]
+      additionalProperties: false
+      description: Omit the resource ID to allocate one. Idempotent retries keep the allocated ID. ordering_key
+        serializes related requests. max_attempts must match deployment policy.
+      examples:
+      - files:
+          rules.md: Use concise answers.
+        base_artifact_id: artifact-h1
+        scenario: demo
+        import_id: harnessimports-1
+        max_attempts: 3
+    Resource:
+      allOf:
+      - {$ref: common.yaml#/components/schemas/ResourceState}
+      - type: object
+        properties:
+          import_id: {$ref: common.yaml#/components/schemas/Identifier}
+          operation: {const: import}
+          harness: {$ref: ../messages.schema.json#/$defs/HarnessSyncRequest}
+          result:
+            anyOf:
+            - {$ref: ../messages.schema.json#/$defs/HarnessSyncResult}
+            - {type: 'null'}
+          progress:
+            type: array
+            items: {$ref: ../messages.schema.json#/$defs/EmptyMessage}
+        required: [import_id, operation, harness, result, progress]
+      unevaluatedProperties: false
+      examples:
+      - import_id: harnessimports-1
+        status: assigned
+        scenario: demo
+        harness:
+          files:
+            rules.md: Use concise answers.
+          base_artifact_id: artifact-h1
+        operation: import
+        incarnation: 390fc475-9af1-5304-a6f8-08db11fdb033
+        revision: 2
+        ordering_key: demo:weights
+        available_at: 1735689600.0
+        created_at: 1735689600.0
+        started_at: 1735689601.0
+        ended_at: null
+        attempt: 1
+        worker_id: worker-1
+        lease_expires_at: 1735689661.0
+        run_scope: null
+        failure_budget:
+          max_attempts: 3
+          charged_attempts: 1
+        release_count: 0
+        deferral_count: 0
+        terminal_reason: null
+        error: null
+        result: null
+        metadata: {}
+        progress: []
+        progress_count: 0
+        submission_mode: append
+        created_sequence: 1
+        changed_sequence: 2
+        lease:
+          token: 10b9f719d175d133741d6d562f71ef8c3e4c1f0d04864738b7df93af7b335e47
+          incarnation: 390fc475-9af1-5304-a6f8-08db11fdb033
+          attempt: 1
+          worker_id: worker-1
+          expires_at: '2025-01-01T00:01:01.000000Z'
+    Projection:
+      allOf:
+      - {$ref: common.yaml#/components/schemas/ResourceState}
+      - type: object
+        properties:
+          import_id: {$ref: common.yaml#/components/schemas/Identifier}
+          operation: {const: import}
+          harness: {$ref: ../messages.schema.json#/$defs/EmptyMessage}
+          result:
+            anyOf:
+            - {$ref: ../messages.schema.json#/$defs/HarnessSyncResult}
+            - {type: 'null'}
+          progress:
+            type: array
+            items: {$ref: ../messages.schema.json#/$defs/EmptyMessage}
+        required: [import_id, operation, harness, result, progress]
+      unevaluatedProperties: false
+      description: With payload=false, bulk reads return an empty input object and retain the other resource fields.
+    Results:
+      type: object
+      properties:
+        import_id: {$ref: common.yaml#/components/schemas/Identifier}
+        status: {$ref: common.yaml#/components/schemas/Status}
+        scenario: {$ref: common.yaml#/components/schemas/Identifier}
+        result:
+          anyOf:
+          - {$ref: ../messages.schema.json#/$defs/HarnessSyncResult}
+          - {type: 'null'}
+        error: {type: [string, 'null']}
+        revision: {type: integer, minimum: 1}
+      required: [import_id, status, scenario, result, error, revision]
+      additionalProperties: false
+      examples:
+      - import_id: harnessimports-1
+        status: finished
+        scenario: demo
+        result:
+          answer:
+            parent_artifact_id: artifact-h1
+            merged: false
+            files: [rules.md]
+            ignored: []
+            artifact_id: artifact-h2
+            changed: true
+        error: null
+        revision: 3
+    ClaimRequest:
+      type: object
+      properties:
+        worker_id: {$ref: common.yaml#/components/schemas/Identifier}
+        limit: {type: integer, minimum: 1, maximum: 16, default: 1}
+        wait_seconds: {type: integer, minimum: 0, maximum: 25, default: 0}
+        lease_seconds: {type: number, exclusiveMinimum: 0}
+        run_scope: {$ref: common.yaml#/components/schemas/Identifier}
+        operations:
+          type: array
+          items: {enum: [import]}
+          minItems: 1
+          uniqueItems: true
+      required: [worker_id]
+      additionalProperties: false
+      description: Only the consumer role can claim these operations. Omitted fixed-operation filters use permitted
+        operations. A long poll holds no storage lock while waiting. lease_seconds, when supplied, must match server
+        policy.
+      examples:
+      - worker_id: control-1
+        operations: [import]
+        limit: 1
+        wait_seconds: 10
+    Assignments:
+      type: object
+      properties:
+        assignments:
+          type: array
+          items:
+            allOf:
+            - {$ref: '#/components/schemas/Resource'}
+            - required: [lease]
+          maxItems: 16
+        server_time: {$ref: common.yaml#/components/schemas/UtcTime}
+        poll_after_seconds: {type: number, minimum: 0}
+      required: [assignments, server_time, poll_after_seconds]
+      additionalProperties: false
+    ProgressRequest:
+      type: object
+      properties:
+        claim: {$ref: common.yaml#/components/schemas/Claim}
+        expected_revision: {type: integer, minimum: 1}
+        number: {type: integer, minimum: 0}
+        entry_id: {$ref: common.yaml#/components/schemas/Identifier}
+        progress: {$ref: ../messages.schema.json#/$defs/EmptyMessage}
+      required: [claim, number, progress]
+      additionalProperties: false
+    CompleteRequest:
+      type: object
+      properties:
+        claim: {$ref: common.yaml#/components/schemas/Claim}
+        expected_revision: {type: integer, minimum: 1}
+        result: {$ref: ../messages.schema.json#/$defs/HarnessSyncResult}
+      required: [claim, result]
+      additionalProperties: false
+      description: The stored operation selects the result type. An equal replay is safe; an obsolete claim conflicts
+        before mutation.
+      examples:
+      - claim:
+          token: 10b9f719d175d133741d6d562f71ef8c3e4c1f0d04864738b7df93af7b335e47
+          incarnation: 390fc475-9af1-5304-a6f8-08db11fdb033
+          attempt: 1
+          worker_id: worker-1
+        result:
+          answer:
+            parent_artifact_id: artifact-h1
+            merged: false
+            files: [rules.md]
+            ignored: []
+            artifact_id: artifact-h2
+            changed: true
+    ResourcePage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            anyOf:
+            - {$ref: '#/components/schemas/Resource'}
+            - {$ref: '#/components/schemas/Projection'}
+          maxItems: 1000
+        has_more: {type: boolean}
+      required: [items, has_more]
+      additionalProperties: false
+    SearchRequest:
+      type: object
+      properties:
+        scenario: {$ref: common.yaml#/components/schemas/Identifier}
+        after_sequence: {type: integer, minimum: 0}
+        limit: {type: integer, minimum: 1, maximum: 200, default: 200}
+        operation: {$ref: common.yaml#/components/schemas/Identifier}
+        id_prefix: {type: string}
+        payload: {type: boolean, default: true}
+      required: []
+      additionalProperties: false
+    ChangesRequest:
+      type: object
+      properties:
+        after_sequence: {type: integer, minimum: 0}
+        limit: {type: integer, minimum: 1, maximum: 1000, default: 1000}
+      required: [after_sequence]
+      additionalProperties: false
+    BatchRequest:
+      type: object
+      properties:
+        ids:
+          type: array
+          items: {$ref: common.yaml#/components/schemas/Identifier}
+          maxItems: 200
+        payload: {type: boolean, default: true}
+      required: [ids]
+      additionalProperties: false
+    BatchResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            anyOf:
+            - {$ref: '#/components/schemas/Resource'}
+            - {$ref: '#/components/schemas/Projection'}
+          maxItems: 200
+      required: [items]
+      additionalProperties: false
+    PageResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Resource'}
+          maxItems: 1000
+      required: [items]
+      additionalProperties: false
+    ProgressPage:
+      type: object
+      properties:
+        entries:
+          type: array
+          items:
+            type: object
+            properties:
+              number: {type: integer, minimum: 0}
+              progress: {$ref: ../messages.schema.json#/$defs/EmptyMessage}
+            required: [number, progress]
+            additionalProperties: false
+          maxItems: 1000
+        revision: {type: integer, minimum: 1}
+        next_number: {type: integer, minimum: -1}
+        has_more: {type: boolean}
+      required: [entries, revision, next_number, has_more]
+      additionalProperties: false
+  parameters:
+    ResourceId:
+      name: import_id
+      in: path
+      required: true
+      schema: {$ref: common.yaml#/components/schemas/Identifier}
+  responses:
+    Resource:
+      description: Successful operation.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Resource'}
+x-reef-resource: /harness/imports

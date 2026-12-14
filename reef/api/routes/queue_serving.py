@@ -25,8 +25,8 @@ from reef.storage.sql.coordination.store import SERVED_SEQUENCE, SQLControlLease
 def serving_owner(queue: SQLWorkQueue, value: object, secret: str) -> WorkItem:
     """Read and authenticate the exact current inference-owner assignment."""
     body = object_value(value, "owner")
-    closed_fields(body, {"task_id", "claim"})
-    owner = queue.read(INFERENCE_OWNER_QUEUE, read_text(body, "task_id"))
+    closed_fields(body, {"owner_id", "claim"})
+    owner = queue.read(INFERENCE_OWNER_QUEUE, read_text(body, "owner_id"))
     if owner is None:
         raise WorkLeaseLostError("inference owner no longer exists")
     verify_claim(owner, body["claim"], secret)
@@ -57,13 +57,13 @@ def serving_operation(
     if action == "request":
         closed_fields(
             body,
-            {"scenario", "payload", "control_lease_number"},
+            {"scenario", "configuration", "control_lease_number"},
             {"stop_delay_seconds", "retry_failed", "automatic_retries"},
         )
-        payload_json = read_object(body, "payload")
+        payload_json = read_object(body, "configuration")
         payload = ServePayload.from_json(payload_json)
         if payload.to_json() != payload_json:
-            raise ValueError("serving payload must use its canonical message format")
+            raise ValueError("serving configuration must use its canonical format")
         number = read_int(body, "control_lease_number", minimum=1)
         # Existing serving writes lock WORK, then SERVED, then the Control lease.
         # Lock SERVED before checking expiry to keep that ordering on PostgreSQL.
@@ -81,11 +81,11 @@ def serving_operation(
             )
         return task_response(item, max_attempts=queue.attempts_allowed(SERVING_QUEUE))
     if action == "recover":
-        closed_fields(body, {"owner", "kept", "stop_delay_seconds"})
+        closed_fields(body, {"owner", "retained_routes", "stop_delay_seconds"})
         owner = serving_owner(queue, body["owner"], secret)
-        kept = body["kept"]
+        kept = body["retained_routes"]
         if not isinstance(kept, list):
-            raise ValueError("kept must be a list of served artifacts")
+            raise ValueError("retained_routes must be a list of served artifacts")
         kept_models = {ServedArtifact.from_json(entry) for entry in kept}
         if owner.worker_id is None:
             raise WorkLeaseLostError("inference owner has no worker")
@@ -93,14 +93,14 @@ def serving_operation(
             owner, owner.worker_id, kept=kept_models, stop_delay_seconds=read_number(body, "stop_delay_seconds")
         )
         return {"recovered": True}
-    common = {"task_id", "claim", "owner"}
+    common = {"serving_request_id", "claim", "owner"}
     if action == "publish":
-        closed_fields(body, common | {"models", "serving_config", "stop_delay_seconds"})
+        closed_fields(body, common | {"routes", "configuration", "stop_delay_seconds"})
     elif action == "complete-stop":
         closed_fields(body, common | {"stop"})
     else:
         raise ValueError("unknown serving operation")
-    item = queue.read(SERVING_QUEUE, read_text(body, "task_id"))
+    item = queue.read(SERVING_QUEUE, read_text(body, "serving_request_id"))
     if item is None:
         raise WorkLeaseLostError("serving task no longer exists")
     verify_claim(item, body["claim"], secret)
@@ -109,13 +109,13 @@ def serving_operation(
         raise WorkLeaseLostError("serving task and inference owner belong to different workers")
     worker_id = item.worker_id
     if action == "publish":
-        models = {name: ServedArtifact.from_json(value) for name, value in read_object(body, "models").items()}
+        models = {name: ServedArtifact.from_json(value) for name, value in read_object(body, "routes").items()}
         item = served.complete_request(
             item,
             worker_id,
             models,
             owner=owner,
-            serving_config=read_object(body, "serving_config"),
+            serving_config=read_object(body, "configuration"),
             stop_delay_seconds=read_number(body, "stop_delay_seconds"),
         )
     else:

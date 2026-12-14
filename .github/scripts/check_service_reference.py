@@ -121,8 +121,8 @@ def render() -> str:
         "``reef serve --service NAME`` runs one (`Split the services "
         "<../user-guide/production.rst#split-the-services>`__). A service asks another for work by adding an item "
         "to a queue. The other service runs the item and stores a result. Services use SQL directly by default. "
-        "Split deployments can try the `internal queue API "
-        "<data-service-rest/overview.rst#running-the-queue-api>`__ on the data service.",
+        "Split deployments can try the `internal domain APIs "
+        "<data-service-rest/overview.rst#running-the-domain-apis>`__ on the data service.",
         "",
         ".. figure:: ../assets/services-light.svg",
         "   :alt: The seven services around the shared store and the queues between them. Clients call inference, "

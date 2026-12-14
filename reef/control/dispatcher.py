@@ -52,6 +52,7 @@ from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration, request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
+from reef.storage.coordination.remote import RemoteWorkQueue
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.coordination.work_queue import WorkItem
@@ -60,6 +61,7 @@ from reef.storage.data.store import DataStore, MemoryDataStore, check_owner
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.records import RecordRetention
+from reef.storage.scenario.remote_records import RemoteRecords
 from reef.storage.scenario.samples import ListedSample, StoredSample
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
 from reef.train.manager import (
@@ -684,6 +686,10 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         """Read retained summaries, optionally of one request type, without changing the training queue."""
         from reef.control.scenario.history import read_records
 
+        if isinstance(self.queue, RemoteWorkQueue):
+            return RemoteRecords(self.queue).read_many(
+                scenario, after_sequence=after_sequence, limit=limit, request_type=request_type
+            )
         with self.registry.lock_for(scenario):
             return read_records(
                 self.registry.require(scenario),
@@ -696,6 +702,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         """Read a retained trace within its scenario, including consumed records."""
         from reef.control.scenario.history import read_record
 
+        if isinstance(self.queue, RemoteWorkQueue):
+            return RemoteRecords(self.queue).read(scenario, record_id)
         with self.registry.lock_for(scenario):
             return read_record(self.registry.require(scenario), record_id)
 
@@ -879,7 +887,10 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             current = self.get_or_create_scenario(item.scenario)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {item.scenario!r}")
-            stored, inserted = ingest.append_record(current, item)
+            if isinstance(self.queue, RemoteWorkQueue):
+                stored, inserted = RemoteRecords(self.queue).append(item)
+            else:
+                stored, inserted = ingest.append_record(current, item)
             if inserted:
                 self.process_accepted_records(current)
             return stored
@@ -944,7 +955,10 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             current = self.get_or_create_scenario(scenario)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            stored, inserted = ingest.append_records(current, items)
+            if isinstance(self.queue, RemoteWorkQueue):
+                stored, inserted = RemoteRecords(self.queue).append_many(items)
+            else:
+                stored, inserted = ingest.append_records(current, items)
             if inserted:
                 self.process_accepted_records(current)
             return stored

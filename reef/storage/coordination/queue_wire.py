@@ -1,13 +1,14 @@
-"""Explicit JSON codecs for the internal REST work queue.
+"""Readable resource JSON for the internal Data Service API.
 
-``task`` follows the readable v1 task projection. Its sibling ``reef`` preserves
-queue fields that the projection does not carry: ordering sequences, progress,
-original numeric times and the original error string. Neither contains a lease
-credential. Only the claim operation makes a credential with ``claim_for``.
+Each response names its resource ID and typed input directly, such as ``job_id``
+and ``job``. Numeric timestamps are exact finite Unix seconds; nullable legacy
+values remain null. Progress, metadata and ordering sequences are ordinary
+resource fields, so a remote queue can restore its ``WorkItem`` without loss.
 
-The remote queue uses the complete envelope to restore a ``WorkItem`` exactly.
-Claim checks authenticate an attempt; the store must still check its current
-lease and revision inside the mutation transaction.
+Only assignment responses add ``lease`` credentials. Their ``expires_at`` is a
+UTC RFC 3339 display timestamp; the resource's numeric ``lease_expires_at`` keeps
+its exact precision. Claim checks authenticate an attempt; the store still
+checks its current lease and revision inside the mutation transaction.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from datetime import UTC, datetime
 from typing import Literal, cast
 
 from reef.core.values import JsonValue, canonical_json, require_text
+from reef.storage.coordination.resources import RESOURCES
 from reef.storage.coordination.work_queue import (
     HELD_STATES,
     WORK_STATES,
@@ -130,141 +132,151 @@ def task_incarnation(item: WorkItem) -> str:
 
 
 def task_response(item: WorkItem, *, max_attempts: int = 3) -> dict[str, JsonValue]:
-    """Return the token-free v1 task and a versioned, lossless Reef queue extension.
+    """Return one token-free business resource, preserving the queue value exactly.
 
-    Legacy items can lack their first-take time. Their readable projection uses
-    creation time, while the extension preserves the original null. Float times
-    in the extension retain precision beyond RFC 3339's displayed microseconds.
+    The registry supplies its unique ID field, input field and public operation.
+    Times are finite Unix seconds, including precision beyond microseconds. Error
+    text, nullable legacy times, progress and metadata retain their original values.
     """
     integer_value(max_attempts, "max_attempts", minimum=1)
+    if item.queue not in RESOURCES:
+        raise ValueError("unknown queue resource")
+    resource = RESOURCES[item.queue]
     charged = item.attempt_count - item.stopped_attempt_count
-    error: JsonValue = None
-    if item.error is not None:
-        error = {"code": "work_failed", "message": item.error or "Work failed", "retryable": item.state == "queued"}
-    started = item.started_at
-    if started is None and item.attempt_count:
-        started = item.created_at
     terminal: JsonValue = None
     if item.state == "failed":
         terminal = "attempts_exhausted" if charged >= max_attempts else "permanent_error"
-    task: dict[str, JsonValue] = {
-        "queue": item.queue,
-        "task_id": item.id,
-        "incarnation": task_incarnation(item),
+    return {
+        resource.id_field: item.id,
+        "status": item.state,
         "scenario": item.scenario,
-        "message": {"kind": item.kind, "payload": object_value(item.payload, "payload")},
-        "state": item.state,
+        resource.input_field: object_value(item.payload, resource.input_field),
+        "operation": resource.operation(item.kind),
+        "incarnation": task_incarnation(item),
         "revision": item.changed_sequence,
-        "serial_key": item.serial_key,
-        "available_at": utc_time(item.available_at),
-        "deadline_at": None,
-        "created_at": utc_time(item.created_at),
-        "started_at": None if started is None else utc_time(started),
-        "ended_at": None if item.ended_at is None else utc_time(item.ended_at),
+        "ordering_key": item.serial_key,
+        "available_at": number_value(item.available_at, "available_at"),
+        "created_at": number_value(item.created_at, "created_at"),
+        "started_at": None if item.started_at is None else number_value(item.started_at, "started_at"),
+        "ended_at": None if item.ended_at is None else number_value(item.ended_at, "ended_at"),
         "attempt": item.attempt_count,
         "worker_id": item.worker_id,
-        "lease_expires_at": None if item.lease_expires_at is None else utc_time(item.lease_expires_at),
+        "lease_expires_at": (
+            None if item.lease_expires_at is None else number_value(item.lease_expires_at, "lease_expires_at")
+        ),
         "run_scope": item.run_scope,
         "failure_budget": {"max_attempts": max_attempts, "charged_attempts": charged},
         "release_count": item.stopped_attempt_count,
         "deferral_count": item.deferred_attempt_count,
         "terminal_reason": terminal,
-        "error": error,
-        "result": None if item.result is None else {"kind": item.kind, "result": object_value(item.result, "result")},
+        "error": item.error,
+        "result": None if item.result is None else object_value(item.result, "result"),
         "metadata": object_value(item.metadata, "metadata"),
+        "progress": [object_value(entry, "progress") for entry in item.progress],
         "progress_count": len(item.progress),
         "submission_mode": item.submission_mode,
-    }
-    extension: dict[str, JsonValue] = {
-        "version": 1,
         "created_sequence": item.created_sequence,
         "changed_sequence": item.changed_sequence,
-        "stopped_attempt_count": item.stopped_attempt_count,
-        "progress": [object_value(entry, "progress") for entry in item.progress],
-        "times": {
-            "available_at": item.available_at,
-            "created_at": item.created_at,
-            "started_at": item.started_at,
-            "ended_at": item.ended_at,
-            "lease_expires_at": item.lease_expires_at,
-        },
-        "error": item.error,
     }
-    return {"task": task, "reef": extension}
 
 
 def work_item(value: object) -> WorkItem:
-    """Restore one token-free task envelope, rejecting inconsistent v1 and Reef fields."""
-    response = object_value(value, "task response")
-    closed_fields(response, {"task", "reef"}, {"lease"})
-    task = object_value(response["task"], "task")
-    extension = object_value(response["reef"], "reef")
+    """Restore one resource by its unique registered ID field and verify its derived fields.
+
+    Optional assignment credentials are not part of the stored value. ``verify_claim``
+    authenticates them separately; decoding a resource never grants mutation authority.
+    """
+    response = object_value(value, "resource response")
+    matches = [(name, resource) for name, resource in RESOURCES.items() if resource.id_field in response]
+    if len(matches) != 1:
+        raise ValueError("a response must have exactly one registered resource ID field")
+    name, resource = matches[0]
     closed_fields(
-        extension,
-        {"version", "created_sequence", "changed_sequence", "stopped_attempt_count", "progress", "times", "error"},
+        response,
+        {
+            resource.id_field,
+            resource.input_field,
+            "status",
+            "scenario",
+            "operation",
+            "incarnation",
+            "revision",
+            "ordering_key",
+            *TIME_FIELDS,
+            "attempt",
+            "worker_id",
+            "run_scope",
+            "failure_budget",
+            "release_count",
+            "deferral_count",
+            "terminal_reason",
+            "error",
+            "result",
+            "metadata",
+            "progress",
+            "progress_count",
+            "submission_mode",
+            "created_sequence",
+            "changed_sequence",
+        },
+        {"lease"},
     )
-    if integer_value(extension["version"], "reef.version") != 1:
-        raise ValueError("unsupported Reef task extension version")
-    times = object_value(extension["times"], "reef.times")
-    closed_fields(times, set(TIME_FIELDS))
-    message = object_value(task.get("message"), "task.message")
-    closed_fields(message, {"kind", "payload"})
-    budget = object_value(task.get("failure_budget"), "task.failure_budget")
+    budget = object_value(response["failure_budget"], "failure_budget")
     closed_fields(budget, {"max_attempts", "charged_attempts"})
     maximum = integer_value(budget["max_attempts"], "max_attempts", minimum=1)
     integer_value(budget["charged_attempts"], "charged_attempts")
-    for name in ("revision", "attempt", "progress_count", "release_count", "deferral_count"):
-        integer_value(task.get(name), name, minimum=1 if name == "revision" else 0)
-    state = text_value(task.get("state"), "state")
-    if state not in WORK_STATES:
-        raise ValueError("unknown task state")
-    mode = text_value(task.get("submission_mode"), "submission_mode")
+    for field in ("revision", "attempt", "progress_count", "release_count", "deferral_count"):
+        integer_value(response[field], field, minimum=1 if field == "revision" else 0)
+    status = text_value(response["status"], "status")
+    if status not in WORK_STATES:
+        raise ValueError("unknown resource status")
+    mode = text_value(response["submission_mode"], "submission_mode")
     if mode not in ("append", "coalesce"):
         raise ValueError("unknown submission_mode")
-    raw_progress = extension["progress"]
+    raw_progress = response["progress"]
     if not isinstance(raw_progress, list):
-        raise ValueError("reef.progress must be an array")
-    result = None
-    if task.get("result") is not None:
-        wrapped = object_value(task["result"], "task.result")
-        closed_fields(wrapped, {"kind", "result"})
-        if wrapped["kind"] != message["kind"]:
-            raise ValueError("result kind does not match task kind")
-        result = object_value(wrapped["result"], "result")
-    error = extension["error"]
+        raise ValueError("progress must be an array")
+    result = None if response["result"] is None else object_value(response["result"], "result")
+    error = response["error"]
     if error is not None and not isinstance(error, str):
-        raise ValueError("reef.error must be a string or null")
-    serial_key = task.get("serial_key")
-    worker_id = task.get("worker_id")
+        raise ValueError("error must be a string or null")
+    serial_key = response["ordering_key"]
+    worker_id = response["worker_id"]
     item = WorkItem(
-        queue=text_value(task.get("queue"), "queue"),
-        id=text_value(task.get("task_id"), "task_id"),
-        scenario=text_value(task.get("scenario"), "scenario"),
-        kind=text_value(message["kind"], "kind"),
-        payload=object_value(message["payload"], "payload"),
-        state=cast(WorkState, state),
-        serial_key=None if serial_key is None else text_value(serial_key, "serial_key"),
-        available_at=number_value(times["available_at"], "available_at"),
-        created_at=number_value(times["created_at"], "created_at"),
-        started_at=None if times["started_at"] is None else number_value(times["started_at"], "started_at"),
-        ended_at=None if times["ended_at"] is None else number_value(times["ended_at"], "ended_at"),
-        attempt_count=integer_value(task.get("attempt"), "attempt"),
-        stopped_attempt_count=integer_value(extension["stopped_attempt_count"], "stopped_attempt_count"),
+        queue=name,
+        id=text_value(response[resource.id_field], resource.id_field),
+        scenario=text_value(response["scenario"], "scenario"),
+        kind=resource.kind(text_value(response["operation"], "operation")),
+        payload=object_value(response[resource.input_field], resource.input_field),
+        state=cast(WorkState, status),
+        serial_key=None if serial_key is None else text_value(serial_key, "ordering_key"),
+        available_at=number_value(response["available_at"], "available_at"),
+        created_at=number_value(response["created_at"], "created_at"),
+        started_at=None if response["started_at"] is None else number_value(response["started_at"], "started_at"),
+        ended_at=None if response["ended_at"] is None else number_value(response["ended_at"], "ended_at"),
+        attempt_count=integer_value(response["attempt"], "attempt"),
+        stopped_attempt_count=integer_value(response["release_count"], "release_count"),
         worker_id=None if worker_id is None else text_value(worker_id, "worker_id"),
         lease_expires_at=(
-            None if times["lease_expires_at"] is None else number_value(times["lease_expires_at"], "lease_expires_at")
+            None
+            if response["lease_expires_at"] is None
+            else number_value(response["lease_expires_at"], "lease_expires_at")
         ),
         progress=tuple(object_value(entry, "progress entry") for entry in raw_progress),
         result=result,
         error=error,
-        metadata=object_value(task.get("metadata"), "metadata"),
-        created_sequence=integer_value(extension["created_sequence"], "created_sequence", minimum=1),
-        changed_sequence=integer_value(extension["changed_sequence"], "changed_sequence", minimum=1),
+        metadata=object_value(response["metadata"], "metadata"),
+        created_sequence=integer_value(response["created_sequence"], "created_sequence", minimum=1),
+        changed_sequence=integer_value(response["changed_sequence"], "changed_sequence", minimum=1),
         submission_mode=cast(Literal["append", "coalesce"], mode),
     )
-    expected = task_response(item, max_attempts=maximum)["task"]
-    if canonical_json(expected) != canonical_json(task):
-        raise ValueError("task projection does not match the Reef queue extension")
+    expected = task_response(item, max_attempts=maximum)
+    projection = {field: child for field, child in response.items() if field != "lease"}
+    for field in TIME_FIELDS:
+        if projection[field] is not None:
+            projection[field] = number_value(projection[field], field)
+    if canonical_json(expected) != canonical_json(projection):
+        raise ValueError("resource projection is inconsistent with its stored fields")
     return item
 
 
@@ -325,7 +337,9 @@ def verify_claim(item: WorkItem, claim: object, secret: str) -> None:
 
 
 def log_line(line: WorkLogLine) -> dict[str, JsonValue]:
-    """Return the v1 log line; its time uses the same UTC format as task times."""
+    """Return a log line with UTC time, preserving its logger name exactly."""
+    if not isinstance(line.logger, str):
+        raise ValueError("log logger must be a string")
     return {
         "number": line.number,
         "at": utc_time(line.at),
@@ -342,10 +356,13 @@ def parse_log_line(value: object) -> WorkLogLine:
     message = entry["message"]
     if not isinstance(message, str):
         raise ValueError("log message must be a string")
+    logger = entry["logger"]
+    if not isinstance(logger, str):
+        raise ValueError("log logger must be a string")
     return WorkLogLine(
         number=integer_value(entry["number"], "log number"),
         at=parse_time(entry["at"], "log time"),
         level=text_value(entry["level"], "log level"),
-        logger=text_value(entry["logger"], "log logger"),
+        logger=logger,
         message=message,
     )
