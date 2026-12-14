@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -685,6 +686,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         self._client = client
         self._model_path = model_path
         self._tokenizer = tokenizer
+        # Guards lazy tokenizer loading and shared fast-tokenizer calls (apply_chat_template mutates backend
+        # truncation/padding state before encoding, which is not thread-safe on Rust tokenizers).
+        self.tokenizer_lock = threading.Lock()
         self._tool_call_parser = tool_call_parser.strip() if tool_call_parser else None
         # Sampling values applied when the client omits a parameter. Native
         # generate routes have engine defaults (temperature 1.0), NOT the
@@ -807,7 +811,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         """The OpenAI-shaped response of one exact sample."""
         text = captured.text
         if text is None:
-            text = self._require_tokenizer().decode(captured.output_ids, skip_special_tokens=True)
+            tokenizer = self._require_tokenizer()
+            with self.tokenizer_lock:
+                text = tokenizer.decode(captured.output_ids, skip_special_tokens=True)
         pre_opened = self.reasoning_is_pre_opened(call.prompt_ids)
         message, parsed_tool_calls = self._assistant_message(text, tool_parser, force_reasoning=pre_opened)
         response_id = f"chatcmpl-{uuid.uuid4().hex}"
@@ -952,11 +958,13 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     def _require_tokenizer(self):
         if self._tokenizer is None:
-            if not self._model_path:
-                raise ValueError("token-native chat needs a model_path or a tokenizer to render a request")
-            from transformers import AutoTokenizer
+            with self.tokenizer_lock:
+                if self._tokenizer is None:
+                    if not self._model_path:
+                        raise ValueError("token-native chat needs a model_path or a tokenizer to render a request")
+                    from transformers import AutoTokenizer
 
-            self._tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
+                    self._tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
         return self._tokenizer
 
     def _render_prompt(self, payload: Mapping[str, Any]) -> list[int]:
@@ -977,12 +985,13 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         if tools is not None and payload.get("tool_choice") != "none":
             render_kwargs["tools"] = tools
         tokenizer = self._require_tokenizer()
-        rendered = tokenizer.apply_chat_template(
-            template_messages,
-            tokenize=True,
-            add_generation_prompt=True,
-            **render_kwargs,
-        )
+        with self.tokenizer_lock:
+            rendered = tokenizer.apply_chat_template(
+                template_messages,
+                tokenize=True,
+                add_generation_prompt=True,
+                **render_kwargs,
+            )
         if isinstance(rendered, Mapping):
             rendered = rendered.get("input_ids")
         if hasattr(rendered, "tolist"):
@@ -1053,7 +1062,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         """
         if self.force_reasoning is not None:
             return self.force_reasoning
-        tail = self._require_tokenizer().decode(prompt_ids[-PROMPT_TAIL_TOKEN_COUNT:], skip_special_tokens=False)
+        tokenizer = self._require_tokenizer()
+        with self.tokenizer_lock:
+            tail = tokenizer.decode(prompt_ids[-PROMPT_TAIL_TOKEN_COUNT:], skip_special_tokens=False)
         return is_reasoning_pre_opened(tail)
 
     @classmethod
@@ -1097,9 +1108,10 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     def _openai_logprobs(self, token_ids: list[int], log_probs: list[float]) -> list[dict[str, Any]]:
         tokenizer = self._require_tokenizer()
+        with self.tokenizer_lock:
+            decoded_tokens = [tokenizer.decode([token_id], skip_special_tokens=False) for token_id in token_ids]
         values = []
-        for token_id, log_prob in zip(token_ids, log_probs, strict=True):
-            token = tokenizer.decode([token_id], skip_special_tokens=False)
+        for token, log_prob in zip(decoded_tokens, log_probs, strict=True):
             selected = {
                 "token": token,
                 "bytes": list(token.encode("utf-8")),
