@@ -4260,6 +4260,7 @@ source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
     { name = "harbor" },
+    { name = "httpx" },
     { name = "huggingface-hub" },
     { name = "pyyaml" },
     { name = "reef-client" },
@@ -4350,6 +4351,7 @@ requires-dist = [
     { name = "harbor", specifier = ">=0.25,<0.26" },
     { name = "harbor", extras = ["e2b"], marker = "extra == 'e2b'", specifier = ">=0.25,<0.26" },
     { name = "harbor", extras = ["modal"], marker = "extra == 'modal'" },
+    { name = "httpx" },
     { name = "httpx", extras = ["http2"], marker = "extra == 'slime'" },
     { name = "huggingface-hub" },
     { name = "jinja2", marker = "extra == 'tinker'", specifier = ">=3.1.0" },
