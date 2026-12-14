@@ -93,7 +93,8 @@ Headers
    ``x-reef-client-records-cut`` : request
        ``1`` or ``true``: the client appends the record of a stream that it cuts (``POST /reef/records``), such as
        a gateway that ends the stream with its own text. Reef then keeps no record of a stream that the client cut.
-       It still records a stream that fails for another reason.
+       It still records a stream that fails for another reason, and a stream that the client cuts after Reef appended
+       its record, while its receipt goes out.
 
    ``x-reef-agent-record-id`` : response
        The receipt of a model request.

@@ -844,8 +844,9 @@ class InferenceReplica:
         An exception before the client response started is raised again: an engine's 4xx keeps its status and
         message, and its refusal of the row's model name (421) is ``RuntimeLoadMismatchError``. That error leaves
         this method only then, so the caller can retry the refusal without a second response.
-        With ``client_records_cut``, a stream that the client cuts (a reset connection or a cancelled handler) gets no
-        record: the client appends it.
+        With ``client_records_cut``, a stream that the client cuts (a reset of its connection or a cancelled handler)
+        gets no record, unless the engine reported a failure first: the client appends it. A cut after the record was
+        appended, while the receipt goes out, leaves Reef's record.
         """
         handler = self.handler(served)
         deadline = asyncio.get_running_loop().time() + self.timeout_seconds
@@ -874,6 +875,7 @@ class InferenceReplica:
         recorded = False
         client_cut = False
         response: web.StreamResponse | None = None
+        relay: SSERelay | None = None
         captured_stream = upstream.record_response_pending or upstream.record_response is not None
         try:
             headers = {
@@ -934,7 +936,8 @@ class InferenceReplica:
                 elif error == INFERENCE_ABORT_ERROR:
                     await response.write(relay.terminal)
         except ConnectionResetError:
-            client_cut = True
+            # The engine's stream can reset too: only a reset of the client's connection is a client cut.
+            client_cut = request.transport is None or request.transport.is_closing()
             if response is None:
                 raise
             complete = False
@@ -954,7 +957,9 @@ class InferenceReplica:
             await upstream.close()
             if error is not None:
                 logger.warning("stream of %s for %s ended early: %s", path, parsed.scenario, error)
-            if record and not recorded and not (client_cut and client_records_cut):
+            # A stream that the engine failed keeps its record, also when the client cut it afterwards.
+            engine_failed = relay is not None and relay.error is not None
+            if record and not recorded and not (client_cut and client_records_cut and not engine_failed):
                 captured = stream_record(upstream, bytes(body), complete=complete, error=error)
                 try:
                     await asyncio.to_thread(
