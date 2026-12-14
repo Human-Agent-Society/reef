@@ -25,6 +25,9 @@ from reef.control.recipe.interface import Activate, ArtifactEvaluated
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import CommitPendingError, InternalError, ReefError, ScenarioNotFoundError
 from reef.core.evaluation import (
+    OTHER_FAILURE_CAUSE,
+    ROLLOUT_FAILURE_CAUSES,
+    TRIAL_EXCEPTION_CAUSES,
     ArtifactEvaluationRequest,
     PolicyEvaluation,
     RolloutScore,
@@ -47,6 +50,7 @@ from reef.evaluation.service.worker import (
     CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
+    FAILURE_CAUSE_METADATA,
     RETRY_STOP_METADATA,
     RETRY_WAIT_METADATA,
     TASK_TEMPLATE_KIND_CONTRACT,
@@ -102,6 +106,34 @@ def rollout_failed(item: WorkItem) -> bool:
     if item.state != "finished":
         return True
     return rollout_result(item).score.is_failed
+
+
+def rollout_failure_cause(item: WorkItem) -> str | None:
+    """Why ``item``, a final rollout, has no score: a name of ``ROLLOUT_FAILURE_CAUSES``, or None for a scored one.
+
+    A rollout that finished with a failed score has the cause of the error that ended its trial
+    (``TRIAL_EXCEPTION_CAUSES``). A rollout whose item failed has the cause that the change that failed its last
+    attempt recorded (``FAILURE_CAUSE_METADATA``). Each other one has ``OTHER_FAILURE_CAUSE``: a result of an older
+    Reef, a last attempt that failed with no record, such as one whose lease expired, a name outside the list, and a
+    rollout that Control ended because the queue lost a rollout of its evaluation (``ROLLOUTS_LOST_ERROR``). That end
+    does not change the attempt, so a record of an attempt that its worker failed and the queue let run again still
+    names it. A caller does not ask for a rollout that a cancel or a stop ended (``rollout_cancelled``): its work did
+    not fail.
+    """
+    if item.state == "finished":
+        result = rollout_result(item)
+        if not result.score.is_failed:
+            return None
+        return TRIAL_EXCEPTION_CAUSES.get(result.trial_exception or "", OTHER_FAILURE_CAUSE)
+    record = item.metadata.get(FAILURE_CAUSE_METADATA)
+    if (
+        item.error == ROLLOUTS_LOST_ERROR
+        or not isinstance(record, dict)
+        or record.get("attempt") != item.attempt_count
+    ):
+        return OTHER_FAILURE_CAUSE
+    cause = record.get("cause")
+    return cause if cause in ROLLOUT_FAILURE_CAUSES else OTHER_FAILURE_CAUSE
 
 
 def rollout_timed_out(item: WorkItem) -> bool:
@@ -164,7 +196,12 @@ def rollout_ended(item: WorkItem) -> bool:
 
 def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now: float) -> dict[str, JsonValue]:
     """The progress of ``stored`` from ``items``, its rollouts in the queue (RFC #1287): ``{total, ended, scored,
-    failed, cancelled, running, trial_end_known, timed_out, truncated, mean_score, eta_seconds, benchmarks}``.
+    failed, failed_by_cause, scored_share, cancelled, running, trial_end_known, timed_out, truncated, mean_score,
+    eta_seconds, benchmarks}``.
+
+    ``failed_by_cause`` counts the failed rollouts by their cause (``rollout_failure_cause``, RFC #1632): its counts
+    add up to ``failed``. ``scored_share`` is ``scored / total``, the part of the evaluation that ``mean_score``
+    covers, or None when ``total`` is 0.
 
     ``trial_end_known`` counts the scored rollouts whose result says how the trial ended: all but those that an older
     Reef stored (``RolloutResult.truncated_calls`` is None). ``timed_out`` and ``truncated`` count among those, so they
@@ -193,6 +230,7 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
         part = sum(0 < score < 1 for score in numbers)
         cancelled = sum(rollout_cancelled(item) for item in rollouts)
         total = task_count * request.rollouts_per_task
+        causes = [cause for cause in map(rollout_failure_cause, ended) if cause is not None]
         return {
             "score_levels": {
                 "full": full,
@@ -205,6 +243,8 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
             "ended": len(ended),
             "scored": scored,
             "failed": len(ended) - scored,
+            "failed_by_cause": {cause: causes.count(cause) for cause in sorted(set(causes))},
+            "scored_share": scored / total if total else None,
             "cancelled": cancelled,
             "running": sum(item.state in ("assigned", "running") for item in rollouts),
             "trial_end_known": len(known),

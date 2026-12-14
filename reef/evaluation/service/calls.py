@@ -276,6 +276,14 @@ class ModelCallRefusal:
         return text
 
 
+#: The failure cause of a rollout that a provider's limit left with no score (``ROLLOUT_FAILURE_CAUSES``).
+REFUSAL_CAUSES = {
+    UpstreamLimit.PAYMENT: "provider_credit",
+    UpstreamLimit.ACCESS: "provider_access",
+    UpstreamLimit.RATE: "provider_throttled",
+}
+
+
 class CallRefusals:
     """The refusals of one kind of a rollout's calls that leave the rollout with no score.
 
@@ -286,11 +294,12 @@ class CallRefusals:
     last refusal that counts: the last ``RATE`` refusal while ``rate`` is above 0, else ``last_lasting``.
 
     Operations: ``add(answered, refusal)`` counts one call. A ``RATE`` refusal adds 1 to ``rate``; another refusal adds
-    1 to ``lasting``; an answered call sets ``rate`` to 0; any other call changes nothing. ``error()`` is None when
-    ``last`` is None, else the ``ModelCallRefusal.reason`` of ``last`` for ``lasting + rate`` refused calls.
+    1 to ``lasting``; an answered call sets ``rate`` to 0; any other call changes nothing. ``refusal()`` is None when
+    ``last`` is None, else the ``ModelCallRefusal.reason`` of ``last`` for ``lasting + rate`` refused calls, with the
+    failure cause of the limit of ``last`` (``REFUSAL_CAUSES``).
 
     Purpose: ``RolloutCalls`` keeps one for all calls and one for tool-bearing calls, under its lock, and
-    ``RolloutCalls.refusal`` reads its ``error``.
+    ``RolloutCalls.refusal_and_cause`` reads its ``refusal``.
     """
 
     def __init__(self) -> None:
@@ -311,9 +320,11 @@ class CallRefusals:
             self.lasting += 1
             self.last_lasting = self.last = refusal
 
-    def error(self) -> str | None:
-        """The error of a rollout that these refusals leave with no score, or None."""
-        return None if self.last is None else self.last.reason(self.lasting + self.rate)
+    def refusal(self) -> tuple[str, str] | None:
+        """The error and the failure cause of a rollout that these refusals leave with no score, or None."""
+        if self.last is None:
+            return None
+        return self.last.reason(self.lasting + self.rate), REFUSAL_CAUSES[self.last.limit]
 
 
 class PendingCalls:
@@ -409,11 +420,18 @@ class RolloutCalls(CaptureObserver):
         refusal reached the agent. A payment or access refusal counts whatever calls came after it; a rate limit
         counts only when no later call answered (``CallRefusals``). When the rollout made a tool-bearing call, only
         tool-bearing calls count. When none counts and ``trial_failed`` is True, a refusal of the last call counts."""
+        refusal = self.refusal_and_cause(trial_failed)
+        return None if refusal is None else refusal[0]
+
+    def refusal_and_cause(self, trial_failed: bool) -> tuple[str, str] | None:
+        """The error that ``refusal`` reports and its failure cause, a name of ``ROLLOUT_FAILURE_CAUSES``
+        (``REFUSAL_CAUSES``), or None when ``refusal`` is None. The two come from one read of the calls, so they
+        name the same refusal."""
         with self.lock:
-            error = (self.tool_refusals if self.tool_calls_seen else self.all_refusals).error()
-            if error is None and trial_failed and self.last_call_refusal is not None:
-                error = self.last_call_refusal.reason(1)
-        return error
+            refusal = (self.tool_refusals if self.tool_calls_seen else self.all_refusals).refusal()
+            if refusal is None and trial_failed and self.last_call_refusal is not None:
+                refusal = self.last_call_refusal.reason(1), REFUSAL_CAUSES[self.last_call_refusal.limit]
+        return refusal
 
     def call_captured(self, turn: CapturedTurn) -> None:
         # The proxy keeps whatever JSON the endpoint answered; only an object can name a refusal.

@@ -190,6 +190,10 @@ Reads one evaluation.
        ``score_levels=true``, ``score_levels`` counts ``full`` (≥ 1), ``part``, ``zero`` (≤ 0), ``failed`` and
        ``pending``. It stays after the queue deletes the rollouts.
 
+       ``failed_by_cause`` counts the failed rollouts by `failure cause <#failure-causes>`__; its counts add up to
+       ``failed``. ``scored_share`` is ``scored`` divided by ``total``, or null when ``total`` is 0. Each benchmark
+       has both. In progress that an older Reef kept, ``failed_by_cause`` is null: that Reef did not count causes.
+
 List rollouts
 -------------
 
@@ -208,7 +212,9 @@ first).
 **Response:** 200 with ``{scenario, evaluation_id, rollouts}``, plus ``total`` and ``offset`` with ``limit``, and
 ``task_means`` of a filtered or score-sorted page. A rollout has its task, index, repeat, ``state`` (also
 ``waiting``), attempt counts, times, ``score`` (null until it ends, ``"failed"`` when scoring failed), ``rewards``,
-``error``, ``trial_exception`` (the class of the error that ended the trial, such as ``AgentTimeoutError``),
+``error``, ``cause`` (the `failure cause <#failure-causes>`__ of a rollout that ended with no score, else null; also
+null for a rollout that a cancel or a failure stop ended),
+``trial_exception`` (the class of the error that ended the trial, such as ``AgentTimeoutError``),
 ``truncated_calls`` (null for an older result or a rollout with no result), and ``calls`` and ``verifier_calls``
 as ``{count, failed, prompt_tokens, completion_tokens}``.
 
@@ -241,6 +247,37 @@ tools, only calls with tools count; a refused last call without tools also fails
 The endpoint answers a 401, and a 403 that names no spending cap and no flagged input, with the code
 ``access_denied``. A 403 spending cap is a payment refusal. An OpenRouter 403 for flagged input fails only the
 attempt.
+
+Failure causes
+~~~~~~~~~~~~~~
+
+A rollout that ended with no score has one cause from a closed list. A client can group and count by it, and does
+not need to read ``error``.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 72
+
+   * - Cause
+     - The rollout has no score because
+   * - ``provider_credit``
+     - the provider refused a call for payment.
+   * - ``provider_access``
+     - the provider refused a call for access, such as a revoked key.
+   * - ``provider_throttled``
+     - a rate-limit refusal reached the agent.
+   * - ``provider_unavailable``
+     - the inference service failed the last call, or failed calls took 5% of the time of the calls.
+   * - ``sandbox_start_failed``
+     - the sandbox service refused the sandbox request, or the sandbox did not start.
+   * - ``verifier_failed``
+     - the verifier ran out of time or wrote no reward.
+   * - ``harness_error``
+     - of any other failure. A rollout that an older Reef ended also has this cause.
+
+The list also holds ``invalid_answer``, ``sandbox_capacity``, ``sandbox_lost``, ``storage_unavailable`` and
+``worker_lost``. Reef does not assign them yet; such a failure reads as ``harness_error``. A rollout that waits for
+sandbox capacity has not failed and has no cause.
 
 List a rollout's calls
 ----------------------

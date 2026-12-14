@@ -24,6 +24,7 @@ from reef.control.operations.evaluation_results import (
     rollout_cancelled,
     rollout_ended,
     rollout_failed,
+    rollout_failure_cause,
     rollout_result,
     rollout_waits,
 )
@@ -326,6 +327,10 @@ class EvaluationReads:
                 # A rollout that finished with a failed score keeps its reason in its result. A rollout that
                 # waits for a retry shows no result of its last attempt.
                 "error": None if waits else (item.error if result is None else result.error),
+                # A cancel or a stop ended a rollout whose work did not fail, so it has no cause, as in the progress.
+                "cause": (
+                    rollout_failure_cause(item) if rollout_ended(item) and not rollout_cancelled(item) else None
+                ),
                 "trial_exception": None if result is None else result.trial_exception,
                 "truncated_calls": None if result is None else result.truncated_calls,
             }
@@ -353,6 +358,7 @@ class EvaluationReads:
                 "score": None,
                 "rewards": None,
                 "error": None,
+                "cause": None,
                 "trial_exception": None,
                 "truncated_calls": None,
             }
@@ -669,6 +675,21 @@ class EvaluationReads:
                             for row in cast(list[JsonValue], progress["benchmarks"])
                         ],
                     }
+                if progress is not None and "failed_by_cause" not in progress:
+                    # Progress that an older Reef kept did not count causes. Its rollouts can still name theirs, so a
+                    # count of each as a harness error could disagree with them: the counts are unknown.
+                    rows = [progress, *cast(list[dict[str, JsonValue]], progress["benchmarks"])]
+                    with_causes: list[dict[str, JsonValue]] = [
+                        {
+                            **row,
+                            "failed_by_cause": None,
+                            "scored_share": (
+                                cast(int, row["scored"]) / cast(int, row["total"]) if row["total"] else None
+                            ),
+                        }
+                        for row in rows
+                    ]
+                    progress = {**with_causes[0], "benchmarks": cast(list[JsonValue], with_causes[1:])}
                 collection = stored.request.collection
                 if progress is not None and collection is not None and collection.average == "benchmark":
                     # Older progress averaged only the benchmarks with scores. Their separate means survived retention.

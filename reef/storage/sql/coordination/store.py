@@ -1604,8 +1604,11 @@ class SQLWorkQueue(WorkQueue):
         now: float | None = None,
         attempt: int | None = None,
         claim: WorkItem | None = None,
+        metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem:
         require_text(error, "error")
+        if metadata is not None and RUN_SCOPE in metadata:
+            raise ValueError(f"{RUN_SCOPE} is reserved for queue assignments")
         moment = clock(now)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             item = self.held(connection, queue, item_id, worker_id, moment, attempt, claim)
@@ -1620,6 +1623,7 @@ class SQLWorkQueue(WorkQueue):
                 worker_id=None,
                 lease_expires_at=None,
                 ended_at=None if again else moment,
+                metadata_json=canonical_json({**item.metadata, **(metadata or {})}),
             )
 
     @queue_operation

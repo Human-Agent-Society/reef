@@ -467,8 +467,10 @@ class SamplesWorker(QueueWorker):
             JOB_LISTENER.reset(token)
         return produced.to_json()
 
-    def fail(self, item: WorkItem, error: str, *, retryable: bool) -> None:
-        super().fail(item, error, retryable=retryable)
+    def fail(
+        self, item: WorkItem, error: str, *, retryable: bool, metadata: Mapping[str, JsonValue] | None = None
+    ) -> None:
+        super().fail(item, error, retryable=retryable, metadata=metadata)
         if item.kind not in (MAKE_SAMPLES_KIND, GENERATE_TASKS_KIND):
             return
         stored = self.queue.read(SAMPLES_QUEUE, item.id)
