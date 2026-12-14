@@ -148,6 +148,14 @@ def validate_messages(document: dict[str, JsonValue], registry: Registry) -> int
                 raise ValueError(f"{schema_name} example for {name!r} is not a canonical serialized message")
             if validator.is_valid({"kind": name, field: "not an object"}):
                 raise ValueError(f"{schema_name} accepts a non-object {field} for {name!r}")
+            for extra_field, extra_value in {
+                "unexpected": True,
+                "queue": "samples",
+                "lease": {"token": "example-opaque-lease-token"},
+                "payload_ref": {"uri": "s3://example-bucket/payload"},
+            }.items():
+                if validator.is_valid({**example, extra_field: extra_value}):
+                    raise ValueError(f"{schema_name} accepts wrapper field {extra_field!r} for {name!r}")
             parsed_count += 1
         if schema_name == "TaskMessage":
             covered = {kind.kind for kind in kinds if any(kind.matches(cast(str, item["kind"])) for item in examples)}
@@ -173,6 +181,158 @@ def validate_messages(document: dict[str, JsonValue], registry: Registry) -> int
     return parsed_count
 
 
+def validate_boundaries(documents: dict[Path, dict[str, JsonValue]], registry: Registry) -> int:
+    """Check rejection boundaries that JSON Schema can express, using documented valid bodies.
+
+    These checks do not establish server-side generation equality, fencing, transactions,
+    or encoded response byte limits. Those need implementation conformance tests.
+    """
+    components = cast(dict[str, JsonValue], documents[DIRECTORY / "openapi.yaml"]["components"])
+    schemas = cast(dict[str, dict[str, JsonValue]], components["schemas"])
+    responses = cast(list[dict[str, dict[str, JsonValue]]], schemas["TaskResponse"]["examples"])
+    tasks = [response["task"] for response in responses]
+    fresh = next(task for task in tasks if task["attempt"] == 0)
+    held = next(task for task in tasks if task["state"] in {"assigned", "running"})
+    finished = next(task for task in tasks if task["state"] == "finished")
+    task_schema = "openapi.yaml#/components/schemas/Task"
+    probes: list[tuple[str, str, JsonValue, bool]] = [
+        (task_schema, "unclaimed task with a start time", {**fresh, "started_at": fresh["created_at"]}, False),
+        (task_schema, "claimed task without a start time", {**held, "started_at": None}, False),
+        (task_schema, "finished task without an end time", {**finished, "ended_at": None}, False),
+        (task_schema, "held task with an end time", {**held, "ended_at": held["created_at"]}, False),
+        (task_schema, "identifier at the character limit", {**fresh, "task_id": "数" * 1024}, True),
+        (task_schema, "identifier over the character limit", {**fresh, "task_id": "数" * 1025}, False),
+        (
+            task_schema,
+            "coalesced task without a serial key",
+            {**fresh, "submission_mode": "coalesce", "serial_key": None},
+            False,
+        ),
+        (
+            task_schema,
+            "task without its submission mode",
+            {key: value for key, value in fresh.items() if key != "submission_mode"},
+            False,
+        ),
+        (
+            "messages.schema.json#/$defs/ResultMessage",
+            "empty prepared images without a task digest",
+            {"kind": "evaluation_task_template", "result": {"prepared_images": []}},
+            False,
+        ),
+    ]
+    domain_components = cast(dict[str, JsonValue], documents[DIRECTORY / "domain-openapi.yaml"]["components"])
+    domain = cast(dict[str, dict[str, JsonValue]], domain_components["schemas"])
+    executions = cast(list[dict[str, JsonValue]], domain["ExecutionView"]["examples"])
+    active_execution = next(execution for execution in executions if execution["state"] == "running")
+    completed_execution = next(execution for execution in executions if execution["state"] == "completed")
+    terminal = cast(dict[str, JsonValue], completed_execution["terminal"])
+    completion_examples = cast(list[dict[str, JsonValue]], domain["ExecutionCompletion"]["examples"])
+    failed_completion = next(completion for completion in completion_examples if completion["outcome"] == "failed")
+    execution_schema = "domain-openapi.yaml#/components/schemas/ExecutionView"
+    terminal_schema = "domain-openapi.yaml#/components/schemas/ExecutionTerminal"
+    probes.extend(
+        [
+            (
+                execution_schema,
+                "active execution with a terminal outcome",
+                {**active_execution, "terminal": terminal},
+                False,
+            ),
+            (
+                execution_schema,
+                "completed execution without its outcome",
+                {**completed_execution, "terminal": None},
+                False,
+            ),
+            (
+                execution_schema,
+                "stopped execution with a successful outcome",
+                {**completed_execution, "state": "stopped", "stop_generation": 1},
+                False,
+            ),
+            (terminal_schema, "successful outcome without its result", {**terminal, "result": None}, False),
+            (
+                terminal_schema,
+                "successful outcome with an error",
+                {**terminal, "error": failed_completion["error"]},
+                False,
+            ),
+            (
+                terminal_schema,
+                "failed outcome without its error",
+                {**terminal, "outcome": "failed", "result": None},
+                False,
+            ),
+            (terminal_schema, "terminal outcome without its recorded time", {**terminal, "recorded_at": None}, False),
+            (
+                "domain-openapi.yaml#/components/schemas/ExecutionCompletion",
+                "failed completion without its error",
+                {**failed_completion, "error": None},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/BackendClosure",
+                "backend closure that allows delayed starts",
+                {**cast(dict[str, JsonValue], terminal["closure"]), "closed_to_starts": False},
+                False,
+            ),
+        ]
+    )
+
+    # Check both sides of each explicit count limit. Empty selection has special
+    # server semantics for evaluations; downloads must select at least one path.
+    evaluation = cast(list[dict[str, JsonValue]], domain["EvaluationRequest"]["examples"])[0]
+    download = cast(list[dict[str, JsonValue]], domain["DownloadRequest"]["examples"])[0]
+    manifest = cast(list[dict[str, JsonValue]], domain["ResourceManifestPage"]["examples"])[0]
+    manifest_entry = cast(list[dict[str, JsonValue]], manifest["files"])[0]
+    for count, expected_valid in ((1000, True), (1001, False)):
+        probes.extend(
+            [
+                (
+                    "domain-openapi.yaml#/components/schemas/EvaluationRequest",
+                    f"evaluation with {count} tasks",
+                    {**evaluation, "task_names": [f"task-{i}" for i in range(count)], "task_digests": []},
+                    expected_valid,
+                ),
+                (
+                    "domain-openapi.yaml#/components/schemas/EvaluationRequest",
+                    f"evaluation with {count} rollouts per task",
+                    {**evaluation, "rollouts_per_task": count},
+                    expected_valid,
+                ),
+                (
+                    "domain-openapi.yaml#/components/schemas/DownloadRequest",
+                    f"download with {count} paths",
+                    {**download, "paths": [f"weights/part-{i}.bin" for i in range(count)]},
+                    expected_valid,
+                ),
+                (
+                    "domain-openapi.yaml#/components/schemas/ResourceManifestPage",
+                    f"manifest page with {count} entries",
+                    {**manifest, "files": [{**manifest_entry, "path": f"weights/part-{i}.bin"} for i in range(count)]},
+                    expected_valid,
+                ),
+            ]
+        )
+    probes.append(
+        (
+            "domain-openapi.yaml#/components/schemas/DownloadRequest",
+            "download without paths",
+            {**download, "paths": []},
+            False,
+        )
+    )
+    for reference, label, value, expected_valid in probes:
+        validator = Draft202012Validator(
+            {"$ref": f"{DIRECTORY.as_uri()}/{reference}"}, registry=registry, format_checker=FormatChecker()
+        )
+        if validator.is_valid(value) != expected_valid:
+            expectation = "accept" if expected_valid else "reject"
+            raise ValueError(f"{reference} must {expectation} {label}")
+    return len(probes)
+
+
 def main() -> None:
     """Load only the local specification files and fail on their first invalid contract."""
     documents = {}
@@ -187,22 +347,25 @@ def main() -> None:
     )
     examples = validate_documents(documents, registry)
     parsed = validate_messages(documents[DIRECTORY / "messages.schema.json"], registry)
+    boundary_probes = validate_boundaries(documents, registry)
     walkthrough = re.findall(
         r"^\.\. code-block:: json\n\n((?:[ \t]+[^\n]*\n|\n)+)",
         (DIRECTORY / "walkthrough.rst").read_text(),
         flags=re.MULTILINE,
     )
     transport_examples: list[JsonValue] = []
-    for _, node in nodes(documents[DIRECTORY / "openapi.yaml"]):
-        values = node.get("examples")
-        if isinstance(values, list):
-            transport_examples.extend(values)
+    for name in ("openapi.yaml", "domain-openapi.yaml"):
+        for _, node in nodes(documents[DIRECTORY / name]):
+            values = node.get("examples")
+            if isinstance(values, list):
+                transport_examples.extend(values)
     if not walkthrough:
         raise ValueError("walkthrough.rst contains no JSON examples")
-    for block in walkthrough:
+    for index, block in enumerate(walkthrough, start=1):
         if json.loads(textwrap.dedent(block)) not in transport_examples:
-            raise ValueError("walkthrough.rst contains a JSON block absent from the validated transport examples")
+            raise ValueError(f"walkthrough.rst JSON block {index} is absent from the validated transport examples")
     print(f"Matched {len(walkthrough)} documented HTTP bodies to the validated transport examples.")
+    print(f"Checked {boundary_probes} schema boundary probes and rejected unexpected message wrapper fields.")
     print(f"Validated 2 OpenAPI documents, all references, {examples} examples, and {parsed} existing message parses.")
     print(f"Matched {len(QUEUES)} queues and {sum(len(queue.kinds) for queue in QUEUES)} kind families to source.")
 

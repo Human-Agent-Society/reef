@@ -1170,7 +1170,7 @@
           }
         }
       ],
-      "description": "Completed tasks are in the task store, not this result. error can be nonempty even when is_complete is true.",
+      "description": "Completed tasks are in the task store, not this result. error can be nonempty even when is_complete is true. Before completion, the server must compare generation with the stored TaskWork.generation and reject any mismatch with 422 generation_mismatch without changing state or storing the result. Values must match exactly, including null for a delivery-only task; this cross-message check is not enforceable by this standalone schema.",
       "x-source": "reef/samples/service/generating.py#L147"
     },
     "Requirement": {
@@ -2021,7 +2021,7 @@
           "additionalProperties": false
         }
       ],
-      "description": "No images is {}. Otherwise both keys are emitted; task_digest here is a nonempty string or null, not restricted to SHA-256 by the source. Image (directory, source_image) pairs must be unique.",
+      "description": "{} means the builder returned None. An explicit empty image collection emits prepared_images: [] and task_digest; all non-None collections preserve both keys. task_digest here is a nonempty string or null, not restricted to SHA-256 by the source. Image (directory, source_image) pairs must be unique.",
       "x-source": "reef/evaluation/service/messages.py#L304"
     },
     "ItemCount": {
@@ -2350,7 +2350,7 @@
       "x-source": "reef/control/workers/scenario_deletes.py#L49"
     },
     "TaskMessage": {
-      "description": "Typed message fragment. Transport fields can be composed with this wrapper; the endpoint defines their allowed names. Queue-kind agreement and authorization are mandatory. EmptyMessage progress is a type declaration, not a requirement to append empty events.",
+      "description": "Typed message fragment containing only kind and its typed body. Transport fields belong outside this fragment. Queue-kind agreement and authorization are mandatory. EmptyMessage progress is a type declaration, not a requirement to append empty events.",
       "oneOf": [
         {
           "title": "serve",
@@ -2980,10 +2980,11 @@
             "generation_settings": null
           }
         }
-      ]
+      ],
+      "unevaluatedProperties": false
     },
     "ResultMessage": {
-      "description": "Typed message fragment. Transport fields can be composed with this wrapper; the endpoint defines their allowed names. Queue-kind agreement and authorization are mandatory. EmptyMessage progress is a type declaration, not a requirement to append empty events.",
+      "description": "Typed message fragment containing only kind and its typed body. Transport fields belong outside this fragment. Queue-kind agreement and authorization are mandatory. EmptyMessage progress is a type declaration, not a requirement to append empty events.",
       "oneOf": [
         {
           "title": "serve",
@@ -3565,11 +3566,27 @@
           "result": {
             "deleted": false
           }
+        },
+        {
+          "kind": "generate_tasks",
+          "result": {
+            "generation": null,
+            "is_complete": true,
+            "error": ""
+          }
+        },
+        {
+          "kind": "evaluation_task_template",
+          "result": {
+            "prepared_images": [],
+            "task_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
         }
-      ]
+      ],
+      "unevaluatedProperties": false
     },
     "ProgressMessage": {
-      "description": "Typed message fragment. Transport fields can be composed with this wrapper; the endpoint defines their allowed names. Queue-kind agreement and authorization are mandatory. EmptyMessage progress is a type declaration, not a requirement to append empty events.",
+      "description": "Typed message fragment containing only kind and its typed body. Transport fields belong outside this fragment. Queue-kind agreement and authorization are mandatory. EmptyMessage progress is a type declaration, not a requirement to append empty events.",
       "oneOf": [
         {
           "title": "serve",
@@ -4022,7 +4039,8 @@
           "kind": "scenario_delete",
           "progress": {}
         }
-      ]
+      ],
+      "unevaluatedProperties": false
     }
   },
   "oneOf": [

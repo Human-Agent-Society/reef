@@ -13,8 +13,9 @@ below; they do not change their business meaning.
 The `JSON Schema <messages.schema.json>`__ defines three reusable fragments:
 ``TaskMessage`` has ``kind`` and ``payload``; ``ResultMessage`` has ``kind`` and
 ``result``; ``ProgressMessage`` has ``kind`` and ``progress``. Each selects its
-body from the kind. The transport adds the task ID, queue, scope, lease and
-other operation fields. The server must check that the kind belongs to the
+body from the kind. Each wrapper permits only these two fields. The transport
+places it under ``message`` or ``result`` and keeps task IDs, queue, scope and
+lease fields outside it. The server must check that the kind belongs to the
 named queue and that the caller may perform that operation.
 
 These are canonical current ``Message.to_json()`` forms. Required nullable
@@ -401,7 +402,13 @@ only delivers outstanding results and has no source records. Generations of
 one trainer must retain serial execution. ``GeneratedTasks`` returns
 ``generation``, ``is_complete`` and ``error``. Published tasks remain in the task
 store. A complete result can still describe failed attempts or delivery errors.
-An incomplete result must contain an error.
+An incomplete result must contain an error. Before completing a task, Data
+Service must compare ``GeneratedTasks.generation`` with the stored
+``TaskWork.generation``. They must match exactly, including null: only a
+delivery-only task can complete with a null generation. A mismatch returns
+``422 generation_mismatch`` without changing the task state or storing the
+result. Standalone message validation cannot enforce this comparison with the
+stored task.
 
 Evaluation children and parent policy
 -------------------------------------
@@ -416,8 +423,10 @@ contains ``adapter``, ``api`` and ``files``, with ``env`` omitted when empty.
 ``log_probs``, nullable ``owner`` and ``requires_prepared_templates`` are explicit
 fields. Prepared templates are required only on ``e2b``. Optional ``task_digest``
 pins accepted task files by lowercase SHA-256. A template task uses repeat 0.
-The template result is ``{}`` if no images were produced. Otherwise it includes
-both ``prepared_images`` and nullable ``task_digest``. Every image contains
+The template result is ``{}`` only when the builder returns ``None``. An explicit
+empty image collection still returns ``prepared_images: []`` and the nullable
+``task_digest`` key. Every non-None collection preserves both keys, even when no
+image is needed for that task. Every image contains
 ``directory``, ``source_image``, ``image``, ``template_id``, ``start`` and ``ready``;
 its registry image is pinned by SHA-256. Directory/source-image pairs are unique.
 
@@ -536,17 +545,19 @@ Metadata keys and writers
 
 Metadata is not an unvalidated extension map. The following catalog preserves
 ``QueueContract.metadata``. A key applies only to the listed kind. The general
-metadata endpoint accepts these keys except ``agent_calls``, which uses its
-dedicated diagnostic operation. Other keys are rejected. Existing readers may
-use absent/null defaults; the table describes explicit writes.
+metadata endpoint accepts these keys except ``agent_calls`` and ``recovery``.
+``agent_calls`` uses its dedicated diagnostic operation; only
+``POST /serving/recover`` sets ``recovery``. Other keys are rejected. Existing
+readers may use absent/null defaults; the table describes explicit writes.
 
 Business metadata writes require that task's current claim. Producer observations
 require that producer's authority; Control decisions also require its current
 control lease. The diagnostic ``agent_calls`` count is the explicit exception
-below; it remains writable after its attempt loses the lease. A worker cannot use a metadata write to change a task's state or lease.
+below; it remains writable after its attempt loses the lease. A worker cannot
+use a metadata write to change a task's state or lease.
 ``reef_worker_run_scope`` is reserved and server-owned: the claim/recovery
-operation sets it, never the general metadata endpoint. Metadata changes still
-use task incarnation and revision checks.
+operation sets it, never the general metadata endpoint. General metadata writes
+still use task incarnation and revision checks.
 
 .. list-table:: Metadata allowlist
    :header-rows: 1
@@ -563,7 +574,8 @@ use task incarnation and revision checks.
    * - ``serving`` / ``serve``
      - ``recovery``
      - ``true`` on a recovery request.
-     - Current inference owner, through the recovery operation.
+     - ``POST /serving/recover`` only, authorized by the current inference owner.
+       The general metadata endpoint rejects this key.
    * - ``samples`` / ``record_selection``
      - ``trigger:<name>``
      - Finite epoch seconds; name is ``records``, ``data``, ``commit``,
@@ -657,6 +669,8 @@ cross-record invariants. JSON Schema alone cannot enforce these relationships:
 * Set IDs must be distinct, equal their last record ID, and retain input order
   in ``MadeSamples``. A next record must not be in that set.
 * Trainer keys equal the component or are empty. Sequence ranges are ordered.
+* A ``generate_tasks`` result's generation equals the stored task's generation,
+  including null for a delivery-only task. Reject mismatches before completion.
 * Checkpoint parts and harness paths are sorted. Beside selections match their
   map keys. Unchanged harness answers retain the parent artifact ID.
 * Prepared-image directory/source pairs are unique. Tree environment limits

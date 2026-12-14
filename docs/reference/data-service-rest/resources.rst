@@ -168,12 +168,40 @@ it with an empty result, preserves current routes, and schedules only unused
 endpoints for cleanup. A lost task or owner claim produces ``409`` without a
 mutation. A generic task completion followed by a route write is not equivalent.
 
+Claiming ``stop_serving`` checks the inference owner and installs a durable
+endpoint stop fence in the assignment transaction. Only an unreferenced endpoint
+is eligible. The fence covers the physical receiver, normalized URL and model
+name, across aliases and artifact IDs. The exact scheduled stop still includes
+its artifact and ``stop_after`` identity.
+
+Publishing or completing a candidate for that endpoint returns
+``409 endpoint_stopping`` while the fence exists. The inference worker also
+serializes actual startup and publication against unload. After the stop clears,
+it invalidates earlier startup caches and loads or verifies the endpoint again.
+Retrying publication with a route obtained before unloading is insufficient.
+This preserves the gate in the current serving worker across the REST boundary.
+
 ``POST /serving/stops/{task_id}/complete`` checks both claims and the exact
 scheduled stop identity, including ``stop_after``. An old cleanup cannot remove
 a later stop or replacement route. ``POST /serving/artifacts/{task_id}/complete``
 handles ``serve_artifact`` candidates with both claims. It completes the candidate
 task without changing scenario routes. Generic completion is forbidden for all
 serving kinds.
+
+Lease expiry, cancellation and attempt exhaustion do not clear an endpoint
+fence. The current inference owner can use ``/serving/recover`` with
+``completed_stops`` to reconcile the exact retained stop after its worker
+disappears. This needs no expired task token. Both normal completion and recovery
+carry a verified ``runtime_confirmation`` proving unload completed or was durably
+prevented, with no delayed unload left to affect a replacement. Unknown outcomes
+remain blocked. Reconciliation preserves any terminal task cancellation or
+failure and never republishes routes.
+
+Data retains the stop task, payload and incarnation until its fence clears,
+including failed or cancelled tasks. The current owner discovers them through
+queue reads and may inspect or retry that exact conditional unload under its
+runtime owner fence before reporting confirmation. This requires no new task
+claim or retry budget and authorizes no unrelated endpoint cleanup.
 
 ``POST /serving/recover`` lets a new inference owner retain verified existing
 routes and requeue the latest desired work. It cannot publish unverified routes.
@@ -193,6 +221,11 @@ sizes, checksums, and executable flags. Data issues short-lived grants for those
 files only. A grant can target object storage or a Data-hosted streaming URL.
 Finalization verifies every file and returns an immutable ``ResourceRef``.
 The request never carries a server-local directory or arbitrary download URL.
+
+``GET /resources/{resource_id}/manifest`` returns up to 1,000 files per page,
+including each path, byte size, digest and executable flag. Its cursor binds the
+immutable resource and manifest digest. Follow it until ``next_cursor`` is null;
+a 1,001-file upload remains fully readable in two or more pages.
 
 Control publishes finalized content through
 ``POST /scenarios/{scenario}/artifact-publications``. Each component names
@@ -224,7 +257,9 @@ Provider payloads, algorithm state, and plugin configuration remain JSON maps
 because their domains are extensible; storage rows do not become arbitrary JSON.
 
 ``POST /resources/{resource_id}/downloads`` issues bounded read grants after
-checking owner/scenario access. References and manifests travel in task payloads;
+checking owner/scenario access. Select 1 to 1,000 explicit paths from the manifest
+per request; an empty path list is invalid. Expired grants can be renewed without
+changing the manifest. References and manifests travel in task payloads;
 model weights, task directories, job data, and large evaluation outputs use the
 resource path in the target transport. Existing inline harness and
 ``MadeSamples`` message forms remain in the compatibility catalog. Preflight
@@ -249,6 +284,14 @@ identity under its task claim. The backend start uses that identity as its
 idempotency key. A timed-out start is inspected or retried using the same ID.
 The worker never allocates another execution because the reply was lost.
 
+A replacement first calls
+``POST /queues/jobs/tasks/{task_id}/executions/lookup`` with the exact task
+incarnation and its current task claim. Control can instead use its owner claim.
+The paged response supplies execution identities, revisions, states and retained
+outcomes, including runs created by the vanished worker. It discloses no stop
+token and grants no authority to cancel. Adoption still compares the execution
+revision; a stale lookup cannot bypass a newer owner or a stop reservation.
+
 Adoption and stop reservation compare the execution revision and exact task
 incarnation/attempt in the same SQL transaction. Stop reservation changes the
 execution to ``stopping`` and returns a stop token. Adoption and new starts for
@@ -256,22 +299,50 @@ that task incarnation are blocked while termination is unresolved. The
 reservation has no automatic timeout. An HTTP timeout, lost worker, or expired
 task lease cannot make an unknown backend outcome safe.
 
+If the reserving worker disappears, Control calls the same ``stop-requests``
+operation with its current owner claim and expected execution revision. For an
+already-stopping execution, Data rotates the acknowledgement token, binds it to
+Control's principal, and advances the revision. The immutable execution identity
+and ``stop_generation`` remain unchanged. The old token becomes invalid; no
+worker credential is inherited and no start or adoption is unblocked.
+
 The worker or reconciler acknowledges only definite termination of that exact
 execution. A naturally ended run instead uses
 ``POST /executions/{execution_id}/finished`` with its current task claim and
-backend completion receipt, before it completes its task. Both terminal paths
-prevent later adoption of the completed execution. A Control supervisor uses
-its own owner claim; it never needs another worker's secret task token.
+backend closure receipt. This one SQL transaction checks the execution revision,
+task revision and accepted progress count, stores the typed execution outcome,
+and applies it to the matching task. Success finishes the task; failure applies
+the existing retry budget and failed-metrics rules. Generic task completion is
+not a second step for an execution-bound job.
 
-If execution completion is durable but task completion is interrupted, the next
-worker reads that execution's outcome and checkpoints. It finishes the queue
-projection from those results instead of starting the completed work again.
+``ExecutionView.terminal`` exposes success/failure, the exact ``JobResult`` or
+structured error, job-wide metrics, and a retained checkpoint-progress prefix.
+Readers page that immutable prefix through the task API; they do not reconstruct
+job-wide metrics from checkpoints. Cleanup outcomes are distinguished as
+``terminated`` or ``never-started`` and carry no successful task result.
+
+A crash after the atomic finish leaves both projections committed, even with
+``max_attempts=1``. The caller replays its key or reads the task and execution;
+it needs no additional execution attempt. Cancellation, deadline, deletion or
+lease loss committed first prevents the finish transaction. Before an outcome
+is durably committed, normal lost-run reconciliation still applies; this design
+does not grant an expired worker permission to report a result.
 
 Delayed cancellation must target the immutable backend execution identity or an
 equivalent conditional generation. Backends exposing only a reusable
 ``cancel(job_id)`` need an adapter change before migration. The API cannot infer
 this safety from a task lease or a timeout. ``run_scope=None`` does not prove
 that two workers reach different runs.
+
+Both stopped and naturally completed outcomes require a backend-verified closure
+receipt for that exact identity. In particular, ``never-started`` means the
+backend durably refuses every later start, including a delayed first request.
+An inspection that finds no process is insufficient. Data rejecting a late
+``started`` acknowledgement does not stop the process. Retain the backend's
+closed-identity record while any old request can arrive; without a bounded
+arrival window, retain it permanently. Adapters without this property must be
+upgraded before cutover; the execution remains ``stopping`` until closure is
+proven.
 
 Existing data APIs remain the item and dataset contract
 ------------------------------------------------------
@@ -346,6 +417,14 @@ The stable ``evaluations-queue`` marker is not a worker lease. Evaluation worker
 claim rollout/template tasks and publish their task results; Control aggregates
 them into the typed parent evaluation. Admission/reopen and first-work intent
 commit together. The API adds no arbitrary ``PATCH state`` operation.
+
+Version 1 bounds evaluations to 1,000 resolved tasks and 1,000 rollouts per task,
+matching the pinned-digest and result arrays. Before any parent or child write,
+Control resolves an empty task list and collection membership, then Data checks
+the full pinned counts. An excessive resolved request returns
+``422 evaluation_limit_exceeded`` without partial admission. These are new wire
+limits; migration preflight must check existing evaluations and configured
+workloads rather than silently truncate them.
 
 Task logs remain in the companion task API. Appends validate attempt identity
 and offset. Its narrow final-flush allowance for an expired attempt permits

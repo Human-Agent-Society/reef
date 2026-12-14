@@ -57,6 +57,7 @@ The stable task ID prevents a repeated submission from creating another job.
 
    {
      "task": {
+       "submission_mode": "append",
        "queue": "jobs", "task_id": "job:demo:1", "incarnation": "00000000-0000-4000-8000-000000000002",
        "scenario": "demo",
        "message": {
@@ -106,6 +107,7 @@ this attempt's writes; ordinary task reads never expose it.
      "tasks": [
        {
          "task": {
+           "submission_mode": "append",
            "queue": "jobs", "task_id": "job:demo:1", "incarnation": "00000000-0000-4000-8000-000000000002",
            "scenario": "demo",
            "message": {
@@ -164,6 +166,7 @@ The task ID is percent-encoded in the path.
 
    {
      "task": {
+       "submission_mode": "append",
        "queue": "jobs", "task_id": "job:demo:1", "incarnation": "00000000-0000-4000-8000-000000000002",
        "scenario": "demo",
        "message": {
@@ -197,9 +200,9 @@ reference. ``path`` is local to the backend. ``entry_id`` identifies this write;
 
 Before launching the backend, Training uses the
 `execution resource <resources.rst#training-executions-cannot-use-a-read-then-cancel-sequence>`__
-to reserve and confirm its immutable execution identity. It marks that execution
-finished after observing backend completion. The task messages below describe
-checkpoint reporting and task completion; they do not replace execution ownership.
+to reserve and confirm its immutable execution identity. After observing backend
+completion, it uses the atomic finish operation below. That operation records
+the execution outcome and completes the task together.
 
 ``POST /internal/v1/queues/jobs/tasks/job%3Ademo%3A1/progress``
 
@@ -229,6 +232,7 @@ progress stream to commit it; task completion alone does not publish artifacts.
 
    {
      "task": {
+       "submission_mode": "append",
        "queue": "jobs", "task_id": "job:demo:1", "incarnation": "00000000-0000-4000-8000-000000000002",
        "scenario": "demo",
        "message": {
@@ -253,55 +257,153 @@ progress stream to commit it; task completion alone does not publish artifacts.
      }
    }
 
-Finish the job
---------------
+Finish the execution and task
+-----------------------------
 
-Training sends job-wide metrics under its live claim and latest revision.
+Training observes backend completion and obtains a durable closure receipt.
+It sends the exact execution identity, both revisions, accepted checkpoint count
+and job-wide result. Data Service commits the execution outcome and task result
+together. This does not charge another attempt, even at the failure-budget limit.
 
-``POST /internal/v1/queues/jobs/tasks/job%3Ademo%3A1/complete``
+``POST /internal/v1/executions/exampleexecution1/finished``
 
-``Idempotency-Key: training-example-complete-1``
+``Idempotency-Key: training-example-finished-1``
 
 .. code-block:: json
 
    {
-     "claim": {
-       "token": "example-training-opaque-lease-token", "incarnation": "00000000-0000-4000-8000-000000000002",
-       "attempt": 1, "worker_id": "training-worker-1"
+     "identity": {
+       "backend": "tinker",
+       "execution_id": "exampleexecution1",
+       "run_scope": "tinker:demo"
      },
-     "expected_revision": 4,
-     "message": {"kind": "training_job:tinker", "result": {"state": "finished", "metrics": {"loss": 0.25}}}
+     "expected_revision": 2,
+     "expected_task_revision": 4,
+     "expected_progress_count": 1,
+     "claim": {
+       "token": "example-training-opaque-lease-token",
+       "incarnation": "00000000-0000-4000-8000-000000000002",
+       "attempt": 1,
+       "worker_id": "training-worker-1"
+     },
+     "completion": {
+       "outcome": "succeeded",
+       "result": {
+         "state": "finished",
+         "metrics": {
+           "loss": 0.25
+         }
+       }
+     },
+     "closure": {
+       "receipt": "backend:exampleexecution1:closed:7",
+       "closed_to_starts": true
+     }
    }
 
-**200 OK**: the task is ``finished`` at revision 5 and its lease is released.
+**200 OK**: the execution is ``completed`` at revision 3 and the task is
+``finished`` at revision 5, in one transaction. Its task lease is released.
 Control still decides checkpoint commits, evaluation and activation.
 
 .. code-block:: json
 
    {
+     "execution": {
+       "identity": {
+         "backend": "tinker",
+         "execution_id": "exampleexecution1",
+         "run_scope": "tinker:demo"
+       },
+       "queue": "jobs",
+       "task_id": "job:demo:1",
+       "task_incarnation": "00000000-0000-4000-8000-000000000002",
+       "attempt": 1,
+       "worker_id": "training-worker-1",
+       "revision": 3,
+       "state": "completed",
+       "terminal": {
+         "outcome": "succeeded",
+         "result": {
+           "state": "finished",
+           "metrics": {
+             "loss": 0.25
+           }
+         },
+         "error": null,
+         "metrics": {
+           "loss": 0.25
+         },
+         "checkpoint_progress": {
+           "queue": "jobs",
+           "task_id": "job:demo:1",
+           "incarnation": "00000000-0000-4000-8000-000000000002",
+           "count": 1
+         },
+         "closure": {
+           "receipt": "backend:exampleexecution1:closed:7",
+           "closed_to_starts": true
+         },
+         "recorded_at": "2026-12-13T18:00:10Z"
+       },
+       "stop_generation": null
+     },
      "task": {
-       "queue": "jobs", "task_id": "job:demo:1", "incarnation": "00000000-0000-4000-8000-000000000002",
+       "queue": "jobs",
+       "task_id": "job:demo:1",
+       "incarnation": "00000000-0000-4000-8000-000000000002",
        "scenario": "demo",
        "message": {
          "kind": "training_job:tinker",
          "payload": {
-           "backend": "tinker", "start": "snapshot:{\"revision\":\"artifact-a1\",\"root\":null}",
+           "backend": "tinker",
+           "start": "snapshot:{\"revision\":\"artifact-a1\",\"root\":null}",
            "data": {
-             "data_id": "demo:data:1", "uri": "s3://reef-example/job-data", "key": "demo/data/1",
-             "sample_count": 1, "kind": "trajectory"
+             "data_id": "demo:data:1",
+             "uri": "s3://reef-example/job-data",
+             "key": "demo/data/1",
+             "sample_count": 1,
+             "kind": "trajectory"
            },
-           "parameters": {}, "request": null, "component": "weights", "previous_job_id": null,
-           "train_from_artifact_id": "artifact-a1", "model": null
+           "parameters": {},
+           "request": null,
+           "component": "weights",
+           "previous_job_id": null,
+           "train_from_artifact_id": "artifact-a1",
+           "model": null
          }
        },
-       "state": "finished", "revision": 5, "serial_key": "demo:weights",
-       "available_at": "2026-12-13T18:00:00Z", "deadline_at": null, "created_at": "2026-12-13T18:00:00Z",
-       "started_at": "2026-12-13T18:00:00Z", "ended_at": "2026-12-13T18:00:10Z", "attempt": 1,
-       "worker_id": null, "lease_expires_at": null, "run_scope": "tinker:demo",
-       "failure_budget": {"max_attempts": 3, "charged_attempts": 1}, "release_count": 0, "deferral_count": 0,
-       "terminal_reason": null, "error": null,
-       "result": {"kind": "training_job:tinker", "result": {"state": "finished", "metrics": {"loss": 0.25}}},
-       "metadata": {}, "progress_count": 1
+       "state": "finished",
+       "revision": 5,
+       "serial_key": "demo:weights",
+       "available_at": "2026-12-13T18:00:00Z",
+       "deadline_at": null,
+       "created_at": "2026-12-13T18:00:00Z",
+       "started_at": "2026-12-13T18:00:00Z",
+       "ended_at": "2026-12-13T18:00:10Z",
+       "attempt": 1,
+       "worker_id": null,
+       "lease_expires_at": null,
+       "run_scope": "tinker:demo",
+       "failure_budget": {
+         "max_attempts": 3,
+         "charged_attempts": 1
+       },
+       "release_count": 0,
+       "deferral_count": 0,
+       "terminal_reason": null,
+       "error": null,
+       "result": {
+         "kind": "training_job:tinker",
+         "result": {
+           "state": "finished",
+           "metrics": {
+             "loss": 0.25
+           }
+         }
+       },
+       "metadata": {},
+       "progress_count": 1,
+       "submission_mode": "append"
      }
    }
 
@@ -309,8 +411,9 @@ Observe completion and handle retries
 -------------------------------------
 
 Control reads the task or durable change feed; it does not call the Training
-worker directly. An ordinary task GET returns the completed record above unless
-an authorized later operation changes it.
+worker directly. An ordinary task GET returns the response's ``task`` member
+wrapped in ``{"task": ...}``; an execution read returns its ``execution`` member.
+An authorized later operation may change the current task record.
 
 If an HTTP response is lost, retry the same operation with the same body and
 idempotency key. A fresh claim poll or heartbeat gets a new key. Longer jobs

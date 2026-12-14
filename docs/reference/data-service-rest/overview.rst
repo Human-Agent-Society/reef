@@ -102,6 +102,7 @@ The normal asynchronous flow
      D->>D: Atomically assign eligible task and lease
      D-->>W: Typed payload, previous progress, lease
      W->>D: POST .../start with claim
+     W->>D: Lookup or reserve exact backend execution
      W->>D: Read inputs and restore checkpoints
      loop While executing
        W->>D: POST .../heartbeat
@@ -110,7 +111,8 @@ The normal asynchronous flow
        C->>D: GET /changes after saved cursor
        D-->>C: Committed checkpoint change
      end
-     W->>D: POST .../complete with claim and result
+     W->>D: POST /executions/{id}/finished with claim and result
+     D->>D: Commit execution outcome and task result together
      D-->>W: Finished task
      C->>D: GET /changes after saved cursor
      D-->>C: Finished task change
@@ -128,7 +130,9 @@ The normal asynchronous flow
 5. The worker publishes content before reporting a reference to it. Control
    may consume a checkpoint while the training task is still running.
 6. Completion validates the claim and result, clears the lease, and stores the
-   terminal state and change in one transaction.
+   terminal state and change in one transaction. Execution-bound training uses
+   ``/executions/{id}/finished`` to persist its backend outcome and task result
+   together. A lost response cannot require another execution attempt.
 7. Control consumes the change and performs its next business decision. It
    advances its durable cursor only after that decision is safe to replay.
 
@@ -173,7 +177,7 @@ Queue and task identity are scoped to the authenticated deployment.
      - Ordered progress without loading the complete task history
    * - ``POST T/complete``
      - Current claim, expected revision, typed result
-     - ``finished``; serving publication uses its domain endpoint instead
+     - ``finished``; serving and execution-bound training use their domain endpoints
    * - ``POST T/fail``
      - Current claim, expected revision, classified error
      - Retry with delay, or terminal failure
@@ -321,9 +325,11 @@ adopted or replacement training run.
 
 The execution resource serializes adoption with a durable stop reservation.
 While termination is unresolved, another attempt cannot adopt or replace that
-execution. There is no timeout that silently releases this reservation. A
-backend must support immutable execution identity or equivalent conditional
-stopping; see the `execution contract <resources.rst#training-executions-cannot-use-a-read-then-cancel-sequence>`__.
+execution. There is no timeout that silently releases this reservation. The
+active Control owner can take over the reservation with a new stop token. A
+backend must durably close that execution identity to future starts before
+confirming termination; observing no process is insufficient. See the
+`execution contract <resources.rst#training-executions-cannot-use-a-read-then-cancel-sequence>`__.
 
 Lease expiry uses Data Service's clock and is effective before a replacement
 worker claims the task. An expired worker cannot revive its claim by renewing
@@ -439,6 +445,8 @@ and the accepted compatibility window belong in the implementation PRs.
      - Required observation
    * - Lost submit, claim, progress and completion responses
      - Retry returns the accepted outcome without duplicate work or progress
+   * - Worker disappears after execution completion commits, before receiving its reply
+     - The durable execution outcome and task result agree without charging another attempt
    * - Lease expiry before reclaim; old worker after replacement
      - All new writes from the old claim are rejected
    * - Two workers claim the same serial key
