@@ -1690,6 +1690,25 @@ def test_a_base_root_reaches_the_component_as_the_base_models_files_or_as_no_loa
     adapters.shutdown()
 
 
+def test_a_runtime_gives_one_handler_for_a_group_url_and_drops_the_least_recently_used():
+    component_url = "https://component.example"
+    runtime = RuntimeRegistry().build(
+        serving_config(component_url, artifact_format=ArtifactFormat("full").to_dict()),
+        model_path="Qwen/Qwen3-8B",
+        environ=TOKENS,
+    )
+    # One group runs at once, so the runtime keeps the handlers of two group URLs.
+    assert isinstance(runtime, EngineGroupsRuntime) and runtime.served_artifact_capacity == 1
+    first_url, second_url, third_url = (engine_group_url(component_url, full(number)) for number in (1, 2, 3))
+    first = runtime.handler_for(first_url)
+    # An inference service asks for each request: the same handler answers, so its tokenizer loads once.
+    assert first is not None and runtime.handler_for(first_url) is first
+    assert runtime.handler_for(second_url) is not first
+    # A group name is not used again, so a third URL replaces the least recently used one.
+    assert runtime.handler_for(third_url) is not None
+    assert runtime.handler_for(first_url) is not first
+
+
 def test_engine_groups_serve_each_scenario_on_the_components_that_have_room(component, server, tmp_path, monkeypatch):
     monkeypatch.setattr(FakeEngines, "recover", lambda engines: 0)
     url, events, services = component[0], component[1], component[3]

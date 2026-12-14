@@ -11,6 +11,8 @@ that format; no training backend takes part.
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -270,7 +272,8 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
     the launcher builds at construction, so a handler that refuses its configuration fails before any engine starts.
     ``placements`` maps the name of each group that this launcher started and did not stop to the index of its
     component. ``owner_sequence`` is None before ``set_owner_sequence``, else the positive serving-owner sequence
-    that every control call carries.
+    that every control call carries. ``group_handlers`` maps a group's URL to the handler that ``handler_for`` built
+    for it, least recently used first, and holds at most twice ``capacity`` URLs; ``group_handlers_lock`` guards it.
 
     A group starts on the first component, in the order of ``remote``, that holds fewer of the launcher's groups
     than it has room for. Each group's engines keep each request on its weights (``request_pinning``).
@@ -315,6 +318,8 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         self.weights = weights
         self.placements: dict[str, int] = {}
         self.owner_sequence: int | None = None
+        self.group_handlers: OrderedDict[str, InferenceHandler] = OrderedDict()
+        self.group_handlers_lock = threading.Lock()
         self.default_handler = self.handler(engine_group_url(remote.url, DEFAULT_ENGINE_GROUP), model_path)
 
     @property
@@ -348,11 +353,27 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         )
 
     def handler_for(self, url: str) -> InferenceHandler | None:
+        """The handler of the group at ``url``, the same one for every call while ``group_handlers`` holds it.
+
+        An inference service asks for the handler of each request. A handler loads its tokenizer on first use, so a
+        new handler for each request would load the tokenizer again each time. A group's name is not used again
+        after the group stops, so the handlers of stopped groups leave ``group_handlers`` as newer URLs arrive.
+        """
         for component in self.remote.components:
             name = url.removeprefix(f"{component.url}{ENGINE_GROUPS_PATH}/")
             if name != url and ENGINE_GROUP_NAME.fullmatch(name):
-                model = engine_group_model(name)
-                return self.handler(url, self.model_path if model is None else model)
+                with self.group_handlers_lock:
+                    kept = self.group_handlers.get(url)
+                    if kept is None:
+                        model = engine_group_model(name)
+                        kept = self.handler(url, self.model_path if model is None else model)
+                        self.group_handlers[url] = kept
+                        # Twice the groups that run at once: the running groups and the ones that they replace.
+                        while len(self.group_handlers) > 2 * self.capacity:
+                            self.group_handlers.popitem(last=False)
+                    else:
+                        self.group_handlers.move_to_end(url)
+                    return kept
         return None
 
     def set_owner_sequence(self, sequence: int) -> None:
