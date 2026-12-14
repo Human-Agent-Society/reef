@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import time
 import urllib.request
 from dataclasses import replace
@@ -147,14 +146,14 @@ def test_a_task_job_fails_when_more_rollouts_fail_than_its_limit_allows(tmp_path
         return run_train_tasks(tasks, settings, chat, model=MODEL, work_dir=tmp_path / "work", start="s", lab=lab)
 
     if fails:
-        error = (
-            "too many rollouts failed: 2 of 6 (33%), over the limit of 25%; "
-            "the first error: the sandbox did not start"
-        )
-        with pytest.raises(TooManyRolloutsFailedError, match=re.escape(error)) as refused:
+        with pytest.raises(TooManyRolloutsFailedError) as refused:
             run()
-        # The job reports each task's rewards, so the tasks whose rollouts have a score keep them.
-        assert refused.value.metrics["rollout_rewards"] == {"add": [1.0, 1.0], "sort": [0.0, 0.0], "broken": []}
+        # The error names no rollout's error, which belongs to the task "broken" only.
+        assert str(refused.value) == "too many rollouts failed: 2 of 6 (33%), over the limit of 25%"
+        # The job reports each task's rewards, so the tasks whose rollouts have a score keep them; it trained nothing.
+        metrics = refused.value.metrics
+        assert metrics["rollout_rewards"] == {"add": [1.0, 1.0], "sort": [0.0, 0.0], "broken": []}
+        assert not metrics.keys() & {"rollout_samples", "rollout_tokens", "rollout_trained_tokens"}
     else:
         assert run().metrics()["failed_rollouts"] == 2
 

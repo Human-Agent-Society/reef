@@ -115,9 +115,11 @@ configuration. Both configurations use underscore keys.
 - Both backends exclude verifier timeouts by default. To score them, set the timeout reward to a number.
 - A rollout fails when it has no score, for example when its sandbox did not start or the provider refused a call.
   By default a job trains on the rollouts that have a score, however few. With ``max_failed_fraction``, a Tinker
-  job fails before it trains when a larger fraction of its rollouts failed. Such a job still reports the rewards of
-  its rollouts, so each of its tasks keeps the rewards that its rollouts earned. The job metrics ``failed_rollouts``
-  and ``scored_share`` report the counts on both backends.
+  job fails before it trains when a larger fraction of its rollouts failed. Its error gives the count of failed
+  rollouts and the limit; each rollout's own error stays in its trial. Such a job still reports the rewards of its
+  rollouts, so each of its tasks keeps the rewards that its rollouts earned. It reports no ``rollout_samples`` or
+  ``rollout_trained_tokens``, because it trains nothing. The job metrics ``failed_rollouts`` and ``scored_share``
+  report the counts on both backends.
 - The default agent is Terminus 2. Its model calls must use text chat without tools.
 - Set ``sandbox`` to the sandbox provider. Set ``agent_host`` when a sandboxed agent must reach the rollout host.
 

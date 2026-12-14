@@ -158,10 +158,17 @@ class RolloutSettings(HarborSettings):
 class TooManyRolloutsFailedError(JobFailedWithMetricsError):
     """More of a task job's rollouts failed than its ``max_failed_fraction`` allows: the job trains nothing.
 
-    Values: ``metrics`` is ``TaskJobRollouts.metrics`` of the job's rollouts, so ``rollout_rewards`` names each task
-    of the job with the rewards that its rollouts earned.
+    Values: the message gives the failed and total rollouts and the limit. It holds no rollout's error, because the
+    job's error becomes the result of each task of the job. ``metrics`` is ``TaskJobRollouts.metrics`` of the job's rollouts without
+    the keys that count trained samples and tokens (``TRAINING_METRICS``), since the job trains nothing. So
+    ``rollout_rewards`` names each task of the job with the rewards that its rollouts earned.
     Purpose: ``run_train_tasks`` raises it, and the job fails with its message and these metrics.
     """
+
+    #: The keys of ``TaskJobRollouts.metrics`` that count what a job trains; a refused job reports none of them.
+    TRAINING_METRICS = frozenset(
+        {"rollout_samples", "rollout_tokens", "rollout_trained_tokens", "unrenderable_samples"}
+    )
 
 
 @dataclass(frozen=True)
@@ -413,7 +420,7 @@ def run_train_tasks(
     sample's targets, every token but the first, may have, or None for no bound: a longer sample is left out before
     its task's group forms. The result counts the tokens of each rollout that ran (``RolloutTokens``). When more than
     ``settings.max_failed_fraction`` of the rollouts have no score, raise ``TooManyRolloutsFailedError`` with the
-    result's metrics. The rollouts start the prepared images that the deployment names for the tasks, when it names
+    rollout metrics of a job that trains nothing. The rollouts start the prepared images that the deployment names for the tasks, when it names
     them (``task_images_from_environ``).
     """
     assembly = rollout_assembly(settings)
@@ -483,10 +490,14 @@ def run_train_tasks(
     limit = settings.max_failed_fraction
     failed = scores.failed_count()
     if limit is not None and failed / len(rollouts) > limit:
-        first = next((rollout.error for rollout in rollouts if rollout.error), "no rollout gave an error")
+        # Each rollout's error stays in its trial: the job's error is the reason of every task of the job.
         raise TooManyRolloutsFailedError(
             f"too many rollouts failed: {failed} of {len(rollouts)} ({failed / len(rollouts):.0%}), "
-            f"over the limit of {limit:.0%}; the first error: {first}",
-            result.metrics(),
+            f"over the limit of {limit:.0%}",
+            {
+                key: value
+                for key, value in result.metrics().items()
+                if key not in TooManyRolloutsFailedError.TRAINING_METRICS
+            },
         )
     return result
