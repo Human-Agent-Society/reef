@@ -289,8 +289,9 @@ class JobStatus:
 class JobFailedWithMetricsError(InternalError):
     """A job fails, and reports metrics with its error.
 
-    Values: the message is the reason the job fails; ``metrics`` is a mapping that encodes as JSON, the job's
-    metrics (``JobStatus.metrics``). The constructor refuses other metrics.
+    Values: the message is the reason the job fails; ``metrics`` is the job's metrics (``JobStatus.metrics``), a
+    mapping that encodes as JSON with sorted keys and no NaN or infinity, as ``LocalJobComponent`` writes the job's
+    result. The constructor refuses other metrics, such as a mapping whose keys mix integers and strings.
     Purpose: a component's job raises it when the job ran far enough to measure something, such as the rewards of
     its rollouts; ``LocalJobComponent`` reports the metrics in the failed job's status.
     """
@@ -298,7 +299,7 @@ class JobFailedWithMetricsError(InternalError):
     def __init__(self, message: str, metrics: Mapping[str, Any]) -> None:
         if not isinstance(metrics, Mapping):
             raise TypeError("JobFailedWithMetricsError.metrics must be a mapping")
-        json.dumps(dict(metrics), allow_nan=False)
+        json.dumps(dict(metrics), allow_nan=False, sort_keys=True)
         super().__init__(message)
         self.metrics = dict(metrics)
 

@@ -13,6 +13,7 @@ from reef.artifact.files import DirectoryFiles
 from reef.core.errors import InternalError, RuntimeConfigError
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
 from reef.train.component import (
+    JobFailedWithMetricsError,
     JobStatus,
     SavedCheckpoint,
     TrainingArtifactLayout,
@@ -273,3 +274,13 @@ def test_every_factory_states_its_facts_and_stating_them_builds_no_component(tmp
     monkeypatch.setattr(type(component_factory), "facts", lambda *args: {"name": "local"})
     with pytest.raises(TypeError, match="must state TrainingBackendFacts"):
         training_backend_facts({"type": LOCAL_FACTORY}, model_path="m", environ={})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "metrics",
+    [{1: 0.5, "loss": 0.5}, {"rollout_rewards": {1: [1.0], "add": [0.0]}}, {"loss": float("nan")}],
+)
+def test_a_failed_job_refuses_metrics_that_its_result_file_cannot_hold(metrics):
+    with pytest.raises((TypeError, ValueError)):
+        JobFailedWithMetricsError("refused", metrics)
