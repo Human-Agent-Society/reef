@@ -72,6 +72,19 @@ def test_pool_reuses_workers_preserves_order_and_drains_business_failures(backen
     assert not {row[0] for row in first} & {child.pid for child in multiprocessing.active_children()}
 
 
+def test_a_batch_gives_the_runs_that_finished_beside_the_first_error():
+    pool = make_pool("mp")
+    try:
+        batch = pool.run_batch([("first", 0), ("bad", 0), ("third", 0)], None)
+        assert [(position, row[2]) for position, row in sorted(batch.finished.items())] == [(0, "first"), (2, "third")]
+        assert isinstance(batch.error, ValueError)
+        with pytest.raises(ValueError, match="scorer rejected"):
+            batch.scored()
+        assert pool.run_batch([], None).scored() == []
+    finally:
+        pool.close()
+
+
 def test_pool_failure_is_not_restarted_or_replayed():
     pool = make_pool("mp")
     try:

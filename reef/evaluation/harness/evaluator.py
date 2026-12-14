@@ -40,7 +40,7 @@ from reef.core.evaluation import (
     UpdateCandidate,
 )
 from reef.evaluation.harness.history import History, RunRecord
-from reef.evaluation.harness.runner import EvaluationWorkerPool, TaskEvaluationWorker, TaskRun
+from reef.evaluation.harness.runner import BatchRuns, EvaluationWorkerPool, TaskEvaluationWorker, TaskRun
 from reef.evaluation.harness.scoring import ScoredRun, TaskScorer
 from reef.execution.executor import WorkerSpec
 from reef.execution.executor.config import ExecutorSelection
@@ -280,6 +280,16 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         """Run and score one run of each request in the worker pool, in request order, without the cache.
 
         Raise ``ValueError`` before any task runs when a request names
+        another adapter than this one, or another model than the served one.
+        Raise the first error of a run that raised, after every run has finished.
+        """
+        return self.run_batch(requests).scored()
+
+    def run_batch(self, requests: Sequence[RolloutRequest]) -> BatchRuns:
+        """Run and score one run of each request in the worker pool, without the cache, and return the batch: the
+        runs that finished, by the position of their request, and the first error of a run that raised.
+
+        Raise ``ValueError`` before any task runs when a request names
         another adapter than this one, or another model than the served one. A
         remote worker returns the kept record as an archive; it is extracted
         here into the request's ``record_dir``.
@@ -293,12 +303,13 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
             if request.model != served:
                 raise ValueError(f"this runner serves {served}, not {request.model}")
         runs = [TaskRun(dict(request.harness.plugin), request.task, request.record_dir) for request in requests]
-        scored = self.worker_pool.run(runs, self.models)
-        for run, result in zip(runs, scored, strict=True):
+        batch = self.worker_pool.run_batch(runs, self.models)
+        for position, result in batch.finished.items():
             # A worker returns an archive only for a run that keeps its record.
-            if result.record_archive is not None and run.record_dir is not None:
-                keep_remote_record(result.record_archive, run.record_dir)
-        return scored
+            record_dir = runs[position].record_dir
+            if result.record_archive is not None and record_dir is not None:
+                keep_remote_record(result.record_archive, record_dir)
+        return batch
 
     def rollout_score(self, task_run: ScoredRun) -> RolloutScore:
         return task_run.score
@@ -319,8 +330,10 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
 
         Every tree must be a candidate of the history. A request that the
         cache holds takes the cached record. The other requests run as one
-        wave of ``run_rollouts``, in request order, and their records join the
-        history.
+        wave of ``run_batch``, in request order, and their records join the
+        history. When a run of the wave raises, the records of the runs that
+        finished join the history first, and then the first error is raised:
+        a later call takes those records from the cache.
         """
         context = self.context().key()
         checksums = [tree.checksum() for tree, _, _ in requests]
@@ -343,13 +356,14 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
             task_run, record_dir = self.history.new_run()
             task_runs.append(task_run)
             to_run.append(RolloutRequest(harnesses[checksums[index]], self.policy_model, task, record_dir))
-        scored = self.run_rollouts(to_run)
-        for index, task_run, request, result in zip(missing, task_runs, to_run, scored, strict=True):
+        batch = self.run_batch(to_run)
+        for position, result in sorted(batch.finished.items()):
+            index = missing[position]
             record = RunRecord.from_scored(
                 result,
-                run_id=task_run,
+                run_id=task_runs[position],
                 tree=checksums[index],
-                task=request.task,
+                task=to_run[position].task,
                 task_key=keys[index],
                 repeat=requests[index][2],
                 context=context,
@@ -357,6 +371,8 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
             )
             self.history.add_run(record)
             records[index] = record
+        if batch.error is not None:
+            raise batch.error
         return [records[index] for index in range(len(requests))]
 
     def runs(self, tree: HarnessTree, tasks: Sequence[str], *, repeats: int, step: int) -> tuple[RunRecord, ...]:

@@ -1010,6 +1010,27 @@ def test_a_scorer_that_fails_or_returns_no_number_aborts_the_step_and_the_next_o
         step(backend)
 
 
+def test_a_wave_keeps_its_finished_runs_when_another_run_raises(tmp_path: Path) -> None:
+    """A run that finished joins the history also when another run of its wave raised, so a later call does not
+    run it again."""
+
+    def score(task, result):
+        if task == "bad":
+            raise RuntimeError("run scorer bug")
+        return 1.0
+
+    backend, _ = harness_backend(tmp_path, lambda workspace, services: MARKER, score=score)
+    try:
+        backend.history.add_candidate(PI_SEED, step=1, origin="seed")
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="run scorer bug"):
+                backend.evaluator.runs(PI_SEED, ["good", "bad"], repeats=1, step=1)
+            assert [record.task for record in backend.history.runs] == ["good"]
+        assert backend.evaluator.runs_to_run(PI_SEED, ["good", "bad"], repeats=1) == 1
+    finally:
+        backend.close()
+
+
 def task_order_score(task, result):
     """Module level, so a process worker can import it."""
     assert result.exit_code == 0, result.stderr
