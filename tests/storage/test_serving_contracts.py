@@ -93,6 +93,10 @@ def test_a_stop_and_a_candidate_keep_their_json() -> None:
     candidate = ServeArtifactRequest(SELECTION, "weights")
     old_candidate = {"selection": {"weights": "artifact-1", "records": "records-1"}, "component": "weights"}
     assert candidate.to_json() == old_candidate
+    for fields in [{}, {"replicas": 2}]:
+        pinned = ServeArtifactRequest(SELECTION, "weights", fields, "eval-1")
+        assert ServeArtifactRequest.from_json(pinned.to_json()) == pinned
+        assert pinned.to_json()["serving_config"] == fields
     finished = item(SERVE_ARTIFACT_KIND, old_candidate, result={"served": SERVED.to_json()})
     assert SERVE_ARTIFACT_KIND_CONTRACT.payload_of(finished) == candidate
     assert SERVE_ARTIFACT_KIND_CONTRACT.result_of(finished) == ServeArtifactResult(SERVED)
