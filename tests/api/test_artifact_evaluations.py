@@ -95,6 +95,7 @@ from reef.harness.harbor.agent import TreeAgent
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.tree import HarnessTree
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
+from reef.inference.startup import serving_evaluation
 from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkQueue
 from reef.storage.data.store import NewItem
 from reef.storage.data.tasks import files_digest
@@ -136,6 +137,7 @@ class ArtifactRuntime(InferenceRuntime):
         self.serve_scenarios: list[str] = []
         self.applied: list[str] = []
         self.serve_configs: list[dict] = []
+        self.evaluations: list[tuple[str, str] | None] = []
         self.serve_error: str | None = None
         self.any_artifact = any_artifact
 
@@ -163,6 +165,7 @@ class ArtifactRuntime(InferenceRuntime):
     def serve_artifact(self, artifact: Artifact, *, scenario: str, serving_config) -> ServedArtifact:
         self.served.append(artifact.artifact_id)
         self.serve_configs.append(dict(serving_config))
+        self.evaluations.append(serving_evaluation())
         self.serve_scenarios.append(scenario)
         if self.serve_error is not None:
             raise ValueError(self.serve_error)
@@ -4309,3 +4312,57 @@ def test_the_stored_reason_says_why_an_evaluation_stopped_and_an_older_one_reads
     assert evaluation_stop_reason(replace(older, error="a new wording")) is None
     # An evaluation that has not failed has no reason.
     assert evaluation_stop_reason(StoredEvaluation("e1", "service-a", request, "running", 10.0)) is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("override", [None, {"replicas": 4}])
+def test_evaluation_candidate_config_survives_withdrawal_without_changing_live_settings(
+    tmp_path, monkeypatch, override
+):
+    runtime = ArtifactRuntime()
+
+    def check(fields):
+        if set(fields) - {"replicas"}:
+            raise ValueError("unknown engine field")
+        return dict(fields)
+
+    monkeypatch.setattr(runtime, "serving_config", check)
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime))
+
+    async def run() -> None:
+        server, _ = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0}))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add")
+            dispatcher.set_serving_config("s", {"weights": {"replicas": 2}})
+            dispatcher.serving.set_served("s", {})
+            routes = dispatcher.coordination.served_models
+            assert routes.read_serving_config("s") == {}
+            body = {
+                "artifact_id": artifact_id,
+                "harness": {"name": "terminus-2"},
+                "rollouts_per_task": 2,
+                "max_concurrent_rollouts": 1,
+                "start_id": "snapshot",
+            }
+            if override is not None:
+                body["serving_config"] = override
+            path = "/reef/scenarios/s/evaluations"
+            response = await client.post(path, headers=AUTH, json=body)
+            assert response.status == 202, await response.text()
+            accepted = await response.json()
+            dispatcher.set_serving_config("s", {"weights": {"replicas": 3}})
+            answer = await finished(client, accepted["evaluation_id"])
+            assert answer["state"] == "finished", answer
+            assert runtime.serve_configs == [override or {"replicas": 2}] * 2
+            assert runtime.evaluations == [("s", accepted["evaluation_id"])] * 2
+            assert routes.read_scenario("s") == {}
+            assert routes.read_serving_config("s") == {}
+            with dispatcher.locked_scenario("s") as current:
+                assert current.served_serving_config() == {"replicas": 3}
+            changed = {**body, "serving_config": {"replicas": 5}}
+            assert (await client.post(path, headers=AUTH, json=changed)).status == 409
+            for invalid in [None, [], {"unknown": 3}]:
+                bad = {**body, "start_id": "refused", "serving_config": invalid}
+                assert (await client.post(path, headers=AUTH, json=bad)).status == 400
+
+    asyncio.run(run())

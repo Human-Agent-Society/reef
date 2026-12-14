@@ -27,6 +27,12 @@ Starts an evaluation.
    ``component`` : string
        Its component, when more than one component has an artifact kind.
 
+   ``serving_config`` : object
+       Optional serving fields of the loaded component for this evaluation. A field replaces the saved field
+       of the same name. The runtime checks the values before control queues work. Each rollout and retry uses
+       the settings that control accepted, even if the scenario serves no traffic or its settings change later.
+       The evaluation does not change the saved settings or the live routes.
+
    ``harness`` : object : required
        The agent: ``{"name": "terminus-2"}``; a Harbor agent configuration with ``{model}``, ``{base_url}`` and
        ``{api_key}`` placeholders and its variables in ``env``; or ``{"item": "<id>", "env", "config"}``, a

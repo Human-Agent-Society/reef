@@ -254,6 +254,10 @@ Serve one artifact with no route, such as an evaluation candidate, and give the 
        the artifact selection that loads the artifact: each component name mapped to an artifact ID (a string).
    ``component`` : string
        the non-empty name of the component of the selection to serve.
+   ``serving_config`` : object
+       the serving fields at admission. An empty object selects deployment defaults. Older items omit it and use the current serving request.
+   ``evaluation_id`` : string
+       the non-empty ID of the evaluation. Older items omit it.
 
 **Result**
 
@@ -596,6 +600,8 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
        on ``e2b``, the non-empty owner that the scenario's record stored when control accepted the evaluation; null when the record stored none, and on every other sandbox. Missing reads as null.
    ``requires_prepared_templates`` : boolean
        whether the rollout runs a trial only from its task's prepared templates; true only on ``e2b``. Missing reads as false.
+   ``serving_config`` : object
+       the serving fields at admission. An empty object selects deployment defaults. Older items omit it and use the current serving request.
    ``task_digest`` : string
        the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work that pins no task files.
 
@@ -653,6 +659,8 @@ Build the e2b sandbox templates of one task of an evaluation before its rollouts
        on ``e2b``, the non-empty owner that the scenario's record stored when control accepted the evaluation; null when the record stored none, and on every other sandbox. Missing reads as null.
    ``requires_prepared_templates`` : boolean
        whether the rollout runs a trial only from its task's prepared templates; true only on ``e2b``. Missing reads as false.
+   ``serving_config`` : object
+       the serving fields at admission. An empty object selects deployment defaults. Older items omit it and use the current serving request.
    ``task_digest`` : string
        the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work that pins no task files.
 

@@ -393,12 +393,20 @@ class ServingWorker(QueueWorker):
             began = time.time()
             # Both leases belong to this start. The runtime polls them before each expensive startup step.
             try:
-                with serving_work(lease_lost, owner.lease_lost, redeploy=False):
+                with serving_work(
+                    lease_lost,
+                    owner.lease_lost,
+                    redeploy=False,
+                    evaluation=(item.scenario, candidate.evaluation_id) if candidate.evaluation_id else None,
+                ):
                     result = self.serve_artifact(item.scenario, candidate, runtime)
             except StartupStoppedError as error:
                 raise WorkLeaseLostError("the serve item ended while inference started its artifact") from error
             if lease_lost.is_set() or owner.lease_lost.is_set():
                 raise WorkLeaseLostError("the serving worker lost its lease")
+            # Distinct evaluation IDs cannot share a start report. Limit how many past starts this worker keeps.
+            if len(self.candidate_starts) >= 256:
+                self.candidate_starts.pop(next(iter(self.candidate_starts), key), None)
             self.candidate_starts[key] = (began, result)
             return result.to_json()
         selected = self.routes.current_request(item.scenario)
@@ -569,7 +577,11 @@ class ServingWorker(QueueWorker):
         artifact = components.component_artifact(
             self.repository(scenario).select(candidate.selection), candidate.component
         )
-        # The newest request of the scenario carries the config that a person set last. The published config is
+        if candidate.serving_config is not None:
+            return ServeArtifactResult(
+                runtime.serve_artifact(artifact, scenario=scenario, serving_config=candidate.serving_config)
+            )
+        # Older work has no snapshot. The published config is
         # older until that request publishes its routes, and an artifact's engine must not start with it. The config
         # goes to this call only: an evaluation does not change what serves the scenario.
         current = self.routes.current_request(scenario)
