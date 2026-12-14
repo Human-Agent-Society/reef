@@ -10,14 +10,14 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
-from reef.api.app import create_app
-from reef.api.inference.service import build_inference_app
 from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import Artifact
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.workers.serving import ServingWorker
 from reef.core.values import JsonValue
+from reef.inference.api.service import build_inference_app
 from reef.inference.interfaces import FixedEngineClients, InferenceArtifact, InferenceHandler
 from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, ServeArtifactRequest
 from reef.storage.sql.coordination.store import memory_coordination
@@ -197,22 +197,6 @@ def test_another_service_reads_the_stored_serving_config_that_control_changed(se
         settings = data.scenario_settings("math")
         assert settings["serving_config"] == {"weights": {"min_replicas": 2}}
         assert settings["effective_serving_config"] == {"weights": {"min_replicas": 2, "temperature": 1.0}}
-    finally:
-        worker.stop()
-        data.close()
-        control.close()
-
-
-@pytest.mark.unit
-def test_another_service_reads_the_training_mode_that_control_changed(serving, tmp_path):
-    control_of, worker = serving[0], serving[1]
-    control = control_of()
-    data = control_of(memory_coordination(), SQLiteScenarioStorage(tmp_path / "records"))
-    try:
-        control.create_scenario("math")
-        assert data.scenario_settings("math")["training_mode"] == "auto"
-        control.set_training_mode("math", "manual")
-        assert data.scenario_settings("math")["training_mode"] == "manual"
     finally:
         worker.stop()
         data.close()

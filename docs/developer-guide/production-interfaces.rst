@@ -1283,6 +1283,11 @@ The segment store is the smallest of the five contracts. Its abstract methods, a
    @abstractmethod
    def delete_directory(self, key: str) -> None: ...
 
+The base class also has ``check_readable(partition, segment_ids)``, which is not abstract. The data store calls it
+before it publishes a reference to a segment. The default reads the first byte of each segment with ``read``. If
+your ``read`` can answer from a cache, override ``check_readable`` to read the place that keeps the segments, and
+raise ``SegmentNotFoundError`` for a segment that is not there.
+
 **Setting.** Each store has one key of the ``storage`` section of the deployment file, ``serve.yaml``. A class of your
 own takes the mapping form, with ``module`` and ``config``.
 

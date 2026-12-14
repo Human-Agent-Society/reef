@@ -144,6 +144,24 @@ def test_the_rounds_end_early_without_improvement_or_with_too_few_trajectories()
 
 
 @pytest.mark.unit
+def test_min_samples_counts_the_trajectories_of_a_kept_rollout() -> None:
+    run = Run(min_samples=2)
+    run.end(evaluated("score-0", 0.5))
+    run.end(evaluated("rollout-1", 1.0))
+    training = run.end({"set": "set-1", "kept": 1, "trajectory_count": 2})
+    assert isinstance(training, Step) and training.kind == "train"
+    assert run.state["rounds"][1]["kept"] == 1
+    assert run.state["rounds"][1]["trajectory_count"] == 2
+
+    empty = Run()
+    empty.end(evaluated("score-0", 0.5))
+    empty.end(evaluated("rollout-1", 1.0))
+    assert empty.end({"set": "set-1", "kept": 1, "trajectory_count": 0}) == Finish(
+        "round 1 kept 0 trajectories, fewer than 1"
+    )
+
+
+@pytest.mark.unit
 def test_a_result_that_a_round_cannot_use_is_rejected_and_changes_no_state() -> None:
     run = Run()
     with pytest.raises(StepRejectedError, match="only 0 of 1 scheduled rollouts have scores"):
@@ -158,6 +176,9 @@ def test_a_result_that_a_round_cannot_use_is_rejected_and_changes_no_state() -> 
     for unusable in ({"kept": 4}, {"set": "", "kept": 4}, {"set": "set-1"}, {"set": "set-1", "kept": True}):
         with pytest.raises(StepRejectedError, match="names no set and no kept count"):
             run.end(unusable)
+    for count in (True, -1, None):
+        with pytest.raises(StepRejectedError, match="trajectory_count"):
+            run.end({"set": "set-1", "kept": 1, "trajectory_count": count})
     assert before["rounds"][-1] == {"number": 1, "artifact_id": "a0"}, "a rejected result changes no earlier state"
 
 

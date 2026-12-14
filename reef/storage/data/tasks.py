@@ -52,7 +52,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self
 
-from reef.core.errors import ReefError
+from reef.core.errors import MissingResourceError, ReefError
 from reef.core.job_data import FILES_DIGEST_PATTERN, TaskFiles
 from reef.core.plugins import NoSettings, Plugin
 
@@ -80,7 +80,7 @@ class TaskConflictError(TaskStoreError):
     """A task name is already published with different files or in the other split."""
 
 
-class TaskFilesNotFoundError(TaskStoreError):
+class TaskFilesNotFoundError(TaskStoreError, MissingResourceError):
     """A partition of the task file store holds no complete task directory of a digest and a name."""
 
 

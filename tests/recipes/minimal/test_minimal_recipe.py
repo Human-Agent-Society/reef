@@ -24,6 +24,7 @@ from reef.train.jobs import DistillJobData
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLES = REPO_ROOT / "recipes" / "minimal" / "examples"
 EXAMPLE = EXAMPLES / "tinker" / "serve.yaml"
+MANUAL_RECIPE = EXAMPLES / "tinker" / "recipe-manual.yaml"
 SLIME_EXAMPLE = EXAMPLES / "slime" / "serve.yaml"
 CLIENT = EXAMPLES / "client.py"
 GUIDES = (
@@ -37,6 +38,7 @@ GUIDES = (
 DEPLOYMENT_FILES = (
     EXAMPLE,
     EXAMPLES / "tinker" / "recipe.yaml",
+    MANUAL_RECIPE,
     SLIME_EXAMPLE,
     EXAMPLES / "slime" / "recipe.yaml",
     REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart" / "serve.yaml",
@@ -114,6 +116,19 @@ def test_the_example_loads_the_recipe_s_stages_and_the_sft_objective(environment
     assert pipeline.pipeline.samples.settings.min_score == 1.0
     assert isinstance(pipeline.pipeline.jobs, DistillJobData)
     assert pipeline.pipeline.jobs.job_samples == 4
+
+
+@pytest.mark.unit
+def test_the_manual_example_mounts_fit_for_isolated_training(environment) -> None:
+    pipeline = offline_pipeline(EXAMPLE, MANUAL_RECIPE)
+    assert isinstance(pipeline.recipe, MinimalRecipe)
+    assert pipeline.recipe.training_mode == "manual"
+    assert pipeline.recipe.stages().runs == {
+        "recipes": {"fit": {"implementation": "recipes.minimal.recipe:MinimalRecipe"}},
+        "entrypoints": ["fit"],
+        "kinds": ["train"],
+        "isolated_training": True,
+    }
 
 
 @pytest.mark.unit

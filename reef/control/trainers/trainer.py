@@ -19,6 +19,8 @@ from threading import Lock
 from typing import Any
 
 from reef.artifact.artifact import Artifact
+from reef.control.recipe.interface import CallFinished
+from reef.control.recipe.runs import RunState, call_id_for, read_run_summary, training_end
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
@@ -408,6 +410,13 @@ class Trainer:
             self._pipeline.give_command(command, arguments)
             return self._pipeline.recipe.status()
 
+    def read_recipe_run(
+        self, run_id: str | None = None, *, request_id: str | None = None
+    ) -> dict[str, JsonValue] | None:
+        """Return the public tree matching the invocation ID or manual request ID on this trainer."""
+        with self._lock:
+            return read_run_summary(self._pipeline.queries, run_id, request_id=request_id)
+
     def consumed_among(self, ids: Iterable[str]) -> frozenset[str]:
         """The IDs among ``ids`` that a commit of this trainer consumed, or that its recovery read as consumed."""
         with self._lock:
@@ -616,7 +625,11 @@ class Trainer:
                 self._pipeline.push(item, link)
 
     def produce_samples(
-        self, selection: Selection | None = None, served: ServedArtifacts | None = None
+        self,
+        selection: Selection | None = None,
+        served: ServedArtifacts | None = None,
+        *,
+        history: Sequence[CommitRecord] = (),
     ) -> ProducedSamples:
         """Read the job ends of this trainer's state, judge the stored samples against ``served``
         (``TrainingPipeline.mark_stale``; nothing is stale without it), then push every record that arrived since the last
@@ -624,7 +637,8 @@ class Trainer:
         Return whether the trainer received new input (samples, requests, or a new judgment), whether background
         work of the pipeline still runs, and when a set that waits for time alone is due, so the record selection comes
         back. ``selection`` gets the counts so far after each page of records and after the stage runs, and names the
-        task in the samples that the step stores."""
+        task in the samples that the step stores. For a procedure, ``history`` supplies the trainer's commits in
+        order, so a late acknowledgement can still find the end of its request."""
         with self._lock:
             if not self.trains:
                 return ProducedSamples(changed=False, background=False)
@@ -652,6 +666,8 @@ class Trainer:
                 try:
                     first_sequence = self.read_records(report)
                     stored = self._pipeline.produce()
+                    if history and self._pipeline.has_procedure:
+                        self.reconcile_training(history)
                 finally:
                     self._pipeline.selection_task = None
                 report()
@@ -671,6 +687,48 @@ class Trainer:
                 due_in_seconds=None if due is None else max(0.0, due - time.monotonic()),
                 record_sequences=None if first_sequence is None else (first_sequence, self._data_sequence),
             )
+
+    def reconcile_training(self, history: Sequence[CommitRecord]) -> None:
+        """Finish an acknowledged training step whose terminal commit the runner missed.
+
+        A job can end before the pipeline reads its request ID, including on recovery. A cancelled request can
+        commit without a job. Answer only the outstanding call, so the samples stage sees each job end once.
+        The caller holds the trainer lock and has read the job IDs and artifacts of this history.
+        """
+        stored = self._pipeline.read_state(self._pipeline.run_key)
+        if not isinstance(stored, Mapping):
+            return
+        run = RunState.from_json(stored)
+        request_id = run.request_id
+        if run.status != "running" or request_id is None:
+            return
+        for record in reversed(history):
+            metrics = record.metrics or {}
+            if record.training_job_id is None:
+                request = metrics.get("training_request")
+                if (
+                    isinstance(request, Mapping)
+                    and request.get("id") == request_id
+                    and metrics.get("skipped") == "request failed"
+                ):
+                    self._pipeline.give(
+                        CallFinished(
+                            call_id_for(self._pipeline.run_key, run),
+                            error=str(metrics["error"]),
+                            request_id=request_id,
+                        )
+                    )
+                    return
+                continue
+            job = self.committed_jobs.get(record.training_job_id)
+            if job is None or job.request_id != request_id:
+                continue
+            state = JobLoopState.from_dict(record.algorithm_state or {})
+            if state.last_job is not None and state.last_job.job_id == record.training_job_id:
+                self._pipeline.give(
+                    training_end(call_id_for(self._pipeline.run_key, run), request_id, state.last_job, job.artifact_id)
+                )
+            return
 
     def read_commits(self, records: Iterable[CommitRecord], jobs: Mapping[str, CommittedJob] | None = None) -> None:
         """Read ``records``, this trainer's newer training commits in commit number order: give the pipeline each job end that
@@ -944,6 +1002,7 @@ class Trainer:
                 metrics=metrics or None,
                 training_job_id=result.training_job_id,
                 train_from=result.train_from,
+                isolated=result.isolated,
             )
             self.pending_commit = replace(pending, prepared_commit=prepared)
             return prepared

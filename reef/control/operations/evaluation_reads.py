@@ -1,7 +1,7 @@
 """The reads of the artifact evaluations of a scenario: their status, their rollouts, and the calls and
 trajectories of their rollouts.
 
-``EvaluationReads`` answers the evaluation read routes (``reef.api.routes.evaluations``). It reads the evaluations
+``EvaluationReads`` answers the evaluation read routes (``reef.control.api.routes.evaluations``). It reads the evaluations
 from the scenario's evaluation store, their rollouts from the ``evaluations`` work queue, and the kept calls of each
 rollout from the data store. It changes no evaluation and no rollout: ``ArtifactEvaluations``
 (``artifact_evaluations``) holds the operations that change them. No aiohttp types appear here.
@@ -169,7 +169,7 @@ class EvaluationReads:
     ``summaries_json``, at most ``ENDED_PROGRESS_ENTRIES``, in the order of their last use; ``ended_summaries_lock``
     guards ``ended_summaries``.
 
-    Purpose: the app makes one beside its ``ArtifactEvaluations`` (``reef.api.app``). The evaluation read routes
+    Purpose: the app makes one beside its ``ArtifactEvaluations`` (``reef.control.api.app``). The evaluation read routes
     call ``get``, ``newest``, ``newest_for_list``, ``status_json``, ``summaries_json``, ``rollout_page_json``,
     ``rollouts_json``, ``calls_json``, ``call_json``, ``trajectories_json``, ``exported_rollouts`` and
     ``rollout_trajectories``. No method changes an evaluation or a rollout. ``status_json`` keeps the progress of an

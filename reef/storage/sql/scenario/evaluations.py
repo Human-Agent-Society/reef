@@ -26,6 +26,7 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    and_,
     select,
 )
 from sqlalchemy.engine import RowMapping
@@ -33,6 +34,7 @@ from sqlalchemy.engine import RowMapping
 from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation
 from reef.core.values import JsonValue
 from reef.storage.scenario.evaluations import (
+    EvaluationRecipeCall,
     EvaluationStart,
     EvaluationStartConflictError,
     EvaluationStateConflictError,
@@ -92,6 +94,39 @@ def evaluation_digest_table(metadata: MetaData) -> Table:
     )
 
 
+def evaluation_recipe_call_table(metadata: MetaData) -> Table:
+    """The recipe call that started an evaluation, kept outside its list row. An evaluation that a client or the
+    automatic evaluation started has no row. A new table needs no new schema version: each open creates it."""
+    return Table(
+        "artifact_evaluation_recipe_call",
+        metadata,
+        Column(
+            "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
+        ),
+        Column("trainer", Text, nullable=False),
+        Column("call_id", Text, nullable=False),
+    )
+
+
+def evaluation_stop_reason_table(metadata: MetaData) -> Table:
+    """Why Reef stopped a failed evaluation (``EVALUATION_STOP_REASONS``), kept outside its list row. An evaluation
+    with no such reason has no row. ``finished_at`` and ``error`` identify the end that the reason belongs to: a row
+    counts only while the evaluation has both. An older Reef that reopens and ends the evaluation again leaves the
+    row. If that end has another error, the row does not count, even at the same time. If it has the same error,
+    the error gives the same reason as the row (``evaluation_stop_reason``). So a row that an older Reef left never
+    changes what a retry or a resume does. A new table needs no new schema version: each open creates it."""
+    return Table(
+        "artifact_evaluation_stop_reason",
+        metadata,
+        Column(
+            "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
+        ),
+        Column("finished_at", Float(53), nullable=False),
+        Column("error", Text, nullable=False),
+        Column("stop_reason", String(32), nullable=False),
+    )
+
+
 def evaluation_progress_table(metadata: MetaData) -> Table:
     """The progress of an ended evaluation, kept outside its list row: ``progress_json`` is the progress that the
     rollouts gave when the evaluation ended at ``finished_at``, or JSON null for an evaluation without rollouts."""
@@ -124,25 +159,65 @@ def evaluation_start_table(metadata: MetaData, *, foreign_key: str | None = None
 
 
 class SQLEvaluationStore(KeyedEvaluationStore):
-    """The artifact evaluations of one scenario in its record database."""
+    """The artifact evaluations of one scenario in its record database.
+
+    Values: ``table`` is the ``artifact_evaluation`` table in the scenario's scope, and ``starts`` the start IDs in
+    the same scope. ``digests``, ``progress``, ``recipe_calls`` and ``stop_reasons`` are the tables that
+    ``evaluation_digest_table``, ``evaluation_progress_table``, ``evaluation_recipe_call_table`` and
+    ``evaluation_stop_reason_table`` define on the same metadata. Each has at most one row for an evaluation, keyed
+    by the evaluation's ``sequence``. A row of ``stop_reasons`` belongs to one end of the evaluation: the store
+    writes it with the ``finished_at`` and the ``error`` of a failure, deletes it at each change of state, and reads
+    it only while the evaluation has that ``finished_at`` and that ``error``. So an evaluation that is not failed,
+    or that failed at another time or with another error, has no stop reason.
+
+    Purpose: ``SQLiteScenarioDatabase`` and the PostgreSQL scenario database make one with their own tables
+    (``evaluation_store``); the evaluation service uses it as a ``KeyedEvaluationStore``.
+    """
 
     def __init__(
-        self, database: SQLScenarioDatabase, table: ScopedTable, starts: ScopedTable, digests: Table, progress: Table
+        self,
+        database: SQLScenarioDatabase,
+        table: ScopedTable,
+        starts: ScopedTable,
+        digests: Table,
+        progress: Table,
+        recipe_calls: Table,
+        stop_reasons: Table,
     ) -> None:
         self.database = database
         self.table = table
         self.starts = starts
         self.digests = digests
         self.progress = progress
+        self.recipe_calls = recipe_calls
+        self.stop_reasons = stop_reasons
 
     def selection(self, *, include_task_digests: bool = True) -> Select[Any]:
-        """Select evaluations and, when requested, the digests keyed by their unique sequence."""
-        table = self.table.table
+        """Select evaluations with their recipe calls, their stop reasons and, when requested, the digests, keyed by
+        their unique sequence."""
+        table, calls, reasons = self.table.table, self.recipe_calls, self.stop_reasons
+        selected = (
+            select(
+                table,
+                calls.c.trainer.label("recipe_trainer"),
+                calls.c.call_id.label("recipe_call_id"),
+                reasons.c.stop_reason,
+            )
+            .outerjoin(calls, calls.c.sequence == table.c.sequence)
+            .outerjoin(
+                reasons,
+                and_(
+                    reasons.c.sequence == table.c.sequence,
+                    reasons.c.finished_at == table.c.finished_at,
+                    reasons.c.error == table.c.error,
+                ),
+            )
+        )
         if include_task_digests:
-            return select(table, self.digests.c.task_digests_json).outerjoin(
+            return selected.add_columns(self.digests.c.task_digests_json).outerjoin(
                 self.digests, self.digests.c.sequence == table.c.sequence
             )
-        return select(table)
+        return selected
 
     def create(
         self,
@@ -152,11 +227,12 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         request: ArtifactEvaluationRequest,
         created_at: float,
         state: Literal["queued", "running"] = "running",
+        recipe_call: EvaluationRecipeCall | None = None,
         start: EvaluationStart | None = None,
     ) -> StoredEvaluation:
         if state not in ("queued", "running"):
             raise ValueError(f"an evaluation is created queued or running, not {state!r}")
-        stored = StoredEvaluation(evaluation_id, owner, request, state, created_at)
+        stored = StoredEvaluation(evaluation_id, owner, request, state, created_at, recipe_call=recipe_call)
         table = self.table.table
         with self.database._transaction(write=True) as connection:
             held = connection.execute(
@@ -193,6 +269,12 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             if request.task_digests is not None:
                 connection.execute(
                     self.digests.insert().values(sequence=sequence, task_digests_json=json.dumps(request.task_digests))
+                )
+            if recipe_call is not None:
+                connection.execute(
+                    self.recipe_calls.insert().values(
+                        sequence=sequence, trainer=recipe_call.trainer, call_id=recipe_call.call_id
+                    )
                 )
         return stored
 
@@ -268,7 +350,9 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             error=None,
         )
 
-    def fail(self, evaluation_id: str, *, error: str, finished_at: float) -> StoredEvaluation:
+    def fail(
+        self, evaluation_id: str, *, error: str, finished_at: float, stop_reason: str | None = None
+    ) -> StoredEvaluation:
         if not isinstance(error, str) or not error:
             raise ValueError("an evaluation fails with a non-empty error")
         return self.move(
@@ -278,6 +362,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             finished_at=finished_at,
             result_json=None,
             error=error,
+            stop_reason=stop_reason,
         )
 
     def reopen(self, evaluation_id: str) -> StoredEvaluation:
@@ -317,8 +402,10 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         finished_at: float | None,
         result_json: str | None,
         error: str | None,
+        stop_reason: str | None = None,
     ) -> StoredEvaluation:
-        """Move an evaluation in one of ``sources`` to ``state`` in one transaction, and return it as stored."""
+        """Move an evaluation in one of ``sources`` to ``state`` in one transaction, and return it as stored. The
+        evaluation has ``stop_reason`` after the move, and no stop reason for None."""
         table = self.table.table
         with self.database._transaction(write=True) as connection:
             row = (
@@ -332,10 +419,18 @@ class SQLEvaluationStore(KeyedEvaluationStore):
                 raise EvaluationStateConflictError(f"evaluation {evaluation_id!r} is not {' or '.join(sources)}")
             moved = {"state": state, "finished_at": finished_at, "result_json": result_json, "error": error}
             # Check the moved row before it is written, so the table never holds an invalid evaluation.
-            stored = stored_evaluation({**row, **moved})
+            stored = stored_evaluation({**row, **moved, "stop_reason": stop_reason})
             connection.execute(
                 table.update().where(self.table.condition(), table.c.evaluation_id == evaluation_id).values(**moved)
             )
+            reasons = self.stop_reasons
+            connection.execute(reasons.delete().where(reasons.c.sequence == row["sequence"]))
+            if stop_reason is not None:
+                connection.execute(
+                    reasons.insert().values(
+                        sequence=row["sequence"], finished_at=finished_at, error=error, stop_reason=stop_reason
+                    )
+                )
         return stored
 
     def read(self, evaluation_id: str) -> StoredEvaluation | None:
@@ -455,6 +550,12 @@ def stored_evaluation(row: RowMapping | Mapping[str, Any]) -> StoredEvaluation:
         finished_at=None if row["finished_at"] is None else float(row["finished_at"]),
         result=None if result_json is None else PolicyEvaluation.from_json(json.loads(str(result_json))),
         error=None if row["error"] is None else str(row["error"]),
+        recipe_call=(
+            None
+            if row["recipe_call_id"] is None
+            else EvaluationRecipeCall(str(row["recipe_trainer"]), str(row["recipe_call_id"]))
+        ),
+        stop_reason=None if row.get("stop_reason") is None else str(row["stop_reason"]),
     )
 
 
@@ -462,6 +563,7 @@ __all__ = [
     "SQLEvaluationStore",
     "evaluation_digest_table",
     "evaluation_progress_table",
+    "evaluation_recipe_call_table",
     "evaluation_start_table",
     "evaluation_table",
     "stored_evaluation",

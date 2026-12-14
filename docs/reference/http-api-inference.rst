@@ -32,7 +32,7 @@ Create a chat completion
 Answers an OpenAI Chat Completions request and stores its record.
 
 **Request:** headers ``x-reef-scenario``, and optionally ``x-reef-session-key``, ``x-reef-tag-*``,
-``x-reef-parent`` and ``x-reef-rollout`` (`Headers <http-api.rst#headers>`__). Reef reads these keys of the provider body:
+``x-reef-parent``, ``x-reef-rollout`` and ``x-reef-client-records-cut`` (`Headers <http-api.rst#headers>`__). Reef reads these keys of the provider body:
 
 .. container:: config
 

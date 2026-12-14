@@ -12,11 +12,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.errors import ReefError
+from reef.core.errors import MissingResourceError
 from reef.core.evaluation import COLLECTION_AVERAGES, CollectionAverage
 
 
-class CollectionNotFoundError(ReefError):
+class CollectionNotFoundError(MissingResourceError):
     """A collection name that the owner does not store."""
 
 

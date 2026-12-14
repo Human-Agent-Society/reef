@@ -1,12 +1,12 @@
 """The public names resolved by the Reef package."""
 
-from reef.api.wire import ReportPayload, RequestHeaders, parse_request_headers
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.recipe import Recipe, RecipeConfigError
 from reef.control.scenario import Scenario
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, ReefError, Report, ReportValidationError, RequestType
+from reef.core.http.wire import ReportPayload, RequestHeaders, parse_request_headers
 from reef.core.version import __version__
 from reef.evaluation import (
     ActivationRule,

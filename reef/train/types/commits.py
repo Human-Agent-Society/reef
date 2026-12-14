@@ -30,3 +30,5 @@ class PreparedCommit:
     training_job_id: str | None = None
     #: The artifact that the step's job named as its start (``TrainingCommit.train_from``), or None.
     train_from: str | None = None
+    #: True for a candidate checkpoint with an explicit start and no automatic activation.
+    isolated: bool = False

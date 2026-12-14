@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from reef.api.wire import HeaderError, ReportPayload, RequestHeaders, parse_request_headers, with_request_tags
 from reef.core import AgentRecord, RequestType
+from reef.core.http.wire import HeaderError, ReportPayload, RequestHeaders, parse_request_headers, with_request_tags
 
 
 @pytest.mark.unit

@@ -30,16 +30,16 @@ from tests.routing.routing_fakes import (
 )
 from tests.support.runtime_stubs import DeclaredFacts
 
-from reef.api.app import REQUEST_HANDLING_KEY, InferenceRetryPolicy, create_app
-from reef.api.request_handling import RequestHandling
-from reef.api.routed_inference import RoutedAttempt
-from reef.api.streaming import stream_record
 from reef.artifact import InMemoryRepositoryBackend
+from reef.control.api.app import REQUEST_HANDLING_KEY, InferenceRetryPolicy, create_app
+from reef.control.api.request_handling import RequestHandling
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core import RequestType
 from reef.core.records_types import AgentRecord
 from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
+from reef.inference.api.routed_inference import RoutedAttempt
+from reef.inference.api.streaming import stream_record
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceStream
 from reef.observability.operations import OperationMetrics

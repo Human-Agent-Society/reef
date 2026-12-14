@@ -65,9 +65,12 @@ class WorkItem:
     - ``scenario`` names the scenario the work belongs to. ``kind`` is a non-empty string that workers filter on.
     - ``payload`` is a JSON object, the input of the work.
     - ``serial_key`` is None or a non-empty string (see the module docstring).
+    - ``submission_mode`` records ``append`` or ``coalesce`` admission. Coalescing requires a ``serial_key``;
+      the mode stays unchanged across claims, release and retry.
     - ``available_at`` and ``created_at`` are finite times in seconds.
     - ``started_at`` is None or a finite time: when a worker first took the item. It is None while
       ``attempt_count`` is 0, and also for an item that a store took before it recorded this time.
+    - ``cancelled`` marks a failure caused by an explicit cancellation. Retry clears it.
     - ``ended_at`` is a finite time set exactly when ``state`` is final: when the item finished or failed.
     - ``state`` is one of ``WORK_STATES``. ``worker_id`` and ``lease_expires_at`` are set exactly when ``state`` is
       ``assigned`` or ``running``.
@@ -108,16 +111,24 @@ class WorkItem:
     metadata: Mapping[str, JsonValue] = field(default_factory=dict)
     created_sequence: int = 1
     changed_sequence: int = 1
+    submission_mode: Literal["append", "coalesce"] = "append"
+    cancelled: bool = False
 
     def __post_init__(self) -> None:
         for value, name in ((self.queue, "queue"), (self.id, "id"), (self.scenario, "scenario"), (self.kind, "kind")):
             require_text(value, name)
         if not isinstance(self.payload, Mapping):
             raise TypeError("a work item's payload is a JSON object")
+        if not isinstance(self.cancelled, bool) or (self.cancelled and self.state != "failed"):
+            raise ValueError("only a failed work item can be cancelled")
         if self.state not in WORK_STATES:
             raise ValueError(f"a work item's state is one of {WORK_STATES}, not {self.state!r}")
         if self.serial_key is not None:
             require_text(self.serial_key, "serial_key")
+        if self.submission_mode not in ("append", "coalesce"):
+            raise ValueError("submission_mode is append or coalesce")
+        if self.submission_mode == "coalesce" and self.serial_key is None:
+            raise ValueError("coalescing work requires a serial_key")
         for time_value, name in ((self.available_at, "available_at"), (self.created_at, "created_at")):
             if not is_finite_time(time_value):
                 raise ValueError(f"{name} is a finite time")
@@ -310,8 +321,9 @@ class WorkQueue(ABC):
         """Ask for one run of the work that ``serial_key`` names; return the item that will do it.
 
         The items of ``serial_key`` share it, so they run one at a time, in order. An item reads the state that it
-        works on when it runs, so a queued item of ``queue`` with ``serial_key`` covers this request: return it,
-        with its ``available_at`` moved to this request's (``now`` when None) if that is earlier. Otherwise add a
+        works on when it runs. A queued coalescing item in the same queue, scenario, kind and serial key covers
+        this request; append-mode items never do. A ``data_sync`` item must also name the same payload owner.
+        Return a matching item with its ``available_at`` moved to this request's (``now`` when None) if earlier. Otherwise add a
         queued item with the ID ``<serial_key>:<n>``, where ``n`` is the store's next change sequence, which no
         earlier item used, and return it. The look and the add are one change, so two requests at once add one item.
         """

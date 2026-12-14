@@ -904,6 +904,24 @@ class ArtifactEvaluationSettings:
         )
 
 
+def request_settings(body: object) -> tuple[str, ArtifactEvaluationSettings]:
+    """The artifact ID and the settings of a client's evaluation request ``body``.
+
+    Raise ``ValueError`` for a body that is not an object, has no non-empty ``artifact_id``, names the old key
+    ``environment`` (``refuse_legacy_sandbox_key``), or has settings that ``ArtifactEvaluationSettings.from_json``
+    refuses.
+    """
+    if not isinstance(body, Mapping):
+        raise ValueError("an evaluation request is a JSON object")
+    artifact_id = body.get("artifact_id")
+    if not isinstance(artifact_id, str) or not artifact_id:
+        raise ValueError("an evaluation request names a non-empty artifact_id")
+    refuse_legacy_sandbox_key(body)
+    return artifact_id, ArtifactEvaluationSettings.from_json(
+        {key: value for key, value in body.items() if key != "artifact_id"}
+    )
+
+
 class RolloutRunner[RolloutT](ABC):
     """Runs rollouts in one environment: one rollout for each ``RolloutRequest``.
 
@@ -1326,4 +1344,5 @@ __all__ = [
     "mean_score",
     "pair_rollouts",
     "refuse_legacy_sandbox_key",
+    "request_settings",
 ]

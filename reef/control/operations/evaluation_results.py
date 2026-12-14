@@ -141,6 +141,27 @@ def rollout_timed_out(item: WorkItem) -> bool:
     return item.state == "finished" and rollout_result(item).trial_exception == AGENT_TIMEOUT_EXCEPTION
 
 
+def evaluation_stop_reason(stored: StoredEvaluation) -> str | None:
+    """Why Reef stopped ``stored``: a name of ``EVALUATION_STOP_REASONS``, or None for an evaluation that has not
+    failed or that failed for another reason.
+
+    The stored reason decides. An evaluation that an older Reef failed has none, so its reason comes from its error
+    text. This is the one place that reads a reason from a text.
+    """
+    if stored.state != "failed" or stored.stop_reason is not None:
+        return stored.stop_reason
+    error = stored.error or ""
+    if error == CANCELLED_ERROR:
+        return "cancelled"
+    if error.startswith(FAILURE_STOP_PREFIX):
+        return "failure_stop"
+    if error == STOPPED_ERROR:
+        return "service_stopped"
+    if error == ROLLOUTS_LOST_ERROR:
+        return "rollouts_lost"
+    return None
+
+
 def rollout_cancelled(item: WorkItem) -> bool:
     """Whether a cancel or a stop of its evaluation ended ``item``, and not the rollout's own work. A rollout that the
     cancel or the stop found parked for want of capacity gets its error too (``clear_wait_marks``)."""
@@ -588,7 +609,7 @@ class EvaluationResults:
                 )
                 self.clear_wait_marks(scenario, evaluation_id, ROLLOUTS_LOST_ERROR)
                 lost = current.store.evaluations.fail(
-                    evaluation_id, error=ROLLOUTS_LOST_ERROR, finished_at=time.time()
+                    evaluation_id, error=ROLLOUTS_LOST_ERROR, finished_at=time.time(), stop_reason="rollouts_lost"
                 )
                 self.keep_progress(scenario, current.store.evaluations, lost)
                 return
@@ -618,7 +639,9 @@ class EvaluationResults:
                     EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], FAILURES_ERROR
                 )
                 self.clear_wait_marks(scenario, evaluation_id, FAILURES_ERROR)
-                stopped = current.store.evaluations.fail(evaluation_id, error=error, finished_at=time.time())
+                stopped = current.store.evaluations.fail(
+                    evaluation_id, error=error, finished_at=time.time(), stop_reason="failure_stop"
+                )
                 self.keep_progress(scenario, current.store.evaluations, stopped)
                 return
             # Each rollout has a fixed ID, so two settles at once add it once. The rollouts to add are those that the
@@ -698,15 +721,18 @@ class EvaluationResults:
                 # The error says again what ended the evaluation: a cancel, or the failure check with its usual prefix.
                 if any(item.error == CANCELLED_ERROR for item in cancelled):
                     end_error: str | None = CANCELLED_ERROR
+                    end_reason: str | None = "cancelled"
                 else:
                     end_error = (
                         f"{FAILURE_STOP_PREFIX} the stop ended {len(cancelled)} rollouts, which wait for a resume"
                     )
+                    end_reason = "failure_stop"
                 result = None
             elif unstarted_at_stop:
                 # An older marker was true and kept no count.
                 count = len(missing) if unstarted_at_stop is True else unstarted_at_stop
                 end_error = f"{FAILURE_STOP_PREFIX} {count} unstarted rollouts wait for a resume"
+                end_reason = "failure_stop"
                 result = None
             else:
                 first = rollout_of(seed or items[0])
@@ -719,10 +745,13 @@ class EvaluationResults:
                     rollout_result(item).score if item.state == "finished" else RolloutScore(None) for item in items
                 ]
                 end_error = None
+                end_reason = None
                 result = PolicyEvaluation(first.policy_harness(), first.model, RolloutScores.by_task(names, scores))
             # The end is stored under the lock that the rollouts were read under: a retry that came between the two
             # would queue rollouts again, and the evaluation would end with the scores from before the retry.
-            activates = self.end(current, evaluation_id, request, result=result, error=end_error)
+            activates = self.end(
+                current, evaluation_id, request, result=result, error=end_error, stop_reason=end_reason
+            )
         if activates:
             self.activate(scenario, request)
 
@@ -734,8 +763,10 @@ class EvaluationResults:
         *,
         result: PolicyEvaluation | None,
         error: str | None,
+        stop_reason: str | None = None,
     ) -> bool:
-        """Store the end of an evaluation of ``current``: its ``result``, or its ``error`` when ``result`` is None.
+        """Store the end of an evaluation of ``current``: its ``result``, or its ``error`` when ``result`` is None,
+        with ``stop_reason`` when Reef stopped it (``EVALUATION_STOP_REASONS``).
         Return whether the caller must activate the artifact (``activate``): a finished evaluation activates it
         when the scenario's activation rule says so (``activates_evaluated``).
 
@@ -752,12 +783,17 @@ class EvaluationResults:
                 finished = evaluations.finish(evaluation_id, result=result, finished_at=time.time())
                 self.keep_progress(current.name, evaluations, finished)
                 # A score with a harness from an item says nothing of the harness that the deployment serves.
-                if harness_item(request.harness) is None:
+                # A candidate's publishing commit keeps it out of automatic activation, even after a restart
+                # or a change to the scenario's activation rule. Explicit evaluations still keep their scores.
+                if harness_item(request.harness) is None and not current.isolated_artifact(request.artifact_id):
                     evaluated = ArtifactEvaluated(request.artifact_id, result, finished.mean_score)
                     activates = isinstance(current.activation.handle(evaluated), Activate)
             else:
                 failed = evaluations.fail(
-                    evaluation_id, error=error or "the evaluation failed", finished_at=time.time()
+                    evaluation_id,
+                    error=error or "the evaluation failed",
+                    finished_at=time.time(),
+                    stop_reason=stop_reason,
                 )
                 self.keep_progress(current.name, evaluations, failed)
         except InternalError:
@@ -839,7 +875,7 @@ class EvaluationResults:
                             if started is not None and started.state in ("queued", "running"):
                                 self.publish_start(evaluations, started, first_work_json)
                             # A cancelled start can still need its first work item when the client resumes it.
-                            elif started is None or started.error != CANCELLED_ERROR:
+                            elif started is None or evaluation_stop_reason(started) != "cancelled":
                                 evaluations.complete_start(evaluation_id)
                     for stored in evaluations.newest(limit=MAX_STOPPED_EVALUATIONS):
                         if (
@@ -847,7 +883,12 @@ class EvaluationResults:
                             and not self.rollouts(stored.evaluation_id, scenario, payload=False)
                             and not self.templates(stored.evaluation_id, scenario, payload=False)
                         ):
-                            evaluations.fail(stored.evaluation_id, error=STOPPED_ERROR, finished_at=time.time())
+                            evaluations.fail(
+                                stored.evaluation_id,
+                                error=STOPPED_ERROR,
+                                finished_at=time.time(),
+                                stop_reason="service_stopped",
+                            )
             except Exception:
                 logger.exception("could not fail the stopped evaluations of %s", scenario)
 
@@ -862,7 +903,9 @@ class EvaluationResults:
         work = NewWork(**json.loads(first_work_json))
         if self.queue.read(work.queue, work.id) is None:
             if self.start_work_expired(stored):
-                stored = evaluations.fail(stored.evaluation_id, error=STOPPED_ERROR, finished_at=time.time())
+                stored = evaluations.fail(
+                    stored.evaluation_id, error=STOPPED_ERROR, finished_at=time.time(), stop_reason="service_stopped"
+                )
             else:
                 self.queue.append(work)
         evaluations.complete_start(stored.evaluation_id)
@@ -879,6 +922,7 @@ __all__ = [
     "TEMPLATE_TASKS_AHEAD",
     "EvaluationResults",
     "evaluation_progress",
+    "evaluation_stop_reason",
     "rollout_cancelled",
     "rollout_ended",
     "rollout_failed",

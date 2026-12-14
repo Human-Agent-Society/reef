@@ -13,7 +13,7 @@ keep the same limit. With
 evaluation is final, ``EvaluationResults`` (``evaluation_results``) reads the scores, stores their ``PolicyEvaluation``, and gives it to the
 scenario's activation rule (``Scenario.evaluation_refusal`` says which components Reef evaluates). No aiohttp types
 appear here.
-``reef.api.routes.evaluations`` adapts it to HTTP. ``EvaluationReads`` (``evaluation_reads``) reads the evaluations,
+``reef.control.api.routes.evaluations`` adapts it to HTTP. ``EvaluationReads`` (``evaluation_reads``) reads the evaluations,
 their rollouts and the calls of their rollouts; the app gives it the ``results`` of ``ArtifactEvaluations``.
 
 This version evaluates a model artifact (a ``model`` or ``model_adapter`` component) on a runtime that serves an
@@ -44,8 +44,8 @@ from reef.control.operations.collections import collection_tasks
 from reef.control.operations.data import DataAccess, DataStoreUnavailableError
 from reef.control.operations.evaluation_results import (
     CANCELLED_ERROR,
-    FAILURE_STOP_PREFIX,
     EvaluationResults,
+    evaluation_stop_reason,
     rollout_cancelled,
     rollout_ended,
     rollout_failed,
@@ -64,7 +64,9 @@ from reef.core.evaluation import (
     harness_item_config,
     harness_item_env,
     refuse_legacy_sandbox_key,
+    request_settings,
 )
+from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
 from reef.evaluation.service.harnesses import TreeHarness, harbor_agent
 from reef.evaluation.service.messages import EvaluationRollout, item_position, rollout_item_id
@@ -78,6 +80,7 @@ from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, JsonValue, N
 from reef.storage.data.task_collections import CollectionNotFoundError
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import (
+    EvaluationRecipeCall,
     EvaluationStart,
     EvaluationStartConflictError,
     EvaluationStateConflictError,
@@ -111,7 +114,7 @@ class NewArtifact:
 class NewArtifacts(RecordObserver):
     """Reports each artifact that a committed training step published, for the automatic evaluations.
 
-    Values: ``queue`` holds a ``NewArtifact`` for each committed training step that published a checkpoint, in
+    Values: ``queue`` holds a ``NewArtifact`` for each training step that published a non-isolated checkpoint, in
     commit order, and None once the observer closes. Purpose: the service wraps its scenario storage with
     ``ObservedScenarioStorage(storage, new_artifacts)``, so a commit reports here without the committer knowing,
     and ``ArtifactEvaluations`` reads ``queue`` on its own thread.
@@ -123,7 +126,7 @@ class NewArtifacts(RecordObserver):
     def record_committed(self, commit: CommitRecord) -> None:
         # Only training makes the artifacts that Reef evaluates on its own: an activation or a new training start
         # names one that exists, and a person who imports an artifact decides what to do with it.
-        if not commit.trained_artifact:
+        if not commit.trained_artifact or commit.isolated:
             return
         revision = commit.snapshot.revision
         selected = commit.artifact_ids
@@ -136,24 +139,6 @@ class NewArtifacts(RecordObserver):
 
     def close(self) -> None:
         self.queue.put(None)
-
-
-def request_settings(body: object) -> tuple[str, ArtifactEvaluationSettings]:
-    """The artifact ID and the settings of a client's evaluation request ``body``.
-
-    Raise ``ValueError`` for a body that is not an object, has no non-empty ``artifact_id``, names the old key
-    ``environment`` (``refuse_legacy_sandbox_key``), or has settings that ``ArtifactEvaluationSettings.from_json``
-    refuses.
-    """
-    if not isinstance(body, Mapping):
-        raise ValueError("an evaluation request is a JSON object")
-    artifact_id = body.get("artifact_id")
-    if not isinstance(artifact_id, str) or not artifact_id:
-        raise ValueError("an evaluation request names a non-empty artifact_id")
-    refuse_legacy_sandbox_key(body)
-    return artifact_id, ArtifactEvaluationSettings.from_json(
-        {key: value for key, value in body.items() if key != "artifact_id"}
-    )
 
 
 class RetrySelectionConflictError(EvaluationStateConflictError, ValueError):
@@ -275,19 +260,33 @@ class ArtifactEvaluations:
         with self.dispatcher.locked_scenario(scenario) as current:
             return isinstance(current.store.evaluations, KeyedEvaluationStore)
 
-    def start(self, scenario: str, body: object) -> StoredEvaluation:
-        """Check a client's request ``body`` against ``scenario``, store it, and queue its rollouts.
+    def start(
+        self, scenario: str, body: object, *, recipe_call: EvaluationRecipeCall | None = None
+    ) -> StoredEvaluation:
+        """Check the request ``body`` against ``scenario``, store it, and queue its rollouts. ``recipe_call`` is the
+        call of the recipe that asks for the evaluation, or None for a client's request.
 
         Raise ``ValueError`` or ``ReefError`` for a request that the scenario cannot run, ``ScenarioNotFoundError``
         for an unknown scenario, and ``ArtifactNotFoundError`` for an unknown artifact.
         """
+        # Keep the complete body in the start fingerprint. Only a direct start can override serving fields.
+        override = None
+        if isinstance(body, Mapping) and "serving_config" in body:
+            override = body["serving_config"]
+            if recipe_call is not None or not isinstance(override, Mapping):
+                raise ValueError("serving_config must be an object on a manual evaluation")
+            body = dict(body)
+            body.pop("serving_config")
         if not isinstance(body, Mapping) or "start_id" not in body:
             artifact_id, settings = request_settings(body)
-            return self.accept(scenario, artifact_id, settings, state="running")
+            return self.accept(
+                scenario, artifact_id, settings, state="running", recipe_call=recipe_call, override=override
+            )
 
         start_id = check_evaluation_start_id(body["start_id"])
         payload = {key: value for key, value in body.items() if key != "start_id"}
-        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+        identity = payload if override is None else {**payload, "serving_config": override}
+        canonical = json.dumps(identity, sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
         fingerprint = hashlib.sha256(canonical.encode()).hexdigest()
         with self.dispatcher.locked_scenario(scenario) as current:
             evaluations = current.store.evaluations
@@ -298,7 +297,13 @@ class ArtifactEvaluations:
                 artifact_id, settings = request_settings(payload)
                 try:
                     stored = self.accept(
-                        scenario, artifact_id, settings, state="running", start=(start_id, fingerprint)
+                        scenario,
+                        artifact_id,
+                        settings,
+                        state="running",
+                        recipe_call=recipe_call,
+                        start=(start_id, fingerprint),
+                        override=override,
                     )
                 except EvaluationStartConflictError:
                     previous = evaluations.read_started(start_id, fingerprint)
@@ -326,7 +331,9 @@ class ArtifactEvaluations:
                 return stored
             # ``settle`` adds rollouts under this lock and adds none to a failed evaluation, so the listed rollouts
             # are all that it will ever have.
-            cancelled = current.store.evaluations.fail(evaluation_id, error=CANCELLED_ERROR, finished_at=time.time())
+            cancelled = current.store.evaluations.fail(
+                evaluation_id, error=CANCELLED_ERROR, finished_at=time.time(), stop_reason="cancelled"
+            )
             # Only the IDs, the states and the metadata are read here, so the payloads stay in the store.
             items = self.results.rollouts(evaluation_id, scenario, payload=False)
             templates = self.results.templates(evaluation_id, scenario, payload=False)
@@ -465,7 +472,7 @@ class ArtifactEvaluations:
                 and resumes
                 and not items
                 and not templates
-                and (not ended or stored.error == CANCELLED_ERROR)
+                and (not ended or evaluation_stop_reason(stored) == "cancelled")
                 and not self.results.start_work_expired(stored)
                 else None
             )
@@ -595,8 +602,7 @@ class ArtifactEvaluations:
                     if item.metadata.get(RETRY_STOP_METADATA):
                         self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_STOP_METADATA, False)
             elif (
-                stored.error is not None
-                and stored.error.startswith(FAILURE_STOP_PREFIX)
+                evaluation_stop_reason(stored) == "failure_stop"
                 and len(items) < total
                 and not any(rollout_cancelled(item) for item in items)
             ):
@@ -807,15 +813,27 @@ class ArtifactEvaluations:
         settings: ArtifactEvaluationSettings,
         *,
         state: Literal["queued", "running"],
+        recipe_call: EvaluationRecipeCall | None = None,
         start: tuple[str, str] | None = None,
+        override: Mapping[str, JsonValue] | None = None,
     ) -> StoredEvaluation:
-        """Check and store the evaluation of ``artifact_id`` with ``settings``, and add its rollouts to the queue.
+        """Check and store the evaluation of ``artifact_id`` with ``settings``, started by ``recipe_call`` or not
+        (None), and add its rollouts to the queue.
 
         A client's evaluation is stored ``running``; an automatic one ``queued``, until a worker takes one of its
         rollouts. On e2b, the template worker gets the owner that the scenario's record stores.
         """
         with self.dispatcher.locked_scenario(scenario) as current:
-            request, _artifact, model, api = self.checked(current, artifact_id, settings)
+            request, artifact, model, api = self.checked(current, artifact_id, settings)
+            runtime = current.runtime
+            if runtime is None:
+                raise ReefError(f"scenario {scenario!r} has no inference runtime")
+            fields = current.served_serving_config()
+            if override:
+                checked = ServingConfig({request.component: override})
+                fields.update(checked.component(request.component))
+                runtime.serving_config(fields)
+            serving_config = dict(runtime.evaluation_serving_config(artifact, fields))
             owner = self.dispatcher.candidates.task_owner(scenario) if request.sandbox == "e2b" else None
             selection = {**current.artifact_selection().to_dict(), request.component: request.artifact_id}
             samples = self.dispatcher.storage.sample_store(scenario, current.store)
@@ -887,6 +905,7 @@ class ArtifactEvaluations:
                 owner=owner,
                 requires_prepared_templates=self.requires_prepared_templates and request.sandbox == "e2b",
                 task_digest=request.task_digest(index),
+                serving_config=serving_config,
             )
             for index, name in enumerate(names)
             for repeat in range(request.rollouts_per_task)
@@ -905,6 +924,7 @@ class ArtifactEvaluations:
                     request=request,
                     created_at=time.time(),
                     state=state,
+                    recipe_call=recipe_call,
                     start=EvaluationStart(*start, json.dumps(asdict(first_work), ensure_ascii=True)),
                 )
                 self.queue.append(first_work)
@@ -936,6 +956,7 @@ class ArtifactEvaluations:
                     request=request,
                     created_at=time.time(),
                     state=state,
+                    recipe_call=recipe_call,
                 )
         except BaseException as exc:
             error = f"the evaluation was not stored: {type(exc).__name__}: {exc}"

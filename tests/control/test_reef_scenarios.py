@@ -382,6 +382,21 @@ def test_checkpoint_metadata_names_the_artifact_that_serves_after_a_held_step() 
     assert served_snapshot(held, checkpoint_head=head) == served
     assert active_snapshot((checkpoint,), served_snapshot(held, checkpoint_head=head)) == served
 
+    candidate = scenario_metadata_for(
+        name="math",
+        source=source,
+        start_artifact=base,
+        commit_number=2,
+        record_progress=progress,
+        active_artifact=served,
+        train_from="fixed-start",
+        isolated=True,
+    )
+    _, _, _, trial = parse_scenario_metadata(candidate, checkpoint_head=head)
+    assert trial is not None and trial.isolated and trial.train_from == "fixed-start"
+    assert not trial.activates and not trial.sets_training_start
+    assert served_snapshot(candidate, checkpoint_head=head) == served
+
     activated = scenario_metadata_for(
         name="math", source=source, start_artifact=base, commit_number=2, record_progress=progress
     )

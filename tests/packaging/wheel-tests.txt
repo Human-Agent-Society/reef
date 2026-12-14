@@ -104,6 +104,7 @@ tests/deploy/test_parallel_process_startup.py
 tests/deploy/test_process_executor_ray.py
 tests/deploy/test_process_executors.py
 tests/deploy/test_provider_startup.py
+tests/deploy/test_queue_transport.py
 tests/deploy/test_recipe_deployment.py
 tests/deploy/test_recipe_source_root.py
 tests/deploy/test_service_config_arguments.py
@@ -140,10 +141,15 @@ tests/api/test_async_pipeline_core.py
 tests/api/test_auth.py
 tests/api/test_client_agent_record_id.py
 tests/api/test_console_cors.py
+tests/api/test_domain_records.py
+tests/api/test_domain_results.py
 tests/api/test_error_translation.py
 tests/api/test_learning_inspection.py
 tests/api/test_manual_training.py
 tests/api/test_multi_scenario_training.py
+tests/api/test_queue_messages.py
+tests/api/test_queue_serving.py
+tests/api/test_queue_transport.py
 tests/api/test_record_import.py
 tests/api/test_record_import_cli.py
 tests/api/test_record_retention.py
@@ -196,6 +202,7 @@ tests/slime_backend/test_slime_schedule.py
 tests/slime_backend/test_teacher_engine.py
 tests/slime_backend/test_tttd_algorithm.py
 tests/storage/test_postgres_records.py
+tests/storage/test_remote_work_queue.py
 tests/storage/test_sqlite_database.py
 tests/storage/test_scenario_store.py
 tests/tinker_backend/test_tinker_backend.py

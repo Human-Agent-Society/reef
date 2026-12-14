@@ -20,7 +20,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from reef.control.recipe.procedure import Procedure
 from reef.control.recipe.sources import RecipeSourceError, check_source_digest
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.samples import NoSamples, Samples
@@ -121,9 +120,16 @@ class PipelineSettings:
     max_artifact_lag: int | None = 0
     #: The digest of the recipe source whose classes the named stages are; None for a pipeline of installed classes.
     source: str | None = None
-    #: The recipe's ``Procedure`` class with its config (``pipeline.procedure``), an installed class; None for a
+    #: The original single-recipe class with its config (``pipeline.procedure``), an installed class; None for a
     #: recipe that takes no steps of its own.
     procedure: PluginReference | None = None
+    runs: Mapping[str, Any] | None = None
+    algorithm_backend: str | None = None
+
+    @property
+    def has_runs(self) -> bool:
+        """Whether the runtime accepts named calls or starts one recipe automatically."""
+        return self.runs is not None or self.procedure is not None
 
     def __post_init__(self) -> None:
         if not isinstance(self.samples, NamedStage):
@@ -131,7 +137,15 @@ class PipelineSettings:
         if not isinstance(self.jobs, NamedStage):
             Jobs.referenced_class(self.jobs)
         if self.procedure is not None:
-            Procedure.referenced_class(self.procedure)
+            from reef.control.recipe.base import Recipe
+
+            Recipe.referenced_class(self.procedure)
+            if self.runs is not None:
+                raise PluginConfigError("choose recipes or pipeline.procedure")
+        if self.runs is not None:
+            from reef.control.recipe.runs import RunSettings
+
+            RunSettings.from_config(self.runs)
         named = isinstance(self.samples, NamedStage) or isinstance(self.jobs, NamedStage)
         if self.source is None and named:
             raise PluginConfigError("a stage named by its module alone needs pipeline.source")
@@ -159,11 +173,25 @@ class PipelineSettings:
         section = pipeline_section(value)
         samples, jobs = section.get("samples"), section.get("jobs")
         source = pipeline_source(section.get(SOURCE_KEY))
-        procedure = (
-            None
-            if section.get(PROCEDURE_KEY) is None
-            else Procedure.reference(section[PROCEDURE_KEY], setting="pipeline.procedure")
-        )
+        from reef.control.recipe.base import Recipe
+
+        legacy = section.get(PROCEDURE_KEY)
+        runs = None
+        if "recipes" in section or "run_policy" in section:
+            if legacy is not None:
+                raise PluginConfigError("choose recipes or pipeline.procedure")
+            policy = section.get("run_policy", {})
+            if not isinstance(policy, Mapping) or "recipes" in policy:
+                raise PluginConfigError("run_policy must be an object without recipes")
+            runs = {"recipes": section.get("recipes"), **policy}
+        elif isinstance(legacy, Mapping) and legacy.get("module") in (
+            "reef.control.recipe.runs:RecipeRuns",
+            "reef.control.recipe:RecipeRuns",
+        ):
+            if set(legacy) != {"module", "config"} or not isinstance(legacy["config"], Mapping):
+                raise PluginConfigError("invalid pipeline.procedure.config")
+            runs, legacy = dict(legacy["config"]), None
+        procedure = None if legacy is None else Recipe.reference(legacy, setting="pipeline.procedure")
         if source is not None:
             return cls(
                 samples=stage_reference(spec.samples, samples, "samples") or named_stage(samples, "samples"),
@@ -171,6 +199,7 @@ class PipelineSettings:
                 environ=dict(environ),
                 source=source,
                 procedure=procedure,
+                runs=runs,
             )
         return cls(
             samples=stage_reference(spec.samples, samples, "samples")
@@ -178,6 +207,7 @@ class PipelineSettings:
             jobs=stage_reference(spec.jobs, jobs, "jobs") or Jobs.reference(jobs, setting="pipeline.jobs"),
             environ=dict(environ),
             procedure=procedure,
+            runs=runs,
         )
 
     def with_samples_config(self, config: Mapping[str, Any]) -> PipelineSettings:
@@ -204,7 +234,7 @@ def pipeline_section(value: object) -> dict[str, Any]:
     """
     if value is None:
         return {}
-    keys = (*PIPELINE_STAGES, PROCEDURE_KEY, SOURCE_KEY)
+    keys = (*PIPELINE_STAGES, PROCEDURE_KEY, SOURCE_KEY, "recipes", "run_policy")
     if not isinstance(value, Mapping):
         raise PluginConfigError(f"pipeline must be a mapping with {', '.join(keys)}")
     unknown = sorted(str(key) for key in value if key not in keys)

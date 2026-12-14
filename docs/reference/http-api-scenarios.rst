@@ -121,7 +121,8 @@ Reads the settings of a scenario.
 
 **Request:** no body.
 
-**Response:** 200 with ``Cache-Control: no-store``: ``scenario``; the stored ``training_mode``,
+**Response:** 200 with ``Cache-Control: no-store``: ``scenario``; ``training_mode``, the mode of the recipe that the
+scenario runs (the same value as in `GET /reef/status <http-api-status.rst#get-reef-status>`__); the stored
 ``artifact_evaluation``, ``activation``, ``serving_config``, ``samples_config`` and
 ``recipe`` (null when the scenario mounts none); ``model``, the model that the scenario named when it was created
 (null for the deployment's);
@@ -150,6 +151,29 @@ training_mode, status, parameters_schema, report_schema}``. ``jobs`` names the r
 <http-api-records.rst#post-reef-report>`__ body that the recipe's report type takes, or null when the recipe has no
 report type. Reef can still refuse a valid body, for a rule between fields or for a reference.
 
+Read ``status.procedure`` for the trainer's current step and commands. This field can be null before
+initialization. For a composite, read ``components.<name>.pipeline.procedure`` in the scenario's
+entry of `GET /reef/status <http-api-status.rst#get-reef-status>`__ for each trainer.
+
+- ``status`` is ``running``, ``waiting``, ``paused``, ``stopped`` or ``finished``. Check ``reason``
+  when the runner is idle or cannot proceed. ``available_commands`` lists the commands you can send.
+- ``step`` gives the current step. ``number`` identifies it, or the next step while waiting.
+  ``attempt`` counts retries. The outer ``request_id`` identifies a queued training request.
+- For `named recipes <../user-guide/recipes/recipe-file.rst#named-recipes>`__, the nested
+  ``status.procedure.procedure`` holds the current or most recent tree. Its ``request_id`` identifies
+  the start. ``entrypoints`` lists the recipes a client can start. ``active_run_id`` identifies the
+  current call, or is null when no call is active.
+- ``runs`` lists the parent and children in start order. Each has a ``status`` of ``running``,
+  ``waiting``, ``finished``, ``failed`` or ``stopped``. A parent waits while its child runs.
+  Check the first entry's ``result`` or ``error`` when the tree ends. The runner then waits for
+  another start. ``history`` lists up to ten previous trees, oldest first.
+  `Read a recipe run`_ by ID for an older result.
+- While `Directed <../user-guide/recipes/recipe-classes.rst#directed>`__ waits for a client, read
+  ``step_options`` for the allowed ``kinds``, ``remaining_steps``, ``remaining_trainings`` and
+  ``max_concurrent_rollouts``. A null limit leaves that quantity unrestricted.
+  ``status.procedure.procedure.steps`` gives the active call's step summaries. A completed
+  ``Directed`` call returns them in ``result.steps``.
+
 Update settings
 ---------------
 
@@ -167,15 +191,16 @@ Changes one or more settings.
 
    ``recipe`` : object or null
        The recipe that the scenario runs: ``implementation`` and the other keys of a recipe file's ``recipe``
-       section, and ``pipeline`` and ``activation``
+       section, plus ``pipeline``, ``activation``, ``recipes`` and ``run_policy``
        (`Mount a recipe on a scenario <../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__). null unmounts it,
        and the scenario keeps its records and trains nothing. A running job goes on. The trainers reload and replay the
        records that no job consumed; the training start stays. Only the service token sets it.
 
-   ``training_mode`` : string
-       ``auto`` starts jobs on waiting samples and on training requests; ``manual`` on requests only. Running and
-       reserved jobs go on. The scenario keeps the mode across restarts and new recipes. A scenario that has never
-       set one takes its recipe's ``recipe.config.training-mode`` the first time it loads with a recipe that trains.
+       The scenario runs the recipe's training mode, ``recipe.config.training-mode``. To change the mode, mount the
+       recipe with the other mode. Running and reserved jobs go on. In ``manual``, no job starts from the samples that
+       wait. A weight trainer with ``recipes`` defaults to ``manual``. Changing the named recipes or the
+       run policy stops an unfinished tree on restore. Stop active calls before switching to a different
+       trainer or removing the recipe.
 
    ``artifact_evaluation`` : object or null
        Evaluate each published checkpoint with the fields of `POST .../evaluations
@@ -213,7 +238,7 @@ Changes one or more settings.
        The component of ``served``; needed with several, not allowed with ``{}``.
 
 **Response:** 200 with ``scenario`` and each changed setting (``serving_config`` also with
-``effective_serving_config``). Reef applies ``recipe``, then ``training_mode``, ``artifact_evaluation`` and
+``effective_serving_config``). Reef applies ``recipe``, then ``artifact_evaluation`` and
 ``activation``, ``serving_config``, ``samples_config`` and ``served``; a failed key keeps the keys before it.
 
 **Errors:**
@@ -221,17 +246,17 @@ Changes one or more settings.
 .. container:: errors
 
    400
-       An empty body, an unknown key, an invalid value, a refused ``recipe`` (also a recipe that does not implement the
-       scenario's ``training_mode``), a component without a trainer, a field that the runtime refuses, ``served`` that
-       the runtime cannot hold or whose bytes are missing, or a service without control.
+       An empty body, an unknown key, an invalid value, ``training_mode`` (mount a recipe with
+       ``config.training_mode`` instead), a refused ``recipe`` (also a recipe whose stages do not implement its
+       training mode, or a training recipe with named calls and ``training_mode: auto``), a component without a
+       trainer, a field that the runtime refuses, ``served`` that the runtime cannot hold or whose bytes are missing,
+       or a service without control.
    403
        ``recipe`` without the service token.
    404
        An unknown artifact in ``served``.
    409
        ``served`` while a training commit waits.
-   501
-       A training mode that the pipeline does not support.
 
 Restore a commit
 ----------------
@@ -343,8 +368,7 @@ Give the recipe a command
 
    **Served by:** `control <services.rst#control>`__
 
-Gives the scenario's recipe a command, such as a retry of a step that the recipe waits on. A recipe names its own
-commands. A recipe that names none refuses every command.
+Start a run, choose the next step or manage an active run. `Read the client contract`_ for available commands.
 
 **Request:**
 
@@ -359,18 +383,119 @@ commands. A recipe that names none refuses every command.
    * - ``arguments``
      - Optional object. The recipe defines its keys. Default: ``{}``.
    * - ``component``
-     - The component whose recipe gets the command. Required when the scenario trains more than one component.
+     - The component whose recipe gets the command. Required when the scenario has several trainers.
+
+To start a named recipe, send ``run`` with ``arguments.name``, ``arguments.request_id`` and an optional
+``arguments.inputs`` object. Use a new nonempty request ID of at most 256 characters for each start.
+The name must be an entrypoint. One trainer takes one tree of calls at a time.
+The example assumes the `isolated SFT recipe <../user-guide/recipes/recipe-file.rst#train-one-isolated-candidate>`__.
+
+.. code:: json
+
+   {"command": "run", "arguments": {
+     "name": "fit", "request_id": "fit-1", "inputs": {"start": "M0", "samples": ["sample-1"]}
+   }}
+
+If the response is lost, see `Find a run by request ID`_ or resend the same command. The same ID, name
+and inputs return the current status without starting another run. A different name or different inputs
+with that ID fail.
+
+To start only on a specific mount, include ``arguments.expected_recipe_sha256``. Compute it from the full
+``recipe`` object in the scenario settings. In Python, use
+``hashlib.sha256(json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode()).hexdigest()``.
+Reef checks the digest and starts the run under the same scenario lock. A different or missing mount
+returns 400 without using the request ID.
+
+For other commands on named recipes, guard the request with ``arguments.expected_run_id`` for the active
+call and ``arguments.expected_step`` for its step number. Read the current values from
+``status.procedure.procedure.active_run_id`` and ``status.procedure.number``. Both guards are optional.
+Omit ``expected_run_id`` when there is no active call. A delayed command with a stale guard fails.
+
+- ``step`` gives a waiting ``Directed`` call its next ``kind`` and ``request``, with an optional ``note``.
+  ``finish`` ends that call with a required ``reason``. A waiting parent then resumes.
+- ``retry`` makes a new attempt at a paused step and uses one more action. It can start a new job.
+- ``stop`` stops the entire tree. If you supply ``expected_run_id``, the root must be active and the
+  ID must match it. A child ID is refused. To stop the whole tree while a child is active, omit
+  ``expected_run_id``. Cancel work already in progress separately.
+- ``restart`` makes a stopped runner wait for a new start. It keeps the last tree and trigger cursor.
+  A trigger can start a new run on the next poll.
+
+For an `older single-recipe file <../user-guide/recipes/recipe-file.rst#older-recipe-files>`__,
+``step`` accepts ``expected_step``. Use ``restart`` when no step runs to start the recipe from the
+beginning. Read the new step number before sending another command.
 
 **Response:** 200 with ``{scenario, status}``. ``status`` is the recipe's status after the command.
+An accepted command can still be running. Poll the client contract to check its result.
 
 **Errors:**
 
 .. container:: errors
 
    400
-       The recipe does not name the command, or the scenario trains several components and ``component`` is absent.
+       The recipe refuses the command or its arguments, a new start conflicts with an active call, a request
+       ID conflicts with a previous start, or the scenario has several trainers and ``component`` is absent.
+       A stale run ID or step number leaves the run unchanged.
    404
        Unknown scenario.
+
+Read a recipe run
+-----------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/recipe/runs/{run_id}``
+
+   **Served by:** `control <services.rst#control>`__
+
+Look up a named recipe run by its ``run_id`` from ``status.procedure.procedure.runs``. A child ID returns
+the same tree as its root ID. The lookup also works after a run leaves the ten recent summaries in
+``status.procedure.procedure.history``.
+
+**Request:** No body. The ``component`` query parameter selects the trainer and is required when the
+scenario has several trainers.
+
+**Response:** 200 with ``Cache-Control: no-store`` and ``{request_id, source, actions, runs}``.
+``source`` is ``manual`` or ``trigger``. ``actions`` counts child calls, external steps and retries across the tree.
+Each entry of ``runs`` gives ``run_id``, ``parent_run_id`` (null for the root), ``name``, ``status``, ``result`` and
+``error``. The root comes first. Control keeps recipe inputs and replay state private.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       The component has no trainer, the scenario has several trainers and ``component`` is absent, or the
+       request includes both a run ID and ``request_id``.
+   404
+       Unknown scenario or run ID on the selected trainer.
+
+Find a run by request ID
+------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/recipe/runs``
+
+   **Served by:** `control <services.rst#control>`__
+
+Recover a manual start by its original ``request_id``, even after the run leaves the ten recent summaries.
+For runs archived before request lookup was available, only those ten summaries can be searched by
+request ID. Use `Read a recipe run`_ for older runs or runs started by a trigger.
+
+**Request:** No body. Supply one ``request_id`` query parameter, for example
+``/reef/scenarios/math/recipe/runs?request_id=fit-1``. Include ``component`` when the scenario has
+several trainers.
+
+**Response:** 200 with the same tree as `Read a recipe run`_.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       Missing, repeated or invalid ``request_id``, or a missing or invalid trainer selection.
+   404
+       Unknown scenario or no matching manual run on the selected trainer.
 
 Archive a scenario
 ------------------

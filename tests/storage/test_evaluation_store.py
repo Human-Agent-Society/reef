@@ -6,6 +6,7 @@ from dataclasses import replace
 import pytest
 from sqlalchemy.schema import DropTable
 
+from reef.control.operations.evaluation_results import evaluation_stop_reason
 from reef.core.errors import ScenarioDeletedError
 from reef.core.evaluation import (
     ArtifactEvaluationRequest,
@@ -18,6 +19,7 @@ from reef.core.evaluation import (
     RolloutScores,
 )
 from reef.storage.scenario.evaluations import (
+    EvaluationRecipeCall,
     EvaluationStart,
     EvaluationStartConflictError,
     EvaluationStateConflictError,
@@ -161,9 +163,34 @@ def test_the_evaluation_list_can_omit_digests_without_changing_the_stored_reques
                 return super().newest(limit=limit)
 
         legacy = LegacyStore(
-            evaluations.database, evaluations.table, evaluations.starts, evaluations.digests, evaluations.progress
+            evaluations.database,
+            evaluations.table,
+            evaluations.starts,
+            evaluations.digests,
+            evaluations.progress,
+            evaluations.recipe_calls,
+            evaluations.stop_reasons,
         )
         assert legacy.newest_for_list(limit=1) == (created,)
+
+
+def test_an_evaluation_keeps_the_recipe_call_that_started_it_through_each_read_and_state(storage):
+    call = EvaluationRecipeCall("weights", "step-0-0")
+    with closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        started = evaluations.create(
+            evaluation_id="e1", owner="service-a", request=REQUEST, created_at=10.0, recipe_call=call
+        )
+        client = evaluations.create(evaluation_id="e2", owner="service-a", request=REQUEST, created_at=11.0)
+        assert (started.recipe_call, client.recipe_call) == (call, None)
+        assert started.to_json()["recipe_call"] == {"trainer": "weights", "call_id": "step-0-0"}
+        finished = evaluations.finish("e1", result=RESULT, finished_at=12.0)
+        assert finished.recipe_call == call
+        assert evaluations.read("e1") == finished
+        assert [stored.recipe_call for stored in evaluations.newest_for_list(limit=2)] == [None, call]
+        assert [stored.recipe_call for stored in evaluations.read_for_list(["e1", "e2"])] == [call, None]
+    with pytest.raises(ValueError, match="call_id is a non-empty string"):
+        EvaluationRecipeCall("", "")
 
 
 def test_a_request_and_settings_stored_before_the_sandbox_rename_still_read():
@@ -252,6 +279,84 @@ def test_the_store_gives_the_kept_progress_of_the_end_that_the_evaluation_has(st
         assert evaluations.ended_progress(["e1"]) == {}
         evaluations.finish("e1", result=RESULT, finished_at=30.0)
         assert evaluations.ended_progress(["e1"]) == {}
+
+
+def test_a_failed_evaluation_keeps_its_stop_reason_until_it_reopens(storage):
+    with closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        evaluations.create(evaluation_id="e1", owner="service-a", request=REQUEST, created_at=10.0)
+        with pytest.raises(ValueError, match="stop_reason"):
+            evaluations.fail("e1", error="the text is free", finished_at=12.0, stop_reason="paused")
+        assert evaluations.read("e1").state == "running", "a refused reason changes nothing"
+        stopped = evaluations.fail("e1", error="the text is free", finished_at=12.0, stop_reason="failure_stop")
+        assert (stopped.stop_reason, stopped.error) == ("failure_stop", "the text is free")
+        assert evaluations.read("e1") == stopped
+        assert evaluations.newest(limit=1) == (stopped,) and evaluations.newest_for_list(limit=1) == (stopped,)
+        assert "stop_reason" not in stopped.to_json()
+        # A reopened evaluation has no reason, and a failure for another cause stores none.
+        assert evaluations.reopen("e1").stop_reason is None
+        assert evaluations.fail("e1", error="the candidate did not load", finished_at=20.0).stop_reason is None
+        assert evaluations.read("e1").stop_reason is None
+        assert evaluations.reopen("e1").state == "running"
+        assert evaluations.fail("e1", error="cancelled", finished_at=30.0, stop_reason="cancelled").stop_reason == (
+            "cancelled"
+        )
+    with pytest.raises(ValueError, match="only when it failed"):
+        StoredEvaluation("e2", "service-a", REQUEST, "running", 10.0, stop_reason="cancelled")
+
+
+def test_a_stop_reason_survives_a_restart_and_an_older_database_gets_its_table(open_durable_storage):
+    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        evaluations.create(evaluation_id="old", owner="service-a", request=REQUEST, created_at=10.0)
+        old = evaluations.fail("old", error="cancelled by request", finished_at=12.0)
+        # A database of an older Reef has no table of stop reasons.
+        with evaluations.database._transaction(write=True) as connection:
+            connection.execute(DropTable(evaluations.stop_reasons))
+    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        assert evaluations.read("old") == old and old.stop_reason is None
+        evaluations.create(evaluation_id="new", owner="service-a", request=REQUEST, created_at=20.0)
+        evaluations.fail("new", error="cancelled by request", finished_at=22.0, stop_reason="cancelled")
+    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        assert evaluations.read("new").stop_reason == "cancelled"
+        # An older Reef reopens the evaluation: it changes the evaluation's row and leaves the reason's row.
+        table = evaluations.table.table
+        with evaluations.database._transaction(write=True) as connection:
+            connection.execute(
+                table.update()
+                .where(evaluations.table.condition(), table.c.evaluation_id == "new")
+                .values(state="running", finished_at=None, error=None)
+            )
+        reopened = evaluations.read("new")
+        assert (reopened.state, reopened.stop_reason) == ("running", None)
+        assert evaluations.newest(limit=2)[0] == reopened
+        # The older Reef fails it again, at another time. The reason of the first end does not apply to this end.
+        with evaluations.database._transaction(write=True) as connection:
+            connection.execute(
+                table.update()
+                .where(evaluations.table.condition(), table.c.evaluation_id == "new")
+                .values(state="failed", finished_at=40.0, error="the candidate did not load")
+            )
+        assert evaluations.read("new").stop_reason is None
+        # The older Reef can also end it again at the time of the first end, for another cause. The row still does
+        # not apply: its error is not the error of this end, so a retry reads the reason from this error.
+        with evaluations.database._transaction(write=True) as connection:
+            connection.execute(
+                table.update()
+                .where(evaluations.table.condition(), table.c.evaluation_id == "new")
+                .values(finished_at=22.0, error="too many rollouts failed: 7 of 10 ended (70%), over the limit of 50%")
+            )
+        failure_stop = evaluations.read("new")
+        assert (failure_stop.finished_at, failure_stop.stop_reason) == (22.0, None)
+        assert evaluation_stop_reason(failure_stop) == "failure_stop"
+        # This Reef then ends it with a reason, and the old row does not get in the way.
+        evaluations.reopen("new")
+        assert evaluations.fail("new", error="lost", finished_at=50.0, stop_reason="rollouts_lost").stop_reason == (
+            "rollouts_lost"
+        )
+        assert evaluations.read("new").stop_reason == "rollouts_lost"
 
 
 def test_evaluations_survive_a_restart(open_durable_storage):

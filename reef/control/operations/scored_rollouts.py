@@ -11,8 +11,9 @@ The request is ``{evaluation_id, name, min_score?}``:
 - ``min_score``: the lowest score of a rollout that the run keeps. Without it, the run keeps every scored rollout.
 
 The run writes the trajectories of the scored attempt of each kept rollout as trajectory items of the scenario's
-owner, in a new trajectory set. The result is ``{set, read, kept}``: the set's name, by which a training request names
-it, the scored rollouts that the run read, and the rollouts that it kept.
+owner, in a new trajectory set. The result gives the set's name (``set``), the counts of scored rollouts read
+(``read``) and kept (``kept``), and the number of trajectories written (``trajectory_count``). One rollout can have
+several scored conversations.
 """
 
 from __future__ import annotations
@@ -78,7 +79,7 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
             source_key=f"recipe-run:{scenario}:{run_id}",
             attributes={"title": name, "source": source},
         )
-        read = kept = 0
+        read = kept = trajectory_count = 0
         for item in self.reads.exported_rollouts(scenario, evaluation_id) or ():
             result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" else None
             score = None if result is None else result.score.value
@@ -104,7 +105,13 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
                     for conversation, trajectory in enumerate(scored)
                 ],
             )
-        self.results[(scenario, run_id)] = {"set": written.name, "read": read, "kept": kept}
+            trajectory_count += len(scored)
+        self.results[(scenario, run_id)] = {
+            "set": written.name,
+            "read": read,
+            "kept": kept,
+            "trajectory_count": trajectory_count,
+        }
 
     def end(self, scenario: str, owner: str, run_id: str) -> Mapping[str, JsonValue] | None:
         result = self.results.get((scenario, run_id))

@@ -567,7 +567,12 @@ class EvaluationRolloutWorker(QueueWorker):
         and do not fill each serving slot of inference with the same start. A rollout that stops waiting cancels its
         item, so that inference does not start the candidate for a rollout that is gone."""
         item_id = f"{SERVE_ARTIFACT_KIND}:{uuid.uuid4().hex}"
-        candidate = ServeArtifactRequest(ArtifactSelection.from_dict(rollout.selection), rollout.component)
+        candidate = ServeArtifactRequest(
+            ArtifactSelection.from_dict(rollout.selection),
+            rollout.component,
+            rollout.serving_config,
+            rollout.evaluation_id,
+        )
         serial_key = f"{SERVE_ARTIFACT_KIND}:{rollout.scenario}:{rollout.artifact_id}"
         self.queue.append(
             SERVE_ARTIFACT_KIND_CONTRACT.new_work(

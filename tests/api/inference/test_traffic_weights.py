@@ -13,8 +13,11 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.api.inference.served_artifacts import ArtifactEcho, two_artifacts
 from tests.support.serving import wait_for_serving
 
-from reef.api.app import create_app
-from reef.api.inference.service import (
+from reef.control.api.app import create_app
+from reef.control.dispatcher import Dispatcher
+from reef.core.records_types import AgentRecord
+from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
+from reef.inference.api.service import (
     ARTIFACT_HEADER,
     BUCKET_COUNT,
     RECORD_HEADER,
@@ -22,9 +25,6 @@ from reef.api.inference.service import (
     build_inference_app,
     conversation_bucket,
 )
-from reef.control.dispatcher import Dispatcher
-from reef.core.records_types import AgentRecord
-from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
 from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.interfaces import FixedEngineClients, full_weight_name
 from reef.storage.sql.coordination.store import memory_coordination

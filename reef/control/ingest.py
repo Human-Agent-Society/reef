@@ -12,6 +12,7 @@ from dataclasses import replace
 from typing import Any
 
 from reef.control.scenario.scenario import Scenario
+from reef.control.trainers.recipe_calls import RecipeCall
 from reef.control.trainers.trainer import Trainer
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import ReportValidationError, validate_report_payload
@@ -71,6 +72,16 @@ def file_request(
         if not retry and not trainers:
             raise ValueError("explicit training requests require a training backend")
         request = TrainingRequest.from_json(payload, request_id=request_id)
+        if request.isolated and not retry:
+            # A harness continues its previous job's method state even when given a different starting tree.
+            if len(trainers) != 1 or current.training_component is None:
+                raise ValueError("isolated training requires a single weight trainer")
+            trainer = trainers[0].pipeline.store.trainer
+            prefix = RecipeCall.training_prefix(current.name) + RecipeCall.key_prefix(trainer)
+            if not request_id.startswith(prefix) or request_id == prefix:
+                raise ValueError("only this scenario's recipe can request isolated training")
+            if not current.store.durable:
+                raise ValueError("isolated training requires a durable commit history")
         sets = request_sets(payload.get("sets"))
         if sets and queued is not None:
             queued_samples = request_of(queued).samples
@@ -86,10 +97,17 @@ def file_request(
             if refusal is not None:
                 raise ValueError(refusal)
             check_request(trainers, request)
-            if request.train_from is not None and not any(
-                row["artifact_id"] == request.train_from for row in current.artifact_rows()
-            ):
-                raise ValueError(f"train_from names no artifact of the scenario: {request.train_from!r}")
+            if request.train_from is not None:
+                start = next(
+                    (row for row in current.artifact_rows() if row["artifact_id"] == request.train_from), None
+                )
+                if start is None:
+                    raise ValueError(f"train_from names no artifact of the scenario: {request.train_from!r}")
+                if start.get("isolated") and not request.isolated:
+                    # A live child would bypass the candidate's activation guard on its first checkpoint.
+                    selected = current.artifact_status()[start["component"]]
+                    if request.train_from not in (selected["training_start"], selected["active"]):
+                        raise ValueError("select this isolated candidate for activation or training before live use")
         return current.training_requests.file(request)
     except RecordConflictError:
         current.operations.increment("ingest/rejected_conflict_total")

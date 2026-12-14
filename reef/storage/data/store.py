@@ -29,9 +29,9 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, Literal, Self, get_args
 
-from reef.core.errors import ReefError
+from reef.core.errors import MissingResourceError, ReefError, ResourceConflictError
 from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTotals
-from reef.core.job_data import JobData, Sample, TaskFiles
+from reef.core.job_data import JobData, TaskFiles
 from reef.core.plugins import Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType, stored_record_artifact_id
 from reef.core.trajectory.index import RecordLink, TrajectoryIndex, declared_parent
@@ -41,11 +41,12 @@ from reef.storage.data.job_data import (
     JOB_DATA_PREFIX,
     JobDataReader,
     JobDataRef,
+    SampleBatches,
     job_data_key,
     job_data_kind,
     job_task_files,
     write_job_data,
-    write_job_data_rows,
+    write_job_data_batches,
 )
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
 from reef.storage.data.task_collections import TaskCollection, check_names
@@ -64,20 +65,23 @@ MAX_QUERY_LIMIT = 1000
 #: The task directories that a data store reads from the task file store at the same time. A remote store downloads
 #: each directory, and one download at a time takes minutes for some thousand tasks.
 TASK_PATH_READERS = 8
+#: The batches of a job's samples that a data store reads at the same time by default (``storage.job_data_writers``,
+#: ``write_job_directory_batches``). Each holds its batch in memory until it is written.
+JOB_DATA_WRITERS = 4
 
 
 logger = logging.getLogger(__name__)
 
 
-class ItemConflictError(ReefError):
+class ItemConflictError(ResourceConflictError):
     """An item ID that the owner already stores with other content."""
 
 
-class ItemNotFoundError(ReefError):
+class ItemNotFoundError(MissingResourceError):
     """An item ID that the owner does not store."""
 
 
-class SetNotFoundError(ReefError):
+class SetNotFoundError(MissingResourceError):
     """A set name of a kind that the owner has no stored set for (``StoredSet``)."""
 
 
@@ -718,10 +722,15 @@ class DataStore(Plugin, JobDataReader, ABC):
     * ``release(owner, scenario, kind, name, split)`` ends the hold in ``split`` and its uses, and returns True, or
       returns False when the scenario does not hold the set in that split.
     * ``holds(owner, scenario)`` returns the holds of ``scenario``, in the order of their kinds and names.
-    * ``sets(owner, kind, scenario, before, limit)`` returns the sets of ``kind`` (a key of ``HOLD_ITEM_KINDS``) that
-      have an item of ``owner``, as ``ItemGroup`` with the set's name as ``value``: newest first by
-      ``first_sequence``, only those with ``first_sequence < before`` when ``before`` is given, at most ``limit``.
-      With ``scenario``, a set has only the items that the scenario uses, and a set without one is left out.
+    * ``sets(owner, kind, scenario, before, before_name, limit)`` returns the sets of ``kind`` (a key of
+      ``HOLD_ITEM_KINDS``) that have an item of ``owner``, as ``ItemGroup`` with the set's name as ``value``, at most
+      ``limit``. The order is newest first by ``first_sequence``, then by name in code point order: an item in
+      several sets is the first item of each of them. With ``before``, it returns only the sets with
+      ``first_sequence < before``. With ``before_name`` too, it also returns the sets with ``first_sequence ==
+      before`` whose name follows ``before_name``. A caller that gives the ``first_sequence`` and the name of the last
+      set of each page as ``before`` and ``before_name`` gets each set once. With ``scenario``, a set has only the
+      items that the scenario uses, and a set without one is left out. The set listing route gives ``before_name``
+      only when its client sends it, so an override of ``sets`` without it serves each other listing.
     * ``create_set(owner, kind, name, source_key, attributes)`` makes the stored set (``StoredSet``, RFC #2047)
       and returns it with True. ``name`` None gives the set a new UUID as its name. When the owner has a set of
       ``kind`` with ``source_key`` already, or with ``name``, the store writes nothing and returns that set with
@@ -826,8 +835,9 @@ class DataStore(Plugin, JobDataReader, ABC):
 
     * ``write_job_directory(data)`` writes the directory of ``data`` if the store does not hold it, records its use,
       and returns its reference.
-    * ``write_job_directory_rows(data_id, rows)`` does the same for the samples of ``rows``, which it reads once and
-      one at a time. The caller gives an iterator when the job's samples do not fit in memory together.
+    * ``write_job_directory_batches(data_id, batches, workers)`` does the same for the samples of ``batches``, which
+      ``workers`` threads read at once, one batch each. The caller gives batches when the job's samples do not fit
+      in memory together.
     * ``open_job_directory(value)`` gives the reference that ``JobDataRef.to_dict`` wrote, and records its use. It
       reads and copies no file.
     * The store is the ``JobDataReader`` of these references. ``job_directory(uri)`` gives the local copy of a
@@ -861,6 +871,7 @@ class DataStore(Plugin, JobDataReader, ABC):
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> Self:
         """Build the store a deployment names.
 
@@ -869,7 +880,7 @@ class DataStore(Plugin, JobDataReader, ABC):
         partition of each owner (``task_partition``); the caller owns it and closes it. ``segments`` is the
         ``storage.segment_backend`` store, or None when it is unset; a store can keep large content there, in the
         partition of each owner. The data store owns it and closes it with itself. ``job_directory_ttl_seconds`` is
-        ``storage.job_directory_ttl_s``.
+        ``storage.job_directory_ttl_s``, and ``job_data_writers`` is ``storage.job_data_writers``.
         """
 
     @abstractmethod
@@ -1119,11 +1130,12 @@ class DataStore(Plugin, JobDataReader, ABC):
         *,
         scenario: str | None = None,
         before: int | None = None,
+        before_name: str | None = None,
         limit: int = MAX_QUERY_LIMIT,
     ) -> tuple[ItemGroup, ...]:
         """The sets of ``kind`` that have an item of ``owner`` (see the class). The default reads every page of
         ``query`` of the set's item kind without content; a store can read the sets at once."""
-        check_sets(owner, kind, scenario, before, limit)
+        check_sets(owner, kind, scenario, before, before_name, limit)
         found: dict[str, ItemGroup] = {}
         after = 0
         while page := self.query(owner, kind=HOLD_ITEM_KINDS[kind], scenario=scenario, after=after, content=False):
@@ -1136,8 +1148,14 @@ class DataStore(Plugin, JobDataReader, ABC):
                         else replace(group, item_count=group.item_count + 1, last_sequence=item.sequence)
                     )
             after = page[-1].sequence
-        newest = sorted(found.values(), key=lambda group: group.first_sequence, reverse=True)
-        return tuple(group for group in newest if before is None or group.first_sequence < before)[:limit]
+        in_order = sorted(found.items(), key=lambda named: (-named[1].first_sequence, named[0]))
+        return tuple(
+            group
+            for name, group in in_order
+            if before is None
+            or group.first_sequence < before
+            or (before_name is not None and group.first_sequence == before and name > before_name)
+        )[:limit]
 
     def maintain(self) -> None:
         """Do the store's periodic work: delete the job data directories that no job used for the time to live, and
@@ -1152,6 +1170,8 @@ class DataStore(Plugin, JobDataReader, ABC):
     task_files: TaskFileStore
     #: How long the store keeps a job data directory that no job used, in seconds.
     job_directory_ttl_seconds: float
+    #: The batches that ``write_job_directory_batches`` reads at the same time, a positive int.
+    job_data_writers: int
 
     @abstractmethod
     def write_job_directory_use(self, key: str, time: float) -> None: ...
@@ -1198,19 +1218,21 @@ class DataStore(Plugin, JobDataReader, ABC):
                     uri = self.job_directories.write_directory(name, directory)
         return JobDataRef(uri, key, data.data_id, data.sample_count, job_data_kind(data), self)
 
-    def write_job_directory_rows(self, data_id: str, rows: Iterable[Sample]) -> JobDataRef:
-        """The reference of the job data directory of ``rows``, under the data ID ``data_id``.
+    def write_job_directory_batches(
+        self, data_id: str, batches: SampleBatches, workers: int | None = None
+    ) -> JobDataRef:
+        """The reference of the job data directory of ``batches``, under the data ID ``data_id``.
 
-        The samples of ``rows`` are read once, in job order, and one at a time, so the call holds no more of them
-        than its caller does. Their key is known only after the last row, so the call always writes a local
+        ``workers`` threads, or ``job_data_writers`` when it is None, read the batches at once (``write_job_data_batches``), so the call holds at most
+        ``workers`` batches. The key is known only after the last batch, so the call always writes a local
         directory, and keeps it in the segment store only when the store does not hold that key yet
         (``job_directory_use``).
 
-        It raises what ``write_job_data_rows`` raises, and then writes nothing to the segment store.
+        It raises what ``write_job_data_batches`` raises, and then writes nothing to the segment store.
         """
         with tempfile.TemporaryDirectory() as staging:
             directory = Path(staging) / "job-data"
-            written = write_job_data_rows(rows, directory)
+            written = write_job_data_batches(batches, directory, self.job_data_writers if workers is None else workers)
             name = f"{JOB_DATA_PREFIX}/{written.key}"
             with self.job_directory_use(written.key):
                 uri = self.job_directories.read_directory_uri(name)
@@ -1300,13 +1322,15 @@ def in_set(metadata: Mapping[str, Any], set_kind: str, name: str) -> bool:
     return found is not None and found[0] == set_kind and name in found[1]
 
 
-def check_sets(owner: str, kind: object, scenario: object, before: object, limit: object) -> None:
+def check_sets(owner: str, kind: object, scenario: object, before: object, before_name: object, limit: object) -> None:
     """Raise ``ValueError`` unless the arguments of ``DataStore.sets`` are valid."""
     check_filters(owner, None, scenario, None, None, 0)
     if kind not in HOLD_ITEM_KINDS:
         raise ValueError(f"a set kind is one of {', '.join(HOLD_ITEM_KINDS)}, got {kind!r}")
     if before is not None and (isinstance(before, bool) or not isinstance(before, int) or before < 1):
         raise ValueError("before must be a positive int")
+    if before_name is not None and (before is None or not isinstance(before_name, str) or not before_name):
+        raise ValueError("before_name must be a non-empty string, and it needs before")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_QUERY_LIMIT:
         raise ValueError(f"limit must be an int from 1 to {MAX_QUERY_LIMIT}")
 
@@ -1465,13 +1489,17 @@ class MemoryDataStore(DataStore):
     """
 
     def __init__(
-        self, task_files: TaskFileStore, job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS
+        self,
+        task_files: TaskFileStore,
+        job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
         self.task_files = task_files
         self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
         self.job_directories = LocalSegmentStore(self.private_job_directory)
         self.job_directory_lock = RLock()
         self.job_directory_ttl_seconds = job_directory_ttl_seconds
+        self.job_data_writers = job_data_writers
         self.job_directory_uses: dict[str, float] = {}
         self.items: dict[str, dict[str, StoredItem]] = {}
         self.trajectories: dict[tuple[str, str], TrajectoryIndex] = {}
@@ -1616,10 +1644,11 @@ class MemoryDataStore(DataStore):
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> Self:
         if config:
             raise PluginConfigError(f"MemoryDataStore takes no config, got {', '.join(sorted(map(str, config)))}")
-        return cls(task_files, job_directory_ttl_seconds)
+        return cls(task_files, job_directory_ttl_seconds, job_data_writers)
 
     def write_job_directory_use(self, key: str, time: float) -> None:
         with self.job_directory_lock:

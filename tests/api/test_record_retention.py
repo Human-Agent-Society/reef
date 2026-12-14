@@ -9,7 +9,6 @@ import pytest
 from aiohttp import web
 from sqlalchemy.exc import OperationalError
 
-from reef.api.assembly import server as assembly
 from reef.artifact import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings, recipe_owned_config
@@ -17,6 +16,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.scenario_deletes import DELETES_QUEUE
 from reef.core import AgentRecord, RequestType
+from reef.deploy.server import startup as assembly
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import LocalTaskFileStore, TaskFileStore
 from reef.storage.scenario.record_items import record_item
@@ -64,7 +64,7 @@ def test_service_runs_retention_retries_failure_and_stops_on_cleanup(tmp_path, m
     data = SQLiteDataStore(tmp_path / "data", task_files)
     dispatcher = retention_dispatcher(tmp_path, data, task_files)
     monkeypatch.setattr(assembly, "build_dispatcher", lambda *args, **kwargs: dispatcher)
-    monkeypatch.setattr("reef.api.app._RECORD_RETENTION_INTERVAL_SECONDS", 0.005)
+    monkeypatch.setattr("reef.control.api.app._RECORD_RETENTION_INTERVAL_SECONDS", 0.005)
     original = dispatcher.prune_record_archives
     attempts = []
 

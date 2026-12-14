@@ -11,7 +11,7 @@ to a scenario, or removes one, follows the same order:
    ``SYNC_WAIT_SECONDS`` for the syncs to end. The response says whether they ended (``synced``); a sync that did
    not end runs when control takes it, or when the scenario opens.
 
-No aiohttp types appear here. ``reef.api.routes.data`` adapts it to HTTP.
+No aiohttp types appear here. ``reef.control.api.routes.data`` adapts it to HTTP.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from harbor.models.task.task import Task as HarborTaskLoader
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_archive
 from reef.control.scenario.live_objects import refuses_images
-from reef.core.errors import ReefError
+from reef.core.errors import ServiceUnavailableError
 from reef.core.job_data import TrajectorySample
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.core.trajectory.atif import has_image_content
@@ -51,6 +51,7 @@ from reef.storage.data.store import (
     check_item_id,
     check_owner,
     check_scenarios,
+    check_sets,
     created_metadata,
     held_sets,
     patched_metadata,
@@ -67,7 +68,7 @@ SYNC_WAIT_SECONDS = 30.0
 SYNC_POLL_SECONDS = 0.05
 
 
-class DataStoreUnavailableError(ReefError):
+class DataStoreUnavailableError(ServiceUnavailableError):
     """The deployment has no data store, so it serves no data route."""
 
 
@@ -504,18 +505,33 @@ def group_items(
 
 
 def set_listing(
-    data: DataAccess, owner: str, *, kind: str, scenario: str | None, before: int | None, limit: int
+    data: DataAccess,
+    owner: str,
+    *,
+    kind: str,
+    scenario: str | None,
+    before: int | None,
+    before_name: str | None,
+    limit: int,
 ) -> dict[str, Any]:
     """The sets of ``kind`` that have an item of ``owner`` (``DataStore.sets``), with only the items that
-    ``scenario`` uses when it is given, newest first: ``{owner, sets, next}``. Each set is ``{name, item_count,
+    ``scenario`` uses when it is given, newest first: ``{owner, sets, next, next_name}``. Each set is ``{name, item_count,
     first_sequence, last_sequence, metadata, source_key, attributes, created_at}``, where ``metadata`` is the
     metadata of its first item. ``source_key``, ``attributes`` and ``created_at`` are those of the stored set
     (``StoredSet``), or null for a set that has none.
 
-    ``next`` is the ``before`` of the next page, or null after the last set.
+    ``next`` and ``next_name`` are the ``before`` and the ``before_name`` of the next page, or null after the last
+    set. A caller that gives both gets each set once. A caller that gives only ``next`` misses each other set that
+    begins with the same item as the last set of the page.
     """
+    # Check here too, so that a store with an older ``sets`` refuses a bad request as a store of Reef does.
+    check_sets(owner, kind, scenario, before, before_name, limit)
     store = data.require_store()
-    found = store.sets(owner, kind, scenario=scenario, before=before, limit=limit)
+    if before_name is None:
+        # A store that overrides ``sets`` without ``before_name`` still serves each listing that does not use it.
+        found = store.sets(owner, kind, scenario=scenario, before=before, limit=limit)
+    else:
+        found = store.sets(owner, kind, scenario=scenario, before=before, before_name=before_name, limit=limit)
     names = [group.value for group in found if group.value is not None]
     stored = {each.name: each for each in store.stored_sets(owner, kind, names=names)} if names else {}
     no_object: dict[str, Any] = {"source_key": None, "attributes": None, "created_at": None}
@@ -533,6 +549,7 @@ def set_listing(
             for group in found
         ],
         "next": found[-1].first_sequence if len(found) == limit else None,
+        "next_name": found[-1].value if len(found) == limit else None,
     }
 
 

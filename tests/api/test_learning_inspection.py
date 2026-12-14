@@ -7,8 +7,8 @@ from dataclasses import replace
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from reef.api.app import create_app
 from reef.artifact import InMemoryRepositoryBackend
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core import AgentRecord, RequestType
