@@ -242,8 +242,9 @@ class HarnessTrainingComponent(LocalJobComponent):
         """The objects that ``settings`` name, built at the first job that names them, then kept.
 
         Raise ``ValueError`` for a method, a scorer, a collector or an evaluation class that ``settings`` cannot
-        build, for a publication policy that ``build_policy`` cannot build with the settings, for a method that runs a coding agent when the deployment has none, and for a job that needs a
-        scorer and names none: a job with that ``harness`` parameter fails its check.
+        build, for a policy that ``build_policy`` cannot build with the settings, for a method that runs a coding
+        agent when the deployment has none, and for a job that needs a scorer and names none: a job with that
+        ``harness`` parameter fails its check.
         """
         key = settings.key()
         built = self.built_objects.get(key)
