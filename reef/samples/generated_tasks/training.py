@@ -363,8 +363,9 @@ class SingleUseTraining(TaskTraining):
         of the jobs before it, so a candidate before the job's first own task belongs to an earlier job that a new
         training start cancelled, and one after it to a job that started before the stage read this end. The end ends
         the uses of its own tasks and of the candidates before them; the use of a later job's task ends with the end
-        of that job. A finished job whose rewards name no candidate, such as a job of imported tasks only, ends no
-        use. A failed job whose rewards name no task ends the use of every candidate.
+        of that job. A job whose rewards name tasks but no candidate, such as a job of imported tasks only, ends no
+        use, whether it finished or failed: the use of a cancelled job's task waits for the end of a later job that
+        trains a task after it. A failed job whose rewards name no task ends the use of every candidate.
         """
         trained = {name: stored[0] for name, stored in items.items() if stored[0].train_count(trainer) > 0}
         first_own = min((sample.sequence for name, sample in trained.items() if name in rewards), default=None)
