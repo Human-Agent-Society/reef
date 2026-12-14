@@ -8,9 +8,9 @@ import json
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from reef.api.app import create_app
-from reef.api.wire import ReportPayload
+from reef.control.api.app import create_app
 from reef.control.dispatcher import build_default_dispatcher
+from reef.core.http.wire import ReportPayload
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -155,7 +155,7 @@ def test_create_and_update_refuse_the_retired_release_id_and_model_keys() -> Non
             update = await client.post("/reef/scenarios/s/update", json={"model": None})
             assert (
                 update.status == 400
-                and "training_mode, artifact_evaluation, activation, serving_config, served, samples_config or recipe"
+                and "artifact_evaluation, activation, serving_config, served, samples_config or recipe"
                 in await update.text()
             )
 

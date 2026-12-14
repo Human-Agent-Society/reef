@@ -139,6 +139,8 @@ class TrainingRequest(Message):
       when present. Left out when empty; missing reads as none.
     - ``train_from`` (string): the non-empty ID of the artifact that the request's job starts from. Left out when
       null; when it is missing, the job starts from the scenario's training start.
+    - ``isolated`` (boolean): true for a recipe's candidate job. Requires ``train_from``. Its checkpoints
+      never activate automatically. Left out when false, the default.
 
     Purpose: control makes it in ``POST /reef/train`` (``reef.control.ingest.file_request``) and in the training
     manager (``from_json``), and files it in the queue (``ScenarioTrainingRequests.file``); control's trainers read the
@@ -155,6 +157,7 @@ class TrainingRequest(Message):
     parameters: Mapping[str, Any] = field(default_factory=dict, hash=False)
     samples: tuple[str, ...] = ()
     train_from: str | None = None
+    isolated: bool = False
 
     @classmethod
     def from_json(cls, value: Mapping[str, Any], *, request_id: str = "") -> Self:
@@ -198,6 +201,11 @@ class TrainingRequest(Message):
         train_from = value.get("train_from")
         if "train_from" in value and (not isinstance(train_from, str) or not train_from):
             raise MessageError("train_from must be a non-empty artifact ID")
+        isolated = value.get("isolated", False)
+        if not isinstance(isolated, bool):
+            raise MessageError("isolated must be a boolean")
+        if isolated and train_from is None:
+            raise MessageError("isolated training requires train_from")
         return cls(
             text=fields["text"],
             session=fields["session"],
@@ -208,6 +216,7 @@ class TrainingRequest(Message):
             parameters=json.loads(encoded),
             samples=tuple(samples),
             train_from=train_from,
+            isolated=isolated,
         )
 
     def to_json(self) -> dict[str, JsonValue]:
@@ -225,4 +234,5 @@ class TrainingRequest(Message):
             **({"parameters": dict(self.parameters)} if self.parameters else {}),
             **({"samples": list(self.samples)} if self.samples else {}),
             **({"train_from": self.train_from} if self.train_from else {}),
+            **({"isolated": True} if self.isolated else {}),
         }

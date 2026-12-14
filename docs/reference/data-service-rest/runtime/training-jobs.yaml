@@ -1,0 +1,764 @@
+openapi: 3.1.0
+info:
+  title: Training Jobs
+  version: 1.0.0
+  description: Control submits business requests to Data; Training claims and executes them. Input fields are flattened
+    on submission and returned as a named typed object. Read status or results asynchronously. Worker writes require
+    the current claim; producer changes require incarnation and revision. The URL selects this business resource;
+    requests do not expose storage queue names or message envelopes.
+security:
+- ServiceToken: []
+  Deployment: []
+paths:
+  /internal/v1/training/jobs:
+    post:
+      operationId: runtimeTrainingJobsSubmit
+      summary: Submit training jobs
+      responses:
+        '202': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+        '200': {$ref: '#/components/responses/Resource'}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Submit'}
+  /internal/v1/training/jobs/{job_id}:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    get:
+      operationId: runtimeTrainingJobsRead
+      summary: Read status, input, progress and result
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+  /internal/v1/training/jobs/{job_id}/results:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    get:
+      operationId: runtimeTrainingJobsResults
+      summary: Read the asynchronous result
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Results'}
+        default: {$ref: common.yaml#/components/responses/Error}
+  /internal/v1/training/jobs/claim:
+    post:
+      operationId: runtimeTrainingJobsClaim
+      summary: Claim work permitted for this service
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Assignments'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ClaimRequest'}
+  /internal/v1/training/jobs/{job_id}/start:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeTrainingJobsStart
+      summary: Mark the assignment running
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/WorkerRequest}
+  /internal/v1/training/jobs/{job_id}/heartbeat:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeTrainingJobsHeartbeat
+      summary: Renew the current assignment
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/HeartbeatRequest}
+  /internal/v1/training/jobs/{job_id}/progress:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeTrainingJobsProgress
+      summary: Append typed progress at the next number
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProgressRequest'}
+    get:
+      operationId: runtimeTrainingJobsReadProgress
+      summary: Read progress
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProgressPage'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      description: after is exclusive, starts at -1, and resumes from next_number without adding one. An empty page
+        echoes after.
+      parameters:
+      - name: after
+        in: query
+        schema: {type: integer, minimum: -1, default: -1}
+      - name: limit
+        in: query
+        schema: {type: integer, minimum: 1, maximum: 1000, default: 500}
+      - name: incarnation
+        in: query
+        required: true
+        schema: {type: string, format: uuid}
+  /internal/v1/training/jobs/{job_id}/complete:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeTrainingJobsComplete
+      summary: Complete with the typed result
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CompleteRequest'}
+  /internal/v1/training/jobs/{job_id}/fail:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeTrainingJobsFail
+      summary: Record failure and optionally retry
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/FailRequest}
+  /internal/v1/training/jobs/{job_id}/release:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeTrainingJobsRelease
+      summary: Return the assignment
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/ReleaseRequest}
+  /internal/v1/training/jobs/{job_id}/cancel:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeTrainingJobsCancel
+      summary: Cancel the resource at the observed revision
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/CancelRequest}
+  /internal/v1/training/jobs/{job_id}/retry:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeTrainingJobsRetry
+      summary: Retry a failed resource at the observed revision
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/RetryRequest}
+  /internal/v1/training/jobs/search:
+    post:
+      operationId: runtimeTrainingJobsSearch
+      summary: Search resources
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ResourcePage'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SearchRequest'}
+      description: after_sequence is exclusive creation order. Continue from the last item created_sequence.
+  /internal/v1/training/jobs/changes:
+    post:
+      operationId: runtimeTrainingJobsChanges
+      summary: Read changed resources
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ResourcePage'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChangesRequest'}
+      description: after_sequence is exclusive change order. Continue from the last item changed_sequence. This
+        lists current resources, not every historical transition.
+  /internal/v1/training/jobs/read-batch:
+    post:
+      operationId: runtimeTrainingJobsReadBatch
+      summary: Read resources by ID
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BatchResponse'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BatchRequest'}
+      description: Preserves requested ID order and repetitions; missing IDs are omitted.
+  /internal/v1/training/jobs/{job_id}/logs:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeTrainingJobsLogs
+      summary: Logs
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: common.yaml#/components/schemas/LogReceipt}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/LogRequest}
+    get:
+      operationId: runtimeTrainingJobsReadLogs
+      summary: Read logs
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: common.yaml#/components/schemas/LogPage}
+        default: {$ref: common.yaml#/components/responses/Error}
+      description: after is exclusive, starts at -1, and resumes from next_number without adding one. An empty page
+        echoes after.
+      parameters:
+      - name: after
+        in: query
+        schema: {type: integer, minimum: -1, default: -1}
+      - name: limit
+        in: query
+        schema: {type: integer, minimum: 1, maximum: 1000, default: 500}
+      - name: incarnation
+        in: query
+        required: true
+        schema: {type: string, format: uuid}
+      - name: attempt
+        in: query
+        required: true
+        schema: {type: integer, minimum: 1}
+  /internal/v1/training/jobs/{job_id}/metadata:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeTrainingJobsMetadata
+      summary: Metadata
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+              - {$ref: common.yaml#/components/schemas/MetadataRequest}
+              - {$ref: common.yaml#/components/schemas/WorkerMetadataRequest}
+  /internal/v1/training/jobs/{job_id}/failure-annotation:
+    parameters:
+    - {$ref: '#/components/parameters/ResourceId'}
+    post:
+      operationId: runtimeTrainingJobsFailureAnnotation
+      summary: Failure annotation
+      responses:
+        '200': {$ref: '#/components/responses/Resource'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/FailureAnnotationRequest}
+  /internal/v1/training/jobs/cancel-batch:
+    post:
+      operationId: runtimeTrainingJobsCancelBatch
+      summary: Cancel batch
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: common.yaml#/components/schemas/Count}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/CancelBatch}
+  /internal/v1/training/jobs/counts:
+    post:
+      operationId: runtimeTrainingJobsCounts
+      summary: Counts
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: common.yaml#/components/schemas/Counts}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/CountsRequest}
+  /internal/v1/training/jobs/prefix-state-counts:
+    post:
+      operationId: runtimeTrainingJobsPrefixStateCounts
+      summary: Prefix state counts
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: common.yaml#/components/schemas/PrefixCounts}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/PrefixCountsRequest}
+  /internal/v1/training/jobs/page:
+    post:
+      operationId: runtimeTrainingJobsPage
+      summary: Page
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PageResponse'}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/PageRequest}
+components:
+  securitySchemes:
+    ServiceToken:
+      type: http
+      scheme: bearer
+      description: Dedicated service-role credential.
+    Deployment:
+      type: apiKey
+      in: header
+      name: X-Reef-Deployment
+  schemas:
+    Submit:
+      type: object
+      properties:
+        backend: {$ref: common.yaml#/components/schemas/Identifier}
+        start: {$ref: ../messages.schema.json#/$defs/JobPayload/properties/start}
+        data: {$ref: ../messages.schema.json#/$defs/JobPayload/properties/data}
+        parameters: {$ref: ../messages.schema.json#/$defs/JobPayload/properties/parameters}
+        request: {$ref: ../messages.schema.json#/$defs/JobPayload/properties/request}
+        component: {$ref: ../messages.schema.json#/$defs/JobPayload/properties/component}
+        previous_job_id: {$ref: ../messages.schema.json#/$defs/JobPayload/properties/previous_job_id}
+        train_from_artifact_id: {$ref: ../messages.schema.json#/$defs/JobPayload/properties/train_from_artifact_id}
+        model: {$ref: ../messages.schema.json#/$defs/JobPayload/properties/model}
+        scenario: {$ref: common.yaml#/components/schemas/Identifier}
+        job_id: {$ref: common.yaml#/components/schemas/Identifier}
+        ordering_key: {$ref: common.yaml#/components/schemas/Identifier}
+        available_at: {$ref: common.yaml#/components/schemas/UtcTime}
+        max_attempts: {type: integer, minimum: 1}
+      required: [backend, start, data, parameters, scenario]
+      additionalProperties: false
+      description: Omit the resource ID to allocate one. Idempotent retries keep the allocated ID. ordering_key
+        serializes related requests. max_attempts must match deployment policy.
+      examples:
+      - backend: tinker
+        start: snapshot:{"revision":"artifact-a1","root":null}
+        data:
+          data_id: demo:data:1
+          uri: s3://reef-example/job-data
+          key: demo/data/1
+          sample_count: 1
+          kind: trajectory
+        parameters: {}
+        request: null
+        component: weights
+        previous_job_id: null
+        train_from_artifact_id: artifact-a1
+        model: null
+        scenario: demo
+        job_id: trainingjobs-1
+        max_attempts: 3
+    Resource:
+      allOf:
+      - {$ref: common.yaml#/components/schemas/ResourceState}
+      - type: object
+        properties:
+          job_id: {$ref: common.yaml#/components/schemas/Identifier}
+          operation: {$ref: common.yaml#/components/schemas/Identifier}
+          job: {$ref: ../messages.schema.json#/$defs/JobPayload}
+          result:
+            anyOf:
+            - {$ref: ../messages.schema.json#/$defs/JobResult}
+            - {type: 'null'}
+          progress:
+            type: array
+            items: {$ref: ../messages.schema.json#/$defs/StoredCheckpoint}
+        required: [job_id, operation, job, result, progress]
+      unevaluatedProperties: false
+      examples:
+      - job_id: trainingjobs-1
+        status: assigned
+        scenario: demo
+        job:
+          backend: tinker
+          start: snapshot:{"revision":"artifact-a1","root":null}
+          data:
+            data_id: demo:data:1
+            uri: s3://reef-example/job-data
+            key: demo/data/1
+            sample_count: 1
+            kind: trajectory
+          parameters: {}
+          request: null
+          component: weights
+          previous_job_id: null
+          train_from_artifact_id: artifact-a1
+          model: null
+        operation: tinker
+        incarnation: 175565f3-9c90-5d6e-908a-8c3fb544d071
+        revision: 2
+        ordering_key: demo:weights
+        available_at: 1735689600.0
+        created_at: 1735689600.0
+        started_at: 1735689601.0
+        ended_at: null
+        attempt: 1
+        worker_id: worker-1
+        lease_expires_at: 1735689661.0
+        run_scope: null
+        failure_budget:
+          max_attempts: 3
+          charged_attempts: 1
+        release_count: 0
+        deferral_count: 0
+        terminal_reason: null
+        error: null
+        result: null
+        metadata: {}
+        progress: []
+        progress_count: 0
+        submission_mode: append
+        created_sequence: 1
+        changed_sequence: 2
+        lease:
+          token: 8d618af73933ec865b37487c3b1adfe4a65d2b45431031211e1627807703ce13
+          incarnation: 175565f3-9c90-5d6e-908a-8c3fb544d071
+          attempt: 1
+          worker_id: worker-1
+          expires_at: '2025-01-01T00:01:01.000000Z'
+    Projection:
+      allOf:
+      - {$ref: common.yaml#/components/schemas/ResourceState}
+      - type: object
+        properties:
+          job_id: {$ref: common.yaml#/components/schemas/Identifier}
+          operation: {$ref: common.yaml#/components/schemas/Identifier}
+          job: {$ref: ../messages.schema.json#/$defs/EmptyMessage}
+          result:
+            anyOf:
+            - {$ref: ../messages.schema.json#/$defs/JobResult}
+            - {type: 'null'}
+          progress:
+            type: array
+            items: {$ref: ../messages.schema.json#/$defs/StoredCheckpoint}
+        required: [job_id, operation, job, result, progress]
+      unevaluatedProperties: false
+      description: With payload=false, bulk reads return an empty input object and retain the other resource fields.
+    Results:
+      type: object
+      properties:
+        job_id: {$ref: common.yaml#/components/schemas/Identifier}
+        status: {$ref: common.yaml#/components/schemas/Status}
+        scenario: {$ref: common.yaml#/components/schemas/Identifier}
+        result:
+          anyOf:
+          - {$ref: ../messages.schema.json#/$defs/JobResult}
+          - {type: 'null'}
+        error: {type: [string, 'null']}
+        revision: {type: integer, minimum: 1}
+      required: [job_id, status, scenario, result, error, revision]
+      additionalProperties: false
+      examples:
+      - job_id: trainingjobs-1
+        status: finished
+        scenario: demo
+        result:
+          state: finished
+          metrics:
+            loss: 0.25
+        error: null
+        revision: 3
+    ClaimRequest:
+      type: object
+      properties:
+        worker_id: {$ref: common.yaml#/components/schemas/Identifier}
+        limit: {type: integer, minimum: 1, maximum: 16, default: 1}
+        wait_seconds: {type: integer, minimum: 0, maximum: 25, default: 0}
+        lease_seconds: {type: number, exclusiveMinimum: 0}
+        run_scope: {$ref: common.yaml#/components/schemas/Identifier}
+        backends:
+          type: array
+          items: {$ref: common.yaml#/components/schemas/Identifier}
+          minItems: 1
+          uniqueItems: true
+      required: [worker_id, backends]
+      additionalProperties: false
+      description: Only the consumer role can claim these operations. Omitted fixed-operation filters use permitted
+        operations. A long poll holds no storage lock while waiting. lease_seconds, when supplied, must match server
+        policy.
+      examples:
+      - worker_id: training-1
+        backends: [tinker]
+        limit: 1
+        wait_seconds: 10
+    Assignments:
+      type: object
+      properties:
+        assignments:
+          type: array
+          items:
+            allOf:
+            - {$ref: '#/components/schemas/Resource'}
+            - required: [lease]
+          maxItems: 16
+        server_time: {$ref: common.yaml#/components/schemas/UtcTime}
+        poll_after_seconds: {type: number, minimum: 0}
+      required: [assignments, server_time, poll_after_seconds]
+      additionalProperties: false
+    ProgressRequest:
+      type: object
+      properties:
+        claim: {$ref: common.yaml#/components/schemas/Claim}
+        expected_revision: {type: integer, minimum: 1}
+        number: {type: integer, minimum: 0}
+        entry_id: {$ref: common.yaml#/components/schemas/Identifier}
+        progress: {$ref: ../messages.schema.json#/$defs/StoredCheckpoint}
+      required: [claim, number, progress]
+      additionalProperties: false
+      examples:
+      - claim:
+          token: 8d618af73933ec865b37487c3b1adfe4a65d2b45431031211e1627807703ce13
+          incarnation: 175565f3-9c90-5d6e-908a-8c3fb544d071
+          attempt: 1
+          worker_id: worker-1
+        number: 0
+        progress:
+          step: 1
+          path: /training/checkpoints/1
+          content: checkpoint-content-1
+          metrics:
+            loss: 0.25
+          changed_parts: [weights]
+    CompleteRequest:
+      type: object
+      properties:
+        claim: {$ref: common.yaml#/components/schemas/Claim}
+        expected_revision: {type: integer, minimum: 1}
+        result: {$ref: ../messages.schema.json#/$defs/JobResult}
+      required: [claim, result]
+      additionalProperties: false
+      description: The stored operation selects the result type. An equal replay is safe; an obsolete claim conflicts
+        before mutation.
+      examples:
+      - claim:
+          token: 8d618af73933ec865b37487c3b1adfe4a65d2b45431031211e1627807703ce13
+          incarnation: 175565f3-9c90-5d6e-908a-8c3fb544d071
+          attempt: 1
+          worker_id: worker-1
+        result:
+          state: finished
+          metrics:
+            loss: 0.25
+    ResourcePage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            anyOf:
+            - {$ref: '#/components/schemas/Resource'}
+            - {$ref: '#/components/schemas/Projection'}
+          maxItems: 1000
+        has_more: {type: boolean}
+      required: [items, has_more]
+      additionalProperties: false
+    SearchRequest:
+      type: object
+      properties:
+        scenario: {$ref: common.yaml#/components/schemas/Identifier}
+        after_sequence: {type: integer, minimum: 0}
+        limit: {type: integer, minimum: 1, maximum: 200, default: 200}
+        operation: {$ref: common.yaml#/components/schemas/Identifier}
+        id_prefix: {type: string}
+        payload: {type: boolean, default: true}
+      required: []
+      additionalProperties: false
+    ChangesRequest:
+      type: object
+      properties:
+        after_sequence: {type: integer, minimum: 0}
+        limit: {type: integer, minimum: 1, maximum: 1000, default: 1000}
+      required: [after_sequence]
+      additionalProperties: false
+    BatchRequest:
+      type: object
+      properties:
+        ids:
+          type: array
+          items: {$ref: common.yaml#/components/schemas/Identifier}
+          maxItems: 200
+        payload: {type: boolean, default: true}
+      required: [ids]
+      additionalProperties: false
+    BatchResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            anyOf:
+            - {$ref: '#/components/schemas/Resource'}
+            - {$ref: '#/components/schemas/Projection'}
+          maxItems: 200
+      required: [items]
+      additionalProperties: false
+    PageResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Resource'}
+          maxItems: 1000
+      required: [items]
+      additionalProperties: false
+    ProgressPage:
+      type: object
+      properties:
+        entries:
+          type: array
+          items:
+            type: object
+            properties:
+              number: {type: integer, minimum: 0}
+              progress: {$ref: ../messages.schema.json#/$defs/StoredCheckpoint}
+            required: [number, progress]
+            additionalProperties: false
+          maxItems: 1000
+        revision: {type: integer, minimum: 1}
+        next_number: {type: integer, minimum: -1}
+        has_more: {type: boolean}
+      required: [entries, revision, next_number, has_more]
+      additionalProperties: false
+  parameters:
+    ResourceId:
+      name: job_id
+      in: path
+      required: true
+      schema: {$ref: common.yaml#/components/schemas/Identifier}
+  responses:
+    Resource:
+      description: Successful operation.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Resource'}
+x-reef-resource: /training/jobs

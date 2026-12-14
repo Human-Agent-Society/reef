@@ -3,7 +3,7 @@ from __future__ import annotations
 from reef_client.provider_protocol import SSEFrameDecoder
 from tests.support.sse_streams import OPENAI_SSE, FakeStream
 
-from reef.api.streaming import (
+from reef.inference.api.streaming import (
     aggregate_sse_text,
     chat_completion_chunk_identity,
     is_terminal_sse_event,

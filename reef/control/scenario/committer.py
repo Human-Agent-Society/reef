@@ -813,9 +813,13 @@ class ScenarioCommitter:
                 prepared = trainer.prepare_commit(result, correlation_metrics)
                 # The recipe's activation decides whether the step's artifact serves. The training record keeps the
                 # result. The artifact has no ID yet, so the event names the commit.
-                activated = not isinstance(result.publication, NoArtifactPublication) and self.activates(
-                    ArtifactMade(
-                        f"{self.name}:commit:{next_commit_number}", MadeArtifact(component, result.changed_kinds)
+                activated = (
+                    not prepared.isolated
+                    and not isinstance(result.publication, NoArtifactPublication)
+                    and self.activates(
+                        ArtifactMade(
+                            f"{self.name}:commit:{next_commit_number}", MadeArtifact(component, result.changed_kinds)
+                        )
                     )
                 )
                 recorded = self.recorded_retry(prepared, next_commit_number, activated=activated, component=component)
@@ -1025,6 +1029,8 @@ class ScenarioCommitter:
             ),
             metrics=prepared.metrics,
             training_job_id=prepared.training_job_id,
+            train_from=prepared.train_from,
+            isolated=prepared.isolated,
             component=self.component_on_record(component),
             active_artifact=active_artifact,
             active_selection=(
@@ -1243,6 +1249,8 @@ class ScenarioCommitter:
             and record.consumed_ids == prepared.consumed_ids
             and record.metrics == to_json_value(prepared.metrics)
             and record.training_job_id == prepared.training_job_id
+            and record.isolated == prepared.isolated
+            and record.train_from == prepared.train_from
         )
 
     def recorded_selection(self, ref: SnapshotRef) -> ArtifactSelection | None:
@@ -1309,6 +1317,7 @@ class ScenarioCommitter:
             metrics=prepared.metrics,
             training_job_id=prepared.training_job_id,
             train_from=prepared.train_from if checkpoint else None,
+            isolated=prepared.isolated,
             component=self.component_on_record(component),
             components=components,
             selection=self.recorded_selection(snapshot),

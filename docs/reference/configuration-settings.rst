@@ -167,6 +167,9 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
    ``storage.job-directory-ttl-s`` : number : 604800
        Seconds that the data store keeps a job data directory that no training job used; a job of the same samples uses it again. Default: 7 days.
 
+   ``storage.job-data-writers`` : integer : 4
+       Threads that control uses to read the samples of a training request when it writes the job's data directory. Each thread holds one batch of samples in memory, and reads from the data store's database and segments. Default: 4.
+
    ``storage.task-file-backend`` : plugin : local
        Store of the files of generated tasks: local, or a TaskFileStore plugin reference.
 
@@ -782,7 +785,7 @@ Recipe selection, artifact activation and pipeline stages.
 .. container:: config
 
    ``recipe.config.training-mode`` : string : auto
-       auto starts a job when job_samples untrained samples wait; manual starts a job only for a POST /reef/train request. A request trains in both modes. A scenario with no mode yet takes this mode when it first loads with a recipe that trains, and keeps it: a scenario update (training_mode) changes it, a new recipe does not.
+       auto starts a job when job_samples untrained samples wait; manual starts a job only for a POST /reef/train request. A request trains in both modes. A scenario runs the mode of the recipe that it mounts: mount a recipe with another mode to change it. A recipe with pipeline.procedure runs manual, and refuses auto.
 
    ``recipe.config.job-parameters`` : object : unset
        Job parameters that the recipe sends with every job, over its default parameters; the training component refuses a parameter it does not take.

@@ -1,0 +1,129 @@
+"""Business resources exchanged by split services through Data's internal REST API.
+
+The URL selects a resource. Training uses a backend, training requests use a scenario,
+and resources with several operations use a short business name to select their message.
+The mapping to a store and its work kinds stays inside Reef.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from reef.core.values import JsonValue, require_text
+
+
+@dataclass(frozen=True)
+class Resource:
+    """One collection in the versioned Data API.
+
+    Values: ``path`` is its literal path below /internal/v1. ``id_field`` uniquely identifies the
+    resource type in a mixed response. ``input_field`` holds its typed input in a read or claim.
+    ``operations`` maps public operation names to stored kinds. For an open family, ``prefix``
+    instead precedes each nonempty operation name and ``selector`` names the field that selects it.
+    """
+
+    path: str
+    id_field: str
+    input_field: str
+    operations: Mapping[str, str]
+    prefix: str = ""
+    selector: str = "operation"
+
+    @property
+    def filter_field(self) -> str:
+        """The plural form of the selector used in a claim."""
+        return self.selector + "s"
+
+    def kind(self, operation: str) -> str:
+        """Resolve a public operation within this resource only."""
+        require_text(operation, self.selector)
+        if self.prefix:
+            return self.prefix + operation
+        if operation not in self.operations:
+            raise ValueError(f"unsupported operation for {self.path}")
+        return self.operations[operation]
+
+    def operation(self, kind: str) -> str:
+        """Resolve a stored kind, rejecting a kind belonging to another resource."""
+        if self.prefix and kind.startswith(self.prefix):
+            return require_text(kind[len(self.prefix) :], self.selector)
+        for operation, stored in self.operations.items():
+            if kind == stored:
+                return operation
+        raise ValueError(f"unknown work kind for {self.path}")
+
+    def submission(
+        self,
+        kind: str,
+        scenario: str,
+        payload: Mapping[str, JsonValue],
+        *,
+        item_id: str | None,
+        serial_key: str | None,
+        available_at: float | None,
+        max_attempts: int,
+    ) -> dict[str, JsonValue]:
+        """Build a flat request from the domain message and the producer's scheduling constraints."""
+        operation = self.operation(kind)
+        body = dict(payload)
+        if body.keys() & {self.id_field, "ordering_key", "available_at", "max_attempts"}:
+            raise ValueError("message contains reserved resource fields")
+        # An export's optional scenario filter is independent of the transfer's data owner.
+        scope = "owner" if kind in ("data_import", "data_export") else "scenario"
+        if body.get(scope, scenario) != scenario:
+            raise ValueError(f"message and resource {scope} disagree")
+        body[scope] = scenario
+        if self.prefix or len(self.operations) > 1:
+            if body.get(self.selector, operation) != operation:
+                raise ValueError(f"message and resource {self.selector} disagree")
+            body[self.selector] = operation
+        if item_id is not None:
+            body[self.id_field] = item_id
+        if serial_key is not None:
+            body["ordering_key"] = serial_key
+        if available_at is not None:
+            body["available_at"] = (
+                datetime.fromtimestamp(available_at, UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+            )
+        body["max_attempts"] = max_attempts
+        return body
+
+
+RESOURCES = {
+    "jobs": Resource("/training/jobs", "job_id", "job", {}, "training_job:", "backend"),
+    "training_checks": Resource("/training/checks", "check_id", "check", {}, "training_check:", "backend"),
+    "training_requests": Resource("/training/requests", "request_id", "request", {}, "training_request:", "scenario"),
+    "evaluations": Resource(
+        "/evaluations",
+        "rollout_id",
+        "rollout",
+        {"rollout": "evaluation_rollout", "template": "evaluation_task_template"},
+    ),
+    "samples": Resource(
+        "/samples/generations",
+        "generation_id",
+        "generation",
+        {"record_selection": "record_selection", "make_samples": "make_samples", "generate_tasks": "generate_tasks"},
+    ),
+    "serving": Resource(
+        "/serving/requests",
+        "serving_request_id",
+        "configuration",
+        {"serve": "serve", "stop": "stop_serving", "candidate": "serve_artifact"},
+    ),
+    "inference-owner": Resource("/serving/owners", "owner_id", "ownership", {"acquire": "inference-owner"}),
+    "data": Resource(
+        "/data/transfers",
+        "transfer_id",
+        "transfer",
+        {"import": "data_import", "export": "data_export", "copy_artifacts": "artifact_copy"},
+    ),
+    "data_sync": Resource("/data/syncs", "sync_id", "sync", {"sync": "data_sync"}),
+    "harness_sync": Resource("/harness/imports", "import_id", "harness", {"import": "harness_sync"}),
+    "scenario_deletes": Resource("/scenarios/deletions", "deletion_id", "deletion", {"delete": "scenario_delete"}),
+}
+
+
+__all__ = ["RESOURCES", "Resource"]

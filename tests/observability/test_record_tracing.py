@@ -12,7 +12,6 @@ from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import live_objects
 from tests.support.sse_streams import FakeStream
 
-from reef.api.streaming import stream_record
 from reef.artifact import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import Dispatcher
@@ -20,6 +19,7 @@ from reef.control.scenario.factory import FixedRecipe
 from reef.core import AgentRecord, RequestType
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import SnapshotRef
+from reef.inference.api.streaming import stream_record
 from reef.observability import TracingSettings, build_record_observer
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.observer import ObservedScenarioStorage, RecordObserver

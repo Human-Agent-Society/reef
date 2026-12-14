@@ -48,9 +48,9 @@ from aiohttp import web
 import harness
 from harness import aime
 from harness.heldout import CheckpointedEvaluator
-from reef.api.app import create_app
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.loading import load_config
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.config import recipe_config_from_file_layout
 from reef.control.recipe.harness import HarnessEvolutionRecipe

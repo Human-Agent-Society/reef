@@ -16,7 +16,7 @@ from tests.support.harness_jobs import configured_live, evolution_config
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.api.app import create_app
+from reef.control.api.app import create_app
 from reef.control.recipe import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe

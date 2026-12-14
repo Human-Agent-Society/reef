@@ -6,7 +6,7 @@
 scenario, and reads the scenario at its newest commit (``file_scenario``). None creates a scenario.
 
 The row readers (``result_of``, ``before_artifact_id``, ``settled_step``, ``request_state``) read one row of the
-harness artifacts or one request. The harness pages in ``reef.api`` use them too, so a page and the JSON answer name
+harness artifacts or one request. The harness pages in ``reef.control.api.pages`` use them too, so a page and the JSON answer name
 one result the same way.
 """
 
@@ -457,7 +457,7 @@ class RequestView:
     Values: ``request`` is the request, with its ID; ``created_at`` is when control queued it, in seconds since the
     epoch, or None when only the catalog row that settled it still records the request.
 
-    Purpose: ``request_view`` makes it; ``harness_request_progress`` and ``reef.api.pages.request`` read it.
+    Purpose: ``request_view`` makes it; ``harness_request_progress`` and ``reef.control.api.pages.request`` read it.
     """
 
     request: TrainingRequest

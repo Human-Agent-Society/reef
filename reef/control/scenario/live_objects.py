@@ -1,7 +1,7 @@
 """The live objects of one process, and what a recipe's configuration means with them.
 
 A recipe is configuration (RFC #1390): it holds no runtime, no training component and no store. The process that
-builds those objects holds them in one ``LiveObjects`` value. The service assembly (``reef.api.assembly.server``) makes
+builds those objects holds them in one ``LiveObjects`` value. The service assembly (``reef.deploy.server.startup``) makes
 the value, and the dispatcher, the scenario registry and the scenario factory get it as an argument. The type is in
 this package because the scenario factory is its lowest reader, and the service package imports this one.
 
@@ -24,6 +24,7 @@ from reef.control.recipe.composite import component_recipes
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.host import InProcessHost, ProcessHost, RecipeHost
+from reef.control.recipe.runs import RunSettings
 from reef.control.trainers.recipe_calls import RecipeCalls
 from reef.core.errors import ConfigError, ReefError
 from reef.core.model_metadata import ModelMetadata
@@ -105,7 +106,7 @@ class LiveObjects:
     ``scenario_components``). The two components, when both are set, have different names: a job names its
     component by that name.
 
-    Purpose: the service assembly builds one value for each process (``reef.api.assembly.server``). The dispatcher
+    Purpose: the service assembly builds one value for each process (``reef.deploy.server.startup``). The dispatcher
     gets it, runs the jobs of its components when the process is a training service, and gives the scenario factory
     a copy whose components are the jobs queue's views. The functions of this module read it together with the
     recipe. It holds exactly these objects; nothing else is looked up in it.
@@ -233,9 +234,22 @@ def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
     (``check_objective_name``). Facts that state no names (None) check each job's objective when they admit the job. A weight recipe whose jobs are task jobs (``WeightTrainingRecipe.trains_task_jobs``)
     needs a training component that takes the recipe's task parameters (``TrainingComponent.check_task_jobs``); a
     process that holds the facts and no component runs no job and leaves that check to the training service, which
-    holds the component. Raise ``RecipeConfigError`` otherwise.
+    holds the component. A named weight recipe must use its trainer's component and pass the same backend checks.
+    Raise ``RecipeConfigError`` otherwise.
     """
     for _, one in component_recipes(recipe):
+        stages = one.pipeline_stages
+        if stages is not None and stages.runs is not None:
+            settings = RunSettings.from_config(stages.runs)
+            if "train" in settings.kinds and one.trained_component is None:
+                raise RecipeConfigError("run_policy.kinds includes train but this trainer has no training component")
+            if settings.isolated and not isinstance(one, WeightTrainingRecipe):
+                raise RecipeConfigError("isolated_training requires a mounted weight trainer")
+            for name, child in settings.recipes.items():
+                if isinstance(child, WeightTrainingRecipe):
+                    if not isinstance(one, WeightTrainingRecipe):
+                        raise RecipeConfigError(f"recipes.{name} requires a mounted weight trainer")
+                    check_recipe_objects(child, live)
         if not isinstance(one, WeightTrainingRecipe):
             continue
         if live.training_facts is None:

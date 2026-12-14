@@ -1,4 +1,4 @@
-"""``Rounds``: a procedure that improves one artifact in rounds of rollouts, processing, training and scoring.
+"""``Rounds``: a recipe that improves one artifact in rounds of rollouts, processing, training and scoring.
 
 Round 0 scores the start artifact. Each later round takes five steps:
 
@@ -17,13 +17,13 @@ the score on one fixed set of tasks; the score then says nothing of other tasks.
 The procedure activates no artifact: a person serves the best one. Its state holds every round and the number of
 the best one, so a client reads the history in the recipe's status.
 
-The procedure asks the trajectory processor with a request of its own shape, and reads two keys of the result:
+The procedure asks the trajectory processor for a set and reads its counts:
 
 - The request is the config ``process`` with two more keys: ``evaluation_id``, the evaluation whose rollouts the run
   reads, and ``name``, a name for the trajectory set that the run writes, ``<set_prefix> round <number>``.
-- The result holds ``set``, the name by which a training request names the set that the run wrote (``sets``), and
-  ``kept``, the number of trajectories that the run kept. The processor chooses ``set``: a deployment can keep its
-  sets by an ID of its own.
+- The result holds ``set``, the name by which a training request names the set, and ``kept``, the number of
+  rollouts kept. ``min_samples`` uses ``trajectory_count``, the number of trajectories in the set. A processor that
+  omits ``trajectory_count`` gives the trajectory count in ``kept``.
 """
 
 from __future__ import annotations
@@ -33,7 +33,8 @@ from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any, Literal, Self, get_args
 
-from reef.control.recipe.procedure import Finish, Procedure, Step, StepRejectedError
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.context import Checkpoint, Finish, RunContext, RunRecipe, Step, StepRejectedError
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue
 
@@ -89,6 +90,7 @@ class RoundsSettings:
       ``this_round`` trains from the round's artifact on the round's set.
     - ``rollout_with``: the artifact of a round's rollouts: the ``best`` one so far, or the ``newest``.
     - ``parameters``: the ``parameters`` of each training request, a JSON object.
+    - ``training_recipe``: a named recipe that trains the round's sets. It supplies its own parameters.
     - ``max_concurrent_rollouts``: the limit of each evaluation, a positive int, or None for the deployment's.
     - ``max_rounds``: the rounds after round 0, from 1 to ``MAX_ROUNDS``.
     - ``patience``: the procedure finishes after this many rounds in a row that did not improve; None never does.
@@ -98,7 +100,7 @@ class RoundsSettings:
     - ``min_scored_fraction``: an evaluation scores an artifact only when at least this fraction of its scheduled
       rollouts has a score; above 0, at most 1. The rollouts without a score are failures of the infrastructure.
 
-    Purpose: ``Rounds.from_config`` parses a recipe's ``pipeline.procedure.config`` into it.
+    Purpose: ``Rounds.from_config`` parses the recipe config into it.
     """
 
     start_artifact_id: str
@@ -116,6 +118,7 @@ class RoundsSettings:
     min_improvement: float = 0.0
     min_samples: int = 1
     min_scored_fraction: float = 1.0
+    training_recipe: str | None = None
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> RoundsSettings:
@@ -145,6 +148,16 @@ class RoundsSettings:
             raise PluginConfigError("process is an object without evaluation_id and name, which each round sets")
         if parameters is not None and not isinstance(parameters, Mapping):
             raise PluginConfigError("parameters is the parameters of each training request, an object")
+        training_recipe = config.get("training_recipe")
+        if training_recipe is not None:
+            if (
+                not isinstance(training_recipe, str)
+                or not training_recipe.strip()
+                or training_recipe.strip() != training_recipe
+            ):
+                raise PluginConfigError("training_recipe must name a recipe")
+            if parameters is not None:
+                raise PluginConfigError("training_recipe supplies its own parameters")
         prefix = config.get("set_prefix", "rounds")
         if not isinstance(prefix, str) or not prefix:
             raise PluginConfigError("set_prefix is a non-empty string")
@@ -179,6 +192,7 @@ class RoundsSettings:
             score=score,
             harness=dict(harness),
             process=dict(process),
+            training_recipe=training_recipe,
             set_prefix=prefix,
             data_policy=policy,
             rollout_with=rollout_with,
@@ -229,7 +243,8 @@ def stored(rounds: list[dict[str, Any]], phase: str, best: int) -> dict[str, Any
     return {"phase": phase, "rounds": rounds, "best": best}
 
 
-class Rounds(Procedure):
+@dataclass(frozen=True)
+class Rounds(Recipe):
     """Improves an artifact in rounds (the module docstring gives the steps).
 
     Values: ``settings`` is the procedure's ``RoundsSettings``.
@@ -237,20 +252,40 @@ class Rounds(Procedure):
     State: ``{"phase", "rounds", "best"}``. ``phase`` names the step that runs: ``base`` (the scoring of round 0),
     ``rollout``, ``process``, ``train`` or ``score``. ``rounds`` holds one object for each round, in order, with what
     the round made so far: ``number``, ``artifact_id`` (the artifact of its rollouts), ``rollout``
-    (``evaluation_id``, ``mean_score``), ``set`` and ``kept``, ``training`` (``request_id``, ``job_id``),
-    ``new_artifact_id``, ``score`` (``evaluation_id``, ``mean_score``) and ``improved``. Round 0 has only ``number``,
-    ``new_artifact_id``, the start artifact, and ``score``. ``best`` is the number of the round with the highest
-    score, the earlier one among equals, or None before round 0 has its score.
+    (``evaluation_id``, ``mean_score``), ``set``, ``kept`` and any ``trajectory_count``, ``training`` (``request_id``,
+    ``job_id``), ``new_artifact_id``, ``score`` (``evaluation_id``, ``mean_score``) and ``improved``. Round 0 has only
+    ``number``, ``new_artifact_id`` (the start artifact) and ``score``. ``best`` is the number of the first round
+    to reach the highest score, or None before round 0 has its score.
 
-    Purpose: a recipe names it in ``pipeline.procedure``.
+    Purpose: a runtime can call this recipe.
     """
 
-    def __init__(self, settings: RoundsSettings) -> None:
-        self.settings = settings
+    settings: RoundsSettings
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> Self:
         return cls(RoundsSettings.from_config(config))
+
+    async def run(self, ctx: RunContext) -> Checkpoint:
+        """Train each round locally or call a named recipe with this round's sets and pinned start."""
+        if "start" in ctx.inputs and ctx.inputs["start"] != self.settings.start_artifact_id:
+            raise ValueError("the requested start differs from the configured start_artifact_id")
+        result = ctx.result
+        if self.settings.training_recipe and isinstance(ctx.state, dict) and ctx.state.get("phase") == "train":
+            if not isinstance(ctx.child_result, dict) or not ctx.child_result.get("artifact_id"):
+                raise ValueError("the round's training recipe must return an artifact_id")
+            result = ctx.child_result
+        following, state = self.next_step(ctx.state, ctx.completed, result)
+        if isinstance(following, Step):
+            if following.kind == "train" and self.settings.training_recipe:
+                return Checkpoint(
+                    RunRecipe(self.settings.training_recipe, {"request": dict(following.request)}), state
+                )
+            if following.kind == "process" and ctx.run_id is not None:
+                # A restart reuses this name. A sibling round cannot overwrite the same set.
+                name = f"{following.request['name']} {ctx.run_id}"
+                following = Step("process", {**following.request, "name": name})
+        return Checkpoint(following, state)
 
     def evaluation(self, artifact_id: str, tasks: EvaluatedTasks) -> Step:
         request: dict[str, Any] = {
@@ -327,14 +362,22 @@ class Rounds(Procedure):
 
         if phase == "process":
             kept, written = result.get("kept"), result.get("set")
-            if isinstance(kept, bool) or not isinstance(kept, int) or not isinstance(written, str) or not written:
+            if type(kept) is not int or kept < 0 or not isinstance(written, str) or not written:
                 raise StepRejectedError("the trajectory processor's result names no set and no kept count")
+            trajectory_count = result.get("trajectory_count", kept)
+            if type(trajectory_count) is not int or trajectory_count < 0:
+                raise StepRejectedError("the trajectory processor's trajectory_count must be a non-negative integer")
             current["set"], current["kept"] = written, kept
-            if kept < settings.min_samples:
-                reason = f"round {current['number']} kept {kept} trajectories, fewer than {settings.min_samples}"
+            if "trajectory_count" in result:
+                current["trajectory_count"] = trajectory_count
+            if trajectory_count < settings.min_samples:
+                reason = (
+                    f"round {current['number']} kept {trajectory_count} trajectories, "
+                    f"fewer than {settings.min_samples}"
+                )
                 return Finish(reason), stored(rounds, "process", best)
             every = settings.data_policy == "all_rounds"
-            sets = [item["set"] for item in rounds if item.get("kept")] if every else [current["set"]]
+            sets = [item["set"] for item in rounds if "set" in item] if every else [current["set"]]
             training: dict[str, Any] = {
                 "text": f"{settings.set_prefix} round {current['number']}",
                 "session": "",

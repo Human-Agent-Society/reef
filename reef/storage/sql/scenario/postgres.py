@@ -37,7 +37,9 @@ from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
     evaluation_digest_table,
     evaluation_progress_table,
+    evaluation_recipe_call_table,
     evaluation_start_table,
+    evaluation_stop_reason_table,
     evaluation_table,
 )
 from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_table
@@ -90,6 +92,8 @@ class PostgresRecordDatabase:
         self.evaluation_start_table = evaluation_start_table(metadata, foreign_key="record_store.storage_id")
         self.evaluation_digest_table = evaluation_digest_table(metadata)
         self.evaluation_progress_table = evaluation_progress_table(metadata)
+        self.evaluation_recipe_call_table = evaluation_recipe_call_table(metadata)
+        self.evaluation_stop_reason_table = evaluation_stop_reason_table(metadata)
         self.commit_table = commit_table(metadata, foreign_key="record_store.storage_id")
         try:
             self._engine = create_engine(postgres_url(database_url), pool_pre_ping=True, hide_parameters=True)
@@ -268,6 +272,8 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
             ScopedTable(self._database.evaluation_start_table, scope=scope),
             self._database.evaluation_digest_table,
             self._database.evaluation_progress_table,
+            self._database.evaluation_recipe_call_table,
+            self._database.evaluation_stop_reason_table,
         )
 
     def commit_history(self) -> SQLCommitHistory:

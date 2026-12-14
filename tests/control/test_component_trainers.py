@@ -48,11 +48,11 @@ from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trajectories import policy_trajectory
 
-from reef.api.app import create_app
-from reef.api.pages.artifact import harness_artifact_page
 from reef.artifact import Artifact, ArtifactNotFoundError, SnapshotRef
 from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
 from reef.artifact.repository import Repository
+from reef.control.api.app import create_app
+from reef.control.api.pages.artifact import harness_artifact_page
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.recipe import CompositeRecipe, Recipe
@@ -1067,23 +1067,6 @@ def test_a_job_submitted_on_an_instance_reloaded_under_it_is_the_same_job_on_the
 
 
 @pytest.mark.unit
-def test_training_mode_switches_every_trainer_or_none(dispatchers: _Dispatchers) -> None:
-    """A mode one component cannot run is refused before any component switches."""
-    dispatcher, _ = dispatchers.open(auto_only_components=frozenset({HARNESS}))
-    scenario = _scenario(dispatcher)
-    with pytest.raises(
-        NotImplementedError, match=r"harness \(supports auto\) does not implement training_mode='manual'"
-    ):
-        scenario.set_training_mode("manual")
-    assert [component_trainer.trainer.pipeline.training_mode for component_trainer in scenario.trainers] == [
-        "auto",
-        "auto",
-    ]
-    with pytest.raises(ValueError, match="training_mode must be 'auto' or 'manual'"):
-        scenario.set_training_mode("hybrid")
-
-
-@pytest.mark.unit
 def test_composite_registration_starts_an_unseeded_component_empty(tmp_path: Path, dispatchers: _Dispatchers) -> None:
     """A default start that seeds only the harness starts the weights component empty; it fills at its first step."""
     unseeded = ComponentJobs(WEIGHTS, tmp_path / "candidates", seeded=False)
@@ -1748,9 +1731,10 @@ def test_a_manual_weights_trainer_submits_the_samples_that_its_request_names(
     """In manual mode a weights stage trains only for a training request: the job carries the samples that
     the request names and the request, and the submission consumes both."""
     training = WeightsJobComponent(tmp_path / "checkpoints")
-    dispatcher, _ = dispatchers.open(training=training, hold_local_cycles=True)
+    dispatcher, _ = dispatchers.open(
+        training=training, hold_local_cycles=True, recipe=two_trainer_recipe(training_mode="manual")
+    )
     scenario = loaded(dispatcher)
-    scenario.set_training_mode("manual")
     _append_records(scenario, 1)
     make_samples(scenario)
     # The samples worker stores the step's sample, but without a training request nothing trains.

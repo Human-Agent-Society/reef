@@ -13,7 +13,6 @@ from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.api.app import create_app
 from reef.artifact import (
     ArtifactNotFoundError,
     ArtifactPublicationError,
@@ -24,6 +23,7 @@ from reef.artifact import (
 from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import DefaultStart
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.recipe import Recipe
 from reef.control.scenario.admission import ScenarioLimits

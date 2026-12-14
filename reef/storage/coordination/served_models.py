@@ -345,25 +345,45 @@ class ServeArtifactRequest(Message):
       artifact ID (a string).
     - ``component`` (string): the non-empty name of the component of the selection to serve.
 
+    - ``serving_config`` (object): the serving fields at admission. An empty object selects deployment defaults.
+      Older items omit it and use the current serving request.
+    - ``evaluation_id`` (string): the non-empty ID of the evaluation. Older items omit it.
+
     Purpose: the evaluation service adds it in ``EvaluationRolloutWorker.served_candidate``; inference's
     ``ServingWorker`` starts the artifact.
     """
 
     selection: ArtifactSelection
     component: str
+    serving_config: Mapping[str, JsonValue] | None = None
+    evaluation_id: str | None = None
 
     def __post_init__(self) -> None:
+        if self.serving_config is not None and not isinstance(self.serving_config, Mapping):
+            raise TypeError("serving_config must be an object")
+        if self.evaluation_id is not None and (not isinstance(self.evaluation_id, str) or not self.evaluation_id):
+            raise ValueError("evaluation_id must be a non-empty string")
         if not isinstance(self.selection, ArtifactSelection):
             raise TypeError("selection is an ArtifactSelection")
         if not isinstance(self.component, str) or not self.component:
             raise ValueError("component must be a non-empty string")
 
     def to_json(self) -> dict[str, JsonValue]:
-        return {"selection": dict(self.selection.components), "component": self.component}
+        return {
+            "selection": dict(self.selection.components),
+            "component": self.component,
+            **({"serving_config": dict(self.serving_config)} if self.serving_config is not None else {}),
+            **({"evaluation_id": self.evaluation_id} if self.evaluation_id is not None else {}),
+        }
 
     @classmethod
     def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        return cls(read_selection(value, "selection"), read_text(value, "component"))
+        return cls(
+            read_selection(value, "selection"),
+            read_text(value, "component"),
+            read_object(value, "serving_config") if "serving_config" in value else None,
+            read_text(value, "evaluation_id") if "evaluation_id" in value else None,
+        )
 
 
 @dataclass(frozen=True)

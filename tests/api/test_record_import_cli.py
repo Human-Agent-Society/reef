@@ -9,7 +9,7 @@ from aiohttp.test_utils import TestServer
 from reef_client.record_import import import_records_file
 from tests.support.record_import import dispatcher_for, imported
 
-from reef.api.request_handling import RequestHandling
+from reef.control.api.request_handling import RequestHandling
 from reef.control.recipe import Recipe
 
 

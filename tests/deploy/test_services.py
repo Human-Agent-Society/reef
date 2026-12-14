@@ -32,18 +32,14 @@ from tests.support.runtime_stubs import (
 from tests.support.training_deployment import LocalFacts, LocalServingFactory, facts_component_factory
 from tests.support.trajectories import policy_trajectory
 
-from reef.api import app as service_app
-from reef.api.app import create_data_app, get_dispatcher
-from reef.api.assembly import server as assembly
-from reef.api.assembly import services as service_apps
-from reef.api.assembly.services import build_service_app
 from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.artifact.files import DirectoryFiles
 from reef.artifact.sources import ArtifactSources, DirectorySource
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
+from reef.control.api import app as service_app
+from reef.control.api.app import get_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.data_service import DataJob, DataWorker
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
@@ -65,8 +61,13 @@ from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.job_data import JobData
 from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
+from reef.data.app import create_data_app
+from reef.data.worker import DataJob, DataWorker
 from reef.deploy.cli import build_serve_parser
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server import services as service_apps
+from reef.deploy.server import startup as assembly
+from reef.deploy.server.services import build_service_app
 from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
 from reef.inference.engine_groups import AdapterGroupsRuntime

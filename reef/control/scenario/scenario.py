@@ -33,7 +33,7 @@ from reef.samples.service import ProducedSamples, Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.commits import SCENARIO_METADATA_KEY, CommitRecord
 from reef.storage.scenario.records import RecordStore
-from reef.storage.scenario.store import ScenarioStore
+from reef.storage.scenario.store import ScenarioStore, recipe_sha256
 from reef.train.component import TrainingComponent
 from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import TrainingCommit
@@ -73,6 +73,7 @@ class Scenario:
         #: built from; None for a scenario that mounts none. A process that loaded the scenario compares it with the
         #: stored setting (``CommitFollower.newer``).
         self.recipe_setting = recipe_setting
+        self.recipe_sha256 = recipe_sha256(recipe_setting)
         self.operations = OperationMetrics(
             ("ingest/write", "serve/request"),
             counters=(
@@ -287,27 +288,6 @@ class Scenario:
         stepping = tuple(component_trainer for component_trainer in self.trainers if component_trainer.trainer.trains)
         return stepping or self.trainers[:1]
 
-    def set_training_mode(self, training_mode: str) -> None:
-        """Select future job data without waiting for a running backend step.
-
-        Every trainer that runs a step switches or none does: a scenario whose
-        components run in different modes would accept requests for some
-        and drop them for others. A trainer without a step builds no job data,
-        so it has no mode to switch.
-        """
-        if training_mode not in ("auto", "manual"):
-            raise ValueError("training_mode must be 'auto' or 'manual'")
-        stepping = self.stepping_trainers()
-        unsupported = []
-        for component_trainer in stepping:
-            modes = component_trainer.trainer.pipeline.supported_training_modes
-            if training_mode not in modes:
-                unsupported.append(f"{component_trainer.component} (supports {', '.join(sorted(modes))})")
-        if unsupported:
-            raise NotImplementedError(f"{', '.join(unsupported)} does not implement training_mode={training_mode!r}")
-        for component_trainer in stepping:
-            component_trainer.trainer.set_training_mode(training_mode)
-
     def give_recipe_command(
         self, command: str, arguments: Mapping[str, JsonValue], component: str | None = None
     ) -> Mapping[str, JsonValue]:
@@ -317,6 +297,13 @@ class Scenario:
         scenario with several trainers, and ``ReefError`` for a component without a trainer."""
         if component is None and len(self.trainers) > 1:
             raise ValueError(f"scenario {self.name!r} has several trainers: name the component of the command")
+        if command == "run" and "expected_recipe_sha256" in arguments:
+            # The dispatcher holds the same lock as a remount until the trainer accepts the command.
+            checked = dict(arguments)
+            expected = checked.pop("expected_recipe_sha256")
+            if self.recipe_sha256 is None or expected != self.recipe_sha256:
+                raise ValueError("expected_recipe_sha256 must match the mounted recipe")
+            arguments = checked
         return self.trainer_for(component).give_command(command, arguments)
 
     def produce_samples(self, component: str | None = None, selection: Selection | None = None) -> ProducedSamples:
@@ -329,16 +316,17 @@ class Scenario:
         """
         component_trainer = self._committer.component_trainer(component)
         name = self._committer.component_on_record(component_trainer.component)
-        records = self._store.history() if self._store.durable else ()
+        trainer = component_trainer.trainer
+        records = self._store.history() if self._store.durable or trainer.pipeline.has_procedure else ()
         read_commit_number = self.job_ends_read_commit_number.get(
             component_trainer.component, self.loaded_commit_number
         )
         own = [record for record in records if self._committer.own_record(record, name)]
         new = [record for record in own if record.commit_number > read_commit_number]
-        component_trainer.trainer.read_commits(new, committed_jobs(own))
+        trainer.read_commits(new, committed_jobs(own))
         if new:
             self.job_ends_read_commit_number[component_trainer.component] = new[-1].commit_number
-        return component_trainer.trainer.produce_samples(selection, self.served_artifacts())
+        return trainer.produce_samples(selection, self.served_artifacts(), history=own)
 
     def selection_serves(self) -> bool:
         """Whether the artifact that the scenario selected answers its requests now. True for a scenario that loads
@@ -535,6 +523,19 @@ class Scenario:
         """Internal artifact catalog, including the storage locators needed to materialize each artifact."""
         with self.snapshot_queries.publication_lock:
             return self.snapshot_queries.artifacts(self._committer.commit_number, self._committer.component_names())
+
+    def isolated_artifact(self, artifact_id: str) -> bool:
+        """Whether an isolated job published this artifact. A multi-component checkpoint also carries unchanged
+        components whose activation rules still apply."""
+        for record in reversed(self.store.history()):
+            if not record.isolated or not (ids := record.artifact_ids):
+                continue
+            if record.component is None:
+                if artifact_id in ids.values():
+                    return True
+            elif ids.get(record.component) == artifact_id:
+                return True
+        return False
 
     def artifacts(self) -> tuple[dict[str, Any], ...]:
         """Public artifact catalog, with opaque artifact identities and component-specific parent links."""

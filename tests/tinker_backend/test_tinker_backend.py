@@ -1063,8 +1063,8 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
     from aiohttp.test_utils import TestClient, TestServer
 
     from recipes.tttd.recipe import TTTDRecipe
-    from reef.api.app import create_app
     from reef.artifact import InMemoryRepositoryBackend
+    from reef.control.api.app import create_app
     from reef.control.dispatcher import Dispatcher
     from reef.control.recipe.stages import PipelineSettings
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

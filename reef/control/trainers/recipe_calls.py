@@ -20,6 +20,17 @@ from dataclasses import dataclass
 
 from reef.control.recipe.interface import CallFinished, ProcessTrajectories, RequestTraining, StartEvaluation
 
+#: Client-supplied training request IDs cannot use the namespace of calls from control.
+RECIPE_CALL_PREFIX = "recipe:"
+TRAINING_PREFIX = "training:"
+
+
+def reserved_request_id(request_id: str) -> bool:
+    """Reserve both legacy local keys and the scenario-qualified keys of recipe training requests."""
+    return request_id.startswith(RECIPE_CALL_PREFIX) or (
+        request_id.startswith(TRAINING_PREFIX) and f":{RECIPE_CALL_PREFIX}" in request_id
+    )
+
 
 @dataclass(frozen=True)
 class RecipeCall:
@@ -29,9 +40,9 @@ class RecipeCall:
     scenario's sample store: a component name, or ``""`` for the only trainer of a scenario. ``decision`` is the
     recipe's decision, which names the call's ``call_id`` and its request.
 
-    Operations: ``key`` is the ID under which control does the call's work once: the start ID of an evaluation, the ID
-    of a training request, or the ID of a run of the trajectory processor. It is a function of ``trainer`` and the call ID, and two calls of one scenario with
-    different trainers or call IDs have different keys.
+    Operations: ``local_key`` identifies a trainer and call ID within a scenario. ``key`` uses it as the start ID of an
+    evaluation or the run ID of a trajectory processor. For a training request it also includes the scenario,
+    since the training request queue shares one set of IDs across all scenarios.
 
     Purpose: a ``TrainingPipeline`` makes one for each such decision, and ``RecipeCallRunner`` carries it out.
     """
@@ -48,10 +59,27 @@ class RecipeCall:
         if not isinstance(self.decision, (StartEvaluation, RequestTraining, ProcessTrajectories)):
             raise TypeError("a recipe call holds a StartEvaluation, a RequestTraining or a ProcessTrajectories")
 
+    @staticmethod
+    def training_prefix(scenario: str) -> str:
+        """The part of a training call key that identifies the scenario in the shared queue."""
+        return f"{TRAINING_PREFIX}{len(scenario)}:{scenario}:"
+
+    @staticmethod
+    def key_prefix(trainer: str) -> str:
+        """The prefix of every call key of this trainer, including the separator before the call ID."""
+        # The length of the trainer's key keeps the two parts apart: a key or a call ID can hold a colon.
+        return f"{RECIPE_CALL_PREFIX}{len(trainer)}:{trainer}:"
+
+    @property
+    def local_key(self) -> str:
+        """The ID within this scenario. Older versions used it for training requests too."""
+        return self.key_prefix(self.trainer) + self.decision.call_id
+
     @property
     def key(self) -> str:
-        # The length of the trainer's key keeps the two parts apart: a key or a call ID can hold a colon.
-        return f"recipe:{len(self.trainer)}:{self.trainer}:{self.decision.call_id}"
+        if isinstance(self.decision, RequestTraining):
+            return self.training_prefix(self.scenario) + self.local_key
+        return self.local_key
 
 
 class RecipeCalls:
@@ -89,4 +117,4 @@ class RecipeCalls:
         self.submitted.put(None)
 
 
-__all__ = ["RecipeCall", "RecipeCalls"]
+__all__ = ["RecipeCall", "RecipeCalls", "reserved_request_id"]

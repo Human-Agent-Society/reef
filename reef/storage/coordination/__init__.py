@@ -1,6 +1,6 @@
 """The coordination store of a deployment: what connects the services.
 
-No service calls another. Each one reads and writes this store.
+Services share a SQL store. The service clients and REST protocol live in ``reef.data``.
 
 - ``store`` holds the coordination store as one process opens it (``Coordination``).
 - ``work_queue`` holds the work queues, through which control gives work to the other services.

@@ -77,6 +77,8 @@ class EvaluationRollout(Message):
       null.
     - ``requires_prepared_templates`` (boolean): whether the rollout runs a trial only from its task's prepared
       templates; true only on ``e2b``. Missing reads as false.
+    - ``serving_config`` (object): the serving fields at admission. An empty object selects deployment defaults.
+      Older items omit it and use the current serving request.
     - ``task_digest`` (string): the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work
       that pins no task files.
 
@@ -100,8 +102,11 @@ class EvaluationRollout(Message):
     owner: str | None = None
     requires_prepared_templates: bool = False
     task_digest: str | None = None
+    serving_config: Mapping[str, JsonValue] | None = None
 
     def __post_init__(self) -> None:
+        if self.serving_config is not None and not isinstance(self.serving_config, Mapping):
+            raise TypeError("serving_config must be an object")
         for value, name in (
             (self.scenario, "scenario"),
             (self.evaluation_id, "evaluation_id"),
@@ -159,6 +164,7 @@ class EvaluationRollout(Message):
                 "log_probs": self.log_probs,
                 "owner": self.owner,
                 "requires_prepared_templates": self.requires_prepared_templates,
+                **({"serving_config": dict(self.serving_config)} if self.serving_config is not None else {}),
                 **({"task_digest": self.task_digest} if self.task_digest is not None else {}),
             },
         )
@@ -191,6 +197,7 @@ class EvaluationRollout(Message):
                 read_optional_text(value, "owner"),
                 read_bool(value, "requires_prepared_templates", default=False),
                 read_optional_text(value, "task_digest"),
+                read_object(value, "serving_config") if "serving_config" in value else None,
             )
         except MessageError:
             raise

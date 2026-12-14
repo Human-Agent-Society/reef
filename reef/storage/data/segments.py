@@ -81,6 +81,10 @@ class SegmentStore(Plugin, ABC):
     * ``read(partition, lines)`` returns the bytes of each ``SegmentLine`` of ``lines``, in order, without the
       newline. A missing segment or a line past its end is a ``SegmentNotFoundError``.
     * ``delete(partition, segment_id)`` removes the segment. A missing segment is not an error.
+    * ``check_readable(partition, segment_ids)`` returns only when the place that keeps the segments has the first
+      byte of each segment of ``segment_ids``. A segment without one is a ``SegmentNotFoundError``. The data store
+      calls it before it publishes a reference to a segment. The default reads the byte with ``read``. A store whose
+      ``read`` can answer from a cache overrides it, so that a cached byte of a deleted segment does not pass.
 
     The store also keeps directories of files, such as the data directories of training jobs
     (``reef.storage.data.job_data``). A key names each directory; it is ``/``-separated words, with no ``.`` or ``..``:
@@ -125,6 +129,12 @@ class SegmentStore(Plugin, ABC):
 
     @abstractmethod
     def delete_directory(self, key: str) -> None: ...
+
+    def check_readable(self, partition: str, segment_ids: Sequence[str]) -> None:
+        """Raise ``SegmentNotFoundError`` unless each segment of ``segment_ids`` has a readable first byte."""
+        first_bytes = self.read(partition, [SegmentLine(segment_id, 0, 1) for segment_id in segment_ids])
+        if len(first_bytes) != len(segment_ids) or not all(len(data) == 1 for data in first_bytes):
+            raise SegmentNotFoundError(f"a segment of {partition!r} has no readable first byte")
 
     def close(self) -> None:
         """Release the resources of the store. The default holds none."""

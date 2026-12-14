@@ -37,11 +37,11 @@ from tests.routing.routing_fakes import (
 )
 
 import reef.routing.manifest as routing_module
-from reef.api.app import CONTROL_APPLICATION, REQUEST_HANDLING_KEY, RoutingPublication, create_app
-from reef.api.lifecycle import REQUEST_ACCEPTANCE, LifecycleSettings
-from reef.api.request_handling import RequestHandling
 from reef.config.settings import ServiceSettings
+from reef.control.api.app import CONTROL_APPLICATION, REQUEST_HANDLING_KEY, RoutingPublication, create_app
+from reef.control.api.request_handling import RequestHandling
 from reef.inference.http import HttpInferenceHandler, RequestHeadersFactory
+from reef.routing.lifecycle import REQUEST_ACCEPTANCE, LifecycleSettings
 from reef.routing.managed.deployment_controller import (
     RoutingDeploymentController,
     RoutingDeploymentError,
