@@ -927,6 +927,13 @@ def test_a_request_names_stored_samples_of_one_kind_that_the_trainer_can_train()
         processor.check_request(training_request("s.other:r2:0"))
     with pytest.raises(ValueError, match="holds no samples"):
         processor.check_request(training_request("missing"))
+    # The message names the first missing samples and counts the others: a request can name thousands.
+    with pytest.raises(ValueError) as missing:
+        processor.check_request(training_request(*(f"missing-{index:03}" for index in range(500))))
+    assert (
+        str(missing.value)
+        == "the scenario holds no samples ['missing-000', 'missing-001', 'missing-002'] and 497 more"
+    )
     with pytest.raises(ValueError, match="names no samples"):
         processor.check_request(training_request())
     # A sample that left the scenario after the request was filed is left out of its job.

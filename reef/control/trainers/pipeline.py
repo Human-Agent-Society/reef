@@ -179,6 +179,18 @@ RECIPE_STATE_STORE_NAME = "recipe-state"
 #: The most records whose reading task a pipeline remembers (``TrainingPipeline.read_by``).
 MAX_READ_RECORDS = 100_000
 
+#: The most sample IDs that an error message names. A request can name tens of thousands of samples, and a recipe
+#: shows the message as the reason of its paused step.
+MAX_SHOWN_SAMPLE_IDS = 3
+
+
+def sample_ids_text(sample_ids: Sequence[str]) -> str:
+    """``sample_ids`` for an error message: the list of the first ``MAX_SHOWN_SAMPLE_IDS``, then the count of the
+    others, for example ``['a', 'b', 'c'] and 497 more``. Without others, the list only."""
+    shown = list(sample_ids[:MAX_SHOWN_SAMPLE_IDS])
+    other_count = len(sample_ids) - len(shown)
+    return f"{shown} and {other_count} more" if other_count else str(shown)
+
 
 def grouped(stored: StoredSample, sample: Sample) -> Sample:
     """``sample`` as job data trains it: a trajectory of a stored group without its own ``group_id`` gets the group."""
@@ -919,7 +931,7 @@ class TrainingPipeline:
         """Raise ``ValueError`` as ``request_entries`` does for a request whose stored samples have ``untrainable``
         IDs that this trainer cannot train, and ``entry_count`` others, of ``kinds``."""
         if untrainable:
-            raise ValueError(f"this trainer cannot train the samples {sorted(untrainable)}")
+            raise ValueError(f"this trainer cannot train the samples {sample_ids_text(sorted(untrainable))}")
         if len(kinds) > 1:
             raise ValueError("a request names samples of one kind: trajectories or tasks")
         limit = self.facts.max_job_samples
@@ -947,7 +959,7 @@ class TrainingPipeline:
                 untrainable.append(listed.sample_id)
         unknown = sorted(set(request.samples) - stored_ids)
         if all_stored and unknown:
-            raise ValueError(f"the scenario holds no samples {unknown}")
+            raise ValueError(f"the scenario holds no samples {sample_ids_text(unknown)}")
         entry_count = len(stored_ids) - len(untrainable)
         self.check_entries(untrainable, kinds, entry_count)
         return entry_count
