@@ -38,6 +38,7 @@
     "typescript": "npm:@typescript/typescript6@^6.0.2"
   },
   "overrides": {
-    "postcss": "^8.5.26"
+    "postcss": "^8.5.26",
+    "@typescript/native": "$@typescript/native"
   }
 }
