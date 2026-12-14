@@ -471,11 +471,15 @@ The run policy applies to the steps of named recipes. Specify its keys with unde
   skips automatic activation. Only the runner sets ``isolated`` on the training request.
 - ``live_training: true`` applies the normal activation policy. A candidate can serve before a comparison ends.
   A live job can start from an isolated candidate only after you select it as active or as the training start.
-- ``max_depth`` defaults to 8 and permits up to 32. ``max_runs`` defaults to 32 and permits up to 256.
-  Both count the first call. ``max_actions`` defaults to 128 and permits up to 1,024. Each child call,
-  external step and explicit retry uses one action. All limits are positive integers shared by the tree.
+- ``max_depth`` limits the number of nested calls. It defaults to 8 and permits up to 32.
+  ``max_runs`` limits the total number of calls in the tree. It defaults to 32 and permits up to 256.
+  Both limits are positive integers and count the first call.
 - Change ``revision``, a nonempty string, when you change installed recipe code. Changing the named recipes
   or policy stops an unfinished tree on restore and resets the trigger cursor.
+
+The ``actions`` counter includes each child call, external step and explicit retry. Reef ignores
+``max_actions`` in older policies. If you relied on this limit, check how each recipe stops before
+you upgrade. A recipe can keep requesting work until it finishes or you send ``stop``.
 
 Start automatically
 ~~~~~~~~~~~~~~~~~~~
