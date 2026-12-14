@@ -26,7 +26,7 @@ dependencies = [
     "huggingface_hub",
     # Harbor's environment contract backs reef.execution.sandbox; task directory rollouts, the task player and the
     # generator service play Harbor tasks with reef-eval.
-    "harbor>=0.25,<0.26",
+    "harbor>=0.25,<0.28",
     "pyyaml",
     "reef-client>=0.5.0",
     "reef-eval>=0.1.1",
@@ -54,7 +54,7 @@ s3 = ["boto3"]
 # 0.25 because Reef's E2B trial environment uses its sandbox timeout. Harbor 0.26 removes that attribute and the
 # template methods that the environment overrides (_create_template, _does_template_exist). e2b 2.61 adds the
 # idempotency key of a sandbox create call, which the environment sends.
-e2b = ["harbor[e2b]>=0.25,<0.26", "e2b>=2.61", "connectrpc>=0.11.1,<0.14"]
+e2b = ["harbor[e2b]>=0.25,<0.28", "e2b>=2.61", "connectrpc>=0.11.1,<0.14"]
 modal = ["harbor[modal]", "modal>=1.6"]
 # Provider-neutral experiment tracking. Non-Slime training backends can opt in
 # without installing the Slime/GPU dependency stack.
