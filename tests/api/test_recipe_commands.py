@@ -97,7 +97,8 @@ def test_lookup_by_request_or_run_id_returns_the_public_tree_even_after_it_leave
         },
         "review": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 1}},
     }
-    stages = job_sized_stages(UploadRecipe.pipeline_spec(), {"recipes": recipes})
+    settings = {"recipes": recipes, "run_policy": {"max_actions": 1}}
+    stages = job_sized_stages(UploadRecipe.pipeline_spec(), settings)
     dispatcher = dispatcher_for(tmp_path, UploadRecipe(training_mode="manual", pipeline_stages=stages))
 
     async def run() -> None:
@@ -108,7 +109,9 @@ def test_lookup_by_request_or_run_id_returns_the_public_tree_even_after_it_leave
             arguments = {"name": "study", "request_id": "r0", "inputs": {"private": "for the child"}}
             started = await client.post(ROUTE, headers=AUTH, json={"command": "run", "arguments": arguments})
             assert started.status == 200, await started.text()
-            waiting = (await started.json())["status"]["procedure"]["procedure"]
+            procedure = (await started.json())["status"]["procedure"]
+            assert "step" in procedure["available_commands"]
+            waiting = procedure["procedure"]
             root, child = (row["run_id"] for row in waiting["runs"])
             stop = {"command": "stop", "arguments": {"expected_run_id": child}}
             refused = await client.post(ROUTE, headers=AUTH, json=stop)

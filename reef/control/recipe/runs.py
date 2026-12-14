@@ -268,10 +268,12 @@ class RunTree:
 
 
 class RunSettings:
-    """The installed recipes and limits shared by every call on one trainer.
+    """The recipe catalog and permissions that StepRunner applies to one trainer.
 
-    A name selects a Recipe. Entrypoints admit direct calls. All descendants and retries spend
-    the same finite action budget. Training requires exactly one explicit publication policy.
+    The catalog maps one or more names to recipes. Direct calls and the optional trigger select
+    a name from the nonempty subset of entrypoints. All calls share the permitted step kinds.
+    Training requires exactly one publication policy, live or isolated. Each tree includes its
+    root in both limits, max_depth (1 to 32) and max_runs (1 to 256).
     """
 
     def __init__(self, config: Mapping[str, Any]) -> None:
@@ -280,7 +282,7 @@ class RunSettings:
             "entrypoints",
             "max_depth",
             "max_runs",
-            "max_actions",
+            "max_actions",  # Keep older mounts in the catalog digest so their runs can resume.
             "kinds",
             "live_training",
             "isolated_training",
@@ -335,7 +337,6 @@ class RunSettings:
         self.kinds = frozenset(kinds)
         self.max_depth = limit(config, "max_depth", 8, 32)
         self.max_runs = limit(config, "max_runs", 32, 256)
-        self.max_actions = limit(config, "max_actions", 128, 1024)
         self.trigger = RunTrigger.from_config(config["trigger"]) if "trigger" in config else None
         if self.trigger and self.trigger.name not in self.entrypoints:
             raise ValueError("the trigger must name an entrypoint")
@@ -682,8 +683,6 @@ class StepRunner(RecipeAlgorithm):
                             parent.accept(action.value)
                     command = None
                     continue
-                if policy is not None and tree.actions >= policy.max_actions:
-                    raise ValueError("the recipe tree reached max_actions")
                 tree.actions += 1
                 current.pending = action_json(action)
                 if isinstance(action, RunRecipe):
@@ -790,8 +789,6 @@ class StepRunner(RecipeAlgorithm):
                 raise ValueError(f"only a paused procedure retries its step; this one is {run.status}")
             step = run.step
             if policy is not None:
-                if tree.actions >= policy.max_actions:
-                    raise ValueError("the recipe tree reached max_actions")
                 tree.actions += 1
                 run = replace(run, procedure=tree.snapshot())
             retried = replace(run, status="running", reason=None, attempt=run.attempt + 1)
@@ -866,8 +863,7 @@ class StepRunner(RecipeAlgorithm):
             available = set() if run.status in ("stopped", "finished") else {STOP}
             if run.status == "stopped" or (policy is None and run.status != "running"):
                 available.add(RESTART)
-            budget = policy is None or tree.actions < policy.max_actions
-            if run.status == "paused" and budget:
+            if run.status == "paused":
                 available.add(RETRY)
             if run.status == "waiting":
                 if recipe is None or active is None:
@@ -882,9 +878,7 @@ class StepRunner(RecipeAlgorithm):
                         available.update(recipe.commands)
                     if options is not None:
                         if policy is not None and isinstance(options.get("kinds"), list):
-                            options["kinds"] = [
-                                k for k in cast(list[str], options["kinds"]) if budget and k in policy.kinds
-                            ]
+                            options["kinds"] = [k for k in cast(list[str], options["kinds"]) if k in policy.kinds]
                         state["step_options"] = options
                         if options.get("kinds") == []:
                             available.discard("step")

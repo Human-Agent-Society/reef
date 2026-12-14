@@ -350,18 +350,38 @@ def test_directed_cannot_accept_a_step_disallowed_by_the_parent_settings() -> No
     assert all(row["status"] == "finished" for row in runs(recipe))
 
 
-def test_directed_shares_its_action_budget_with_its_parent() -> None:
+def test_automatic_steps_continue_past_128_actions_after_recovery() -> None:
+    recipes = {"study": sequence(*([EVALUATE] * 129))}
+    recipe = runner(recipes=recipes)
+    control = StateOnly()
+    [pending] = control.give(recipe, start())
+    for _ in range(127):
+        [pending] = control.give(recipe, CallFinished(pending.call_id, result={"mean_score": 0.5}))
+
+    restored = runner(recipes=recipes)
+    assert control.give(restored, TimePassed(1)) == [pending]
+    assert tree(restored)["actions"] == 128
+    [last] = control.give(restored, CallFinished(pending.call_id, result={"mean_score": 0.5}))
+    assert last.call_id != pending.call_id
+    assert control.give(restored, CallFinished(last.call_id, result={"mean_score": 0.6})) == []
+    assert tree(restored)["actions"] == 129
+    assert runs(restored)[0]["status"] == "finished"
+
+
+def test_directed_child_can_step_past_the_old_action_limit() -> None:
     recipe = runner(recipes={"study": sequence(CHILD), "child": DIRECTED}, max_actions=2)
     control = StateOnly()
     assert control.give(recipe, start()) == []
     [evaluation] = control.give(recipe, CommandGiven("step", SCORE))
     assert control.give(recipe, CallFinished(evaluation.call_id, result={"mean_score": 0.9})) == []
     assert tree(recipe)["actions"] == 2
-    waiting = recipe.status()
-    with pytest.raises(ValueError, match="max_actions"):
-        control.give(recipe, CommandGiven("step", SCORE))
-    assert recipe.status() == waiting
-    assert control.give(recipe, CommandGiven("finish", {"reason": "Budget spent."})) == []
+    waiting = recipe.status()["procedure"]
+    assert "step" in waiting["available_commands"]
+    assert waiting["step_options"]["kinds"] == ["evaluate"]
+    [another] = control.give(recipe, CommandGiven("step", SCORE))
+    assert control.give(recipe, CallFinished(another.call_id, result={"mean_score": 0.8})) == []
+    assert tree(recipe)["actions"] == 3
+    assert control.give(recipe, CommandGiven("finish", {"reason": "Compared scores."})) == []
     assert all(row["status"] == "finished" for row in runs(recipe))
 
 
@@ -376,7 +396,6 @@ def test_directed_shares_its_action_budget_with_its_parent() -> None:
         ({"kinds": ["activate"]}, "kinds"),
         ({"max_depth": True}, "max_depth"),
         ({"max_runs": 0}, "max_runs"),
-        ({"max_actions": 1025}, "max_actions"),
         ({"revision": " "}, "revision"),
         ({"typo": "x"}, "unknown"),
     ],
@@ -386,16 +405,16 @@ def test_bad_settings_fail_at_mount(setting, message) -> None:
         runner(**setting)
 
 
-@pytest.mark.parametrize("limit", ["max_depth", "max_runs", "max_actions"])
+@pytest.mark.parametrize("limit", ["max_depth", "max_runs"])
 def test_recursive_program_cannot_escape_tree_limits(limit) -> None:
     recipe = runner(recipes={"study": sequence({"kind": "recipe", "name": "study"})}, **{limit: 2})
     assert StateOnly().give(recipe, start()) == []
     tree = runs(recipe)
-    assert len(tree) == (3 if limit == "max_actions" else 2)
+    assert len(tree) == 2
     assert all(row["status"] == "failed" and limit in row["error"] for row in tree)
 
 
-def test_manual_retry_spends_the_remaining_budget_and_rejects_late_results() -> None:
+def test_manual_retry_counts_attempts_past_the_old_limit_and_rejects_late_results() -> None:
     recipe = runner(max_actions=3)
     control = StateOnly()
     [evaluation] = control.give(recipe, start())
@@ -405,10 +424,13 @@ def test_manual_retry_spends_the_remaining_budget_and_rejects_late_results() -> 
     assert control.give(recipe, CallFinished(evaluation.call_id, result={"mean_score": 1.0})) == []
     assert recipe.status()["procedure"]["status"] == "running"
     control.give(recipe, CallFinished(retry.call_id, error="still offline"))
-    with pytest.raises(ValueError, match="max_actions"):
-        control.give(recipe, CommandGiven("retry"))
     assert recipe.status()["procedure"]["status"] == "paused"
-    assert recipe.status()["procedure"]["available_commands"] == ["stop"]
+    assert recipe.status()["procedure"]["available_commands"] == ["retry", "stop"]
+    [another] = control.give(recipe, CommandGiven("retry"))
+    assert another.call_id != retry.call_id
+    assert control.give(recipe, CallFinished(another.call_id, result={"mean_score": 0.8})) == []
+    assert tree(recipe)["actions"] == 4
+    assert runs(recipe)[0]["status"] == "finished"
 
 
 def test_only_the_current_child_and_step_can_be_retried() -> None:
