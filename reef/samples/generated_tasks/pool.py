@@ -328,9 +328,10 @@ class TrainingPool(TaskTraining):
         have the tasks' rewards, and the other uses have none. In ``auto``, a job takes samples after those of the
         jobs before it, so a candidate before the job's first own sample belongs to an earlier job that a new
         training start cancelled, and one after it to a job that started before the stage read this end. The end
-        ends the uses of its own samples and of the candidates before them. The rewards of a failed job name no
-        task, and its end ends the use of every candidate: the stage cannot tell the samples of that job from those
-        of a job that started before it read the end.
+        ends the uses of its own samples and of the candidates before them. A job whose rewards name tasks but no
+        candidate, finished or failed, ends no use: the use of a cancelled job's sample waits for the end of a later
+        job that trains a sample after it. A failed job whose rewards name no task ends the use of every candidate:
+        the stage cannot tell the samples of that job from those of a job that started before it read the end.
         """
         # Each end reads the store again: a document whose write failed at an earlier end is kept again.
         self.read_documents()

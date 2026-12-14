@@ -405,13 +405,22 @@ def check_rollout_can_train(results: Sequence[TaskRolloutResult], *, group_size:
 
 
 def task_job_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutResult]) -> dict[str, Any]:
-    """The job's metrics: each task's rewards of the rollouts that ran, the samples that trained, and the others."""
+    """The job's metrics: each task's rewards of the rollouts that ran, the samples that trained, and the others.
+    ``failed_rollouts`` counts the rollouts with no reward, and ``scored_share`` is the share of the rollouts that
+    have one, or None when no rollout ended."""
     rewards: dict[str, list[float]] = {name: [] for name in task_names}
     for result in results:
         if result.reward is not None:
             rewards[result.task].append(result.reward)
     samples = sum(result.assembled for result in results)
-    return {"rollout_rewards": rewards, "rollout_samples": samples, "removed_rollouts": len(results) - samples}
+    failed = sum(result.reward is None for result in results)
+    return {
+        "rollout_rewards": rewards,
+        "rollout_samples": samples,
+        "removed_rollouts": len(results) - samples,
+        "failed_rollouts": failed,
+        "scored_share": (len(results) - failed) / len(results) if results else None,
+    }
 
 
 class LoopFreeLock:

@@ -771,7 +771,11 @@ def test_the_jobs_metrics_report_each_tasks_rewards_and_the_removed_rollouts() -
         "rollout_rewards": {"add": [1.0, 0.5], "sort": []},
         "rollout_samples": 1,
         "removed_rollouts": 2,
+        "failed_rollouts": 1,
+        "scored_share": 2 / 3,
     }
+    # A job whose rollouts did not end has no share.
+    assert task_job_metrics(["add"], [])["scored_share"] is None
 
 
 @pytest.mark.unit

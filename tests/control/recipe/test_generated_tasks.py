@@ -1507,6 +1507,21 @@ def test_the_end_of_the_next_job_gives_a_cancelled_jobs_tasks_a_failure(tmp_path
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("error", [None, "too many rollouts failed"])
+def test_a_job_whose_rewards_name_only_other_tasks_leaves_a_cancelled_jobs_task_waiting(
+    tmp_path: Path, error: str | None
+) -> None:
+    p, _ = rounds(tmp_path, ScriptedGenerator([generated(0, 0, 1)]), rounds=1, buffer_size=1)
+    looked(p)
+    # A rollback cancels the first job. The next job, finished or refused, trains only an imported task.
+    p.acknowledge(p.build_job_data(BATCH_SIZE).data_id)
+    status = "finished" if error is None else "failed"
+    p.job_ended(JobOutcome("job-2", "tinker", status, {"rollout_rewards": {"imported": []}}, error=error))
+    assert "harbor-00000-000" not in rollout_results(p.stage.task_store), "the task waits for a later job's end"
+    assert unfinished(p) == 2
+
+
+@pytest.mark.unit
 def test_a_job_end_saves_the_results_of_its_own_tasks_and_leaves_the_tasks_of_the_next_job(tmp_path: Path) -> None:
     task_generator = ScriptedGenerator([generated(0, 0, 1, 2, 3)])
     p, _ = rounds(tmp_path, task_generator, rounds=1)

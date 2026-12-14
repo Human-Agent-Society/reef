@@ -152,6 +152,12 @@ def tinker_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
             "agent_host": {"type": ["string", "null"], "minLength": 1},
             "verifier_timeout_reward": {"type": ["number", "null"]},
             "scaffold_tolerance": {"type": "integer", "minimum": 0},
+            "max_failed_fraction": {
+                "type": ["number", "null"],
+                "exclusiveMinimum": 0,
+                "exclusiveMaximum": 1,
+                "description": "The largest fraction of the job's rollouts that may fail; null sets no limit.",
+            },
         },
     }
     return {
