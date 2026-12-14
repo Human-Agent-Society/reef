@@ -13,7 +13,6 @@ from unittest.mock import patch
 import pytest
 import yaml
 
-from reef.api.assembly.serving import serving_runtime_config
 from reef.cli import main
 from reef.config.loading import DeployConfigError, interpolate_config
 from reef.config.parsing import service_config_from_mapping
@@ -30,6 +29,7 @@ from reef.deploy.inference import (
 )
 from reef.deploy.orchestrator import _Stack, resolve_deployment_config
 from reef.execution.listener import bind_listener
+from reef.server.serving import serving_runtime_config
 from reef.train.slime_backend.launch import SlimeDeployment, slime_arguments
 
 CONTROL_TOKEN_ENV = "REEF_REMOTE_CONTROL_TOKEN"

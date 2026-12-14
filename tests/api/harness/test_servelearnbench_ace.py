@@ -23,7 +23,6 @@ from tests.support.samples import data_storage
 from tests.support.samples_service import make_samples
 
 from reef.api.app import create_app
-from reef.api.assembly.server import DeploymentRecipes
 from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import build_recipe, load_recipe_config
@@ -31,6 +30,7 @@ from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.values import JsonValue
 from reef.harness.capture import CaptureProxy
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler, InferenceStream
+from reef.server.startup import DeploymentRecipes
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.harness_backend.methods.ace import ACE, ACESettings
 from reef.train.harness_backend.settings import HarnessDeploymentSettings

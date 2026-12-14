@@ -5,13 +5,13 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import Any
 
-from reef.api.assembly.serving import ENGINES, NONE, prepare_engine_serving, serving_mode
 from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.config.training import training_deployment_for
 from reef.deploy.inference import local_inference_component, reef_server_process
 from reef.inference.remote.config import RemoteInferenceSettings
+from reef.server.serving import ENGINES, NONE, prepare_engine_serving, serving_mode
 
 
 def local_model_required(config: dict[str, Any]) -> bool:

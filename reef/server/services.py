@@ -11,7 +11,7 @@ processes on several hosts, SQLite for processes on one host. The services are:
 - ``training``: runs the jobs of the jobs queue on the training component.
 - ``evaluation``: runs the evaluation rollouts of the evaluations queue; it asks inference to serve each candidate.
 - ``data``: the data routes and the reads of each scenario, record copies, imports and exports
-  (``reef.control.operations.data_service``). It needs no control lease.
+  (``reef.data.app.create_data_app``). It needs no control lease.
 - ``harness``: the routes that a harness client calls (``reef.api.routes.harness``); control commits each
   import (``reef.control.operations.harness_imports``). It needs no control lease.
 
@@ -32,9 +32,19 @@ from pathlib import Path
 
 from aiohttp import web
 
-from reef.api.app import create_data_app, create_harness_app
-from reef.api.assembly.queue_transport import configure_queue_transport, data_queue_settings
-from reef.api.assembly.server import (
+from reef.api.app import create_harness_app
+from reef.api.auth import evaluation_token_for
+from reef.api.inference.routed import ReplicaRecords, add_replica_routing
+from reef.api.inference.service import ServedModelsCache, add_inference_routes, deployment_replica
+from reef.api.web import service_application
+from reef.config.settings import ServiceSettings
+from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, deployment_checks, harness_adapter
+from reef.control.workers.serving import ServingWorker
+from reef.data.app import create_data_app
+from reef.data.transport import configure_queue_transport, data_queue_settings
+from reef.execution.workers import SERVICE_NAMES
+from reef.observability import build_record_observer
+from reef.server.startup import (
     build_app,
     build_artifact_backend,
     build_data_store,
@@ -48,16 +58,6 @@ from reef.api.assembly.server import (
     open_scenario_storage,
     open_service_coordination,
 )
-from reef.api.auth import evaluation_token_for
-from reef.api.inference.routed import ReplicaRecords, add_replica_routing
-from reef.api.inference.service import ServedModelsCache, add_inference_routes, deployment_replica
-from reef.api.routes.queues import add_queue_routes
-from reef.api.web import service_application
-from reef.config.settings import ServiceSettings
-from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, deployment_checks, harness_adapter
-from reef.control.workers.serving import ServingWorker
-from reef.execution.workers import SERVICE_NAMES
-from reef.observability import build_record_observer
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
@@ -159,24 +159,20 @@ class InferenceApp(ServiceApp):
         return app
 
 
-class DataApp(ServiceApp):
-    """The data service: a dispatcher that loads each scenario on demand, for the checks of a write and for the
-    reads, and runs the data workers."""
+class DataServer(ServiceApp):
+    """Open the data dispatcher and give it to the Data Service application."""
 
     def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
-        queue_settings = data_queue_settings(environ, public_tokens=settings.tokens)
+        internal_api = data_queue_settings(environ, public_tokens=settings.tokens)
         dispatcher = build_dispatcher(settings, environ=environ, components=frozenset({"data"}))
         try:
-            app = create_data_app(
+            return create_data_app(
                 dispatcher,
                 tokens=settings.tokens,
+                internal_api=internal_api,
                 console_origins=settings.console_origins,
                 max_task_archive_bytes=settings.max_task_archive_bytes,
             )
-            if queue_settings is not None:
-                deployment, tokens = queue_settings
-                add_queue_routes(app, dispatcher.queue, deployment=deployment, tokens=tokens, dispatcher=dispatcher)
-            return app
         except BaseException:
             dispatcher.close()
             raise
@@ -351,7 +347,7 @@ SERVICE_APPS: dict[str, ServiceApp] = {
     "samples": QueueServiceApp("samples"),
     "training": TrainingApp(),
     "evaluation": QueueServiceApp("evaluation"),
-    "data": DataApp(),
+    "data": DataServer(),
     "harness": HarnessApp(),
 }
 

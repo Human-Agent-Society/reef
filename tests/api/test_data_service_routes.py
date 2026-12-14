@@ -34,9 +34,9 @@ from reef.artifact.repository import DefaultStart, FileDownload
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations import data_transfer
-from reef.control.operations.data_service import DataImport
 from reef.core.job_data import JobData
 from reef.core.tasks import write_harbor_task
+from reef.data.worker import DataImport
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.data.queue import DATA_IMPORT_KIND, DATA_QUEUE, ItemCount
 from reef.train.component import TrainingJob

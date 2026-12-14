@@ -22,8 +22,8 @@ import httpx
 
 from reef.core.errors import ReefError
 from reef.core.values import JsonValue, require_integer, require_text, strict_json_object
-from reef.storage.coordination.queue_wire import log_line, parse_log_line, task_incarnation, utc_time, work_item
-from reef.storage.coordination.resources import RESOURCES, Resource
+from reef.data.resources import RESOURCES, Resource
+from reef.data.wire import log_line, parse_log_line, task_incarnation, utc_time, work_item
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import (
     NewWork,

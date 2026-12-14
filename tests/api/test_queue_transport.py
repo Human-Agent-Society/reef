@@ -564,7 +564,7 @@ def test_response_limit_rolls_back_completion_and_its_receipt(tmp_path, monkeypa
             }
             path = f"/internal/v1/training/jobs/{quote(job().id, safe='')}/complete"
             with monkeypatch.context() as budget:
-                budget.setattr("reef.api.routes.queues.MAX_REQUEST_BYTES", 512)
+                budget.setattr("reef.data.routes.MAX_REQUEST_BYTES", 512)
                 response = await client.post(path, headers=headers("training", "complete"), json=body)
                 assert response.status == 413, await response.text()
                 assert (await response.json())["error"]["code"] == "limit_exceeded"
@@ -742,7 +742,7 @@ def test_recovery_splits_a_batch_that_exceeds_the_response_budget(tmp_path, monk
                 local.append(replace(work, serial_key=None, payload=payload), now=1)
                 jobs.append(local.take("jobs", f"training-{number}", [KIND], now=2))
             # Each resource fits on its own. Rolling back all three must not stall the reaper.
-            monkeypatch.setattr("reef.api.routes.queues.MAX_REQUEST_BYTES", 5000)
+            monkeypatch.setattr("reef.data.routes.MAX_REQUEST_BYTES", 5000)
             with closing(remote(server, "training")) as training:
                 recovered = await asyncio.to_thread(training.requeue_expired)
                 assert [item.id for item in recovered] == [item.id for item in jobs]

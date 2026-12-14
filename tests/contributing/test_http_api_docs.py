@@ -13,13 +13,14 @@ from pathlib import Path
 
 from aiohttp import web
 
-from reef.api.app import create_app, create_data_app
+from reef.api.app import create_app
 from reef.api.inference.service import build_inference_app
 from reef.api.request_handling import RequestHandling
 from reef.api.routes.harness import register_harness_routes
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.operations.harness_imports import QueuedImports
+from reef.data.app import create_data_app
 from reef.inference.interfaces import FixedEngineClients
 from reef.inference.null import NullInferenceHandler
 from reef.storage.sql.coordination.store import memory_coordination

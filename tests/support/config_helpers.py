@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import yaml
-from reef.api.assembly.server import DeploymentRecipes, connect_weight_objects
+
 from reef.config.layout import (
     component_config_arguments,
     name_recipe_classes,
@@ -19,6 +19,7 @@ from reef.config.parsing import normalize_service_config, service_config_from_ma
 from reef.config.training import training_deployment_for
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.scenario_cli import RECIPE_FILE_SECTIONS, recipe_object
+from reef.server.startup import DeploymentRecipes, connect_weight_objects
 from reef.testing import OfflinePipeline
 from reef.train.component import training_backend_facts
 

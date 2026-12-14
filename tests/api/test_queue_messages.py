@@ -17,7 +17,8 @@ from tests.support.queue_transport import headers, queue_server
 
 from reef.api.contracts import QUEUES
 from reef.core.values import JsonValue
-from reef.storage.coordination.queue_wire import (
+from reef.data.resources import RESOURCES
+from reef.data.wire import (
     claim_for,
     log_line,
     parse_log_line,
@@ -28,7 +29,6 @@ from reef.storage.coordination.queue_wire import (
     verify_log_claim,
     work_item,
 )
-from reef.storage.coordination.resources import RESOURCES
 from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError, WorkLogLine
 from reef.storage.data.queue import DataExportRequest, DataImportRequest
 

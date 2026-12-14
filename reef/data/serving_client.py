@@ -11,7 +11,7 @@ from collections.abc import Collection, Mapping
 
 from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
 from reef.core.values import JsonValue
-from reef.storage.coordination.remote import RemoteWorkQueue
+from reef.data.client import RemoteWorkQueue
 from reef.storage.coordination.served_models import ServedModelsWriter, ServePayload
 from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError
 

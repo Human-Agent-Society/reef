@@ -15,8 +15,6 @@ from tests.support.job_data import job_data_ref
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
 
 from reef.api.app import get_dispatcher
-from reef.api.assembly import server, services
-from reef.api.assembly.queue_transport import QueueTransportResources, configure_queue_transport, data_queue_settings
 from reef.artifact import Artifact
 from reef.config.settings import ServiceSettings
 from reef.control.recipe import Recipe
@@ -25,10 +23,13 @@ from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.serving import ServingWorker
 from reef.core.errors import ReefError
 from reef.core.job_data import JobData
+from reef.data.client import RemoteWorkQueue
+from reef.data.serving_client import RemoteServedModels
+from reef.data.transport import QueueTransportResources, configure_queue_transport, data_queue_settings
 from reef.execution.workers import SERVICE_NAMES, QueueWorker, ServiceWorkers
 from reef.samples.service import SAMPLES_QUEUE, request_selection
-from reef.storage.coordination.remote import RemoteWorkQueue
-from reef.storage.coordination.remote_serving import RemoteServedModels
+from reef.server import services
+from reef.server import startup as server
 from reef.storage.coordination.store import CoordinationResource
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import JobCheckPendingError, TrainingJob

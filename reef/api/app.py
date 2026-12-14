@@ -27,7 +27,7 @@ from reef.api.lifecycle import (
     register_admission,
 )
 from reef.api.request_handling import InferenceRetryPolicy, RequestHandling
-from reef.api.routes import register_data_service_routes, register_routes
+from reef.api.routes import register_routes
 from reef.api.routes.harness import register_harness_routes
 from reef.api.routes.records import register_record_routes
 from reef.api.web import service_application
@@ -36,7 +36,6 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.evaluation_reads import EvaluationReads
-from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
@@ -182,40 +181,6 @@ def maintain_data_store(app: web.Application, dispatcher: Dispatcher) -> None:
             maintenance_thread.shutdown()
 
     app.cleanup_ctx.append(maintain)
-
-
-def create_data_app(
-    dispatcher: Dispatcher,
-    *,
-    tokens: str | Iterable[str] | None = None,
-    console_origins: Iterable[str] = (),
-    max_task_archive_bytes: int = DEFAULT_MAX_TASK_ARCHIVE_BYTES,
-) -> web.Application:
-    """The HTTP app of the data service: the data routes and the reads of what each scenario stores.
-
-    ``dispatcher`` runs the data service and no control (``reef serve --service data``): it loads each scenario
-    on demand, for the checks of a data write and for the reads. The app closes it on cleanup.
-    ``max_task_archive_bytes`` is ``data.max_task_archive_bytes``: the most bytes of the body of a task archive.
-    """
-    if not dispatcher.services.runs_data:
-        raise ValueError("the data app runs the data service: build its dispatcher with the data service")
-    request_handling = RequestHandling(dispatcher)
-    app = service_application(tokens)
-    configure_browser_access(app, console_origins)
-    app[REQUEST_HANDLING_KEY] = request_handling
-    register_data_service_routes(
-        app,
-        request_handling=request_handling,
-        evaluation_reads=EvaluationReads(dispatcher, EvaluationResults(dispatcher)),
-        max_task_archive_bytes=max_task_archive_bytes,
-    )
-    maintain_data_store(app, dispatcher)
-
-    async def cleanup(app: web.Application) -> None:
-        await asyncio.to_thread(dispatcher.close)
-
-    app.on_cleanup.append(cleanup)
-    return app
 
 
 def create_harness_app(
@@ -500,6 +465,5 @@ def create_app(
 __all__ = [
     "RequestHandling",
     "create_app",
-    "create_data_app",
     "get_dispatcher",
 ]

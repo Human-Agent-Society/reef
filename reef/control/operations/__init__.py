@@ -5,7 +5,7 @@ reads the request, calls one operation, and writes the response.
 
 - ``data`` creates, reads, queries, updates and deletes the data items of one owner. ``collections`` handles its
   collections and a scenario's benchmarks, and ``tasks`` its task archives and a scenario's task listing.
-- ``data_transfer`` imports and exports items, and ``data_service`` holds the worker of the data service.
+- ``data_transfer`` imports and exports items for the data service worker (``reef.data.worker``).
 - ``artifact_evaluations`` handles the evaluations of an artifact that a client asks for.
   ``evaluation_reads`` reads them, their rollouts and the calls of their rollouts. ``evaluation_results`` ends them
   as their rollouts end, and ``evaluation_trajectories`` reads the model calls of their rollouts as trajectories.

@@ -7,7 +7,6 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.inference import wait_for_inference
 
 from reef.api.app import create_app
-from reef.api.assembly.server import deployment_objects
 from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import Dispatcher
@@ -21,6 +20,7 @@ from reef.inference.http import InferenceProxyRuntime
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler, InferenceRuntime
 from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
+from reef.server.startup import deployment_objects
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

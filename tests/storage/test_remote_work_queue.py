@@ -9,8 +9,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 import pytest
 
-from reef.storage.coordination.queue_wire import claim_for, task_response
-from reef.storage.coordination.remote import RemoteQueueSizeError, RemoteQueueUnavailableError, RemoteWorkQueue
+from reef.data.client import RemoteQueueSizeError, RemoteQueueUnavailableError, RemoteWorkQueue
+from reef.data.wire import claim_for, task_response
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import NewWork, WorkConflictError, WorkItem
 

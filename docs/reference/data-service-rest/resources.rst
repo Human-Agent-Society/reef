@@ -531,9 +531,9 @@ task-file store, and recovery workers. It runs migrations and verifies the
 transaction prerequisite before readiness. It must not construct a full Control
 dispatcher, load executable recipes for admission, or construct an HTTP client
 to itself. This requires splitting the current
-`service assembly <https://github.com/Human-Agent-Society/reef/blob/main/reef/api/assembly/services.py>`_
+`service assembly <https://github.com/Human-Agent-Society/reef/blob/main/reef/server/services.py>`_
 and
-`storage assembly <https://github.com/Human-Agent-Society/reef/blob/main/reef/api/assembly/server.py>`_
+`storage assembly <https://github.com/Human-Agent-Society/reef/blob/main/reef/server/startup.py>`_
 into server-local repositories and remote client factories.
 
 Other services wait for Data readiness and construct REST adapters. Control then

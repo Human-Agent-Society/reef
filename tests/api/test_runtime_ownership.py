@@ -8,8 +8,6 @@ import pytest
 from aiohttp import web
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
 
-from reef.api.assembly import server as assembly
-from reef.api.assembly.server import deployment_objects
 from reef.artifact import GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
@@ -18,6 +16,8 @@ from reef.control.recipe import Recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
+from reef.server import startup as assembly
+from reef.server.startup import deployment_objects
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

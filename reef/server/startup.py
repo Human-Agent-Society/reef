@@ -21,8 +21,6 @@ from typing import Any
 from aiohttp import web
 
 from reef.api.app import create_app
-from reef.api.assembly.queue_transport import configure_queue_transport
-from reef.api.assembly.serving import serving_runtime_config
 from reef.api.auth import evaluation_token_for
 from reef.api.lifecycle import LifecycleSettings
 from reef.api.routed_inference import InferenceRetryPolicy
@@ -34,7 +32,6 @@ from reef.config.training import training_deployment_for, training_recipe_config
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations, NewArtifacts
 from reef.control.operations.artifact_imports import ArtifactImports
-from reef.control.operations.data_service import DataWorker, data_jobs
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.harness_imports import HarnessSyncWorker
@@ -58,6 +55,10 @@ from reef.control.scenario.live_objects import (
 from reef.control.trainers.recipe_calls import RecipeCalls
 from reef.control.workers.served_models import wait_for_control_lease
 from reef.core.errors import ConfigError
+from reef.data.client import RemoteWorkQueue
+from reef.data.record_client import RemoteRecords
+from reef.data.transport import configure_queue_transport
+from reef.data.worker import DataWorker, data_jobs
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
 from reef.evaluation.service.trials import TrialObserver
@@ -70,6 +71,7 @@ from reef.inference.registry import RuntimeRegistry
 from reef.observability import build_experiment_tracker, build_record_observer
 from reef.routing.manifest import RoutingAdapter
 from reef.routing.preview import PreviewSettings
+from reef.server.serving import serving_runtime_config
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
 from reef.storage.data.store import DataStore
@@ -120,7 +122,7 @@ def connect_weight_objects(
 
     The result holds the facts of the selected training backend, which come from the component config alone
     (``training_backend_facts``), and the serving runtime, which comes from the deployment's ``inference``
-    settings and the facts' ``artifact_format`` (``reef.api.assembly.serving``). With ``runs_training``, the
+    settings and the facts' ``artifact_format`` (``reef.server.serving``). With ``runs_training``, the
     process is a training service, and the result also holds the training component. No other process builds it:
     control reads the facts and asks the training service through the jobs queue (``reef.train.service.worker``).
     """
@@ -663,6 +665,11 @@ def build_dispatcher(
             local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",
             scenario_storage=scenario_storage,
             record_storage=record_storage,
+            record_access=(
+                RemoteRecords(coordination.work_queue)
+                if ServiceSet.of(components).runs_control and isinstance(coordination.work_queue, RemoteWorkQueue)
+                else None
+            ),
             allow_implicit_creation=settings.allow_implicit_scenario_creation,
             experiment_tracker=experiment_tracker,
             hold_local_cycles=hold_local_cycles and calls_service,

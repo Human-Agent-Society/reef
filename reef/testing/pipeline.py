@@ -9,7 +9,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from reef.api.assembly.server import recipe_of
 from reef.api.request_handling import normalize_request_payload
 from reef.config.parsing import mounted_recipe_settings, service_config_from_mapping
 from reef.config.training import training_deployment_for
@@ -22,6 +21,7 @@ from reef.core.trajectory.index import TrajectoryIndex
 from reef.deploy.orchestrator import load_deployment
 from reef.deploy.scenario_cli import recipe_object
 from reef.samples.context import PipelineContext
+from reef.server.startup import recipe_of
 from reef.train.component import training_backend_facts
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.signals import TrainingSignal as SlimeTrainingSignal
@@ -78,7 +78,7 @@ class OfflinePipeline:
         deployment file at ``path``.
 
         Both files are read as ``reef serve`` and ``reef scenario mount`` read them, environment variables included,
-        and the recipe is loaded as control loads a mounted recipe (``reef.api.assembly.server.recipe_of``): its
+        and the recipe is loaded as control loads a mounted recipe (``reef.server.startup.recipe_of``): its
         ``recipe.config``, ``pipeline`` and ``activation`` sections apply. The jobs are for the deployment's training
         backend, whose facts give ``backend``. The training backend and the inference engines are not started.
         ``ValueError``: the recipe does not train weights, or the deployment names no training backend.

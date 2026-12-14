@@ -18,8 +18,6 @@ from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
 from tests.support.remote_sandbox_plugin import StandInRemoteExecutor
 from tests.support.training_deployment import LocalDeployment, LocalServingFactory
 
-from reef.api.assembly.server import DeploymentRecipes
-from reef.api.assembly.serving import serving_mode, serving_runtime_config
 from reef.artifact.repository import ConfigurableRepositoryBackendFactory
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
@@ -29,6 +27,8 @@ from reef.deploy.scenario_cli import recipe_object
 from reef.execution.sandbox.config import build_executor
 from reef.harness.adapters import get_adapter
 from reef.inference.registry import runtime_factory_for
+from reef.server.serving import serving_mode, serving_runtime_config
+from reef.server.startup import DeploymentRecipes
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GUIDES = (

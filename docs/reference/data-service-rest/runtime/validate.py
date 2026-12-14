@@ -21,11 +21,11 @@ from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
 from reef.api.contracts import QUEUES
-from reef.api.routes.queue_tasks import read_tasks, submit_task
 from reef.core.values import JsonValue
-from reef.storage.coordination.queue_wire import work_item
-from reef.storage.coordination.resources import RESOURCES
-from reef.storage.scenario.remote_records import record_from_json
+from reef.data.record_client import record_from_json
+from reef.data.resources import RESOURCES
+from reef.data.tasks import read_tasks, submit_task
+from reef.data.wire import work_item
 from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue
 
 DIRECTORY = Path(__file__).resolve().parent

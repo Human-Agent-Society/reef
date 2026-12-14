@@ -10,9 +10,9 @@ import json
 from collections.abc import Mapping, Sequence
 from urllib.parse import urlsplit
 
+from reef.data.client import RemoteWorkQueue
+from reef.data.serving_client import RemoteServedModels
 from reef.execution.workers import SERVICE_NAMES
-from reef.storage.coordination.remote import RemoteWorkQueue
-from reef.storage.coordination.remote_serving import RemoteServedModels
 from reef.storage.coordination.store import Coordination, CoordinationResource
 
 

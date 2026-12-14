@@ -10,8 +10,8 @@ from reef.core.errors import ScenarioNotFoundError
 from reef.core.messages import read_text
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.values import JsonValue
-from reef.storage.coordination.queue_wire import closed_fields, integer_value, object_value, text_value
-from reef.storage.scenario.remote_records import record_from_json
+from reef.data.record_client import record_from_json
+from reef.data.wire import closed_fields, integer_value, object_value, text_value
 
 
 def record_scenario(dispatcher: Dispatcher, scenario: str) -> Scenario:

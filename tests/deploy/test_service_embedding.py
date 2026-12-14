@@ -12,13 +12,13 @@ from tests.support.artifact_backend_plugin import MemoryArtifactBackend
 from tests.support.inference import wait_for_inference
 
 from reef.api.app import get_dispatcher
-from reef.api.assembly import server as assembly
 from reef.artifact import GitLFSRepositoryBackendFactory, RepositoryBackendContext, git_lfs
 from reef.config.layout import translate_layout
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.control.scenario.factory import ModelStart
 from reef.inference.interfaces import InferenceHandler
+from reef.server import startup as assembly
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"

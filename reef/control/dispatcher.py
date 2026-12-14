@@ -52,7 +52,6 @@ from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration, request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
-from reef.storage.coordination.remote import RemoteWorkQueue
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.coordination.work_queue import WorkItem
@@ -60,8 +59,7 @@ from reef.storage.data.artifact_items import request_artifact_copy
 from reef.storage.data.store import DataStore, MemoryDataStore, check_owner
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.data.tasks import LocalTaskFileStore
-from reef.storage.scenario.records import RecordRetention
-from reef.storage.scenario.remote_records import RemoteRecords
+from reef.storage.scenario.records import RecordAccess, RecordRetention
 from reef.storage.scenario.samples import ListedSample, StoredSample
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
 from reef.train.manager import (
@@ -136,6 +134,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         experiment_tracker: ExperimentTracker | None = None,
         scenario_storage: ScenarioStorage,
         record_storage: ScenarioStorage | None = None,
+        record_access: RecordAccess | None = None,
         hold_local_cycles: bool = False,
         scenario_idle_unload_seconds: float | None = None,
         scenario_admission: ScenarioAdmission | None = None,
@@ -169,6 +168,9 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         ``record_storage``: the scenario storage that the work outside a loaded scenario uses, such as the inference
         path that appends records and the data service that copies them. It is ``scenario_storage`` without what a
         scenario's session does when it opens (the data sync); None means ``scenario_storage``.
+
+        ``record_access``: when supplied, persists accepted records and serves their audit reads. Scenario
+        creation and consumer wakeup remain in this dispatcher. None uses each loaded scenario's record store.
 
         ``control_lease``: the control lease of this instance, when it runs control. A standby waits for it before
         it builds the dispatcher (``wait_for_control_lease``); None takes the lease now, and raises ``ReefError``
@@ -208,6 +210,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             raise ValueError("scenario_idle_unload_seconds must be positive")
         #: The deployment's coordination store: ``served_models``, the work queues and the control lease.
         self.coordination = coordination
+        self.record_access = record_access
         #: The background workers of the services that this process runs; the dispatcher stops them first.
         self.workers = workers if workers is not None else ServiceWorkers()
         #: The sample workers of this process's samples service, when its recipes run out of control's process.
@@ -686,8 +689,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         """Read retained summaries, optionally of one request type, without changing the training queue."""
         from reef.control.scenario.history import read_records
 
-        if isinstance(self.queue, RemoteWorkQueue):
-            return RemoteRecords(self.queue).read_many(
+        if self.record_access is not None:
+            return self.record_access.read_many(
                 scenario, after_sequence=after_sequence, limit=limit, request_type=request_type
             )
         with self.registry.lock_for(scenario):
@@ -702,8 +705,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         """Read a retained trace within its scenario, including consumed records."""
         from reef.control.scenario.history import read_record
 
-        if isinstance(self.queue, RemoteWorkQueue):
-            return RemoteRecords(self.queue).read(scenario, record_id)
+        if self.record_access is not None:
+            return self.record_access.read(scenario, record_id)
         with self.registry.lock_for(scenario):
             return read_record(self.registry.require(scenario), record_id)
 
@@ -887,8 +890,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             current = self.get_or_create_scenario(item.scenario)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {item.scenario!r}")
-            if isinstance(self.queue, RemoteWorkQueue):
-                stored, inserted = RemoteRecords(self.queue).append(item)
+            if self.record_access is not None:
+                stored, inserted = self.record_access.append(item)
             else:
                 stored, inserted = ingest.append_record(current, item)
             if inserted:
@@ -955,8 +958,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             current = self.get_or_create_scenario(scenario)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            if isinstance(self.queue, RemoteWorkQueue):
-                stored, inserted = RemoteRecords(self.queue).append_many(items)
+            if self.record_access is not None:
+                stored, inserted = self.record_access.append_many(items)
             else:
                 stored, inserted = ingest.append_records(current, items)
             if inserted:

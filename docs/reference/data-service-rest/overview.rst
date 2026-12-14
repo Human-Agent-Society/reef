@@ -46,6 +46,22 @@ shows complete requests and responses from a running server.
      - ``/harness/imports`` and ``/scenarios/deletions``
      - Look up a harness import or a scenario cleanup by ID.
 
+Where the code lives
+--------------------
+
+* `Data app <../../../reef/data/app.py>`__ builds the Data Service.
+  `Public routes <../../../reef/api/routes/data.py>`__ expose owner data.
+  `Internal routes <../../../reef/data/routes.py>`__ register the methods for
+  each `collection <../../../reef/data/resources.py>`__.
+* `Submissions and results <../../../reef/data/tasks.py>`__,
+  `worker operations <../../../reef/data/assignments.py>`__,
+  `serving <../../../reef/data/serving.py>`__ and
+  `records <../../../reef/data/records.py>`__ validate business requests.
+  `Resource responses <../../../reef/data/wire.py>`__ define the shared fields.
+* `Service selection <../../../reef/server/services.py>`__ maps ``--service data``
+  to the Data Service. `Server startup <../../../reef/server/startup.py>`__ opens storage
+  and configures each process's clients.
+
 Running the domain APIs
 -----------------------
 

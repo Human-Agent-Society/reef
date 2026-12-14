@@ -9,10 +9,10 @@ from reef.core.errors import ScenarioNotFoundError
 from reef.core.messages import read_bool, read_optional_text, read_text, read_texts
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.values import JsonValue
-from reef.storage.coordination.queue_wire import closed_fields, number_value, object_value, text_value
-from reef.storage.coordination.remote import RemoteWorkQueue
+from reef.data.client import RemoteWorkQueue
+from reef.data.wire import closed_fields, number_value, object_value, text_value
 from reef.storage.coordination.work_queue import WorkConflictError
-from reef.storage.scenario.records import RecordConflictError
+from reef.storage.scenario.records import RecordAccess, RecordConflictError
 
 
 def record_from_json(value: object) -> AgentRecord:
@@ -33,7 +33,7 @@ def record_from_json(value: object) -> AgentRecord:
     )
 
 
-class RemoteRecords:
+class RemoteRecords(RecordAccess):
     """Record operations over an authenticated ``RemoteWorkQueue`` HTTP client.
 
     Values contain the transport of one service identity and deployment. Each write sends the original record

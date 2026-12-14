@@ -14,11 +14,8 @@ from typing import Any
 from reef.api.contracts import QUEUES
 from reef.core.messages import read_bool, read_int, read_number, read_optional_text, read_text, read_texts
 from reef.core.values import JsonValue
-from reef.observability.base import ExperimentRun
-from reef.samples.service.generating import GeneratedTasks, TaskWork
-from reef.samples.service.worker import TRIGGERS, SelectionProgress
-from reef.storage.coordination.contracts import QueueContract
-from reef.storage.coordination.queue_wire import (
+from reef.data.resources import RESOURCES
+from reef.data.wire import (
     closed_fields,
     object_value,
     optional_time,
@@ -29,7 +26,10 @@ from reef.storage.coordination.queue_wire import (
     verify_claim,
     verify_log_claim,
 )
-from reef.storage.coordination.resources import RESOURCES
+from reef.observability.base import ExperimentRun
+from reef.samples.service.generating import GeneratedTasks, TaskWork
+from reef.samples.service.worker import TRIGGERS, SelectionProgress
+from reef.storage.coordination.contracts import QueueContract
 from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
 from reef.storage.coordination.work_queue import (
     MAX_LOG_LINES,

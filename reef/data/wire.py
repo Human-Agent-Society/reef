@@ -23,7 +23,7 @@ from datetime import UTC, datetime
 from typing import Literal, cast
 
 from reef.core.values import JsonValue, canonical_json, require_text
-from reef.storage.coordination.resources import RESOURCES
+from reef.data.resources import RESOURCES
 from reef.storage.coordination.work_queue import (
     HELD_STATES,
     WORK_STATES,

@@ -4,7 +4,7 @@
   (``ScenarioStorage``), and the scenario's settings.
 - ``records`` defines the record store, its results, its errors and the retention limits. ``record_items``
   implements it over the data store: each record is a record item of the scenario's owner.
-- ``remote_records`` sends record appends and audit reads from Control to Data over HTTP.
+- ``records.RecordAccess`` defines how Control can delegate appends and audit reads.
 - ``commits`` holds the commit record, the registration metadata and their persisted formats.
   ``commit_history`` defines the commit history and combines one with any record store.
 - ``samples`` holds the training samples of a scenario and its training state.
@@ -15,7 +15,7 @@
 - ``task_import`` wraps a scenario storage, so that each scenario that opens gets its owner, its record items and
   the deployment's imported Harbor tasks.
 
-These modules import ``reef.core``, ``reef.storage.data``, ``reef.storage.coordination`` and each other. They import no SQL code.
+These modules import ``reef.core``, ``reef.storage.data`` and each other. They import no SQL code.
 
 Import each module directly; this package exports nothing.
 """

@@ -154,7 +154,7 @@ class HarnessTrainingComponent(LocalJobComponent):
     templates write it into each evaluation run, so neither the seed nor a kept tree ever carries a provider.
 
     Purpose: a training service whose deployment has a ``harness`` section builds one (``from_settings``, in
-    ``reef.api.assembly.server.with_harness_components``); the dispatcher queues its jobs, and the training service
+    ``reef.server.startup.with_harness_components``); the dispatcher queues its jobs, and the training service
     runs them.
     """
 

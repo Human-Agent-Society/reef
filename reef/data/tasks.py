@@ -7,7 +7,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 from reef.api.contracts import QUEUES
-from reef.api.routes.queue_workers import checked_metadata
 from reef.core.errors import ReefError
 from reef.core.messages import (
     read_bool,
@@ -19,6 +18,10 @@ from reef.core.messages import (
     read_texts,
 )
 from reef.core.values import JsonValue, require_text
+from reef.data.assignments import checked_metadata
+from reef.data.client import RevisionConflictError, check_path_identifier
+from reef.data.resources import RESOURCES
+from reef.data.wire import closed_fields, optional_time, parse_time, task_incarnation, task_response
 from reef.evaluation.service.messages import (
     EVALUATION_ROLLOUT_KIND,
     TASK_TEMPLATE_KIND,
@@ -28,15 +31,6 @@ from reef.evaluation.service.messages import (
 )
 from reef.evaluation.service.worker import rollout_of
 from reef.samples.service.worker import TRIGGERS, RecordSelection, selection_key
-from reef.storage.coordination.queue_wire import (
-    closed_fields,
-    optional_time,
-    parse_time,
-    task_incarnation,
-    task_response,
-)
-from reef.storage.coordination.remote import RevisionConflictError, check_path_identifier
-from reef.storage.coordination.resources import RESOURCES
 from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, WorkConflictError, WorkItem, WorkQueue
 from reef.storage.data.artifact_items import artifact_copy_key
 from reef.storage.data.queue import DataExportRequest, DataImportRequest, DataSyncRequest

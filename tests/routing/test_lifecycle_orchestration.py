@@ -13,19 +13,18 @@ from typing import NoReturn
 import pytest
 import yaml
 
-from reef.api.assembly.services import SERVICE_APPS, build_service_app
 from reef.config.settings import ServiceSettings
 from reef.deploy import orchestrator
 from reef.routing.managed.containers import ContainerRuntime
 from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
+from reef.server.services import SERVICE_APPS, build_service_app
 
 pytestmark = pytest.mark.unit
 
 #: A managed owner run in its own process: the real ``_run_orchestrator`` and ``_Stack`` signal handling,
 #: run loop and shutdown, with a fake routing controller and no service start, so nothing touches Docker.
 #: It raises one real SIGHUP when it reaches ``phase``; a default SIGHUP there would kill the owner.
-MANAGED_OWNER_PROGRAM = textwrap.dedent(
-    """
+MANAGED_OWNER_PROGRAM = textwrap.dedent("""
     import json
     import signal
     import sys
@@ -102,8 +101,7 @@ MANAGED_OWNER_PROGRAM = textwrap.dedent(
         "previous_calls": previous_calls,
         "orchestrator": orchestrator.__file__,
     }))
-    """
-)
+    """)
 
 
 def write_managed_config(tmp_path: Path) -> Path:

@@ -13,14 +13,18 @@ from tests.support.queue_transport import DEPLOYMENT, TOKENS, headers, remote
 from tests.support.record_import import imported
 
 from reef.api.request_handling import RequestHandling
-from reef.api.routes.domain_records import record_operation
-from reef.api.routes.queues import add_queue_routes
 from reef.api.web import service_application
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.records_types import AgentRecord, RequestType
-from reef.storage.scenario.remote_records import RemoteRecords
+from reef.data.record_client import RemoteRecords
+from reef.data.records import record_operation
+from reef.data.routes import register_internal_routes
+from reef.execution.workers import ServiceWorkers
+from reef.server import startup
 from reef.storage.scenario.task_import import DataScenarioStorage
 from reef.storage.sql.coordination.store import SQLWorkQueue, memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
@@ -54,7 +58,7 @@ def record_dispatchers(tmp_path):
 def record_app(dispatcher):
     app = service_application("public-secret")
     assert isinstance(dispatcher.queue, SQLWorkQueue)
-    add_queue_routes(app, dispatcher.queue, deployment=DEPLOYMENT, tokens=TOKENS, dispatcher=dispatcher)
+    register_internal_routes(app, dispatcher.queue, deployment=DEPLOYMENT, tokens=TOKENS, dispatcher=dispatcher)
     return app
 
 
@@ -67,6 +71,43 @@ def record(record_id, *, scenario="s", references=()):
         created_at=123.0,
         references=references,
     )
+
+
+@pytest.mark.parametrize(
+    "component,use_http", (("control", True), ("control", False), ("samples", True), ("data", False))
+)
+def test_assembly_selects_record_access_for_remote_control_only(tmp_path, monkeypatch, component, use_http):
+    settings = ServiceSettings(
+        agent_record_dir=str(tmp_path / "records"),
+        task_file_dir=str(tmp_path / "tasks"),
+        artifact_work_dir=str(tmp_path / "work"),
+        artifact_cache_dir=str(tmp_path / "cache"),
+        artifact_backend={
+            "module": "tests.support.artifact_backend_plugin:MemoryArtifactBackend",
+            "config": {"label": "record-access"},
+        },
+    )
+    environment = (
+        {
+            "REEF_QUEUE_URL": "https://data.example.test",
+            "REEF_QUEUE_DEPLOYMENT": DEPLOYMENT,
+            "REEF_QUEUE_TOKEN": TOKENS[component],
+        }
+        if use_http
+        else {}
+    )
+    # Assembly installs collaborators before workers start; the HTTP paths are exercised below.
+    monkeypatch.setattr(ServiceWorkers, "start", lambda self: None)
+    monkeypatch.setattr(ServedModelsPublisher, "start", lambda self: None)
+    dispatcher = startup.build_dispatcher(settings, environ=environment, components=frozenset({component}))
+    try:
+        if component == "control" and use_http:
+            assert isinstance(dispatcher.record_access, RemoteRecords)
+            assert dispatcher.record_access.queue is dispatcher.queue
+        else:
+            assert dispatcher.record_access is None
+    finally:
+        dispatcher.close()
 
 
 def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers, monkeypatch):
@@ -236,15 +277,14 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
         handled.append(action)
         return original(dispatcher, action, body)
 
-    monkeypatch.setattr("reef.api.routes.queues.record_operation", observed)
+    monkeypatch.setattr("reef.data.routes.record_operation", observed)
     wakeups = []
     monkeypatch.setattr(control, "process_accepted_records", lambda current: wakeups.append(current.name))
 
     async def run():
         async with TestServer(record_app(data)) as server:
             with closing(remote(server, "control")) as transport:
-                local_queue = control.queue
-                control.queue = transport
+                control.record_access = RemoteRecords(transport)
                 try:
                     handling = RequestHandling(control)
                     first = await asyncio.to_thread(
@@ -273,6 +313,6 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
                     assert handled == ["append", "append", "append-batch", "read", "list"]
                     assert wakeups == ["s", "s"]
                 finally:
-                    control.queue = local_queue
+                    control.record_access = None
 
     asyncio.run(run())

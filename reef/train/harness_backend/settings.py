@@ -44,7 +44,7 @@ class HarnessDeploymentSettings(Settings):
     ``sandbox.harness-runs`` (``reef.execution.sandbox.config.build_executor``) and ``sandbox.harness-agent``
     (``None`` for its default), which the server sets after it parses the section. ``inference_url`` is the server's
     own setting (``ServiceSettings.harness_inference_url``), which the server reads before this section.
-    Purpose: the server parses it from the deployment (``reef.api.assembly.server``); the harness training
+    Purpose: the server parses it from the deployment (``reef.server.startup``); the harness training
     component builds itself from it, and a harness recipe checks its seed tree against ``adapter``.
     """
 

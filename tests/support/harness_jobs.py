@@ -23,7 +23,6 @@ from weakref import WeakKeyDictionary
 from tests.support.strategies import resolve_method, resolve_task_scorer
 from tests.support.trajectories import recorded_trajectory
 
-from reef.api.assembly.server import with_harness_components
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.control.recipe import Recipe
 from reef.control.recipe.composite import component_recipes
@@ -44,6 +43,7 @@ from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
+from reef.server.startup import with_harness_components
 from reef.train.backend import ArtifactTextFiles, CommittedArtifacts
 from reef.train.harness_backend import AgentExecution, HarnessAlgorithm, HarnessJob, Workspace
 from reef.train.harness_backend.agent.settings import AgentSettings

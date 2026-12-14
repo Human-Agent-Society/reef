@@ -12,11 +12,11 @@ import yaml
 
 from reef.api.auth import QUEUE_ROUTES
 from reef.api.contracts import QUEUES, SERVICES
-from reef.api.routes.queues import add_queue_routes
 from reef.api.web import service_application
 from reef.control.dispatcher import Dispatcher
+from reef.data.resources import RESOURCES
+from reef.data.routes import register_internal_routes
 from reef.execution.workers import SERVICE_NAMES
-from reef.storage.coordination.resources import RESOURCES
 from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -91,7 +91,7 @@ def test_runtime_openapi_covers_the_exact_authenticated_domain_routes() -> None:
     assert len(set(operations)) == len(operations)
     with closing(SQLiteCoordinationDatabase(None)) as database:
         app = service_application("public")
-        add_queue_routes(
+        register_internal_routes(
             app, SQLWorkQueue(database), "example", {"control": "control-secret"}, dispatcher=Mock(spec=Dispatcher)
         )
         registered = {(route.method, route.resource.canonical) for route in app[QUEUE_ROUTES]}

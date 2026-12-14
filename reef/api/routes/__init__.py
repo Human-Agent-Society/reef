@@ -1,10 +1,7 @@
-"""The aiohttp routes of the services: each module registers the routes of one resource.
+"""HTTP routes for Control, including the shared reads used by the Data Service.
 
 A route parses the request and calls ``reef.api.request_handling`` or an operation of ``reef.control.operations``.
-``register_routes`` registers the routes of control's app, and ``register_data_service_routes`` those of the data
-service's app. On a split Data app, ``queues.add_queue_routes`` can also install internal, role-authenticated
-operations for producers (``queue_tasks``), workers (``queue_workers``), serving transactions (``queue_serving``)
-and record appends and reads (``domain_records``).
+``register_routes`` installs the combined or Control routes. See ``reef.data.app`` for the split Data app.
 """
 
 from __future__ import annotations
@@ -65,23 +62,4 @@ def register_routes(
     register_evaluation_writes(app, evaluations=evaluations)
 
 
-def register_data_service_routes(
-    app: web.Application,
-    *,
-    request_handling: RequestHandling,
-    evaluation_reads: EvaluationReads,
-    max_task_archive_bytes: int = DEFAULT_MAX_TASK_ARCHIVE_BYTES,
-) -> None:
-    """The routes of the data service's app: the data routes and the reads of what each scenario stores.
-
-    ``max_task_archive_bytes`` is ``data.max_task_archive_bytes`` (``register_data_routes``).
-    """
-    register_data_routes(app, request_handling=request_handling, max_task_archive_bytes=max_task_archive_bytes)
-    register_scenario_file_routes(app, request_handling=request_handling)
-    register_scenario_reads(app, request_handling=request_handling)
-    register_task_routes(app, request_handling=request_handling)
-    register_sample_reads(app, request_handling=request_handling)
-    register_evaluation_reads(app, evaluation_reads=evaluation_reads)
-
-
-__all__ = ["register_data_service_routes", "register_routes"]
+__all__ = ["register_routes"]

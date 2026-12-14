@@ -6,9 +6,9 @@ from pathlib import Path
 
 from aiohttp.test_utils import TestServer
 
-from reef.api.routes.queues import add_queue_routes
 from reef.api.web import service_application
-from reef.storage.coordination.remote import RemoteWorkQueue
+from reef.data.client import RemoteWorkQueue
+from reef.data.routes import register_internal_routes
 from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue
 
 TOKENS = {
@@ -25,7 +25,7 @@ async def queue_server(
     with closing(SQLiteCoordinationDatabase(path)) as database:
         queue = SQLWorkQueue(database, lease_seconds=lease_seconds, max_attempts={"jobs": 3})
         app = service_application("public-secret")
-        add_queue_routes(app, queue, deployment=DEPLOYMENT, tokens=TOKENS)
+        register_internal_routes(app, queue, deployment=DEPLOYMENT, tokens=TOKENS)
         async with TestServer(app, port=port) as server:
             yield server, queue
 

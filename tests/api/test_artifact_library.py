@@ -22,10 +22,10 @@ from reef.artifact.files import directory_checksum
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
-from reef.control.operations.data_service import DataWorker, copy_scenario_artifacts, data_jobs
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.recipe import Recipe
 from reef.control.scenario.factory import FixedRecipe
+from reef.data.worker import DataWorker, copy_scenario_artifacts, data_jobs
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.task_import import DataScenarioStorage
 from reef.storage.sql.coordination.store import memory_coordination

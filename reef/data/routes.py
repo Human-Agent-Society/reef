@@ -13,9 +13,17 @@ from typing import cast
 from aiohttp import web
 
 from reef.api.auth import QUEUE_ROUTES
-from reef.api.routes.domain_records import record_operation
-from reef.api.routes.queue_serving import serving_operation
-from reef.api.routes.queue_tasks import (
+from reef.api.web import MAX_REQUEST_BYTES
+from reef.control.dispatcher import Dispatcher
+from reef.core.errors import ReefError, ScenarioNotFoundError
+from reef.core.messages import read_int, read_text, read_texts
+from reef.core.values import JsonValue, canonical_json, require_text, strict_json_object
+from reef.data.assignments import worker_operation
+from reef.data.client import RevisionConflictError
+from reef.data.records import record_operation
+from reef.data.resources import RESOURCES
+from reef.data.serving import serving_operation
+from reef.data.tasks import (
     CONTRACTS,
     READS,
     TaskNotFoundError,
@@ -28,23 +36,8 @@ from reef.api.routes.queue_tasks import (
     submit_task,
     task_list,
 )
-from reef.api.routes.queue_workers import worker_operation
-from reef.api.web import MAX_REQUEST_BYTES
-from reef.control.dispatcher import Dispatcher
-from reef.core.errors import ReefError, ScenarioNotFoundError
-from reef.core.messages import read_int, read_text, read_texts
-from reef.core.values import JsonValue, canonical_json, require_text, strict_json_object
+from reef.data.wire import claim_for, log_line, task_incarnation, task_response, utc_time, work_item
 from reef.execution.workers import SERVICE_NAMES
-from reef.storage.coordination.queue_wire import (
-    claim_for,
-    log_line,
-    task_incarnation,
-    task_response,
-    utc_time,
-    work_item,
-)
-from reef.storage.coordination.remote import RevisionConflictError
-from reef.storage.coordination.resources import RESOURCES
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue, check_log_page
 from reef.storage.scenario.records import RecordConflictError
@@ -299,7 +292,7 @@ def records_request(
     return encode_response(result)
 
 
-def add_queue_routes(
+def register_internal_routes(
     app: web.Application,
     queue: WorkQueue,
     deployment: str,

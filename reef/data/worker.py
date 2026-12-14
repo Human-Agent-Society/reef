@@ -1,4 +1,4 @@
-"""The data service: the work on a deployment's data store that runs apart from control (RFC #1028).
+"""The data service worker: work on a deployment's data store apart from control (RFC #1028).
 
 The data service needs no control lease: it writes the data store and the items of
 the ``data`` queue, and no table that control alone writes. A ``DataWorker`` takes the ``data`` queue items of the

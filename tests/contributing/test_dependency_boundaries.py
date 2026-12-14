@@ -84,7 +84,7 @@ def test_routing_never_imports_the_entry_layer() -> None:
         imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
         offenders.extend(
             f"{path.relative_to(REPO_ROOT)} -> {target}"
-            for layer in ("reef.api", "reef.deploy")
+            for layer in ("reef.api", "reef.deploy", "reef.server", "reef.data")
             for target in _imports_of(imported, layer)
         )
     assert offenders == []
@@ -100,6 +100,8 @@ def test_control_never_imports_the_entry_layer_or_aiohttp() -> None:
         name = str(path.relative_to(REPO_ROOT))
         assert _imports_of(imported, "reef.api") == [], name
         assert _imports_of(imported, "reef.deploy") == [], name
+        assert _imports_of(imported, "reef.server") == [], name
+        assert _imports_of(imported, "reef.data") == [], name
         assert _imports_of(imported, "aiohttp") == [], name
         if control / "operations" not in path.parents:
             assert _imports_of(imported, "reef.control.operations") == [], name
@@ -248,7 +250,7 @@ def test_http_app_requires_dispatcher_without_selecting_storage() -> None:
         for target in _imports_of(imported, "reef.storage")
     )
     assert _imports_of(imported, "reef.control.dispatcher.build_default_dispatcher") == []
-    assert _imports_of(imported, "reef.api.assembly.server") == []
+    assert _imports_of(imported, "reef.server.startup") == []
     assert inspect.signature(module.create_app).parameters["dispatcher"].default is inspect.Parameter.empty
 
 
@@ -401,7 +403,7 @@ def test_public_service_assembly_and_local_execution_do_not_load_cloud_sandbox_p
         "import sys\n"
         "providers = ('reef.execution.sandbox.agentenv', 'reef.execution.sandbox.e2b', 'reef.execution.sandbox.modal')\n"
         "sys.modules.update(dict.fromkeys(providers))\n"
-        "from reef.api.assembly.server import build_dispatcher\n"
+        "from reef.server.startup import build_dispatcher\n"
         "from reef.execution.sandbox.config import REMOTE_EXECUTORS, build_executor, selects_remote_executor\n"
         "from reef.execution.sandbox.process import LocalExecutor\n"
         "assert set(REMOTE_EXECUTORS) == {'e2b', 'modal'} and selects_remote_executor('e2b')\n"
@@ -498,7 +500,7 @@ def test_shared_trial_code_reads_prepared_images_without_a_provider_adapter() ->
     # their shared contract. Only a provider's trial environment imports the provider's adapter.
     shared = [
         path
-        for package in ("reef/api/assembly", "reef/evaluation", "reef/harness", "reef/train")
+        for package in ("reef/server", "reef/data", "reef/evaluation", "reef/harness", "reef/train")
         for path in sorted((REPO_ROOT / package).rglob("*.py"))
     ]
     shared += [REPO_ROOT / "reef/execution/sandbox/task_environment.py"]
@@ -706,8 +708,8 @@ def test_only_the_training_service_builds_a_training_component() -> None:
                 and called.value.id == "HarnessTrainingComponent"
             ):
                 built.setdefault(str(path.relative_to(REPO_ROOT)), []).append(called.attr)
-    assert built == {"reef/api/assembly/server.py": list(builders)}
-    assembly = ast.parse((REPO_ROOT / "reef/api/assembly/server.py").read_text(encoding="utf-8"))
+    assert built == {"reef/server/startup.py": list(builders)}
+    assembly = ast.parse((REPO_ROOT / "reef/server/startup.py").read_text(encoding="utf-8"))
     guarded = [
         ast.unparse(node.test)
         for node in ast.walk(assembly)
