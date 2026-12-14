@@ -465,3 +465,47 @@ def test_a_client_cut_after_an_engine_error_keeps_the_record(tmp_path: Path, mon
         assert recorded["complete"] is False
 
     asyncio.run(run())
+
+
+class CapturedAbortStreamHandler(ScriptedStreamHandler):
+    """An engine handler whose capture reports an abort before its stream ends."""
+
+    async def inference_stream(self, artifact: Artifact, path: str, payload: dict[str, Any]) -> InferenceStream:
+        async def chunks() -> AsyncIterator[bytes]:
+            yield OPENROUTER_SSE.split("\n\n")[0].encode() + b"\n\n"
+
+        return InferenceStream(
+            status=200,
+            headers={"content-type": "text/event-stream"},
+            chunks=chunks(),
+            record_response={"choices": [{"index": 0, "finish_reason": "abort"}]},
+        )
+
+
+@pytest.mark.unit
+def test_a_client_cut_after_a_captured_abort_keeps_the_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class CutResponse(web.StreamResponse):
+        async def prepare(self, request: web.BaseRequest) -> None:
+            return None
+
+        async def write(self, data: bytes) -> None:
+            raise ConnectionResetError("reset")
+
+    async def run() -> None:
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        served = ServedArtifact("artifact-1", "http://engine.invalid", "test-model")
+        replica = InferenceReplica(
+            ServedModelsCache(memory_coordination().served_models),
+            storage,
+            FixedEngineClients(CapturedAbortStreamHandler()),
+        )
+        request = make_mocked_request("POST", "/v1/responses", headers={"x-reef-scenario": "reef-codex"})
+        parsed = parse_request_headers(request.headers, RequestType.INFERENCE)
+        monkeypatch.setattr(web, "StreamResponse", CutResponse)
+        await replica.relay_stream(
+            request, request.path, parsed, {}, served, record=True, serving_config={}, client_records_cut=True
+        )
+        [recorded] = recorded_responses(storage)
+        assert recorded["choices"][0]["finish_reason"] == "abort"
+
+    asyncio.run(run())

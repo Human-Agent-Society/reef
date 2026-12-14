@@ -958,7 +958,9 @@ class InferenceReplica:
             if error is not None:
                 logger.warning("stream of %s for %s ended early: %s", path, parsed.scenario, error)
             # A stream that the engine failed keeps its record, also when the client cut it afterwards.
-            engine_failed = relay is not None and relay.error is not None
+            engine_failed = (relay is not None and relay.error is not None) or (
+                upstream.record_response is not None and inference_aborted(upstream.record_response)
+            )
             if record and not recorded and not (client_cut and client_records_cut and not engine_failed):
                 captured = stream_record(upstream, bytes(body), complete=complete, error=error)
                 try:
