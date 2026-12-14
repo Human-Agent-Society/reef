@@ -7,6 +7,7 @@ direct subpackage as ``  - `name/`: text``. The check fails when:
 - a package or a direct subpackage has no line, or a line names one that does not exist;
 - a module imports a package of a higher layer, the ``reef`` facade, the CLI, ``recipes`` or ``tutorials``, at any
   scope;
+- dependencies between logical packages form a cycle, including the nested HTTP adapters;
 - an ``__init__.py`` under ``reef/`` has no docstring;
 - the layer diagram is not the drawing of the section.
 
@@ -21,7 +22,9 @@ import base64
 import re
 import sys
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from html import escape
+from itertools import pairwise
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +37,8 @@ COMMAND = ".venv/bin/python .github/scripts/check_codebase_structure.py --write"
 
 # Top to bottom. A package imports from its own layer and from the layers below it.
 LAYERS = ("Entry", "Control", "Domain", "Foundation")
+# These HTTP adapters have their own ownership despite living beside the domain they expose.
+SUBPACKAGE_LAYERS = {"control.api": "Entry", "inference.api": "Entry"}
 
 LAYER_HEADING = re.compile(r"^### (?P<name>\S+)$")
 PACKAGE_LINE = re.compile(r"^- \*\*`(?P<name>[a-z][a-z0-9_]*)/`\*\*: (?P<text>\S.*)$")
@@ -132,6 +137,49 @@ def imported_modules(tree: ast.AST, package: str) -> list[str]:
     return targets
 
 
+def package_owner(module: str, owners: set[str]) -> str:
+    """Return the most specific logical owner of a Reef module or imported member.
+
+    ``owners`` contains names relative to ``reef``. An unknown member of the public
+    facade belongs to ``__init__``; nested adapter names match whole path components.
+    """
+    relative = module.removeprefix("reef.") if module.startswith("reef.") else ""
+    matches = [owner for owner in owners if relative == owner or relative.startswith(owner + ".")]
+    return max(matches, key=len) if matches else "__init__"
+
+
+def dependency_cycles(root: Path) -> list[str]:
+    """Report cycles between logical owners, retaining every cross-owner import and its source."""
+    source = root / "reef"
+    owners = {
+        path.stem if path.is_file() else path.name
+        for path in source.iterdir()
+        if path.is_dir() or path.suffix == ".py"
+    }
+    owners.update(name for name in SUBPACKAGE_LAYERS if (source / name.replace(".", "/")).is_dir())
+    graph: dict[str, set[str]] = {}
+    sources: dict[tuple[str, str], list[str]] = {}
+    for path in sorted(source.rglob("*.py")):
+        module = ".".join(path.relative_to(root).with_suffix("").parts)
+        owner = package_owner(module, owners)
+        graph.setdefault(owner, set())
+        package = ".".join(path.parent.relative_to(root).parts)
+        for target in imported_modules(ast.parse(path.read_text(encoding="utf-8")), package):
+            if target != "reef" and not target.startswith("reef."):
+                continue
+            dependency = package_owner(target, owners)
+            if dependency != owner:
+                graph[owner].add(dependency)
+                sources.setdefault((owner, dependency), []).append(f"{path.relative_to(root)} -> {target}")
+    try:
+        tuple(TopologicalSorter({owner: sorted(dependencies) for owner, dependencies in graph.items()}).static_order())
+    except CycleError as error:
+        cycle = error.args[1]
+        details = [source for left, right in pairwise(cycle) for source in sources.get((right, left), [])]
+        return [f"Reef package dependency cycle: {cycle}\n" + "\n".join(details)]
+    return []
+
+
 def check(root: Path) -> list[str]:
     """Every disagreement between the page at *root*, its diagrams and the packages under ``root / 'reef'``."""
     text = (root / PAGE).read_text(encoding="utf-8")
@@ -160,12 +208,16 @@ def check(root: Path) -> list[str]:
     layer_of = {
         package.entry.name: index for index, layer in enumerate(structure.layers) for package in layer.packages
     }
+    layer_of.update(
+        (name, LAYERS.index(layer)) for name, layer in SUBPACKAGE_LAYERS.items() if name.split(".")[0] in layer_of
+    )
+    owners = set(layer_of)
     for path in sorted(source.rglob("*.py")):
         relative = path.relative_to(root)
         tree = ast.parse(path.read_text(encoding="utf-8"))
         if path.name == "__init__.py" and not ast.get_docstring(tree):
             errors.append(f"{relative} has no docstring: give the package's responsibility and contract")
-        owner = path.relative_to(source).parts[0]
+        owner = package_owner(".".join(path.relative_to(root).with_suffix("").parts), owners)
         if owner not in layer_of:
             continue
         for target in imported_modules(tree, ".".join(path.parent.relative_to(root).parts)):
@@ -174,14 +226,15 @@ def check(root: Path) -> list[str]:
                 continue
             if target != "reef" and not target.startswith("reef."):
                 continue
-            imported = target.split(".")[1] if target.startswith("reef.") else ""
-            if imported not in packages:
+            imported = package_owner(target, owners)
+            if imported == "__init__":
                 errors.append(f"{relative} imports {target}: import the owning module, not the reef facade or the CLI")
             elif imported in layer_of and layer_of[imported] < layer_of[owner]:
                 errors.append(
                     f"{relative} imports {target}: {owner} ({LAYERS[layer_of[owner]]}) imports from "
                     f"{imported} ({LAYERS[layer_of[imported]]}), a higher layer"
                 )
+    errors.extend(dependency_cycles(root))
     for theme, diagram in DIAGRAMS.items():
         path = root / diagram
         if not path.exists() or path.read_text(encoding="utf-8") != render(structure, theme):
@@ -220,6 +273,12 @@ MARGIN, BAND_PADDING, BOX_GAP, HEADER, LINE, GAP = 20, 16, 12, 36, 18, 34
 BOXES_PER_ROW = 4
 
 
+def subpackage_label(package: Package, entry: Entry) -> str:
+    """Name a direct subpackage and its distinct logical layer, when it has one."""
+    layer = SUBPACKAGE_LAYERS.get(f"{package.entry.name}.{entry.name}")
+    return f"{entry.name}/ ({layer})" if layer is not None else f"{entry.name}/"
+
+
 def render(structure: Structure, theme: str) -> str:
     """The SVG of the layer diagram of *structure*: one band for each layer, one box for each package."""
     font = base64.b64encode((REPO_ROOT / FONT_FILE).read_bytes()).decode()
@@ -229,7 +288,7 @@ def render(structure: Structure, theme: str) -> str:
         max(
             max(
                 len(package.entry.name) * NAME_SIZE,
-                max((len(f"{entry.name}/") * PART_SIZE for entry in package.subpackages), default=0),
+                max((len(subpackage_label(package, entry)) * PART_SIZE for entry in package.subpackages), default=0),
             )
             * GLYPH_WIDTH
             for package in packages
@@ -276,7 +335,7 @@ def render(structure: Structure, theme: str) -> str:
                 )
                 parts.extend(
                     f'<text x="{x + 14}" y="{y + 44 + number * LINE}" font-size="{PART_SIZE}" '
-                    f'fill="{colors["muted"]}">{escape(entry.name)}/</text>'
+                    f'fill="{colors["muted"]}">{escape(subpackage_label(package, entry))}</text>'
                     for number, entry in enumerate(package.subpackages)
                 )
             y += box_height + BOX_GAP

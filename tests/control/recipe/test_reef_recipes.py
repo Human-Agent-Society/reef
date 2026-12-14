@@ -22,7 +22,6 @@ from tests.support.trajectories import policy_trajectory
 
 from recipes.openclawrl import OpenClawRLJobData, OpenClawRLRecipe
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe
-from reef.api.assembly.server import DeploymentRecipes, deployment_objects
 from reef.config.parsing import service_config_from_mapping
 from reef.control.recipe import Recipe, RecipeConfigError, WeightTrainingRecipe, load_recipe_config
 from reef.control.recipe.config import recipe_config_from_mapping
@@ -35,6 +34,7 @@ from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server.startup import DeploymentRecipes, deployment_objects
 from reef.inference.http import InferenceProxyRuntime
 from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples

@@ -9,13 +9,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from reef.api.assembly.server import DeploymentRecipes, deployment_objects
 from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
 from reef.deploy import orchestrator
 from reef.deploy.execution import validate_processes
 from reef.deploy.inference import INFERENCE_COMPONENT_PROCESS, command_line_config
 from reef.deploy.orchestrator import _Stack, resolve_deployment_config
+from reef.deploy.server.startup import DeploymentRecipes, deployment_objects
 
 OPENCLAW = "recipes.openclawrl.recipe:OpenClawRLRecipe"
 

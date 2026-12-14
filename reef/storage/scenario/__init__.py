@@ -4,6 +4,7 @@
   (``ScenarioStorage``), and the scenario's settings.
 - ``records`` defines the record store, its results, its errors and the retention limits. ``record_items``
   implements it over the data store: each record is a record item of the scenario's owner.
+- ``records.RecordAccess`` defines how Control can delegate appends and audit reads.
 - ``commits`` holds the commit record, the registration metadata and their persisted formats.
   ``commit_history`` defines the commit history and combines one with any record store.
 - ``samples`` holds the training samples of a scenario and its training state.

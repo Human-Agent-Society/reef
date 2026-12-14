@@ -424,9 +424,9 @@ The readable public contracts are
 `Data items and sets <../http-api-data-items.rst>`__ and
 `Data upload and transfer <../http-api-data-upload.rst>`__.
 Their concrete request/response handling is defined in
-`data routes <https://github.com/Human-Agent-Society/reef/blob/main/reef/api/routes/data.py>`_,
+`data routes <https://github.com/Human-Agent-Society/reef/blob/main/reef/control/api/routes/data.py>`_,
 `data operations <https://github.com/Human-Agent-Society/reef/blob/main/reef/control/operations/data.py>`_,
-`sample routes <https://github.com/Human-Agent-Society/reef/blob/main/reef/api/routes/samples.py>`_,
+`sample routes <https://github.com/Human-Agent-Society/reef/blob/main/reef/control/api/routes/samples.py>`_,
 and the existing
 `DataServiceReads adapter <https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/scenario/data_service.py>`_.
 Item-kind validation stays in
@@ -531,9 +531,9 @@ task-file store, and recovery workers. It runs migrations and verifies the
 transaction prerequisite before readiness. It must not construct a full Control
 dispatcher, load executable recipes for admission, or construct an HTTP client
 to itself. This requires splitting the current
-`service assembly <https://github.com/Human-Agent-Society/reef/blob/main/reef/api/assembly/services.py>`_
+`service assembly <https://github.com/Human-Agent-Society/reef/blob/main/reef/deploy/server/services.py>`_
 and
-`storage assembly <https://github.com/Human-Agent-Society/reef/blob/main/reef/api/assembly/server.py>`_
+`storage assembly <https://github.com/Human-Agent-Society/reef/blob/main/reef/deploy/server/startup.py>`_
 into server-local repositories and remote client factories.
 
 Other services wait for Data readiness and construct REST adapters. Control then

@@ -29,7 +29,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, Literal, Self, get_args
 
-from reef.core.errors import ReefError
+from reef.core.errors import MissingResourceError, ReefError, ResourceConflictError
 from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTotals
 from reef.core.job_data import JobData, TaskFiles
 from reef.core.plugins import Plugin, PluginConfigError
@@ -73,15 +73,15 @@ JOB_DATA_WRITERS = 4
 logger = logging.getLogger(__name__)
 
 
-class ItemConflictError(ReefError):
+class ItemConflictError(ResourceConflictError):
     """An item ID that the owner already stores with other content."""
 
 
-class ItemNotFoundError(ReefError):
+class ItemNotFoundError(MissingResourceError):
     """An item ID that the owner does not store."""
 
 
-class SetNotFoundError(ReefError):
+class SetNotFoundError(MissingResourceError):
     """A set name of a kind that the owner has no stored set for (``StoredSet``)."""
 
 

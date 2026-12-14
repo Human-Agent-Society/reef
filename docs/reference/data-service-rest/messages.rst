@@ -28,7 +28,7 @@ Queue ownership
 ---------------
 
 Producers and consumers below are exactly those in
-`reef/api/contracts.py <https://github.com/Human-Agent-Society/reef/blob/main/reef/api/contracts.py>`__.
+`reef/data/contracts.py <https://github.com/Human-Agent-Society/reef/blob/main/reef/data/contracts.py>`__.
 A queue's service list is the union across its kinds, not permission for every
 listed service to submit or consume every kind.
 

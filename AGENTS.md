@@ -64,7 +64,7 @@ package, to find the owner of a change.
   result and progress entry is a `Message` (`reef/core/messages.py`). Build and
   read items only through the contract (`WorkKind.new_work`, `payload_of`,
   `result_of`, `progress_of`); never read the keys of a stored item by hand. A
-  new queue is registered in `reef/api/contracts.py`. Document each message's
+  new queue is registered in `reef/data/contracts.py`. Document each message's
   `JSON keys:` in its docstring, and run
   `.venv/bin/python .github/scripts/check_service_reference.py --write` to
   regenerate `docs/reference/services.rst`.

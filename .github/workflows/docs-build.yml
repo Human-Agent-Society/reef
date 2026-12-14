@@ -21,7 +21,7 @@ on:
       - "recipes/basic/local-sglang.yaml"
       - "reef/deploy/**"
       - "reef/routing/**"
-      - "reef/api/app.py"
+      - "reef/control/api/app.py"
       - ".github/workflows/docs-build.yml"
   workflow_dispatch:
 

@@ -83,7 +83,9 @@ each service in its own process, with the same deployment file:
    reef serve -c serve.yaml --service training   --reef.port 8904
    reef serve -c serve.yaml --service evaluation --reef.port 8905
 
-The services never call each other. Control holds the control lease and puts work in the queues of the shared state.
+Control holds the control lease and puts work in shared queues. By default each service opens those queues
+directly. For an isolated trial, split services can use the
+`Data Service domain APIs <../reference/data-service-rest/overview.rst#running-the-domain-apis>`__.
 The other services take work from their queues, so you can run several copies of them:
 
 .. list-table::

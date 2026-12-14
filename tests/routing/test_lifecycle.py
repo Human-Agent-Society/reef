@@ -38,9 +38,15 @@ from tests.routing.routing_fakes import (
 )
 from yarl import URL
 
-from reef.api.app import CONTROL_APPLICATION, create_app
-from reef.api.auth import create_authentication_middleware
-from reef.api.lifecycle import (
+from reef.config.settings import ServiceSettings
+from reef.control.api.app import CONTROL_APPLICATION, create_app
+from reef.control.api.request_handling import RequestHandling
+from reef.control.scenario.factory import ModelStart
+from reef.core import AgentRecord
+from reef.core.http.auth import create_authentication_middleware
+from reef.core.http.payload import read_object
+from reef.execution.listener import bind_listener
+from reef.routing.lifecycle import (
     INFERENCE_FINALIZATION,
     REQUEST_ACCEPTANCE,
     LifecycleSettings,
@@ -53,12 +59,6 @@ from reef.api.lifecycle import (
     register_admission,
     serve_managed,
 )
-from reef.api.payload import read_object
-from reef.api.request_handling import RequestHandling
-from reef.config.settings import ServiceSettings
-from reef.control.scenario.factory import ModelStart
-from reef.core import AgentRecord
-from reef.execution.listener import bind_listener
 from reef.routing.managed.deployment_controller import RoutingDeploymentController
 from reef.routing.managed.reef_lifecycle_client import (
     CANDIDATE_CHECK_PATH,
@@ -942,7 +942,7 @@ import concurrent.futures
 import sys
 import threading
 from aiohttp import web
-from reef.api.lifecycle import LifecycleSettings, PendingWrites, RequestAcceptance, configure_owner_watch
+from reef.routing.lifecycle import LifecycleSettings, PendingWrites, RequestAcceptance, configure_owner_watch
 app = web.Application()
 state = RequestAcceptance(LifecycleSettings('test', 'generation', 'control', finalization_timeout_seconds=0.1), PendingWrites())
 configure_owner_watch(app, state, int(sys.argv[1]))
@@ -1349,7 +1349,7 @@ def test_an_open_whose_deadline_passes_during_readiness_stays_closed(
         lifecycle_timers.append(timer)
         return timer
 
-    monkeypatch.setattr("reef.api.lifecycle.asyncio", SimpleNamespace(**{**vars(asyncio), "timeout": kept_timer}))
+    monkeypatch.setattr("reef.routing.lifecycle.asyncio", SimpleNamespace(**{**vars(asyncio), "timeout": kept_timer}))
 
     async def run() -> None:
         # The provider check or the preview waits for this event.

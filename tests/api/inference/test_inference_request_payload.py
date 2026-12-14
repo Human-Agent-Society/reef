@@ -17,7 +17,13 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.serving import serve_payload
 
-from reef.api.inference.service import (
+from reef.artifact.artifact import Artifact
+from reef.core import RequestType
+from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.rendering import trained_turns
+from reef.core.values import JsonValue
+from reef.inference.api.service import (
     ATTEMPT_HEADER,
     BINDING_HEADER,
     RECORD_HEADER,
@@ -25,12 +31,6 @@ from reef.api.inference.service import (
     ServedModelsCache,
     add_inference_routes,
 )
-from reef.artifact.artifact import Artifact
-from reef.core import RequestType
-from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
-from reef.core.trajectory.atif import make_trajectory
-from reef.core.trajectory.rendering import trained_turns
-from reef.core.values import JsonValue
 from reef.inference.interfaces import FixedEngineClients, InferenceArtifact, InferenceHandler, InferenceStream
 from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE
 from reef.storage.sql.coordination.store import memory_coordination

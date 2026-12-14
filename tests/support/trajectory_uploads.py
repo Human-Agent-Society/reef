@@ -22,13 +22,13 @@ from reef.artifact import DefaultStart, InMemoryRepositoryBackend
 from reef.artifact.repository import RepositoryBackendFactory
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.data_service import DataWorker, data_jobs
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.recipe import Recipe
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
+from reef.data.worker import DataWorker, data_jobs
 from reef.samples import NoSamples, Samples
 from reef.samples.context import PipelineContext
 from reef.storage.data.tasks import LocalTaskFileStore

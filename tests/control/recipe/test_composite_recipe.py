@@ -29,12 +29,11 @@ from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
-from reef.api.app import create_app
-from reef.api.assembly.server import with_harness_components
 from reef.artifact import Artifact, DefaultStart, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.artifact.artifact import ArtifactValidator
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.composite import compose_snapshot
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
 from reef.control.recipe import CompositeRecipe, Recipe, RecipeConfigError, WeightTrainingRecipe, build_recipe
@@ -57,6 +56,7 @@ from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginReference
 from reef.core.reports import ReportValidationError, ScoredRolloutReport, TeacherContextReport
 from reef.core.snapshot import RootSource
+from reef.deploy.server.startup import with_harness_components
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.workers import ServiceSet
@@ -445,9 +445,9 @@ def test_composite_recipe_names_its_weight_training_component() -> None:
 def test_service_connects_the_training_component_of_a_composite_weight_component(tmp_path) -> None:
     from tests.support.training_deployment import LocalRuntime
 
-    from reef.api.assembly.server import DeploymentRecipes, deployment_objects
     from reef.config.parsing import service_config_from_mapping
     from reef.core.errors import DeployConfigError
+    from reef.deploy.server.startup import DeploymentRecipes, deployment_objects
 
     settings = service_config_from_mapping({"reef": {"model_path": "demo-model", "training_backend": _LOCAL_TRAINING}})
     recipes = DeploymentRecipes(settings, {})
@@ -478,8 +478,8 @@ def test_service_connects_the_training_component_of_a_composite_weight_component
 
 @pytest.mark.unit
 def test_the_recipes_algorithm_options_reach_the_recipe_that_trains_weights() -> None:
-    from reef.api.assembly.server import DeploymentRecipes
     from reef.config.parsing import service_config_from_mapping
+    from reef.deploy.server.startup import DeploymentRecipes
 
     options = {"lambda-alpha": 1.5, "length-adaptive-lambda": True}
     settings = service_config_from_mapping({"reef": {"model_path": "demo-model", "training_backend": _LOCAL_TRAINING}})
@@ -930,8 +930,8 @@ def test_only_a_deployment_of_several_components_evaluates_through_the_service(
     """A deployment of several components (a training backend and a harness section) sends its evaluation calls back
     to the service and holds its local cycles until it answers. A deployment of one component keeps calling its
     runtime's endpoint directly: it gets no served endpoint and runs at once."""
-    from reef.api.assembly import server as assembly
     from reef.config.settings import ServiceSettings
+    from reef.deploy.server import startup as assembly
 
     built: dict[str, Any] = {}
 

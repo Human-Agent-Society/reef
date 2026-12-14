@@ -48,11 +48,11 @@ from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trajectories import policy_trajectory
 
-from reef.api.app import create_app
-from reef.api.pages.artifact import harness_artifact_page
 from reef.artifact import Artifact, ArtifactNotFoundError, SnapshotRef
 from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
 from reef.artifact.repository import Repository
+from reef.control.api.app import create_app
+from reef.control.api.pages.artifact import harness_artifact_page
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.recipe import CompositeRecipe, Recipe

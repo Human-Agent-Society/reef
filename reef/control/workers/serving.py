@@ -82,19 +82,29 @@ class QueueStartupReporter(StartupReporter):
     """Adds the startup reports of a serving work item to its progress, one progress entry each (RFC #1283).
 
     Values: ``queue`` holds ``item``, which ``worker_id`` holds; ``number`` is the next progress number. A failed write
-    is logged and lost.
+    leaves the number uncertain until the next report checks the same assignment.
 
     Purpose: ``ServingWorker.run_item`` makes one for each serving request, and binds the runtime's reports to it.
     """
 
     def __init__(self, queue: WorkQueue, item: WorkItem, worker_id: str) -> None:
         self.queue, self.item, self.worker_id = queue, item, worker_id
-        self.number = len(item.progress)
+        self.number: int | None = len(item.progress)
         self.lock = threading.Lock()
 
     def add(self, report: StartupReport) -> None:
         with self.lock:
             try:
+                if self.number is None:
+                    current = self.queue.read(self.item.queue, self.item.id)
+                    if (
+                        current is None
+                        or current.created_sequence != self.item.created_sequence
+                        or current.attempt_count != self.item.attempt_count
+                        or current.worker_id != self.worker_id
+                    ):
+                        return
+                    self.number = len(current.progress)
                 self.queue.append_progress(
                     self.item.queue,
                     self.item.id,
@@ -105,6 +115,8 @@ class QueueStartupReporter(StartupReporter):
                 )
                 self.number += 1
             except Exception:
+                # A lost reply can mean the write committed. Never reuse its number blindly.
+                self.number = None
                 logger.warning("could not report the startup of %s", self.item.id, exc_info=True)
 
 

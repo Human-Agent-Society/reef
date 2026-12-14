@@ -4,7 +4,7 @@ A deployment file holds no recipe (RFC #1861) and no scenario's model (RFC #1972
 names its model. The command reads a recipe file (``read_recipe_file``), which holds the ``recipe`` section and,
 optionally, the sections beside it (``RECIPE_FILE_SECTIONS``), as one recipe object, and the ``model`` that the scenario
 serves. It sends both to ``POST /reef/scenarios``, which creates the scenario when it does not exist and mounts the
-recipe on it (``reef.api.routes.scenarios``). Only the service token mounts a recipe. A new scenario serves the
+recipe on it (``reef.control.api.routes.scenarios``). Only the service token mounts a recipe. A new scenario serves the
 model, and an existing scenario must serve it already; ``--model`` names it in place of the file.
 """
 

@@ -1,9 +1,10 @@
-Control submits a training job
+Proposed generic task exchange
 ==============================
 
 This proposed exchange shows Control submitting a job and Training executing
-it through Data Service. The endpoints are a design, not part of the current
-server. Every JSON body is a complete validated example, with no omitted fields.
+it through Data Service. For an example that runs on the current server, see
+`the training job API <runtime-training.rst>`__. The complete
+JSON bodies below illustrate the proposed contract.
 
 Control already holds its `owner lease <resources.rst>`__, has prepared the job
 data and has received any required training check. The training backend and
@@ -337,5 +338,5 @@ renew their lease; this short example completes within its original lease.
 
 A revision conflict requires reading the current task. A lost lease forbids
 further business writes by that attempt. See the
-`lifecycle and recovery rules <overview.rst>`__ and
+`lifecycle and recovery rules <proposal.rst>`__ and
 `OpenAPI contract <openapi.yaml>`__ for cancellation, failure and retry.
