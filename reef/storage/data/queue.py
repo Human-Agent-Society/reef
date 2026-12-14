@@ -19,7 +19,8 @@ from typing import Self
 from reef.core.messages import EmptyMessage, Message, MessageError, read_int, read_text
 from reef.core.values import JsonValue
 from reef.storage.coordination.contracts import QueueContract, WorkKind
-from reef.storage.data.store import ITEM_KINDS, MAX_QUERY_LIMIT, ItemKind
+from reef.storage.data.items import ITEM_KINDS, ItemKind
+from reef.storage.data.queries import MAX_QUERY_LIMIT
 
 #: The queue of the data service.
 DATA_QUEUE = "data"

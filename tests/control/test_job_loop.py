@@ -29,7 +29,7 @@ from reef.core.training_request import TrainingRequest
 from reef.core.weight_layout import ArtifactFormat
 from reef.samples import ReportStage, SampleStage
 from reef.samples.context import PipelineContext
-from reef.storage.data.store import NewItem
+from reef.storage.data.items import NewItem
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.train.component import JobStatus, SavedCheckpoint, ScenarioRoot, TrainingComponent, TrainingJob
 from reef.train.jobs import Jobs

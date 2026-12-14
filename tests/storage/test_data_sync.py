@@ -10,8 +10,8 @@ import pytest
 from tests.support.samples import sample_store
 
 from reef.core.errors import ScenarioDeletedError
+from reef.storage.data.items import NewItem
 from reef.storage.data.queue import DATA_SYNC_KIND, DATA_SYNC_KIND_CONTRACT, DATA_SYNC_QUEUE, DataSyncRequest
-from reef.storage.data.store import NewItem
 from reef.storage.data.sync import data_sync_key, request_data_sync
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.task_import import DataScenarioStorage

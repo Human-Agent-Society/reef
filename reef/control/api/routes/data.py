@@ -54,7 +54,7 @@ from reef.control.operations.data_transfer import TRANSFER_KINDS, item_archive, 
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.core.http.auth import add_signed_download, signed_download_url
 from reef.core.http.payload import read_object
-from reef.storage.data.store import MAX_QUERY_LIMIT
+from reef.storage.data.queries import MAX_QUERY_LIMIT
 
 #: The content types of a task archive.
 TASK_ARCHIVE_TYPES = frozenset({"application/gzip", "application/x-gzip"})

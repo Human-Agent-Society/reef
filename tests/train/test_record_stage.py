@@ -44,8 +44,9 @@ from reef.samples import (
 from reef.samples.service import Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.coordination.work_queue import WorkLeaseLostError
+from reef.storage.data.items import NewItem
 from reef.storage.data.job_data import job_data_key
-from reef.storage.data.store import MAX_QUERY_LIMIT, NewItem
+from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id
 from reef.train import PipelineContext

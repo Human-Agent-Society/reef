@@ -24,7 +24,8 @@ from reef.evaluation.service.messages import EvaluationRollout
 from reef.evaluation.service.worker import EVALUATION_ROLLOUT_KIND_CONTRACT, rollout_of
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.item_kinds import evaluation_call_id
-from reef.storage.data.store import DataStore, StoredItem
+from reef.storage.data.items import StoredItem
+from reef.storage.data.store import DataStore
 from reef.storage.scenario.record_items import stored_evaluation_call
 
 logger = logging.getLogger(__name__)

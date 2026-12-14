@@ -44,7 +44,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.values import canonical_json
-from reef.storage.data.store import MAX_QUERY_LIMIT
+from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.sql.data.trajectory_nodes import trajectory_node_table
 from reef.storage.sql.schema_upgrades import SchemaStep
 from reef.storage.sql.setup import prefix_range
@@ -103,7 +103,7 @@ def use_id_prefix(uses: Table, prefix: str, *, sqlite: bool) -> ColumnElement[bo
 
 def item_is_inference(items: Table, *, sqlite: bool) -> ColumnElement[bool]:
     """The condition that an item row is a record item of the source ``inference``
-    (``reef.storage.data.store.record_source``), in the form of the predicate of the partial index ``data_item_of_inference``.
+    (``reef.storage.data.metadata.record_source``), in the form of the predicate of the partial index ``data_item_of_inference``.
 
     The condition holds only literals, not parameters, so that the database can prove that a query with the same
     condition reads only rows of the index, also in a prepared statement.

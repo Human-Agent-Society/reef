@@ -100,7 +100,7 @@ from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
 from reef.inference.interfaces import InferenceRuntime
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
-from reef.storage.data.store import NewItem
+from reef.storage.data.items import NewItem
 from reef.storage.scenario.samples import StoredSample
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

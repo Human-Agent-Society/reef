@@ -20,6 +20,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.errors import ReefError
 from reef.core.trajectory.payloads import provider_payload
+from reef.storage.data.items import StoredItem
 from reef.storage.data.segments import (
     LocalSegmentStore,
     SegmentLine,
@@ -28,7 +29,7 @@ from reef.storage.data.segments import (
     SegmentStore,
     segment_lines,
 )
-from reef.storage.data.store import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, StoredItem
+from reef.storage.data.store import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.trajectory_nodes import TrajectoryNodes, row_line
 from reef.storage.sql.tables import ScopedTable, batches

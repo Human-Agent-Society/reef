@@ -9,6 +9,8 @@ import pytest
 
 from reef.core.messages import MessageError
 from reef.storage.coordination.work_queue import WorkItem
+from reef.storage.data.items import ITEM_KINDS
+from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.queue import (
     ARTIFACT_COPY_KIND,
     DATA_CONTRACT,
@@ -22,7 +24,6 @@ from reef.storage.data.queue import (
     ExportResult,
     ItemCount,
 )
-from reef.storage.data.store import ITEM_KINDS, MAX_QUERY_LIMIT
 
 URI = "s3://bucket/prefix"
 

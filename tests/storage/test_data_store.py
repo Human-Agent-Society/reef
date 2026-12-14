@@ -30,17 +30,17 @@ from reef.core.trajectory.payloads import canonical_json
 from reef.deploy.server.startup import build_dispatcher
 from reef.storage.data import store as data_module
 from reef.storage.data.item_kinds import TaskFilesReference, json_digest, task_partition
-from reef.storage.data.store import (
+from reef.storage.data.items import (
     DeletedItem,
     ItemConflictError,
     ItemNotFoundError,
-    MemoryDataStore,
     NewItem,
-    RecordLink,
     ScenarioArchivedError,
-    ScenarioHold,
     StoredItem,
 )
+from reef.storage.data.queries import MAX_QUERY_LIMIT
+from reef.storage.data.sets import ScenarioHold
+from reef.storage.data.store import MemoryDataStore, RecordLink
 from reef.storage.data.task_collections import TaskCollection, collection_benchmarks
 from reef.storage.data.tasks import LocalTaskFileStore, TaskFilesNotFoundError, files_digest
 from reef.storage.scenario.record_items import (
@@ -1785,7 +1785,7 @@ def test_sparse_rollout_reads_do_not_scan_the_other_calls_on_fresh_sqlite(tmp_pa
         assert crowded <= 2 * sparse + 10
 
         # One rollout can span several storage pages. The cursor follows insertion order, not ID sort order.
-        new_calls = [call_item(0, index) for index in range(data_module.MAX_QUERY_LIMIT + 1, 0, -1)]
+        new_calls = [call_item(0, index) for index in range(MAX_QUERY_LIMIT + 1, 0, -1)]
         store.create("acme", new_calls)
         kept = evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(0, 0))
         assert [item.item_id for item in kept] == ["coding/e1:0:0:1:0", *(call.item_id for call in new_calls)]

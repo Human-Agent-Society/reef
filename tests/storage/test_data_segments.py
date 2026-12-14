@@ -11,6 +11,7 @@ from tests.support.conversations import conversation
 
 from reef.config.settings import ServiceSettings
 from reef.deploy.server.startup import build_dispatcher
+from reef.storage.data.items import NewItem
 from reef.storage.data.segments import (
     LocalSegmentStore,
     SegmentLine,
@@ -19,7 +20,6 @@ from reef.storage.data.segments import (
     SegmentStore,
     segment_lines,
 )
-from reef.storage.data.store import NewItem
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import record_item
 from reef.storage.sql.data import compaction

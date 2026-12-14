@@ -47,6 +47,9 @@ from reef.control.operations.data import (
     jsonl_trajectories,
 )
 from reef.storage.coordination.work_queue import JsonValue, WorkItem
+from reef.storage.data.items import ItemNotFoundError, StoredItem
+from reef.storage.data.metadata import check_owner
+from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.queue import (
     DATA_EXPORT_KIND,
     DATA_EXPORT_KIND_CONTRACT,
@@ -58,7 +61,6 @@ from reef.storage.data.queue import (
     ExportResult,
     ItemCount,
 )
-from reef.storage.data.store import MAX_QUERY_LIMIT, ItemNotFoundError, StoredItem, check_owner
 
 #: The transfer kinds by the route segment that names them.
 TRANSFER_KINDS = {"imports": DATA_IMPORT_KIND, "exports": DATA_EXPORT_KIND}

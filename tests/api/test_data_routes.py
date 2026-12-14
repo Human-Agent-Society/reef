@@ -32,7 +32,9 @@ from reef.core import AgentRecord, RequestType
 from reef.core.tasks import write_harbor_task
 from reef.deploy.server.startup import data_credentials
 from reef.samples.service.records import ServiceRecordReader, TrainerRecords
-from reef.storage.data.store import MAX_QUERY_LIMIT, MemoryDataStore, NewItem
+from reef.storage.data.items import NewItem
+from reef.storage.data.queries import MAX_QUERY_LIMIT
+from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import GenerationState, LocalTaskFileStore, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.data_service import (
     DataServiceCredentials,

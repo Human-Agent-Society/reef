@@ -25,6 +25,7 @@ from reef.core.messages import Message
 from reef.execution.workers import QueueWorker
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkQueue
 from reef.storage.data.artifact_items import artifact_item
+from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem
 from reef.storage.data.queue import (
     ARTIFACT_COPY_KIND,
     DATA_EXPORT_KIND,
@@ -35,7 +36,6 @@ from reef.storage.data.queue import (
     ExportResult,
     ItemCount,
 )
-from reef.storage.data.store import ItemConflictError, ItemNotFoundError, NewItem
 
 
 def copy_scenario_artifacts(dispatcher: Dispatcher, scenario: str) -> int:
