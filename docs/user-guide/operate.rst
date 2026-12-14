@@ -98,7 +98,8 @@ Result: after the next job, the new artifact has ``active: false`` in the artifa
   (`The activation section <recipes/recipe-file.rst#the-activation-section>`__).
 - ``never``: you `set what the scenario serves <#set-what-a-scenario-serves>`__.
 - ``evaluated``: a version serves when its evaluation mean score reaches ``min_mean_score``. It needs the
-  evaluation of the next section.
+  evaluation of the next section. A mean score can come from few rollouts when most of them failed. To require a
+  share of scored rollouts, also set ``min_scored_share``, from 0 to 1; the default 0 sets no limit.
 
 See `The activation section <recipes/recipe-file.rst#the-activation-section>`__ for each rule's
 config.

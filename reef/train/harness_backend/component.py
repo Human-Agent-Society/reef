@@ -39,13 +39,19 @@ from __future__ import annotations
 import json
 import shutil
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Self
 
 from reef.core.errors import ConfigError, InternalError, ReefError
-from reef.core.evaluation import CandidateEvaluationPlugin, Evaluation, UpdateCandidate
+from reef.core.evaluation import (
+    EVALUATION_SIDES,
+    CandidateEvaluationPlugin,
+    Evaluation,
+    EvaluationResult,
+    UpdateCandidate,
+)
 from reef.core.plugins import PluginConfigError, resolve_plugin_class
 from reef.core.training_request import request_from_parameters
 from reef.core.values import JsonValue
@@ -56,6 +62,7 @@ from reef.evaluation.harness import (
     EvaluationPolicy,
     EvaluationTasks,
     FloorPolicy,
+    HarnessCandidateEvaluator,
     HarnessTaskEvaluator,
     History,
     NoEvaluationPolicy,
@@ -133,6 +140,17 @@ class JobObjects:
     scorer: TaskScorer | None
     collector: TaskCollector | None
     policy_class: type[Evaluation]
+
+
+class UnusedEvaluator(HarnessCandidateEvaluator):
+    """The evaluator of a policy that is built only to check that a job's settings build it.
+
+    Values: it holds nothing. Operations: ``evaluate`` raises ``InternalError``, because the checked policy does not
+    run. Purpose: ``HarnessTrainingComponent.job_objects`` builds each job's policy with it.
+    """
+
+    def evaluate(self, candidate: UpdateCandidate, *, sides: Sequence[str] = EVALUATION_SIDES) -> EvaluationResult:
+        raise InternalError("a policy that is built only to check a job's settings evaluates nothing")
 
 
 class HarnessTrainingComponent(LocalJobComponent):
@@ -224,8 +242,9 @@ class HarnessTrainingComponent(LocalJobComponent):
         """The objects that ``settings`` name, built at the first job that names them, then kept.
 
         Raise ``ValueError`` for a method, a scorer, a collector or an evaluation class that ``settings`` cannot
-        build, for a method that runs a coding agent when the deployment has none, and for a job that needs a
-        scorer and names none: a job with that ``harness`` parameter fails its check.
+        build, for a policy that ``build_policy`` cannot build with the settings, for a method that runs a coding
+        agent when the deployment has none, and for a job that needs a scorer and names none: a job with that
+        ``harness`` parameter fails its check.
         """
         key = settings.key()
         built = self.built_objects.get(key)
@@ -283,13 +302,22 @@ class HarnessTrainingComponent(LocalJobComponent):
                 "set sandbox.harness-runs.provider to none in the deployment"
             )
         built = JobObjects(settings, method, scorer, collector, policy_class)
-        self.built_objects[key] = built
+        self.add_job_objects(built)
         return built
 
     def add_job_objects(self, objects: JobObjects) -> None:
         """Make the jobs whose ``harness`` parameter is ``objects.settings`` run with ``objects``, in place of the
         objects that ``job_objects`` would build: for code that holds the method or the scorer as Python objects,
-        such as an example's driver."""
+        such as an example's driver.
+
+        Raise ``ValueError`` when ``build_policy`` cannot build the policy of ``objects``; the objects are then not
+        kept."""
+        try:
+            # The job's policy is built here once, so a policy that the settings cannot build fails the job's check,
+            # not the job after its candidate is prepared.
+            self.build_policy(UnusedEvaluator(), objects)
+        except (ConfigError, TypeError, ValueError) as exc:
+            raise ValueError(f"evolution.evaluation does not build {objects.policy_class.__name__}: {exc}") from exc
         self.built_objects[objects.settings.key()] = objects
 
     def objects_of(self, job: TrainingJob) -> JobObjects:
@@ -387,19 +415,33 @@ class HarnessTrainingComponent(LocalJobComponent):
         """Raise ``ValueError`` for a tree that fails validation for the deployment's adapter."""
         self.facts.check_tree(tree)
 
-    def build_policy(self, backend: HarnessBackend, objects: JobObjects) -> CandidateEvaluationPlugin:
-        """The publication policy of a job with ``objects``, measuring through ``backend``: ``objects.policy_class``.
+    def build_policy(self, evaluator: HarnessCandidateEvaluator, objects: JobObjects) -> CandidateEvaluationPlugin:
+        """The publication policy of a job with ``objects``, measuring through ``evaluator``:
+        ``objects.policy_class``.
         A publication policy is built as the built-in policy that it inherits, with the settings of the job's
-        ``evolution.evaluation``. Any other ``Evaluation`` is built without arguments and runs as an
-        ``EvaluationPolicy``."""
+        ``evolution.evaluation``; ``min_scored_share`` is an argument only when it is above 0. Any other
+        ``Evaluation`` is built without arguments and runs as an ``EvaluationPolicy``.
+
+        Raise ``ConfigError`` for a ``min_scored_share`` above 0 when ``objects.policy_class`` is not built with it:
+        an ``Evaluation`` that is no publication policy, and a ``NoEvaluationPolicy``."""
         evaluation = objects.settings.evaluation
         policy_class = objects.policy_class
+        if evaluation.min_scored_share and not issubclass(policy_class, (ComparePolicy, FloorPolicy)):
+            # Only a compare or a floor policy is built with the share; any other class would ignore it.
+            raise ConfigError(
+                f"{policy_class.__name__} is not built with min_scored_share: set it only for a policy that "
+                "inherits ComparePolicy or FloorPolicy"
+            )
         if not issubclass(policy_class, PublicationPolicy):
-            return EvaluationPolicy(backend, policy_class())
+            return EvaluationPolicy(evaluator, policy_class())
+        # A policy gets min_scored_share only when it is above 0, so a subclass without that argument still builds.
+        scored_share = {"min_scored_share": evaluation.min_scored_share} if evaluation.min_scored_share else {}
         if issubclass(policy_class, ComparePolicy):
-            return policy_class(backend, statistic=evaluation.statistic, min_margin=evaluation.min_margin)
+            return policy_class(
+                evaluator, statistic=evaluation.statistic, min_margin=evaluation.min_margin, **scored_share
+            )
         if issubclass(policy_class, FloorPolicy):
-            return policy_class(backend, floor_score=evaluation.floor_score)
+            return policy_class(evaluator, floor_score=evaluation.floor_score, **scored_share)
         if issubclass(policy_class, NoEvaluationPolicy):
             return policy_class()
         raise ConfigError(

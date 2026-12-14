@@ -326,6 +326,10 @@ def test_the_scenario_activation_answers_each_artifact_event_as_its_rule_decides
     assert evaluated.handle(ArtifactEvaluated("a1", EVALUATION, 0.5)) == KeepInactive("a1")
     assert evaluated.handle(ArtifactEvaluated("a1", EVALUATION, 0.7)) == Activate("a1")
     assert evaluated.handle(ArtifactEvaluated("a1", EVALUATION, None)) == KeepInactive("a1")
+    # One of the two rollouts of EVALUATION has a score: a required share of 0.5 activates, and a higher one does not.
+    event = ArtifactEvaluated("a1", EVALUATION, 0.7)
+    assert ScenarioActivation(EvaluatedActivation(0.6, 0.5)).handle(event) == Activate("a1")
+    assert ScenarioActivation(EvaluatedActivation(0.6, 0.75)).handle(event) == KeepInactive("a1")
     with pytest.raises(ValueError, match="mean_score is a finite number or None"):
         ArtifactEvaluated("a1", EVALUATION, float("nan"))
 

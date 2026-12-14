@@ -210,7 +210,8 @@ Changes one or more settings.
    ``activation`` : object or null
        Which new artifacts become active: ``{"module": "always", "config": {"review_kinds": [...]}}`` (all but
        changes of the review kinds), ``{"module": "never"}``, or ``{"module": "evaluated", "config":
-       {"min_mean_score": <n>}}`` after an automatic evaluation reaches the score; ``evaluated`` needs
+       {"min_mean_score": <n>}}`` after an automatic evaluation reaches the score, with the optional
+       ``min_scored_share`` (0 to 1) for the least share of its rollouts that have a score; ``evaluated`` needs
        ``artifact_evaluation``. null restores the rule of the scenario's recipe (`The activation section
        <../user-guide/recipes/recipe-file.rst#the-activation-section>`__). A change applies to later artifacts and
        evaluations.

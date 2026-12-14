@@ -127,6 +127,11 @@ class RolloutScores:
         """The rollouts that failed."""
         return sum(score.is_failed for score in self.rollouts())
 
+    def scored_share(self) -> float:
+        """The share of the rollouts that have a score: a number from 0 to 1."""
+        rollouts = self.rollouts()
+        return (len(rollouts) - self.failed_count()) / len(rollouts)
+
     def to_json(self) -> list[dict[str, Any]]:
         """The value as JSON: ``[{"task": ..., "scores": [...]}, ...]``; ``from_json`` reads it back."""
         return [{"task": task, "scores": [score.to_json() for score in scores]} for task, scores in self.tasks]

@@ -368,8 +368,9 @@ The rules:
      - Activates each new artifact at once. ``review_kinds`` requires manual activation for selected harness part
        kinds that the adapter supports.
    * - ``evaluated``
-     - Activates an artifact once its evaluation reaches ``min_mean_score``. It needs the scenario setting
-       ``artifact_evaluation`` (below). Without it, Reef logs a warning and leaves new artifacts inactive. It works
+     - Activates an artifact once its evaluation reaches ``min_mean_score``. With the optional
+       ``min_scored_share`` (0 to 1), that share of the evaluation's rollouts must also have a score. It needs the
+       scenario setting ``artifact_evaluation`` (below). Without it, Reef logs a warning and leaves new artifacts inactive. It works
        only on a runtime that answers from any version, such as Tinker. On Slime with SGLang, Reef refuses
        ``artifact_evaluation``: use ``never``.
    * - ``never``
