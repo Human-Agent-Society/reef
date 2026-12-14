@@ -30,7 +30,7 @@ from reef.storage.coordination.work_queue import (
     WorkQueue,
 )
 from reef.train.service.messages import JobPayload, JobResult, StoredCheckpoint
-from reef.train.service.worker import JOB_KIND_CONTRACT, JobMetadata
+from reef.train.service.worker import FAILED_METRICS_KEY, JOB_KIND_CONTRACT, JobMetadata
 
 KIND = "training_job:tinker"
 
@@ -716,10 +716,30 @@ def test_release_returns_the_slot_and_control_can_retry_a_failed_attempt(tmp_pat
                 assert released.stopped_attempt_count == 1 and released.deferred_attempt_count == 1
                 second = await asyncio.to_thread(training.take, "jobs", "worker-2", [KIND])
                 assert second is not None and second.attempt_count == 2
+                with pytest.raises(ValueError):
+                    await asyncio.to_thread(
+                        training.fail,
+                        "jobs",
+                        second.id,
+                        "worker-2",
+                        "Backend unavailable",
+                        retryable=False,
+                        claim=second,
+                        metadata={"unregistered": {}},
+                    )
+                assert local.read("jobs", second.id) == second
                 failed = await asyncio.to_thread(
-                    training.fail, "jobs", second.id, "worker-2", "Backend unavailable", retryable=False, claim=second
+                    training.fail,
+                    "jobs",
+                    second.id,
+                    "worker-2",
+                    "Backend unavailable",
+                    retryable=False,
+                    claim=second,
+                    metadata={FAILED_METRICS_KEY: {"loss": 0.5}},
                 )
                 assert failed.state == "failed" and failed.error == "Backend unavailable"
+                assert failed.metadata[FAILED_METRICS_KEY] == {"loss": 0.5}
                 retried = await asyncio.to_thread(control.retry, "jobs", first.id, keep_deferrals=True)
                 assert retried is not None and retried.state == "queued"
                 third = await asyncio.to_thread(training.take, "jobs", "worker-3", [KIND])

@@ -445,18 +445,16 @@ class RemoteWorkQueue(WorkQueue):
         now: float | None = None,
         attempt: int | None = None,
         claim: WorkItem | None = None,
+        metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem:
         _, credential = self.held_claim(queue, item_id, worker_id, claim, attempt)
-        return self.response_item(
-            self.request_json(
-                "POST",
-                self.item_path(queue, item_id) + "/fail",
-                {
-                    "claim": credential,
-                    "error": {"code": "worker_error", "message": error, "retryable": retryable},
-                },
-            )
-        )
+        body: dict[str, object] = {
+            "claim": credential,
+            "error": {"code": "worker_error", "message": error, "retryable": retryable},
+        }
+        if metadata:
+            body["metadata"] = dict(metadata)
+        return self.response_item(self.request_json("POST", self.item_path(queue, item_id) + "/fail", body))
 
     def give_back(
         self,

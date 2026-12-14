@@ -188,7 +188,7 @@ def worker_operation(
         "heartbeat": {"lease_seconds"},
         "progress": {"number", "entry_id", "progress"},
         "complete": {"result"},
-        "fail": {"error"},
+        "fail": {"error", "metadata"},
         "release": {"reason", "available_at", "error", "deferred", "final", "metadata"},
         "metadata": {"incarnation", "updates"},
     }
@@ -243,7 +243,13 @@ def worker_operation(
         if "details" in problem:
             object_value(problem["details"], "details")
         updated = queue.fail(
-            name, item_id, worker, read_text(problem, "message"), retryable=read_bool(problem, "retryable"), claim=item
+            name,
+            item_id,
+            worker,
+            read_text(problem, "message"),
+            retryable=read_bool(problem, "retryable"),
+            claim=item,
+            metadata=checked_metadata(contract, item, body["metadata"]) if "metadata" in body else None,
         )
     elif action == "release":
         reason = read_text(body, "reason")
