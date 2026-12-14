@@ -431,9 +431,12 @@ def test_a_job_whose_evaluation_is_not_built_with_the_scored_share_fails_its_che
     assert isinstance(unshared, OwnEvaluationRecipe) and isinstance(shared, OwnEvaluationRecipe)
     assert shared.evaluation_settings.policy == "floor"
     component = configured_component(unshared, harness=declared_harness(tmp_path))
-    component.job_objects(unshared.job_settings())
+    objects = component.job_objects(unshared.job_settings())
     with pytest.raises(ValueError, match="AnyCandidateScore is not built with min_scored_share"):
         component.job_objects(shared.job_settings())
+    # Objects that code registers pass the same check before the component keeps them.
+    with pytest.raises(ValueError, match="AnyCandidateScore is not built with min_scored_share"):
+        component.add_job_objects(dataclasses.replace(objects, settings=shared.job_settings()))
     assert shared.job_settings().key() not in component.built_objects
 
 

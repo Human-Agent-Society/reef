@@ -125,6 +125,8 @@ class ComparePolicy(TaskScorePolicy):
     ``min_margin``. ``wins`` uses wins minus losses. ``mean`` uses the
     difference between the means of the two sides on the complete pairs and
     reports the paired and dropped counts.
+    Contract: Reef applies ``min_scored_share`` only in this ``decide``. A
+    subclass that overrides ``decide`` must apply it too.
     """
 
     policy_name = "compare"
@@ -216,6 +218,8 @@ class FloorPolicy(TaskScorePolicy):
     one task and ``check_floor`` fails none: each task has a run that did
     not fail, at least the share ``min_scored_share`` of its runs did not
     fail, and every such run scores at least ``floor_score``.
+    Contract: Reef applies ``min_scored_share`` only in this ``decide``. A
+    subclass that overrides ``decide`` must apply it too.
     """
 
     policy_name = "floor"

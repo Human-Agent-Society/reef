@@ -302,19 +302,22 @@ class HarnessTrainingComponent(LocalJobComponent):
                 "set sandbox.harness-runs.provider to none in the deployment"
             )
         built = JobObjects(settings, method, scorer, collector, policy_class)
-        try:
-            # The job's policy is built here once, so a policy that the settings cannot build fails the job's check,
-            # not the job after its candidate is prepared.
-            self.build_policy(UnusedEvaluator(), built)
-        except (ConfigError, TypeError, ValueError) as exc:
-            raise ValueError(f"evolution.evaluation does not build {policy_class.__name__}: {exc}") from exc
-        self.built_objects[key] = built
+        self.add_job_objects(built)
         return built
 
     def add_job_objects(self, objects: JobObjects) -> None:
         """Make the jobs whose ``harness`` parameter is ``objects.settings`` run with ``objects``, in place of the
         objects that ``job_objects`` would build: for code that holds the method or the scorer as Python objects,
-        such as an example's driver."""
+        such as an example's driver.
+
+        Raise ``ValueError`` when ``build_policy`` cannot build the policy of ``objects``; the objects are then not
+        kept."""
+        try:
+            # The job's policy is built here once, so a policy that the settings cannot build fails the job's check,
+            # not the job after its candidate is prepared.
+            self.build_policy(UnusedEvaluator(), objects)
+        except (ConfigError, TypeError, ValueError) as exc:
+            raise ValueError(f"evolution.evaluation does not build {objects.policy_class.__name__}: {exc}") from exc
         self.built_objects[objects.settings.key()] = objects
 
     def objects_of(self, job: TrainingJob) -> JobObjects:
