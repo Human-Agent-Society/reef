@@ -27,6 +27,7 @@ from tests.support.harness_jobs import (
     TreeArtifacts,
     build_harness_backend,
     changed_rules,
+    configured_component,
     configured_live,
     evolution_config,
     harness_backend,
@@ -394,6 +395,17 @@ def test_a_recipe_class_names_one_class_for_each_service(tmp_path: Path) -> None
         assert (selection.statistic, selection.min_margin) == ("mean", 0.5)
     finally:
         trainer.close()
+
+
+def test_a_job_whose_policy_takes_no_scored_share_fails_its_check(tmp_path: Path) -> None:
+    """KeepByMean takes no min_scored_share: a job that sets one fails when it is checked, before a candidate."""
+    unshared = load_recipe(DeclaredRecipe, declared_config(tmp_path), {})
+    shared = load_recipe(DeclaredRecipe, declared_config(tmp_path, min_scored_share=0.5), {})
+    assert isinstance(unshared, DeclaredRecipe) and isinstance(shared, DeclaredRecipe)
+    component = configured_component(unshared, harness=declared_harness(tmp_path))
+    with pytest.raises(ValueError, match=r"evolution\.evaluation does not build KeepByMean: .*min_scored_share"):
+        component.job_objects(shared.job_settings())
+    assert shared.job_settings().key() not in component.built_objects
 
 
 def test_a_deployment_names_no_other_method_than_the_recipe_class(tmp_path: Path) -> None:
