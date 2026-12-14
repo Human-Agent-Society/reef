@@ -17,6 +17,7 @@ from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
@@ -283,5 +284,104 @@ def test_stream_setup_failure_closes_the_provider_and_records_once(
         assert close_count == 1
         [recorded] = recorded_responses(storage)
         assert recorded["complete"] is False
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cut", [ConnectionResetError("reset"), asyncio.CancelledError()])
+@pytest.mark.parametrize("client_records_cut", [False, True])
+def test_a_stream_that_the_client_cuts_is_recorded_unless_the_client_records_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: BaseException, client_records_cut: bool
+) -> None:
+    class CutResponse(web.StreamResponse):
+        async def prepare(self, request: web.BaseRequest) -> None:
+            return None
+
+        async def write(self, data: bytes) -> None:
+            raise cut
+
+    async def run() -> None:
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        served = ServedArtifact("artifact-1", "http://engine.invalid", "test-model")
+        replica = InferenceReplica(
+            ServedModelsCache(memory_coordination().served_models),
+            storage,
+            FixedEngineClients(ScriptedStreamHandler()),
+        )
+        request = make_mocked_request("POST", "/v1/responses", headers={"x-reef-scenario": "reef-codex"})
+        parsed = parse_request_headers(request.headers, RequestType.INFERENCE)
+        monkeypatch.setattr(web, "StreamResponse", CutResponse)
+        if isinstance(cut, asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError):
+                await replica.relay_stream(
+                    request,
+                    request.path,
+                    parsed,
+                    {},
+                    served,
+                    record=True,
+                    serving_config={},
+                    client_records_cut=client_records_cut,
+                )
+        else:
+            await replica.relay_stream(
+                request,
+                request.path,
+                parsed,
+                {},
+                served,
+                record=True,
+                serving_config={},
+                client_records_cut=client_records_cut,
+            )
+        recorded = recorded_responses(storage)
+        if client_records_cut:
+            assert recorded == []
+        else:
+            [incomplete] = recorded
+            assert incomplete["complete"] is False
+
+    asyncio.run(run())
+
+
+class FailingStreamHandler(ScriptedStreamHandler):
+    """An engine handler whose stream breaks after its first frame."""
+
+    async def inference_stream(self, artifact: Artifact, path: str, payload: dict[str, Any]) -> InferenceStream:
+        async def chunks() -> AsyncIterator[bytes]:
+            yield OPENROUTER_SSE.split("\n\n")[0].encode() + b"\n\n"
+            raise aiohttp.ClientPayloadError("the engine broke off")
+
+        return InferenceStream(status=200, headers={"content-type": "text/event-stream"}, chunks=chunks())
+
+
+@pytest.mark.unit
+def test_a_client_that_records_its_cuts_still_gets_the_record_of_an_engine_failure(tmp_path: Path) -> None:
+    async def run() -> None:
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        coordination = memory_coordination()
+        table = coordination.served_models
+        number = coordination.control_lease.acquire("control-1").number
+        table.write(
+            ScenarioModel("reef-codex", ACTIVE),
+            ServedArtifact("artifact-1", "http://engine.invalid", "anthropic/claude"),
+            control_lease_number=number,
+        )
+        replica = InferenceReplica(ServedModelsCache(table), storage, FixedEngineClients(FailingStreamHandler()))
+        app = web.Application()
+        add_inference_routes(app, replica)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post(
+                "/v1/responses",
+                json={"stream": True, "model": "anthropic/claude", "input": []},
+                headers={"x-reef-scenario": "reef-codex", "x-reef-client-records-cut": "1"},
+            )
+            with pytest.raises(aiohttp.ClientPayloadError):
+                await response.read()
+
+        [recorded] = recorded_responses(storage)
+        assert recorded["complete"] is False
+        assert recorded["error"] == "the engine broke off"
 
     asyncio.run(run())
