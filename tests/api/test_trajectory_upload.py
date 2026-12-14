@@ -66,6 +66,11 @@ def test_trajectory_items_train_once_also_after_a_restart(tmp_path):
             conflict = json.dumps({**atif("other"), "session_id": "t1"}).encode()
             response = await upload_trajectories(client, AUTH, lines=conflict)
             assert response.status == 409
+            # JSON leaves U+2028 and similar separators unescaped in a string: such a document is still one line.
+            separated = {**atif("first\u2028second\u2029third\x85fourth"), "session_id": "t5"}
+            lines = json.dumps(separated, ensure_ascii=False).encode() + b"\n"
+            response = await upload_trajectories(client, AUTH, scenario=None, lines=lines)
+            assert response.status == 201, await response.text()
 
     async def create_after_restart(dispatcher: Dispatcher) -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
