@@ -121,6 +121,7 @@ paths:
         schema: {type: integer, minimum: 1, maximum: 1000, default: 500}
       - name: incarnation
         in: query
+        required: true
         schema: {type: string, format: uuid}
   /internal/v1/evaluations/{rollout_id}/complete:
     parameters:
@@ -301,6 +302,7 @@ paths:
         schema: {type: integer, minimum: 1, maximum: 1000, default: 500}
       - name: incarnation
         in: query
+        required: true
         schema: {type: string, format: uuid}
       - name: attempt
         in: query

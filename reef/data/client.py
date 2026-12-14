@@ -653,10 +653,14 @@ class RemoteWorkQueue(WorkQueue):
         limit: int = 500,
     ) -> tuple[WorkLogLine, ...]:
         check_log_page(after, limit)
+        item = self.read(queue, item_id)
+        if item is None:
+            return ()
         value = self.request_json(
             "GET",
             self.item_path(queue, item_id) + "/logs",
             params={
+                "incarnation": task_incarnation(item),
                 "attempt": attempt,
                 "after": after,
                 "limit": limit,

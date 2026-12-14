@@ -134,6 +134,7 @@ components:
         incarnation: {type: string, format: uuid}
         expected_revision: {type: integer, minimum: 1}
         reason: {type: string, minLength: 1}
+      description: The observed revision is required. Progress on the same incarnation does not prevent cancellation.
       required: [incarnation, expected_revision, reason]
       additionalProperties: false
     RetryRequest:
@@ -336,7 +337,7 @@ components:
         progress_count: {type: integer, minimum: 0}
         terminal_reason:
           anyOf:
-          - {type: string, enum: [attempts_exhausted, permanent_error]}
+          - {type: string, enum: [attempts_exhausted, permanent_error, cancelled]}
           - {type: 'null'}
         error: {type: [string, 'null']}
         metadata: {$ref: ../messages.schema.json#/$defs/JsonObject}

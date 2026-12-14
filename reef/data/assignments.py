@@ -40,6 +40,7 @@ from reef.storage.coordination.work_queue import (
     WorkLogLine,
     WorkQueue,
 )
+from reef.storage.sql.coordination.store import SQLWorkQueue
 
 
 def checked_metadata(contract: QueueContract, item: WorkItem, value: object) -> dict[str, JsonValue]:
@@ -114,7 +115,14 @@ def append_worker_logs(queue: WorkQueue, item: WorkItem, body: dict[str, Any], s
 
 
 def worker_operation(
-    queue: WorkQueue, name: str, item_id: str | None, action: str, body: dict[str, Any], secret: str
+    queue: SQLWorkQueue,
+    name: str,
+    item_id: str | None,
+    action: str,
+    body: dict[str, Any],
+    secret: str,
+    *,
+    claim_after: int = 0,
 ) -> dict[str, Any]:
     """Apply one authenticated worker request under the HTTP wrapper's transaction.
 
@@ -155,7 +163,7 @@ def worker_operation(
         run_scope = read_optional_text(body, "run_scope")
         assignments: list[dict[str, JsonValue]] = []
         while len(assignments) < limit:
-            taken = queue.take(name, worker, kinds, run_scope=run_scope)
+            taken = queue.take(name, worker, kinds, run_scope=run_scope, after_created_sequence=claim_after)
             if taken is None:
                 break
             contract.work_kind(taken.kind).payload_of(taken)

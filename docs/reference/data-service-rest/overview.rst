@@ -125,6 +125,9 @@ How work completes
    or ``operations`` for other collections. If omitted, ``operations`` defaults
    to the operations that role can claim. Set ``wait_seconds`` up to 25.
    Each entry of ``assignments`` includes the typed input and its private lease.
+   If the batch exceeds the response limit, Data retries one assignment at a
+   time. An assignment that cannot fit by itself stays queued for a worker with
+   direct SQL access. Later work with a different ordering key can still run.
    After an empty response, wait for ``poll_after_seconds`` and use a new key.
 3. Under the resource ID, POST ``/start`` and renew via ``/heartbeat`` before
    expiry. Send ``claim`` on each worker write. Report numbered ``/progress``
@@ -137,11 +140,19 @@ How work completes
    ``next_sequence`` as ``after_sequence`` while ``has_more`` is true. Templates
    are excluded. Use the collection's ``/changes`` to follow updates to
    existing resources. Changes return the latest row per resource.
+   When reading logs or progress, pass the original resource's ``incarnation``
+   on every page. Omitting it returns HTTP 422. A recycled ID returns HTTP 409.
 5. Producer updates such as ``/cancel`` and ``/retry`` require the observed
-   ``incarnation`` and ``expected_revision``. A ``revision_conflict`` means
+   ``incarnation`` and ``expected_revision``. Cancellation applies to the same
+   allocation even if a worker has advanced its revision. Other changes must
+   match the current revision. A ``revision_conflict`` means
    the resource changed. Read it again before deciding whether to proceed.
    `Maintenance <runtime/maintenance.yaml>`__ recovers expired leases and
-   applies retention to terminal work.
+   applies retention to terminal work. Explicit cancellation sets ``status`` to
+   ``failed`` and ``terminal_reason`` to ``cancelled`` until a retry.
+   Recovery commits even when a single SQL resource is too large to return.
+   Data logs its sequence, omits that resource from the response and returns
+   ``has_more: true``. Continue until ``has_more`` is false, even on an empty page.
 
 Records
 -------
@@ -170,9 +181,10 @@ the write for seven days. Reuse the key and body after a lost reply.
 Changing the body under that key returns HTTP 409. Reads and empty polls
 reserve no keys. Records use the separate identity rules above.
 
-The SQL upgrade adds ``work_item.submission_mode``, ``work_request`` and
+The SQL upgrade adds ``work_item.submission_mode``, ``work_item.cancelled``, ``work_request`` and
 ``work_signing_key`` even when HTTP is disabled. Existing work is treated as
 appended, so a later coalescing request can create a separate queued item.
+Earlier failures retain their prior classification because their cause cannot be inferred from error text.
 Protect the store and its backups because they contain private inputs and
 the signing key. Drain workers before changing transport across a deployment.
 

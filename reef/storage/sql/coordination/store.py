@@ -25,9 +25,10 @@ from abc import abstractmethod
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import wraps
 from pathlib import Path
 from threading import RLock
-from typing import Literal, cast
+from typing import Concatenate, Literal, cast
 
 import sqlalchemy
 from sqlalchemy import (
@@ -193,6 +194,7 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         Column("kind", Text, nullable=False),
         Column("payload_json", Text, nullable=False),
         Column("state", String(16), nullable=False),
+        Column("cancelled", sqlalchemy.Boolean, nullable=False, server_default=sqlalchemy.false()),
         Column("submission_mode", String(8), nullable=False, server_default="append"),
         Column("serial_key", Text, nullable=True, index=True),
         Column("available_at", Float, nullable=False),
@@ -323,9 +325,11 @@ class CoordinationDatabase(CoordinationResource):
     def create(self, connection: Connection, metadata: MetaData) -> None:
         metadata.create_all(connection)
         columns = sqlalchemy.inspect(connection).get_columns("work_item", schema=self.tables.work_item.schema)
+        table_name = connection.dialect.identifier_preparer.format_table(self.tables.work_item)
+        if not any(column["name"] == "cancelled" for column in columns):
+            connection.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN cancelled BOOLEAN NOT NULL DEFAULT FALSE")
         if not any(column["name"] == "submission_mode" for column in columns):
             # Old rows have no reliable admission origin; do not make append work coalescible.
-            table_name = connection.dialect.identifier_preparer.format_table(self.tables.work_item)
             connection.exec_driver_sql(
                 f"ALTER TABLE {table_name} ADD COLUMN submission_mode VARCHAR(8) NOT NULL DEFAULT 'append'"
             )
@@ -1082,7 +1086,25 @@ def item_from_row(row: RowMapping) -> WorkItem:
         created_sequence=int(row["created_sequence"]),
         changed_sequence=int(row["changed_sequence"]),
         submission_mode=row["submission_mode"],
+        cancelled=row["cancelled"],
     )
+
+
+def queue_operation[
+    **P, R
+](operation: Callable[Concatenate[SQLWorkQueue, P], R],) -> Callable[Concatenate[SQLWorkQueue, P], R]:
+    """Abort the enclosing request even if its callback catches a pre-SQL validation failure."""
+
+    @wraps(operation)
+    def guarded(queue: SQLWorkQueue, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return operation(queue, *args, **kwargs)
+        except BaseException:
+            if isinstance(queue.database, TransactionCoordinationDatabase):
+                queue.database.failed = True
+            raise
+
+    return guarded
 
 
 class SQLWorkQueue(WorkQueue):
@@ -1129,6 +1151,7 @@ class SQLWorkQueue(WorkQueue):
             finally:
                 database.close()
 
+    @queue_operation
     def signing_key(self) -> str:
         """The deployment's persistent server-only HMAC key: 32 random bytes encoded as 64 hex characters.
 
@@ -1143,6 +1166,7 @@ class SQLWorkQueue(WorkQueue):
             connection.execute(insert(table).values(id=1, secret=secret))
             return secret
 
+    @queue_operation
     def request_transaction(
         self,
         principal: str,
@@ -1279,6 +1303,7 @@ class SQLWorkQueue(WorkQueue):
             raise WorkLeaseLostError(f"a later attempt holds {queue}/{item_id}")
         return item
 
+    @queue_operation
     def append(self, work: NewWork, *, now: float | None = None) -> WorkItem:
         moment = clock(now)
         payload = canonical_json(dict(work.payload))
@@ -1290,6 +1315,7 @@ class SQLWorkQueue(WorkQueue):
                 return existing
             return self.append_item(connection, work, counter.next(), moment)
 
+    @queue_operation
     def request(
         self,
         queue: str,
@@ -1378,6 +1404,7 @@ class SQLWorkQueue(WorkQueue):
             raise ReefError(f"work item {work.queue}/{work.id} was not added")
         return added
 
+    @queue_operation
     def delete_final(self, *, finished_before: float, keep: Mapping[str, Collection[str]] | None = None) -> int:
         newer = self.table.alias("newer_serving")
         latest_serving = and_(
@@ -1417,6 +1444,7 @@ class SQLWorkQueue(WorkQueue):
             connection.execute(orphan_lines)
             return deleted
 
+    @queue_operation
     def take(
         self,
         queue: str,
@@ -1425,7 +1453,9 @@ class SQLWorkQueue(WorkQueue):
         *,
         now: float | None = None,
         run_scope: str | None = None,
+        after_created_sequence: int = 0,
     ) -> WorkItem | None:
+        """Claim after a cursor, keeping earlier serial predecessors in the blocking query."""
         require_text(worker_id, "worker_id")
         if run_scope is not None:
             require_text(run_scope, "run_scope")
@@ -1446,6 +1476,7 @@ class SQLWorkQueue(WorkQueue):
             select(item)
             .where(
                 item.c.queue == queue,
+                item.c.created_sequence > after_created_sequence,
                 item.c.state == "queued",
                 item.c.kind.in_(list(kinds)),
                 item.c.available_at <= moment,
@@ -1485,6 +1516,7 @@ class SQLWorkQueue(WorkQueue):
                 error=None,
             )
 
+    @queue_operation
     def extend_lease(
         self, queue: str, item_id: str, worker_id: str, *, claim: WorkItem | None = None, now: float | None = None
     ) -> WorkItem:
@@ -1499,6 +1531,7 @@ class SQLWorkQueue(WorkQueue):
             )
             return replace(item, lease_expires_at=lease_expires_at)
 
+    @queue_operation
     def start(
         self, queue: str, item_id: str, worker_id: str, *, claim: WorkItem | None = None, now: float | None = None
     ) -> WorkItem:
@@ -1511,6 +1544,7 @@ class SQLWorkQueue(WorkQueue):
                 else self.write_item(connection, counter, item, moment, state="running")
             )
 
+    @queue_operation
     def append_progress(
         self,
         queue: str,
@@ -1532,6 +1566,7 @@ class SQLWorkQueue(WorkQueue):
                 raise ValueError(f"progress number {number} skips {len(item.progress)}")
             return self.write_item(connection, counter, item, moment, progress=(*item.progress, dict(progress)))
 
+    @queue_operation
     def finish(
         self,
         queue: str,
@@ -1557,6 +1592,7 @@ class SQLWorkQueue(WorkQueue):
                 ended_at=moment,
             )
 
+    @queue_operation
     def fail(
         self,
         queue: str,
@@ -1586,6 +1622,7 @@ class SQLWorkQueue(WorkQueue):
                 ended_at=None if again else moment,
             )
 
+    @queue_operation
     def give_back(
         self,
         queue: str,
@@ -1627,6 +1664,7 @@ class SQLWorkQueue(WorkQueue):
                 metadata_json=canonical_json(written),
             )
 
+    @queue_operation
     def retry(
         self,
         queue: str,
@@ -1653,12 +1691,14 @@ class SQLWorkQueue(WorkQueue):
                 item,
                 moment,
                 state="queued",
+                cancelled=False,
                 result=None,
                 ended_at=None,
                 available_at=moment,
                 metadata_json=canonical_json(written),
             )
 
+    @queue_operation
     def relabel_failed(
         self, queue: str, item_id: str, error: str, metadata: Mapping[str, JsonValue]
     ) -> WorkItem | None:
@@ -1678,6 +1718,7 @@ class SQLWorkQueue(WorkQueue):
                 metadata_json=canonical_json({**item.metadata, **metadata}),
             )
 
+    @queue_operation
     def cancel(self, queue: str, item_id: str, error: str) -> WorkItem | None:
         require_text(error, "error")
         moment = time.time()
@@ -1691,12 +1732,14 @@ class SQLWorkQueue(WorkQueue):
                 item,
                 moment,
                 state="failed",
+                cancelled=True,
                 error=error,
                 worker_id=None,
                 lease_expires_at=None,
                 ended_at=moment,
             )
 
+    @queue_operation
     def cancel_items(self, queue: str, item_ids: Sequence[str], error: str) -> int:
         require_text(error, "error")
         open_items = select(self.table.c.item_id).where(
@@ -1710,6 +1753,7 @@ class SQLWorkQueue(WorkQueue):
             .values(
                 changed_sequence=bindparam("cancel_sequence"),
                 changed_at=bindparam("cancel_time"),
+                cancelled=True,
                 state="failed",
                 error=error,
                 worker_id=None,
@@ -1734,6 +1778,7 @@ class SQLWorkQueue(WorkQueue):
                 cancelled_count += len(changes)
         return cancelled_count
 
+    @queue_operation
     def write_metadata(
         self, queue: str, item_id: str, name: str, value: JsonValue, *, lease: WorkItem | tuple[str, int] | None = None
     ) -> WorkItem | None:
@@ -1759,6 +1804,7 @@ class SQLWorkQueue(WorkQueue):
                 connection, counter, item, moment, metadata_json=canonical_json({**item.metadata, name: value})
             )
 
+    @queue_operation
     def requeue_expired(self, *, now: float | None = None, limit: int | None = None) -> tuple[WorkItem, ...]:
         """Recover expired leases, optionally bounding the transaction for a REST response."""
         moment = clock(now)
@@ -1795,6 +1841,7 @@ class SQLWorkQueue(WorkQueue):
                 )
             return tuple(changed)
 
+    @queue_operation
     def read(self, queue: str, item_id: str) -> WorkItem | None:
         with self.database.read() as connection:
             return self.row(connection, queue, item_id)
@@ -1804,6 +1851,7 @@ class SQLWorkQueue(WorkQueue):
         with self.database.connection(write=True) as connection:
             yield self.row(connection, queue, item_id, lock=True)
 
+    @queue_operation
     def read_items(self, queue: str, item_ids: Sequence[str], *, payload: bool = True) -> tuple[WorkItem, ...]:
         if not item_ids:
             return ()
@@ -1817,6 +1865,7 @@ class SQLWorkQueue(WorkQueue):
                     found[item.id] = item
         return tuple(found[item_id] for item_id in item_ids if item_id in found)
 
+    @queue_operation
     def read_changes(self, queue: str, after_sequence: int, *, limit: int = 1000) -> tuple[WorkItem, ...]:
         query = (
             select(self.table)
@@ -1827,6 +1876,7 @@ class SQLWorkQueue(WorkQueue):
         with self.database.read() as connection:
             return tuple(item_from_row(row) for row in connection.execute(query).mappings().all())
 
+    @queue_operation
     def items(
         self,
         queue: str,
@@ -1860,6 +1910,7 @@ class SQLWorkQueue(WorkQueue):
         with self.database.read() as connection:
             return tuple(item_from_row(row) for row in connection.execute(query).mappings().all())
 
+    @queue_operation
     def prefix_state_counts(
         self, queue: str, *, scenario: str, kind: str, id_prefix: str, marker: str
     ) -> dict[str, tuple[int, str, bool]]:
@@ -1887,6 +1938,7 @@ class SQLWorkQueue(WorkQueue):
                 for state, count, largest, has_marker in connection.execute(query)
             }
 
+    @queue_operation
     def page(
         self,
         queue: str,
@@ -1909,6 +1961,7 @@ class SQLWorkQueue(WorkQueue):
         with self.database.read() as connection:
             return tuple(item_from_row(row) for row in connection.execute(query).mappings().all())
 
+    @queue_operation
     def counts(self, queue: str, *, scenario: str, kind: str | None = None) -> Mapping[str, int]:
         conditions = [self.table.c.queue == queue, self.table.c.scenario == scenario]
         if kind is not None:
@@ -1919,6 +1972,7 @@ class SQLWorkQueue(WorkQueue):
             counts.update(connection.execute(query).tuples().all())
         return counts
 
+    @queue_operation
     def append_log(
         self,
         queue: str,
@@ -1953,6 +2007,7 @@ class SQLWorkQueue(WorkQueue):
                     return
             connection.execute(insert(log), rows)
 
+    @queue_operation
     def read_log(
         self, queue: str, item_id: str, attempt: int, *, after: int = -1, limit: int = 500
     ) -> tuple[WorkLogLine, ...]:

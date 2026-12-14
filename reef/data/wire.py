@@ -144,7 +144,9 @@ def task_response(item: WorkItem, *, max_attempts: int = 3) -> dict[str, JsonVal
     resource = RESOURCES[item.queue]
     charged = item.attempt_count - item.stopped_attempt_count
     terminal: JsonValue = None
-    if item.state == "failed":
+    if item.cancelled:
+        terminal = "cancelled"
+    elif item.state == "failed":
         terminal = "attempts_exhausted" if charged >= max_attempts else "permanent_error"
     return {
         resource.id_field: item.id,
@@ -268,6 +270,7 @@ def work_item(value: object) -> WorkItem:
         metadata=object_value(response["metadata"], "metadata"),
         created_sequence=integer_value(response["created_sequence"], "created_sequence", minimum=1),
         changed_sequence=integer_value(response["changed_sequence"], "changed_sequence", minimum=1),
+        cancelled=response["terminal_reason"] == "cancelled",
         submission_mode=cast(Literal["append", "coalesce"], mode),
     )
     expected = task_response(item, max_attempts=maximum)

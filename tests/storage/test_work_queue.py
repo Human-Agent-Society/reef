@@ -1654,10 +1654,12 @@ def test_request_receipt_and_signing_key_survive_reopen_and_mode_upgrade(backend
         table_name = database.tables.work_item.name if backend == "sqlite" else f"{schema}.work_item"
         with database.connection(write=True) as connection:
             connection.exec_driver_sql(f"ALTER TABLE {table_name} DROP COLUMN submission_mode")
+            connection.exec_driver_sql(f"ALTER TABLE {table_name} DROP COLUMN cancelled")
     with closing(opened()) as database:
         queue = SQLWorkQueue(database)
         assert queue.signing_key() == secret
         assert queue.read("jobs", "saved").submission_mode == "append"
+        assert queue.read("jobs", "saved").cancelled is False
         assert queue.request_transaction(
             "worker", "POST", "/tasks", "same", REQUEST_FINGERPRINT, lambda transaction: {"unexpected": True}, now=1
         ) == ({"id": "saved"}, True)
@@ -1695,3 +1697,21 @@ def test_queue_request_prunes_expired_receipts_in_bounded_batches(open_coordinat
     assert queue.request_transaction(
         "worker", "POST", "/tasks", "fresh", REQUEST_FINGERPRINT, lambda transaction: {"expired": True}, now=3
     ) == ({"expired": True}, False)
+
+
+def test_caught_validation_before_opening_sql_aborts_receipt_and_work(open_coordination):
+    queue = open_coordination().queue
+
+    def operation(transaction):
+        transaction.append(job("rollback-validation"), now=0)
+        with suppress(ValueError):
+            transaction.cancel("jobs", "rollback-validation", "")
+        return {"ignored": True}
+
+    with pytest.raises(ReefError, match="failed queue operation"):
+        queue.request_transaction("worker", "POST", "/tasks", "request", REQUEST_FINGERPRINT, operation, now=0)
+    assert queue.read("jobs", "rollback-validation") is None
+    response, replayed = queue.request_transaction(
+        "worker", "POST", "/tasks", "request", REQUEST_FINGERPRINT, lambda transaction: {"new": True}, now=1
+    )
+    assert not replayed and response == {"new": True}

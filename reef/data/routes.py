@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import logging
 import time
 import uuid
 from collections.abc import Mapping
@@ -42,6 +43,8 @@ from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue, check_log_page
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.sql.coordination.store import SQLWorkQueue, WorkRequestConflictError
+
+logger = logging.getLogger(__name__)
 
 WORKER_ACTIONS = ("claims", "start", "heartbeat", "progress", "complete", "fail", "release", "logs")
 PRODUCER_ACTIONS = ("cancel", "retry", "failure-annotation", "metadata")
@@ -105,6 +108,8 @@ def read_task(
     item = queue.read(name, item_id)
     if item is None:
         raise TaskNotFoundError
+    if action in ("read-logs", "read-progress") and not query.get("incarnation"):
+        raise ValueError("diagnostic pages require incarnation")
     if "incarnation" in query and query["incarnation"] != task_incarnation(item):
         raise WorkConflictError("task incarnation changed")
     if action == "read":
@@ -121,11 +126,6 @@ def read_task(
         lines = queue.read_log(name, item_id, attempt, after=after, limit=limit)
         last = lines[-1].number if lines else after
         more = len(lines) == limit and bool(queue.read_log(name, item_id, attempt, after=last, limit=1))
-        # The log reads may use separate connections. If retention recycled this ID
-        # between reads, discard the whole page instead of mixing two allocations.
-        current = queue.read(name, item_id)
-        if current is None or current.created_sequence != item.created_sequence:
-            raise WorkConflictError("resource incarnation changed")
         return {"lines": [log_line(line) for line in lines], "next_number": last, "has_more": more}
     entries: list[JsonValue] = [
         {"number": number, "progress": dict(entry)}
@@ -191,6 +191,12 @@ def queue_request(
     authorize(role, name, action, body)
     if action == "read-results" and name == "evaluations":
         return 200, encode_response(evaluation_results(queue, item_id, query))
+    if action == "read-logs":
+        # Retention and allocation take the same counter lock. Keep both log queries
+        # on the validated allocation until the page and its continuation are known.
+        with queue.transaction() as bound:
+            page = read_task(bound, name, item_id, action, query)
+        return 200, encode_response(page)
     if action in RESOURCE_READS:
         return 200, encode_response(read_task(queue, name, item_id, action, query))
     if action in READS:
@@ -199,8 +205,10 @@ def queue_request(
         return 200, encode_response(serving_operation(queue, action, body, secret))
 
     recovery_limit = 16
+    claim_after = 0
 
     def mutate(bound: SQLWorkQueue) -> dict[str, JsonValue]:
+        nonlocal claim_after
         status = 200
         if action == "submit":
             status, reply = submit_task(bound, name, role, body)
@@ -219,7 +227,7 @@ def queue_request(
             check_fields(body, "ids", "reason")
             reply = {"count": bound.cancel_items(name, read_texts(body, "ids"), read_text(body, "reason"))}
         elif action in WORKER_ACTIONS or (action == "metadata" and "claim" in body):
-            reply = worker_operation(bound, name, item_id or None, action, body, secret)
+            reply = worker_operation(bound, name, item_id or None, action, body, secret, claim_after=claim_after)
             if action == "claims" and not reply["assignments"]:
                 raise EmptyPollError
         else:
@@ -233,21 +241,37 @@ def queue_request(
             encoded_reply["assignments"] = cast(list[JsonValue], assignments)
         elif action == "heartbeat":
             attach_lease(encoded_reply, secret, replay_queue=None)
-        encode_response(encoded_reply)
+        try:
+            encode_response(encoded_reply)
+        except QueueResponseTooLargeError:
+            if action == "claims" and len(assignments) == 1:
+                # The assignment rolls back. Skip this row only for this poll.
+                claim_after = read_int(assignments[0], "created_sequence", minimum=1)
+                logger.warning("Skipping oversized %s assignment at sequence %d", name, claim_after)
+            if action != "requeue-expired" or recovery_limit != 1:
+                raise
+            # A legacy SQL row may exceed the wire limit by itself. Commit the
+            # recovery without its projection so the next page can make progress.
+            logger.warning("Recovered oversized %s item at sequence %d", expired[0].queue, expired[0].created_sequence)
+            reply = {"items": [], "has_more": True}
+            encode_response(reply)
         return {"status": status, "body": reply}
 
     fingerprint = hashlib.sha256(canonical_json(original).encode()).hexdigest()
     # Keep receipt identities distinct from any earlier, differently shaped transport.
     path = ROOT + canonical_json([name, item_id, action])
-    try:
-        receipt, replayed = queue.request_transaction(principal, "POST", path, key, fingerprint, mutate)
-    except QueueResponseTooLargeError:
-        if action != "requeue-expired":
-            raise
-        # The rejected batch rolled back. Commit a single resource so several individually
-        # valid large jobs cannot block lease recovery for the entire deployment.
-        recovery_limit = 1
-        receipt, replayed = queue.request_transaction(principal, "POST", path, key, fingerprint, mutate)
+    while True:
+        previous = claim_after
+        try:
+            receipt, replayed = queue.request_transaction(principal, "POST", path, key, fingerprint, mutate)
+            break
+        except QueueResponseTooLargeError:
+            if action == "claims" and (claim_after > previous or body.get("limit", 1) != 1):
+                body = {**body, "limit": 1}
+            elif action == "requeue-expired" and recovery_limit > 1:
+                recovery_limit = 1
+            else:
+                raise
     result = cast(dict[str, JsonValue], receipt["body"])
     if action == "claims":
         for assignment in cast(list[dict[str, JsonValue]], result["assignments"]):

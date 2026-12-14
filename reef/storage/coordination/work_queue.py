@@ -70,6 +70,7 @@ class WorkItem:
     - ``available_at`` and ``created_at`` are finite times in seconds.
     - ``started_at`` is None or a finite time: when a worker first took the item. It is None while
       ``attempt_count`` is 0, and also for an item that a store took before it recorded this time.
+    - ``cancelled`` marks a failure caused by an explicit cancellation. Retry clears it.
     - ``ended_at`` is a finite time set exactly when ``state`` is final: when the item finished or failed.
     - ``state`` is one of ``WORK_STATES``. ``worker_id`` and ``lease_expires_at`` are set exactly when ``state`` is
       ``assigned`` or ``running``.
@@ -111,12 +112,15 @@ class WorkItem:
     created_sequence: int = 1
     changed_sequence: int = 1
     submission_mode: Literal["append", "coalesce"] = "append"
+    cancelled: bool = False
 
     def __post_init__(self) -> None:
         for value, name in ((self.queue, "queue"), (self.id, "id"), (self.scenario, "scenario"), (self.kind, "kind")):
             require_text(value, name)
         if not isinstance(self.payload, Mapping):
             raise TypeError("a work item's payload is a JSON object")
+        if not isinstance(self.cancelled, bool) or (self.cancelled and self.state != "failed"):
+            raise ValueError("only a failed work item can be cancelled")
         if self.state not in WORK_STATES:
             raise ValueError(f"a work item's state is one of {WORK_STATES}, not {self.state!r}")
         if self.serial_key is not None:

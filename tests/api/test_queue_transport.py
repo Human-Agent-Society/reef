@@ -15,9 +15,12 @@ import pytest
 from aiohttp.test_utils import TestClient
 from tests.support.queue_transport import headers, queue_server, remote
 
+from reef.control.workers.serving import QueueStartupReporter
 from reef.core.values import JsonValue
+from reef.data.wire import task_incarnation, task_response
 from reef.execution.workers import QueueWorker
 from reef.observability.base import ExperimentRun
+from reef.storage.coordination.served_models import StartupReport
 from reef.storage.coordination.work_queue import (
     NewWork,
     WorkConflictError,
@@ -749,5 +752,141 @@ def test_recovery_splits_a_batch_that_exceeds_the_response_budget(tmp_path, monk
                 assert all(item.state == "queued" for item in recovered)
                 assert await asyncio.to_thread(training.requeue_expired) == ()
             assert local.items("jobs") == recovered
+
+    asyncio.run(run())
+
+
+def test_diagnostic_pages_require_the_original_allocation(tmp_path):
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
+            created = local.append(job("diagnostics"))
+            path = "/internal/v1/training/jobs/diagnostics"
+            token = task_incarnation(created)
+            assert (await client.get(path, headers=headers())).status == 200
+            for endpoint in ("/progress", "/logs"):
+                params = {"attempt": "1"} if endpoint == "/logs" else {}
+                assert (await client.get(path + endpoint, params=params, headers=headers())).status == 422
+                params["incarnation"] = token
+                response = await client.get(path + endpoint, params=params, headers=headers())
+                assert response.status == 200, await response.text()
+            local.take("jobs", "reporter", [KIND])
+            local.append_log(
+                "jobs",
+                created.id,
+                1,
+                [
+                    WorkLogLine(0, 1, "INFO", "test", "first"),
+                    WorkLogLine(1, 2, "INFO", "test", "second"),
+                ],
+            )
+            params = {"attempt": "1", "incarnation": token, "limit": "1"}
+            page = await client.get(path + "/logs", params=params, headers=headers())
+            result = await page.json()
+            assert result["has_more"] and result["next_number"] == 0
+            assert [line["message"] for line in result["lines"]] == ["first"]
+            local.cancel("jobs", created.id, "test")
+            local.delete_final(finished_before=time.time() + 10)
+            replacement = local.append(job("diagnostics"))
+            assert task_incarnation(replacement) != token
+            for endpoint in ("/progress", "/logs"):
+                params = {"incarnation": token}
+                if endpoint == "/logs":
+                    params["attempt"] = "1"
+                assert (await client.get(path + endpoint, params=params, headers=headers())).status == 409
+
+    asyncio.run(run())
+
+
+def test_explicit_cancellation_survives_reads_and_retry_clears_it(tmp_path):
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
+            with closing(remote(server, "control")) as control:
+                for identifier in ("single", "batch"):
+                    local.append(job(identifier))
+                cancelled = await asyncio.to_thread(control.cancel, "jobs", "single", "operator requested stop")
+                assert cancelled.cancelled and task_response(cancelled)["terminal_reason"] == "cancelled"
+                assert local.cancel_items("jobs", ["batch"], "arbitrary text") == 1
+                for identifier in ("single", "batch"):
+                    response = await client.get("/internal/v1/training/jobs/" + identifier, headers=headers())
+                    assert (await response.json())["terminal_reason"] == "cancelled"
+                    assert not local.retry("jobs", identifier).cancelled
+                claim = local.take("jobs", "worker", [KIND])
+                failed = local.fail("jobs", claim.id, "worker", "cancelled", retryable=False)
+                assert task_response(failed)["terminal_reason"] == "permanent_error"
+
+    asyncio.run(run())
+
+
+def test_oversized_sql_item_does_not_block_independent_claims_or_recovery(tmp_path, monkeypatch):
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
+            large = job("large")
+            local.append(replace(large, payload={**large.payload, "parameters": {"text": "x" * 9000}}), now=1)
+            local.take("jobs", "expired", [KIND], now=2)
+            local.append(job("blocked"))
+            local.append(replace(job("independent"), serial_key="other"))
+            monkeypatch.setattr("reef.data.routes.MAX_REQUEST_BYTES", 5000)
+            with closing(remote(server, "training")) as training:
+                await asyncio.to_thread(training.requeue_expired)
+            assert local.read("jobs", "large").state == "queued"
+            request = {"worker_id": "training", "backends": ["tinker"], "limit": 2}
+            for _ in range(2):
+                response = await client.post(
+                    "/internal/v1/training/jobs/claim", headers=headers("training"), json=request
+                )
+                assert response.status == 200, await response.text()
+                assert [row["job_id"] for row in (await response.json())["assignments"]] == ["independent"]
+            assert local.read("jobs", "large").attempt_count == 1
+            assert local.read("jobs", "blocked").attempt_count == 0
+            assert local.read("jobs", "independent").attempt_count == 1
+            assert local.take("jobs", "sql", [KIND]).id == "large"
+
+    asyncio.run(run())
+
+
+def test_startup_progress_resumes_after_an_ambiguous_write(tmp_path, monkeypatch):
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (_, local):
+            local.append(job("startup"))
+            item = local.take("jobs", "worker", [KIND])
+            local.start("jobs", item.id, "worker", claim=item)
+            reporter = QueueStartupReporter(local, item, "worker")
+            append = local.append_progress
+
+            def lose_reply(*args, **kwargs):
+                append(*args, **kwargs)
+                raise TimeoutError("reply lost")
+
+            first = StartupReport("artifact", "prepare", None, None, 1)
+            second = StartupReport("artifact", "start", None, None, 2)
+            with monkeypatch.context() as patch:
+                patch.setattr(local, "append_progress", lose_reply)
+                reporter.add(first)
+            reporter.add(second)
+            assert local.read("jobs", item.id).progress == (first.to_json(), second.to_json())
+
+    asyncio.run(run())
+
+
+def test_cancel_allows_progress_but_still_validates_the_revision_and_allocation(tmp_path):
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
+            created = local.append(job("race"))
+            assigned = local.take("jobs", "worker", [KIND])
+            assert assigned.changed_sequence > created.changed_sequence
+            path = "/internal/v1/training/jobs/race/cancel"
+            body = {
+                "incarnation": task_incarnation(created),
+                "expected_revision": created.changed_sequence,
+                "reason": "stopped",
+            }
+            for patch, status in [({"expected_revision": 0}, 422), ({"incarnation": "other"}, 409)]:
+                response = await client.post(path, json={**body, **patch}, headers=headers())
+                assert response.status == status
+                assert local.read("jobs", "race") == assigned
+            response = await client.post(path, json=body, headers=headers())
+            assert response.status == 200, await response.text()
+            assert (await response.json())["terminal_reason"] == "cancelled"
+            assert local.read("jobs", "race").cancelled
 
     asyncio.run(run())

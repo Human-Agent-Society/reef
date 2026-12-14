@@ -279,7 +279,7 @@ def read_tasks(queue: SQLWorkQueue, name: str, action: str, body: dict[str, Json
 def producer_operation(
     queue: WorkQueue, name: str, item_id: str, action: str, role: str, body: dict[str, JsonValue]
 ) -> dict[str, JsonValue]:
-    """Apply a producer change to the same incarnation and revision the caller observed."""
+    """Apply a producer change to the observed allocation. Cancellation tolerates intervening progress."""
     item = queue.read(name, item_id)
     if item is None:
         raise TaskNotFoundError
@@ -289,7 +289,8 @@ def producer_operation(
         raise PermissionError("samples can request only record selection")
     if read_text(body, "incarnation") != task_incarnation(item):
         raise WorkConflictError("task incarnation changed")
-    if read_int(body, "expected_revision", minimum=1) != item.changed_sequence:
+    expected_revision = read_int(body, "expected_revision", minimum=1)
+    if action != "cancel" and expected_revision != item.changed_sequence:
         raise RevisionConflictError("resource revision changed")
     preconditions = ("incarnation", "expected_revision")
     if action == "cancel":
