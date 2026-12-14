@@ -42,7 +42,7 @@ from reef.execution.workers import SERVICE_NAMES
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue, check_log_page
 from reef.storage.scenario.records import RecordConflictError
-from reef.storage.sql.coordination.store import SQLWorkQueue, WorkRequestConflictError
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue, WorkRequestConflictError
 
 logger = logging.getLogger(__name__)
 

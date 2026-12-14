@@ -15,7 +15,8 @@ from reef.control.workers.scenario_deletes import (
 )
 from reef.core.messages import EmptyMessage, MessageError
 from reef.storage.coordination.work_queue import WorkItem
-from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
 @pytest.mark.unit

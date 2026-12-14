@@ -26,7 +26,8 @@ from reef.data.routes import register_internal_routes
 from reef.deploy.server import startup
 from reef.execution.workers import ServiceWorkers
 from reef.storage.scenario.task_import import DataScenarioStorage
-from reef.storage.sql.coordination.store import SQLWorkQueue, memory_coordination
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

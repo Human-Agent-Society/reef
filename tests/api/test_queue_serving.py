@@ -16,7 +16,8 @@ from reef.core.served_models import ScenarioModel, ServedArtifact
 from reef.data.serving_client import RemoteServedModels
 from reef.storage.coordination.served_models import WITHDRAWAL, ControlLeaseConflictError, ServePayload, ServeRequest
 from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
-from reef.storage.sql.coordination.store import SQLControlLease, SQLServedModels
+from reef.storage.sql.coordination.control_lease import SQLControlLease
+from reef.storage.sql.coordination.served_models import SQLServedModels
 
 
 def selection(artifact: str, *, redeploy: int | None = None) -> ServePayload:

@@ -224,7 +224,7 @@ cannot stop an old process from sending external engine commands.
 These operations preserve
 `ServedModelsWriter <https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/coordination/served_models.py>`_
 and the transactional checks in
-`SQLServedModels <https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/sql/coordination/store.py>`_.
+`SQLServedModels <https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/sql/coordination/served_models.py>`_.
 
 Artifacts, commits, and large content
 -----------------------------------

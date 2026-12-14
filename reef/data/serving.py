@@ -19,7 +19,10 @@ from reef.storage.coordination.served_models import (
     ServePayload,
 )
 from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError
-from reef.storage.sql.coordination.store import SERVED_SEQUENCE, SQLControlLease, SQLServedModels, SQLWorkQueue
+from reef.storage.sql.coordination.control_lease import SQLControlLease
+from reef.storage.sql.coordination.database import SERVED_SEQUENCE
+from reef.storage.sql.coordination.served_models import SQLServedModels
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
 def serving_owner(queue: SQLWorkQueue, value: object, secret: str) -> WorkItem:

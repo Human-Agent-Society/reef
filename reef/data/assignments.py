@@ -40,7 +40,7 @@ from reef.storage.coordination.work_queue import (
     WorkLogLine,
     WorkQueue,
 )
-from reef.storage.sql.coordination.store import SQLWorkQueue
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
 def checked_metadata(contract: QueueContract, item: WorkItem, value: object) -> dict[str, JsonValue]:
