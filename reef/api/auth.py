@@ -87,6 +87,10 @@ DOWNLOAD_SIGNATURE_CONTEXT = b"reef-download\n"
 #: The canonical paths of the routes of an app that a signed URL opens (``add_signed_download``).
 SIGNED_DOWNLOADS = web.AppKey("signed_downloads", set[str])
 
+# These handlers authenticate deployment-scoped queue credentials themselves.
+# Match the registered route, never a request path or a header supplied by a caller.
+QUEUE_ROUTES = web.AppKey("queue_routes", set[web.AbstractRoute])
+
 
 def add_signed_download(app: web.Application, path: str, handler: Handler) -> None:
     """Add the GET route ``path`` to ``app`` as a download that a signed URL opens (``signed_download_url``), as
@@ -276,6 +280,8 @@ def create_authentication_middleware(
 
     @web.middleware
     async def authenticate(request: web.Request, handler):
+        if request.match_info.route in request.app.get(QUEUE_ROUTES, ()):
+            return await handler(request)
         # /healthz and /readyz stay reachable without credentials: probes (the
         # bundled configs' ready checks, orchestrators) cannot authenticate.
         if accepted and request.path not in ("/healthz", "/readyz") and not _authorized(request):

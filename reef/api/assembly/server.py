@@ -21,6 +21,7 @@ from typing import Any
 from aiohttp import web
 
 from reef.api.app import create_app
+from reef.api.assembly.queue_transport import configure_queue_transport
 from reef.api.assembly.serving import serving_runtime_config
 from reef.api.auth import evaluation_token_for
 from reef.api.lifecycle import LifecycleSettings
@@ -388,13 +389,24 @@ def with_recipe_sections(config: Mapping[str, Any], recipe: RecipeSettings) -> d
 class DeploymentRecipes(RecipeLoader):
     """Loads the recipe that a scenario mounts (``ScenarioSettings.recipe``) with the settings of the deployment.
 
-    Values: ``settings`` are the deployment's settings, and ``environ`` is the environment that the recipe's config
-    fields fall back to. Purpose: ``build_dispatcher`` gives one to the dispatcher, whose scenario factory loads each
-    mounted recipe with it.
+    Values: ``settings`` are the deployment's settings. ``environ`` is a copied environment without queue client
+    or server credentials; recipe config fields and stages read only that copy. Purpose: ``build_dispatcher``
+    gives one to the dispatcher, whose scenario factory loads each mounted recipe with it.
     """
 
     settings: ServiceSettings
     environ: Mapping[str, str]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "environ",
+            {
+                name: value
+                for name, value in self.environ.items()
+                if name not in {"REEF_QUEUE_TOKEN", "REEF_QUEUE_TOKENS"}
+            },
+        )
 
     def load(self, recipe: Mapping[str, Any]) -> Recipe:
         """The recipe of ``recipe``, read with the deployment's other settings (``mounted_recipe_settings``,
@@ -594,6 +606,7 @@ def build_dispatcher(
     env = os.environ if environ is None else environ
     coordination = open_service_coordination(settings)
     try:
+        configure_queue_transport(coordination, env, components=components)
         # Only a process that runs the training service builds a training component.
         runs_training = ServiceSet.of(components).runs_training
         live = deployment_objects(settings, env, runs_training=runs_training)

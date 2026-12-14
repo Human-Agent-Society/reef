@@ -33,6 +33,7 @@ from pathlib import Path
 from aiohttp import web
 
 from reef.api.app import create_data_app, create_harness_app
+from reef.api.assembly.queue_transport import configure_queue_transport, data_queue_settings
 from reef.api.assembly.server import (
     build_app,
     build_artifact_backend,
@@ -50,6 +51,7 @@ from reef.api.assembly.server import (
 from reef.api.auth import evaluation_token_for
 from reef.api.inference.routed import ReplicaRecords, add_replica_routing
 from reef.api.inference.service import ServedModelsCache, add_inference_routes, deployment_replica
+from reef.api.routes.queues import add_queue_routes
 from reef.api.web import service_application
 from reef.config.settings import ServiceSettings
 from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, deployment_checks, harness_adapter
@@ -92,6 +94,7 @@ class InferenceApp(ServiceApp):
         runtime = live.runtime
         coordination = open_service_coordination(settings)
         try:
+            configure_queue_transport(coordination, environ, components=frozenset({"inference"}))
             backends = build_artifact_backend(settings) if runtime is not None and runtime.serves_requests else None
             # Records that this service appends are record items (RFC #1219), traced as the records that control
             # appends are.
@@ -161,12 +164,22 @@ class DataApp(ServiceApp):
     reads, and runs the data workers."""
 
     def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
-        return create_data_app(
-            build_dispatcher(settings, environ=environ, components=frozenset({"data"})),
-            tokens=settings.tokens,
-            console_origins=settings.console_origins,
-            max_task_archive_bytes=settings.max_task_archive_bytes,
-        )
+        queue_settings = data_queue_settings(environ, public_tokens=settings.tokens)
+        dispatcher = build_dispatcher(settings, environ=environ, components=frozenset({"data"}))
+        try:
+            app = create_data_app(
+                dispatcher,
+                tokens=settings.tokens,
+                console_origins=settings.console_origins,
+                max_task_archive_bytes=settings.max_task_archive_bytes,
+            )
+            if queue_settings is not None:
+                deployment, tokens = queue_settings
+                add_queue_routes(app, dispatcher.queue, deployment=deployment, tokens=tokens)
+            return app
+        except BaseException:
+            dispatcher.close()
+            raise
 
 
 class HarnessApp(ServiceApp):
@@ -257,6 +270,7 @@ class TrainingApp(ServiceApp):
                     "the deployment has no training.backend and no harness section, so it has no training service"
                 )
             coordination = open_service_coordination(settings)
+            configure_queue_transport(coordination, environ, components=frozenset({"training"}))
             task_files = build_task_files(settings)
             data_store = build_data_store(settings, task_files)
             # A job names the snapshot that it starts from, which the workers read from the artifact store.

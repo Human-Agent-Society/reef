@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: Reef Data Service internal task API — design proposal
   version: 0.1.0-proposal
-  description: 'Proposed HTTP+JSON boundary; no route in this document is implemented by this change. Data Service
+  description: 'Proposed HTTP+JSON boundary. See overview.rst for the subset available in split deployments. Data Service
     alone accesses task storage. The existing SQL queue remains the scheduler behind this API; no Temporal dependency
     is introduced. Deployment/queue/kind/operation authorization applies to every route. Workers poll or long-poll
     for work and cancellation. Server time is authoritative. All POST operations require Idempotency-Key: retain

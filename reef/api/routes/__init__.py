@@ -2,7 +2,8 @@
 
 A route parses the request and calls ``reef.api.request_handling`` or an operation of ``reef.control.operations``.
 ``register_routes`` registers the routes of control's app, and ``register_data_service_routes`` those of the data
-service's app.
+service's app. On a split Data app, ``queues.add_queue_routes`` can also install internal, role-authenticated
+operations for producers (``queue_tasks``), workers (``queue_workers``) and serving transactions (``queue_serving``).
 """
 
 from __future__ import annotations

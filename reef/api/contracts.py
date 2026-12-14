@@ -1,9 +1,9 @@
 """The service contracts of Reef: every service, every work queue between them, and what a recipe adds to each.
 
 A deployment runs seven services (``reef.execution.workers.SERVICE_NAMES``). ``reef serve`` runs all of them in one
-process; ``reef serve --service NAME`` runs one (``reef.api.assembly.services``). Services never call each other: they share
-one store, and a service asks another for work by adding an item to a work queue of that store. One read is the
-exception: with ``data.url``, the recipe code that control runs reads a scenario's task stores through the data
+process. ``reef serve --service NAME`` runs one (``reef.api.assembly.services``). Services exchange work through
+shared queues. Split services can send queue operations to Data over HTTP instead of using the local SQL queue.
+With ``data.url``, the recipe code that control runs reads a scenario's task stores through the data
 service's routes, so those reads load the data service, not control. ``SERVICES`` says
 what each service does, which HTTP routes it answers, which stores it uses and what a recipe adds to it. ``QUEUES``
 holds the contract of every queue (``reef.storage.coordination.contracts.QueueContract``): its items, who adds them
@@ -203,7 +203,10 @@ SERVICES: tuple[ServiceContract, ...] = (
             "Stores the data items of each user: uploads, imports and exports, sets and collections. It also "
             "answers the read routes of each scenario."
         ),
-        http="The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files, and the scenario read routes.",
+        http=(
+            "The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files, the scenario read routes "
+            "and the optional internal queue API under ``/internal/v1/queues``."
+        ),
         stores=(
             "data store: items, sets and collections",
             "scenario storage: reads, and copies records",

@@ -27,7 +27,7 @@ Starts Reef and receives its requests.
   - `routing/`: commands for a deployment that uses Semantic Router.
 - **`api/`**: runs the HTTP server of each service.
   - `assembly/`: builds the process of each service from its settings.
-  - `routes/`: the HTTP routes.
+  - `routes/`: the public HTTP routes and Data's internal work queue endpoints.
   - `inference/`: the HTTP process of the inference service.
   - `pages/`: the HTML pages of the harness.
 - **`testing/`**: runs a recipe's pipeline in memory for the recipe's tests, with no server or GPU.
@@ -91,7 +91,7 @@ Shared building blocks that the layers above use.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
   - `scenario/`: storage for one scenario.
   - `data/`: storage for the data items of each user.
-  - `coordination/`: the work queues and the control lease that the services share.
+  - `coordination/`: the shared work queues, their REST client, served models and the control lease.
   - `sql/`: the SQLite and PostgreSQL code, in one subpackage for each of the three stores.
 - **`artifact/`**: stores each published version of the weights or the harness.
 - **`execution/`**: schedules jobs, and starts and cleans up processes.

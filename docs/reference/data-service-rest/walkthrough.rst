@@ -2,8 +2,9 @@ Control submits a training job
 ==============================
 
 This proposed exchange shows Control submitting a job and Training executing
-it through Data Service. The endpoints are a design, not part of the current
-server. Every JSON body is a complete validated example, with no omitted fields.
+it through Data Service. For an example that runs on the current server, see
+`Running the queue API <overview.rst#running-the-queue-api>`__. The complete
+JSON bodies below illustrate the proposed contract.
 
 Control already holds its `owner lease <resources.rst>`__, has prepared the job
 data and has received any required training check. The training backend and

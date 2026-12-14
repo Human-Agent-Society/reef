@@ -1,10 +1,11 @@
 Data Service REST protocol (proposed)
 =====================================
 
-This contract defines how Control and Reef's services would exchange work and
-shared state through the Data Service. It is a design for review, not an API
-implemented by the current server. The `current service reference <../services.rst>`__
-describes the running system.
+Split deployments can try the `queue API <#running-the-queue-api>`__ today.
+That section describes the implemented routes and their limits. The remaining
+sections and OpenAPI files describe the proposed full storage boundary.
+The `service reference <../services.rst>`__ lists the producers, consumers and
+message fields of each queue.
 
 `RFC #2123 <https://github.com/Human-Agent-Society/reef/issues/2123>`__ records
 the proposed architecture and its review status. This reference specifies the
@@ -22,6 +23,106 @@ operations that must change several stored values together. The machine-readable
 contract consists of `task OpenAPI <openapi.yaml>`__,
 `resource OpenAPI <domain-openapi.yaml>`__ and `message JSON Schema <messages.schema.json>`__.
 Both OpenAPI documents describe one Data Service under ``/internal/v1``.
+
+Running the queue API
+---------------------
+
+Use an isolated `split deployment <../../user-guide/production.rst#split-the-services>`__
+with a shared SQL store. Leave the four queue variables unset for normal
+direct SQL operation. The single-process server rejects queue HTTP settings.
+
+1. Give each client role its own random secret, distinct from every public
+   API token. Set ``REEF_QUEUE_DEPLOYMENT`` to the same printable name without
+   spaces in each process. Keep the API on a trusted network. Use TLS across
+   hosts and keep credentials out of command logs and untrusted code.
+2. On ``reef serve --service data``, set ``REEF_QUEUE_TOKENS`` to a JSON object
+   mapping roles to their secrets. For example, a test deployment might use
+   ``{"control":"<control-secret>","training":"<training-secret>"}`` with the
+   placeholders replaced. Start Data first. Its own workers use local SQL.
+3. On each client, set ``REEF_QUEUE_URL`` to Data's origin, such as
+   ``http://127.0.0.1:8901``, and ``REEF_QUEUE_TOKEN`` to that role's value.
+   The client roles are ``control``, ``samples``, ``training``, ``evaluation``,
+   ``inference`` and ``harness``. Keep lease and attempt settings consistent.
+   A client that cannot reach Data reports the failure. It never retries a
+   remote write against a local queue.
+
+To inspect one exchange, start only Data against an empty test store. With
+Bash, curl and jq, supply the test credentials in ``CONTROL_SECRET`` and
+``TRAINING_SECRET``, and set ``REEF_QUEUE_URL`` and ``REEF_QUEUE_DEPLOYMENT``
+in your shell. This example acts as the worker and answers a training check.
+Use a new task ID and new keys for a new run.
+
+.. code-block:: bash
+
+   queue_url="$REEF_QUEUE_URL/internal/v1/queues/training_checks"
+   queue_post() {
+     curl --fail-with-body -sS "$queue_url/$1" \
+       -H "Authorization: Bearer $2" -H "X-Reef-Deployment: $REEF_QUEUE_DEPLOYMENT" \
+       -H "Idempotency-Key: $3" -H 'Content-Type: application/json' --data-binary "$4"
+   }
+   queue_post tasks "$CONTROL_SECRET" submit-1 \
+     '{"mode":"append","task_id":"check-1","scenario":"demo","message":{"kind":"training_check:tinker","payload":{"check":"archive"}}}' \
+     | jq '.task | {task_id,state}'
+   claim=$(queue_post claims "$TRAINING_SECRET" claim-1 \
+     '{"worker_id":"training-1","kinds":["training_check:tinker"],"wait_seconds":2}' \
+     | jq -ce '.tasks[0].lease | del(.expires_at)')
+   queue_post tasks/check-1/start "$TRAINING_SECRET" start-1 \
+     "{\"claim\":$claim}" | jq .task.state
+   queue_post tasks/check-1/complete "$TRAINING_SECRET" finish-1 \
+     "$(jq -cn --argjson claim "$claim" '{claim:$claim,message:{kind:"training_check:tinker",result:{refusal:null}}}')" \
+     | jq .task.state
+   curl --fail-with-body -sS "$queue_url/tasks/check-1" \
+     -H "Authorization: Bearer $CONTROL_SECRET" -H "X-Reef-Deployment: $REEF_QUEUE_DEPLOYMENT" \
+     | jq '.task | {state,result}'
+
+The first submission returns HTTP 202 and ``queued``. A claim assigns the
+task, start returns ``running``, and the last two calls show ``finished``
+with a null refusal. Task responses contain a readable ``task`` and a
+``reef`` object with the original SQL sequence numbers, numeric timestamps
+and progress needed by the Python client. Only claims and heartbeats return
+the private ``lease``. Keep its token out of logs.
+
+The running API accepts JSON under ``/internal/v1/queues``. All POST requests
+need an idempotency key. In these paths, ``Q`` stands for a queue name and
+``T`` for ``Q/tasks/{task_id}`` with the ID encoded as one path segment.
+
+* POST ``Q/tasks`` appends a typed message or coalesces eligible requests
+  with a serial key. POST ``Q/claims`` waits up to 25 seconds for matching
+  work. POST ``T/start``, ``T/heartbeat``, ``T/progress``, ``T/logs``,
+  ``T/complete``, ``T/fail`` or ``T/release`` with the claim. A lost lease
+  rejects new business writes with HTTP 409. An attempt may still flush
+  its own signed diagnostic logs.
+* GET ``T``, ``T/logs`` and ``T/progress`` read the task or attempt data.
+  POST ``Q/tasks/read-batch`` takes up to 200 IDs. POST ``Q/tasks/search``
+  and ``Q/tasks/changes`` take ``after_sequence`` and ``limit``. Advance by
+  the last item's ``reef.created_sequence`` for search or its
+  ``reef.changed_sequence`` for changes while ``has_more`` is true.
+  Changes report the latest row for each changed task. The other read
+  suffixes are ``page``, ``counts`` and ``prefix-state-counts``.
+* POST ``T/cancel``, ``T/retry``, ``T/metadata`` or ``T/failure-annotation``
+  with the observed ``incarnation`` and ``expected_revision``. Worker metadata
+  uses a claim. Bulk operations are ``Q/tasks/cancel-batch``, ``retention``
+  and ``requeue-expired``.
+* POST ``serving/request`` with the current Control lease number to select or
+  withdraw a model. POST ``serving/current-request`` reads the latest request.
+  Inference uses ``serving/publish``, ``serving/complete-stop`` and
+  ``serving/recover`` with its ownership claim. Publication and task
+  completion commit together.
+
+The SQL upgrade adds ``work_item.submission_mode``, ``work_request`` and
+``work_signing_key`` even when HTTP is disabled. Existing work is treated as
+appended, so a later coalescing request can create a separate queued item.
+Data saves mutation replies for seven days in the same transaction as the
+write. Reuse the key and body after a lost reply. Reads and empty polls do
+not reserve keys. Use a new key for each new poll. Protect the SQL store and
+its backups as they contain task data and the server signing key.
+
+This implementation authorizes roles within one deployment. It does not
+isolate scenarios within a role. It still needs shared storage for records,
+artifacts, the Control lease, route reads and administration, and the training
+job lock used during cancellation. Snapshot cursors, deadlines and the other
+resource API operations below remain proposals. Drain work before switching
+the whole deployment to or from this mode.
 
 Who calls whom
 --------------
@@ -481,9 +582,8 @@ and the accepted compatibility window belong in the implementation PRs.
    * - Unauthorized service, scenario or deployment
      - Reads and writes are denied, including saved idempotent responses
 
-The schemas and examples in this PR are statically validated. These checks
-specify runtime acceptance criteria; they are not claims that a REST server
-has passed them. Performance validation must measure long-poll connections,
+The checks above are acceptance criteria for the full proposal.
+Performance validation must measure long-poll connections,
 checkpoint latency, record ingestion and database contention before rollout.
 
 To validate the specification from a development checkout:
