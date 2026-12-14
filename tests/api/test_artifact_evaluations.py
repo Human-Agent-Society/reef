@@ -28,9 +28,9 @@ from tests.support.runtime_stubs import served_weights_live
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.api.app import create_app
 from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import Artifact
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import (
     ArtifactEvaluations,
@@ -48,6 +48,7 @@ from reef.control.operations.evaluation_results import (
     ROLLOUTS_LOST_ERROR,
     STOPPED_ERROR,
     EvaluationResults,
+    evaluation_stop_reason,
     rollout_work,
 )
 from reef.control.operations.recipe_calls import RecipeCallRunner
@@ -94,6 +95,7 @@ from reef.harness.harbor.agent import TreeAgent
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.tree import HarnessTree
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
+from reef.inference.startup import serving_evaluation
 from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkQueue
 from reef.storage.data.store import NewItem
 from reef.storage.data.tasks import files_digest
@@ -135,6 +137,7 @@ class ArtifactRuntime(InferenceRuntime):
         self.serve_scenarios: list[str] = []
         self.applied: list[str] = []
         self.serve_configs: list[dict] = []
+        self.evaluations: list[tuple[str, str] | None] = []
         self.serve_error: str | None = None
         self.any_artifact = any_artifact
 
@@ -162,6 +165,7 @@ class ArtifactRuntime(InferenceRuntime):
     def serve_artifact(self, artifact: Artifact, *, scenario: str, serving_config) -> ServedArtifact:
         self.served.append(artifact.artifact_id)
         self.serve_configs.append(dict(serving_config))
+        self.evaluations.append(serving_evaluation())
         self.serve_scenarios.append(scenario)
         if self.serve_error is not None:
             raise ValueError(self.serve_error)
@@ -275,6 +279,13 @@ def test_evaluation_start_id_replays_one_evaluation_and_rejects_a_different_requ
             )
             assert [response.status for response in responses] == [202, 202]
             first, second = [await response.json() for response in responses]
+            assert first["recipe_call"] is None
+            claimed = await client.post(
+                route,
+                headers=AUTH,
+                json={**body, "start_id": "request-0", "recipe_call": {"trainer": "", "call_id": "x"}},
+            )
+            assert claimed.status == 400
             evaluation_id = first["evaluation_id"]
             assert second["evaluation_id"] == evaluation_id
             conflict = await client.post(route, headers=AUTH, json={**body, "rollouts_per_task": 1})
@@ -403,6 +414,7 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
                         replay = evaluations.start("s", restored_body)
                         assert replay.evaluation_id == stored.evaluation_id
                         assert replay.state == "failed" and replay.error == STOPPED_ERROR
+                        assert replay.stop_reason == "service_stopped"
                         assert not dispatcher.queue.items(EVALUATIONS_QUEUE, scenario="s")
             if interruption == "before_append":
                 replacement = write_harbor_task(task_for("add", "record-2", 9000), tmp_path / "changed")
@@ -2135,7 +2147,7 @@ def test_a_running_evaluation_fails_and_runs_no_rollout_again_when_the_queue_los
             assert queue.take(EVALUATIONS_QUEUE, "again", [EVALUATION_ROLLOUT_KIND]) is None
             assert queue.read(EVALUATIONS_QUEUE, first.id) is None
             ended = evaluation_reads.get("s", evaluation_id)
-            assert (ended.state, ended.error) == ("failed", ROLLOUTS_LOST_ERROR)
+            assert (ended.state, ended.error, ended.stop_reason) == ("failed", ROLLOUTS_LOST_ERROR, "rollouts_lost")
 
     asyncio.run(run())
 
@@ -2312,7 +2324,8 @@ def test_a_retry_after_a_cancel_that_found_a_parked_rollout_ends_as_cancelled(tm
             queue.fail(EVALUATIONS_QUEUE, first.id, "w", "boom", retryable=False)
             second = await taken_after_a_settle(evaluation_id)
             worker.defer(second, "waiting for sandbox capacity: full")
-            assert evaluations.cancel("s", evaluation_id).error == CANCELLED_ERROR
+            cancelled = evaluations.cancel("s", evaluation_id)
+            assert (cancelled.error, cancelled.stop_reason) == (CANCELLED_ERROR, "cancelled")
             parked = queue.read(EVALUATIONS_QUEUE, second.id)
             assert (parked.error, parked.metadata[RETRY_WAIT_METADATA]) == (CANCELLED_ERROR, False)
             # A retry runs the failed rollout; the evaluation ends again as the cancel ended it.
@@ -2809,6 +2822,8 @@ def test_after_a_failure_stop_a_retry_runs_the_failed_rollouts_and_a_resume_the_
             answer = await finished(client, accepted["evaluation_id"])
             assert answer["state"] == "failed"
             assert answer["error"] == "too many rollouts failed: the stop ended 2 rollouts, which wait for a resume"
+            with dispatcher.locked_scenario("s") as current:
+                assert current.store.evaluations.read(accepted["evaluation_id"]).stop_reason == "failure_stop"
             assert (answer["progress"]["scored"], answer["progress"]["cancelled"]) == (10, 2)
 
             assert (await client.post(f"{route}/resume", headers=AUTH)).status == 202
@@ -2974,6 +2989,9 @@ def test_max_failed_fraction_stops_an_evaluation_when_402_refusals_are_followed_
             answer = await finished(client, accepted["evaluation_id"])
             assert answer["state"] == "failed"
             assert answer["error"] == "too many rollouts failed: 10 of 10 ended (100%), over the limit of 50%"
+            assert "stop_reason" not in answer, "the reason is not in the HTTP answer"
+            with dispatcher.locked_scenario("s") as current:
+                assert current.store.evaluations.read(accepted["evaluation_id"]).stop_reason == "failure_stop"
             assert (
                 answer["progress"]["total"],
                 answer["progress"]["ended"],
@@ -4198,6 +4216,10 @@ def test_an_evaluation_that_a_recipe_asks_for_starts_once_and_gives_its_end_back
             assert await ended() == first
             listed = await (await client.get("/reef/scenarios/s/evaluations", headers=AUTH)).json()
             assert [row["evaluation_id"] for row in listed["evaluations"]] == [first.result["evaluation_id"]]
+            # Each read says which call of which trainer's recipe started it.
+            summaries = await (await client.get("/reef/scenarios/s/evaluations?summary=true", headers=AUTH)).json()
+            assert [row["recipe_call"] for row in summaries["evaluations"]] == [{"trainer": "", "call_id": "round-1"}]
+            assert stored["recipe_call"] == {"trainer": "", "call_id": "round-1"}
 
             # Control gives a request that it refuses back as the call's error, to the trainer that asked.
             calls.submit(RecipeCall("s", "weights", StartEvaluation("round-2", {"harness": {"name": "terminus-2"}})))
@@ -4226,16 +4248,22 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
                 await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
             assert (await finished(client, evaluation_id))["state"] == "finished"
 
+            # A subagent's conversation is a second trajectory of the same scored rollout.
+            summary = EvaluationCallSummary(0, 0, 1, 1, "/v1/chat/completions", 200, 5.0, 0.1, 3, 1, "stop", 0)
+            question = {"messages": [{"role": "user", "content": "check the sum"}]}
+            reply = {"choices": [{"message": {"role": "assistant", "content": "correct"}}]}
+            call = EvaluationCall(summary, question, reply)
+            dispatcher.candidates.add_evaluation_call("s", evaluation_id, artifact_id, call)
             for _ in range(2):
                 await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
             result = processor.end("s", "s", "run-1")
-            assert result == {"set": result["set"], "read": 2, "kept": 1}
+            assert result == {"set": result["set"], "read": 2, "kept": 1, "trajectory_count": 2}
             store = dispatcher.data_store
             (written,) = store.stored_sets("s", "trajectory_set", source_key="recipe-run:s:run-1")
             assert (written.name, written.attributes["title"]) == (result["set"], "rounds round 1")
             items = store.query("s", kind="trajectory", trajectory_set=result["set"])
-            assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add"]
-            assert len(items) == 1, "a second start of the run writes no second item"
+            assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add", "add"]
+            assert len(items) == result["trajectory_count"], "a second start of the run writes no duplicate items"
 
             # Without min_score, every scored rollout stays; another run writes another set.
             await asyncio.to_thread(
@@ -4243,6 +4271,7 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             )
             everything = processor.end("s", "s", "run-2")
             assert (everything["read"], everything["kept"]) == (2, 2) and everything["set"] != result["set"]
+            assert everything["trajectory_count"] == 3
 
             for refused, message in (
                 ({"evaluation_id": "none", "name": "x"}, "has no evaluation 'none'"),
@@ -4254,5 +4283,86 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
                     processor.start("s", "s", "run-3", refused)
             with pytest.raises(ReefError, match="ran in this process"):
                 processor.end("s", "s", "run-3")
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (CANCELLED_ERROR, "cancelled"),
+        ("too many rollouts failed: 7 of 10 ended (70%), over the limit of 50%", "failure_stop"),
+        ("too many rollouts failed: 2 unstarted rollouts wait for a resume", "failure_stop"),
+        (STOPPED_ERROR, "service_stopped"),
+        (ROLLOUTS_LOST_ERROR, "rollouts_lost"),
+        ("the candidate did not load", None),
+    ],
+)
+def test_the_stored_reason_says_why_an_evaluation_stopped_and_an_older_one_reads_it_from_its_error(error, reason):
+    request = ArtifactEvaluationRequest("a1", "weights", harness={"name": "terminus-2"})
+    # An evaluation that an older Reef failed has no stored reason: the reason comes from its error text.
+    older = StoredEvaluation("e1", "service-a", request, "failed", 10.0, 12.0, error=error)
+    assert evaluation_stop_reason(older) == reason
+    # The stored reason decides, whatever the text says: an edited message does not change what a retry does.
+    for stored_reason in ("cancelled", "failure_stop", "service_stopped", "rollouts_lost"):
+        assert evaluation_stop_reason(replace(older, stop_reason=stored_reason)) == stored_reason
+        reworded = replace(older, error="a new wording", stop_reason=stored_reason)
+        assert evaluation_stop_reason(reworded) == stored_reason
+    assert evaluation_stop_reason(replace(older, error="a new wording")) is None
+    # An evaluation that has not failed has no reason.
+    assert evaluation_stop_reason(StoredEvaluation("e1", "service-a", request, "running", 10.0)) is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("override", [None, {"replicas": 4}])
+def test_evaluation_candidate_config_survives_withdrawal_without_changing_live_settings(
+    tmp_path, monkeypatch, override
+):
+    runtime = ArtifactRuntime()
+
+    def check(fields):
+        if set(fields) - {"replicas"}:
+            raise ValueError("unknown engine field")
+        return dict(fields)
+
+    monkeypatch.setattr(runtime, "serving_config", check)
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime))
+
+    async def run() -> None:
+        server, _ = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0}))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add")
+            dispatcher.set_serving_config("s", {"weights": {"replicas": 2}})
+            dispatcher.serving.set_served("s", {})
+            routes = dispatcher.coordination.served_models
+            assert routes.read_serving_config("s") == {}
+            body = {
+                "artifact_id": artifact_id,
+                "harness": {"name": "terminus-2"},
+                "rollouts_per_task": 2,
+                "max_concurrent_rollouts": 1,
+                "start_id": "snapshot",
+            }
+            if override is not None:
+                body["serving_config"] = override
+            path = "/reef/scenarios/s/evaluations"
+            response = await client.post(path, headers=AUTH, json=body)
+            assert response.status == 202, await response.text()
+            accepted = await response.json()
+            dispatcher.set_serving_config("s", {"weights": {"replicas": 3}})
+            answer = await finished(client, accepted["evaluation_id"])
+            assert answer["state"] == "finished", answer
+            assert runtime.serve_configs == [override or {"replicas": 2}] * 2
+            assert runtime.evaluations == [("s", accepted["evaluation_id"])] * 2
+            assert routes.read_scenario("s") == {}
+            assert routes.read_serving_config("s") == {}
+            with dispatcher.locked_scenario("s") as current:
+                assert current.served_serving_config() == {"replicas": 3}
+            changed = {**body, "serving_config": {"replicas": 5}}
+            assert (await client.post(path, headers=AUTH, json=changed)).status == 409
+            for invalid in [None, [], {"unknown": 3}]:
+                bad = {**body, "start_id": "refused", "serving_config": invalid}
+                assert (await client.post(path, headers=AUTH, json=bad)).status == 400
 
     asyncio.run(run())

@@ -58,8 +58,8 @@ from tests.support.strategies import resolve_task_scorer
 from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import recorded_trajectory
 
-from reef.api.app import create_app
 from reef.artifact import Artifact
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe

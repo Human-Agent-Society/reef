@@ -1,0 +1,290 @@
+"""Serving request and route transactions over the authenticated Data Service API."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from aiohttp import ClientSession
+from tests.support.queue_transport import headers, queue_server, remote
+
+from reef.core.artifact_selection import ArtifactSelection
+from reef.core.served_models import ScenarioModel, ServedArtifact
+from reef.data.serving_client import RemoteServedModels
+from reef.storage.coordination.served_models import WITHDRAWAL, ControlLeaseConflictError, ServePayload, ServeRequest
+from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
+from reef.storage.sql.coordination.store import SQLControlLease, SQLServedModels
+
+
+def selection(artifact: str, *, redeploy: int | None = None) -> ServePayload:
+    return ServePayload(
+        ServeRequest(artifact, ArtifactSelection({"weights": artifact}), (), {}, {}, redeploy=redeploy)
+    )
+
+
+def test_remote_serving_publishes_recovers_withdraws_and_completes_cleanup(tmp_path: Path) -> None:
+    async def run() -> None:
+        async with queue_server(tmp_path / "coordination") as (server, queue):
+            lease = SQLControlLease(queue.database)
+            holder = lease.acquire("control-1")
+            assert holder is not None
+            local = SQLServedModels(queue.database, lease)
+            with (
+                closing(remote(server, "control")) as control_queue,
+                closing(remote(server, "inference")) as inference_queue,
+            ):
+                control = RemoteServedModels(local, control_queue)
+                inference = RemoteServedModels(local, inference_queue)
+                assert await asyncio.to_thread(control.current_request, "demo") is None
+                selected = await asyncio.to_thread(
+                    control.request, "demo", selection("a1"), control_lease_number=holder.number
+                )
+                unchanged = await asyncio.to_thread(
+                    control.request, "demo", selection("a1"), control_lease_number=holder.number
+                )
+                assert unchanged.id == selected.id
+                await asyncio.to_thread(
+                    inference_queue.request, "inference-owner", "inference", "inference-owner", "inference-owner", {}
+                )
+                owner = await asyncio.to_thread(inference_queue.take, "inference-owner", "worker", {"inference-owner"})
+                item = await asyncio.to_thread(inference_queue.take, "serving", "worker", {"serve"})
+                assert owner is not None and item is not None
+                route = ServedArtifact("a1", "http://engine:8000", "demo-a1")
+                finished = await asyncio.to_thread(
+                    inference.complete_request,
+                    item,
+                    "worker",
+                    {"active": route},
+                    serving_config={"temperature": 0.5},
+                    stop_delay_seconds=0,
+                    owner=owner,
+                )
+                assert finished.state == "finished"
+                assert local.read(ScenarioModel("demo", "active")) == route
+                assert local.read_serving_config("demo") == {"temperature": 0.5}
+                local.write_traffic_weights("demo", {"a1": 1}, control_lease_number=holder.number)
+                await asyncio.to_thread(
+                    inference.recover_completed, owner, "worker", kept=[route], stop_delay_seconds=0
+                )
+                recovery = await asyncio.to_thread(control.current_request, "demo")
+                assert recovery is not None and recovery.id != item.id and recovery.state == "queued"
+                assert recovery.metadata["recovery"] is True
+                assert local.read(ScenarioModel("demo", "active")) == route
+                withdrawn = await asyncio.to_thread(
+                    control.request, "demo", WITHDRAWAL, control_lease_number=holder.number
+                )
+                assert withdrawn.state == "finished" and withdrawn.result == {}
+                assert queue.read("serving", recovery.id).state == "failed"
+                assert local.read_scenario("demo") == {}
+                assert local.read_serving_config("demo") == {}
+                assert local.read_traffic_weights("demo") == {}
+                stops = local.due_stops(time.time() + 1)
+                assert len(stops) == 1 and stops[0].served == route
+                await asyncio.to_thread(
+                    inference_queue.append, NewWork("serving", "stop-1", "demo", "stop_serving", stops[0].to_json())
+                )
+                stop_item = await asyncio.to_thread(inference_queue.take, "serving", "worker", {"stop_serving"})
+                assert stop_item is not None
+                done = await asyncio.to_thread(inference.complete_stop, stop_item, "worker", stops[0], owner=owner)
+                assert done.state == "finished" and not local.due_stops(time.time() + 1)
+                lease.release("control-1")
+                with pytest.raises(ControlLeaseConflictError):
+                    await asyncio.to_thread(
+                        control.request, "demo", selection("a2"), control_lease_number=holder.number
+                    )
+                assert (await asyncio.to_thread(control.current_request, "demo")).id == withdrawn.id
+
+    asyncio.run(run())
+
+
+def test_serving_idempotency_and_stale_owner_do_not_republish(tmp_path: Path) -> None:
+    async def run() -> None:
+        async with queue_server(tmp_path / "coordination") as (server, queue), ClientSession() as client:
+            lease = SQLControlLease(queue.database)
+            holder = lease.acquire("control-1")
+            assert holder is not None
+            local = SQLServedModels(queue.database, lease)
+            path = server.make_url("/internal/v1/serving/request")
+            body = {
+                "scenario": "demo",
+                "configuration": selection("a1", redeploy=1).to_json(),
+                "control_lease_number": holder.number,
+            }
+            legacy = await client.post(
+                path,
+                headers=headers("control", "legacy-payload"),
+                json={
+                    "scenario": "demo",
+                    "payload": body["configuration"],
+                    "control_lease_number": holder.number,
+                },
+            )
+            assert legacy.status == 422, await legacy.text()
+            invalid = await client.post(
+                path,
+                headers=headers("control", "invalid-configuration"),
+                json={**body, "configuration": {**body["configuration"], "unknown": True}},
+            )
+            assert invalid.status == 422, await invalid.text()
+            assert queue.items("serving") == ()
+            first = await client.post(path, headers=headers("control", "redeploy-once"), json=body)
+            assert first.status == 200, await first.text()
+            result = await first.json()
+            assert not {"task", "reef", "queue", "kind", "message", "payload"} & result.keys()
+            assert result["configuration"] == body["configuration"]
+            assert result["status"] == "queued"
+            assert result["serving_request_id"] == queue.items("serving")[0].id
+            replay = await client.post(path, headers=headers("control", "redeploy-once"), json=body)
+            assert replay.status == 200 and await replay.json() == result
+            conflict = await client.post(
+                path, headers=headers("control", "redeploy-once"), json={**body, "stop_delay_seconds": 1}
+            )
+            assert conflict.status == 409
+            denied = await client.post(path, headers=headers("inference", "not-control"), json=body)
+            assert denied.status == 403
+            assert len(queue.items("serving")) == 1
+            with closing(remote(server, "inference")) as inference_queue:
+                inference = RemoteServedModels(local, inference_queue)
+                await asyncio.to_thread(
+                    inference_queue.request, "inference-owner", "inference", "inference-owner", "inference-owner", {}
+                )
+                owner = await asyncio.to_thread(inference_queue.take, "inference-owner", "worker", {"inference-owner"})
+                item = await asyncio.to_thread(inference_queue.take, "serving", "worker", {"serve"})
+                assert owner is not None and item is not None
+                queue.give_back("inference-owner", owner.id, "worker", claim=owner)
+                replacement = queue.take("inference-owner", "replacement", {"inference-owner"})
+                assert replacement is not None
+                with pytest.raises(WorkLeaseLostError):
+                    await asyncio.to_thread(
+                        inference.complete_request,
+                        item,
+                        "worker",
+                        {"active": ServedArtifact("a1", "http://engine:8000", "demo")},
+                        serving_config={},
+                        stop_delay_seconds=0,
+                        owner=owner,
+                    )
+                assert local.read_scenario("demo") == {}
+                assert queue.read("serving", item.id).state == "assigned"
+
+    asyncio.run(run())
+
+
+def test_superseded_serving_claim_finishes_without_publishing(tmp_path: Path) -> None:
+    async def run() -> None:
+        async with queue_server(tmp_path / "coordination") as (server, queue):
+            lease = SQLControlLease(queue.database)
+            holder = lease.acquire("control-1")
+            assert holder is not None
+            local = SQLServedModels(queue.database, lease)
+            with (
+                closing(remote(server, "control")) as control_queue,
+                closing(remote(server, "inference")) as inference_queue,
+            ):
+                control = RemoteServedModels(local, control_queue)
+                inference = RemoteServedModels(local, inference_queue)
+                await asyncio.to_thread(control.request, "demo", selection("a1"), control_lease_number=holder.number)
+                await asyncio.to_thread(
+                    inference_queue.request, "inference-owner", "inference", "inference-owner", "inference-owner", {}
+                )
+                owner = await asyncio.to_thread(inference_queue.take, "inference-owner", "worker", {"inference-owner"})
+                item = await asyncio.to_thread(inference_queue.take, "serving", "worker", {"serve"})
+                assert owner is not None and item is not None
+                newer = await asyncio.to_thread(
+                    control.request, "demo", selection("a2"), control_lease_number=holder.number
+                )
+                old_route = ServedArtifact("a1", "http://engine:8000", "old")
+                result = await asyncio.to_thread(
+                    inference.complete_request,
+                    item,
+                    "worker",
+                    {"active": old_route},
+                    serving_config={},
+                    stop_delay_seconds=0,
+                    owner=owner,
+                )
+                assert result.result == {} and result.state == "finished"
+                assert local.read_scenario("demo") == {}
+                assert (await asyncio.to_thread(control.current_request, "demo")).id == newer.id
+                assert any(stop.served == old_route for stop in local.due_stops(time.time() + 1))
+
+    asyncio.run(run())
+
+
+def test_failed_withdrawal_rolls_back_routes_work_and_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        async with queue_server(tmp_path / "coordination") as (server, queue), ClientSession() as client:
+            lease = SQLControlLease(queue.database)
+            holder = lease.acquire("control-1")
+            assert holder is not None
+            local = SQLServedModels(queue.database, lease)
+            route = ServedArtifact("a1", "http://engine:8000", "demo")
+            local.write(ScenarioModel("demo", "active"), route, control_lease_number=holder.number)
+            original = SQLServedModels.write_serving_config
+
+            def fail_after_routes(self, connection, counter, scenario, serving_config):
+                original(self, connection, counter, scenario, serving_config)
+                raise ValueError("injected failure after route withdrawal")
+
+            path = server.make_url("/internal/v1/serving/request")
+            body = {"scenario": "demo", "configuration": {}, "control_lease_number": holder.number}
+            with monkeypatch.context() as patch:
+                patch.setattr(SQLServedModels, "write_serving_config", fail_after_routes)
+                failed = await client.post(path, headers=headers("control", "withdraw-once"), json=body)
+                assert failed.status == 422, await failed.text()
+            assert local.read_scenario("demo") == {"active": route}
+            assert local.current_request("demo") is None
+            assert queue.items("serving") == ()
+            assert local.due_stops(time.time() + 1) == ()
+            retried = await client.post(path, headers=headers("control", "withdraw-once"), json=body)
+            assert retried.status == 200, await retried.text()
+            response = await retried.json()
+            assert response["status"] == "finished"
+            assert local.read_scenario("demo") == {}
+            assert len(queue.items("serving")) == 1
+            replay = await client.post(path, headers=headers("control", "withdraw-once"), json=body)
+            assert await replay.json() == response
+            assert len(queue.items("serving")) == 1
+
+    asyncio.run(run())
+
+
+def test_candidate_completion_uses_canonical_result_without_a_message_wrapper(tmp_path: Path) -> None:
+    async def run() -> None:
+        async with queue_server(tmp_path / "coordination") as (server, queue), ClientSession() as client:
+            queue.append(
+                NewWork(
+                    "serving",
+                    "candidate-1",
+                    "demo",
+                    "serve_artifact",
+                    {"selection": {"weights": "a1"}, "component": "weights"},
+                )
+            )
+            with closing(remote(server, "inference")) as inference:
+                item = await asyncio.to_thread(inference.take, "serving", "worker", ["serve_artifact"])
+                assert item is not None
+                _, claim = await asyncio.to_thread(inference.held_claim, "serving", item.id, "worker", item)
+                path = server.make_url("/internal/v1/serving/requests/candidate-1/complete")
+                for suffix, fields in (
+                    ("legacy", {"message": {"kind": "serve_artifact", "result": {"served": None}}}),
+                    ("extra-field", {"result": {"served": None, "unknown": True}}),
+                ):
+                    rejected = await client.post(
+                        path, headers=headers("inference", suffix), json={"claim": claim, **fields}
+                    )
+                    assert rejected.status == 422, await rejected.text()
+                    assert queue.read("serving", item.id).state == "assigned"
+                completed = await client.post(
+                    path, headers=headers("inference", "complete"), json={"claim": claim, "result": {"served": None}}
+                )
+                assert completed.status == 200, await completed.text()
+                response = await completed.json()
+                assert response["serving_request_id"] == item.id
+                assert response["status"] == "finished"
+                assert response["result"] == {"served": None}
+
+    asyncio.run(run())

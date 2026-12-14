@@ -30,13 +30,14 @@ from reef.core.plugins import PluginConfigError, PluginReference
 from reef.evaluation.activation import EvaluationActivation, activation_setting
 from reef.execution.executor.config import ExecutorSettings, WorkerResources, executor_settings
 from reef.inference.registry import runtime_factory_for
+from reef.storage.scenario.store import RECIPE_FILE_SECTIONS
 
 _MISSING = object()
 #: Appended to unknown-section and unknown-field errors.
 LAYOUT_HINT = "see the configuration layout in docs/reference/configuration.rst"
 #: The sections of a recipe object, which a scenario mounts (``ScenarioSettings.recipe``). A deployment file holds
 #: none of them.
-RECIPE_SECTIONS = ("recipe", "pipeline", "activation")
+RECIPE_SECTIONS = ("recipe", *RECIPE_FILE_SECTIONS)
 #: The sections of a deployment file.
 DEPLOYMENT_SECTIONS = frozenset(
     {
@@ -168,7 +169,7 @@ def translate_layout(config: Mapping[str, Any], *, recipe: bool = False) -> dict
     mounts its recipe.
     """
     try:
-        pending = copy.deepcopy(stage_config_in_pipeline(config))
+        pending = copy.deepcopy(stage_config_in_pipeline(config) if recipe else dict(config))
     except RecipeConfigError as exc:
         raise DeployConfigError(str(exc)) from exc
     for path, replacement in MOVED_SETTINGS.items():

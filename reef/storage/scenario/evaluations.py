@@ -19,20 +19,24 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from reef.core.errors import ReefError
+from reef.core.errors import ResourceConflictError
 from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation
 from reef.core.values import JsonValue
 
 #: The state of an evaluation: it waits for its turn, it runs, it finished with a result, or it failed with an error.
 EvaluationState = Literal["queued", "running", "finished", "failed"]
 EVALUATION_STATES: tuple[EvaluationState, ...] = ("queued", "running", "finished", "failed")
+#: Why Reef stopped an evaluation: a client cancelled it, too many of its rollouts failed, the service that held it
+#: stopped, or the queue no longer keeps its rollouts. The reason decides what a retry or a resume does; the error
+#: text is for people.
+EVALUATION_STOP_REASONS = ("cancelled", "failure_stop", "service_stopped", "rollouts_lost")
 
 
-class EvaluationStateConflictError(ReefError):
+class EvaluationStateConflictError(ResourceConflictError):
     """An evaluation is not in the state that a change of state needs, or does not exist."""
 
 
-class EvaluationStartConflictError(ReefError):
+class EvaluationStartConflictError(ResourceConflictError):
     """A start ID is already in use, or its evaluation has a different request."""
 
 
@@ -75,6 +79,30 @@ def check_evaluation_start_id(start_id: object) -> str:
 
 
 @dataclass(frozen=True)
+class EvaluationRecipeCall:
+    """The call of a recipe that started an evaluation.
+
+    Values: ``trainer`` is the key of the trainer whose recipe asked for the evaluation: a component name, or ``""``
+    for the only trainer of a scenario. ``call_id`` is the non-empty ``call_id`` of the recipe's ``StartEvaluation``.
+
+    Purpose: control gives it to the store when it starts an evaluation for a recipe, and the evaluation routes give it
+    as ``recipe_call``, so a reader tells a recipe's evaluation from a client's.
+    """
+
+    trainer: str
+    call_id: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.trainer, str):
+            raise TypeError("a recipe call's trainer is a string")
+        if not isinstance(self.call_id, str) or not self.call_id:
+            raise ValueError("a recipe call's call_id is a non-empty string")
+
+    def to_json(self) -> dict[str, str]:
+        return {"trainer": self.trainer, "call_id": self.call_id}
+
+
+@dataclass(frozen=True)
 class StoredEvaluation:
     """One artifact evaluation in an evaluation store.
 
@@ -84,7 +112,12 @@ class StoredEvaluation:
     and ``finished_at`` is None exactly when ``state`` is ``queued`` or
     ``running``, else a finite time not before ``created_at``. ``result`` is set exactly when
     ``state`` is ``finished``, and ``error``, a non-empty string, exactly when
-    ``state`` is ``failed``.
+    ``state`` is ``failed``. ``stop_reason`` is None unless ``state`` is
+    ``failed``; then it is a name of ``EVALUATION_STOP_REASONS`` when Reef
+    stopped the evaluation for that reason, and None for any other failure
+    and for an evaluation that an older Reef stored. ``recipe_call`` is the
+    call of the recipe that started the evaluation, or None for an evaluation
+    that a client or the scenario's automatic evaluation started.
 
     Purpose: an ``EvaluationStore`` makes it; the evaluation service reads it
     and answers the evaluation routes with ``to_json``.
@@ -98,6 +131,8 @@ class StoredEvaluation:
     finished_at: float | None = None
     result: PolicyEvaluation | None = None
     error: str | None = None
+    recipe_call: EvaluationRecipeCall | None = None
+    stop_reason: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.evaluation_id, str) or not self.evaluation_id:
@@ -124,6 +159,14 @@ class StoredEvaluation:
             raise ValueError("a stored evaluation has an error exactly when it failed")
         if self.error is not None and (not isinstance(self.error, str) or not self.error):
             raise ValueError("a stored evaluation's error is a non-empty string")
+        if self.recipe_call is not None and not isinstance(self.recipe_call, EvaluationRecipeCall):
+            raise TypeError("a stored evaluation's recipe_call is an EvaluationRecipeCall")
+        if self.stop_reason is not None and (
+            self.state != "failed" or self.stop_reason not in EVALUATION_STOP_REASONS
+        ):
+            raise ValueError(
+                f"a stored evaluation's stop_reason is one of {EVALUATION_STOP_REASONS}, and only when it failed"
+            )
 
     @property
     def mean_score(self) -> float | None:
@@ -138,7 +181,8 @@ class StoredEvaluation:
         """The evaluation as an evaluation route answers it: the request, the state, and the result or error.
 
         ``mean_score`` and ``benchmark_scores`` follow the request's collection (``EvaluationCollection``). Without
-        a collection, ``mean_score`` is the mean of every rollout and ``benchmark_scores`` is empty.
+        a collection, ``mean_score`` is the mean of every rollout and ``benchmark_scores`` is empty. The answer has
+        no ``stop_reason``.
 
         By default, ``request`` has no ``task_digests``. When ``include_task_digests`` is true and the evaluation
         pinned its task files, ``request.task_digests`` is the list of accepted task-file digests: entry ``i`` is the
@@ -157,6 +201,7 @@ class StoredEvaluation:
                 [] if self.result is None or collection is None else collection.benchmark_scores(self.result.scores)
             ),
             "error": self.error,
+            "recipe_call": None if self.recipe_call is None else self.recipe_call.to_json(),
         }
 
 
@@ -187,8 +232,10 @@ class EvaluationStore(ABC):
         request: ArtifactEvaluationRequest,
         created_at: float,
         state: Literal["queued", "running"] = "running",
+        recipe_call: EvaluationRecipeCall | None = None,
     ) -> StoredEvaluation:
-        """Save a new evaluation in ``state`` and return it. Raise ValueError for a duplicate evaluation ID."""
+        """Save a new evaluation in ``state``, started by ``recipe_call`` or by a client (None), and return it.
+        Raise ValueError for a duplicate evaluation ID."""
 
     @abstractmethod
     def begin(self, evaluation_id: str) -> StoredEvaluation:
@@ -199,14 +246,17 @@ class EvaluationStore(ABC):
         """End a running evaluation with ``result`` and return it; ``EvaluationStateConflictError`` for any other."""
 
     @abstractmethod
-    def fail(self, evaluation_id: str, *, error: str, finished_at: float) -> StoredEvaluation:
+    def fail(
+        self, evaluation_id: str, *, error: str, finished_at: float, stop_reason: str | None = None
+    ) -> StoredEvaluation:
         """End a queued or running evaluation with ``error`` and return it; ``EvaluationStateConflictError`` for any
-        other."""
+        other. ``stop_reason`` is a name of ``EVALUATION_STOP_REASONS`` when Reef stopped the evaluation for that
+        reason, else None; ``ValueError`` for any other value."""
 
     @abstractmethod
     def reopen(self, evaluation_id: str) -> StoredEvaluation:
-        """Make a finished or failed evaluation ``running`` again and return it, without its result, its error and
-        its ``finished_at``; ``EvaluationStateConflictError`` for any other."""
+        """Make a finished or failed evaluation ``running`` again and return it, without its result, its error, its
+        stop reason and its ``finished_at``; ``EvaluationStateConflictError`` for any other."""
 
     @abstractmethod
     def limit_rollouts(self, evaluation_id: str, max_concurrent_rollouts: int | None) -> StoredEvaluation:
@@ -271,9 +321,10 @@ class KeyedEvaluationStore(EvaluationStore):
         request: ArtifactEvaluationRequest,
         created_at: float,
         state: Literal["queued", "running"] = "running",
+        recipe_call: EvaluationRecipeCall | None = None,
         start: EvaluationStart | None = None,
     ) -> StoredEvaluation:
-        """Save a new evaluation in ``state`` and return it.
+        """Save a new evaluation in ``state``, started by ``recipe_call`` or by a client (None), and return it.
 
         With ``start``, reserve its ID and save the first work item in the same transaction.
         Raise ``ValueError`` when the store holds ``evaluation_id``.
@@ -306,6 +357,7 @@ class KeyedEvaluationStore(EvaluationStore):
 
 __all__ = [
     "EVALUATION_STATES",
+    "EVALUATION_STOP_REASONS",
     "EvaluationState",
     "EvaluationStateConflictError",
     "EvaluationStore",

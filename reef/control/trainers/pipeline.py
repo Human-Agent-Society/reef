@@ -36,7 +36,7 @@ import json
 import logging
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from itertools import batched
 from typing import Any, Literal
@@ -50,6 +50,7 @@ from reef.control.recipe.interface import (
     GenerateTasks,
     JobEnded,
     JobPlan,
+    JobPlanEntry,
     JobSlotFree,
     LogMetrics,
     MakeNamedSample,
@@ -80,7 +81,7 @@ from reef.control.recipe.interface import (
     WithdrawSamples,
     WriteTaskDocuments,
 )
-from reef.control.recipe.procedure import StepRunner, with_procedure
+from reef.control.recipe.runs import RUNS_KEY, STATE_KEY, StepRunner, with_runs
 from reef.control.recipe.stages import NamedStage, PipelineSettings, staleness_rule
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.job_data import JobOutcome, SampleKind, WrittenSamples
@@ -104,7 +105,7 @@ from reef.samples.generated_tasks.samples import GeneratedTaskSamples, generatio
 from reef.samples.generated_tasks.training import TASK_STORE_NAME, readable_task_item, sample_name
 from reef.samples.service import QueuedSampleSets, Selection
 from reef.samples.staleness import ServedArtifacts
-from reef.storage.data.job_data import JobDataRef
+from reef.storage.data.job_data import JobDataRef, SampleBatches
 from reef.storage.data.store import MAX_QUERY_LIMIT
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.data_service import DataServiceReads
@@ -117,6 +118,34 @@ from reef.storage.scenario.samples import (
 )
 from reef.train.jobs import Jobs, NoJobData
 from reef.train.types import JobData, Sample, TrajectorySample
+
+
+@dataclass(frozen=True)
+class PlanBatches(SampleBatches):
+    """The samples of a job plan's entries, read one batch of entries at a time.
+
+    Values: ``samples`` is the trainer's sample store, which holds the sample of each entry. ``batches`` is the
+    plan's entries, in order, cut into tuples of at most ``REQUEST_BATCH_SAMPLES`` entries. ``data_id`` is the ID of
+    the job's data. Batch ``i`` is ``JobPlan(batches[i]).job_data`` of the stored samples of its entries.
+
+    Purpose: ``TrainingPipeline.request_job_data`` makes it, and the data store writes the job data directory from it
+    (``DataStore.write_job_directory_batches``), several batches at once.
+    """
+
+    samples: TrainerSamples
+    batches: tuple[tuple[JobPlanEntry, ...], ...]
+    data_id: str
+
+    @property
+    def batch_count(self) -> int:
+        return len(self.batches)
+
+    def read_batch(self, index: int) -> tuple[Sample, ...]:
+        entries = self.batches[index]
+        stored = {sample.sample_id: sample for sample in self.samples.read([entry.sample_id for entry in entries])}
+        samples = {sample_id: sample.sample for sample_id, sample in stored.items()}
+        groups = {sample_id: sample.group for sample_id, sample in stored.items()}
+        return JobPlan(entries).job_data(samples, groups, self.data_id).samples
 
 
 @dataclass(frozen=True)
@@ -213,10 +242,13 @@ class TrainingPipeline:
         ``InProcessHost``, the recipe runs where the host starts it (``RecipeHost.start``), and reads the scenario
         through ``data_service``, the data service of control's recipe reads, when one is given."""
         stages = stages.with_max_artifact_lag(stages.max_artifact_lag)
+        run_key = RUNS_KEY if stages.runs is not None else STATE_KEY
         if host is not None and not isinstance(host, InProcessHost):
             return cls(
                 context,
                 recipe=host.start(stages, context, data_service),
+                has_procedure=stages.has_runs,
+                run_key=run_key,
                 staleness_rule=staleness_rule(stages),
                 max_artifact_lag=stages.max_artifact_lag,
                 stores=stores,
@@ -231,11 +263,13 @@ class TrainingPipeline:
         jobs = Jobs.referenced_class(stages.jobs).from_config(
             stages.jobs.config, context=context, samples=samples, environ=stages.environ
         )
-        if stages.procedure is not None:
+        if stages.has_runs:
             classic = ClassicRecipe(samples, jobs, context, max_artifact_lag=stages.max_artifact_lag)
             return cls(
                 context,
-                recipe=with_procedure(classic, stages.procedure),
+                recipe=with_runs(classic, stages),
+                has_procedure=stages.has_runs,
+                run_key=run_key,
                 staleness_rule=staleness_rule(stages),
                 max_artifact_lag=stages.max_artifact_lag,
                 stores=stores,
@@ -259,6 +293,8 @@ class TrainingPipeline:
         max_artifact_lag: int | None = 0,
         stores: PipelineStores | None = None,
         recipe: RecipeAlgorithm | None = None,
+        has_procedure: bool = False,
+        run_key: str = STATE_KEY,
     ) -> None:
         self.context = context
         self.scenario = context.scenario
@@ -277,6 +313,9 @@ class TrainingPipeline:
             if recipe is None
             else recipe
         )
+        #: Whether this recipe runs a procedure, including when a recipe host runs it in another process.
+        self.has_procedure = has_procedure
+        self.run_key = run_key
         #: The reads that the pipeline answers for its recipe.
         self.queries = PipelineQueries(self)
         #: Where control queues the record sets of the recipe's ``RequestSamples`` for the samples service
@@ -724,7 +763,9 @@ class TrainingPipeline:
     def job_ended(self, outcome: JobOutcome, request_id: str | None = None, artifact_id: str | None = None) -> None:
         """Give the recipe the outcome of a job whose end the trainer committed (``JobEnded``), with the training
         request that the job answered and the artifact of its last checkpoint, when the trainer knows them."""
-        self.give(JobEnded(outcome.job_id, outcome, request_id, artifact_id))
+        prefix = RecipeCall.training_prefix(self.scenario) + RecipeCall.key_prefix(self.store.trainer)
+        call_id = request_id[len(prefix) :] if request_id is not None and request_id.startswith(prefix) else None
+        self.give(JobEnded(outcome.job_id, outcome, request_id, artifact_id, recipe_call_id=call_id or None))
 
     def mark_stale(self, served: ServedArtifacts) -> bool:
         """Give the recipe the artifacts that the scenario served (``ServedChanged``) when it must judge the stored
@@ -1149,10 +1190,10 @@ class TrainingPipeline:
         """Write the data of ``request``'s job, which the recipe plans (``TrainingRequested``), and return it.
 
         A jobs class that ``builds_job_data_in_batches`` reads each sample on its own, so the pipeline writes the job
-        data directory from the plan ``REQUEST_BATCH_SAMPLES`` samples at a time: the store writes the rows of one
-        batch before the pipeline reads the next, so the call holds one batch, and its memory does not grow with the
-        number of samples that the request names. It returns data that names the written samples. It keeps what it
-        wrote (``written_request``), and plans and writes again only when the request names other samples, or one of
+        data directory from the plan in batches of ``REQUEST_BATCH_SAMPLES`` samples (``PlanBatches``): the store
+        reads ``JOB_DATA_WRITERS`` batches at once and writes each before it reads another, so the call holds that
+        many batches, and its memory does not grow with the number of samples that the request names. It returns
+        data that names the written samples. It keeps what it wrote (``written_request``), and plans and writes again only when the request names other samples, or one of
         them changed: a job that waits for the check of its training component releases its data, and the worker
         polls every two seconds, so the pipeline would otherwise read every named sample again every two seconds,
         which is gigabytes for a request of many trajectories. Another jobs class gets data that holds its samples.
@@ -1181,16 +1222,8 @@ class TrainingPipeline:
             groups = {sample_id: sample.group for sample_id, sample in stored.items()}
             return plan.job_data(samples, groups, data_id, request)
 
-        def rows() -> Iterator[Sample]:
-            for entries in batched(plan.entries, REQUEST_BATCH_SAMPLES):
-                stored = {
-                    sample.sample_id: sample for sample in self.store.read([entry.sample_id for entry in entries])
-                }
-                samples = {sample_id: sample.sample for sample_id, sample in stored.items()}
-                groups = {sample_id: sample.group for sample_id, sample in stored.items()}
-                yield from JobPlan(entries).job_data(samples, groups, data_id).samples
-
-        directory = self.store.data.write_job_directory_rows(data_id, rows())
+        plan_batches = PlanBatches(self.store, tuple(batched(plan.entries, REQUEST_BATCH_SAMPLES)), data_id)
+        directory = self.store.data.write_job_directory_batches(data_id, plan_batches)
         self.pending_directory = directory
         written_samples = WrittenSamples(directory.kind, directory.sample_count)
         self.written_request = WrittenRequestJobData(

@@ -3,7 +3,7 @@
 Starts the processes of a deployment concurrently while honoring readiness dependencies,
 mirrors child output, watches for unexpected exits, and tears the stack down
 in reverse order on signal. Assembly of the Reef HTTP application itself
-lives in :mod:`reef.api.assembly.server`; CLI syntax lives in :mod:`reef.deploy.cli`.
+lives in :mod:`reef.deploy.server.startup`; CLI syntax lives in :mod:`reef.deploy.cli`.
 """
 
 from __future__ import annotations
@@ -655,7 +655,7 @@ def run_one_service(config_path: str | None, overrides: dict[str, str] | None, s
     settings = service_config_from_mapping(loaded.resolved)
     from aiohttp import web
 
-    from reef.api.assembly.services import build_service_app
+    from reef.deploy.server.services import build_service_app
 
     log_status(f"service: {service}")
     try:
@@ -889,8 +889,8 @@ def run_service(config_path: str | Path | None = None) -> int:
     if selected_config is None:
         raise SystemExit("[reef] ERROR: the Reef server process requires REEF_CONFIG")
     settings = service_config_from_mapping(load_config(selected_config))
-    from reef.api.assembly.server import build_app
-    from reef.api.lifecycle import LifecycleSettings
+    from reef.deploy.server.startup import build_app
+    from reef.routing.lifecycle import LifecycleSettings
 
     control_file = os.environ.get("REEF_ROUTING_CONTROL_FILE")
     lifecycle = LifecycleSettings.load(Path(control_file)) if control_file else None
@@ -909,8 +909,8 @@ def run_service(config_path: str | Path | None = None) -> int:
         return 0
     import asyncio
 
-    from reef.api.app import CONTROL_APPLICATION
-    from reef.api.lifecycle import serve_managed
+    from reef.control.api.app import CONTROL_APPLICATION
+    from reef.routing.lifecycle import serve_managed
 
     # Private control on its Unix socket first, then the public listener; requests cancel on disconnect.
     asyncio.run(

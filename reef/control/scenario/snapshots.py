@@ -118,6 +118,7 @@ class ScenarioSnapshots:
                     high_water_sequence=record.high_water_sequence,
                     high_water_offset=record.high_water_offset,
                     metrics=record.metrics,
+                    isolated=record.isolated,
                     component=record.component,
                     components=record.components,
                 )
@@ -339,6 +340,8 @@ class ScenarioSnapshots:
         }
         if row["operation"] == "training":
             listed["record_progress"] = dict(row["record_progress"])
+            if row.get("isolated") and row.get("component") in (None, component):
+                listed["isolated"] = True
         if row["operation"] == "import":
             # An import's metrics hold only where its content was read from.
             listed["source"] = row["metrics"]["source"]
@@ -413,6 +416,7 @@ class ScenarioSnapshots:
         high_water_sequence: int = 0,
         high_water_offset: int = 0,
         metrics: Mapping[str, Any] | None = None,
+        isolated: bool = False,
         component: str | None = None,
         components: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
@@ -432,6 +436,8 @@ class ScenarioSnapshots:
         }
         if metrics is not None:
             row["metrics"] = dict(metrics)
+        if isolated:
+            row["isolated"] = True
         if component is not None:
             row["component"] = component
         if components is not None:

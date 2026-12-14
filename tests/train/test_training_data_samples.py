@@ -11,7 +11,6 @@ from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.samples import made_task
 from tests.support.trajectories import policy_trajectory, recorded_trajectory
 
-from reef.api.streaming import stream_record
 from reef.core import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.atif import (
@@ -21,6 +20,7 @@ from reef.core.trajectory.atif import (
     source_record_id,
     trajectory_reward,
 )
+from reef.inference.api.streaming import stream_record
 from reef.inference.interfaces import InferenceStream
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling

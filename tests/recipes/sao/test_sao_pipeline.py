@@ -26,7 +26,6 @@ from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.stored_checkpoints import store_checkpoints
 
-from reef.api.assembly.server import DeploymentRecipes
 from reef.artifact import CachedRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.artifact.artifact import SnapshotRef
 from reef.config.parsing import service_config_from_mapping
@@ -46,6 +45,7 @@ from reef.core.reports import ScoredRolloutReport
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.deploy.scenario_cli import recipe_object
+from reef.deploy.server.startup import DeploymentRecipes
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.coordination.store import memory_coordination

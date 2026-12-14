@@ -211,14 +211,20 @@ List sets
 
 Lists the nonempty sets of a kind, ``benchmark`` or ``trajectory_set``, as groups.
 
-**Request:** query ``scenario``, ``before`` and ``limit``. With ``source_key``, the route answers the stored set
-with that source key instead: ``{owner, sets}``, a list of that one `stored set <#create-a-stored-set>`__ or an
-empty list. With one or more ``name`` parameters and no ``source_key``, it answers ``{owner, sets}`` with the stored
-sets of these names. A name without a stored set gives no entry. More than 1000 names give 400.
+**Request:** query ``scenario``, ``before``, ``before_name`` and ``limit``. With ``source_key``, the route answers
+the stored set with that source key instead: ``{owner, sets}``, a list of that one
+`stored set <#create-a-stored-set>`__ or an empty list. With one or more ``name`` parameters and no ``source_key``,
+it answers ``{owner, sets}`` with the stored sets of these names. A name without a stored set gives no entry. More
+than 1000 names give 400.
 
-**Response:** 200 with ``{owner, sets, next}``. A set is ``{name, item_count, first_sequence, last_sequence,
-metadata, source_key, attributes, created_at}``. The last three are those of the set's stored set, or null for a
-set that has none.
+**Response:** 200 with ``{owner, sets, next, next_name}``. A set is ``{name, item_count, first_sequence,
+last_sequence, metadata, source_key, attributes, created_at}``. The last three are those of the set's stored set, or
+null for a set that has none.
+
+The sets are in order of ``first_sequence``, newest first, then of ``name`` by code point. To read the next page,
+send ``next`` as ``before`` and ``next_name`` as ``before_name``. Both are null after the last set. One item can be
+the first item of several sets, which then have the same ``first_sequence``. A request with ``before`` and no
+``before_name`` leaves out each set with that ``first_sequence``, so it can miss a set.
 
 Create a stored set
 ~~~~~~~~~~~~~~~~~~~

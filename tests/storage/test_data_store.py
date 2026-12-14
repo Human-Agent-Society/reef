@@ -16,10 +16,10 @@ import sqlalchemy
 import sqlalchemy.event
 from sqlalchemy import func, select
 from tests.support.conversations import conversation
+from tests.support.job_data import FixedBatches
 from tests.support.records import item_records
 from tests.support.trajectories import policy_trajectory
 
-from reef.api.assembly.server import build_dispatcher
 from reef.config.settings import ServiceSettings
 from reef.core.errors import ReefError
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationCallTotals, EvaluationTrajectory
@@ -27,6 +27,7 @@ from reef.core.job_data import JobData
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType
 from reef.core.trajectory.index import TrajectoryIndex, call_key, trajectory_calls
 from reef.core.trajectory.payloads import canonical_json
+from reef.deploy.server.startup import build_dispatcher
 from reef.storage.data import store as data_module
 from reef.storage.data.item_kinds import TaskFilesReference, json_digest, task_partition
 from reef.storage.data.store import (
@@ -1539,7 +1540,7 @@ def test_a_directory_published_before_an_error_remains_eligible_for_cleanup(stor
     monkeypatch.setattr(time, "time", lambda: 20.0)
     with pytest.raises(OSError, match="publication acknowledgement"):
         if by_rows:
-            store.write_job_directory_rows("empty", ())
+            store.write_job_directory_batches("empty", FixedBatches(()))
         else:
             store.write_job_directory(JobData("empty"))
     assert store.job_directory(written[0]).is_dir()
@@ -2155,6 +2156,29 @@ def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks
         store.create("acme", [benchmark_task(tmp_path, "sub", trajectory_sets=["a"])])
     with pytest.raises(ValueError, match="kind"):
         store.sets("acme", "trajectory")
+
+
+def test_a_listing_of_sets_with_one_first_item_gives_each_set_once(store):
+    store.create("acme", [trajectory("old", trajectory_sets=["older"])])
+    # One trajectory is the first item of six sets, so the six have one first sequence. "é" follows "z" by code point.
+    tied = ["b", "a", "é", "B", "z", "c"]
+    store.create("acme", [trajectory("shared", trajectory_sets=tied)])
+    in_order = [*sorted(tied), "older"]
+    assert [group.value for group in store.sets("acme", "trajectory_set")] == in_order
+
+    for limit in (1, 2, 6, 7):
+        listed, before, before_name = [], None, None
+        while page := store.sets("acme", "trajectory_set", before=before, before_name=before_name, limit=limit):
+            listed += [group.value for group in page]
+            before, before_name = page[-1].first_sequence, page[-1].value
+        assert listed == in_order, limit
+
+    # Without the name of the last set, the next page leaves out each set with that first sequence, as before.
+    (first,) = store.sets("acme", "trajectory_set", limit=1)
+    assert [group.value for group in store.sets("acme", "trajectory_set", before=first.first_sequence)] == ["older"]
+    for bad in ({"before_name": "a"}, {"before": 1, "before_name": ""}, {"before": 1, "before_name": 1}):
+        with pytest.raises(ValueError, match="before_name"):
+            store.sets("acme", "trajectory_set", **bad)
 
 
 def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open_durable_store):

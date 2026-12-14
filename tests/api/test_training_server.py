@@ -21,12 +21,11 @@ from tests.support.polling import written_pid
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 from reef import deploy
-from reef.api.app import create_app
-from reef.api.assembly.server import recipe_of
 from reef.artifact import Artifact, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend, RepositoryBackendContext
 from reef.config.parsing import mounted_recipe_settings, recipe_settings_from_mapping
 from reef.config.settings import RecipeSettings, ServiceSettings
 from reef.config.training import training_recipe_config
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
@@ -34,6 +33,7 @@ from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
+from reef.deploy.server.startup import recipe_of
 from reef.evaluation.activation import NeverActivate
 from reef.samples.context import PipelineContext
 from reef.storage.sql.coordination.store import memory_coordination
@@ -47,7 +47,7 @@ WEIGHT_TRAINING_RECIPE = "reef.control.recipe:WeightTrainingRecipe"
 
 
 def test_configured_handler_rejects_a_function() -> None:
-    from reef.api.assembly.serving import inference_handler_factory_for
+    from reef.deploy.server.serving import inference_handler_factory_for
 
     with pytest.raises(ValueError, match="must name a class that inherits InferenceHandler"):
         inference_handler_factory_for("reef.inference.http:provider_request_headers")
@@ -422,9 +422,9 @@ def test_a_recipe_rejects_recipe_settings_nothing_consumes(key) -> None:
 
 @pytest.mark.unit
 def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured_inference_handler() -> None:
-    from reef.api.assembly.serving import serving_runtime_config
     from reef.config.training import training_deployment_for
     from reef.core.weight_layout import ArtifactFormat
+    from reef.deploy.server.serving import serving_runtime_config
     from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 
     settings = service_settings(

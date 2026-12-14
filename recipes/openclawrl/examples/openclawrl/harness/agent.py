@@ -130,10 +130,16 @@ security:
 
 
 def mounted_recipe() -> dict[str, Any]:
-    """The recipe object of ``RECIPE_FILE``, as ``reef scenario mount`` sends it: the keys of its ``recipe``
-    section, and its ``activation`` and ``pipeline`` sections under their names."""
+    """The recipe object of ``RECIPE_FILE``, including any named calls and their shared policy."""
     sections = yaml.safe_load(RECIPE_FILE.read_text())
-    return {**sections["recipe"], **{name: sections[name] for name in ("activation", "pipeline") if name in sections}}
+    mounted = dict(sections["recipe"])
+    for name in ("activation", "pipeline", "recipes", "run_policy", "run-policy"):
+        if name in sections:
+            key = name.replace("-", "_")
+            if key in mounted:
+                raise ValueError(f"duplicate recipe section: {key}")
+            mounted[key] = sections[name]
+    return mounted
 
 
 def recipe_model() -> str:

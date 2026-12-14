@@ -5,11 +5,18 @@ import importlib
 import inspect
 import subprocess
 import sys
-from graphlib import CycleError, TopologicalSorter
-from itertools import pairwise
 from pathlib import Path
+from types import ModuleType
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture
+def structure(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    monkeypatch.syspath_prepend(str(REPO_ROOT / ".github/scripts"))
+    return importlib.import_module("check_codebase_structure")
 
 
 def _assert_isolated_import(code: str) -> None:
@@ -77,32 +84,65 @@ def test_infra_never_imports_a_method_package() -> None:
 
 
 def test_routing_never_imports_the_entry_layer() -> None:
-    # ``reef.api`` and ``reef.deploy`` import the Semantic Router integration, never the reverse (RFC #1570).
+    # Service HTTP adapters and process assembly import routing; routing uses only model-level inference.
     offenders: list[str] = []
     for path in sorted((REPO_ROOT / "reef" / "routing").rglob("*.py")):
         package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
         imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
         offenders.extend(
             f"{path.relative_to(REPO_ROOT)} -> {target}"
-            for layer in ("reef.api", "reef.deploy")
+            for layer in ("reef.deploy", "reef.data", "reef.control.api", "reef.inference.api")
             for target in _imports_of(imported, layer)
         )
     assert offenders == []
 
 
-def test_control_never_imports_the_entry_layer_or_aiohttp() -> None:
-    # Operations are what a client asks for, without HTTP: a route adapts each one. The dispatcher, the scenario
-    # package and the workers do not call operations.
-    control = REPO_ROOT / "reef" / "control"
+def control_import_violations(root: Path) -> list[str]:
+    """Control domain code cannot depend on HTTP, and only operations and API routes may call operations."""
+    control = root / "reef" / "control"
+    errors: list[str] = []
     for path in sorted(control.rglob("*.py")):
-        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
+        if control / "api" in path.parents:
+            continue
+        package = ".".join(path.parent.relative_to(root).parts)
         imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
-        name = str(path.relative_to(REPO_ROOT))
-        assert _imports_of(imported, "reef.api") == [], name
-        assert _imports_of(imported, "reef.deploy") == [], name
-        assert _imports_of(imported, "aiohttp") == [], name
+        forbidden = [
+            "reef.deploy",
+            "reef.data",
+            "reef.control.api",
+            "reef.inference.api",
+            "aiohttp",
+        ]
         if control / "operations" not in path.parents:
-            assert _imports_of(imported, "reef.control.operations") == [], name
+            forbidden.append("reef.control.operations")
+        errors.extend(
+            f"{path.relative_to(root)} -> {target}" for prefix in forbidden for target in _imports_of(imported, prefix)
+        )
+    return errors
+
+
+def test_control_never_imports_the_entry_layer_or_aiohttp() -> None:
+    assert control_import_violations(REPO_ROOT) == []
+
+
+def test_control_http_exception_covers_only_the_api_subtree(tmp_path: Path) -> None:
+    sources = {
+        "control/api/routes.py": "from aiohttp import web\nfrom reef.control.operations import scenarios\n",
+        "control/operations/scenarios.py": "from reef.control.operations import records\n",
+        "control/scenario/http.py": "from aiohttp import web\nfrom ..api import routes\n",
+        "control/workers/updates.py": "from reef.control.operations import records\n",
+        "control/api_helpers.py": "from aiohttp import web\n",
+    }
+    for relative, code in sources.items():
+        path = tmp_path / "reef" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(code)
+    assert control_import_violations(tmp_path) == [
+        "reef/control/api_helpers.py -> aiohttp.web",
+        "reef/control/scenario/http.py -> reef.control.api.routes",
+        "reef/control/scenario/http.py -> aiohttp.web",
+        "reef/control/workers/updates.py -> reef.control.operations.records",
+    ]
 
 
 def test_scenario_domain_does_not_depend_on_recipes() -> None:
@@ -241,14 +281,14 @@ def test_dispatcher_does_not_select_a_record_backend() -> None:
 
 
 def test_http_app_requires_dispatcher_without_selecting_storage() -> None:
-    module = importlib.import_module("reef.api.app")
-    imported = _imported_modules(ast.parse(inspect.getsource(module)), package="reef.api")
+    module = importlib.import_module("reef.control.api.app")
+    imported = _imported_modules(ast.parse(inspect.getsource(module)), package="reef.control.api")
     assert all(
         target == "reef.storage.scenario.records" or target.startswith("reef.storage.scenario.records.")
         for target in _imports_of(imported, "reef.storage")
     )
     assert _imports_of(imported, "reef.control.dispatcher.build_default_dispatcher") == []
-    assert _imports_of(imported, "reef.api.assembly.server") == []
+    assert _imports_of(imported, "reef.deploy.server.startup") == []
     assert inspect.signature(module.create_app).parameters["dispatcher"].default is inspect.Parameter.empty
 
 
@@ -326,11 +366,14 @@ def test_backend_agnostic_core_never_imports_slime_backend_at_module_scope() -> 
     core_packages = (
         "reef/core",
         "reef/control",
-        "reef/api",
+        "reef/deploy/server",
+        "reef/data",
+        "reef/inference/api",
         "reef/storage",
         "reef/artifact",
         "reef/execution",
     )
+    assert all((REPO_ROOT / package).is_dir() for package in core_packages)
     files = [path for package in core_packages for path in sorted((REPO_ROOT / package).rglob("*.py"))]
     # A method package's public half too; its ``slime`` subpackage is the
     # backend half, imported by the training driver and workers only.
@@ -401,7 +444,7 @@ def test_public_service_assembly_and_local_execution_do_not_load_cloud_sandbox_p
         "import sys\n"
         "providers = ('reef.execution.sandbox.agentenv', 'reef.execution.sandbox.e2b', 'reef.execution.sandbox.modal')\n"
         "sys.modules.update(dict.fromkeys(providers))\n"
-        "from reef.api.assembly.server import build_dispatcher\n"
+        "from reef.deploy.server.startup import build_dispatcher\n"
         "from reef.execution.sandbox.config import REMOTE_EXECUTORS, build_executor, selects_remote_executor\n"
         "from reef.execution.sandbox.process import LocalExecutor\n"
         "assert set(REMOTE_EXECUTORS) == {'e2b', 'modal'} and selects_remote_executor('e2b')\n"
@@ -498,7 +541,7 @@ def test_shared_trial_code_reads_prepared_images_without_a_provider_adapter() ->
     # their shared contract. Only a provider's trial environment imports the provider's adapter.
     shared = [
         path
-        for package in ("reef/api/assembly", "reef/evaluation", "reef/harness", "reef/train")
+        for package in ("reef/deploy/server", "reef/data", "reef/evaluation", "reef/harness", "reef/train")
         for path in sorted((REPO_ROOT / package).rglob("*.py"))
     ]
     shared += [REPO_ROOT / "reef/execution/sandbox/task_environment.py"]
@@ -530,41 +573,35 @@ def test_slime_training_component_import_does_not_load_megatron_stack() -> None:
     )
 
 
-def test_reef_package_dependencies_are_acyclic() -> None:
-    # Collapse submodules into their owning top-level Reef package. Walk all
-    # imports, including local and relative ones: delaying an import cannot
-    # turn a reversed dependency into a valid boundary.
-    graph: dict[str, set[str]] = {}
-    sources: dict[tuple[str, str], list[str]] = {}
-    root = REPO_ROOT / "reef"
-    owners = {
-        path.stem if path.is_file() else path.name for path in root.iterdir() if path.is_dir() or path.suffix == ".py"
-    }
-    for path in sorted(root.rglob("*.py")):
-        relative = path.relative_to(root)
-        owner = relative.parts[0].removesuffix(".py")
-        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
-        graph.setdefault(owner, set())
-        for target in _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package):
-            if target == "reef":
-                dependency = "__init__"
-            elif target.startswith("reef."):
-                dependency = target.split(".")[1]
-                if dependency not in owners:
-                    # Imports from the public facade depend on that facade,
-                    # even when the selected name is a class or constant.
-                    dependency = "__init__"
-            else:
-                continue
-            if dependency != owner:
-                graph[owner].add(dependency)
-                sources.setdefault((owner, dependency), []).append(f"{path.relative_to(REPO_ROOT)} -> {target}")
-    try:
-        tuple(TopologicalSorter(graph).static_order())
-    except CycleError as exc:
-        cycle = exc.args[1]
-        details = [source for left, right in pairwise(cycle) for source in sources.get((right, left), [])]
-        raise AssertionError(f"Reef package dependency cycle: {cycle}\n" + "\n".join(details)) from exc
+def test_reef_package_dependencies_are_acyclic(structure: ModuleType) -> None:
+    # Nested HTTP adapters are separate owners. Every cross-owner import still enters the graph.
+    assert structure.dependency_cycles(REPO_ROOT) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("control/domain.py", "reef.control.api.routes"),
+        ("inference/domain.py", "reef.inference.api.routes"),
+        ("control/api/routes.py", "reef.inference.api.routes"),
+    ],
+)
+def test_nested_http_ownership_keeps_reverse_edges_in_the_cycle_graph(
+    structure: ModuleType, tmp_path: Path, source: str, target: str
+) -> None:
+    for owner in ("control", "control/api", "inference", "inference/api"):
+        directory = tmp_path / "reef" / owner
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "__init__.py").write_text('"""Fixture package."""\n')
+    source_module = "reef." + source.removesuffix(".py").replace("/", ".")
+    target_path = tmp_path / (target.replace(".", "/") + ".py")
+    target_path.write_text(f"import {source_module}\n")
+    assert structure.dependency_cycles(tmp_path) == []
+    (tmp_path / "reef" / source).write_text(f"def load():\n    import {target}\n")
+    (error,) = structure.dependency_cycles(tmp_path)
+    assert "dependency cycle" in error
+    assert target in error and source_module in error
+    assert ".api" in error
 
 
 def test_storage_subpackages_import_in_one_direction() -> None:
@@ -706,8 +743,8 @@ def test_only_the_training_service_builds_a_training_component() -> None:
                 and called.value.id == "HarnessTrainingComponent"
             ):
                 built.setdefault(str(path.relative_to(REPO_ROOT)), []).append(called.attr)
-    assert built == {"reef/api/assembly/server.py": list(builders)}
-    assembly = ast.parse((REPO_ROOT / "reef/api/assembly/server.py").read_text(encoding="utf-8"))
+    assert built == {"reef/deploy/server/startup.py": list(builders)}
+    assembly = ast.parse((REPO_ROOT / "reef/deploy/server/startup.py").read_text(encoding="utf-8"))
     guarded = [
         ast.unparse(node.test)
         for node in ast.walk(assembly)

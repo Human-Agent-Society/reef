@@ -833,6 +833,13 @@ class InferenceRuntime(ABC):
         """
         return self.inference_handler.serving_config(override)
 
+    def evaluation_serving_config(
+        self, artifact: Artifact, override: Mapping[str, JsonValue]
+    ) -> Mapping[str, JsonValue]:
+        """The serving fields to queue with each rollout of ``artifact``. Control calls this without opening an
+        engine. A runtime with settings for many artifacts can return only the fields this artifact uses."""
+        return override
+
     def apply_serving_config(self, scenario: str, override: Mapping[str, JsonValue]) -> None:
         """Make the engine fields of ``override``, which ``serving_config`` accepted, hold for ``scenario``: for the
         engine that serves it now, and for each engine that starts for it later. A field that ``override`` does not

@@ -27,11 +27,14 @@ weights or the harness*. This package holds everything a method binds to:
 - ``activation`` — ``ScenarioActivation``: the activation of a scenario's recipe, which answers ``ArtifactMade``
   and ``ArtifactEvaluated`` with ``Activate`` or ``KeepInactive``. The committer and the evaluation results act on
   its answer.
-- ``procedure`` — ``Procedure``, the class that decides the steps that control takes for a scenario (an
-  evaluation, a processing of trajectories, a training), and ``StepRunner``, which runs one around the recipe of
-  the stage classes.
-- ``rounds`` — ``Rounds``, the procedure that improves an artifact in rounds of rollouts, processing, training and
-  scoring.
+- ``context`` — ``RunContext`` gives one invocation its inputs, steps and calls to other recipes.
+- ``program`` — deterministic replay and ``Sequence``, a recipe with a fixed list of calls.
+- ``runs`` — ``StepRunner`` runs all recipes on one trainer. It checks permissions and stores run history.
+  ``triggers`` chooses when a runtime starts a configured recipe. ``procedure`` keeps existing imports working.
+- ``training`` — a weight recipe trains one job with its configured objective and parameters.
+- ``research`` — ``AutoResearcher`` compares candidates from one start on the same evaluation tasks.
+- ``rounds`` — ``Rounds`` improves an artifact in rounds of rollouts, processing, training and scoring.
+- ``directed`` — ``Directed`` waits for an agent or a person to choose each step within configured limits.
 - ``host`` — a recipe in its own process: the frames between control and the recipe, the recipe's server,
   control's ``RecipeChannel`` and the ``SubprocessHost`` that starts one.
 - ``interface`` — the decision interface of RFC #1861: the events that control gives a recipe, the decisions
@@ -60,7 +63,7 @@ The recipe decides; it does not execute or deliver. A recipe is configuration
 (RFC #1390): it has no runtime, no training component and no store, and it
 builds none. The process that runs a service builds those objects and holds
 them in ``reef.control.scenario.live_objects.LiveObjects``; the service assembly
-(``reef.api.assembly.server``) makes that value. The scenario factory builds each
+(``reef.deploy.server.startup``) makes that value. The scenario factory builds each
 scenario's trainers from the recipe's values and those objects
 (``reef.control.scenario.factory.read_trainer_specs``). The deployment declares
 the snapshot's components with their kinds, import layouts and client file trees
@@ -74,6 +77,7 @@ from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.composite import CompositeRecipe
 from reef.control.recipe.config import load_recipe_config
 from reef.control.recipe.config_fields import config_field
+from reef.control.recipe.context import Checkpoint, RunContext
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import build_recipe, load_recipe
 from reef.control.recipe.registry import recipe_class_for
@@ -87,6 +91,7 @@ from reef.train.objectives import WeightAlgorithm
 
 __all__ = [
     "ActivationRule",
+    "Checkpoint",
     "CompositeRecipe",
     "Evaluation",
     "HarnessAlgorithm",
@@ -95,6 +100,7 @@ __all__ = [
     "RecipeConfigError",
     "Report",
     "ReportSamples",
+    "RunContext",
     "VersionScores",
     "WeightAlgorithm",
     "WeightTrainingRecipe",

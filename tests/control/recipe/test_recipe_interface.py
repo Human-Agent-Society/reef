@@ -100,6 +100,9 @@ EVENTS = [
     ServedChanged(ServedArtifacts(("artifact-1", "artifact-2"), frozenset({"artifact-3"}), 4)),
     JobEnded("job-1", JobOutcome("job-1", "slime", "finished", {"loss": 0.5})),
     JobEnded("job-2", JobOutcome("job-2", "slime", "finished"), request_id="request-1", artifact_id="artifact-3"),
+    JobEnded(
+        "job-3", JobOutcome("job-3", "slime", "finished"), request_id="recipe:0::step:1", recipe_call_id="step:1"
+    ),
     ArtifactMade("artifact-2", MadeArtifact("harness", frozenset({"skill"}))),
     ArtifactEvaluated("artifact-2", EVALUATION),
     ArtifactEvaluated("artifact-3", EVALUATION, 0.5),
@@ -111,6 +114,7 @@ EVENTS = [
         (SetToMake("report-1", "report", ("call-1", "report-1")), SetToMake("call-2", "record", ("call-2",))),
         (MadeSet("report-1", "ready", (recorded_trajectory("call-1", {}, 1.0),)), MadeSet("call-2", "missing")),
     ),
+    CallFinished("call-10", error="cancelled", request_id="request-1"),
     CallFinished("call-9", result={"choices": []}),
     CallFinished("call-9", error="the model refused the request"),
     CommandGiven("stop"),
@@ -190,6 +194,8 @@ def test_a_job_plan_names_each_sample_once_and_a_patch_replaces_a_trajectory_alo
         (lambda: SkipRecords(("a",), ""), "reason is a non-empty string"),
         (lambda: CallFinished("call-1"), "a result or an error"),
         (lambda: CallFinished("call-1", result={}, error="no"), "a result or an error"),
+        (lambda: JobEnded("j", JobOutcome("j", "slime", "finished"), recipe_call_id=""), "recipe_call_id"),
+        (lambda: JobEnded("j", JobOutcome("j", "slime", "finished"), recipe_call_id="c"), "requires a request_id"),
         (lambda: LogMetrics("coral", {"x": float("nan")}), "finite number"),
         (lambda: TimePassed(float("inf")), "finite number of seconds"),
         (lambda: TrainingModeChanged("nightly"), "training_mode is auto or manual"),

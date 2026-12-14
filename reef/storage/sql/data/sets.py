@@ -8,7 +8,7 @@ import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from sqlalchemy import and_, delete, exists, func, insert, literal, select, update
+from sqlalchemy import and_, delete, exists, func, insert, literal, or_, select, update
 from sqlalchemy.engine import Connection
 
 from reef.core.values import canonical_json
@@ -57,9 +57,10 @@ class ItemSets:
         *,
         scenario: str | None = None,
         before: int | None = None,
+        before_name: str | None = None,
         limit: int = MAX_QUERY_LIMIT,
     ) -> tuple[ItemGroup, ...]:
-        check_sets(owner, kind, scenario, before, limit)
+        check_sets(owner, kind, scenario, before, before_name, limit)
         item_sets, uses = self.database.item_sets_table, self.database.uses_table
         first = func.min(item_sets.c.sequence)
         statement = (
@@ -73,10 +74,14 @@ class ItemSets:
                 uses.c.owner == owner, uses.c.item_id == item_sets.c.item_id, uses.c.scenario == scenario
             )
             statement = statement.where(used)
-        if before is not None:
-            statement = statement.having(first < before)
         with self.database.transaction(read_only=True) as connection:
-            found = connection.execute(statement.order_by(first.desc()).limit(limit)).all()
+            # Code point order, as the reference store sorts: SQLite compares bytes, PostgreSQL only under "C".
+            name = item_sets.c.name if connection.dialect.name == "sqlite" else item_sets.c.name.collate("C")
+            if before is not None and before_name is not None:
+                statement = statement.having(or_(first < before, and_(first == before, name > before_name)))
+            elif before is not None:
+                statement = statement.having(first < before)
+            found = connection.execute(statement.order_by(first.desc(), name).limit(limit)).all()
             metadata = self.database.metadata_of(connection, owner, [int(row[2]) for row in found])
         return tuple(
             ItemGroup(name, int(count), int(low), int(high), metadata[int(low)]) for name, count, low, high in found

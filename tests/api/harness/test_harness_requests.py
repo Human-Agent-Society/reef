@@ -12,12 +12,19 @@ from threading import Event
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import COMPONENT, TreeArtifacts, changed_rules, harness_backend, harness_recipe
-from tests.support.harness_service import backend_step, catalog, drive_trainer_job, harness_dispatcher, seed_root
+from tests.support.harness_service import (
+    backend_step,
+    catalog,
+    drive_trainer_job,
+    harness_dispatcher,
+    mode_mount,
+    seed_root,
+)
 from tests.support.records import memory_records
 from tests.support.samples_service import make_samples
 from tests.support.trainers import recipe_trainer
 
-from reef.api.app import create_app
+from reef.control.api.app import create_app
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario import Scenario
 from reef.control.scenario.live_objects import LiveObjects
@@ -103,14 +110,16 @@ def test_a_request_needs_a_request_mode_and_commits_through_the_train_route(tmp_
 
     # A large auto batch must not keep an explicit manual request waiting.
     dispatcher = harness_dispatcher(tmp_path, *harness_recipe(tmp_path, method, job_samples=100))
-    scenario = dispatcher.get_or_create_scenario("agents")
+    dispatcher.get_or_create_scenario("agents")
 
     async def run():
         client = TestClient(TestServer(create_app(dispatcher)))
         await client.start_server()
         try:
-            response = await client.post("/reef/scenarios/agents/update", json={"training_mode": "manual"})
-            assert response.status == 200
+            # A mount of the recipe in manual selects the mode, and loads a new instance.
+            response = await client.post("/reef/scenarios/agents/update", json={"recipe": mode_mount("manual")})
+            assert response.status == 200, await response.text()
+            scenario = dispatcher.get_or_create_scenario("agents")
             response = await post_request(client, train_request("run tests first", artifact_id="rel-3"))
             assert response.status == 200, await response.text()
             (row,) = await committed(scenario, 1)
@@ -122,9 +131,9 @@ def test_a_request_needs_a_request_mode_and_commits_through_the_train_route(tmp_
             [(traces, asked)] = seen
             assert traces == () and asked.id == request["id"] and asked.text == "run tests first"
             assert row["metrics"]["selected"] is True
-            response = await client.post("/reef/scenarios/agents/update", json={"training_mode": "auto"})
-            assert response.status == 200
-            assert scenario.trainer.pipeline.training_mode == "auto"
+            response = await client.post("/reef/scenarios/agents/update", json={"recipe": mode_mount("auto")})
+            assert response.status == 200, await response.text()
+            assert dispatcher.get_or_create_scenario("agents").trainer.pipeline.training_mode == "auto"
         finally:
             await client.close()
 

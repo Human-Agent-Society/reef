@@ -44,15 +44,30 @@ class StartupStoppedError(InternalError):
 WORK: ContextVar[tuple[tuple[threading.Event, ...], bool] | None] = ContextVar("reef_serving_work", default=None)
 
 
+EVALUATION: ContextVar[tuple[str, str] | None] = ContextVar("reef_serving_evaluation", default=None)
+
+
+def serving_evaluation() -> tuple[str, str] | None:
+    """The scenario and evaluation ID that requested this candidate start. None for a route or older work without an ID."""
+    return EVALUATION.get()
+
+
 @contextmanager
-def serving_work(stop: threading.Event, *additional_stops: threading.Event, redeploy: bool) -> Iterator[None]:
+def serving_work(
+    stop: threading.Event,
+    *additional_stops: threading.Event,
+    redeploy: bool,
+    evaluation: tuple[str, str] | None = None,
+) -> Iterator[None]:
     """In this block, ``stopping`` is true when any stop event is set, and ``redeploying`` returns ``redeploy``.
     A child thread sees these values when it runs in a copy of the context (``contextvars.copy_context``)."""
+    candidate = EVALUATION.set(evaluation)
     token = WORK.set(((stop, *additional_stops), redeploy))
     try:
         yield
     finally:
         WORK.reset(token)
+        EVALUATION.reset(candidate)
 
 
 def stopping() -> bool:
