@@ -189,7 +189,15 @@ paths:
       operationId: readScenario
       summary: Read persisted settings and lifecycle
       description: Authorized first discovery returns the current incarnation. All subsequent scenario reads and
-        mutations pin it; archived names remain tombstoned.
+        mutations pin it; archived names remain tombstoned. Omit the incarnation header only for authorized discovery.
+        If supplied, Data checks it against the returned incarnation and rejects a mismatch with 409 incarnation_mismatch.
+      parameters:
+      - in: header
+        name: X-Reef-Scenario-Incarnation
+        required: false
+        schema:
+          $ref: '#/components/schemas/Incarnation'
+        description: Optional only for discovery. Supply the discovered incarnation on subsequent reads.
       x-reef-roles:
       - control
       - inference
@@ -367,8 +375,16 @@ paths:
       operationId: listRecords
       summary: Replay retained records with loss information
       description: Training visibility excludes audit-only retained rows; audit visibility requires the separate
-        record-audit scope. The cursor captures visibility and sequence. Gaps are reported by durable RecordLoss;
-        do not silently advance the consumption watermark.
+        record-audit scope. A pagination cursor fixes a snapshot. A resume_cursor starts a fresh snapshot strictly
+        after its last scanned sequence, including records appended after the preceding snapshot. The two query
+        parameters are mutually exclusive. Omit both to start at sequence zero. Both bind deployment, scenario
+        incarnation, principal scope and visibility; a changed binding returns 409 cursor_scope_mismatch.
+        Resume positions remain valid for that scenario incarnation and do not expire with a pagination snapshot.
+        RecordLoss reports cumulative scenario eviction totals at that snapshot, independently of the resume
+        position. Its first/last sequence bounds do not enumerate gaps or identify a safe resume watermark.
+        Advance only through the page's actually scanned sequence window, never directly to loss.last_sequence.
+        Persist a returned resume_cursor only after processing its records and inspecting the loss totals.
+        Even a caught-up or empty page returns a resume_cursor; use it to poll for later records without rescanning.
       x-reef-roles:
       - control
       - data
@@ -392,6 +408,13 @@ paths:
       - $ref: '#/components/parameters/Cursor'
       - $ref: '#/components/parameters/Limit'
       - $ref: '#/components/parameters/ScenarioIncarnation'
+      - in: query
+        name: resume_cursor
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 8192
+        description: RecordPage.resume_cursor from the last processed page. Cannot be combined with cursor.
       - in: query
         name: visibility
         schema:
@@ -697,8 +720,16 @@ paths:
     post:
       operationId: recoverServing
       summary: Recover desired work after ownership changes
-      description: Check inference owner in the same transaction. Retain only verified existing routes; invalidate
-        unverified runtime routes and requeue latest desired requests. Recovery cannot publish routes or reactivate
+      description: Check inference owner and every scope entry's expected serving revision in the same transaction.
+        Each entry names one scenario incarnation and explicit route names, with at most 1000 names total. Retain
+        verified routes in that scope; invalidate only named routes omitted from verified_routes. For each explicitly
+        scoped scenario, requeue its latest completed non-withdrawal desired request even if all scoped routes were
+        retained; leave unfinished, failed and withdrawn requests unchanged. Routes and desired work outside the
+        explicit scope remain unchanged. Empty names selects a scenario for desired recovery without pruning routes.
+        Empty scope performs only the explicitly named completed_stops reconciliation. Chunk larger deployments
+        across requests, rereading serving revisions between chunks; a bounded batch is never a deployment-wide
+        inventory. Every verified route must name a route key in scope and match its current endpoint. Recovery
+        cannot publish routes or reactivate
         tombstoned scenarios. Runtime must separately enforce the owner epoch on engine mutations. Current inference
         owner, including the same owner after a stop worker loss, may reconcile completed_stops after task attempt
         exhaustion without the old task token. CAS the exact retained task incarnation and ScheduledStop (including
@@ -1101,6 +1132,54 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/SampleAction'
+  /scenarios/{scenario}/task-stores/{store}:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - $ref: '#/components/parameters/ScenarioIncarnation'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        $ref: ./openapi.yaml#/components/schemas/Identifier
+    - in: path
+      name: store
+      required: true
+      schema:
+        $ref: ./openapi.yaml#/components/schemas/Identifier
+    get:
+      operationId: readTaskStore
+      summary: Read task-store state with its matching revision
+      description: Capture generations, published tasks, documents and state documents with the store revision
+        in one consistent snapshot. Return a bounded stream of typed entries. Order generations by generation,
+        then tasks by generation and candidate order, then documents and state documents by key within each kind. Every page
+        carries the same revision; cursor binds that snapshot, store, incarnation and principal scope. Follow
+        next_cursor until null. Never combine pages from different snapshots. An authorized store with no writes
+        returns revision 0, entries [] and next_cursor null; this read does not create a store. Use the returned
+        revision as TaskStoreAction.expected_revision. A conflict requires a fresh read. Paginate by both count
+        and encoded response size; return 1..limit entries when entries remain. Cursor expiry is 410 cursor_expired.
+      x-reef-roles:
+      - control
+      - samples
+      - training
+      - evaluation
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of state and its atomic store revision.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskStorePage'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent scenario;
+            409 incarnation or cursor scope mismatch; 410 tombstoned incarnation or expired snapshot;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
   /scenarios/{scenario}/task-stores/{store}/actions:
     parameters:
     - $ref: '#/components/parameters/Deployment'
@@ -1121,7 +1200,9 @@ paths:
       summary: Apply a generated-task or document operation
       description: Preserve TaskStore generation state machine and conflict checks. Candidate resource IDs resolve
         to immutable task directories in the same owner partition. This operation cannot replace arbitrary rows
-        or write paths. Validate all inputs and expected revision before changing state.
+        or write paths. Validate all inputs and expected revision before changing state. Read the store and its
+        revision together through GET /scenarios/{scenario}/task-stores/{store}. The initial revision is 0.
+        Each state-changing action increments it in the same transaction; an idempotent replay never increments it.
       x-reef-roles:
       - control
       - samples
@@ -1598,7 +1679,9 @@ paths:
       description: One transaction validates the current task claim, same task incarnation, exact backend/run_scope
         identity and expected execution revision, then replaces an expired prior binding. Reject stopping/stopped/completed.
         Starting runs may be adopted only to inspect or continue the same idempotent backend start; never launch
-        a second process. Adoption and stop reservation serialize on the same execution row.
+        a second process. Adoption and stop reservation serialize on the same execution row. Reject adoption after
+        deadline, cancellation or scenario tombstone. Adoption atomically resolves cleanup intents for the old
+        binding; it never clears a stop reservation that committed first.
       x-reef-roles:
       - training
       responses:
@@ -1650,7 +1733,10 @@ paths:
         is valid only while that token remains current; otherwise 409 stop_token_replaced. Retained stop_generation
         is visible without its secret. Initial reservation is allowed only from starting/running and allocates a
         positive stop_generation; stopped/completed executions return 409 execution_terminal. Reclaim only changes
-        the token and revision, never the stop_generation.'
+        the token and revision, never the stop_generation. Automatic Control reconciliation supplies cleanup_intent
+        and atomically checks its exact binding/revision as well as the execution revision. Adoption committed first
+        supersedes that intent, so stale cleanup cannot stop the adopted run; a stop committed first blocks adoption.
+        Control may choose stop for an ordinary-expiry orphan under this CAS without waiting forever for an adopter.'
       x-reef-roles:
       - training
       - control
@@ -1735,8 +1821,13 @@ paths:
         loss committed first returns 409 and cannot be overwritten. A stopping execution uses stopped instead. A
         crash after this commit, even with max_attempts=1, leaves the task settled; replay the same key or read
         both projections without claiming or rerunning work. There is no separate completeTask call or durable completed-execution/unprojected-task
-        state. Before this commit, absence of a stored outcome does not authorize late writes; existing lost-run
-        reconciliation still applies. Completed executions cannot be adopted or started again.
+        state. Return only a bounded receipt of IDs, revisions and states, not copies of the outcome and task.
+        Inline outcomes must fit every read/event envelope; larger results use validated finalized job-result
+        resources before this transaction. Pin those resources with the outcome and task atomically. Large failed
+        metrics use metrics_resource and remain accessible through the execution read; do not fabricate a metrics
+        key inside JobResult. Before this commit, absence of a stored outcome does not authorize late writes;
+        durable execution cleanup intents preserve lost-run reconciliation. Completed executions cannot be adopted
+        or started again.
       x-reef-roles:
       - training
       parameters:
@@ -1775,8 +1866,9 @@ paths:
     get:
       operationId: readResourceManifest
       summary: Page the complete finalized file manifest
-      description: Read a stable immutable manifest with 1..1000 entries per page. Follow next_cursor until null;
-        a 1001-file resource takes at least two pages. No transfer grants are implicit. Cursor expiry returns 410;
+      description: Read a stable immutable manifest with 1..1000 entries per nonempty page. An empty resource returns
+        one page with files [] and next_cursor null. Follow next_cursor until null; a 1001-file resource takes at
+        least two pages. No transfer grants are implicit. Cursor expiry returns 410;
         restart this immutable manifest without losing consistency. Recheck resource authorization on every page.
       x-reef-roles:
       - control
@@ -1828,7 +1920,9 @@ paths:
         and terminal data, ordered by execution ID. A snapshot cursor fixes the lookup page set; mutations can change
         state, so adoption still CASes the returned revision. Replacements inspect this result before reserving/adopting
         any run. Retain this index and outcomes through task retention and unresolved cleanup; missing task incarnations
-        never match a recreated task. No stop secrets are exposed.
+        never match a recreated task. No stop secrets are exposed. Terminal projections inline at most 1 MiB of
+        combined result/error/metrics; larger supported result or failed-metrics values use immutable resource
+        references. Pages stop before the response byte limit, even when the requested item limit is larger.
       x-reef-roles:
       - training
       - control
@@ -1856,6 +1950,45 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ExecutionLookup'
+  /execution-cleanup-intents:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    get:
+      operationId: listExecutionCleanupIntents
+      summary: Find durable backend cleanup and adoption decisions
+      description: Control's execution reconciler scans this durable pending-intent index on startup and every
+        reconciliation round. Lifecycle transactions that release/revoke a task binding, cancel it, expire its
+        deadline or lease, exhaust attempts, or tombstone its scenario atomically create/coalesce an intent for
+        each exact nonterminal execution binding. Data's restartable lease/deadline sweeper performs the same
+        write when detecting elapsed server time; it never relies on a vanished worker to enqueue cleanup.
+        A cursor pages a stable pending set; after its last page, begin a new scan to see newly committed intents.
+        Intent, task tombstone, execution identity and backend closure records stay discoverable until the
+        execution is adopted under a new valid claim or definitely stopped. Reads grant no cancellation power.
+        A terminal/cancelled/deadline-expired/deleted task requires stop. Ordinary release or retryable expiry
+        remains reconsiderable while the same run can be adopted. An expired worker cannot kill a queued or
+        unknown/same-scope replacement solely on expiry. The live Control reconciler may choose adoption or stop
+        for an orphan, including when no suitable adopter is available. It uses the exact intent binding/revision
+        and execution revision in stop-requests. If adoption commits first, it resolves that intent and the stale
+        stop CAS fails; if stop commits first, adoption/new starts block until closure. This is a serialized policy
+        decision, not an automatic stop on every expiry. Deadline, cancellation and tombstone forbid adoption.
+        Unknown backend stop outcomes remain pending through restarts.
+      x-reef-roles: [control]
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Pending intents; no worker or stop secret is exposed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecutionCleanupPage'
+        default:
+          description: Unauthorized scope, expired cursor, or unavailable storage; no intent is removed.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
 components:
   securitySchemes:
     ServiceBearer:
@@ -2153,6 +2286,9 @@ components:
       - body_bytes
       - first_sequence
       - last_sequence
+      description: Cumulative durable capacity-eviction totals for the scenario at the page snapshot. The sequence
+        fields bound all recorded evictions; retained records can exist between them. These totals are not a
+        page-relative loss count or a resume position. Zero counts and sequence bounds mean no recorded eviction.
     RecordPage:
       type: object
       additionalProperties: false
@@ -2167,6 +2303,16 @@ components:
           - type: string
             minLength: 1
           - type: 'null'
+          description: Continue this fixed snapshot; null means this snapshot has been fully scanned.
+        resume_cursor:
+          type: string
+          minLength: 1
+          maxLength: 8192
+          description: Durable position after the page's last scanned sequence, including filtered or evicted
+            positions in that scanned window. Never derive it from cumulative loss.last_sequence. Always present,
+            even when next_cursor is null. A scan with no new positions preserves the input position,
+            or sequence zero on first read. A page with records [] still advances past filtered rows or reported
+            retention gaps that it actually scanned.
         loss:
           $ref: '#/components/schemas/RecordLoss'
         snapshot_revision:
@@ -2174,8 +2320,28 @@ components:
       required:
       - records
       - next_cursor
+      - resume_cursor
       - loss
       - snapshot_revision
+      examples:
+      - records: []
+        next_cursor: null
+        resume_cursor: records:demo:training:0
+        loss:
+          record_count: 0
+          body_bytes: 0
+          first_sequence: 0
+          last_sequence: 0
+        snapshot_revision: 0
+      - records: []
+        next_cursor: null
+        resume_cursor: records:demo:training:10
+        loss:
+          record_count: 0
+          body_bytes: 0
+          first_sequence: 0
+          last_sequence: 0
+        snapshot_revision: 10
     RecordRead:
       type: object
       additionalProperties: false
@@ -2778,6 +2944,11 @@ components:
       properties:
         owner_claim:
           $ref: '#/components/schemas/OwnerLeaseClaim'
+        scope:
+          type: array
+          maxItems: 1000
+          items:
+            $ref: '#/components/schemas/ServingRecoveryScope'
         verified_routes:
           type: array
           maxItems: 1000
@@ -2790,11 +2961,16 @@ components:
                 minLength: 1
               scenario_incarnation:
                 $ref: '#/components/schemas/Incarnation'
+              name:
+                type: string
+                minLength: 1
+                maxLength: 1024
               route:
                 $ref: '#/components/schemas/ServedRoute'
             required:
             - scenario
             - scenario_incarnation
+            - name
             - route
         completed_stops:
           type: array
@@ -2803,10 +2979,31 @@ components:
             $ref: '#/components/schemas/ServingStopReconciliation'
       required:
       - owner_claim
+      - scope
       - verified_routes
       - completed_stops
-      description: Inference verifies runtime ownership before sending. Data only retains matching already-published
-        routes and requeues desired work; this cannot publish a new route.
+      description: Inference verifies runtime ownership before sending. Total scoped route names is at most 1000,
+        distinct by scenario/name, and each scenario appears once; every verified_routes entry belongs to scope.
+        Omission outside scope means unchanged, not invalid. Only omitted names inside scope can be invalidated;
+        desired recovery is limited to explicitly scoped scenarios, including selections with no routes. Empty
+        scope is valid only when completed_stops is nonempty. Scope revisions are checked atomically;
+        larger deployments use multiple independent bounded batches, not a truncated full inventory.
+      anyOf:
+      - properties: {scope: {minItems: 1}}
+      - properties: {completed_stops: {minItems: 1}}
+      examples:
+      - owner_claim: {holder_id: inference-owner-1, epoch: 2, token: example-owner-token}
+        scope:
+        - scenario: demo
+          scenario_incarnation: 00000000-0000-4000-8000-000000000002
+          expected_revision: 4
+          names: [active]
+        verified_routes:
+        - scenario: demo
+          scenario_incarnation: 00000000-0000-4000-8000-000000000002
+          name: active
+          route: {artifact_id: artifact-a1, url: 'http://engine:8000', model_name: model-a1}
+        completed_stops: []
     ServingRecoveryResult:
       type: object
       additionalProperties: false
@@ -2864,6 +3061,7 @@ components:
           - task-files
           - job-data
           - evaluation-result
+          - job-result
         files:
           type: array
           maxItems: 10000
@@ -2885,6 +3083,14 @@ components:
       - files
       description: 'Exactly one authority is required: current task claim with queue/task_id, or current Control
         claim. Data validates purpose against the task kind and scenario. Empty manifests are valid for empty artifacts.'
+      examples:
+      - scenario_incarnation: 00000000-0000-4000-8000-000000000002
+        purpose: artifact
+        files: []
+        control_claim:
+          holder_id: control-1
+          epoch: 1
+          token: example-control-token
       oneOf: &id002
       - required:
         - control_claim
@@ -2941,6 +3147,12 @@ components:
         expires_at:
           type: string
           format: date-time
+        manifest_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+          description: Data-computed digest of the immutable manifest accepted at creation. Echo this value at
+            finalization; clients do not compute it from their JSON serialization. Idempotent creation replays
+            return the same digest. A different finalization digest is 409 manifest_mismatch.
         grants:
           type: array
           items:
@@ -2949,7 +3161,13 @@ components:
       required:
       - upload_id
       - expires_at
+      - manifest_sha256
       - grants
+      examples:
+      - upload_id: upload-empty
+        expires_at: '2026-01-01T01:00:00Z'
+        manifest_sha256: 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945
+        grants: []
     UploadFinalize:
       type: object
       additionalProperties: false
@@ -2972,8 +3190,9 @@ components:
       required:
       - scenario_incarnation
       - manifest_sha256
-      description: Same authority as upload creation, revalidated at finalize. Hash covers the canonical manifest
-        stored at creation; every file must match its declared size and digest.
+      description: Same authority as upload creation, revalidated at finalize. Echo UploadSession.manifest_sha256;
+        Data compares it with the immutable creation manifest digest. Clients must not hash their own serialized
+        JSON. Every staged file must still match its declared size and per-file digest.
       oneOf: *id002
     ResourceRef:
       type: object
@@ -2995,12 +3214,16 @@ components:
           - job-data
           - evaluation-result
           - log
+          - job-result
         sha256:
           type: string
           pattern: ^[a-f0-9]{64}$
+          description: Digest of the immutable canonical manifest, equal to UploadSession.manifest_sha256 and
+            ResourceManifestPage.manifest_sha256. This is not a checksum of one file or their concatenated bytes.
         size_bytes:
           type: integer
           minimum: 0
+          description: Sum of the logical size_bytes of all manifest files, excluding manifest and transport overhead.
       required:
       - resource_id
       - scenario
@@ -3009,8 +3232,9 @@ components:
       - sha256
       - size_bytes
       description: Immutable authorized content reference. A reference is not a path, credential, or arbitrary URL.
-        Task-file digest interpretation remains that of FilesDigest/TaskDirectoryDigest, not a replacement hash
-        algorithm.
+        Verify individual file bytes with FileManifestEntry.sha256, including result.json or metrics.json. Existing
+        FilesDigest/TaskDirectoryDigest values remain separate task-content identities; this manifest digest does
+        not replace their algorithms.
     ArtifactPublish:
       type: object
       additionalProperties: false
@@ -3356,6 +3580,183 @@ components:
       - train_counts
       - judged_commits
       - next_cursor
+    TaskStoreCandidate:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          $ref: ./openapi.yaml#/components/schemas/Identifier
+        files_digest:
+          $ref: ./openapi.yaml#/components/schemas/Identifier
+        split:
+          type: [string, 'null']
+          enum: [train, eval, null]
+        error:
+          type: string
+          maxLength: 65536
+      required: [name, files_digest, split, error]
+      allOf:
+      - if:
+          properties:
+            split:
+              type: string
+        then:
+          properties:
+            error:
+              const: ''
+      description: TaskCandidate.to_json. A pending candidate has null split and empty error; a rejected one has
+        null split and a nonempty error; a published one has train/eval split and empty error.
+    TaskStoreGeneration:
+      type: object
+      additionalProperties: false
+      properties:
+        generation:
+          $ref: '#/components/schemas/Revision'
+        source_record_ids:
+          type: array
+          uniqueItems: true
+          maxItems: 1000
+          items:
+            $ref: ./openapi.yaml#/components/schemas/Identifier
+        candidates:
+          anyOf:
+          - type: 'null'
+          - type: array
+            maxItems: 1000
+            items:
+              $ref: '#/components/schemas/TaskStoreCandidate'
+        is_complete:
+          type: boolean
+      required: [generation, source_record_ids, candidates, is_complete]
+      allOf:
+      - if:
+          properties:
+            is_complete:
+              const: true
+        then:
+          properties:
+            candidates:
+              type: array
+              items:
+                anyOf:
+                - properties:
+                    split:
+                      type: string
+                - properties:
+                    error:
+                      minLength: 1
+      description: GenerationState.to_json. Null candidates means not yet saved; [] means no candidates were produced.
+        A completed generation has a saved candidate array and every candidate has an outcome.
+    TaskStoreTask:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          $ref: ./openapi.yaml#/components/schemas/Identifier
+        split:
+          type: string
+          enum: [train, eval]
+        files_digest:
+          $ref: ./openapi.yaml#/components/schemas/Identifier
+      required: [name, split, files_digest]
+      description: StoredTask.to_json; tasks follow generation and candidate order. Each name appears once, using
+        the first candidate that published that name.
+    TaskStoreEntry:
+      oneOf:
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            const: generation
+          generation:
+            $ref: '#/components/schemas/TaskStoreGeneration'
+        required: [kind, generation]
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            const: task
+          task:
+            $ref: '#/components/schemas/TaskStoreTask'
+        required: [kind, task]
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            type: string
+            enum: [document, state-document]
+          key:
+            $ref: ./openapi.yaml#/components/schemas/Identifier
+          document:
+            type: string
+            maxLength: 1048576
+        required: [kind, key, document]
+    TaskStorePage:
+      type: object
+      additionalProperties: false
+      properties:
+        scenario:
+          $ref: ./openapi.yaml#/components/schemas/Identifier
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        store:
+          $ref: ./openapi.yaml#/components/schemas/Identifier
+        revision:
+          $ref: '#/components/schemas/Revision'
+        entries:
+          type: array
+          maxItems: 1000
+          items:
+            $ref: '#/components/schemas/TaskStoreEntry'
+        next_cursor:
+          anyOf:
+          - $ref: ./openapi.yaml#/components/schemas/Cursor
+          - type: 'null'
+      required: [scenario, scenario_incarnation, store, revision, entries, next_cursor]
+      allOf:
+      - if:
+          properties:
+            revision:
+              const: 0
+        then:
+          properties:
+            entries:
+              maxItems: 0
+            next_cursor:
+              type: 'null'
+      - if:
+          properties:
+            next_cursor:
+              type: string
+        then:
+          properties:
+            entries:
+              minItems: 1
+      description: A page of a consistent task-store snapshot. Revision guards the complete store, including entries
+        on other pages. Revision 0 means no write has occurred. After any write the revision stays positive, even
+        if mutable state documents are deleted and the store becomes empty again.
+      examples:
+      - scenario: demo
+        scenario_incarnation: 00000000-0000-4000-8000-000000000002
+        store: generated-tasks
+        revision: 0
+        entries: []
+        next_cursor: null
+      - scenario: demo
+        scenario_incarnation: 00000000-0000-4000-8000-000000000002
+        store: generated-tasks
+        revision: 2
+        entries:
+        - kind: generation
+          generation:
+            generation: 0
+            source_record_ids: [record-1]
+            candidates: null
+            is_complete: false
+        - kind: state-document
+          key: generator-state
+          document: '{"generation":0}'
+        next_cursor: null
     GenerationBegin:
       type: object
       additionalProperties: false
@@ -3367,8 +3768,8 @@ components:
         source_record_ids:
           type: array
           items:
-            type: string
-            minLength: 1
+            $ref: ./openapi.yaml#/components/schemas/Identifier
+          uniqueItems: true
           maxItems: 1000
       required:
       - action
@@ -3425,6 +3826,7 @@ components:
         reason:
           type: string
           minLength: 1
+          maxLength: 65536
       required:
       - action
       - generation
@@ -3451,8 +3853,7 @@ components:
           - write-document
           - write-state-document
         key:
-          type: string
-          minLength: 1
+          $ref: ./openapi.yaml#/components/schemas/Identifier
         document:
           type: string
           maxLength: 1048576
@@ -3467,8 +3868,7 @@ components:
         action:
           const: delete-state-document
         key:
-          type: string
-          minLength: 1
+          $ref: ./openapi.yaml#/components/schemas/Identifier
       required:
       - action
       - key
@@ -3506,7 +3906,8 @@ components:
       oneOf: *id002
       description: Control uses control_claim. Samples workers use claim/queue/task_id for generation actions authorized
         by the exact generate_tasks payload, trainer, store and generation; document operations remain Control-owned.
-        Both paths CAS expected_revision and scenario incarnation.
+        Both paths CAS expected_revision and scenario incarnation. Reject an action before mutation if its resulting
+        entry violates TaskStoreEntry or cannot fit a complete single-entry TaskStorePage within the response limit.
     EvaluationRequest:
       type: object
       additionalProperties: false
@@ -4302,8 +4703,7 @@ components:
             metrics:
               loss: 0.25
           error: null
-          metrics:
-            loss: 0.25
+          metrics: {}
           checkpoint_progress:
             queue: jobs
             task_id: job:demo:1
@@ -4375,12 +4775,16 @@ components:
           $ref: ./openapi.yaml#/components/schemas/TaskClaim
         control_claim:
           $ref: '#/components/schemas/OwnerLeaseClaim'
+        cleanup_intent:
+          $ref: '#/components/schemas/ExecutionCleanupClaim'
       required:
       - identity
       - expected_revision
       description: 'Exactly one authority: original worker recorded_claim or current Control owner claim. The original
         worker may use its expired recorded token only for exact-run cleanup, never task writes. Control uses its
-        own claim and the server-stored execution binding; it never reads worker secrets.'
+        own claim and the server-stored execution binding; it never reads worker secrets. Automatic Control
+        reconciliation also supplies cleanup_intent, whose revision and exact binding Data compares atomically.
+        Adoption supersedes the old intent; its stale cleanup CAS cannot stop the adopted execution.'
       oneOf:
       - required:
         - recorded_claim
@@ -4534,6 +4938,19 @@ components:
       - manifest_sha256
       - files
       - next_cursor
+      allOf:
+      - if:
+          properties:
+            files:
+              maxItems: 0
+        then:
+          properties:
+            next_cursor:
+              type: 'null'
+            resource:
+              properties:
+                size_bytes:
+                  const: 0
       description: Files ordered by normalized path. Cursor binds resource identity, manifest digest and authorization;
         its scope cannot change between pages. This manifest retains size, file digest and executable bits independently
         of expiring transfer grants.
@@ -4543,7 +4960,7 @@ components:
           scenario: demo
           scenario_incarnation: 00000000-0000-4000-8000-000000000002
           kind: artifact-content
-          sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
           size_bytes: 12
         manifest_sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
         files:
@@ -4552,6 +4969,16 @@ components:
           sha256: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
           executable: false
         next_cursor: opaque-manifest-page-2
+      - resource:
+          resource_id: resource-empty
+          scenario: demo
+          scenario_incarnation: 00000000-0000-4000-8000-000000000002
+          kind: artifact-content
+          sha256: 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945
+          size_bytes: 0
+        manifest_sha256: 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945
+        files: []
+        next_cursor: null
     ExecutionLookup:
       type: object
       additionalProperties: false
@@ -4660,207 +5087,245 @@ components:
       - type: object
         additionalProperties: false
         properties:
-          outcome:
-            const: succeeded
-          result:
-            $ref: ./messages.schema.json#/$defs/JobResult
-        required:
-        - outcome
-        - result
+          outcome: {const: succeeded}
+          result: {$ref: './messages.schema.json#/$defs/JobResult'}
+        required: [outcome, result]
       - type: object
         additionalProperties: false
         properties:
-          outcome:
-            const: failed
-          error:
-            $ref: ./openapi.yaml#/components/schemas/Problem
-          metrics:
-            $ref: '#/components/schemas/JsonObject'
-        required:
-        - outcome
-        - error
-        - metrics
-      description: Exactly one backend business outcome. Success preserves job-wide metrics via JobResult, not an
-        inference from checkpoints. Failure preserves structured Problem and failed metrics; Data applies its retryable
-        flag using the existing failure budget.
+          outcome: {const: succeeded}
+          result_resource: {$ref: '#/components/schemas/JobResultReference'}
+        required: [outcome, result_resource]
+      - type: object
+        additionalProperties: false
+        properties:
+          outcome: {const: failed}
+          error: {$ref: './openapi.yaml#/components/schemas/Problem'}
+          metrics: {$ref: '#/components/schemas/JsonObject'}
+        required: [outcome, error, metrics]
+      - type: object
+        additionalProperties: false
+        properties:
+          outcome: {const: failed}
+          error: {$ref: './openapi.yaml#/components/schemas/Problem'}
+          metrics_resource: {$ref: '#/components/schemas/JobMetricsReference'}
+        required: [outcome, error, metrics_resource]
+      description: Inline result/error/metrics together encode to at most 1 MiB; larger supported JobResult or failed
+        metrics use finalized immutable resources, never a fabricated field inside canonical metrics. Problem
+        remains bounded inline (at most 64 KiB encoded); an oversized diagnostic uses a bounded error plus ordinary
+        diagnostic resources. Data verifies resource scope, digest and exact JSON schema before any commit. Success
+        installs either canonical ResultMessage or the transport StoredResult reference on the task. Failure keeps
+        the structured error on the task and pins any metrics_resource in the execution; clients materialize those
+        metrics through execution lookup instead of assuming task.metadata contains the large value. In the same
+        failure transaction clear any prior attempt's inline failed-metrics metadata when metrics_resource is used;
+        the current exact execution attempt is authoritative. Never expose an older attempt's metrics as this failure.
       examples:
-      - *id008
+      - outcome: succeeded
+        result: {state: finished, metrics: {loss: 0.25}}
       - outcome: failed
-        error:
-          code: backend_failed
-          message: Training backend failed
-          retryable: false
-          details: {}
-        metrics:
-          loss: 0.9
+        error: {code: backend_failed, message: Training backend failed, retryable: false, details: {}}
+        metrics: {loss: 0.9}
+      - outcome: succeeded
+        result_resource:
+          resource_id: job-result-demo-1
+          scenario: demo
+          scenario_incarnation: 00000000-0000-4000-8000-000000000002
+          kind: job-result
+          sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          size_bytes: 2097152
     ExecutionTerminal:
       type: object
       additionalProperties: false
       properties:
-        outcome:
-          type: string
-          enum:
-          - succeeded
-          - failed
-          - terminated
-          - never-started
+        outcome: {type: string, enum: [succeeded, failed, terminated, never-started]}
         result:
           anyOf:
-          - $ref: ./messages.schema.json#/$defs/JobResult
-          - type: 'null'
+          - {$ref: './messages.schema.json#/$defs/JobResult'}
+          - {type: 'null'}
+        result_resource: {$ref: '#/components/schemas/JobResultReference'}
         error:
           anyOf:
-          - $ref: ./openapi.yaml#/components/schemas/Problem
-          - type: 'null'
-        metrics:
-          $ref: '#/components/schemas/JsonObject'
-        checkpoint_progress:
-          $ref: '#/components/schemas/TaskProgressPrefix'
-        closure:
-          $ref: '#/components/schemas/BackendClosure'
-        recorded_at:
-          type: string
-          format: date-time
-      required:
-      - outcome
-      - result
-      - error
-      - metrics
-      - checkpoint_progress
-      - closure
-      - recorded_at
-      description: Data-created durable outcome bound to ExecutionView identity, task incarnation and attempt. completed
-        uses succeeded/failed; stopped uses terminated/never-started. Success has JobResult and no error; failure
-        has Problem and no result; cleanup outcomes have neither. recorded_at uses server time. Never synthesize
-        whole-job metrics from checkpoint metrics.
+          - {$ref: './openapi.yaml#/components/schemas/Problem'}
+          - {type: 'null'}
+        metrics: {$ref: '#/components/schemas/JsonObject'}
+        metrics_resource: {$ref: '#/components/schemas/JobMetricsReference'}
+        checkpoint_progress: {$ref: '#/components/schemas/TaskProgressPrefix'}
+        closure: {$ref: '#/components/schemas/BackendClosure'}
+        recorded_at: {type: string, format: date-time}
+      required: [outcome, result, error, metrics, checkpoint_progress, closure, recorded_at]
+      description: Durable exact-execution outcome. Inline result/error/metrics together are bounded to 1 MiB and
+        error alone to 64 KiB; larger supported data uses a validated pinned resource. Success carries its metrics
+        only inside result or result_resource, so terminal.metrics is empty and never duplicates them. Failure has
+        inline metrics or metrics_resource; cleanup has neither business result nor metrics. References remain pinned
+        through task/execution retention and unresolved cleanup, even when task retries clear its result. Bytes decode
+        to the existing JobResult or JsonObject schema; canonical message parsers are unchanged.
       allOf:
-      - if:
-          properties:
-            outcome:
-              const: succeeded
+      - if: {properties: {outcome: {const: succeeded}}}
         then:
           properties:
-            result:
-              $ref: ./messages.schema.json#/$defs/JobResult
-            error:
-              type: 'null'
-      - if:
-          properties:
-            outcome:
-              const: failed
+            error: {type: 'null'}
+            metrics: {type: object, maxProperties: 0}
+          not: {required: [metrics_resource]}
+          oneOf:
+          - properties: {result: {$ref: './messages.schema.json#/$defs/JobResult'}}
+            not: {required: [result_resource]}
+          - properties: {result: {type: 'null'}}
+            required: [result_resource]
+      - if: {properties: {outcome: {const: failed}}}
         then:
           properties:
-            error:
-              $ref: ./openapi.yaml#/components/schemas/Problem
-            result:
-              type: 'null'
-      - if:
-          properties:
-            outcome:
-              enum:
-              - terminated
-              - never-started
+            error: {$ref: './openapi.yaml#/components/schemas/Problem'}
+            result: {type: 'null'}
+          not: {required: [result_resource]}
+          if: {required: [metrics_resource]}
+          then: {properties: {metrics: {type: object, maxProperties: 0}}}
+      - if: {properties: {outcome: {enum: [terminated, never-started]}}}
         then:
           properties:
-            result:
-              type: 'null'
-            error:
-              type: 'null'
+            result: {type: 'null'}
+            error: {type: 'null'}
+            metrics: {type: object, maxProperties: 0}
+          not:
+            anyOf:
+            - {required: [result_resource]}
+            - {required: [metrics_resource]}
     ExecutionCompletionResult:
       type: object
       additionalProperties: false
       properties:
-        execution:
-          $ref: '#/components/schemas/ExecutionView'
-        task:
-          $ref: ./openapi.yaml#/components/schemas/Task
-      required:
-      - execution
-      - task
-      description: Both projections from the same commit. Successful completion finishes the task; failure applies
-        retry/permanent-failure policy atomically. No new claim or attempt is charged by this operation.
+        execution_id: {type: string, minLength: 1, maxLength: 1024}
+        execution_revision: {$ref: '#/components/schemas/Revision'}
+        execution_state: {const: completed}
+        task_id: {type: string, minLength: 1, maxLength: 1024}
+        task_incarnation: {type: string, format: uuid}
+        task_revision: {$ref: '#/components/schemas/Revision'}
+        task_state: {type: string, enum: [finished, failed, queued]}
+        outcome: {type: string, enum: [succeeded, failed]}
+      required: [execution_id, execution_revision, execution_state, task_id, task_incarnation, task_revision,
+        task_state, outcome]
+      description: Bounded IDs/revisions/states from the single commit; no result, request payload or metrics are
+        copied into the replay receipt. Success means task finished; failure may queue a retry under budget. Read
+        the execution/task for the inline outcome or immutable resource reference. Replaying this receipt allocates
+        no attempt and never repeats an external effect.
+      allOf:
+      - if: {properties: {outcome: {const: succeeded}}}
+        then: {properties: {task_state: {const: finished}}}
+      - if: {properties: {outcome: {const: failed}}}
+        then: {properties: {task_state: {enum: [failed, queued]}}}
       examples:
-      - execution:
-          identity:
-            backend: tinker
-            execution_id: exampleexecution1
-            run_scope: tinker:demo
-          queue: jobs
-          task_id: job:demo:1
-          task_incarnation: 00000000-0000-4000-8000-000000000002
-          attempt: 1
-          worker_id: training-worker-1
-          revision: 3
-          state: completed
-          terminal:
-            outcome: succeeded
-            result:
-              state: finished
-              metrics:
-                loss: 0.25
-            error: null
-            metrics:
-              loss: 0.25
-            checkpoint_progress:
-              queue: jobs
-              task_id: job:demo:1
-              incarnation: 00000000-0000-4000-8000-000000000002
-              count: 1
-            closure:
-              receipt: backend:exampleexecution1:closed:7
-              closed_to_starts: true
-            recorded_at: '2026-12-13T18:00:10Z'
-          stop_generation: null
-        task:
-          queue: jobs
-          task_id: job:demo:1
-          incarnation: 00000000-0000-4000-8000-000000000002
-          scenario: demo
-          message:
-            kind: training_job:tinker
-            payload:
-              backend: tinker
-              start: snapshot:{"revision":"artifact-a1","root":null}
-              data:
-                data_id: demo:data:1
-                uri: s3://reef-example/job-data
-                key: demo/data/1
-                sample_count: 1
-                kind: trajectory
-              parameters: {}
-              request: null
-              component: weights
-              previous_job_id: null
-              train_from_artifact_id: artifact-a1
-              model: null
-          state: finished
-          revision: 5
-          serial_key: demo:weights
-          available_at: '2026-12-13T18:00:00Z'
-          deadline_at: null
-          created_at: '2026-12-13T18:00:00Z'
-          started_at: '2026-12-13T18:00:00Z'
-          ended_at: '2026-12-13T18:00:10Z'
-          attempt: 1
-          worker_id: null
-          lease_expires_at: null
-          run_scope: tinker:demo
-          failure_budget:
-            max_attempts: 3
-            charged_attempts: 1
-          release_count: 0
-          deferral_count: 0
-          terminal_reason: null
-          error: null
-          result:
-            kind: training_job:tinker
-            result:
-              state: finished
-              metrics:
-                loss: 0.25
-          metadata: {}
-          progress_count: 1
-          submission_mode: append
+      - execution_id: exampleexecution1
+        execution_revision: 3
+        execution_state: completed
+        task_id: job:demo:1
+        task_incarnation: 00000000-0000-4000-8000-000000000002
+        task_revision: 5
+        task_state: finished
+        outcome: succeeded
+    JobResultReference:
+      allOf:
+      - $ref: '#/components/schemas/ResourceRef'
+      - properties:
+          kind: {const: job-result}
+          size_bytes: {type: integer, minimum: 0, maximum: 67108864}
+          resource_id: {type: string, minLength: 1, maxLength: 1024}
+          scenario: {type: string, minLength: 1, maxLength: 1024}
+      description: Finalized immutable resource containing exactly result.json, whose UTF-8 JSON parses as the
+        existing JobResult. Data validates its manifest, checksum, owner/scenario and JSON schema before installing
+        the reference; it never accepts a URI supplied as a metric. Size is at most 64 MiB of decoded UTF-8 JSON.
+        Inline values above the 1 MiB execution budget use this reference; larger unsupported values must be detected
+        in adapter/configuration preflight and stored as diagnostic content with a bounded result_size_unsupported
+        failure rather than leaving the task unset. Pin bytes through task/execution retention and pending cleanup.
+        A client downloads the resource and runs the same canonical message parser; no message schema is changed.
+      examples:
+      - resource_id: job-result-demo-1
+        scenario: demo
+        scenario_incarnation: 00000000-0000-4000-8000-000000000002
+        kind: job-result
+        sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        size_bytes: 2097152
+    JobMetricsReference:
+      allOf:
+      - $ref: '#/components/schemas/ResourceRef'
+      - properties:
+          kind: {const: job-result}
+          size_bytes: {type: integer, minimum: 0, maximum: 67108864}
+          resource_id: {type: string, minLength: 1, maxLength: 1024}
+          scenario: {type: string, minLength: 1, maxLength: 1024}
+      description: Finalized immutable resource containing exactly metrics.json, a finite JsonObject of failed-job
+        metrics, at most 64 MiB decoded UTF-8 JSON. It has the same scope/checksum/retention checks as JobResultReference.
+        The reference lives on ExecutionTerminal, not inside canonical JobResult metrics. Control materializes it
+        through execution lookup when failed metrics do not fit inline. The execution error remains bounded inline.
+    ServingRecoveryScope:
+      type: object
+      additionalProperties: false
+      properties:
+        scenario: {type: string, minLength: 1, maxLength: 1024}
+        scenario_incarnation: {$ref: '#/components/schemas/Incarnation'}
+        expected_revision: {$ref: '#/components/schemas/Revision'}
+        names:
+          type: array
+          minItems: 0
+          maxItems: 1000
+          uniqueItems: true
+          items: {type: string, minLength: 1, maxLength: 1024}
+      required: [scenario, scenario_incarnation, expected_revision, names]
+      description: Explicit scenario and subset of route-map keys, not endpoint model names. Empty names permits
+        desired-selection recovery without invalidation, including addressless runtimes. Missing verification
+        invalidates only these names. Other routes, even in the same scenario, remain unchanged. A 1001-route deployment can
+        reconcile 1000 keys then the remaining key using a fresh revision without dropping the unprocessed route.
+    ExecutionCleanupClaim:
+      type: object
+      additionalProperties: false
+      properties:
+        intent_id: {type: string, minLength: 1, maxLength: 1024}
+        expected_revision: {$ref: '#/components/schemas/Revision'}
+      required: [intent_id, expected_revision]
+    ExecutionCleanupIntent:
+      type: object
+      additionalProperties: false
+      properties:
+        intent_id: {type: string, minLength: 1, maxLength: 1024}
+        revision: {$ref: '#/components/schemas/Revision'}
+        identity: {$ref: '#/components/schemas/ExecutionIdentity'}
+        execution_revision: {$ref: '#/components/schemas/Revision'}
+        task_id: {type: string, minLength: 1, maxLength: 1024}
+        task_incarnation: {type: string, format: uuid}
+        binding_attempt: {type: integer, minimum: 1}
+        reason: {type: string, enum: [released, lease_expired, cancelled, deadline_exceeded, attempts_exhausted,
+            scenario_deleted, infrastructure_failure]}
+        policy: {type: string, enum: [reconsider, stop_required, stopping]}
+        created_at: {type: string, format: date-time}
+      required: [intent_id, revision, identity, execution_revision, task_id, task_incarnation, binding_attempt,
+        reason, policy, created_at]
+      description: Durable reconciliation obligation for this exact execution binding, never a reusable job ID.
+        reconsider allows Control to arrange adoption or CAS stop; stop_required forbids adoption, and stopping
+        awaits backend closure. Policy is rechecked against current task and binding inside the mutation. Intent
+        and binding remain pinned across task retention, worker loss and Data restart until adoption supersedes
+        this binding or closure settles cleanup. Stop-token takeover leaves the obligation intact.
+      examples:
+      - intent_id: cleanup-exampleexecution1-attempt1
+        revision: 1
+        identity: {backend: tinker, execution_id: exampleexecution1, run_scope: 'tinker:demo'}
+        execution_revision: 2
+        task_id: job:demo:1
+        task_incarnation: 00000000-0000-4000-8000-000000000002
+        binding_attempt: 1
+        reason: lease_expired
+        policy: reconsider
+        created_at: '2026-12-13T18:01:00Z'
+    ExecutionCleanupPage:
+      type: object
+      additionalProperties: false
+      properties:
+        intents:
+          type: array
+          maxItems: 1000
+          items: {$ref: '#/components/schemas/ExecutionCleanupIntent'}
+        next_cursor:
+          anyOf:
+          - {type: string, minLength: 1, maxLength: 2048}
+          - {type: 'null'}
+      required: [intents, next_cursor]
     ServingStopReconciliation:
       type: object
       additionalProperties: false
@@ -4900,9 +5365,20 @@ x-reef-global-invariants:
   response and durable replay receipt, including repeated nested results, against the 64 MiB response limit.
   Every emitted change must also fit a complete one-event ChangePage under the same limit. Exceeding either
   bound returns 413 limit_exceeded and rolls back the entire mutation; validating each nested Task separately
-  is insufficient. This includes ExecutionCompletionResult, which repeats the result in execution and task.
+  is insufficient. ExecutionCompletionResult uses a compact receipt; inline outcomes use the lower 1 MiB
+  execution budget and immutable references above it, so a successfully completed backend can be settled without
+  duplicating its large result in the acknowledgement.
 - No transaction claims atomicity across HTTP, Git and object storage. Stage bytes, validate them, then commit metadata
   with durable recovery intent.
+- >-
+  Before reserving an execution or permitting backend start, Data reserves terminal-projection headroom: every
+  task/read/change envelope must still fit its byte cap after inserting the maximum bounded result reference or
+  64 KiB Problem, terminal timestamps and required metadata. Data-issued result-reference identifiers are bounded
+  to 1024 characters. Subsequent nonterminal metadata/progress/state/diagnostic writes must preserve that headroom.
+  Use inline completion only
+  when every resulting projection fits; otherwise use a validated result/metrics resource even below the 1 MiB
+  inline ceiling. Reject inadequate headroom before backend start, not after a successful backend becomes
+  impossible to settle. References leave canonical message payloads unchanged.
 - Bulk data is passed by immutable references; JSON batches have explicit limits. Providers retain their request
   payload keys.
 - Data never calls Control or worker HTTP endpoints to complete a storage operation. Durable queue/outbox intents

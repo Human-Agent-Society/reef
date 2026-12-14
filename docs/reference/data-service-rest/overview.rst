@@ -100,10 +100,14 @@ The normal asynchronous flow
      D-->>C: Task identity and queued state
      W->>D: POST /queues/jobs/claims (long poll)
      D->>D: Atomically assign eligible task and lease
-     D-->>W: Typed payload, previous progress, lease
+     D-->>W: Typed payload, progress count, lease
      W->>D: POST .../start with claim
-     W->>D: Lookup or reserve exact backend execution
+     W->>D: GET .../progress for the exact task incarnation
+     D-->>W: Prior checkpoint entries in bounded pages
+     W->>D: Reserve exact backend execution
      W->>D: Read inputs and restore checkpoints
+     W->>W: Start backend using the reserved identity
+     W->>D: POST /executions/{id}/started after backend starts
      loop While executing
        W->>D: POST .../heartbeat
        W->>D: Publish durable checkpoint content
@@ -113,7 +117,7 @@ The normal asynchronous flow
      end
      W->>D: POST /executions/{id}/finished with claim and result
      D->>D: Commit execution outcome and task result together
-     D-->>W: Finished task
+     D-->>W: Committed execution and task revisions
      C->>D: GET /changes after saved cursor
      D-->>C: Finished task change
      C->>D: Read result; commit or schedule next work
@@ -247,6 +251,15 @@ only in responses to their owner and must be redacted from logs. Business
 mutations compare the expected revision and validate the claim inside the
 same transaction. Heartbeats do not change the business revision. A concurrent
 progress update can require rereading the task and retrying a distinct change.
+
+Training completion returns a compact receipt identifying the committed task
+and execution revisions. Small outcomes remain inline. Larger outcomes use a
+finalized immutable resource: the task result carries its kind and
+``result_resource`` instead of the inline result. Data validates and pins that
+resource; readers fetch and verify its content before passing the original
+``JobResult`` to the existing message parser. See the
+`execution result contract <resources.rst#training-executions-cannot-use-a-read-then-cancel-sequence>`__
+for the inline limit, failed metrics and resource retention rules.
 
 Failures return a structured error with a stable code, message and request ID.
 Callers branch on the code, not on an English error sentence. The OpenAPI
@@ -443,8 +456,12 @@ and the accepted compatibility window belong in the implementation PRs.
 
    * - Case
      - Required observation
-   * - Lost submit, claim, progress and completion responses
+   * - Lost submit, progress and completion responses
      - Retry returns the accepted outcome without duplicate work or progress
+   * - Lost claim response while all original assignments remain live
+     - Retry with the same key returns the original assignments without allocating more work
+   * - Lost claim response after an original assignment expires or is replaced
+     - Retry with the same key returns ``409 lease_lost`` and makes no new assignment
    * - Worker disappears after execution completion commits, before receiving its reply
      - The durable execution outcome and task result agree without charging another attempt
    * - Lease expiry before reclaim; old worker after replacement

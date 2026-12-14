@@ -3398,11 +3398,20 @@
                   {
                     "kind": "trajectory",
                     "trajectory": {
-                      "schema_version": "ATIF-v1.0",
-                      "agent": {},
+                      "schema_version": "ATIF-v1.7",
+                      "agent": {
+                        "name": "example-agent"
+                      },
                       "steps": [
                         {
-                          "step_id": 1
+                          "step_id": 1,
+                          "source": "user",
+                          "message": "What is 2 + 2?"
+                        },
+                        {
+                          "step_id": 2,
+                          "source": "agent",
+                          "message": "4."
                         }
                       ]
                     },

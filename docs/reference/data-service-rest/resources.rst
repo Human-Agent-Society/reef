@@ -147,6 +147,12 @@ retention must not silently become successful consumption. The source contract i
 and the payload fields remain those of
 `AgentRecord <https://github.com/Human-Agent-Society/reef/blob/main/reef/core/records_types.py>`_.
 
+``next_cursor`` continues a fixed snapshot; ``resume_cursor`` preserves the
+scanned position for later polling after that snapshot ends. Resume cursors bind
+the incarnation and visibility. ``RecordLoss`` contains cumulative eviction
+totals, not page-relative gaps or a consumption watermark; its last sequence
+must never skip retained records in the middle of a replay.
+
 Serving is one domain transaction
 --------------------------------
 
@@ -205,6 +211,13 @@ claim or retry budget and authorizes no unrelated endpoint cleanup.
 
 ``POST /serving/recover`` lets a new inference owner retain verified existing
 routes and requeue the latest desired work. It cannot publish unverified routes.
+Each request names explicit scenario incarnations, serving revisions and route
+keys, with at most 1,000 keys total. Only named keys omitted from verification
+are invalidated; every route outside the scope remains unchanged. Desired work
+is recovered only for explicitly scoped scenarios: their latest completed
+non-withdrawal selection is requeued even when all routes were kept. Empty
+route-key lists support selections without routes. Larger deployments use
+multiple batches and refreshed revisions, never a truncated global inventory.
 The engine control path must also enforce the owner epoch; SQL fencing alone
 cannot stop an old process from sending external engine commands.
 
@@ -221,11 +234,16 @@ sizes, checksums, and executable flags. Data issues short-lived grants for those
 files only. A grant can target object storage or a Data-hosted streaming URL.
 Finalization verifies every file and returns an immutable ``ResourceRef``.
 The request never carries a server-local directory or arbitrary download URL.
+Data returns ``manifest_sha256`` in the upload session; the client echoes that
+value at finalization instead of inventing a manifest serialization algorithm.
 
 ``GET /resources/{resource_id}/manifest`` returns up to 1,000 files per page,
 including each path, byte size, digest and executable flag. Its cursor binds the
 immutable resource and manifest digest. Follow it until ``next_cursor`` is null;
 a 1,001-file upload remains fully readable in two or more pages.
+An empty finalized resource has one page with ``files: []`` and
+``next_cursor: null``. Its resource checksum identifies the immutable manifest;
+per-file checksums remain in manifest entries.
 
 Control publishes finalized content through
 ``POST /scenarios/{scenario}/artifact-publications``. Each component names
@@ -233,6 +251,9 @@ exactly one finalized resource or existing artifact. Data first records an
 operation intent, then makes durable immutable Git/object snapshots. Publication
 can return ``pending``; its GET endpoint resolves ambiguous responses. ``ready``
 means durable content exists, not that the artifact is active or committed.
+If the initial ``202`` response was lost before the client learned the
+publication ID, retry the original POST with its original key and body to recover
+that ID. Then poll its GET endpoint; a client must not guess an operation ID.
 
 Control then calls ``POST /scenarios/{scenario}/commits``. Data checks the live
 Control claim, scenario incarnation, expected commit number, publication, and
@@ -292,6 +313,20 @@ outcomes, including runs created by the vanished worker. It discloses no stop
 token and grants no authority to cancel. Adoption still compares the execution
 revision; a stale lookup cannot bypass a newer owner or a stop reservation.
 
+Data atomically records an exact-binding cleanup intent when release, expiry,
+cancellation, deadline, exhaustion or scenario deletion revokes execution
+authority. Its restartable expiry sweeper does the same for elapsed leases.
+Control's execution reconciler scans ``GET /execution-cleanup-intents`` on
+startup and each round. The intent, binding and task tombstone survive worker
+loss and retention until adoption supersedes that binding or cleanup completes.
+
+Terminal tasks, deadlines, cancellation and deletion forbid adoption. For an
+ordinary-expiry orphan, live Control may arrange adoption or choose stop, using
+the exact intent and execution revisions. Adoption committed first invalidates
+the stale cleanup intent; stop committed first blocks adoption until closure.
+An expired worker cannot make this Control policy decision or kill a potential
+same-scope adopter. No worker-memory list is the only cleanup record.
+
 Adoption and stop reservation compare the execution revision and exact task
 incarnation/attempt in the same SQL transaction. Stop reservation changes the
 execution to ``stopping`` and returns a stop token. Adoption and new starts for
@@ -314,12 +349,37 @@ task revision and accepted progress count, stores the typed execution outcome,
 and applies it to the matching task. Success finishes the task; failure applies
 the existing retry budget and failed-metrics rules. Generic task completion is
 not a second step for an execution-bound job.
+Generic ``/fail`` also rejects a natural backend outcome once an execution is
+bound. It remains available for pre-reservation failures and tasks without a
+backend execution. HTTP trouble does not mean the backend failed.
 
 ``ExecutionView.terminal`` exposes success/failure, the exact ``JobResult`` or
 structured error, job-wide metrics, and a retained checkpoint-progress prefix.
 Readers page that immutable prefix through the task API; they do not reconstruct
 job-wide metrics from checkpoints. Cleanup outcomes are distinguished as
 ``terminated`` or ``never-started`` and carry no successful task result.
+
+The finish acknowledgement contains only execution/task IDs, revisions, states
+and the outcome. It does not duplicate either large projection. Inline execution
+result/error/metrics are limited to 1 MiB combined; success metrics occur only
+inside ``JobResult``. Larger supported results use a finalized ``job-result``
+resource containing ``result.json`` with the unchanged canonical ``JobResult``.
+``Task.result`` then uses the explicit transport ``{kind, result_resource}``
+variant. Clients materialize it before invoking the existing message parser.
+
+Large failed metrics use ``metrics.json`` through ``metrics_resource`` on the
+exact execution. Data clears prior-attempt inline metrics in the same failure
+transaction. Errors remain bounded to 64 KiB; each supported result/metrics file
+is at most 64 MiB. Adapter preflight must check these limits. Larger unsupported
+output is retained as diagnostics and reported as a bounded
+``result_size_unsupported`` failure, not an unsettled successful task.
+
+Data verifies resource scope, manifest/file checksums and JSON shape before
+commit, then pins bytes through task/execution retention and unresolved cleanup.
+Execution reservation checks terminal-projection headroom in every task/read/event
+envelope before backend start. Later writes preserve it. Even a small result uses
+a reference if the inline projection would exceed its limit. Result-reference
+identifiers are bounded; no invented key inside metrics carries the reference.
 
 A crash after the atomic finish leaves both projections committed, even with
 ``max_attempts=1``. The caller replays its key or reads the task and execution;
@@ -408,6 +468,10 @@ machine in
 `TaskStore <https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/data/tasks.py>`_.
 Samples workers may change only the generation authorized by their task.
 They pass finalized file references instead of local directories.
+The matching internal GET returns a paged coherent snapshot of generations,
+candidates, tasks, documents and state documents plus its CAS revision. Revision
+zero represents an unused empty store. Actions compare that revision and advance
+it with the mutation; existing public read formats remain unchanged.
 
 Parent evaluation admission and transitions remain Control-owned, as in
 `artifact_evaluations.py <https://github.com/Human-Agent-Society/reef/blob/main/reef/control/operations/artifact_evaluations.py>`_

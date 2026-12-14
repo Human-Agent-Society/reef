@@ -178,7 +178,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
 const navigated = new Set<string>(navigationSources.flatMap((group) => group.files));
 // Pages live in one directory per navigation section, so a page's path names
 // its section and the URL follows the path.
-const sectionDirectories = ["getting-started", "user-guide", "user-guide/recipes", "developer-guide", "reference", "concepts", "contributing"];
+const sectionDirectories = ["getting-started", "user-guide", "user-guide/recipes", "developer-guide", "reference", "reference/data-service-rest", "concepts", "contributing"];
 const navigableSources = [
   ...readdirSync(docsRoot),
   ...sectionDirectories.flatMap((directory) =>

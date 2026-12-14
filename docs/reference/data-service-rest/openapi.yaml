@@ -38,7 +38,13 @@ info:
     possible, in the transaction that writes the task and event. Reject an oversized write with 413 and no state
     or event change. Multi-event responses may shorten pages but must never skip an unreadable event or advance
     past one. Migration must verify every retained event and task before enabling the feed; over-limit legacy identities/events
-    need an explicit disposition.'
+    need an explicit disposition. If a nonterminal execution binding exists when release, lease expiry, cancellation,
+    deadline or scenario closure revokes its task authority, Data atomically creates or coalesces a durable ExecutionCleanupIntent
+    for that exact binding in the same SQL transaction. The Control execution reconciler discovers it through GET
+    /execution-cleanup-intents in domain-openapi.yaml and uses its CAS adoption/stop protocol. Preserve adoptable
+    execution state until that protocol chooses adoption or stop; a task transition alone neither clears the binding
+    nor proves backend termination. A newer task claim cannot start another backend run merely because the previous
+    task lease ended.'
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 servers:
 - url: /internal/v1
@@ -135,7 +141,9 @@ paths:
         endpoint stop fence described in domain-openapi.yaml. A referenced or already fenced endpoint is ineligible;
         do not return it as claimed. The fence binds the receiver URL/model_name, runtime identity and stop generation;
         publication, reuse and new startup remain blocked until definite unload or authorized owner reconciliation.
-        Lease expiry, task cancellation or worker loss alone cannot clear it.'
+        Lease expiry, task cancellation or worker loss alone cannot clear it. Expiring or requeueing an old task
+        attempt does not complete its execution. Existing execution bindings remain fenced until the domain cleanup/adoption
+        protocol resolves them; a new task claim alone never authorizes a second backend start.'
       responses:
         '200':
           description: Committed outcome.
@@ -284,7 +292,9 @@ paths:
       operationId: readTaskProgress
       summary: Read a page of task progress
       description: Read durable checkpoint and other progress entries for an exact incarnation. Entry numbers are
-        stable across worker attempts; task recreation cannot reuse them under the old incarnation.
+        stable across worker attempts; task recreation cannot reuse them under the old incarnation. after is exclusive.
+        Resume with after=next_number unchanged; never add one. On an empty page next_number echoes after (initially
+        -1).
       responses:
         '200':
           description: Committed outcome.
@@ -308,6 +318,7 @@ paths:
       - name: after
         in: query
         schema: {type: integer, minimum: -1, default: -1}
+        description: Exclusive last-read number; start at -1 and pass response next_number unchanged to resume.
       - {$ref: '#/components/parameters/Limit'}
   /queues/{queue}/tasks/{task_id}/complete:
     parameters:
@@ -354,10 +365,12 @@ paths:
     - {$ref: '#/components/parameters/TaskId'}
     post:
       operationId: failTask
-      summary: Report an execution failure
-      description: Apply permanent/retryable classification and failure budget in one transaction. A cancelled,
-        expired or superseded attempt cannot report a late result. Generic mutations of inference-owner are forbidden;
-        use domain leases.
+      summary: Report failure before an execution reservation
+      description: Validate the live claim and revision, then atomically verify that this attempt has no execution
+        reservation/binding before applying failure classification and budget. An execution-bound success or failure
+        uses /executions/{execution_id}/finished; this route rejects it with 409 domain_operation_required, without
+        altering either projection. A cancelled, expired or superseded attempt cannot report a late result. Generic
+        mutations of inference-owner remain forbidden.
       responses:
         '200':
           description: Committed outcome.
@@ -390,7 +403,8 @@ paths:
       summary: Release work without a failure charge
       description: Return owned work to queued for shutdown, missing capacity or explicit hand-back. Preserve all
         recorded progress. A released token is immediately invalid. Generic mutations of inference-owner are forbidden;
-        use domain leases.
+        use domain leases. An existing execution binding survives hand-back and must enter the domain cleanup/adoption
+        reconciliation flow; release does not mean the backend stopped.
       responses:
         '200':
           description: Committed outcome.
@@ -424,7 +438,9 @@ paths:
       description: Check incarnation and revision before atomically setting failed/cancelled and invalidating the
         lease. If completion won the race, return 409 state_conflict. Repeating an already cancelled outcome is
         unchanged. Backend termination is cooperative and may finish later; every late business write is rejected.
-        Generic mutations of inference-owner are forbidden; use domain leases.
+        Generic mutations of inference-owner are forbidden; use domain leases. If an execution is still bound, atomically
+        persist/coalesce its ExecutionCleanupIntent; the Control execution reconciler owns definite backend cleanup,
+        not this response.
       responses:
         '200':
           description: Committed outcome.
@@ -550,7 +566,9 @@ paths:
     get:
       operationId: readTaskLogs
       summary: Read attempt logs
-      description: Read log lines for one exact incarnation and attempt, without exposing lease credentials.
+      description: Read log lines for one exact incarnation and attempt, without exposing lease credentials. after
+        is exclusive. Resume with after=next_number unchanged; never add one. On an empty page next_number echoes
+        after (initially -1).
       responses:
         '200':
           description: Committed outcome.
@@ -578,6 +596,7 @@ paths:
       - name: after
         in: query
         schema: {type: integer, minimum: -1, default: -1}
+        description: Exclusive last-read number; start at -1 and pass response next_number unchanged to resume.
       - {$ref: '#/components/parameters/Limit'}
   /changes:
     parameters:
@@ -993,7 +1012,7 @@ components:
           - {type: 'null'}
         result:
           oneOf:
-          - {$ref: '#/components/schemas/ResultMessage'}
+          - {$ref: '#/components/schemas/StoredResult'}
           - {type: 'null'}
         metadata: {type: object, additionalProperties: true}
         progress_count: {type: integer, minimum: 0}
@@ -1009,7 +1028,9 @@ components:
         immediately; physical termination of a backend process is asynchronous. Read progress through the paginated
         progress resource. JSON task components must fit the 64 MiB response envelope; no content is silently truncated.
         submission_mode is immutable and remains unchanged on release or retry. started_at is stamped on the first
-        claim and never reset by start or retry.
+        claim and never reset by start or retry. A finished result is exactly one inline ResultMessage or the narrowly
+        scoped StoredResult resource form; follow the authenticated immutable resource reference for oversized execution-bound
+        training output.
       allOf:
       - if:
           properties:
@@ -1017,7 +1038,7 @@ components:
               const: finished
         then:
           properties:
-            result: {$ref: '#/components/schemas/ResultMessage'}
+            result: {$ref: '#/components/schemas/StoredResult'}
             terminal_reason: {type: 'null'}
             error: {type: 'null'}
             ended_at: {type: string, format: date-time}
@@ -1124,16 +1145,19 @@ components:
       description: Only record_selection, data_sync, artifact_copy and scenario_delete use generic coalescing. Persist
         submission_mode=coalesce when creating a task; never infer eligibility from a serial key. In one transaction,
         select the oldest queued task with submission_mode=coalesce and the same deployment, queue, serial_key,
-        scenario and message kind. Append-mode tasks are excluded even when all other fields match. If no eligible
-        compatible task exists, create a server-assigned ID with submission_mode=coalesce. Preserve the selected
-        task original payload and advance available_at only earlier. Preserve its deadline and retry budget; explicitly
-        different values conflict while omitted values leave them unchanged. Assigned/running tasks never absorb
-        a request. Serial ordering still includes append-mode tasks, so a new coalesced task cannot jump over earlier
-        work. Legacy rows require explicit eligibility backfill before coalescing is enabled; unknown origin defaults
-        to append.
+        scenario and message kind. For data_sync, compare message.payload.owner explicitly as an additional equality
+        predicate in that transaction; the serial key is not proof of owner equality. Only the same owner can coalesce.
+        A different owner receives a separate task even if a caller reused the same serial key, preserving serial
+        ordering without discarding that owner sync. Append-mode tasks are excluded even when all other fields match.
+        If no eligible compatible task exists, create a server-assigned ID with submission_mode=coalesce. Preserve
+        the selected task original payload and advance available_at only earlier. Preserve its deadline and retry
+        budget; explicitly different values conflict while omitted values leave them unchanged. Assigned/running
+        tasks never absorb a request. Serial ordering still includes append-mode tasks, so a new coalesced task
+        cannot jump over earlier work. Legacy rows require explicit eligibility backfill before coalescing is enabled;
+        unknown origin defaults to append.
       examples:
       - mode: coalesce
-        serial_key: demo:data-sync
+        serial_key: data_sync:demo/example
         scenario: demo
         message:
           kind: data_sync
@@ -1788,7 +1812,9 @@ components:
         returns 409 domain_operation_required. A worker crash after that transaction cannot consume another attempt
         or turn its committed success into attempts_exhausted. For generate_tasks, Data Service compares result.generation
         to the immutable submitted payload.generation inside the completion transaction: they must be exactly equal,
-        including null for delivery-only work; a mismatch returns 422 generation_mismatch without mutation.'
+        including null for delivery-only work; a mismatch returns 422 generation_mismatch without mutation. This
+        generic request accepts only an inline canonical ResultMessage; the resource-backed StoredResult arm is
+        produced exclusively by the atomic execution-finished domain operation.'
       examples:
       - claim:
           token: example-training-opaque-lease-token
@@ -1821,11 +1847,15 @@ components:
         control_claim: {$ref: ./domain-openapi.yaml#/components/schemas/OwnerLeaseClaim}
         error: {$ref: '#/components/schemas/Problem'}
       required: [claim, expected_revision, error]
-      description: The authenticated worker reports whether an execution error is retryable. Invalid typed input
-        and permanent domain refusals must report retryable=false; transient backend failures may report true. Data
-        Service alone applies the stored budget. Retryable errors return to queued while budget remains, otherwise
-        failed/attempts_exhausted; permanent errors give failed/permanent_error. HTTP or database unavailability
-        is not itself a report that the task failed.
+      description: 'Only a current attempt without an execution reservation/binding may use generic failure, including
+        a pre-reservation error or work that never uses a backend execution. Data Service checks that absence in
+        the same transaction as the task mutation; otherwise return 409 domain_operation_required. A reserved backend
+        success or failure must use the atomic /executions/{execution_id}/finished endpoint; its failure outcome
+        reuses the classification and budget policy below, not this route. Invalid typed input and permanent domain
+        refusals report retryable=false; transient failures may report true. Data Service alone applies the stored
+        budget: retryable errors return to queued while budget remains, otherwise failed/attempts_exhausted; permanent
+        errors give failed/permanent_error. HTTP or database unavailability, lease expiry and release do not establish
+        a backend outcome or prove its termination.'
     ReleaseRequest:
       type: object
       additionalProperties: false
@@ -1839,7 +1869,11 @@ components:
       required: [claim, expected_revision, reason]
       description: Give work back without charging a failed attempt. Capacity increases deferral_count and uses
         the configured bounded exponential delay; shutdown/hand-back do not increase that delay. The attempt number
-        is never reused. Metadata keys follow the per-kind allowlist; the run-scope key is server-owned.
+        is never reused. Metadata keys follow the per-kind allowlist; the run-scope key is server-owned. Release
+        relinquishes task authority, not execution ownership or proof of backend termination. Preserve any execution
+        binding for durable domain cleanup/adoption reconciliation; never infer a successful or failed backend outcome
+        from hand-back. The same transaction persists/coalesces ExecutionCleanupIntent; the Control execution reconciler
+        consumes GET /execution-cleanup-intents and resolves adoption versus stop with the domain CAS protocol.
     CancelRequest:
       type: object
       additionalProperties: false
@@ -1920,9 +1954,33 @@ components:
         lines:
           type: array
           items: {$ref: '#/components/schemas/LogLine'}
-        next_number: {type: integer, minimum: 0}
+        next_number: {type: integer, minimum: -1, description: 'GET continuation value for the exclusive after parameter:
+            last returned number, or the request after unchanged when the page is empty. Initial empty reads return
+            -1. Do not add one. On POST append, it is the last contiguous acknowledged log number at commit; older
+            logs still require an initial GET after=-1.'}
         truncated: {type: boolean}
       required: [lines, next_number, truncated]
+      description: Records are returned in increasing number order, strictly greater than request after (default
+        -1). next_number is the last returned record number, not the next unread number; send it unchanged as the
+        next after. An empty page echoes the request after, including -1 for an initially empty stream, so later
+        appends remain visible. Log numbers are scoped to the exact incarnation and attempt. truncated reports the
+        per-attempt retention cap, not whether the page is empty. For append responses, next_number is the last
+        contiguous log number acknowledged at commit; use after=-1 when older logs must also be read.
+      examples:
+      - lines: []
+        next_number: -1
+        truncated: false
+      - lines:
+        - number: 0
+          at: '2026-12-13T18:00:01Z'
+          level: INFO
+          logger: reef.train
+          message: Training execution reserved.
+        next_number: 0
+        truncated: false
+      - lines: []
+        next_number: 0
+        truncated: false
     Change:
       type: object
       additionalProperties: false
@@ -2029,7 +2087,8 @@ components:
           - {type: 'null'}
         progress_count: {type: integer, minimum: 0}
         kind: {$ref: '#/components/schemas/KindIdentifier'}
-        has_result: {type: boolean}
+        has_result: {type: boolean, description: True for either inline or immutable-resource StoredResult; fetch
+            the full task to obtain that representation.}
         submission_mode: {$ref: '#/components/schemas/SubmissionMode'}
       required: [queue, task_id, incarnation, scenario, state, revision, serial_key, available_at, deadline_at,
         created_at, started_at, ended_at, attempt, worker_id, lease_expires_at, run_scope, failure_budget, release_count,
@@ -2066,12 +2125,43 @@ components:
         entries:
           type: array
           items: {$ref: '#/components/schemas/ProgressEntry'}
-        next_number: {type: integer, minimum: 0}
+        next_number: {type: integer, minimum: -1, description: 'GET continuation value for the exclusive after parameter:
+            last returned number, or the request after unchanged when the page is empty. Initial empty reads return
+            -1. Do not add one.'}
         has_more: {type: boolean}
         task_revision: {type: integer, minimum: 1}
       required: [entries, next_number, has_more, task_revision]
-      description: Progress entries are immutable within one task incarnation. Read entries numbered after the given
-        offset; a retry preserves their numbering.
+      description: Records are returned in increasing number order, strictly greater than request after (default
+        -1). next_number is the last returned record number, not the next unread number; send it unchanged as the
+        next after. An empty page echoes the request after, including -1 for an initially empty stream, so later
+        appends remain visible. Progress numbers are immutable across attempts of this exact incarnation. has_more
+        reports whether more entries existed at this read.
+      examples:
+      - entries: []
+        next_number: -1
+        has_more: false
+        task_revision: 1
+      - entries:
+        - entry_id: checkpoint:1
+          number: 0
+          at: '2026-12-13T18:00:05Z'
+          message:
+            kind: training_job:tinker
+            progress:
+              step: 1
+              path: /training/checkpoints/1
+              content: checkpoint-content-1
+              metrics:
+                loss: 0.25
+              changed_parts:
+              - weights
+        next_number: 0
+        has_more: false
+        task_revision: 4
+      - entries: []
+        next_number: 0
+        has_more: false
+        task_revision: 4
     FailureAnnotationRequest:
       type: object
       additionalProperties: false
@@ -2138,3 +2228,23 @@ components:
         properties:
           kind: {$ref: '#/components/schemas/KindIdentifier'}
       description: Canonical typed message with the transport kind length bound. No extra wrapper fields are accepted.
+    StoredResult:
+      oneOf:
+      - {$ref: '#/components/schemas/ResultMessage'}
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            allOf:
+            - {$ref: '#/components/schemas/KindIdentifier'}
+            - {type: string, pattern: '^training_job:.+$'}
+          result_resource: {$ref: ./domain-openapi.yaml#/components/schemas/JobResultReference}
+        required: [kind, result_resource]
+      description: 'Exactly one stored result representation: canonical inline ResultMessage, or an execution-bound
+        training job result resource. The immutable message kind must match the task. Only the atomic execution-finished
+        domain operation may install result_resource, for an outcome exceeding the inline response budget; generic
+        complete accepts inline ResultMessage only. Data validates the finalized job-result resource, owner/scenario
+        scope, digest and canonical JobResult schema, then pins it for task/outcome retention. Read its immutable
+        result.json through authorized Data resource grants and validate it as JobResult; the transport reference
+        is never passed to the existing Message parser. A result resource does not authorize a new execution or
+        bypass completion fencing.'

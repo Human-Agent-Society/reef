@@ -198,11 +198,13 @@ Training stores checkpoint files first, then appends their shared ``content``
 reference. ``path`` is local to the backend. ``entry_id`` identifies this write;
 ``number`` orders progress across attempts of this task incarnation.
 
-Before launching the backend, Training uses the
+Training first uses the
 `execution resource <resources.rst#training-executions-cannot-use-a-read-then-cancel-sequence>`__
-to reserve and confirm its immutable execution identity. After observing backend
-completion, it uses the atomic finish operation below. That operation records
-the execution outcome and completes the task together.
+to reserve an immutable execution identity, starts the backend with that identity,
+and confirms the execution only after the backend is running. If the start reply
+is lost, Training inspects or retries the same identity before confirming it.
+After observing backend completion, it uses the atomic finish operation below.
+That operation records the execution outcome and completes the task together.
 
 ``POST /internal/v1/queues/jobs/tasks/job%3Ademo%3A1/progress``
 
@@ -308,112 +310,26 @@ Control still decides checkpoint commits, evaluation and activation.
 .. code-block:: json
 
    {
-     "execution": {
-       "identity": {
-         "backend": "tinker",
-         "execution_id": "exampleexecution1",
-         "run_scope": "tinker:demo"
-       },
-       "queue": "jobs",
-       "task_id": "job:demo:1",
-       "task_incarnation": "00000000-0000-4000-8000-000000000002",
-       "attempt": 1,
-       "worker_id": "training-worker-1",
-       "revision": 3,
-       "state": "completed",
-       "terminal": {
-         "outcome": "succeeded",
-         "result": {
-           "state": "finished",
-           "metrics": {
-             "loss": 0.25
-           }
-         },
-         "error": null,
-         "metrics": {
-           "loss": 0.25
-         },
-         "checkpoint_progress": {
-           "queue": "jobs",
-           "task_id": "job:demo:1",
-           "incarnation": "00000000-0000-4000-8000-000000000002",
-           "count": 1
-         },
-         "closure": {
-           "receipt": "backend:exampleexecution1:closed:7",
-           "closed_to_starts": true
-         },
-         "recorded_at": "2026-12-13T18:00:10Z"
-       },
-       "stop_generation": null
-     },
-     "task": {
-       "queue": "jobs",
-       "task_id": "job:demo:1",
-       "incarnation": "00000000-0000-4000-8000-000000000002",
-       "scenario": "demo",
-       "message": {
-         "kind": "training_job:tinker",
-         "payload": {
-           "backend": "tinker",
-           "start": "snapshot:{\"revision\":\"artifact-a1\",\"root\":null}",
-           "data": {
-             "data_id": "demo:data:1",
-             "uri": "s3://reef-example/job-data",
-             "key": "demo/data/1",
-             "sample_count": 1,
-             "kind": "trajectory"
-           },
-           "parameters": {},
-           "request": null,
-           "component": "weights",
-           "previous_job_id": null,
-           "train_from_artifact_id": "artifact-a1",
-           "model": null
-         }
-       },
-       "state": "finished",
-       "revision": 5,
-       "serial_key": "demo:weights",
-       "available_at": "2026-12-13T18:00:00Z",
-       "deadline_at": null,
-       "created_at": "2026-12-13T18:00:00Z",
-       "started_at": "2026-12-13T18:00:00Z",
-       "ended_at": "2026-12-13T18:00:10Z",
-       "attempt": 1,
-       "worker_id": null,
-       "lease_expires_at": null,
-       "run_scope": "tinker:demo",
-       "failure_budget": {
-         "max_attempts": 3,
-         "charged_attempts": 1
-       },
-       "release_count": 0,
-       "deferral_count": 0,
-       "terminal_reason": null,
-       "error": null,
-       "result": {
-         "kind": "training_job:tinker",
-         "result": {
-           "state": "finished",
-           "metrics": {
-             "loss": 0.25
-           }
-         }
-       },
-       "metadata": {},
-       "progress_count": 1,
-       "submission_mode": "append"
-     }
+     "execution_id": "exampleexecution1",
+     "execution_revision": 3,
+     "execution_state": "completed",
+     "task_id": "job:demo:1",
+     "task_incarnation": "00000000-0000-4000-8000-000000000002",
+     "task_revision": 5,
+     "task_state": "finished",
+     "outcome": "succeeded"
    }
 
 Observe completion and handle retries
 -------------------------------------
 
 Control reads the task or durable change feed; it does not call the Training
-worker directly. An ordinary task GET returns the response's ``task`` member
-wrapped in ``{"task": ...}``; an execution read returns its ``execution`` member.
-An authorized later operation may change the current task record.
+worker directly. The completion receipt identifies the committed task and execution
+revisions. ``GET /internal/v1/queues/jobs/tasks/job%3Ademo%3A1`` returns the
+current task under ``task``; ``GET /internal/v1/executions/exampleexecution1``
+returns the execution and its durable terminal outcome. An authorized later
+operation may change the current task record, so a read can have a newer revision
+than the receipt.
 
 If an HTTP response is lost, retry the same operation with the same body and
 idempotency key. A fresh claim poll or heartbeat gets a new key. Longer jobs

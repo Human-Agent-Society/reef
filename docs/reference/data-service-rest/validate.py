@@ -20,6 +20,9 @@ from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
 from reef.api.contracts import QUEUES
+from reef.core.job_data import TrajectorySample
+from reef.core.trajectory.rendering import trained_turns
+from reef.samples.service.making import MadeSamples
 
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 
@@ -126,6 +129,7 @@ def validate_messages(document: dict[str, JsonValue], registry: Registry) -> int
     definitions = cast(dict[str, dict[str, JsonValue]], document["$defs"])
     kinds = [kind for queue in QUEUES for kind in queue.kinds]
     parsed_count = 0
+    trajectory_count = 0
     for schema_name, field in (
         ("TaskMessage", "payload"),
         ("ResultMessage", "result"),
@@ -143,9 +147,15 @@ def validate_messages(document: dict[str, JsonValue], registry: Registry) -> int
                 raise ValueError(f"{schema_name} example kind {name!r} has no unique registered contract")
             kind = matching[0]
             message = {"payload": kind.payload, "result": kind.result, "progress": kind.progress}[field]
-            parsed = message.from_json(cast(dict, example[field])).to_json()
-            if parsed != example[field]:
+            parsed = message.from_json(cast(dict, example[field]))
+            if parsed.to_json() != example[field]:
                 raise ValueError(f"{schema_name} example for {name!r} is not a canonical serialized message")
+            if isinstance(parsed, MadeSamples):
+                for made_set in parsed.sets:
+                    for sample in made_set.samples:
+                        if isinstance(sample, TrajectorySample):
+                            trained_turns(sample.trajectory)
+                            trajectory_count += 1
             if validator.is_valid({"kind": name, field: "not an object"}):
                 raise ValueError(f"{schema_name} accepts a non-object {field} for {name!r}")
             for extra_field, extra_value in {
@@ -177,12 +187,15 @@ def validate_messages(document: dict[str, JsonValue], registry: Registry) -> int
             raise ValueError("messages.rst contains a JSON block absent from the validated message examples")
     if not documented_examples:
         raise ValueError("messages.rst contains no JSON examples")
+    if not trajectory_count:
+        raise ValueError("make_samples result examples contain no trajectory to check for render preconditions")
+    print(f"Checked render preconditions for {trajectory_count} documented made-sample trajectories.")
     print(f"Matched {len(documented_examples)} documented message examples to the validated catalog.")
     return parsed_count
 
 
 def validate_boundaries(documents: dict[Path, dict[str, JsonValue]], registry: Registry) -> int:
-    """Check rejection boundaries that JSON Schema can express, using documented valid bodies.
+    """Check schema and HTTP parameter boundaries, using documented valid bodies.
 
     These checks do not establish server-side generation equality, fencing, transactions,
     or encoded response byte limits. Those need implementation conformance tests.
@@ -223,6 +236,20 @@ def validate_boundaries(documents: dict[Path, dict[str, JsonValue]], registry: R
     ]
     domain_components = cast(dict[str, JsonValue], documents[DIRECTORY / "domain-openapi.yaml"]["components"])
     domain = cast(dict[str, dict[str, JsonValue]], domain_components["schemas"])
+    domain_parameters = cast(dict[str, dict[str, JsonValue]], domain_components["parameters"])
+    if domain_parameters["ScenarioIncarnation"]["required"] is not True:
+        raise ValueError("ScenarioIncarnation must remain required outside the discovery operation")
+    domain_paths = cast(dict, documents[DIRECTORY / "domain-openapi.yaml"]["paths"])
+    scenario_path = domain_paths["/scenarios/{scenario}"]
+    incarnation_parameter = None
+    resolver = registry.resolver((DIRECTORY / "domain-openapi.yaml").as_uri())
+    for parameter in [*scenario_path.get("parameters", []), *scenario_path["get"].get("parameters", [])]:
+        if "$ref" in parameter:
+            parameter = resolver.lookup(parameter["$ref"]).contents
+        if parameter["name"] == "X-Reef-Scenario-Incarnation" and parameter["in"] == "header":
+            incarnation_parameter = parameter
+    if incarnation_parameter is None or incarnation_parameter.get("required", False):
+        raise ValueError("Scenario discovery must declare an optional incarnation header")
     executions = cast(list[dict[str, JsonValue]], domain["ExecutionView"]["examples"])
     active_execution = next(execution for execution in executions if execution["state"] == "running")
     completed_execution = next(execution for execution in executions if execution["state"] == "completed")
@@ -323,6 +350,240 @@ def validate_boundaries(documents: dict[Path, dict[str, JsonValue]], registry: R
             False,
         )
     )
+    record_page = cast(list[dict[str, JsonValue]], domain["RecordPage"]["examples"])[0]
+    upload_session = cast(list[dict[str, JsonValue]], domain["UploadSession"]["examples"])[0]
+    store_pages = cast(list[dict[str, JsonValue]], domain["TaskStorePage"]["examples"])
+    store_page = next(page for page in store_pages if page["entries"])
+    generation_entry = next(
+        entry for entry in cast(list[dict[str, JsonValue]], store_page["entries"]) if entry["kind"] == "generation"
+    )
+    generation = cast(dict[str, JsonValue], generation_entry["generation"])
+    candidate: dict[str, JsonValue] = {"name": "candidate-a", "files_digest": "a" * 64, "split": None, "error": ""}
+    empty_manifest = next(
+        page
+        for page in cast(list[dict[str, JsonValue]], domain["ResourceManifestPage"]["examples"])
+        if not page["files"]
+    )
+    probes.extend(
+        [
+            (
+                "domain-openapi.yaml#/components/schemas/RecordPage",
+                "caught-up records without a durable resume cursor",
+                {key: value for key, value in record_page.items() if key != "resume_cursor"},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/RecordPage",
+                "caught-up records with an empty resume cursor",
+                {**record_page, "resume_cursor": ""},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/UploadSession",
+                "upload session without the server manifest digest",
+                {key: value for key, value in upload_session.items() if key != "manifest_sha256"},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/UploadSession",
+                "upload session with a malformed manifest digest",
+                {**upload_session, "manifest_sha256": "not-a-sha256"},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/TaskStorePage",
+                "task-store snapshot without its write revision",
+                {key: value for key, value in store_page.items() if key != "revision"},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/TaskStorePage",
+                "unwritten task store with persisted entries",
+                {**store_page, "revision": 0},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/TaskStorePage",
+                "empty task-store page with a continuation cursor",
+                {**store_page, "entries": [], "next_cursor": "opaque-next-page"},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/ResourceManifestPage",
+                "empty manifest with a continuation cursor",
+                {**empty_manifest, "next_cursor": "opaque-next-page"},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/TaskStoreCandidate",
+                "published candidate with a rejection error",
+                {**candidate, "split": "train", "error": "validation failed"},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/TaskStoreGeneration",
+                "completed generation whose candidates were never saved",
+                {**generation, "is_complete": True, "candidates": None},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/TaskStoreGeneration",
+                "completed generation with a pending candidate",
+                {**generation, "is_complete": True, "candidates": [candidate]},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/TaskStoreGeneration",
+                "completed generation that produced no candidates",
+                {**generation, "is_complete": True, "candidates": []},
+                True,
+            ),
+        ]
+    )
+    for count, expected_valid in ((1000, True), (1001, False)):
+        probes.append(
+            (
+                "domain-openapi.yaml#/components/schemas/TaskStorePage",
+                f"task-store page with {count} entries",
+                {
+                    **store_page,
+                    "entries": [
+                        {"kind": "state-document", "key": f"state-{index}", "document": ""} for index in range(count)
+                    ],
+                },
+                expected_valid,
+            )
+        )
+    for page in cast(list[dict[str, JsonValue]], domain["ResourceManifestPage"]["examples"]):
+        resource = cast(dict[str, JsonValue], page["resource"])
+        if resource["sha256"] != page["manifest_sha256"]:
+            raise ValueError("A manifest example disagrees with its ResourceRef digest")
+
+    result_resource = cast(list[dict[str, JsonValue]], domain["JobResultReference"]["examples"])[0]
+    stored_result: dict[str, JsonValue] = {"kind": "training_job:tinker", "result_resource": result_resource}
+    completion_receipt = cast(list[dict[str, JsonValue]], domain["ExecutionCompletionResult"]["examples"])[0]
+    cleanup_intent = cast(list[dict[str, JsonValue]], domain["ExecutionCleanupIntent"]["examples"])[0]
+    recovery_scope: dict[str, JsonValue] = {
+        "scenario": fresh["scenario"],
+        "scenario_incarnation": fresh["incarnation"],
+        "expected_revision": 1,
+        "names": ["current"],
+    }
+    empty_upload = cast(list[dict[str, JsonValue]], domain["UploadCreate"]["examples"])[0]
+    recovery: dict[str, JsonValue] = {
+        "owner_claim": {
+            **cast(dict[str, JsonValue], empty_upload["control_claim"]),
+            "holder_id": "inference-worker-1",
+        },
+        "scope": [recovery_scope],
+        "verified_routes": [],
+        "completed_stops": [],
+    }
+    probes.extend(
+        [
+            ("openapi.yaml#/components/schemas/StoredResult", "training result reference", stored_result, True),
+            (
+                "openapi.yaml#/components/schemas/StoredResult",
+                "result without inline data or a reference",
+                {"kind": "training_job:tinker"},
+                False,
+            ),
+            (
+                "openapi.yaml#/components/schemas/StoredResult",
+                "result with both inline data and a reference",
+                {**stored_result, "result": terminal["result"]},
+                False,
+            ),
+            (
+                "openapi.yaml#/components/schemas/StoredResult",
+                "non-training result with a job result reference",
+                {**stored_result, "kind": "make_samples"},
+                False,
+            ),
+            (
+                terminal_schema,
+                "successful outcome with a resource instead of inline data",
+                {**terminal, "result": None, "result_resource": result_resource},
+                True,
+            ),
+            (
+                terminal_schema,
+                "successful outcome with duplicated inline and referenced data",
+                {**terminal, "result_resource": result_resource},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/JobResultReference",
+                "artifact content substituted for a job result resource",
+                {**result_resource, "kind": "artifact-content"},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/ExecutionCompletionResult",
+                "completion receipt that copies the whole task",
+                {**completion_receipt, "task": finished},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/ExecutionCompletionResult",
+                "successful completion receipt with a queued task",
+                {**completion_receipt, "task_state": "queued"},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/ServingRecovery",
+                "recovery of an explicit route subset",
+                recovery,
+                True,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/ServingRecovery",
+                "recovery without an explicit scope",
+                {key: value for key, value in recovery.items() if key != "scope"},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/ServingRecovery",
+                "recovery without routes or completed stops",
+                {**recovery, "scope": []},
+                False,
+            ),
+            (
+                "domain-openapi.yaml#/components/schemas/ServingRecoveryScope",
+                "route subset without a revision precondition",
+                {key: value for key, value in recovery_scope.items() if key != "expected_revision"},
+                False,
+            ),
+        ]
+    )
+    for count, expected_valid in ((0, True), (1000, True), (1001, False)):
+        probes.append(
+            (
+                "domain-openapi.yaml#/components/schemas/ServingRecoveryScope",
+                f"recovery subset with {count} route names",
+                {**recovery_scope, "names": [f"route-{index}" for index in range(count)]},
+                expected_valid,
+            )
+        )
+    for schema_name in ("JobResultReference", "JobMetricsReference"):
+        for size_bytes, expected_valid in ((67108864, True), (67108865, False)):
+            probes.append(
+                (
+                    f"domain-openapi.yaml#/components/schemas/{schema_name}",
+                    f"resource with {size_bytes} bytes",
+                    {**result_resource, "size_bytes": size_bytes},
+                    expected_valid,
+                )
+            )
+    probes.extend(
+        (
+            "domain-openapi.yaml#/components/schemas/ExecutionCleanupIntent",
+            f"cleanup intent without {field}",
+            {key: value for key, value in cleanup_intent.items() if key != field},
+            False,
+        )
+        for field in ("task_incarnation", "execution_revision", "binding_attempt")
+    )
     for reference, label, value, expected_valid in probes:
         validator = Draft202012Validator(
             {"$ref": f"{DIRECTORY.as_uri()}/{reference}"}, registry=registry, format_checker=FormatChecker()
@@ -330,7 +591,7 @@ def validate_boundaries(documents: dict[Path, dict[str, JsonValue]], registry: R
         if validator.is_valid(value) != expected_valid:
             expectation = "accept" if expected_valid else "reject"
             raise ValueError(f"{reference} must {expectation} {label}")
-    return len(probes)
+    return len(probes) + 2
 
 
 def main() -> None:
@@ -365,7 +626,7 @@ def main() -> None:
         if json.loads(textwrap.dedent(block)) not in transport_examples:
             raise ValueError(f"walkthrough.rst JSON block {index} is absent from the validated transport examples")
     print(f"Matched {len(walkthrough)} documented HTTP bodies to the validated transport examples.")
-    print(f"Checked {boundary_probes} schema boundary probes and rejected unexpected message wrapper fields.")
+    print(f"Checked {boundary_probes} protocol boundary probes and rejected unexpected message wrapper fields.")
     print(f"Validated 2 OpenAPI documents, all references, {examples} examples, and {parsed} existing message parses.")
     print(f"Matched {len(QUEUES)} queues and {sum(len(queue.kinds) for queue in QUEUES)} kind families to source.")
 

@@ -377,11 +377,20 @@ with an unversioned generic blob reference.
              {
                "kind": "trajectory",
                "trajectory": {
-                 "schema_version": "ATIF-v1.0",
-                 "agent": {},
+                 "schema_version": "ATIF-v1.7",
+                 "agent": {
+                   "name": "example-agent"
+                 },
                  "steps": [
                    {
-                     "step_id": 1
+                     "step_id": 1,
+                     "source": "user",
+                     "message": "What is 2 + 2?"
+                   },
+                   {
+                     "step_id": 2,
+                     "source": "agent",
+                     "message": "4."
                    }
                  ]
                },
@@ -532,11 +541,16 @@ result contains exactly ``answer`` or ``refused``. Refusal kinds ``conflict``,
 ``not_found`` and ``invalid`` preserve their 409, 404 and 400 domain meanings;
 they are not automatic task retries.
 
-A scenario deletion first persists cleanup work, then marks the scenario's
-registration deleted. Cleanup returns ``{"deleted":false}`` if no mark exists,
-and ``{"deleted":true,"archived":[...]}`` after cleanup. The deletion mark
-must remain visible to all services so stale workers cannot recreate content.
+The proposed ``POST /scenarios/{scenario}/archive``
+`operation <resources.rst#scenario-lifetime-and-record-intake>`__ atomically
+changes the scenario to ``deleting``, withdraws its routes and records cleanup
+intent. The tombstone fences concurrent writes before cleanup runs. Cleanup
+eventually sets ``archived`` and returns ``{"deleted":true,"archived":[...]}``;
+the tombstone remains visible so stale workers cannot recreate content.
 Completing or deleting a task record is not a substitute for that tombstone.
+The existing ``{"deleted":false}`` result remains valid for legacy cleanup
+items without a deletion mark. It does not describe the proposed archive
+operation, which persists the tombstone and cleanup intent together.
 
 .. _data-service-task-metadata:
 
