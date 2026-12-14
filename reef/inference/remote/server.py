@@ -286,9 +286,13 @@ class RemoteInferenceServer:
 
     async def open_session(self, app: web.Application) -> None:
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        self.session = ClientSession(timeout=ClientTimeout(total=None), auto_decompress=False)
+        # No limit on connections: the engines queue the requests that they cannot run yet. aiohttp's default of 100
+        # connections for a session would hold the next request here, where no engine sees it and its timeout runs.
+        self.session = ClientSession(
+            timeout=ClientTimeout(total=None), connector=TCPConnector(limit=0), auto_decompress=False
+        )
         self.pinned_session = ClientSession(
-            timeout=ClientTimeout(total=None), connector=TCPConnector(force_close=True), auto_decompress=False
+            timeout=ClientTimeout(total=None), connector=TCPConnector(limit=0, force_close=True), auto_decompress=False
         )
 
     async def close_application(self, app: web.Application) -> None:
