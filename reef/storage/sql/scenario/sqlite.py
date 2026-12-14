@@ -77,10 +77,15 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
     _WAL_SWITCH_TIMEOUT = 30.0
     _WAL_RETRY_INTERVAL = 0.01
 
-    def __init__(self, database: str | Path | None = None, *, memory_name: str | None = None) -> None:
+    def __init__(
+        self, database: str | Path | None = None, *, memory_name: str | None = None, prepared: bool = False
+    ) -> None:
         """``database`` is the file; without it the database is in memory. ``memory_name`` names a shared in-memory
         database: every database of one name in this process reads and writes the same state while one of them is
-        open. Transactions on one named memory database share a process-local lock across all instances."""
+        open. Transactions on one named memory database share a process-local lock across all instances.
+
+        ``prepared`` says that this process opened the same database before, so that its older rows are moved. The
+        constructor then reads whether the tables exist, and when they do it makes no table and moves no row."""
         if memory_name is not None and database is not None:
             raise ValueError("a database is in a file or in a named memory database, not both")
         self._database = ":memory:" if database is None else str(database)
@@ -115,7 +120,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
         # The lock serializes all use across HTTP and training threads.
         self._connection = self._engine.connect()
         try:
-            self._initialize()
+            self._initialize(prepared)
         except BaseException:
             self.close()
             raise
@@ -133,12 +138,22 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
             retry_seconds=self._WAL_RETRY_INTERVAL,
         )
 
-    def _initialize(self) -> None:
+    def _initialize(self, prepared: bool) -> None:
         with self.transaction_lock:
             if self._database != ":memory:":
                 self._enable_wal()
                 self._connection.exec_driver_sql("PRAGMA synchronous = FULL")
                 self._connection.commit()
+            if prepared:
+                # One read, without the write lock that the table creation takes.
+                names = tuple(_METADATA.tables)
+                placeholders = ", ".join("?" * len(names))
+                table_count = self._connection.exec_driver_sql(
+                    f"SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ({placeholders})", names
+                ).scalar_one()
+                self._connection.commit()
+                if table_count == len(names):
+                    return
             with self._connection.begin():
                 # Serialize the table creation across concurrent openers.
                 self._connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -231,6 +246,8 @@ class SQLiteScenarioStorage(ScenarioStorage):
         #: Without a directory: per scenario, the name of its memory database and one open database that keeps it
         #: alive between sessions. An archive drops both, so the next session starts a new database.
         self._memory_anchors: dict[str, tuple[str, SQLiteScenarioDatabase]] = {}
+        #: The keys of the scenarios whose database file ``open`` has opened: their older rows are moved.
+        self._prepared_keys: set[str] = set()
         #: Without a directory: the keys of the scenarios that ``archive`` archived. Their ID is not opened again.
         self._memory_archived: set[str] = set()
         if task_files is None:
@@ -301,10 +318,14 @@ class SQLiteScenarioStorage(ScenarioStorage):
                 if key not in self._memory_anchors:
                     name = f"reef-{key}-{uuid.uuid4().hex}"
                     self._memory_anchors[key] = (name, SQLiteScenarioDatabase(memory_name=name))
-                database = SQLiteScenarioDatabase(memory_name=self._memory_anchors[key][0])
+                # The anchor made the tables and keeps the database.
+                database = SQLiteScenarioDatabase(memory_name=self._memory_anchors[key][0], prepared=True)
                 owner = self._memory_settings.get(scenario, ScenarioSettings()).owner or scenario
             else:
-                database = SQLiteScenarioDatabase(self._directory / f"{key}.sqlite3")
+                database = SQLiteScenarioDatabase(
+                    self._directory / f"{key}.sqlite3", prepared=key in self._prepared_keys
+                )
+                self._prepared_keys.add(key)
             try:
                 if self._directory is not None:
                     owner = database.read_settings().owner or scenario
@@ -335,6 +356,7 @@ class SQLiteScenarioStorage(ScenarioStorage):
                 if anchor is not None:
                     anchor[1].close()
                 return archived_files
+            self._prepared_keys.discard(self._scenario_key(scenario))
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
             destination = self._directory / "archived" / f"{self._scenario_key(scenario)}-{stamp}-{uuid.uuid4().hex}"
             moved: list[str] = []
