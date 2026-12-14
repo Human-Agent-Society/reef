@@ -161,6 +161,15 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "contributing/development.rst",
     ],
   },
+  {
+    title: "Proposed Service Protocol",
+    files: [
+      "reference/data-service-rest/overview.rst",
+      "reference/data-service-rest/walkthrough.rst",
+      "reference/data-service-rest/messages.rst",
+      "reference/data-service-rest/resources.rst",
+    ],
+  },
 ];
 
 // The site loads only the files listed above, so a page missing from the list
@@ -169,7 +178,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
 const navigated = new Set<string>(navigationSources.flatMap((group) => group.files));
 // Pages live in one directory per navigation section, so a page's path names
 // its section and the URL follows the path.
-const sectionDirectories = ["getting-started", "user-guide", "user-guide/recipes", "developer-guide", "reference", "concepts", "contributing"];
+const sectionDirectories = ["getting-started", "user-guide", "user-guide/recipes", "developer-guide", "reference", "reference/data-service-rest", "concepts", "contributing"];
 const navigableSources = [
   ...readdirSync(docsRoot),
   ...sectionDirectories.flatMap((directory) =>
