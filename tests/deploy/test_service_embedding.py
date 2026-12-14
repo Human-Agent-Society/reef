@@ -17,8 +17,8 @@ from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import get_dispatcher
 from reef.control.scenario.factory import ModelStart
+from reef.deploy.server import startup as assembly
 from reef.inference.interfaces import InferenceHandler
-from reef.server import startup as assembly
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"

@@ -56,6 +56,7 @@ from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginReference
 from reef.core.reports import ReportValidationError, ScoredRolloutReport, TeacherContextReport
 from reef.core.snapshot import RootSource
+from reef.deploy.server.startup import with_harness_components
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.workers import ServiceSet
@@ -65,7 +66,6 @@ from reef.harness.tree import HarnessTree
 from reef.inference.http import resolve_proxy_runtime
 from reef.inference.interfaces import InferenceHandler
 from reef.samples.context import PipelineContext
-from reef.server.startup import with_harness_components
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -447,7 +447,7 @@ def test_service_connects_the_training_component_of_a_composite_weight_component
 
     from reef.config.parsing import service_config_from_mapping
     from reef.core.errors import DeployConfigError
-    from reef.server.startup import DeploymentRecipes, deployment_objects
+    from reef.deploy.server.startup import DeploymentRecipes, deployment_objects
 
     settings = service_config_from_mapping({"reef": {"model_path": "demo-model", "training_backend": _LOCAL_TRAINING}})
     recipes = DeploymentRecipes(settings, {})
@@ -479,7 +479,7 @@ def test_service_connects_the_training_component_of_a_composite_weight_component
 @pytest.mark.unit
 def test_the_recipes_algorithm_options_reach_the_recipe_that_trains_weights() -> None:
     from reef.config.parsing import service_config_from_mapping
-    from reef.server.startup import DeploymentRecipes
+    from reef.deploy.server.startup import DeploymentRecipes
 
     options = {"lambda-alpha": 1.5, "length-adaptive-lambda": True}
     settings = service_config_from_mapping({"reef": {"model_path": "demo-model", "training_backend": _LOCAL_TRAINING}})
@@ -931,7 +931,7 @@ def test_only_a_deployment_of_several_components_evaluates_through_the_service(
     to the service and holds its local cycles until it answers. A deployment of one component keeps calling its
     runtime's endpoint directly: it gets no served endpoint and runs at once."""
     from reef.config.settings import ServiceSettings
-    from reef.server import startup as assembly
+    from reef.deploy.server import startup as assembly
 
     built: dict[str, Any] = {}
 

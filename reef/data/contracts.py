@@ -1,7 +1,7 @@
 """The service contracts of Reef: every service, every work queue between them, and what a recipe adds to each.
 
 A deployment runs seven services (``reef.execution.workers.SERVICE_NAMES``). ``reef serve`` runs all of them in one
-process. ``reef serve --service NAME`` runs one (``reef.server.services``). Services exchange work through
+process. ``reef serve --service NAME`` runs one (``reef.deploy.server.services``). Services exchange work through
 shared queues. Split services can send queue operations to Data over HTTP instead of using the local SQL queue.
 With ``data.url``, the recipe code that control runs reads a scenario's task stores through the data
 service's routes, so those reads load the data service, not control. ``SERVICES`` says

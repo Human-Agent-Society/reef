@@ -33,9 +33,9 @@ from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
+from reef.deploy.server.startup import recipe_of
 from reef.evaluation.activation import NeverActivate
 from reef.samples.context import PipelineContext
-from reef.server.startup import recipe_of
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobStatus, TrainingJob
@@ -47,7 +47,7 @@ WEIGHT_TRAINING_RECIPE = "reef.control.recipe:WeightTrainingRecipe"
 
 
 def test_configured_handler_rejects_a_function() -> None:
-    from reef.server.serving import inference_handler_factory_for
+    from reef.deploy.server.serving import inference_handler_factory_for
 
     with pytest.raises(ValueError, match="must name a class that inherits InferenceHandler"):
         inference_handler_factory_for("reef.inference.http:provider_request_headers")
@@ -424,8 +424,8 @@ def test_a_recipe_rejects_recipe_settings_nothing_consumes(key) -> None:
 def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured_inference_handler() -> None:
     from reef.config.training import training_deployment_for
     from reef.core.weight_layout import ArtifactFormat
+    from reef.deploy.server.serving import serving_runtime_config
     from reef.inference.engines.sglang.chat import SGLangInferenceHandler
-    from reef.server.serving import serving_runtime_config
 
     settings = service_settings(
         training_backend="slime",

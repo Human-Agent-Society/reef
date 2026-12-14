@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 import pytest
 from aiohttp import web
 
-from reef.server.startup import default_served_url
+from reef.deploy.server.startup import default_served_url
 from reef.storage.sql.coordination.store import memory_coordination
 
 
@@ -67,7 +67,7 @@ def test_the_recipe_evaluation_token_is_its_own_and_opens_the_evaluation_routes_
     """The recipe's evaluation calls run candidate code: the service hands them a token of their own, which the app
     accepts on the evaluation routes alone, never a service token. With auth off there is none."""
     from reef.config.settings import ServiceSettings
-    from reef.server import startup as assembly
+    from reef.deploy.server import startup as assembly
 
     seen: dict[str, object] = {}
 

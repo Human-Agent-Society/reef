@@ -28,7 +28,7 @@ within Reef.
   starts.
 - **`deploy/`**: runs `reef serve`, which reads the config and starts the processes.
   - `routing/`: commands for a deployment that uses Semantic Router.
-- **`server/`**: selects services in `services.py` and builds their dispatchers and configured stores in `startup.py`.
+  - `server/`: selects services in `services.py` and builds their dispatchers and configured stores in `startup.py`.
 - **`data/`**: the Data Service. Start at `app.py` for the HTTP application and `routes.py`
   for internal REST endpoints. `resources.py` names the business collections. `worker.py` executes transfers.
 - **`testing/`**: runs a recipe's pipeline in memory for the recipe's tests, with no server or GPU.

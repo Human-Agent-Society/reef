@@ -23,8 +23,8 @@ from reef.core.records_types import AgentRecord, RequestType
 from reef.data.record_client import RemoteRecords
 from reef.data.records import record_operation
 from reef.data.routes import register_internal_routes
+from reef.deploy.server import startup
 from reef.execution.workers import ServiceWorkers
-from reef.server import startup
 from reef.storage.scenario.task_import import DataScenarioStorage
 from reef.storage.sql.coordination.store import SQLWorkQueue, memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore

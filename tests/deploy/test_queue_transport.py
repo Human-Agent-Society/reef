@@ -26,10 +26,10 @@ from reef.core.job_data import JobData
 from reef.data.client import RemoteWorkQueue
 from reef.data.serving_client import RemoteServedModels
 from reef.data.transport import QueueTransportResources, configure_queue_transport, data_queue_settings
+from reef.deploy.server import services
+from reef.deploy.server import startup as server
 from reef.execution.workers import SERVICE_NAMES, QueueWorker, ServiceWorkers
 from reef.samples.service import SAMPLES_QUEUE, request_selection
-from reef.server import services
-from reef.server import startup as server
 from reef.storage.coordination.store import CoordinationResource
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import JobCheckPendingError, TrainingJob

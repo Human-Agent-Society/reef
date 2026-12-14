@@ -13,7 +13,7 @@ from reef.config.parsing import normalize_service_config, service_config_from_ma
 from reef.config.settings import ServiceSettings
 from reef.core.tasks import write_harbor_task
 from reef.core.tasks.split import TaskSplit, write_split_manifest
-from reef.server.startup import build_dispatcher
+from reef.deploy.server.startup import build_dispatcher
 
 
 def test_the_deployment_imports_its_tasks_into_each_scenario(tmp_path: Path) -> None:

@@ -65,13 +65,13 @@ from reef.data.app import create_data_app
 from reef.data.worker import DataJob, DataWorker
 from reef.deploy.cli import build_serve_parser
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server import services as service_apps
+from reef.deploy.server import startup as assembly
+from reef.deploy.server.services import build_service_app
 from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
 from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.samples.service import RECORD_SELECTION_KIND, SAMPLES_QUEUE, SamplesWorker, request_selection
-from reef.server import services as service_apps
-from reef.server import startup as assembly
-from reef.server.services import build_service_app
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.sql.coordination.store import memory_coordination, open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

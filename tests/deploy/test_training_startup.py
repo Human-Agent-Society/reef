@@ -28,8 +28,8 @@ from reef.deploy.inference import (
     local_inference_component,
 )
 from reef.deploy.orchestrator import _Stack, resolve_deployment_config
+from reef.deploy.server.serving import serving_runtime_config
 from reef.execution.listener import bind_listener
-from reef.server.serving import serving_runtime_config
 from reef.train.slime_backend.launch import SlimeDeployment, slime_arguments
 
 CONTROL_TOKEN_ENV = "REEF_REMOTE_CONTROL_TOKEN"

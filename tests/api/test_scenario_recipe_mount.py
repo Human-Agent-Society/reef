@@ -28,7 +28,7 @@ from reef.control.recipe.sources import source_digest
 from reef.core.http.auth import evaluation_token_for
 from reef.core.values import deep_merge
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.server import startup as assembly
+from reef.deploy.server import startup as assembly
 from reef.train.jobs.sft import SFTJobData
 from reef.train.tinker_backend.objectives import TinkerAlgorithm
 

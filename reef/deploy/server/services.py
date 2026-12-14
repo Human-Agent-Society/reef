@@ -40,11 +40,7 @@ from reef.core.http.auth import evaluation_token_for
 from reef.core.http.web import service_application
 from reef.data.app import create_data_app
 from reef.data.transport import configure_queue_transport, data_queue_settings
-from reef.execution.workers import SERVICE_NAMES
-from reef.inference.api.routed import ReplicaRecords, add_replica_routing
-from reef.inference.api.service import ServedModelsCache, add_inference_routes, deployment_replica
-from reef.observability import build_record_observer
-from reef.server.startup import (
+from reef.deploy.server.startup import (
     build_app,
     build_artifact_backend,
     build_data_store,
@@ -58,6 +54,10 @@ from reef.server.startup import (
     open_scenario_storage,
     open_service_coordination,
 )
+from reef.execution.workers import SERVICE_NAMES
+from reef.inference.api.routed import ReplicaRecords, add_replica_routing
+from reef.inference.api.service import ServedModelsCache, add_inference_routes, deployment_replica
+from reef.observability import build_record_observer
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore

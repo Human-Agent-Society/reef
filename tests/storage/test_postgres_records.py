@@ -14,7 +14,7 @@ from reef.config.settings import ServiceSettings, recipe_owned_config, service_c
 from reef.core.errors import ReefError, ScenarioDeletedError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.snapshot import SnapshotRef
-from reef.server.startup import build_dispatcher
+from reef.deploy.server.startup import build_dispatcher
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.scenario.postgres import PostgresRecordDatabase, PostgresScenarioStorage, postgres_url

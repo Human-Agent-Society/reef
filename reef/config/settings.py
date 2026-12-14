@@ -910,7 +910,7 @@ class RecipeSettings:
     None; ``report_setting`` is a ``package.module:ClassName`` or None; ``recipe_config`` holds the recipe's own keys
     of the resolved ``reef`` section (``recipe.config`` and the recipe's config sections), which the recipe class
     reads (``reef.config.training.training_recipe_config``), so their defaults live with the recipe.
-    Purpose: ``reef.server.startup.recipe_of`` builds the ``Recipe`` of these settings with the deployment's
+    Purpose: ``reef.deploy.server.startup.recipe_of`` builds the ``Recipe`` of these settings with the deployment's
     ``ServiceSettings``, such as its model path.
     """
 

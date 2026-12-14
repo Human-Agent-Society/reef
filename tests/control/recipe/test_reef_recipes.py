@@ -34,10 +34,10 @@ from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server.startup import DeploymentRecipes, deployment_objects
 from reef.inference.http import InferenceProxyRuntime
 from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
-from reef.server.startup import DeploymentRecipes, deployment_objects
 from reef.train.component import TrainingBackendFacts
 from reef.train.jobs import DistillJobData, NoJobData
 from reef.train.slime_backend.facts import SlimeFacts

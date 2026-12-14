@@ -20,13 +20,13 @@ from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server.serving import serving_runtime_config
 from reef.deploy.training import local_model_required
 from reef.inference.interfaces import InferenceBackend, InferenceHandler
 from reef.inference.remote.runtime import RemoteServingRuntimeFactory
 from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
 from reef.integration.tinker.weights import TinkerSamplerWeights
-from reef.server.serving import serving_runtime_config
 from reef.train.component import TrainingJob, job_id_for
 from reef.train.objectives import class_reference
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint

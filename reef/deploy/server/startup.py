@@ -57,6 +57,7 @@ from reef.data.client import RemoteWorkQueue
 from reef.data.record_client import RemoteRecords
 from reef.data.transport import configure_queue_transport
 from reef.data.worker import DataWorker, data_jobs
+from reef.deploy.server.serving import serving_runtime_config
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
 from reef.evaluation.service.trials import TrialObserver
@@ -71,7 +72,6 @@ from reef.observability import build_experiment_tracker, build_record_observer
 from reef.routing.lifecycle import LifecycleSettings
 from reef.routing.manifest import RoutingAdapter
 from reef.routing.preview import PreviewSettings
-from reef.server.serving import serving_runtime_config
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
 from reef.storage.data.store import DataStore
@@ -122,7 +122,7 @@ def connect_weight_objects(
 
     The result holds the facts of the selected training backend, which come from the component config alone
     (``training_backend_facts``), and the serving runtime, which comes from the deployment's ``inference``
-    settings and the facts' ``artifact_format`` (``reef.server.serving``). With ``runs_training``, the
+    settings and the facts' ``artifact_format`` (``reef.deploy.server.serving``). With ``runs_training``, the
     process is a training service, and the result also holds the training component. No other process builds it:
     control reads the facts and asks the training service through the jobs queue (``reef.train.service.worker``).
     """

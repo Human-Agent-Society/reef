@@ -19,7 +19,7 @@ deployment trains weights. No recipe class decides that for the launcher.
 
 The loader builds no runtime and no training component, and a recipe holds
 none (RFC #1390): the service assembly builds them
-(``reef.server.startup.deployment_objects``).
+(``reef.deploy.server.startup.deployment_objects``).
 """
 
 from __future__ import annotations

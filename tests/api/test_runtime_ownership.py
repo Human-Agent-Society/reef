@@ -15,9 +15,9 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
+from reef.deploy.server import startup as assembly
+from reef.deploy.server.startup import deployment_objects
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
-from reef.server import startup as assembly
-from reef.server.startup import deployment_objects
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

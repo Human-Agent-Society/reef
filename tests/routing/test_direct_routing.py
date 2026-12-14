@@ -42,10 +42,10 @@ from reef.control.dispatcher import Dispatcher
 from reef.core.http.errors import translate_error
 from reef.core.http.web import MAX_REQUEST_BYTES
 from reef.core.records_types import ROLLOUT_HEADER
+from reef.deploy.server.startup import build_app
 from reef.routing.lifecycle import REQUEST_ACCEPTANCE, LifecycleSettings
 from reef.routing.manifest import RoutingAdapter, RoutingRequestError, RoutingSnapshot, check_policy_change
 from reef.routing.preview import EXPECTED_HASH_HEADER, PREVIEW_BODY_LIMIT_BYTES
-from reef.server.startup import build_app
 
 pytestmark = pytest.mark.unit
 NEW_ROUTER_HASH = "2" * 64

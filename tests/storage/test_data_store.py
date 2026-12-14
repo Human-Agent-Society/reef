@@ -27,7 +27,7 @@ from reef.core.job_data import JobData
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType
 from reef.core.trajectory.index import TrajectoryIndex, call_key, trajectory_calls
 from reef.core.trajectory.payloads import canonical_json
-from reef.server.startup import build_dispatcher
+from reef.deploy.server.startup import build_dispatcher
 from reef.storage.data import store as data_module
 from reef.storage.data.item_kinds import TaskFilesReference, json_digest, task_partition
 from reef.storage.data.store import (

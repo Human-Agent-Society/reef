@@ -24,11 +24,11 @@ from reef.config.settings import ServiceSettings
 from reef.config.training import training_deployment_for
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.scenario_cli import recipe_object
+from reef.deploy.server.serving import serving_mode, serving_runtime_config
+from reef.deploy.server.startup import DeploymentRecipes
 from reef.execution.sandbox.config import build_executor
 from reef.harness.adapters import get_adapter
 from reef.inference.registry import runtime_factory_for
-from reef.server.serving import serving_mode, serving_runtime_config
-from reef.server.startup import DeploymentRecipes
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GUIDES = (

@@ -27,8 +27,8 @@ from reef.core.evaluation import (
 )
 from reef.core.values import deep_merge
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server import startup as assembly
 from reef.evaluation.activation import EvaluatedActivation
-from reef.server import startup as assembly
 
 COMMANDS = "/reef/scenarios/s/recipe/commands"
 FIT_PARAMETERS = {"objective": "sft", "learning_rate": 0.0001}

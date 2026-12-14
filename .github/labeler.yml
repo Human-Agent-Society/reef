@@ -52,7 +52,7 @@
           - "reef/inference/api/**"
           - "reef/core/http/**"
           - "reef/data/**"
-          - "reef/server/**"
+          - "reef/deploy/server/**"
           - "reef/routing/lifecycle.py"
           - "tests/api/**"
 
