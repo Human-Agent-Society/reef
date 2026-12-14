@@ -86,7 +86,8 @@ class EvaluationSettings(Settings):
         0.0,
         help=(
             "The least share of runs that must have a score, from 0 to 1: of each task's runs for floor, and of "
-            "the task pairings for compare. Below it, the candidate is not kept. 0 sets no limit."
+            "the task pairings for compare. Below it, the candidate is not kept. 0 sets no limit. "
+            "A job whose evaluation class is no floor or compare policy fails its check with a share above 0."
         ),
     )
     repeats: int = config_option(1, help="The runs per task and tree.")
