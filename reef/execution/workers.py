@@ -18,7 +18,14 @@ from dataclasses import dataclass, field
 from reef.core.errors import ConfigError, InternalError
 from reef.core.plugins import PluginConfigError
 from reef.execution.work_logs import capture_log
-from reef.storage.coordination.work_queue import JsonValue, LeaseExtender, WorkItem, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import (
+    RUN_SCOPE,
+    JsonValue,
+    LeaseExtender,
+    WorkItem,
+    WorkLeaseLostError,
+    WorkQueue,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -146,7 +153,8 @@ class ItemAttemptFailedError(InternalError):
     as any other error of ``run_item``. ``error`` is not an ``ItemAttemptFailedError``, nor an error that ends the
     attempt without a failure (``WorkerStoppedError``, ``ItemHandedBackError``, ``ItemDeferredError`` and
     ``WorkLeaseLostError``): the constructor raises ``TypeError`` for those. The message is the message of ``error``.
-    ``metadata`` holds JSON values by key.
+    ``metadata`` holds JSON values by key, without RUN_SCOPE, which the queue reserves for take: the constructor
+    raises ``ValueError`` for it.
 
     Purpose: a worker raises it in ``run_item`` to record why the attempt failed, and ``QueueWorker`` reads it."""
 
@@ -156,6 +164,8 @@ class ItemAttemptFailedError(InternalError):
             (ItemAttemptFailedError, WorkerStoppedError, ItemHandedBackError, ItemDeferredError, WorkLeaseLostError),
         ):
             raise TypeError(f"{type(error).__name__} does not fail the attempt")
+        if RUN_SCOPE in metadata:
+            raise ValueError(f"{RUN_SCOPE} is reserved for queue assignments")
         super().__init__(str(error))
         self.error = error
         self.metadata = dict(metadata)

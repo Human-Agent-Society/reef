@@ -409,8 +409,9 @@ class WorkQueue(ABC):
     ) -> WorkItem:
         """End the held attempt with ``error``: the item becomes ``queued`` when ``retryable`` and it has attempts
         left, else ``failed``, ended at ``now``. ``metadata`` sets those keys in the same change, in either state,
-        so no other end of the attempt sets them. Raise ``WorkLeaseLostError`` unless ``worker_id`` holds the item and, if
-        specified, ``attempt`` equals its attempt count."""
+        so no other end of the attempt sets them. The queue reserves RUN_SCOPE for take: a ``metadata`` with it raises
+        ValueError. Raise ``WorkLeaseLostError`` unless ``worker_id`` holds the item and, if specified, ``attempt``
+        equals its attempt count."""
 
     @abstractmethod
     def give_back(

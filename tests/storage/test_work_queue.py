@@ -16,7 +16,13 @@ from reef.core.errors import RuntimeConfigError
 from reef.core.plugins import PluginConfigError
 from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
 from reef.execution import workers
-from reef.execution.workers import ItemDeferredError, ItemFailedError, QueueWorker, WorkerStoppedError
+from reef.execution.workers import (
+    ItemAttemptFailedError,
+    ItemDeferredError,
+    ItemFailedError,
+    QueueWorker,
+    WorkerStoppedError,
+)
 from reef.storage.coordination.control_lease import ControlLease
 from reef.storage.coordination.served_models import (
     AUTOMATIC_RETRIES,
@@ -297,6 +303,12 @@ def test_assignment_records_the_current_attempts_run_scope(open_coordination):
     assert scoped.run_scope == "directory"
     with pytest.raises(ValueError, match="reserved"):
         queue.write_metadata("jobs", "a", RUN_SCOPE, "other")
+    # A failure cannot replace the scope that the training worker checks for lost runs.
+    with pytest.raises(ValueError, match="reserved"):
+        queue.fail("jobs", "a", "w", "failed", retryable=True, claim=scoped, metadata={RUN_SCOPE: "other"})
+    with pytest.raises(ValueError, match="reserved"):
+        ItemAttemptFailedError(RuntimeError("failed"), {RUN_SCOPE: "other"})
+    assert queue.read("jobs", "a").run_scope == "directory"
     queue.give_back("jobs", "a", "w", now=2)
     unscoped = queue.take("jobs", "w", ["training_job:tinker"], now=3)
     assert unscoped.run_scope is None
