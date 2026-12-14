@@ -417,9 +417,18 @@ class HarnessTrainingComponent(LocalJobComponent):
         ``objects.policy_class``.
         A publication policy is built as the built-in policy that it inherits, with the settings of the job's
         ``evolution.evaluation``; ``min_scored_share`` is an argument only when it is above 0. Any other
-        ``Evaluation`` is built without arguments and runs as an ``EvaluationPolicy``."""
+        ``Evaluation`` is built without arguments and runs as an ``EvaluationPolicy``.
+
+        Raise ``ConfigError`` for a ``min_scored_share`` above 0 when ``objects.policy_class`` is not built with it:
+        an ``Evaluation`` that is no publication policy, and a ``NoEvaluationPolicy``."""
         evaluation = objects.settings.evaluation
         policy_class = objects.policy_class
+        if evaluation.min_scored_share and not issubclass(policy_class, (ComparePolicy, FloorPolicy)):
+            # Only a compare or a floor policy is built with the share; any other class would ignore it.
+            raise ConfigError(
+                f"{policy_class.__name__} is not built with min_scored_share: set it only for a policy that "
+                "inherits ComparePolicy or FloorPolicy"
+            )
         if not issubclass(policy_class, PublicationPolicy):
             return EvaluationPolicy(evaluator, policy_class())
         # A policy gets min_scored_share only when it is above 0, so a subclass without that argument still builds.

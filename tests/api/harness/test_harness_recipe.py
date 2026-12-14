@@ -71,7 +71,7 @@ from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core.activation import MadeArtifact
 from reef.core.errors import ConfigError
-from reef.core.evaluation import RolloutScore
+from reef.core.evaluation import Evaluation, RolloutScore, VersionScores
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.prompts import untrusted_text
 from reef.core.reports import ScoredRolloutReport
@@ -404,6 +404,35 @@ def test_a_job_whose_policy_takes_no_scored_share_fails_its_check(tmp_path: Path
     assert isinstance(unshared, DeclaredRecipe) and isinstance(shared, DeclaredRecipe)
     component = configured_component(unshared, harness=declared_harness(tmp_path))
     with pytest.raises(ValueError, match=r"evolution\.evaluation does not build KeepByMean: .*min_scored_share"):
+        component.job_objects(shared.job_settings())
+    assert shared.job_settings().key() not in component.built_objects
+
+
+class AnyCandidateScore(Evaluation):
+    """A recipe's own evaluation, which the component builds without arguments: it accepts any scored candidate."""
+
+    sides = ("candidate",)
+
+    def accepts(self, scores: VersionScores) -> bool:
+        return scores.candidate is not None
+
+
+class OwnEvaluationRecipe(HarnessEvolutionRecipe):
+    """A harness recipe whose evaluation is no publication policy."""
+
+    algorithm = IdleMethod
+    evaluation = AnyCandidateScore
+
+
+def test_a_job_whose_evaluation_is_not_built_with_the_scored_share_fails_its_check(tmp_path: Path) -> None:
+    """An evaluation built without arguments would ignore min_scored_share, so a job that sets one fails its check."""
+    unshared = load_recipe(OwnEvaluationRecipe, declared_config(tmp_path), {})
+    shared = load_recipe(OwnEvaluationRecipe, declared_config(tmp_path, min_scored_share=0.5), {})
+    assert isinstance(unshared, OwnEvaluationRecipe) and isinstance(shared, OwnEvaluationRecipe)
+    assert shared.evaluation_settings.policy == "floor"
+    component = configured_component(unshared, harness=declared_harness(tmp_path))
+    component.job_objects(unshared.job_settings())
+    with pytest.raises(ValueError, match="AnyCandidateScore is not built with min_scored_share"):
         component.job_objects(shared.job_settings())
     assert shared.job_settings().key() not in component.built_objects
 
