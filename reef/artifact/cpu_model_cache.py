@@ -190,10 +190,13 @@ class SourceModel:
 
 
 def read_small_file(path: Path) -> bytes:
-    """The bytes of the file at ``path``, following links; raise ``CpuModelCacheBypassError`` above
-    ``MAX_INDEX_BYTES``.
-    """
-    with open(path, "rb") as stream:
+    """Read a regular index or config file, following links, up to ``MAX_INDEX_BYTES``."""
+    if not path.is_file():
+        raise CpuModelCacheBypassError("the model metadata must be a regular file")
+    # A replacement between the check and open must not leave a worker waiting for a pipe writer.
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise CpuModelCacheBypassError("the model metadata changed before the read")
         content = stream.read(MAX_INDEX_BYTES + 1)
     if len(content) > MAX_INDEX_BYTES:
         raise CpuModelCacheBypassError(f"{path.name} is larger than {MAX_INDEX_BYTES} bytes")
@@ -358,7 +361,7 @@ def has_memory_for(size_bytes: int) -> bool:
 
 
 def check_capacity(root: Path, size_bytes: int) -> None:
-    """Reject fills that would exceed the space or memory available for new pages."""
+    """Check the change in bytes against free space and memory. A smaller replacement has a negative change."""
     space = os.statvfs(root)
     if space.f_bavail * space.f_frsize < size_bytes:
         raise CpuModelCacheBypassError("the cache file system has no room for the model")
@@ -517,26 +520,32 @@ def tree_bytes(path: Path) -> int:
     return status.st_size if stat.S_ISREG(status.st_mode) else 0
 
 
-def published_bytes(entry: Path) -> int:
-    """The bytes of the files that ``entry`` serves (``tree_bytes``): its manifest and its weights, or its published
-    shards with their manifests, but no stage that a process still writes."""
-    total = 0
+def check_published_limit(entry: Path, limit_bytes: int) -> None:
+    """Check the size of the published files and their manifests while the caller holds the entry's shared lock.
+
+    Stages do not count against a reader's limit. Recover abandoned stages found on this walk even if no rank
+    needs to book another shard. A busy quota lock or failed cleanup never prevents a read.
+    """
+    entry_bytes = 0
+    stages: list[Path] = []
     with os.scandir(entry) as items:
         for item in items:
-            if item.name == SHARDS_NAME and item.is_dir(follow_symlinks=False):
-                with os.scandir(item.path) as shards:
-                    total += sum(
-                        tree_bytes(Path(shard.path)) for shard in shards if not STAGE_NAME.fullmatch(shard.name)
-                    )
-            else:
-                total += tree_bytes(Path(item.path))
-    return total
-
-
-def check_published_limit(entry: Path, limit_bytes: int) -> None:
-    """Raise ``CpuModelCacheBypassError`` when the files that ``entry`` serves are more than ``limit_bytes``: a job
-    with a lower limit reads its own files, and the entry stays for the others."""
-    entry_bytes = published_bytes(entry)
+            if item.name != SHARDS_NAME or not item.is_dir(follow_symlinks=False):
+                entry_bytes += tree_bytes(Path(item.path))
+                continue
+            with os.scandir(item.path) as shards:
+                for shard in shards:
+                    if STAGE_NAME.fullmatch(shard.name):
+                        stages.append(Path(shard.path))
+                    else:
+                        entry_bytes += tree_bytes(Path(shard.path))
+    if stages:
+        with suppress(CpuModelCacheBypassError, OSError), shard_quota(entry.parent, wait=False):
+            for stage in stages:
+                # A writer can publish or discard the stage between the scan and acquisition of the quota lock.
+                with suppress(FileNotFoundError):
+                    if stage_is_stale(stage):
+                        remove_owned(stage)
     if entry_bytes > limit_bytes:
         raise CpuModelCacheBypassError(
             f"the cache entry's {entry_bytes} bytes are more than the limit of {limit_bytes}"
@@ -662,7 +671,7 @@ def replace_entry(root: Path, model: SourceModel, kind: EntryKind, size_bytes: i
         # Keep a usable entry if even releasing it could not make room. A mapping may outlive a loader, so the check
         # after the removal uses the actual free space again.
         previous_bytes = tree_bytes(entry) if stat.S_ISDIR(os.lstat(entry).st_mode) else 0
-        check_capacity(root, max(0, size_bytes - previous_bytes))
+        check_capacity(root, size_bytes - previous_bytes)
         remove_owned(entry)
     check_capacity(root, size_bytes)
     fill = root / f"fill-{secrets.token_hex(8)}"
@@ -793,7 +802,7 @@ def stage_is_stale(path: Path) -> bool:
     """Whether no live process writes the stage ``path``: its data file is missing, or nobody holds its lock. A
     process creates both while it holds the quota lock, which the caller holds."""
     try:
-        descriptor = os.open(path / SHARD_DATA, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        descriptor = os.open(path / SHARD_DATA, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     except FileNotFoundError:
         return True
     try:
@@ -844,10 +853,10 @@ def lease_shards(root: Path, lock: int, shard: RankShard, limit_bytes: int) -> P
 
 
 @contextmanager
-def shard_quota(root: Path) -> Iterator[None]:
+def shard_quota(root: Path, *, wait: bool = True) -> Iterator[None]:
     """Keep the set of shard paths stable while a rank counts or publishes them.
 
-    No rank holds this lock during a memory reservation, tensor transfer or GPU synchronization.
+    Readers try once. No rank holds this lock during a memory reservation, tensor transfer or GPU synchronization.
     """
     quota = open_lock(root, QUOTA_NAME)
     try:
@@ -855,6 +864,8 @@ def shard_quota(root: Path) -> Iterator[None]:
             if try_lock(quota, exclusive=True):
                 yield
                 return
+            if not wait:
+                break
             time.sleep(LEASE_RETRY_SECONDS)
         raise CpuModelCacheBypassError("other processes keep booking the cache")
     finally:

@@ -237,6 +237,21 @@ def test_a_directory_that_the_cache_cannot_trust_is_read_directly(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("name", [INDEX_FILE, CONFIG_FILE])
+def test_a_pipe_in_place_of_model_metadata_is_never_opened(tmp_path, cpu_cache, name) -> None:
+    directory = snapshot(tmp_path / "home", {MODEL_FILE: b"weights"}, index=None)
+    path = directory / name
+    path.unlink(missing_ok=True)
+    os.mkfifo(path)
+    with mock.patch.object(cpu_model_cache, "open", create=True, side_effect=AssertionError("would block")):
+        if name == INDEX_FILE:
+            assert load(directory) is directory
+        else:
+            with pytest.raises(cpu_model_cache.CpuModelCacheBypassError):
+                cpu_model_cache.read_shard_source(directory)
+
+
+@pytest.mark.unit
 def test_a_larger_model_that_cannot_fit_preserves_the_old_entry(tmp_path, monkeypatch, cpu_cache) -> None:
     old = snapshot(tmp_path / "first", SHARDS)
     # Larger than the old entry with its manifest.
@@ -249,20 +264,49 @@ def test_a_larger_model_that_cannot_fit_preserves_the_old_entry(tmp_path, monkey
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("reclaimed", [True, False])
+def test_a_smaller_replacement_can_restore_memory_headroom(tmp_path, monkeypatch, cpu_cache, reclaimed) -> None:
+    large = snapshot(tmp_path / "large", {MODEL_FILE: bytes(32 << 10)}, index=None)
+    small = snapshot(tmp_path / "small", {MODEL_FILE: bytes(1 << 10)}, index=None)
+    entry = cpu_cache / "entry"
+    assert load(large) == entry / "weights"
+    # The host is 16 KiB below its 25% reserve until the 32 KiB model is released.
+    cpu_model_cache.MEMINFO.write_text("MemTotal: 1024 kB\nMemAvailable: 240 kB\n")
+    remove_owned = cpu_model_cache.remove_owned
+
+    def release(path: Path) -> None:
+        remove_owned(path)
+        if reclaimed and path == entry:
+            cpu_model_cache.MEMINFO.write_text("MemTotal: 1024 kB\nMemAvailable: 272 kB\n")
+
+    monkeypatch.setattr(cpu_model_cache, "remove_owned", release)
+    if reclaimed:
+        assert load(small) == entry / "weights"
+        assert contents(entry / "weights") == {MODEL_FILE: bytes(1 << 10)}
+    else:
+        # A mapping kept the pages alive after unlink. Recheck before copying the new model.
+        assert load(small) is small and not entry.exists()
+
+
+@pytest.mark.unit
 def test_source_growth_before_copy_does_not_exceed_the_limit(tmp_path, monkeypatch, cpu_cache) -> None:
     directory = snapshot(tmp_path / "home", SHARDS)
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(ENTRY_BYTES))
+    limit = cpu_model_cache.full_entry_bytes(cpu_model_cache.read_source_model(directory))
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(limit))
     copy_verified = cpu_model_cache.copy_verified
+    attempted = []
 
     def grow(file, target):
-        file.source.write_bytes(b"x" * (ENTRY_BYTES + 1))
-        with pytest.raises(cpu_model_cache.CpuModelCacheBypassError):
+        attempted.append(file.name)
+        file.source.write_bytes(b"x" * (limit + 1))
+        with pytest.raises(cpu_model_cache.CpuModelCacheBypassError, match="changed before the copy"):
             copy_verified(file, target)
         assert target.stat().st_size == 0
         raise cpu_model_cache.CpuModelCacheBypassError("file size changed")
 
     monkeypatch.setattr(cpu_model_cache, "copy_verified", grow)
     assert load(directory) is directory
+    assert attempted == [FIRST]
     assert not (cpu_cache / "entry").exists()
 
 
@@ -576,6 +620,24 @@ def test_publishing_cannot_rename_a_shard_while_another_rank_counts_it(tmp_path,
             fcntl.flock(quota, fcntl.LOCK_EX)
         assert cached(shard) is None
     assert stage(shard) and cached(shard) == shard_bytes(shard)
+
+
+@pytest.mark.unit
+def test_a_shard_hit_recovers_a_dead_writer_but_leaves_a_live_stage(tmp_path, cpu_cache) -> None:
+    directory = snapshot(tmp_path / "home", SHARDS)
+    published, live, dead = (rank_shard(directory, rank) for rank in range(3))
+    assert stage(published)
+    shards = cpu_cache / "entry" / "shards"
+    abandoned = shards / f"stage-{dead.digest}"
+    with staged_cpu_model_shard(live, backend="slime") as mapping:
+        abandoned.mkdir()
+        (abandoned / "data").write_bytes(shard_bytes(dead))
+        with open(cpu_cache / "quota", "a") as quota:
+            fcntl.flock(quota, fcntl.LOCK_EX)
+            assert cached(published) == shard_bytes(published) and abandoned.exists()
+        assert cached(published) == shard_bytes(published) and not abandoned.exists()
+        mapping[:] = shard_bytes(live)
+    assert cached(live) == shard_bytes(live)
 
 
 @pytest.mark.unit
