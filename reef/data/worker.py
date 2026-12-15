@@ -51,12 +51,19 @@ def copy_scenario_artifacts(dispatcher: Dispatcher, scenario: str) -> int:
     store = DataAccess.of(dispatcher).require_store()
     with dispatcher.locked_scenario(scenario) as current:
         components = current.components
+        # An artifact from an item has that item already (RFC #1218).
+        rows = [
+            row
+            for row in current.artifacts()
+            if not (isinstance(row.get("source"), Mapping) and row["source"].get("item"))
+        ]
+        # One read for all of them, without content: a copy runs after each commit, and the scenario lists every
+        # artifact that it made.
+        item_ids = [f"{scenario}/{row['artifact_id']}" for row in rows]
+        stored = {item.item_id for item in store.read_many(owner, item_ids, content=False)}
         missing: list[NewItem] = []
-        for row in current.artifacts():
-            # An artifact from an item has that item already (RFC #1218).
-            if isinstance(row.get("source"), Mapping) and row["source"].get("item"):
-                continue
-            if store.read(owner, f"{scenario}/{row['artifact_id']}") is not None:
+        for row, item_id in zip(rows, item_ids, strict=True):
+            if item_id in stored:
                 continue
             _, artifact = current.resolve_artifact(row["artifact_id"], row["component"])
             uri = current.repository.snapshot_uri(artifact.ref)
