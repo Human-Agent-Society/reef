@@ -4440,3 +4440,31 @@ def test_evaluation_candidate_config_survives_withdrawal_without_changing_live_s
                 assert (await client.post(path, headers=AUTH, json=bad)).status == 400
 
     asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_recipe_cancels_only_its_existing_evaluation(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+    calls = RecipeCalls()
+    evaluations = ArtifactEvaluations(dispatcher)
+    runner = RecipeCallRunner(dispatcher, calls, evaluations)
+
+    async def run() -> None:
+        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
+        async with TestClient(server) as client:
+            artifact = await created(client, tmp_path, "add", "sort")
+            request = {"artifact_id": artifact, "harness": {"name": "terminus-2"}}
+            runner.make(RecipeCall("s", "", StartEvaluation("trial", request)))
+            [(scenario, evaluation_id)] = runner.open_evaluations
+            runner.make(RecipeCall("s", "other", StartEvaluation("trial", request, cancel=True)))
+            assert calls.take("s", "other")[0].error == "no evaluation matches this recipe call"
+            assert [(scenario, evaluation_id)] == list(runner.open_evaluations)
+            for _ in range(2):
+                runner.make(RecipeCall("s", "", StartEvaluation("trial", request, cancel=True)))
+                runner.end_evaluations()
+                [end] = calls.take("s", "")
+                assert end.cancelled_id == evaluation_id and end.error == CANCELLED_ERROR
+            listed = await (await client.get("/reef/scenarios/s/evaluations", headers=AUTH)).json()
+            assert [row["evaluation_id"] for row in listed["evaluations"]] == [evaluation_id]
+
+    asyncio.run(run())

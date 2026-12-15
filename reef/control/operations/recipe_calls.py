@@ -132,12 +132,22 @@ class RecipeCallRunner:
                     call.scenario,
                     {**decision.request, "start_id": call.key},
                     recipe_call=EvaluationRecipeCall(call.trainer, decision.call_id),
+                    existing_only=decision.cancel,
                 )
+                if decision.cancel:
+                    self.evaluations.cancel(call.scenario, stored.evaluation_id)
                 self.open_evaluations[(call.scenario, stored.evaluation_id)] = call
             elif isinstance(decision, RequestTraining):
                 # A restart can replay a request that an earlier version filed under the scenario-local ID.
                 previous = ScenarioTrainingRequests(self.dispatcher.queue, call.scenario).get(call.local_key)
                 request_id = call.key if previous is None else previous.id
+                if decision.cancel_request_id is not None:
+                    if decision.cancel_request_id != request_id:
+                        raise ValueError("the request does not belong to this recipe call")
+                    if self.dispatcher.cancel_request(call.scenario, request_id) is None:
+                        raise ValueError("no training request matches this recipe call")
+                    # Only the terminal commit can say whether cancellation won the race.
+                    return
                 item = self.dispatcher.accept_request(call.scenario, decision.request, request_id=request_id)
                 result = {"request_id": item.id, "samples": len(request_of(item).samples)}
                 self.calls.deliver(call, CallFinished(decision.call_id, result=result))
@@ -150,7 +160,9 @@ class RecipeCallRunner:
                 self.processor.start(call.scenario, owner, call.key, decision.request)
                 self.open_runs[(call.scenario, call.key)] = (call, owner)
         except (ReefError, ValueError, NotImplementedError) as exc:
-            self.calls.deliver(call, CallFinished(decision.call_id, error=str(exc) or type(exc).__name__))
+            failure = str(exc) or type(exc).__name__
+            cancel_id = decision.cancel_request_id if isinstance(decision, RequestTraining) else None
+            self.calls.deliver(call, CallFinished(decision.call_id, error=failure, request_id=cancel_id))
 
     def end_evaluations(self) -> None:
         """Give back the end of each open evaluation that ended: the result of one that finished, and the error of
@@ -174,7 +186,11 @@ class RecipeCallRunner:
                     },
                 )
             elif stored.error is not None:
-                finished = CallFinished(call_id, error=stored.error)
+                finished = CallFinished(
+                    call_id,
+                    error=stored.error,
+                    cancelled_id=evaluation_id if stored.stop_reason == "cancelled" else None,
+                )
             else:
                 continue
             self.calls.deliver(call, finished)

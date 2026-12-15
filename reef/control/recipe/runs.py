@@ -53,11 +53,13 @@ from reef.control.recipe.triggers import RunTrigger
 from reef.core.job_data import JobOutcome, TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue, canonical_json, require_integer, require_text
+from reef.train.training_requests import REQUEST_CANCELLED_ERROR
 
 RUNS_KEY = "recipe_runs"
 STATE_KEY = "procedure"
 RETRY, STOP, RESTART = "retry", "stop", "restart"
 ProcedureStatus = Literal["running", "waiting", "paused", "finished", "stopped"]
+EARLY_STOP = "early_stop"
 RUN = "run"
 IDLE = "Waiting for a recipe run."
 MAX_STATE_BYTES = 4 * 1024 * 1024
@@ -87,6 +89,9 @@ class RunState:
     then the number that the next step gets), and after a stop while it waited. ``request_id`` is the ID of the
     training request of a ``train`` step that control queued, or None. ``procedure`` is the procedure's own state.
 
+    ``early_stop_reason`` is the client's nonblank reason of at most 1000 characters while a training or
+    evaluation step awaits cancellation, else None.
+
     Operations: ``call_id`` names the call of the current attempt of the current step. Two attempts, and two steps,
     have different call IDs.
 
@@ -100,6 +105,7 @@ class RunState:
     attempt: int = 0
     reason: str | None = None
     request_id: str | None = None
+    early_stop_reason: str | None = None
 
     def __post_init__(self) -> None:
         if self.status not in get_args(ProcedureStatus):
@@ -111,6 +117,16 @@ class RunState:
                 raise ValueError(f"{name} is a non-negative integer")
         if self.step is None and self.status in ("running", "paused"):
             raise ValueError("a running or a paused procedure has a step")
+        if self.early_stop_reason is not None and (
+            self.status != "running"
+            or self.step is None
+            or self.step.kind not in ("train", "evaluate")
+            or (self.step.kind == "train" and not self.request_id)
+            or not isinstance(self.early_stop_reason, str)
+            or not self.early_stop_reason.strip()
+            or len(self.early_stop_reason) > 1000
+        ):
+            raise ValueError("early_stop needs a running trial and a reason of 1 to 1000 characters")
         if self.status == "waiting" and (self.step is not None or self.request_id is not None):
             raise ValueError("a waiting procedure has no step")
 
@@ -127,6 +143,7 @@ class RunState:
             "step": None if self.step is None else self.step.to_json(),
             "request_id": self.request_id,
             "procedure": self.procedure,
+            **({"early_stop_reason": self.early_stop_reason} if self.early_stop_reason else {}),
         }
 
     @classmethod
@@ -140,6 +157,7 @@ class RunState:
             attempt=value["attempt"],
             reason=value["reason"],
             request_id=value["request_id"],
+            early_stop_reason=value.get("early_stop_reason"),
         )
 
 
@@ -147,7 +165,10 @@ def training_end(call_id: str, request_id: str, outcome: JobOutcome, artifact_id
     """The answer to a training step from a live job end or the same end in the commit history."""
     if outcome.error is not None:
         return CallFinished(
-            call_id, error=f"the training job {outcome.job_id} failed: {outcome.error}", request_id=request_id
+            call_id,
+            error=f"the training job {outcome.job_id} failed: {outcome.error}",
+            request_id=request_id,
+            cancelled_id=outcome.job_id if outcome.error == REQUEST_CANCELLED_ERROR else None,
         )
     result: dict[str, JsonValue] = {
         "request_id": request_id,
@@ -444,6 +465,8 @@ class StepRunner(RecipeAlgorithm):
             raise ValueError("a recipe's own commands cannot be retry, stop or restart or run")
         if self.settings is not None:
             self.commands.add(RUN)
+            if any(type(recipe).can_stop_early is not Recipe.can_stop_early for recipe in self.recipes.values()):
+                self.commands.add(EARLY_STOP)
         self.run: RunState | None = None
         self.now = 0.0
         self.ready = False
@@ -517,7 +540,12 @@ class StepRunner(RecipeAlgorithm):
                     if fire is not None:
                         tree.cursor = fire.cursor
                         decisions.extend(self.start(run, tree, fire.request_id, trigger.name, fire.inputs, "trigger"))
-            elif first_tick and run.status == "running" and run.step is not None and run.request_id is None:
+            elif (
+                first_tick
+                and run.status == "running"
+                and run.step is not None
+                and (run.request_id is None or run.early_stop_reason)
+            ):
                 decisions.append(self.asked(run, run.step))
             return tuple(decisions)
 
@@ -567,7 +595,7 @@ class StepRunner(RecipeAlgorithm):
     def asked(self, run: RunState, step: Step) -> RecipeDecision:
         call_id = call_id_for(self.key, run)
         if step.kind == "evaluate":
-            return StartEvaluation(call_id, step.request)
+            return StartEvaluation(call_id, step.request, cancel=run.early_stop_reason is not None)
         if step.kind == "process":
             return ProcessTrajectories(call_id, step.request)
         request = dict(step.request)
@@ -576,16 +604,29 @@ class StepRunner(RecipeAlgorithm):
         if self.settings is not None and self.settings.isolated:
             require_text(request.get("train_from"), "train_from for isolated training")
             request["isolated"] = True
-        return RequestTraining(call_id, request)
+        return RequestTraining(call_id, request, cancel_request_id=run.request_id if run.early_stop_reason else None)
 
     def pause(self, run: RunState, reason: str) -> tuple[RecipeDecision, ...]:
-        return self.store(replace(run, status="paused", reason=reason, request_id=None))
+        return self.store(replace(run, status="paused", reason=reason, request_id=None, early_stop_reason=None))
 
     def call_finished(self, run: RunState, event: CallFinished) -> tuple[RecipeDecision, ...]:
         step = run.step
         if step is None:
             return ()
         if event.result is None:
+            if run.early_stop_reason:
+                stopped: dict[str, JsonValue] = {"outcome": "early_stopped", "reason": run.early_stop_reason}
+                if step.kind == "evaluate" and event.cancelled_id:
+                    return self.ended(run, step, {**stopped, "evaluation_id": event.cancelled_id})
+                if (
+                    step.kind == "train"
+                    and event.request_id
+                    and (event.cancelled_id or event.error == REQUEST_CANCELLED_ERROR)
+                ):
+                    stopped["request_id"] = event.request_id
+                    if event.cancelled_id:
+                        stopped["job_id"] = event.cancelled_id
+                    return self.ended(run, step, stopped)
             return self.pause(run, event.error or "the step failed")
         if step.kind != "train":
             return self.ended(run, step, event.result)
@@ -764,6 +805,18 @@ class StepRunner(RecipeAlgorithm):
             return ()
         return self.start(run, tree, request_id, name, inputs, "manual")
 
+    def can_stop_early(self, run: RunState, active: RecipeRun | None) -> bool:
+        """Ask only the named recipe that owns the running attempt."""
+        step = run.step
+        return (
+            self.settings is not None
+            and active is not None
+            and run.status == "running"
+            and step is not None
+            and (step.kind == "evaluate" or (step.kind == "train" and run.request_id is not None))
+            and self.recipes[active.name].can_stop_early(active.state, step)
+        )
+
     def command(
         self, run: RunState, command: str, arguments: Mapping[str, Any], control: ControlQueries
     ) -> tuple[RecipeDecision, ...]:
@@ -782,6 +835,23 @@ class StepRunner(RecipeAlgorithm):
             expected = args.pop("expected_step")
             if type(expected) is not int or expected != run.number:
                 raise ValueError(f"expected_step must match the waiting step number {run.number}")
+        if command == EARLY_STOP and policy is not None and EARLY_STOP in self.commands:
+            if not {"expected_run_id", "expected_step"} <= arguments.keys() or set(args) != {
+                "expected_attempt",
+                "reason",
+            }:
+                raise ValueError("early_stop takes expected_run_id, expected_step, expected_attempt and reason")
+            if type(args["expected_attempt"]) is not int or args["expected_attempt"] != run.attempt:
+                raise ValueError("expected_attempt must match the running attempt")
+            if run.step is None or not self.can_stop_early(run, active):
+                raise ValueError("this step does not allow early_stop")
+            reason = require_text(args["reason"], "reason")
+            if run.early_stop_reason is not None:
+                if run.early_stop_reason != reason:
+                    raise ValueError("the attempt already has an early stop reason")
+                return ()
+            stopping = replace(run, early_stop_reason=reason)
+            return (*self.store(stopping), self.asked(stopping, run.step))
         if policy is not None and command in (STOP, RETRY, RESTART) and args:
             raise ValueError(f"{command} takes only run and step guards")
         if command == RETRY:
@@ -801,7 +871,9 @@ class StepRunner(RecipeAlgorithm):
             if policy is not None:
                 tree.end("stopped", "stopped by a client")
                 run = replace(run, procedure=tree.snapshot())
-            return self.store(replace(run, status="stopped", reason="stopped by a client", request_id=None))
+            return self.store(
+                replace(run, status="stopped", reason="stopped by a client", request_id=None, early_stop_reason=None)
+            )
         if command == RESTART:
             if policy is not None:
                 if run.status != "stopped":
@@ -863,6 +935,8 @@ class StepRunner(RecipeAlgorithm):
             available = set() if run.status in ("stopped", "finished") else {STOP}
             if run.status == "stopped" or (policy is None and run.status != "running"):
                 available.add(RESTART)
+            if run.early_stop_reason is None and self.can_stop_early(run, active):
+                available.add(EARLY_STOP)
             if run.status == "paused":
                 available.add(RETRY)
             if run.status == "waiting":

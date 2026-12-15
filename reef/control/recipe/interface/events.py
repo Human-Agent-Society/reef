@@ -269,7 +269,8 @@ class CallFinished(RecipeEvent):
 
     Values: ``call_id`` is the non-empty ID that the recipe gave the call. Exactly one of ``result``, a JSON object,
     and ``error``, a non-empty message, is not None. A training failure after acceptance can carry the
-    non-empty ``request_id`` of the committed request.
+    non-empty ``request_id`` of the committed request. On confirmed cancellation the error can carry
+    ``cancelled_id``, the non-empty ID of the cancelled job or evaluation.
     """
 
     kind: ClassVar[str] = "call_finished"
@@ -277,8 +278,13 @@ class CallFinished(RecipeEvent):
     result: Mapping[str, Any] | None = None
     error: str | None = None
     request_id: str | None = None
+    cancelled_id: str | None = None
 
     def __post_init__(self) -> None:
+        if self.cancelled_id is not None and (
+            self.error is None or not isinstance(self.cancelled_id, str) or not self.cancelled_id
+        ):
+            raise ValueError("a cancelled call needs an error and a non-empty ID")
         if self.request_id is not None and (
             self.error is None or not isinstance(self.request_id, str) or not self.request_id
         ):
@@ -295,6 +301,7 @@ class CallFinished(RecipeEvent):
             "call_id": self.call_id,
             "result": None if self.result is None else dict(self.result),
             "error": self.error,
+            **({"cancelled_id": self.cancelled_id} if self.cancelled_id else {}),
             **({"request_id": self.request_id} if self.request_id is not None else {}),
         }
 
@@ -394,5 +401,11 @@ def event_from_json(value: Mapping[str, Any]) -> RecipeEvent:
     if kind == CommandGiven.kind:
         return CommandGiven(value["command"], dict(value["arguments"]))
     if kind == CallFinished.kind:
-        return CallFinished(value["call_id"], value["result"], value["error"], request_id=value.get("request_id"))
+        return CallFinished(
+            value["call_id"],
+            value["result"],
+            value["error"],
+            request_id=value.get("request_id"),
+            cancelled_id=value.get("cancelled_id"),
+        )
     raise ValueError(f"unknown recipe event kind {kind!r}")

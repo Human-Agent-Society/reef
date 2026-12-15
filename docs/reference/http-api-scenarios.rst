@@ -409,11 +409,17 @@ returns 400 without using the request ID.
 
 For other commands on named recipes, guard the request with ``arguments.expected_run_id`` for the active
 call and ``arguments.expected_step`` for its step number. Read the current values from
-``status.procedure.procedure.active_run_id`` and ``status.procedure.number``. Both guards are optional.
+``status.procedure.procedure.active_run_id`` and ``status.procedure.number``. Both guards are optional except for ``early_stop``.
 Omit ``expected_run_id`` when there is no active call. A delayed command with a stale guard fails.
 
 - ``step`` gives a waiting ``Directed`` call its next ``kind`` and ``request``, with an optional ``note``.
   ``finish`` ends that call with a required ``reason``. A waiting parent then resumes.
+- ``early_stop`` requests cancellation of one running training or evaluation attempt. Use it only when
+  ``available_commands`` lists it. Supply ``expected_run_id``, ``expected_step``, ``expected_attempt`` (the
+  current integer ``status.procedure.attempt``) and ``reason`` (1 to 1000 characters without outer spaces).
+  Do not supply a job or evaluation ID. While cancellation is pending, ``early_stop_reason`` records
+  the reason. The recipe receives the confirmed outcome. If normal completion wins, it receives that
+  result instead. Check the run again if the response is lost.
 - ``retry`` makes a new attempt at a paused step and uses one more action. It can start a new job.
 - ``stop`` stops the entire tree. If you supply ``expected_run_id``, the root must be active and the
   ID must match it. A child ID is refused. To stop the whole tree while a child is active, omit

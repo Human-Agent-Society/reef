@@ -104,6 +104,14 @@ class Recipe(Plugin):
         """Resume from compact state. A record-only recipe has no steps."""
         return Finish("record only"), None
 
+    def can_stop_early(self, state: JsonValue, step: Step) -> bool:
+        """Return True if this named call can accept an early stop of this training or evaluation step.
+
+        On confirmed cancellation, the runner gives the step an early_stopped outcome and the client's reason.
+        The recipe must count the trial and handle a result without an artifact or a score.
+        """
+        return False
+
     def step_options(self, state: JsonValue) -> dict[str, JsonValue] | None:
         """The allowed step kinds and budgets for a waiting client, if any."""
         return None
