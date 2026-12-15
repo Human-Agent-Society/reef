@@ -292,7 +292,11 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         Raise ``ValueError`` before any task runs when a request names
         another adapter than this one, or another model than the served one. A
         remote worker returns the kept record as an archive; it is extracted
-        here into the request's ``record_dir``.
+        here into the request's ``record_dir``. A run whose archive does not
+        extract does not finish: the other runs still finish, and the first
+        such failure is the batch error when no run raised. When a run
+        raised, that error stays the batch error and the extraction failure
+        is a note on it.
         """
         served = self.policy_model
         for request in requests:
@@ -304,12 +308,26 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
                 raise ValueError(f"this runner serves {served}, not {request.model}")
         runs = [TaskRun(dict(request.harness.plugin), request.task, request.record_dir) for request in requests]
         batch = self.worker_pool.run_batch(runs, self.models)
-        for position, result in batch.finished.items():
+        finished: dict[int, ScoredRun] = {}
+        keep_error: TrajectoryKeepError | None = None
+        for position, result in sorted(batch.finished.items()):
             # A worker returns an archive only for a run that keeps its record.
             record_dir = runs[position].record_dir
             if result.record_archive is not None and record_dir is not None:
-                keep_remote_record(result.record_archive, record_dir)
-        return batch
+                try:
+                    keep_remote_record(result.record_archive, record_dir)
+                except TrajectoryKeepError as exc:
+                    # This run has no record on disk, so it did not finish; the other runs keep theirs.
+                    if keep_error is None:
+                        keep_error = exc
+                    continue
+            finished[position] = result
+        if keep_error is None:
+            return batch
+        if batch.error is None:
+            return BatchRuns(batch.count, finished, keep_error)
+        batch.error.add_note(f"a finished run's record also failed to extract: {keep_error}")
+        return BatchRuns(batch.count, finished, batch.error)
 
     def rollout_score(self, task_run: ScoredRun) -> RolloutScore:
         return task_run.score
