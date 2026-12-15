@@ -1808,19 +1808,24 @@ def test_a_task_lookup_reads_the_task_directory_outside_the_scenario_lock(
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await created(client, tmp_path, "add")
 
-    asyncio.run(run())
-    monkeypatch.setattr(store, "path", view_path)
-    monkeypatch.setattr(store, "stored_path", stored_path)
-    item = dispatcher.data_store.read("s", "add")
-    assert item is not None
+    try:
+        asyncio.run(run())
+        # Stop background workers so none of them holds the scenario lock when view_path probes it.
+        dispatcher.workers.stop()
+        monkeypatch.setattr(store, "path", view_path)
+        monkeypatch.setattr(store, "stored_path", stored_path)
+        item = dispatcher.data_store.read("s", "add")
+        assert item is not None
 
-    path, digest = dispatcher.candidates.candidate_task_version("s", "add")
-    assert (lock_states, digest, files_digest(path)) == ([True], item.digest, item.digest)
-    assert dispatcher.candidates.candidate_task_version("s", "add", stored=True) == (path, item.digest)
-    pinned = dispatcher.candidates.candidate_task_for_digest("s", "add", item.digest, stored=True)
-    assert (pinned, lock_states) == (path, [True])
-    with pytest.raises(ReefError, match="uses no task 'missing'"):
-        dispatcher.candidates.candidate_task_version("s", "missing")
+        path, digest = dispatcher.candidates.candidate_task_version("s", "add")
+        assert (lock_states, digest, files_digest(path)) == ([True], item.digest, item.digest)
+        assert dispatcher.candidates.candidate_task_version("s", "add", stored=True) == (path, item.digest)
+        pinned = dispatcher.candidates.candidate_task_for_digest("s", "add", item.digest, stored=True)
+        assert (pinned, lock_states) == (path, [True])
+        with pytest.raises(ReefError, match="uses no task 'missing'"):
+            dispatcher.candidates.candidate_task_version("s", "missing")
+    finally:
+        dispatcher.close()
 
 
 @pytest.mark.parametrize("pin_task_files", [False, True])
