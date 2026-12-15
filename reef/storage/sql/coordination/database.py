@@ -6,7 +6,8 @@
 A write that numbers its change takes its counter's row first. So the writes of one counter are serialized, and
 the sequence order of their changes is the order in which they commit: a reader that reads the changes after a
 sequence never misses a later commit. A write that numbers nothing (a lease extension) takes no counter, so
-it never waits behind the writes of a counter.
+the counter does not delay it. It can still wait for the write of another transaction: for the writer lock
+of a SQLite database, or for a row that a numbered write holds in PostgreSQL.
 """
 
 from __future__ import annotations
