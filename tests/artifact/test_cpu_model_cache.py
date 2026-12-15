@@ -239,7 +239,8 @@ def test_a_directory_that_the_cache_cannot_trust_is_read_directly(
 @pytest.mark.unit
 def test_a_larger_model_that_cannot_fit_preserves_the_old_entry(tmp_path, monkeypatch, cpu_cache) -> None:
     old = snapshot(tmp_path / "first", SHARDS)
-    new = snapshot(tmp_path / "second", {MODEL_FILE: b"x" * (ENTRY_BYTES + 1)}, index=None)
+    # Larger than the old entry with its manifest.
+    new = snapshot(tmp_path / "second", {MODEL_FILE: b"x" * (ENTRY_BYTES + 4096)}, index=None)
     before = load(old)
     inode = (before / FIRST).stat().st_ino
     monkeypatch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_bavail=0, f_frsize=4096))
@@ -294,6 +295,8 @@ def test_a_changed_entry_is_no_hit_and_a_fill_replaces_it(tmp_path, cpu_cache, c
     elif change == "corrupt-the-manifest":
         manifest.chmod(0o600)
         manifest.write_text("{")
+        # Read-only again, so that the check reads the JSON.
+        manifest.chmod(0o400)
     else:
         manifest.unlink()
     caplog.clear()
@@ -351,7 +354,7 @@ def test_a_fill_removes_only_incomplete_fills_and_a_failed_fill_leaves_nothing(
     copied: list[Path] = []
     copy_verified = cpu_model_cache.copy_verified
 
-    def copy_until_the_disk_is_full(file: cpu_model_cache.WeightFile, target: Path) -> list[int]:
+    def copy_until_the_disk_is_full(file: cpu_model_cache.WeightFile, target: Path) -> str:
         if copied:
             raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
         copied.append(target)
@@ -435,17 +438,10 @@ def test_rank_shards_of_a_model_over_the_limit_fill_and_hit_within_the_limit(
     assert not any(str(tmp_path) in message for message in messages)
 
 
-def fixed_records(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give the cached files records of fixed length: inode numbers and times have no fixed number of digits, and
-    a manifest that holds them then has no known length."""
-    monkeypatch.setattr(cpu_model_cache, "file_record", lambda status: [0, status.st_size, 0, 0])
-
-
 @pytest.mark.unit
 def test_a_full_copy_fits_the_limit_with_its_manifest_and_a_lower_limit_reads_the_source(
     tmp_path, monkeypatch, cpu_cache, caplog
 ) -> None:
-    fixed_records(monkeypatch)
     directory = snapshot(tmp_path / "home", SHARDS)
     entry = cpu_cache / "entry"
     assert load(directory) == entry / "weights"
@@ -473,7 +469,6 @@ def test_a_full_copy_fits_the_limit_with_its_manifest_and_a_lower_limit_reads_th
 def test_rank_shards_fit_the_limit_with_their_manifests_and_a_lower_limit_reads_the_source(
     tmp_path, monkeypatch, cpu_cache, caplog
 ) -> None:
-    fixed_records(monkeypatch)
     directory = snapshot(tmp_path / "home", SHARDS)
     first, second, third = (rank_shard(directory, rank) for rank in range(3))
     entry = cpu_cache / "entry"
@@ -484,33 +479,35 @@ def test_rank_shards_fit_the_limit_with_their_manifests_and_a_lower_limit_reads_
     )
     cpu_model_cache.remove_owned(entry)
 
-    # The manifest of the empty entry counts.
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(entry_manifest_bytes - 1))
-    assert not stage(first) and not entry.exists()
-    # The shard's manifest counts when the shard publishes; a stage that cannot publish leaves nothing.
+    # The first shard makes the entry only when the entry, the shard and both manifests fit.
     monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(entry_manifest_bytes + first_bytes - 1))
-    caplog.clear()
-    assert stage(first) and cached(first) is None
-    assert "has no room for the shard's manifest" in caplog.text and "shard fill" not in caplog.text
-    assert list((entry / "shards").iterdir()) == []
+    assert not stage(first) and not entry.exists()
     monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(entry_manifest_bytes + first_bytes))
     assert stage(first) and cached(first) == shard_bytes(first)
 
-    # The stage of another rank holds its bytes until it ends.
-    limit = entry_manifest_bytes + first_bytes + second_bytes
+    # A booking counts the stages and its own manifest; a publication also counts the manifests published since.
+    # The third shard's manifest is as long as the second's.
+    limit = entry_manifest_bytes + first_bytes + second.size_bytes + second_bytes
     monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(limit))
-    with pytest.raises(KeyError), staged_cpu_model_shard(third, backend="slime") as mapping:
+    caplog.clear()
+    with staged_cpu_model_shard(second, backend="slime") as mapping:
         assert mapping is not None
-        assert stage(second) and cached(second) is None
-        raise KeyError("the third rank's backup failed")
-    assert stage(second) and cached(second) == shard_bytes(second)
+        assert stage(third)
+        mapping[:] = shard_bytes(second)
+    assert cached(third) == shard_bytes(third) and cached(second) is None
+    assert "has no room for the shard's manifest" in caplog.text
+    assert sum("shard fill" in record.getMessage() for record in caplog.records) == 1
+    assert sorted(path.name for path in (entry / "shards").iterdir()) == sorted(
+        [f"shard-{first.digest}", f"shard-{third.digest}"]
+    )
 
     # A job with a lower limit reads its own files and removes nothing.
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(limit - 1))
-    assert cached(first) is None and not stage(third)
+    published = cpu_model_cache.tree_bytes(entry)
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(published - 1))
+    assert cached(first) is None and not stage(second)
     assert "more than the limit" in caplog.text
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(limit))
-    assert cached(first) == shard_bytes(first) and cached(second) == shard_bytes(second)
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(published))
+    assert cached(first) == shard_bytes(first) and cached(third) == shard_bytes(third)
 
 
 @pytest.mark.unit
@@ -673,3 +670,106 @@ def test_shard_loads_read_their_own_files_while_other_processes_hold_the_locks(t
     assert "other processes keep using the cached model" in caplog.text
     assert "other processes keep booking the cache" in caplog.text
     assert cached(shard) == shard_bytes(shard)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("form", ["full", "shards"])
+def test_a_replacement_over_the_limit_leaves_the_previous_entry(
+    tmp_path, monkeypatch, cpu_cache, caplog, form
+) -> None:
+    previous = snapshot(tmp_path / "previous", {MODEL_FILE: b"the previous model"}, index=None)
+    directory = snapshot(tmp_path / "home", SHARDS)
+    shard = rank_shard(directory)
+    entry = cpu_cache / "entry"
+
+    def replace() -> bool:
+        if form == "full":
+            return load(directory, "sglang") == entry / "weights"
+        return stage(shard) and cached(shard) == shard_bytes(shard)
+
+    assert replace()
+    needed = cpu_model_cache.tree_bytes(entry)
+    assert load(previous) == entry / "weights"
+    copied: list[str] = []
+    copy_verified = cpu_model_cache.copy_verified
+
+    def copy(file: cpu_model_cache.WeightFile, target: Path) -> str:
+        copied.append(file.name)
+        return copy_verified(file, target)
+
+    monkeypatch.setattr(cpu_model_cache, "copy_verified", copy)
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(needed - 1))
+    assert not replace() and copied == []
+    assert "would be more than the limit" in caplog.text
+    with cpu_cached_model_weights(previous, backend="slime", fill=False) as weights:
+        assert contents(weights) == {MODEL_FILE: b"the previous model"}
+
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(needed))
+    assert replace() and cpu_model_cache.tree_bytes(entry) == needed
+
+
+@pytest.mark.unit
+def test_any_access_removes_the_fills_of_killed_processes_but_not_a_live_fill(
+    tmp_path, monkeypatch, cpu_cache
+) -> None:
+    directory = snapshot(tmp_path / "home", SHARDS)
+    cpu_cache.mkdir(mode=0o700)
+    (cpu_cache / "fill-notes.txt").write_text("not the cache's")
+    abandoned = cpu_cache / "fill-0123456789abcdef"
+
+    def abandon() -> None:
+        (abandoned / "weights").mkdir(parents=True)
+        (abandoned / "weights" / FIRST).write_bytes(b"the fir")
+
+    abandon()
+    with monkeypatch.context() as patch:
+        patch.setenv(CPU_MODEL_CACHE_BYTES, "0")
+        assert load(directory) is directory and abandoned.exists()
+    with open(cpu_model_cache.open_lock(cpu_cache), "r+b") as lock:
+        # The process that writes this fill holds the lock exclusive.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with cpu_cached_model_weights(directory, backend="slime", fill=False) as weights:
+            assert weights is directory
+        assert abandoned.exists()
+    # Even a load from an ineligible source can recover the space.
+    missing = tmp_path / "missing"
+    assert load(missing) is missing and not abandoned.exists()
+    abandon()
+    with cpu_cached_model_weights(directory, backend="slime", fill=False) as weights:
+        assert weights is directory
+    assert not abandoned.exists()
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, "1")
+    abandon()
+    assert load(directory) is directory and not abandoned.exists()
+    abandon()
+    assert cached(rank_shard(directory)) is None and not abandoned.exists()
+    assert sorted(path.name for path in cpu_cache.iterdir()) == ["fill-notes.txt", "lock"]
+
+
+@pytest.mark.unit
+def test_a_failed_stage_goes_only_while_no_rank_counts_the_stages(tmp_path, monkeypatch, cpu_cache, caplog) -> None:
+    directory = snapshot(tmp_path / "home", SHARDS)
+    failed, other = rank_shard(directory, 0), rank_shard(directory, 1)
+    stage_path = cpu_cache / "entry" / "shards" / f"stage-{failed.digest}"
+    failure = KeyError("the backup failed")
+
+    with open(cpu_model_cache.open_lock(cpu_model_cache.private_root(), cpu_model_cache.QUOTA_NAME), "r+b") as quota:
+        with pytest.raises(KeyError) as raised, staged_cpu_model_shard(failed, backend="slime") as mapping:
+            # Another rank counts the stages when this one fails.
+            fcntl.flock(quota, fcntl.LOCK_EX)
+            raise failure
+        assert raised.value is failure and failure.__context__ is None
+        assert mapping.closed and stage_path.is_dir()
+    # Once nobody holds the failed stage's lock, the next booking removes it.
+    assert stage(other) and not stage_path.exists()
+
+    def fail(*arguments: object) -> None:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    # No stage survives a failed creation, size change or reservation.
+    for module, name in ((cpu_model_cache, "create_file"), (os, "ftruncate"), (cpu_model_cache, "reserve_bytes")):
+        with monkeypatch.context() as patch:
+            patch.setattr(module, name, fail)
+            assert not stage(failed)
+        assert not stage_path.exists()
+    assert os.strerror(errno.ENOSPC) in caplog.text
