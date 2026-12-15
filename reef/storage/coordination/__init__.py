@@ -3,7 +3,8 @@
 Services share a SQL store. The service clients and REST protocol live in ``reef.data``.
 
 - ``store`` holds the coordination store as one process opens it (``Coordination``).
-- ``work_queue`` holds the work queues, through which control gives work to the other services.
+- ``work_queue`` holds the work queues that the services share.
+- ``recipe_commands`` defines the requests that Data queues for Control and their results.
 - ``served_models`` holds the serving requests and the routes that completed requests publish.
 - ``control_lease`` holds the control lease: which control instance is active.
 

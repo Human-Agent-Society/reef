@@ -29,6 +29,7 @@ from reef.evaluation.service.worker import EVALUATIONS_CONTRACT
 from reef.execution.workers import SERVICE_NAMES
 from reef.samples.service.worker import SAMPLES_CONTRACT
 from reef.storage.coordination.contracts import QueueContract
+from reef.storage.coordination.recipe_commands import RECIPE_COMMAND_CONTRACT
 from reef.storage.coordination.served_models import INFERENCE_OWNER_CONTRACT, SERVING_CONTRACT
 from reef.storage.data.queue import DATA_CONTRACT, DATA_SYNC_CONTRACT
 from reef.train.service.worker import CHECKS_CONTRACT, JOBS_CONTRACT
@@ -95,8 +96,10 @@ SERVICES: tuple[ServiceContract, ...] = (
         ),
         stores=(
             "scenario storage: records, commits and settings",
-            "task stores: writes a generated-task trainer's results; its recipe code reads them through the data "
-            "service when the deployment sets data.url",
+            (
+                "task stores: writes a generated-task trainer's results; its recipe code reads them through the data "
+                "service when the deployment sets data.url"
+            ),
             "data store: samples and training job data",
             "artifact repository: commits and activation",
             "coordination store: served models, the control lease and the work queues",
@@ -205,7 +208,7 @@ SERVICES: tuple[ServiceContract, ...] = (
         ),
         http=(
             "The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files, the scenario read routes "
-            "and optional internal REST APIs for training, evaluations, samples, records and serving under ``/internal/v1``."
+            "and the recipe snapshot and command queue. Split services use the optional REST APIs under ``/internal/v1``."
         ),
         stores=(
             "data store: items, sets and collections",
@@ -213,7 +216,10 @@ SERVICES: tuple[ServiceContract, ...] = (
             "artifact repository: reads artifact files",
         ),
         recipe="Nothing.",
-        lease="No control lease. A write waits up to 30 seconds for control to sync the scenario.",
+        lease=(
+            "No control lease. Queuing a recipe command does not wait for Control. "
+            "Data writes that sync a scenario wait up to 30 seconds for Control."
+        ),
         scaling="Any number of replicas.",
     ),
     ServiceContract(
@@ -242,6 +248,7 @@ QUEUES: tuple[QueueContract, ...] = (
     EVALUATIONS_CONTRACT,
     DATA_CONTRACT,
     DATA_SYNC_CONTRACT,
+    RECIPE_COMMAND_CONTRACT,
     HARNESS_SYNC_CONTRACT,
     SCENARIO_DELETES_CONTRACT,
 )

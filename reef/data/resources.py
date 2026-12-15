@@ -122,6 +122,7 @@ RESOURCES = {
     ),
     "data_sync": Resource("/data/syncs", "sync_id", "sync", {"sync": "data_sync"}),
     "harness_sync": Resource("/harness/imports", "import_id", "harness", {"import": "harness_sync"}),
+    "recipe_commands": Resource("/recipe/commands", "command_id", "request", {"command": "recipe_command"}),
     "scenario_deletes": Resource("/scenarios/deletions", "deletion_id", "deletion", {"delete": "scenario_delete"}),
 }
 

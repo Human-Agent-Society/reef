@@ -243,7 +243,7 @@ class LocalTrainingWorkers:
             except Exception as exc:
                 # A recipe process that failed is no result of the request: the reload starts the recipe again, and
                 # the request trains on the rebuilt instance.
-                if not isinstance(exc, RecipeHostError):
+                if not isinstance(exc, RecipeHostError) and not current.trainer_for(component).pipeline.needs_reload:
                     self.fail_request(current, exc, component)
                 self.reload_after_local_failure(current)
                 raise

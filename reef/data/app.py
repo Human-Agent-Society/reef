@@ -15,6 +15,7 @@ from reef.control.api.app import REQUEST_HANDLING_KEY, maintain_data_store
 from reef.control.api.request_handling import RequestHandling
 from reef.control.api.routes.data import register_data_routes
 from reef.control.api.routes.evaluations import register_evaluation_reads
+from reef.control.api.routes.recipe_commands import register_recipe_command_routes
 from reef.control.api.routes.samples import register_sample_reads
 from reef.control.api.routes.scenario_files import register_scenario_file_routes
 from reef.control.api.routes.scenarios import register_scenario_reads
@@ -80,6 +81,7 @@ def register_data_service_routes(
     ``max_task_archive_bytes`` is ``data.max_task_archive_bytes`` (``register_data_routes``).
     """
     register_data_routes(app, request_handling=request_handling, max_task_archive_bytes=max_task_archive_bytes)
+    register_recipe_command_routes(app, request_handling=request_handling)
     register_scenario_file_routes(app, request_handling=request_handling)
     register_scenario_reads(app, request_handling=request_handling)
     register_task_routes(app, request_handling=request_handling)

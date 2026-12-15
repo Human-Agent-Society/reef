@@ -1,5 +1,6 @@
 """The trainers of a scenario: records into samples, samples into job data, and each job's progress into commits.
 
+- ``procedure`` commits each procedure transition and restores an outstanding call after a restart.
 - ``trainer`` holds ``Trainer``: one trainer of a scenario component. It pages the scenario's records into its
   pipeline, reserves the data of the next job, submits the job through ``job_loop.JobLoop``, and prepares each
   commit. ``ComponentTrainer`` binds a trainer to the component that it evolves.

@@ -29,8 +29,11 @@ from reef.control.scenario.registry import CommitFollower, InstanceState, Scenar
 from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
 from reef.control.status import TrainingStatus
+from reef.control.trainers.pipeline import RECIPE_STATE_STORE_NAME
+from reef.control.trainers.procedure import ProcedureTransitions
 from reef.control.training_errors import TrainingErrors
 from reef.control.workers.data_sync import DataSyncWorker, ItemSync
+from reef.control.workers.recipe_commands import CommandTarget, RecipeCommandWorker
 from reef.control.workers.samples import LocalSampleProducers
 from reef.control.workers.scenario_deletes import DeletedScenarioCleanup, DeletedScenarioFollower, request_cleanup
 from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher, take_control_lease
@@ -48,10 +51,11 @@ from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import ItemIdentity
 from reef.core.trajectory.atif import has_image_content
 from reef.core.values import JsonValue, deep_merge
-from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
+from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers, WorkerStoppedError
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration, request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
+from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RecipeCommandResult
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.coordination.work_queue import WorkItem
@@ -106,7 +110,9 @@ def managed_request(request: JobRequestSummary | None) -> bool:
     return request is not None and request.id.startswith(MANAGER_REQUEST_PREFIX)
 
 
-class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, ScenarioUses, ManagedTraining):
+class Dispatcher(
+    CommandTarget, ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, ScenarioUses, ManagedTraining
+):
     """Coordinate scenario creation, inference state, training, and model commits.
 
     A process trains the weights of one scenario on the deployment's
@@ -311,6 +317,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         )
         #: The writer of serving requests, when this process runs control.
         self.publisher: ServedModelsPublisher | None = None
+        self.command_worker: RecipeCommandWorker | None = None
         #: The sweep of ended work and deleted scenarios, when this process runs control.
         self.sweeper: EndedWorkSweeper | None = None
         #: Set when another control instance took the lease (``control_lease_lost``).
@@ -335,6 +342,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             self.publisher = publisher
             # The publisher extends the lease; it starts now, so a slow start-up does not let the lease expire.
             publisher.start()
+            self.command_worker = RecipeCommandWorker(self.queue, self, worker_id=instance_id("recipe-command"))
+            self.workers.add(self.command_worker)
             self.workers.add(StoreChangesWatcher(self.registry, coordination.work_queue, self))
             deletions = DeletedScenarioCleanup(
                 coordination.work_queue,
@@ -479,9 +488,69 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         workers, and return ``{scenario, status}`` with the recipe's status after the command."""
         with self.registry.lock_for(scenario):
             current = self.registry.require(scenario)
-            status = current.give_recipe_command(command, arguments, component)
+            try:
+                status = current.give_recipe_command(command, arguments, component)
+            except Exception:
+                if any(part.trainer.pipeline.needs_reload for part in current.trainers):
+                    self.registry.reload(scenario)
+                raise
             self.local_workers.wake(current)
             return {"scenario": scenario, "status": dict(status)}
+
+    def bind_procedures(self, scenario: Scenario) -> None:
+        """Bind the loaded trainers before a command or a background step can change them."""
+        lease = self.coordination.control_lease
+        publisher = self.publisher
+        if publisher is None or scenario.recipe_sha256 is None:
+            return
+        for component in scenario.trainers:
+            pipeline = component.trainer.pipeline
+            storage = pipeline.stores.task_storage
+            if not pipeline.has_procedure or storage is None:
+                continue
+            pipeline.transitions = ProcedureTransitions.open(
+                storage,
+                RECIPE_STATE_STORE_NAME,
+                lease,
+                publisher.instance_id,
+                publisher.lease_number,
+                scenario.recipe_sha256,
+            )
+
+    def check_command_owner(self) -> None:
+        """A former owner must not turn a stale precondition into a final rejection."""
+        publisher = self.publisher
+        current = self.coordination.control_lease.current()
+        if (
+            self.lease_lost.is_set()
+            or publisher is None
+            or current is None
+            or current.instance_id != publisher.instance_id
+            or current.number != publisher.lease_number
+            or current.expires_at <= time.time()
+        ):
+            raise WorkerStoppedError("Control lost the lease before applying a recipe command")
+
+    def apply_recipe_command(self, item: WorkItem) -> RecipeCommandResult:
+        """Apply one command under the same scenario and trainer locks as a synchronous command."""
+        command = RECIPE_COMMAND.payload_of(item)
+        with self.registry.lock_for(item.scenario):
+            self.check_command_owner()
+            current = self.registry.require(item.scenario)
+            if command.component is None and len(current.trainers) > 1:
+                return RecipeCommandResult(0, error="name the component of the command")
+            trainer = current.trainer_for(command.component)
+            try:
+                result = trainer.apply_recipe_command(item)
+            except Exception:
+                # A failed or uncertain transaction must discard any uncommitted in-memory transition.
+                self.registry.reload(item.scenario)
+                raise
+            if result.result is not None:
+                self.local_workers.wake(current)
+            else:
+                self.check_command_owner()
+            return result
 
     def read_recipe_run(
         self, scenario: str, run_id: str | None = None, component: str | None = None, *, request_id: str | None = None
@@ -568,6 +637,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         if not self.services.runs_control:
             # Another process runs control: this one loaded the scenario only to make its samples.
             return
+        self.bind_procedures(instance)
         self.scenario_committed(instance)
         self.local_workers.resume(instance)
         if any(component_trainer.trainer.holds_untrained_records() for component_trainer in instance.trainers):
@@ -612,6 +682,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         """A failure rebuilt ``instance``: queue a record selection again for the records after its progress. Its
         workers keep the failure until the samples come and the next cycle runs."""
         if self.services.runs_control:
+            self.bind_procedures(instance)
             self.request_samples(instance, "reload")
 
     def close_replaced(self, instance: Scenario) -> None:
@@ -1180,8 +1251,10 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
     def control_lease_lost(self) -> None:
         """Another control instance took the lease: no local cycle of this instance runs or commits any more, and
         ``lease_lost`` is set for the process that owns the dispatcher."""
-        self.local_workers.stop()
         self.lease_lost.set()
+        if self.command_worker is not None:
+            self.command_worker.begin_stop()
+        self.local_workers.stop()
 
     def request_artifact_copy(self, scenario: str) -> None:
         """Ask the data service to copy the artifacts of ``scenario`` to artifact items, when there is a data store."""
@@ -1262,6 +1335,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         """Stop all scenario workers, then close this dispatcher's runtime."""
         if self.local_workers.closed.is_set():
             return
+        if self.command_worker is not None:
+            self.command_worker.begin_stop()
         local_workers = self.local_workers.begin_close()
         self.commit_follower.close()
         if self.background_threads.preload_thread is not None:

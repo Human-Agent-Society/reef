@@ -30,6 +30,7 @@ from reef.observability.base import ExperimentRun
 from reef.samples.service.generating import GeneratedTasks, TaskWork
 from reef.samples.service.worker import TRIGGERS, SelectionProgress
 from reef.storage.coordination.contracts import QueueContract
+from reef.storage.coordination.recipe_commands import RecipeCommandResult
 from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
 from reef.storage.coordination.work_queue import (
     MAX_LOG_LINES,
@@ -231,6 +232,12 @@ def worker_operation(
             result = work_kind.result.from_json(value)
             if result.to_json() != value:
                 raise ValueError("result must use this operation's canonical format")
+            if (
+                isinstance(result, RecipeCommandResult)
+                and result.result is not None
+                and result.result["scenario"] != item.scenario
+            ):
+                raise ValueError("recipe command result does not match its scenario")
             if isinstance(result, GeneratedTasks):
                 payload = work_kind.payload_of(item)
                 if not isinstance(payload, TaskWork) or result.generation != payload.generation:

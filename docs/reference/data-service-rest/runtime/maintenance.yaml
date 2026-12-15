@@ -87,6 +87,7 @@ components:
             - {$ref: data-transfers.yaml#/components/schemas/Resource}
             - {$ref: data-syncs.yaml#/components/schemas/Resource}
             - {$ref: harness-imports.yaml#/components/schemas/Resource}
+            - {$ref: recipe-commands.yaml#/components/schemas/Resource}
             - {$ref: scenario-deletions.yaml#/components/schemas/Resource}
       required: [items, has_more]
       additionalProperties: false
@@ -103,7 +104,7 @@ components:
             type: array
             items: {$ref: common.yaml#/components/schemas/Identifier}
           propertyNames: {enum: [/training/jobs, /training/checks, /training/requests, /evaluations, /samples/generations,
-              /serving/requests, /serving/owners, /data/transfers, /data/syncs, /harness/imports, /scenarios/deletions]}
+              /serving/requests, /serving/owners, /data/transfers, /data/syncs, /harness/imports, /scenarios/deletions, /recipe/commands]}
       required: [finished_before]
       additionalProperties: false
       description: Delete final resources older than finished_before except IDs retained in keep. Keep keys are

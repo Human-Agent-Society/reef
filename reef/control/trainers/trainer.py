@@ -37,6 +37,8 @@ from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service import ProducedSamples, Selection
 from reef.samples.service.records import TrainerRecords
 from reef.samples.staleness import ServedArtifacts
+from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RecipeCommandResult
+from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.tasks import TaskReads, TaskStorage
 from reef.storage.scenario.commits import CommitRecord
@@ -409,6 +411,39 @@ class Trainer:
         with self._lock:
             self._pipeline.give_command(command, arguments)
             return self._pipeline.recipe.status()
+
+    def apply_recipe_command(self, item: WorkItem) -> RecipeCommandResult:
+        """Replay an earlier decision before testing the revision of a new command."""
+        command = RECIPE_COMMAND.payload_of(item)
+        with self._lock:
+            transitions = self._pipeline.transitions
+            if transitions is None:
+                return RecipeCommandResult(0, error="the trainer has no durable procedure")
+            previous = transitions.receipt(item)
+            if previous is not None:
+                return previous
+            version = transitions.version
+            if (
+                not transitions.same_mount
+                or transitions.journal.digest != command.expected_recipe_sha256
+                or version != command.expected_version
+            ):
+                return RecipeCommandResult(version, error="the mounted recipe or procedure version changed")
+            arguments = dict(command.arguments)
+            if command.command == "run":
+                digest = arguments.pop("expected_recipe_sha256", command.expected_recipe_sha256)
+                if digest != command.expected_recipe_sha256:
+                    return RecipeCommandResult(version, error="expected_recipe_sha256 must match the mounted recipe")
+            transitions.reply = None
+            try:
+                self._pipeline.give_command(command.command, arguments, item=item)
+            except ValueError as exc:
+                if transitions.invalid:
+                    raise
+                return RecipeCommandResult(version, error=str(exc) or "invalid recipe command")
+            if transitions.reply is None:
+                raise RuntimeError("no receipt after a queued recipe command")
+            return transitions.reply
 
     def read_recipe_run(
         self, run_id: str | None = None, *, request_id: str | None = None

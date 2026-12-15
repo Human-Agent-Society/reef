@@ -334,7 +334,7 @@ Reads one task store of a scenario: the generations and published tasks that a g
 does not load the scenario.
 
 **Request:** query ``name``, the store's name: ``generated-tasks``, or ``<component>/generated-tasks`` for a
-trainer of a scenario with several components.
+trainer of a scenario with several components. The name ``recipe-journal`` is reserved for Control.
 
 **Response:** 200 with ``{scenario, store, generations, tasks}``. A generation is ``{generation, source_record_ids,
 candidates, is_complete}``, in generation order; ``candidates`` is null until the generation saved them, and each

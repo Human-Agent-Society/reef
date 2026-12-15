@@ -73,6 +73,9 @@ def authorize(role: str, name: str, action: str, body: dict[str, JsonValue]) -> 
         raise PermissionError
     if action == "requeue-expired":
         return
+    if name == "recipe_commands" and action == "submit":
+        # Only the public scenario route may admit a command. It checks the snapshot and assigns the ordering key.
+        raise PermissionError
     if action == "retention":
         if role == "control":
             return

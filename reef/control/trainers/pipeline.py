@@ -83,6 +83,7 @@ from reef.control.recipe.interface import (
 )
 from reef.control.recipe.runs import RUNS_KEY, STATE_KEY, StepRunner, with_runs
 from reef.control.recipe.stages import NamedStage, PipelineSettings, staleness_rule
+from reef.control.trainers.procedure import CALLS, ProcedureTransitions
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.job_data import JobOutcome, SampleKind, WrittenSamples
 from reef.core.plugins import PluginConfigError
@@ -105,6 +106,7 @@ from reef.samples.generated_tasks.samples import GeneratedTaskSamples, generatio
 from reef.samples.generated_tasks.training import TASK_STORE_NAME, readable_task_item, sample_name
 from reef.samples.service import QueuedSampleSets, Selection
 from reef.samples.staleness import ServedArtifacts
+from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.job_data import JobDataRef, SampleBatches
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.tasks import TaskStorage
@@ -316,6 +318,7 @@ class TrainingPipeline:
         #: Whether this recipe runs a procedure, including when a recipe host runs it in another process.
         self.has_procedure = has_procedure
         self.run_key = run_key
+        self.transitions: ProcedureTransitions | None = None
         #: The reads that the pipeline answers for its recipe.
         self.queries = PipelineQueries(self)
         #: Where control queues the record sets of the recipe's ``RequestSamples`` for the samples service
@@ -478,7 +481,7 @@ class TrainingPipeline:
             self.store_sequence = 0
         self.give(TrainingModeChanged(training_mode))
 
-    def give_command(self, command: str, arguments: Mapping[str, JsonValue]) -> None:
+    def give_command(self, command: str, arguments: Mapping[str, JsonValue], *, item: WorkItem | None = None) -> None:
         """Give the recipe a client's ``command`` with its ``arguments`` (``CommandGiven``), and carry out what the
         recipe decides. Raise ``ValueError`` for a command that the recipe does not name (``RecipeFacts.commands``)."""
         if command not in self.facts.commands:
@@ -486,7 +489,7 @@ class TrainingPipeline:
             raise ValueError(
                 f"scenario {self.scenario!r}: the recipe takes no command {command!r}; its commands are: {names}"
             )
-        self.give(CommandGiven(command, arguments))
+        self.give(CommandGiven(command, arguments), item=item)
 
     # ------------------------------------------------------------ requests
 
@@ -595,12 +598,34 @@ class TrainingPipeline:
         self.stored_sample_count += added
         return added > 0
 
-    def give(self, event: RecipeEvent) -> tuple[RecipeDecision, ...]:
+    @property
+    def needs_reload(self) -> bool:
+        """A failed or uncertain commit left this instance ahead of the durable state."""
+        return self.transitions is not None and self.transitions.invalid
+
+    def give(self, event: RecipeEvent, *, item: WorkItem | None = None) -> tuple[RecipeDecision, ...]:
         """Give ``event`` to the recipe, carry out its decisions about samples and records (``carry_out``), and return
         every decision, so that the caller carries out the ``StartJob`` among them."""
+        transitions = self.transitions
+        if transitions is not None and transitions.invalid:
+            raise RuntimeError("reload the trainer after an interrupted recipe commit")
         self.queries.forget()
         decisions = self.recipe.handle(event, self.queries)
-        self.carry_out(decisions)
+        if transitions is not None and (
+            item is not None
+            or (transitions.restoring and isinstance(event, TimePassed))
+            or any(isinstance(d, PutState) and d.key == self.run_key for d in decisions)
+        ):
+            # The recipe already changed in memory. A failed write must reload its durable state.
+            transitions.invalid = True
+            self.check_lease()
+            if self.recipe_calls is None and any(isinstance(d, CALLS) for d in decisions):
+                raise ValueError("no worker takes the procedure's calls")
+            remaining = transitions.persist(self.recipe.status().get(STATE_KEY), decisions, item)
+            self.carry_out(remaining)
+            transitions.invalid = False
+        else:
+            self.carry_out(decisions)
         return decisions
 
     def carry_out(self, decisions: Sequence[RecipeDecision]) -> None:
