@@ -172,6 +172,7 @@ def stages_json(stages: PipelineSettings) -> dict[str, Any]:
         "max_artifact_lag": stages.max_artifact_lag,
         "runs": stages.runs,
         "algorithm_backend": stages.algorithm_backend,
+        **({"recipe_resources": dict(stages.recipe_resources)} if stages.recipe_resources else {}),
         "procedure": None if stages.procedure is None else reference(stages.procedure),
     }
 
@@ -185,6 +186,7 @@ def stages_from_json(value: Mapping[str, Any]) -> PipelineSettings:
         max_artifact_lag=value["max_artifact_lag"],
         runs=value.get("runs"),
         algorithm_backend=value.get("algorithm_backend"),
+        recipe_resources=value.get("recipe_resources", {}),
         procedure=(
             None if value["procedure"] is None else Recipe.reference(value["procedure"], setting="pipeline.procedure")
         ),

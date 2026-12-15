@@ -273,19 +273,27 @@ class StartEvaluation(RecipeDecision):
     The ``result`` of the ``CallFinished`` of an evaluation that finished is ``{"evaluation_id": <ID>,
     "mean_score": <number or null>, "evaluation": <PolicyEvaluation JSON>}``. Its ``error`` says why control refused
     the request, or why the evaluation failed.
+    If ``cancel`` is True, cancel this same call and report how it ended.
     """
 
     kind: ClassVar[str] = "start_evaluation"
     call_id: str
     request: Mapping[str, Any]
+    cancel: bool = False
 
     def __post_init__(self) -> None:
         check_name(self.call_id, "call_id")
+        if type(self.cancel) is not bool:
+            raise ValueError("cancel must be a boolean")
         if "start_id" in self.request:
             raise ValueError("the request of StartEvaluation names no start_id: control makes it from call_id")
 
     def fields_json(self) -> dict[str, Any]:
-        return {"call_id": self.call_id, "request": dict(self.request)}
+        return {
+            "call_id": self.call_id,
+            "request": dict(self.request),
+            **({"cancel": self.cancel} if self.cancel else {}),
+        }
 
 
 @dataclass(frozen=True)
@@ -324,17 +332,25 @@ class RequestTraining(RecipeDecision):
     The ``result`` of the ``CallFinished`` of a request that control queued is ``{"request_id": <ID>, "samples":
     <count>}``. Its ``error`` says why control refused the request. The request then trains as one that a client
     filed: the recipe plans its job (``TrainingRequested``) and gets the job's end (``JobEnded``).
+    A non-empty ``cancel_request_id`` asks control to cancel the previously accepted request of this call.
     """
 
     kind: ClassVar[str] = "request_training"
     call_id: str
     request: Mapping[str, Any]
+    cancel_request_id: str | None = None
 
     def __post_init__(self) -> None:
         check_name(self.call_id, "call_id")
+        if self.cancel_request_id is not None:
+            check_name(self.cancel_request_id, "cancel_request_id")
 
     def fields_json(self) -> dict[str, Any]:
-        return {"call_id": self.call_id, "request": dict(self.request)}
+        return {
+            "call_id": self.call_id,
+            "request": dict(self.request),
+            **({"cancel_request_id": self.cancel_request_id} if self.cancel_request_id else {}),
+        }
 
 
 @dataclass(frozen=True)
@@ -491,9 +507,9 @@ def decision_from_json(value: Mapping[str, Any]) -> RecipeDecision:
     if kind == ProcessTrajectories.kind:
         return ProcessTrajectories(value["call_id"], dict(value["request"]))
     if kind == RequestTraining.kind:
-        return RequestTraining(value["call_id"], dict(value["request"]))
+        return RequestTraining(value["call_id"], dict(value["request"]), value.get("cancel_request_id", None))
     if kind == StartEvaluation.kind:
-        return StartEvaluation(value["call_id"], dict(value["request"]))
+        return StartEvaluation(value["call_id"], dict(value["request"]), value.get("cancel", False))
     if kind == SaveTaskResults.kind:
         return SaveTaskResults(tuple(TaskRolloutResult.from_document(result) for result in value["results"]))
     if kind == StorePublishedTasks.kind:

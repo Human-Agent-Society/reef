@@ -31,6 +31,7 @@ within Reef.
   - `server/`: selects services in `services.py` and builds their dispatchers and configured stores in `startup.py`.
 - **`data/`**: the Data Service. Start at `app.py` for the HTTP application and `routes.py`
   for internal REST endpoints. `resources.py` names the business collections. `worker.py` executes transfers.
+  Data also serves recipe snapshots and queues commands for Control.
 - **`testing/`**: runs a recipe's pipeline in memory for the recipe's tests, with no server or GPU.
 
 ### Control

@@ -11,8 +11,10 @@ import time
 from itertools import pairwise
 from typing import Any
 
+from reef.control.dispatcher import Dispatcher
+from reef.control.operations.recipe_snapshot import read_command_receipt
 from reef.core.messages import read_bool, read_int, read_number, read_optional_text, read_text, read_texts
-from reef.core.values import JsonValue
+from reef.core.values import JsonValue, canonical_json
 from reef.data.contracts import QUEUES
 from reef.data.resources import RESOURCES
 from reef.data.wire import (
@@ -30,6 +32,7 @@ from reef.observability.base import ExperimentRun
 from reef.samples.service.generating import GeneratedTasks, TaskWork
 from reef.samples.service.worker import TRIGGERS, SelectionProgress
 from reef.storage.coordination.contracts import QueueContract
+from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RecipeCommandResult
 from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
 from reef.storage.coordination.work_queue import (
     MAX_LOG_LINES,
@@ -122,6 +125,7 @@ def worker_operation(
     body: dict[str, Any],
     secret: str,
     *,
+    dispatcher: Dispatcher | None,
     claim_after: int = 0,
 ) -> dict[str, Any]:
     """Apply one authenticated worker request under the HTTP wrapper's transaction.
@@ -231,11 +235,27 @@ def worker_operation(
             result = work_kind.result.from_json(value)
             if result.to_json() != value:
                 raise ValueError("result must use this operation's canonical format")
+            if (
+                isinstance(result, RecipeCommandResult)
+                and result.result is not None
+                and result.result["scenario"] != item.scenario
+            ):
+                raise ValueError("recipe command result does not match its scenario")
             if isinstance(result, GeneratedTasks):
                 payload = work_kind.payload_of(item)
                 if not isinstance(payload, TaskWork) or result.generation != payload.generation:
                     raise ValueError("generation result does not match its task")
             updated = queue.finish(name, item_id, worker, result.to_json(), claim=item)
+            if isinstance(result, RecipeCommandResult):
+                # finish holds the same item lock as a recipe commit. A conflict rolls back this entire request.
+                if dispatcher is None:
+                    raise PermissionError("recipe commands require access to the trainer's journal")
+                component = RECIPE_COMMAND.payload_of(item).component
+                receipt = read_command_receipt(dispatcher, item.scenario, item.id, component)
+                if receipt is None and result.result is not None:
+                    raise WorkConflictError("the trainer has not committed this recipe command")
+                if receipt is not None and canonical_json(receipt.to_json()) != canonical_json(value):
+                    raise WorkConflictError("the result conflicts with the committed recipe command")
     elif action == "fail":
         problem = object_value(body.get("error"), "error")
         closed_fields(problem, {"code", "message", "retryable"}, {"details"})

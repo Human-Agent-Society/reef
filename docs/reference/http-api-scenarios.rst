@@ -409,11 +409,23 @@ returns 400 without using the request ID.
 
 For other commands on named recipes, guard the request with ``arguments.expected_run_id`` for the active
 call and ``arguments.expected_step`` for its step number. Read the current values from
-``status.procedure.procedure.active_run_id`` and ``status.procedure.number``. Both guards are optional.
+``status.procedure.procedure.active_run_id`` and ``status.procedure.number``. Supply both guards for ``early_stop``
+and for an additional ``step`` while running. Otherwise the guards are optional.
 Omit ``expected_run_id`` when there is no active call. A delayed command with a stale guard fails.
 
 - ``step`` gives a waiting ``Directed`` call its next ``kind`` and ``request``, with an optional ``note``.
+  A running named recipe that advertises ``step`` can also accept independent work. Use the primary
+  step number as the guard. Read the new status after each submission. The primary step is the
+  oldest running step. Other attempts appear in ``peers`` with their own number, attempt and status.
+  If one fails, remaining work continues before the runner offers ``retry``. Wait for all steps before finishing.
   ``finish`` ends that call with a required ``reason``. A waiting parent then resumes.
+- ``early_stop`` requests cancellation of one running training or evaluation attempt. Use it only when
+  ``available_commands`` lists it for the primary step or a peer allows it. Supply ``expected_run_id``, ``expected_step``, ``expected_attempt`` (the
+  current integer ``status.procedure.attempt``) and ``reason`` (1 to 1000 characters without outer spaces).
+  To cancel a peer, check its ``can_stop_early`` flag and use its number and attempt instead.
+  Do not supply a job or evaluation ID. While cancellation is pending, ``early_stop_reason`` records
+  the reason. The recipe receives the confirmed outcome. If normal completion wins, it receives that
+  result instead. Check the run again if the response is lost.
 - ``retry`` makes a new attempt at a paused step and uses one more action. It can start a new job.
 - ``stop`` stops the entire tree. If you supply ``expected_run_id``, the root must be active and the
   ID must match it. A child ID is refused. To stop the whole tree while a child is active, omit
@@ -438,6 +450,89 @@ An accepted command can still be running. Poll the client contract to check its 
        A stale run ID or step number leaves the run unchanged.
    404
        Unknown scenario.
+
+Read a recipe snapshot
+----------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/recipe/snapshot``
+
+   **Served by:** `data <services.rst#data>`__
+
+Read the last recipe state that Control published. This read also works during a Control restart.
+
+**Request:** No body. Include the query parameter ``component`` when the scenario has several trainers.
+
+**Response:** 200 with ``{state, version, updated_at, recipe_sha256, stale}``. The ``state`` field holds the
+procedure, including its available commands. The version identifies the revision of this trainer's snapshot.
+``updated_at`` is the last state change or accepted command in Unix seconds. The digest identifies the mount.
+A missing snapshot or a changed mount without a matching snapshot returns 404. A snapshot becomes stale when
+the publishing Control lease expires or changes. It remains readable during the handoff.
+
+Use the same SQL backend for records and coordination. For PostgreSQL, keep both schemas in one database.
+Upgrade Control and Data before enabling queued submissions. Keep Data and storage available during a Control
+rollout. New commands wait for Control to resume. Drain commands and pending calls before a downgrade.
+
+Queue a recipe command
+----------------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/recipe/commands/queue``
+
+   **Served by:** `data <services.rst#data>`__
+
+Submit a command even while Control restarts. Control executes commands in order within a scenario.
+It checks the snapshot version and the mounted recipe before applying the command.
+
+**Request:** Send a JSON object with ``command``, ``arguments`` and the optional ``component`` as for
+`Give the recipe a command`_. Use ``{}`` for empty arguments. Set ``expected_version`` and
+``expected_recipe_sha256`` to the snapshot's nonnegative version and non-null lowercase SHA-256 digest.
+The encoded command can be up to 4 MiB.
+
+Set ``idempotency_key`` to a unique string of 1 to 256 characters without surrounding spaces.
+A gateway must scope this key to the caller. On a lost reply, send the same key and body again.
+A deliberate new attempt needs a new key. Keep the original ``arguments.request_id`` when recovering a run.
+
+If the mount changed or a new command would be unsafe, add ``"replay_only": true`` to the original request.
+Data checks the same key and command content without admitting new work. It returns the original 202 receipt
+on a match, 404 for an unknown or expired key and 409 for different command content. The default is false.
+
+**Response:** 202 with ``{"command_id": "...", "status": "queued"}``. This acknowledges durable admission.
+Poll the command ID for the decision. A repeated submission returns the same receipt.
+A key is retained for ``storage.work_retention_s`` seconds from submission (seven days by default).
+During that period, reusing it with a different body in the same scenario returns 409.
+A trainer without a snapshot also returns 409. Wait for the first snapshot before submitting.
+When 32 commands are queued or processing in the scenario, new submissions return 429.
+Retries with an existing receipt still return that receipt.
+
+Read a queued recipe command
+----------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/recipe/commands/queue/{command_id}``
+
+   **Served by:** `data <services.rst#data>`__
+
+**Request:** No body. Use the scenario and command ID from the submission.
+
+**Response:** 200 with ``command_id``, ``status`` and the fields below. Unknown or expired IDs return 404.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Status
+     - Meaning
+   * - ``queued`` or ``processing``
+     - Wait and read this ID again.
+   * - ``applied``
+     - ``version`` gives the resulting revision. ``result`` holds the usual ``{scenario, status}`` command response.
+   * - ``rejected``
+     - ``error`` explains the refusal. Check the snapshot at ``version`` before deciding what to do next.
+   * - ``failed``
+     - ``error`` describes a worker failure. Check the recipe state before starting new work.
 
 Read a recipe run
 -----------------

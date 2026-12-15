@@ -254,15 +254,14 @@ class ServedModelsPublisher(ServiceWorker):
         """Renew the lease and publish every loaded scenario, which retries the failed requests that are due;
         return whether this instance holds the lease."""
         moment = time.time() if now is None else now
-        state = self.coordination.control_lease.acquire(self.instance_id, now=moment)
-        if state is None:
+        # A fresh epoch requires a fresh dispatcher. Never carry loaded trainers across an expiry.
+        state = self.coordination.control_lease.extend(self.instance_id, now=moment)
+        if state is None or state.number != self.lease_number:
             if self.held:
                 self.held = False
                 logger.error("control instance %s lost the control lease", self.instance_id)
                 self.instance.control_lease_lost()
             return False
-        self.held = True
-        self.lease_number = state.number
         for current in self.registry.loaded_scenarios():
             self.publish(current, now=moment)
         return True

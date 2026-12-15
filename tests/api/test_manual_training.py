@@ -1840,3 +1840,52 @@ def test_a_procedure_observes_the_end_of_a_training_request_once(tmp_path, case,
             assert "0.0000 against 0.0000" in result["reason"]
         else:
             assert result["artifact_id"] == dispatcher.list_artifacts("s")[0]["artifact_id"]
+
+
+@pytest.mark.integration
+def test_early_stop_of_an_accepted_request_waits_for_the_cancel_commit(tmp_path):
+    recipe, live = recipe_in("manual", tmp_path, lambda workspace, services: None)
+    procedure = {
+        "module": "reef.control.recipe.runs:RecipeRuns",
+        "config": {
+            "recipes": {
+                "fit": {"implementation": "tests.support.run_programs:Experiment", "config": {"max_steps": 3}}
+            },
+            "kinds": ["train"],
+            "live_training": True,
+        },
+    }
+    stages = PipelineSettings.from_setting({"procedure": procedure}, spec=recipe.pipeline_spec(), environ={})
+    recipe, live = rebuilt_recipe(recipe, live, pipeline_stages=stages)
+    calls = RecipeCalls()
+    dispatcher = harness_dispatcher(tmp_path, recipe, replace(live, recipe_calls=calls), hold_local_cycles=True)
+    with closing(without_samples_worker(dispatcher)):
+        scenario = dispatcher.get_or_create_scenario("s")
+        runner = RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher))
+        produce_samples(scenario)
+        dispatcher.give_recipe_command("s", "run", {"name": "fit", "request_id": "one"})
+        dispatcher.give_recipe_command("s", "step", {"kind": "train", "request": train_body("train")})
+        call = calls.submitted.get_nowait()
+        runner.make(call)
+        produce_samples(scenario)
+        state = scenario.trainer.pipeline.recipe.status()["procedure"]
+        args = {
+            "expected_run_id": state["procedure"]["active_run_id"],
+            "expected_step": state["number"],
+            "expected_attempt": 0,
+            "reason": "Insufficient data.",
+        }
+        dispatcher.give_recipe_command("s", "early_stop", args)
+        cancel = calls.submitted.get_nowait()
+        runner.make(cancel)
+        runner.make(cancel)
+        assert scenario.trainer.pipeline.recipe.status()["procedure"]["status"] == "running"
+        scenario.commit(scenario.next_commit())
+        produce_samples(scenario)
+        state = scenario.trainer.pipeline.recipe.status()["procedure"]
+        assert state["status"] == "waiting" and not job_events(dispatcher)
+        assert state["procedure"]["steps"][0]["result"] == {
+            "outcome": "early_stopped",
+            "request_id": call.key,
+            "reason": args["reason"],
+        }

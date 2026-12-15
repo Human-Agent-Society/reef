@@ -261,14 +261,22 @@ class ArtifactEvaluations:
             return isinstance(current.store.evaluations, KeyedEvaluationStore)
 
     def start(
-        self, scenario: str, body: object, *, recipe_call: EvaluationRecipeCall | None = None
+        self,
+        scenario: str,
+        body: object,
+        *,
+        recipe_call: EvaluationRecipeCall | None = None,
+        existing_only: bool = False,
     ) -> StoredEvaluation:
         """Check the request ``body`` against ``scenario``, store it, and queue its rollouts. ``recipe_call`` is the
         call of the recipe that asks for the evaluation, or None for a client's request.
+        With ``existing_only``, find that recipe call for cancellation. Never start or publish work.
 
         Raise ``ValueError`` or ``ReefError`` for a request that the scenario cannot run, ``ScenarioNotFoundError``
         for an unknown scenario, and ``ArtifactNotFoundError`` for an unknown artifact.
         """
+        if existing_only and (recipe_call is None or not isinstance(body, Mapping) or "start_id" not in body):
+            raise ValueError("looking up an evaluation requires a recipe call and its start ID")
         # Keep the complete body in the start fingerprint. Only a direct start can override serving fields.
         override = None
         if isinstance(body, Mapping) and "serving_config" in body:
@@ -293,6 +301,10 @@ class ArtifactEvaluations:
             if not isinstance(evaluations, KeyedEvaluationStore):
                 raise NotImplementedError("the scenario store does not support evaluation start IDs")
             previous = evaluations.read_started(start_id, fingerprint)
+            if existing_only:
+                if previous is None or previous[0].recipe_call != recipe_call:
+                    raise ValueError("no evaluation matches this recipe call")
+                return previous[0]
             if previous is None:
                 artifact_id, settings = request_settings(payload)
                 try:

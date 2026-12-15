@@ -53,11 +53,13 @@ from reef.control.recipe.triggers import RunTrigger
 from reef.core.job_data import JobOutcome, TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue, canonical_json, require_integer, require_text
+from reef.train.training_requests import REQUEST_CANCELLED_ERROR
 
 RUNS_KEY = "recipe_runs"
 STATE_KEY = "procedure"
 RETRY, STOP, RESTART = "retry", "stop", "restart"
 ProcedureStatus = Literal["running", "waiting", "paused", "finished", "stopped"]
+EARLY_STOP = "early_stop"
 RUN = "run"
 IDLE = "Waiting for a recipe run."
 MAX_STATE_BYTES = 4 * 1024 * 1024
@@ -87,6 +89,14 @@ class RunState:
     then the number that the next step gets), and after a stop while it waited. ``request_id`` is the ID of the
     training request of a ``train`` step that control queued, or None. ``procedure`` is the procedure's own state.
 
+    ``early_stop_reason`` is the client's nonblank reason of at most 1000 characters while a training or
+    evaluation step awaits cancellation, else None.
+
+    During concurrent work, ``peers`` holds the other running or paused attempts, each without a procedure,
+    peers or allocation counter. The primary attempt owns the shared procedure and ``next_number``, the first
+    unallocated number above all accepted steps, including those that already ended. Otherwise the next
+    step after dispatch is number + 1.
+
     Operations: ``call_id`` names the call of the current attempt of the current step. Two attempts, and two steps,
     have different call IDs.
 
@@ -100,8 +110,27 @@ class RunState:
     attempt: int = 0
     reason: str | None = None
     request_id: str | None = None
+    early_stop_reason: str | None = None
+    peers: tuple[RunState, ...] = ()
+    next_number: int | None = None
 
     def __post_init__(self) -> None:
+        if self.peers or self.next_number is not None:
+            numbers = {self.number, *(peer.number for peer in self.peers)}
+            if (
+                self.status not in ("running", "paused")
+                or type(self.next_number) is not int
+                or self.next_number <= max(numbers)
+                or len(numbers) != len(self.peers) + 1
+                or any(
+                    peer.status not in ("running", "paused")
+                    or peer.procedure is not None
+                    or peer.peers
+                    or peer.next_number is not None
+                    for peer in self.peers
+                )
+            ):
+                raise ValueError("parallel steps need distinct numbers below the next step number")
         if self.status not in get_args(ProcedureStatus):
             raise ValueError(f"a procedure's status is one of {get_args(ProcedureStatus)}, not {self.status!r}")
         if (self.reason is None) == (self.status != "running"):
@@ -111,8 +140,33 @@ class RunState:
                 raise ValueError(f"{name} is a non-negative integer")
         if self.step is None and self.status in ("running", "paused"):
             raise ValueError("a running or a paused procedure has a step")
+        if self.early_stop_reason is not None and (
+            self.status != "running"
+            or self.step is None
+            or self.step.kind not in ("train", "evaluate")
+            or (self.step.kind == "train" and not self.request_id)
+            or not isinstance(self.early_stop_reason, str)
+            or not self.early_stop_reason.strip()
+            or len(self.early_stop_reason) > 1000
+        ):
+            raise ValueError("early_stop needs a running trial and a reason of 1 to 1000 characters")
         if self.status == "waiting" and (self.step is not None or self.request_id is not None):
             raise ValueError("a waiting procedure has no step")
+
+    @property
+    def following_number(self) -> int:
+        return self.next_number if self.next_number is not None else self.number + 1
+
+    def attempts(self) -> tuple[RunState, ...]:
+        """The primary and peer attempts without their shared procedure or counter."""
+        return (replace(self, procedure=None, peers=(), next_number=None), *self.peers)
+
+    def focus(self, attempt: RunState) -> RunState:
+        """Select one attempt for an event, retaining all other work and the shared checkpoint."""
+        if self.number == attempt.number:
+            return self
+        peers = tuple(other for other in self.attempts() if other.number != attempt.number)
+        return replace(attempt, procedure=self.procedure, peers=peers, next_number=self.next_number)
 
     @property
     def call_id(self) -> str:
@@ -127,6 +181,12 @@ class RunState:
             "step": None if self.step is None else self.step.to_json(),
             "request_id": self.request_id,
             "procedure": self.procedure,
+            **(
+                {"peers": [peer.to_json() for peer in self.peers], "next_number": self.next_number}
+                if self.next_number is not None
+                else {}
+            ),
+            **({"early_stop_reason": self.early_stop_reason} if self.early_stop_reason else {}),
         }
 
     @classmethod
@@ -140,6 +200,9 @@ class RunState:
             attempt=value["attempt"],
             reason=value["reason"],
             request_id=value["request_id"],
+            early_stop_reason=value.get("early_stop_reason"),
+            peers=tuple(cls.from_json(peer) for peer in value.get("peers", [])),
+            next_number=value.get("next_number"),
         )
 
 
@@ -147,7 +210,10 @@ def training_end(call_id: str, request_id: str, outcome: JobOutcome, artifact_id
     """The answer to a training step from a live job end or the same end in the commit history."""
     if outcome.error is not None:
         return CallFinished(
-            call_id, error=f"the training job {outcome.job_id} failed: {outcome.error}", request_id=request_id
+            call_id,
+            error=f"the training job {outcome.job_id} failed: {outcome.error}",
+            request_id=request_id,
+            cancelled_id=outcome.job_id if outcome.error == REQUEST_CANCELLED_ERROR else None,
         )
     result: dict[str, JsonValue] = {
         "request_id": request_id,
@@ -431,10 +497,15 @@ class StepRunner(RecipeAlgorithm):
     """
 
     def __init__(
-        self, inner: RecipeAlgorithm, settings: RunSettings | Recipe, algorithm_backend: str | None = None
+        self,
+        inner: RecipeAlgorithm,
+        settings: RunSettings | Recipe,
+        algorithm_backend: str | None = None,
+        resources: Mapping[str, JsonValue] | None = None,
     ) -> None:
         self.inner = inner
         self.algorithm_backend = algorithm_backend
+        self.resources = object_copy(resources or {})
         self.settings = settings if isinstance(settings, RunSettings) else None
         self.procedure = settings if isinstance(settings, Recipe) else None
         self.recipes = settings.recipes if isinstance(settings, RunSettings) else {settings.name: settings}
@@ -444,6 +515,8 @@ class StepRunner(RecipeAlgorithm):
             raise ValueError("a recipe's own commands cannot be retry, stop or restart or run")
         if self.settings is not None:
             self.commands.add(RUN)
+            if any(type(recipe).can_stop_early is not Recipe.can_stop_early for recipe in self.recipes.values()):
+                self.commands.add(EARLY_STOP)
         self.run: RunState | None = None
         self.now = 0.0
         self.ready = False
@@ -480,7 +553,7 @@ class StepRunner(RecipeAlgorithm):
             if tree.active is not None:
                 reason = "recipe configuration changed during a run"
                 tree.end("stopped", reason)
-                return self.store(RunState("stopped", run.number, None, tree.snapshot(), reason=reason))
+                return self.store(RunState("stopped", run.following_number - 1, None, tree.snapshot(), reason=reason))
             return self.store(replace(run, procedure=tree.snapshot()))
         self.run = run
         return ()
@@ -517,36 +590,44 @@ class StepRunner(RecipeAlgorithm):
                     if fire is not None:
                         tree.cursor = fire.cursor
                         decisions.extend(self.start(run, tree, fire.request_id, trigger.name, fire.inputs, "trigger"))
-            elif first_tick and run.status == "running" and run.step is not None and run.request_id is None:
-                decisions.append(self.asked(run, run.step))
+            elif first_tick:
+                decisions.extend(
+                    self.asked(attempt, attempt.step)
+                    for attempt in run.attempts()
+                    if attempt.status == "running"
+                    and attempt.step
+                    and (not attempt.request_id or attempt.early_stop_reason)
+                )
             return tuple(decisions)
 
-        call_id = call_id_for(self.key, run)
-        if isinstance(event, CallFinished) and event.call_id == call_id:
-            if run.status != "running":
-                return initial
-            if run.request_id is not None:
-                if event.error is not None and event.request_id != run.request_id:
+        for attempt in run.attempts():
+            call_id = call_id_for(self.key, attempt)
+            if isinstance(event, CallFinished) and event.call_id == call_id:
+                if attempt.status != "running":
                     return initial
-                if event.result is not None and (
-                    "job_id" not in event.result or event.result.get("request_id") != run.request_id
-                ):
-                    return initial
-            return (*initial, *self.call_finished(run, event))
-
-        decisions = [*initial, *self.inner.handle(event, control)]
-        if (
-            isinstance(event, JobEnded)
-            and run.status == "running"
-            and run.step is not None
-            and run.step.kind == "train"
-            and event.request_id is not None
-            and (run.request_id == event.request_id or (run.request_id is None and event.recipe_call_id == call_id))
-        ):
-            # A commit may arrive before the acknowledgment. Match only this trainer's exact call.
-            answer = training_end(call_id, event.request_id, event.outcome, event.artifact_id)
-            decisions.extend(self.call_finished(run, answer))
-        return tuple(decisions)
+                if attempt.request_id is not None:
+                    if event.error is not None and event.request_id != attempt.request_id:
+                        return initial
+                    if event.result is not None and (
+                        "job_id" not in event.result or event.result.get("request_id") != attempt.request_id
+                    ):
+                        return initial
+                return (*initial, *self.call_finished(run.focus(attempt), event))
+            if (
+                isinstance(event, JobEnded)
+                and attempt.status == "running"
+                and attempt.step is not None
+                and attempt.step.kind == "train"
+                and event.request_id is not None
+                and (
+                    attempt.request_id == event.request_id
+                    or (attempt.request_id is None and event.recipe_call_id == call_id)
+                )
+            ):
+                # A commit may arrive before the acknowledgment. Match only this trainer's exact call.
+                answer = training_end(call_id, event.request_id, event.outcome, event.artifact_id)
+                return (*initial, *self.inner.handle(event, control), *self.call_finished(run.focus(attempt), answer))
+        return (*initial, *self.inner.handle(event, control))
 
     def take(self, following: Step | Finish | Await, tree: RunTree, number: int) -> tuple[RecipeDecision, ...]:
         state = tree.snapshot() if self.settings is not None else tree.runs[0].state
@@ -561,13 +642,25 @@ class StepRunner(RecipeAlgorithm):
         return (*self.store(run), decision)
 
     def store(self, run: RunState) -> tuple[RecipeDecision, ...]:
+        if run.next_number is not None:
+            # Keep the oldest live step visible to serial clients. Drain siblings before exposing retry.
+            attempts = sorted(run.attempts(), key=lambda item: (item.status == "paused", item.number))
+            primary = attempts[0]
+            tree = self.tree(run)
+            active = tree.active
+            if active is None or primary.step is None:
+                raise ValueError("parallel steps require an active recipe")
+            active.pending = action_json(primary.step)
+            run = replace(primary, procedure=tree.snapshot(), peers=tuple(attempts[1:]), next_number=run.next_number)
+            if len(canonical_json(run.to_json()).encode()) > MAX_STATE_BYTES:
+                raise ValueError("parallel recipe state exceeds the size limit")
         self.run = run
         return (PutState(self.key, run.to_json()),)
 
     def asked(self, run: RunState, step: Step) -> RecipeDecision:
         call_id = call_id_for(self.key, run)
         if step.kind == "evaluate":
-            return StartEvaluation(call_id, step.request)
+            return StartEvaluation(call_id, step.request, cancel=run.early_stop_reason is not None)
         if step.kind == "process":
             return ProcessTrajectories(call_id, step.request)
         request = dict(step.request)
@@ -576,16 +669,29 @@ class StepRunner(RecipeAlgorithm):
         if self.settings is not None and self.settings.isolated:
             require_text(request.get("train_from"), "train_from for isolated training")
             request["isolated"] = True
-        return RequestTraining(call_id, request)
+        return RequestTraining(call_id, request, cancel_request_id=run.request_id if run.early_stop_reason else None)
 
     def pause(self, run: RunState, reason: str) -> tuple[RecipeDecision, ...]:
-        return self.store(replace(run, status="paused", reason=reason, request_id=None))
+        return self.store(replace(run, status="paused", reason=reason, request_id=None, early_stop_reason=None))
 
     def call_finished(self, run: RunState, event: CallFinished) -> tuple[RecipeDecision, ...]:
         step = run.step
         if step is None:
             return ()
         if event.result is None:
+            if run.early_stop_reason:
+                stopped: dict[str, JsonValue] = {"outcome": "early_stopped", "reason": run.early_stop_reason}
+                if step.kind == "evaluate" and event.cancelled_id:
+                    return self.ended(run, step, {**stopped, "evaluation_id": event.cancelled_id})
+                if (
+                    step.kind == "train"
+                    and event.request_id
+                    and (event.cancelled_id or event.error == REQUEST_CANCELLED_ERROR)
+                ):
+                    stopped["request_id"] = event.request_id
+                    if event.cancelled_id:
+                        stopped["job_id"] = event.cancelled_id
+                    return self.ended(run, step, stopped)
             return self.pause(run, event.error or "the step failed")
         if step.kind != "train":
             return self.ended(run, step, event.result)
@@ -607,6 +713,33 @@ class StepRunner(RecipeAlgorithm):
     def ended(self, run: RunState, step: Step, result: Mapping[str, JsonValue]) -> tuple[RecipeDecision, ...]:
         tree = self.tree(run)
         current = tree.active
+        if current is not None and run.peers:
+            try:
+                ctx = RunContext(
+                    current.inputs,
+                    state=current.state,
+                    completed=step,
+                    result=result,
+                    run_id=current.run_id,
+                    step_number=run.number,
+                    algorithm_backend=self.algorithm_backend,
+                    resources=self.resources,
+                    sample_kind="task" if self.inner.describe().task_jobs_only else None,
+                )
+                checkpoint = advance(self.recipes[current.name], ctx, current.history)
+                if not isinstance(checkpoint, Checkpoint) or not isinstance(checkpoint.action, Await):
+                    raise ValueError("a parallel recipe must await its other steps")
+                current.state = json_copy(checkpoint.state)
+                following, *peers = run.peers
+                return self.store(
+                    replace(following, procedure=tree.snapshot(), peers=tuple(peers), next_number=run.next_number)
+                )
+            except StepRejectedError as rejected:
+                return self.pause(run, str(rejected) or "the procedure rejected the step's result")
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"[:1000]
+                tree.end("failed", error)
+                return self.take(Await(error), tree, run.following_number)
         if current is None or canonical_json(current.pending) != canonical_json(action_json(step)):
             raise ValueError("the completed step differs from the pending action")
         if current.compact:
@@ -614,7 +747,7 @@ class StepRunner(RecipeAlgorithm):
         else:
             current.accept(object_copy(result))
         try:
-            return self.drive(tree, run.number + 1, completed=step, result=result)
+            return self.drive(tree, run.following_number, completed=step, result=result, completed_number=run.number)
         except StepRejectedError as rejected:
             return self.pause(run, str(rejected) or "the procedure rejected the step's result")
 
@@ -624,6 +757,7 @@ class StepRunner(RecipeAlgorithm):
         number: int,
         *,
         completed: Step | None = None,
+        completed_number: int | None = None,
         result: Mapping[str, JsonValue] | None = None,
         command: str | None = None,
         arguments: Mapping[str, JsonValue] | None = None,
@@ -639,6 +773,7 @@ class StepRunner(RecipeAlgorithm):
                 ctx = RunContext(
                     current.inputs,
                     algorithm_backend=self.algorithm_backend,
+                    resources=self.resources,
                     sample_kind="task" if self.inner.describe().task_jobs_only else None,
                     state=current.state,
                     completed=completed if current.compact else None,
@@ -647,6 +782,7 @@ class StepRunner(RecipeAlgorithm):
                     arguments=arguments or {},
                     run_id=current.run_id if policy is not None else None,
                     child_result=child_result,
+                    step_number=completed_number if completed is not None else number if command == "step" else None,
                 )
                 action = advance(recipe, ctx, current.history)
                 completed, result, arguments, child_result = None, None, None, None
@@ -764,6 +900,63 @@ class StepRunner(RecipeAlgorithm):
             return ()
         return self.start(run, tree, request_id, name, inputs, "manual")
 
+    def can_stop_early(self, run: RunState, active: RecipeRun | None) -> bool:
+        """Ask only the named recipe that owns the running attempt."""
+        step = run.step
+        return (
+            self.settings is not None
+            and active is not None
+            and run.status == "running"
+            and step is not None
+            and (step.kind == "evaluate" or (step.kind == "train" and run.request_id is not None))
+            and self.recipes[active.name].can_stop_early(active.state, step)
+        )
+
+    def can_append(self, run: RunState, active: RecipeRun | None) -> bool:
+        """Only a named checkpoint may admit more work. Keep live training serial."""
+        return (
+            self.settings is not None
+            and active is not None
+            and active.compact
+            and "step" in self.recipes[active.name].commands
+            and all(
+                attempt.status == "running"
+                and attempt.step is not None
+                and (attempt.step.kind != "train" or self.settings.isolated)
+                for attempt in run.attempts()
+            )
+            and self.recipes[active.name].allows_parallel_steps(active.state)
+        )
+
+    def append_step(self, run: RunState, tree: RunTree, args: Mapping[str, JsonValue]) -> tuple[RecipeDecision, ...]:
+        """Admit one independent step against the latest state before dispatching it."""
+        policy, active = self.settings, tree.active
+        if policy is None or active is None or not self.can_append(run, active):
+            raise ValueError("this recipe cannot accept a parallel step")
+        ctx = RunContext(
+            active.inputs,
+            state=active.state,
+            command="step",
+            arguments=args,
+            run_id=active.run_id,
+            step_number=run.following_number,
+            algorithm_backend=self.algorithm_backend,
+            resources=self.resources,
+            sample_kind="task" if self.inner.describe().task_jobs_only else None,
+        )
+        checkpoint = advance(self.recipes[active.name], ctx, active.history)
+        if not isinstance(checkpoint, Checkpoint) or not isinstance(checkpoint.action, Step):
+            raise ValueError("a parallel step command must checkpoint one step")
+        step = checkpoint.action
+        if step.kind not in policy.kinds or (step.kind == "train" and not policy.isolated):
+            raise ValueError(f"the recipe tree does not allow parallel {step.kind}")
+        attempt = RunState("running", run.following_number, step, None)
+        decision = self.asked(attempt, step)
+        active.state = json_copy(checkpoint.state)
+        tree.actions += 1
+        updated = replace(run, procedure=tree.snapshot(), peers=(*run.peers, attempt), next_number=attempt.number + 1)
+        return (*self.store(updated), decision)
+
     def command(
         self, run: RunState, command: str, arguments: Mapping[str, Any], control: ControlQueries
     ) -> tuple[RecipeDecision, ...]:
@@ -780,8 +973,30 @@ class StepRunner(RecipeAlgorithm):
                 raise ValueError("stop applies to the entire recipe tree and cannot target a child run")
         if "expected_step" in args and (policy is not None or command == "step"):
             expected = args.pop("expected_step")
+            if command == EARLY_STOP and type(expected) is int:
+                for peer in run.peers:
+                    if peer.number == expected:
+                        run = run.focus(peer)
+                        break
             if type(expected) is not int or expected != run.number:
                 raise ValueError(f"expected_step must match the waiting step number {run.number}")
+        if command == EARLY_STOP and policy is not None and EARLY_STOP in self.commands:
+            if not {"expected_run_id", "expected_step"} <= arguments.keys() or set(args) != {
+                "expected_attempt",
+                "reason",
+            }:
+                raise ValueError("early_stop takes expected_run_id, expected_step, expected_attempt and reason")
+            if type(args["expected_attempt"]) is not int or args["expected_attempt"] != run.attempt:
+                raise ValueError("expected_attempt must match the running attempt")
+            if run.step is None or not self.can_stop_early(run, active):
+                raise ValueError("this step does not allow early_stop")
+            reason = require_text(args["reason"], "reason")
+            if run.early_stop_reason is not None:
+                if run.early_stop_reason != reason:
+                    raise ValueError("the attempt already has an early stop reason")
+                return ()
+            stopping = replace(run, early_stop_reason=reason)
+            return (*self.store(stopping), self.asked(stopping, run.step))
         if policy is not None and command in (STOP, RETRY, RESTART) and args:
             raise ValueError(f"{command} takes only run and step guards")
         if command == RETRY:
@@ -801,7 +1016,18 @@ class StepRunner(RecipeAlgorithm):
             if policy is not None:
                 tree.end("stopped", "stopped by a client")
                 run = replace(run, procedure=tree.snapshot())
-            return self.store(replace(run, status="stopped", reason="stopped by a client", request_id=None))
+            return self.store(
+                replace(
+                    run,
+                    status="stopped",
+                    number=run.following_number - 1,
+                    peers=(),
+                    next_number=None,
+                    reason="stopped by a client",
+                    request_id=None,
+                    early_stop_reason=None,
+                )
+            )
         if command == RESTART:
             if policy is not None:
                 if run.status != "stopped":
@@ -812,6 +1038,10 @@ class StepRunner(RecipeAlgorithm):
             self.ready = True
             return self.begin(run.number + 1)
         if active is not None and command in self.recipes[active.name].commands:
+            if run.status == "running" and command == "step" and self.can_append(run, active):
+                if not {"expected_run_id", "expected_step"} <= arguments.keys():
+                    raise ValueError("a parallel step requires expected_run_id and expected_step")
+                return self.append_step(run, tree, args)
             if run.status != "waiting":
                 raise ValueError(f"the procedure takes {command!r} only while it waits; it is {run.status}")
             self.ready = True
@@ -863,9 +1093,14 @@ class StepRunner(RecipeAlgorithm):
             available = set() if run.status in ("stopped", "finished") else {STOP}
             if run.status == "stopped" or (policy is None and run.status != "running"):
                 available.add(RESTART)
+            if run.early_stop_reason is None and self.can_stop_early(run, active):
+                available.add(EARLY_STOP)
             if run.status == "paused":
                 available.add(RETRY)
-            if run.status == "waiting":
+            if run.peers:
+                for peer, item in zip(run.peers, state["peers"], strict=True):
+                    item["can_stop_early"] = peer.early_stop_reason is None and self.can_stop_early(peer, active)
+            if run.status == "waiting" or self.can_append(run, active):
                 if recipe is None or active is None:
                     available.add(RUN)
                 else:
@@ -875,7 +1110,10 @@ class StepRunner(RecipeAlgorithm):
                         # A remount can retain an older recipe's state until restart.
                         options = None
                     else:
-                        available.update(recipe.commands)
+                        if run.status == "waiting":
+                            available.update(recipe.commands)
+                        else:
+                            available.add("step")
                     if options is not None:
                         if policy is not None and isinstance(options.get("kinds"), list):
                             options["kinds"] = [k for k in cast(list[str], options["kinds"]) if k in policy.kinds]
@@ -889,7 +1127,9 @@ class StepRunner(RecipeAlgorithm):
 def with_runs(inner: RecipeAlgorithm, stages: PipelineSettings) -> RecipeAlgorithm:
     """Bind the runtime's recipes to the same trainer in process and in the recipe host."""
     if stages.runs is not None:
-        return StepRunner(inner, RunSettings.from_config(stages.runs), stages.algorithm_backend)
+        return StepRunner(
+            inner, RunSettings.from_config(stages.runs), stages.algorithm_backend, stages.recipe_resources
+        )
     if stages.procedure is not None:
         recipe = Recipe.referenced_class(stages.procedure).from_config(stages.procedure.config)
         return StepRunner(inner, recipe, stages.algorithm_backend)

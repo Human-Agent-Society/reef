@@ -366,6 +366,14 @@ class TaskStore(TaskStoreReads):
         """
 
 
+def check_task_store_name(name: str) -> None:
+    """Reject the private command journal, including a component's journal, in recipe and client reads."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("a task store name must be a non-empty string")
+    if name.rsplit("/", 1)[-1] == "recipe-journal":
+        raise TaskStoreError("this store name is reserved for Control")
+
+
 class TaskReads(ABC):
     """Opens the reads of the task stores of one scenario by name.
 
@@ -837,6 +845,7 @@ __all__ = [
     "TaskStore",
     "TaskStoreError",
     "TaskStoreReads",
+    "check_task_store_name",
     "files_digest",
     "task_directory_digest",
     "task_file_order",

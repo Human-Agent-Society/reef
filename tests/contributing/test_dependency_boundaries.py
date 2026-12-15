@@ -256,6 +256,7 @@ def test_dispatcher_does_not_select_a_record_backend() -> None:
                 "reef.storage.data.artifact_items",
                 "reef.storage.coordination.contracts",
                 "reef.storage.coordination.control_lease",
+                "reef.storage.coordination.recipe_commands",
                 "reef.storage.coordination.store",
                 "reef.storage.data.store",
                 "reef.storage.data.items",

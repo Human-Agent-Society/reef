@@ -132,7 +132,13 @@ from reef.train.service.messages import (
     JobResult,
     StoredCheckpoint,
 )
-from reef.train.training_requests import TRAINING_REQUESTS_QUEUE, request_failure, request_of, training_request_kind
+from reef.train.training_requests import (
+    REQUEST_CANCELLED_ERROR,
+    TRAINING_REQUESTS_QUEUE,
+    request_failure,
+    request_of,
+    training_request_kind,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -374,7 +380,7 @@ def status_from_item(item: WorkItem) -> JobStatus:
 #: The error of a job whose scenario was deleted.
 SCENARIO_DELETED_ERROR = "the scenario was deleted"
 #: The error of a job that a client cancelled.
-JOB_CANCELLED_ERROR = "cancelled by request"
+JOB_CANCELLED_ERROR = REQUEST_CANCELLED_ERROR
 
 
 def job_json(item: WorkItem) -> dict[str, JsonValue]:
