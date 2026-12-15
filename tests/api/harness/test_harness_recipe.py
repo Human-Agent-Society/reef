@@ -9,7 +9,9 @@ import dataclasses
 import hashlib
 import json
 import re
+import tarfile
 from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -71,7 +73,7 @@ from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core.activation import MadeArtifact
 from reef.core.errors import ConfigError
-from reef.core.evaluation import Evaluation, RolloutScore, VersionScores
+from reef.core.evaluation import Evaluation, RolloutRequest, RolloutScore, VersionScores
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.prompts import untrusted_text
 from reef.core.reports import ScoredRolloutReport
@@ -87,14 +89,15 @@ from reef.evaluation.harness import (
     evaluation_selection,
     verifier_reward,
 )
-from reef.evaluation.harness.runner import run_task
+from reef.evaluation.harness.runner import BatchRuns, run_task
+from reef.evaluation.harness.scoring import ScoredRun
 from reef.execution.executor.config import ExecutorSettings
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding, ModelBindingError, ModelBindings
-from reef.harness.runs.run import TaskResult
+from reef.harness.runs.run import TaskResult, TrajectoryKeepError
 from reef.harness.tree import HarnessTree, TreePatch
 from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
 from reef.inference.interfaces import InferenceRuntime
@@ -1008,6 +1011,84 @@ def test_a_scorer_that_fails_or_returns_no_number_aborts_the_step_and_the_next_o
     )
     with pytest.raises(ValueError, match="run scorer returned a non-finite score"):
         step(backend)
+
+
+def test_a_wave_keeps_its_finished_runs_when_another_run_raises(tmp_path: Path) -> None:
+    """A run that finished joins the history also when another run of its wave raised, so a later call does not
+    run it again."""
+
+    def score(task, result):
+        if task == "bad":
+            raise RuntimeError("run scorer bug")
+        return 1.0
+
+    backend, _ = harness_backend(tmp_path, lambda workspace, services: MARKER, score=score)
+    try:
+        backend.history.add_candidate(PI_SEED, step=1, origin="seed")
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="run scorer bug"):
+                backend.evaluator.runs(PI_SEED, ["good", "bad"], repeats=1, step=1)
+            assert [record.task for record in backend.history.runs] == ["good"]
+        assert backend.evaluator.runs_to_run(PI_SEED, ["good", "bad"], repeats=1) == 1
+    finally:
+        backend.close()
+
+
+class StubBatchPool:
+    """A worker pool that returns one fixed batch; it records nothing and runs nothing."""
+
+    def __init__(self, batch: BatchRuns) -> None:
+        self.batch = batch
+        self.closed = False
+
+    def run_batch(self, runs, models) -> BatchRuns:
+        return self.batch
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def record_archive(text: str) -> bytes:
+    buffer = BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        data = text.encode()
+        info = tarfile.TarInfo("record.txt")
+        info.size = len(data)
+        archive.addfile(info, BytesIO(data))
+    return buffer.getvalue()
+
+
+def test_a_record_that_does_not_extract_keeps_the_other_runs_of_its_batch(tmp_path: Path) -> None:
+    """One run whose record archive does not extract does not finish; the other runs of its batch still do."""
+    backend, _ = harness_backend(tmp_path, lambda workspace, services: MARKER)
+    try:
+        evaluator = backend.evaluator
+        harness = evaluator.policy_harness(PI_SEED)
+        good_dir, bad_dir = tmp_path / "good-record", tmp_path / "bad-record"
+        requests = [
+            RolloutRequest(harness, evaluator.policy_model, "good", good_dir),
+            RolloutRequest(harness, evaluator.policy_model, "bad", bad_dir),
+        ]
+        good = ScoredRun(RolloutScore(1.0), None, record_archive=record_archive("kept"))
+        broken = ScoredRun(RolloutScore(1.0), None, record_archive=b"not an archive")
+        evaluator.worker_pool = StubBatchPool(BatchRuns(2, {0: good, 1: broken}, None))  # type: ignore[assignment]
+        batch = evaluator.run_batch(requests)
+        assert sorted(batch.finished) == [0]
+        assert isinstance(batch.error, TrajectoryKeepError)
+        assert (good_dir / "record.txt").read_text() == "kept"
+        # The run error of a batch stays its error; the extraction failure is a note on it.
+        run_error = RuntimeError("run scorer bug")
+        evaluator.worker_pool = StubBatchPool(BatchRuns(2, {0: broken}, run_error))  # type: ignore[assignment]
+        batch = evaluator.run_batch(
+            [
+                RolloutRequest(harness, evaluator.policy_model, "bad", tmp_path / "bad-record-again"),
+                RolloutRequest(harness, evaluator.policy_model, "bad", tmp_path / "raised-record"),
+            ]
+        )
+        assert batch.finished == {} and batch.error is run_error
+        assert any("also failed to extract" in note for note in run_error.__notes__)
+    finally:
+        backend.close()
 
 
 def task_order_score(task, result):
