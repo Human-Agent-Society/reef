@@ -17,7 +17,8 @@ from reef.data.contracts import QUEUES, SERVICES
 from reef.data.resources import RESOURCES
 from reef.data.routes import register_internal_routes
 from reef.execution.workers import SERVICE_NAMES
-from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 #: A module-level queue contract: ``NAME = QueueContract(``.

@@ -26,7 +26,8 @@ from reef.data.record_client import record_from_json
 from reef.data.resources import RESOURCES
 from reef.data.tasks import read_tasks, submit_task
 from reef.data.wire import work_item
-from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 DIRECTORY = Path(__file__).resolve().parent
 

@@ -99,7 +99,9 @@ from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkLeaseLostError, WorkQueue
 from reef.storage.data.tasks import LocalTaskFileStore
-from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue, memory_coordination
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
 def candidate_artifacts() -> Mock:

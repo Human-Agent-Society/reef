@@ -1,0 +1,472 @@
+"""``served_models`` in the coordination tables (``SQLServedModels``): the SQL implementation of
+``reef.storage.coordination.served_models``."""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Collection, Mapping
+from typing import cast
+
+from sqlalchemy import ColumnElement, and_, delete, exists, insert, not_, select
+from sqlalchemy.engine import Connection, RowMapping
+
+from reef.core.messages import EmptyMessage
+from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
+from reef.core.values import canonical_json, require_text
+from reef.storage.coordination.served_models import (
+    AUTOMATIC_RETRIES,
+    INFERENCE_OWNER_QUEUE,
+    RECOVERY,
+    REPLACED,
+    SERVE_KIND_CONTRACT,
+    SERVING_KIND,
+    SERVING_QUEUE,
+    STOP_SERVING_KIND,
+    ControlLeaseConflictError,
+    ServedModelsWriter,
+    ServePayload,
+    ServeResult,
+    serving_serial_key,
+)
+from reef.storage.coordination.work_queue import JsonValue, WorkItem, clock
+from reef.storage.sql.coordination.control_lease import SQLControlLease
+from reef.storage.sql.coordination.database import (
+    SERVED_SEQUENCE,
+    WORK_SEQUENCE,
+    CoordinationDatabase,
+    SequenceCounter,
+)
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue, item_from_row
+
+
+def served_from_row(row: RowMapping) -> ServedArtifact:
+    return ServedArtifact(row["artifact_id"], row["url"], row["model_name"])
+
+
+class SQLServedModels(ServedModelsWriter):
+    """Serving work and routes in one database. Each write checks its control or work lease in its transaction."""
+
+    def __init__(self, database: CoordinationDatabase, lease: SQLControlLease) -> None:
+        self.database = database
+        self.tables = database.tables
+        self.lease = lease
+        self.work = SQLWorkQueue(database)
+
+    def request_in(self, connection: Connection, scenario: str) -> WorkItem | None:
+        table = self.tables.work_item
+        row = (
+            connection.execute(
+                select(table)
+                .where(table.c.queue == SERVING_QUEUE, table.c.kind == SERVING_KIND, table.c.scenario == scenario)
+                .order_by(table.c.created_sequence.desc())
+                .limit(1)
+            )
+            .mappings()
+            .first()
+        )
+        return None if row is None else item_from_row(row)
+
+    def current_request(self, scenario: str) -> WorkItem | None:
+        with self.database.read() as connection:
+            return self.request_in(connection, scenario)
+
+    def request(
+        self,
+        scenario: str,
+        payload: ServePayload,
+        *,
+        control_lease_number: int,
+        stop_delay_seconds: float = 0.0,
+        retry_failed: bool = False,
+        automatic_retries: int = 0,
+        now: float | None = None,
+    ) -> WorkItem:
+        require_text(scenario, "scenario")
+        if not math.isfinite(stop_delay_seconds) or stop_delay_seconds < 0:
+            raise ValueError("stop_delay_seconds must be finite and non-negative")
+        if isinstance(automatic_retries, bool) or not isinstance(automatic_retries, int) or automatic_retries < 0:
+            raise ValueError("automatic_retries must be a non-negative integer")
+        moment = clock(now)
+        table = self.tables.work_item
+        with (
+            self.database.write(WORK_SEQUENCE) as (connection, counter),
+            self.database.counter(connection, SERVED_SEQUENCE) as served_counter,
+        ):
+            self.checked(connection, control_lease_number)
+            current = self.request_in(connection, scenario)
+            # Whether the new item retries the failed current item of the same payload.
+            retried = False
+            if (
+                current is not None
+                and payload.redeploy is None
+                and canonical_json(SERVE_KIND_CONTRACT.payload_of(current).without_redeploy().to_json())
+                == canonical_json(payload.to_json())
+            ):
+                if not (retry_failed and current.state == "failed"):
+                    return current
+                retried = True
+            waiting = connection.execute(
+                select(table).where(
+                    table.c.queue == SERVING_QUEUE,
+                    table.c.kind == SERVING_KIND,
+                    table.c.scenario == scenario,
+                    table.c.state == "queued",
+                )
+            ).mappings()
+            for row in waiting.all():
+                self.work.write_item(
+                    connection,
+                    counter,
+                    item_from_row(row),
+                    moment,
+                    state="failed",
+                    error=REPLACED,
+                    ended_at=moment,
+                )
+            sequence = counter.next()
+            item = self.work.append_item(
+                connection,
+                SERVE_KIND_CONTRACT.new_work(
+                    SERVING_QUEUE,
+                    f"serve:{sequence}",
+                    scenario,
+                    SERVING_KIND,
+                    payload,
+                    serial_key=serving_serial_key(scenario),
+                ),
+                sequence,
+                moment,
+            )
+            if retried and automatic_retries:
+                metadata = canonical_json({AUTOMATIC_RETRIES: automatic_retries})
+                item = self.work.write_item(connection, counter, item, moment, metadata_json=metadata)
+            if payload.request is not None:
+                return item
+            self.write_routes(connection, served_counter, scenario, {}, moment + stop_delay_seconds)
+            self.write_serving_config(connection, served_counter, scenario, {})
+            traffic = self.tables.traffic_weights
+            connection.execute(delete(traffic).where(traffic.c.scenario == scenario))
+            return self.work.write_item(
+                connection, counter, item, moment, state="finished", result=ServeResult({}).to_json(), ended_at=moment
+            )
+
+    def write_routes(
+        self,
+        connection: Connection,
+        counter: SequenceCounter,
+        scenario: str,
+        models: Mapping[str, ServedArtifact],
+        stop_after: float,
+    ) -> None:
+        """Replace a scenario's routes and schedule unreferenced old routes in the caller's transaction."""
+        table = self.tables.served_model
+        rows = connection.execute(select(table).where(table.c.scenario == scenario)).mappings().all()
+        previous = {row["name"]: served_from_row(row) for row in rows}
+        if previous == models:
+            return
+        connection.execute(delete(table).where(table.c.scenario == scenario))
+        for name, served in models.items():
+            connection.execute(
+                insert(table).values(scenario=scenario, name=require_text(name, "model name"), **served.to_json())
+            )
+        self.schedule_unreferenced(connection, counter, set(previous.values()) - set(models.values()), stop_after)
+        counter.next()
+
+    def write_serving_config(
+        self, connection: Connection, counter: SequenceCounter, scenario: str, serving_config: Mapping[str, JsonValue]
+    ) -> None:
+        """Make ``serving_config`` the scenario's override in the caller's transaction; an empty one removes it."""
+        table = self.tables.serving_config
+        stored = connection.execute(select(table.c.value_json).where(table.c.scenario == scenario)).scalar()
+        value_json = canonical_json(dict(serving_config)) if serving_config else None
+        if stored == value_json:
+            return
+        connection.execute(delete(table).where(table.c.scenario == scenario))
+        if value_json is not None:
+            connection.execute(insert(table).values(scenario=scenario, value_json=value_json))
+        counter.next()
+
+    def schedule_unreferenced(
+        self,
+        connection: Connection,
+        counter: SequenceCounter,
+        models: set[ServedArtifact],
+        stop_after: float,
+    ) -> None:
+        """Schedule stops for ``models`` that no published route names."""
+        table = self.tables.served_model
+        for served in models:
+            referenced = connection.execute(
+                select(table.c.scenario)
+                .where(
+                    table.c.url == served.url,
+                    table.c.model_name == served.model_name,
+                )
+                .limit(1)
+            ).first()
+            if referenced is None:
+                stops = self.tables.scheduled_stop
+                connection.execute(delete(stops).where(*self.stop_condition(served)))
+                connection.execute(insert(stops).values(stop_after=stop_after, **served.to_json()))
+                counter.next()
+
+    def complete_request(
+        self,
+        item: WorkItem,
+        worker_id: str,
+        models: Mapping[str, ServedArtifact],
+        *,
+        serving_config: Mapping[str, JsonValue],
+        stop_delay_seconds: float,
+        owner: WorkItem | None = None,
+        now: float | None = None,
+    ) -> WorkItem:
+        if item.queue != SERVING_QUEUE or item.kind != SERVING_KIND:
+            raise ValueError("only serving work can publish routes")
+        if not math.isfinite(stop_delay_seconds) or stop_delay_seconds < 0:
+            raise ValueError("stop_delay_seconds must be finite and non-negative")
+        moment = clock(now)
+        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+            if owner is not None:
+                self.checked_owner(connection, owner, worker_id, moment)
+            held = self.work.held(connection, item.queue, item.id, worker_id, moment, claim=item)
+            current = self.request_in(connection, item.scenario)
+            result = ServeResult({})
+            with self.database.counter(connection, SERVED_SEQUENCE) as served_counter:
+                if current is not None and current.id == item.id:
+                    self.write_routes(connection, served_counter, item.scenario, models, moment + stop_delay_seconds)
+                    self.write_serving_config(connection, served_counter, item.scenario, serving_config)
+                    result = ServeResult(models)
+                else:
+                    self.schedule_unreferenced(
+                        connection, served_counter, set(models.values()), moment + stop_delay_seconds
+                    )
+            return self.work.write_item(
+                connection,
+                counter,
+                held,
+                moment,
+                state="finished",
+                result=result.to_json(),
+                worker_id=None,
+                lease_expires_at=None,
+                ended_at=moment,
+            )
+
+    def complete_stop(
+        self,
+        item: WorkItem,
+        worker_id: str,
+        stop: ScheduledStop,
+        *,
+        owner: WorkItem | None = None,
+        now: float | None = None,
+    ) -> WorkItem:
+        if item.queue != SERVING_QUEUE or item.kind != STOP_SERVING_KIND:
+            raise ValueError("only serving cleanup work can complete a stop")
+        moment = clock(now)
+        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+            if owner is not None:
+                self.checked_owner(connection, owner, worker_id, moment)
+            held = self.work.held(connection, item.queue, item.id, worker_id, moment, claim=item)
+            with self.database.counter(connection, SERVED_SEQUENCE) as served_counter:
+                deleted = connection.execute(
+                    delete(self.tables.scheduled_stop).where(
+                        *self.stop_condition(stop.served), self.tables.scheduled_stop.c.stop_after == stop.stop_after
+                    )
+                ).rowcount
+                if deleted:
+                    served_counter.next()
+                return self.work.write_item(
+                    connection,
+                    counter,
+                    held,
+                    moment,
+                    state="finished",
+                    result=EmptyMessage().to_json(),
+                    worker_id=None,
+                    lease_expires_at=None,
+                    ended_at=moment,
+                )
+
+    def checked_owner(self, connection: Connection, owner: WorkItem, worker_id: str, now: float) -> None:
+        """Check the inference owner's lease and attempt inside the serving transaction."""
+        if owner.queue != INFERENCE_OWNER_QUEUE or owner.kind != INFERENCE_OWNER_QUEUE:
+            raise ValueError("the inference owner must hold an inference-owner item")
+        self.work.held(connection, owner.queue, owner.id, worker_id, now, claim=owner)
+
+    def recover_completed(
+        self,
+        owner: WorkItem,
+        worker_id: str,
+        *,
+        stop_delay_seconds: float,
+        kept: Collection[ServedArtifact],
+        now: float | None = None,
+    ) -> None:
+        if not math.isfinite(stop_delay_seconds) or stop_delay_seconds < 0:
+            raise ValueError("stop_delay_seconds must be finite and non-negative")
+        moment = clock(now)
+        table = self.tables.work_item
+        newer = table.alias("newer_serving")
+        latest = select(table).where(
+            table.c.queue == SERVING_QUEUE,
+            table.c.kind == SERVING_KIND,
+            not_(
+                exists(
+                    select(newer.c.item_id).where(
+                        newer.c.queue == SERVING_QUEUE,
+                        newer.c.kind == SERVING_KIND,
+                        newer.c.scenario == table.c.scenario,
+                        newer.c.created_sequence > table.c.created_sequence,
+                    )
+                )
+            ),
+        )
+        with (
+            self.database.write(WORK_SEQUENCE) as (connection, counter),
+            self.database.counter(connection, SERVED_SEQUENCE) as served_counter,
+        ):
+            self.checked_owner(connection, owner, worker_id, moment)
+            for row in connection.execute(latest).mappings().all():
+                current = item_from_row(row)
+                served = self.tables.served_model
+                routes = connection.execute(select(served).where(served.c.scenario == current.scenario)).mappings()
+                staying = {row["name"]: route for row in routes if (route := served_from_row(row)) in kept}
+                self.write_routes(connection, served_counter, current.scenario, staying, moment + stop_delay_seconds)
+                if current.state != "finished":
+                    continue
+                selected = SERVE_KIND_CONTRACT.payload_of(current)
+                if selected.request is None:
+                    continue
+                sequence = counter.next()
+                recovery = self.work.append_item(
+                    connection,
+                    SERVE_KIND_CONTRACT.new_work(
+                        SERVING_QUEUE,
+                        f"serve:{sequence}",
+                        current.scenario,
+                        SERVING_KIND,
+                        selected.without_redeploy(),
+                        serial_key=serving_serial_key(current.scenario),
+                    ),
+                    sequence,
+                    moment,
+                )
+                self.work.write_item(
+                    connection, counter, recovery, moment, metadata_json=canonical_json({RECOVERY: True})
+                )
+
+    def checked(self, connection: Connection, control_lease_number: int) -> None:
+        current = self.lease.number_in(connection)
+        if current != control_lease_number:
+            raise ControlLeaseConflictError(
+                f"control lease number {control_lease_number} is not the current number {current}"
+            )
+
+    def read(self, key: ScenarioModel) -> ServedArtifact | None:
+        table = self.tables.served_model
+        with self.database.read() as connection:
+            row = (
+                connection.execute(select(table).where(table.c.scenario == key.scenario, table.c.name == key.name))
+                .mappings()
+                .first()
+            )
+        return None if row is None else served_from_row(row)
+
+    def read_scenario(self, scenario: str) -> Mapping[str, ServedArtifact]:
+        table = self.tables.served_model
+        with self.database.read() as connection:
+            rows = connection.execute(select(table).where(table.c.scenario == scenario)).mappings().all()
+        return {row["name"]: served_from_row(row) for row in rows}
+
+    def read_serving_config(self, scenario: str) -> Mapping[str, JsonValue]:
+        table = self.tables.serving_config
+        with self.database.read() as connection:
+            value_json = connection.execute(select(table.c.value_json).where(table.c.scenario == scenario)).scalar()
+        return {} if value_json is None else cast(dict[str, JsonValue], json.loads(value_json))
+
+    def read_traffic_weights(self, scenario: str) -> Mapping[str, int]:
+        table = self.tables.traffic_weights
+        with self.database.read() as connection:
+            value_json = connection.execute(select(table.c.value_json).where(table.c.scenario == scenario)).scalar()
+        return {} if value_json is None else cast(dict[str, int], json.loads(value_json))
+
+    def write_traffic_weights(self, scenario: str, weights: Mapping[str, int], *, control_lease_number: int) -> None:
+        table = self.tables.traffic_weights
+        with self.database.write(SERVED_SEQUENCE) as (connection, counter):
+            self.checked(connection, control_lease_number)
+            connection.execute(delete(table).where(table.c.scenario == scenario))
+            if weights:
+                connection.execute(insert(table).values(scenario=scenario, value_json=canonical_json(dict(weights))))
+            counter.next()
+
+    def changed_sequence(self) -> int:
+        with self.database.read() as connection:
+            return int(
+                connection.execute(
+                    select(self.tables.sequence.c.value).where(self.tables.sequence.c.id == SERVED_SEQUENCE)
+                ).scalar_one()
+            )
+
+    def write(self, key: ScenarioModel, served: ServedArtifact, *, control_lease_number: int) -> None:
+        table = self.tables.served_model
+        with self.database.write(SERVED_SEQUENCE) as (connection, counter):
+            self.checked(connection, control_lease_number)
+            connection.execute(delete(table).where(table.c.scenario == key.scenario, table.c.name == key.name))
+            connection.execute(insert(table).values(scenario=key.scenario, name=key.name, **served.to_json()))
+            counter.next()
+
+    def delete(self, key: ScenarioModel, *, control_lease_number: int) -> ServedArtifact | None:
+        table = self.tables.served_model
+        condition = and_(table.c.scenario == key.scenario, table.c.name == key.name)
+        with self.database.write(SERVED_SEQUENCE) as (connection, counter):
+            self.checked(connection, control_lease_number)
+            row = connection.execute(select(table).where(condition)).mappings().first()
+            if row is None:
+                return None
+            connection.execute(delete(table).where(condition))
+            counter.next()
+            return served_from_row(row)
+
+    def schedule_stop(self, stop: ScheduledStop, *, control_lease_number: int) -> None:
+        table = self.tables.scheduled_stop
+        served = stop.served
+        with self.database.write(SERVED_SEQUENCE) as (connection, counter):
+            self.checked(connection, control_lease_number)
+            connection.execute(delete(table).where(*self.stop_condition(served)))
+            connection.execute(insert(table).values(stop_after=stop.stop_after, **served.to_json()))
+            counter.next()
+
+    def stop_condition(self, served: ServedArtifact) -> tuple[ColumnElement[bool], ...]:
+        table = self.tables.scheduled_stop
+        return (
+            table.c.artifact_id == served.artifact_id,
+            table.c.url == served.url,
+            table.c.model_name == served.model_name,
+        )
+
+    def due_stops(self, now: float) -> tuple[ScheduledStop, ...]:
+        table = self.tables.scheduled_stop
+        with self.database.read() as connection:
+            rows = (
+                connection.execute(select(table).where(table.c.stop_after <= now).order_by(table.c.stop_after))
+                .mappings()
+                .all()
+            )
+        return tuple(ScheduledStop(served_from_row(row), float(row["stop_after"])) for row in rows)
+
+    def delete_stop(self, served: ServedArtifact, *, control_lease_number: int) -> None:
+        with self.database.write(SERVED_SEQUENCE) as (connection, counter):
+            self.checked(connection, control_lease_number)
+            if connection.execute(delete(self.tables.scheduled_stop).where(*self.stop_condition(served))).rowcount:
+                counter.next()
+
+    def all_served(self) -> frozenset[ServedArtifact]:
+        with self.database.read() as connection:
+            rows = connection.execute(select(self.tables.served_model)).mappings().all()
+        return frozenset(served_from_row(row) for row in rows)
+
+
+__all__ = ["SQLServedModels"]

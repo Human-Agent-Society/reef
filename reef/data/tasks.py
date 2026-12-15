@@ -35,7 +35,7 @@ from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, WorkConflict
 from reef.storage.data.artifact_items import artifact_copy_key
 from reef.storage.data.queue import DataExportRequest, DataImportRequest, DataSyncRequest
 from reef.storage.data.sync import data_sync_key
-from reef.storage.sql.coordination.store import SQLWorkQueue
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.train.service.messages import CheckPayload, JobCheckPayload, JobPayload
 from reef.train.service.worker import JobMetadata
 

@@ -1,7 +1,12 @@
 """The SQL implementation of the coordination tables (``reef.storage.coordination``).
 
-``store`` holds the tables of the work queues, ``served_models`` and the control lease, and opens them in a
-deployment's database (``open_coordination``).
+- ``schema`` defines the tables and their indexes (``coordination_tables``).
+- ``database`` holds the database of the tables (``CoordinationDatabase``): its transactions, its two change counters,
+  and its SQLite and PostgreSQL subclasses.
+- ``work_queue`` holds the work queues (``SQLWorkQueue``).
+- ``served_models`` holds ``served_models`` (``SQLServedModels``).
+- ``control_lease`` holds the control lease (``SQLControlLease``).
+- ``store`` opens the tables in a deployment's database (``open_coordination``).
 
 Import each module directly; this package exports nothing.
 """

@@ -16,12 +16,10 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.served_models import CACHE_SECONDS, ScheduledStop, ServedArtifact, ServedBesideArtifact
 from reef.storage.coordination.served_models import AUTOMATIC_RETRIES, SERVING_KIND, SERVING_QUEUE
 from reef.storage.coordination.store import Coordination
-from reef.storage.sql.coordination.store import (
-    SQLControlLease,
-    SQLiteCoordinationDatabase,
-    SQLServedModels,
-    SQLWorkQueue,
-)
+from reef.storage.sql.coordination.control_lease import SQLControlLease
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.served_models import SQLServedModels
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
 class Runtime:

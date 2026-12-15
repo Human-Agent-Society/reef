@@ -46,15 +46,11 @@ from reef.storage.coordination.work_queue import (
     WorkLeaseLostError,
     WorkQueue,
 )
-from reef.storage.sql.coordination.store import (
-    ADDED_INDEXES,
-    PostgresCoordinationDatabase,
-    SQLControlLease,
-    SQLiteCoordinationDatabase,
-    SQLServedModels,
-    SQLWorkQueue,
-    WorkRequestConflictError,
-)
+from reef.storage.sql.coordination.control_lease import SQLControlLease
+from reef.storage.sql.coordination.database import PostgresCoordinationDatabase, SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.schema import ADDED_INDEXES
+from reef.storage.sql.coordination.served_models import SQLServedModels
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue, WorkRequestConflictError
 from reef.storage.sql.tables import IN_LIST_SIZE
 
 
