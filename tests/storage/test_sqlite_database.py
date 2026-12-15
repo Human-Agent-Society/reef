@@ -85,6 +85,38 @@ class SwitchReplies:
 
 
 @pytest.mark.unit
+def test_a_storage_opens_a_scenario_again_without_the_write_lock(tmp_path):
+    """The first open of a scenario makes its tables and its generation in write transactions. A later open by the
+    same storage only reads them, so it does not wait for a writer of the scenario's database or of the data store."""
+    storage = SQLiteScenarioStorage(tmp_path)
+    try:
+        storage.open("math").close()
+        for database in (storage.state_paths("math")[0], tmp_path / "data" / "data-store.sqlite3"):
+            with closing(sqlite3.connect(database, timeout=0)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                started = monotonic()
+                storage.open("math").close()
+                assert monotonic() - started < 5
+    finally:
+        storage.close()
+
+
+def test_a_storage_makes_the_tables_again_when_the_database_file_is_new(tmp_path):
+    storage = SQLiteScenarioStorage(tmp_path)
+    try:
+        storage.open("math").close()
+        for file in storage.state_paths("math"):
+            file.unlink(missing_ok=True)
+        store = storage.open("math")
+        try:
+            store.append_commit(expected_commit_number=0, commit=commit())
+            assert [record.commit_number for record in store.history()] == [1]
+        finally:
+            store.close()
+    finally:
+        storage.close()
+
+
 def test_a_declined_journal_mode_switch_is_retried_until_the_database_is_wal() -> None:
     # SQLite can return the unchanged mode when it cannot make the switch.
     replies = SwitchReplies("delete", "wal")

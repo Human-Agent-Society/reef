@@ -450,6 +450,12 @@ class ItemWrites:
     def scenario_generation(self, owner: str, scenario: str) -> str:
         check_owner(owner)
         check_owner(scenario)
+        # A scenario that has a generation needs no write transaction. A write that names a generation checks it
+        # again under the scenario's lock, so a generation that an archive ends after this read is refused there.
+        with self.database.transaction(read_only=True) as connection:
+            current = self.current_generation(connection, owner, scenario)
+        if current is not None:
+            return current
         with self.database.transaction() as connection:
             self.database.lock_scenarios(connection, owner, [scenario])
             current = self.current_generation(connection, owner, scenario)
