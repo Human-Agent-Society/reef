@@ -31,6 +31,10 @@ def enqueue_command(dispatcher: Dispatcher, scenario: str, body: dict[str, JsonV
     key = require_text(body.pop("idempotency_key", None), "idempotency_key")
     if len(key) > 256:
         raise ValueError("idempotency_key must be at most 256 characters")
+    # Lookup mode changes admission only. The original payload must still match the retained fingerprint.
+    replay_only = body.pop("replay_only", False)
+    if not isinstance(replay_only, bool):
+        raise ValueError("replay_only must be a boolean")
     payload = RecipeCommand.from_json(body)
     encoded = canonical_json(payload.to_json()).encode()
     if len(encoded) > MAX_COMMAND_BYTES:
@@ -42,10 +46,14 @@ def enqueue_command(dispatcher: Dispatcher, scenario: str, body: dict[str, JsonV
     fingerprint = hashlib.sha256(encoded).hexdigest()
     # An applied journal entry can outlive the queue and its retry window. Never reuse it for another payload.
     command_id = hashlib.sha256(canonical_json([principal, key, fingerprint]).encode()).hexdigest()
-    published = read_snapshot(dispatcher, scenario, payload.component) is not None
+    if replay_only and (not dispatcher.has_scenario(scenario) or dispatcher.registry.was_deleted(scenario)):
+        raise MissingResourceError("unknown recipe command")
+    published = not replay_only and read_snapshot(dispatcher, scenario, payload.component) is not None
 
     def admit(bound: SQLWorkQueue) -> dict[str, JsonValue]:
         # The request transaction holds the queue's writer lock. Retries of a retained receipt skip this callback.
+        if replay_only:
+            raise MissingResourceError("no retained receipt for this recipe command")
         if not published:
             raise ResourceConflictError("Control has not published a recipe snapshot for this trainer")
         counts = bound.counts(RECIPE_COMMANDS, scenario=scenario)

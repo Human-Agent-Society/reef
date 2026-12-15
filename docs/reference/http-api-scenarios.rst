@@ -483,6 +483,10 @@ Set ``idempotency_key`` to a unique string of 1 to 256 characters without surrou
 A gateway must scope this key to the caller. On a lost reply, send the same key and body again.
 A deliberate new attempt needs a new key. Keep the original ``arguments.request_id`` when recovering a run.
 
+If the mount changed or a new command would be unsafe, add ``"replay_only": true`` to the original request.
+Data checks the same key and command content without admitting new work. It returns the original 202 receipt
+on a match, 404 for an unknown or expired key and 409 for different command content. The default is false.
+
 **Response:** 202 with ``{"command_id": "...", "status": "queued"}``. This acknowledges durable admission.
 Poll the command ID for the decision. A repeated submission returns the same receipt.
 A key is retained for ``storage.work_retention_s`` seconds from submission (seven days by default).

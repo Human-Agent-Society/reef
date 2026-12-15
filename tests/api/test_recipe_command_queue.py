@@ -96,6 +96,8 @@ def test_admission_requires_public_auth_and_a_snapshot_and_keeps_the_journal_pri
                 {"arguments": []},
                 {"idempotency_key": " "},
                 {"component": "bad/name"},
+                {"replay_only": "true"},
+                {"replay_only": 1},
                 {"extra": True},
             ):
                 response = await client.post(QUEUE, headers=AUTH, json={**body, **invalid})
@@ -140,11 +142,20 @@ def test_duplicate_admission_scenario_isolation_and_control_delivery_over_http(t
             publish(dispatcher, "demo", version=2, recipe_sha256="b" * 64)
             assert (await client.get(SNAPSHOT, headers=AUTH)).status == 404
             assert await submit() == first
+            assert await submit(replay_only=True) == first
             publish(dispatcher, "demo", version=3)
+            # A gateway can recover a lost POST after a remount without admitting a new command.
+            lookup = {**COMMAND, "replay_only": True}
+            other_body = {**lookup, "arguments": {"changed": True}}
+            assert (await client.post(QUEUE, headers=AUTH, json=other_body)).status == 409
+            unused = {**lookup, "idempotency_key": "user-1:request-2"}
+            assert (await client.post(QUEUE, headers=AUTH, json=unused)).status == 404
+            assert dispatcher.queue.counts(RECIPE_COMMANDS, scenario="demo")["queued"] == 1
             conflict = await client.post(QUEUE, headers=AUTH, json={**COMMAND, "command": "start"})
             assert conflict.status == 409, await conflict.text()
             other = QUEUE.replace("/demo/", "/other/")
             assert (await client.get(f"{other}/{command_id}", headers=AUTH)).status == 404
+            assert (await client.post(other, headers=AUTH, json=lookup)).status == 404
             second = await submit(idempotency_key="user-1:request-2")
             denied = await client.post("/internal/v1/recipe/commands/claim", headers=headers("samples"), json={})
             assert denied.status == 403, await denied.text()
@@ -251,6 +262,7 @@ def test_expired_admission_key_cannot_return_an_old_receipt_for_another_payload(
             now = 131.0
             dispatcher.queue.delete_final(finished_before=now - dispatcher.work_retention_seconds)
             assert (await client.get(f"{QUEUE}/{first}", headers=AUTH)).status == 404
+            assert (await client.post(QUEUE, headers=AUTH, json={**COMMAND, "replay_only": True})).status == 404
             response = await client.post(QUEUE, headers=AUTH, json=changed)
             assert response.status == 202
             second = (await response.json())["command_id"]
