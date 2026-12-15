@@ -189,6 +189,10 @@ MESSAGES: list[dict[str, JsonValue]] = [
         "kind": "harness_sync",
         "payload": {"files": {"rules.md": "Use concise answers."}, "base_artifact_id": "artifact-h1"},
     },
+    {
+        "kind": "recipe_command",
+        "payload": {"command": "stop", "arguments": {}, "expected_version": 4, "expected_recipe_sha256": "a" * 64},
+    },
     {"kind": "scenario_delete", "payload": {}},
     {"kind": "serve", "payload": {}},
     {"kind": "training_check:tinker", "payload": {"check": "artifact", "names": {"model": "example/model"}}},
@@ -242,8 +246,8 @@ def test_registered_messages_cross_the_http_boundary(tmp_path: Path, message: di
                     max_attempts=queue.attempts_allowed(contract.name),
                 ),
             )
-            if kind == "serve":
-                # Route publication remains a domain transaction. Generic submission must not bypass it;
+            if kind in ("serve", "recipe_command"):
+                # Route publication and recipe commands need domain checks. Generic submission must not bypass them;
                 # the Data API can still read and deliver existing domain-created requests.
                 assert response.status == 403, await response.text()
                 assert queue.read(contract.name, item_id) is None

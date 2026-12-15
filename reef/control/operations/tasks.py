@@ -18,7 +18,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.samples.service.records import TrainerRecords
-from reef.storage.data.tasks import TaskStoreReads, task_limit_errors
+from reef.storage.data.tasks import TaskStoreReads, check_task_store_name, task_limit_errors
 
 #: The most tasks in one upload.
 MAX_TASKS_PER_UPLOAD = 1000
@@ -109,6 +109,7 @@ def opened_task_store(dispatcher: Dispatcher, scenario: str, name: str) -> Itera
     ``ValueError`` for an empty ``name``."""
     if not name:
         raise ValueError("name the task store, such as generated-tasks")
+    check_task_store_name(name)
     if not dispatcher.has_scenario(scenario):
         raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
     session = dispatcher.storage.open(scenario)

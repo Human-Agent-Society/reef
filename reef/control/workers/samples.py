@@ -72,10 +72,10 @@ class LocalSampleProducers(SampleProducers):
                     produced = current.produce_samples(
                         component, UndeletedSelection(selection, self.registry, scenario)
                     )
-                except RecipeHostError:
-                    # The recipe's process failed: the rebuilt instance starts the recipe again and replays the
-                    # records, and the selection, which fails as retryable, runs again on it.
-                    self.local_workers.reload_after_local_failure(current)
+                except Exception as error:
+                    # The next selection must restore a failed host or an uncertain commit from storage.
+                    if isinstance(error, RecipeHostError) or component_trainer.trainer.pipeline.needs_reload:
+                        self.local_workers.reload_after_local_failure(current)
                     raise
         # Only new input gives the trainer's worker something to build; a selection that brought none leaves it.
         if produced.changed:

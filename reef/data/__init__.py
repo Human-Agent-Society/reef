@@ -4,6 +4,7 @@ Start at ``app.create_data_app``. Shared owner data routes live in ``reef.contro
 ``routes`` registers internal endpoints from ``resources``, which names each collection,
 its identifier and operation selectors. ``tasks``, ``assignments``, ``serving`` and ``records``
 handle business requests. ``wire`` encodes resource views and verifies worker credentials.
+Data also serves recipe snapshots and admits commands for Control on the public scenario routes.
 
 ``transport`` selects the local store or the HTTP clients at startup. ``client``,
 ``record_client`` and ``serving_client`` send requests to Data. ``worker`` executes

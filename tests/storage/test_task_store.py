@@ -7,6 +7,7 @@ import tempfile
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Self
 
 import pytest
@@ -17,6 +18,8 @@ from reef.core.errors import ScenarioDeletedError
 from reef.core.plugins import PluginSettings
 from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
 from reef.deploy.server.startup import build_dispatcher
+from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RECIPE_COMMANDS, RecipeCommand
+from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.tasks import (
     MAX_TASK_DIRECTORY_ENTRIES,
     MAX_TASK_FILE_BYTES,
@@ -34,7 +37,11 @@ from reef.storage.data.tasks import (
     task_file_order,
     task_limit_errors,
 )
-from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
+from reef.storage.sql.coordination.control_lease import SQLControlLease
+from reef.storage.sql.coordination.database import PostgresCoordinationDatabase, SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from reef.storage.sql.scenario import recipe_journal
+from reef.storage.sql.scenario.postgres import PostgresScenarioDatabase, PostgresScenarioStorage
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
@@ -201,6 +208,58 @@ def test_documents_are_written_once_and_trained_marks_name_published_train_tasks
     with pytest.raises(TaskStoreError, match="non-empty key"):
         store.write_document(key="", document="x")
     assert session.tasks.open("other").documents() == {}
+
+
+@pytest.mark.parametrize("renewed", [False, True])
+def test_recipe_commit_checks_the_locked_claim_after_waiting_for_control(session, request, monkeypatch, renewed):
+    store = session.tasks.open("recipe")
+    if isinstance(store.database, PostgresScenarioDatabase):
+        url, schema = request.getfixturevalue("postgres_config")
+        database = PostgresCoordinationDatabase(url, schema=schema)
+    else:
+        database = SQLiteCoordinationDatabase(None)
+    with closing(database):
+        lease = SQLControlLease(database, lease_seconds=30)
+        owner = lease.acquire("control", now=100)
+        queue = SQLWorkQueue(database, lease_seconds=10)
+        command = RecipeCommand("stop", {}, 0, "a" * 64)
+        queue.append(RECIPE_COMMAND.new_work(RECIPE_COMMANDS, "stop", "math", RECIPE_COMMAND.kind, command), now=100)
+        claim = queue.take(RECIPE_COMMANDS, "worker", [RECIPE_COMMAND.kind], now=100)
+        assert claim.lease_expires_at == 110
+        if renewed:
+            queue.extend_lease(RECIPE_COMMANDS, claim.id, "worker", claim=claim, now=105)
+
+        # Time passes while the transaction takes the Control lock. Keep both real database reads.
+        now = 109
+        held = lease.held
+
+        def wait_for_control(connection):
+            nonlocal now
+            current = held(connection)
+            now = 111
+            return current
+
+        monkeypatch.setattr(recipe_journal, "time", SimpleNamespace(time=lambda: now))
+        monkeypatch.setattr(lease, "held", wait_for_control)
+        journal = recipe_journal.RecipeJournal(
+            store, lease, owner.instance_id, owner.number, command.expected_recipe_sha256
+        )
+
+        def commit():
+            return journal.commit(
+                changes={"cursor": 1}, state={"status": "stopped"}, outbox=None, item=claim, expected_version=0
+            )
+
+        if renewed:
+            # The worker still has the original claim. Only the stored deadline reflects the renewal.
+            assert commit() == 1
+            assert recipe_journal.read_journal(store, claim.id)["version"] == 1
+        else:
+            with pytest.raises(WorkLeaseLostError):
+                commit()
+            assert store.state_document("cursor") is None
+            assert recipe_journal.read_journal(store, "snapshot") is None
+            assert recipe_journal.read_journal(store, claim.id) is None
 
 
 def test_a_state_document_is_replaced_and_removed_apart_from_the_documents(session):

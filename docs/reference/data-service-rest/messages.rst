@@ -76,6 +76,10 @@ listed service to submit or consume every kind.
      - data
      - control
      - Data asks Control to refresh a scenario after an owner's data changes.
+   * - ``recipe_commands``
+     - data
+     - control
+     - Data queues a recipe command with the snapshot version and mount digest that Control must check.
    * - ``harness_sync``
      - harness
      - control
@@ -193,6 +197,11 @@ empty progress entries.
      - ``data_sync``
      - `DataSyncRequest`_
      - `EmptyMessage`_
+     - `EmptyMessage`_
+   * - ``recipe_commands``
+     - ``recipe_command``
+     - `RecipeCommand`_
+     - `RecipeCommandResult`_
      - `EmptyMessage`_
    * - ``harness_sync``
      - ``harness_sync``
@@ -734,6 +743,8 @@ examples above are copied from those validated fragments.
 .. _RequestConsumed: https://github.com/Human-Agent-Society/reef/blob/main/reef/train/training_requests.py#L46
 .. _RolloutResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/evaluation/service/messages.py#L227
 .. _SampleWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/making.py#L123
+.. _RecipeCommand: https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/coordination/recipe_commands.py#L26
+.. _RecipeCommandResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/coordination/recipe_commands.py#L91
 .. _ScenarioCleanupResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/control/workers/scenario_deletes.py#L49
 .. _ScheduledStop: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/served_models.py#L127
 .. _ServeArtifactRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/coordination/served_models.py#L338

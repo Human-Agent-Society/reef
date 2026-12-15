@@ -19,7 +19,7 @@ from threading import Lock
 from typing import Any
 
 from reef.artifact.artifact import Artifact
-from reef.control.recipe.interface import CallFinished
+from reef.control.recipe.interface import CallFinished, TimePassed
 from reef.control.recipe.runs import RunState, call_id_for, read_run_summary, training_end
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
@@ -37,6 +37,8 @@ from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service import ProducedSamples, Selection
 from reef.samples.service.records import TrainerRecords
 from reef.samples.staleness import ServedArtifacts
+from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RecipeCommandResult
+from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.tasks import TaskReads, TaskStorage
 from reef.storage.scenario.commits import CommitRecord
@@ -409,6 +411,40 @@ class Trainer:
         with self._lock:
             self._pipeline.give_command(command, arguments)
             return self._pipeline.recipe.status()
+
+    def apply_recipe_command(self, item: WorkItem) -> RecipeCommandResult:
+        """Apply a new command after the dispatcher checked the original journal for a receipt."""
+        command = RECIPE_COMMAND.payload_of(item)
+        with self._lock:
+            transitions = self._pipeline.transitions
+            if transitions is None:
+                return RecipeCommandResult(0, error="the trainer has no durable procedure")
+            if transitions.restoring and transitions.same_mount:
+                # A release without the journal could have advanced this mount. Restore the runner
+                # and publish its current state before a command can use the retained revision.
+                self._pipeline.give(TimePassed(time.time()))
+            version = transitions.version
+            if (
+                not transitions.same_mount
+                or transitions.journal.digest != command.expected_recipe_sha256
+                or version != command.expected_version
+            ):
+                return RecipeCommandResult(version, error="the mounted recipe or procedure version changed")
+            arguments = dict(command.arguments)
+            if command.command == "run":
+                digest = arguments.pop("expected_recipe_sha256", command.expected_recipe_sha256)
+                if digest != command.expected_recipe_sha256:
+                    return RecipeCommandResult(version, error="expected_recipe_sha256 must match the mounted recipe")
+            transitions.reply = None
+            try:
+                self._pipeline.give_command(command.command, arguments, item=item)
+            except ValueError as exc:
+                if transitions.invalid:
+                    raise
+                return RecipeCommandResult(version, error=str(exc) or "invalid recipe command")
+            if transitions.reply is None:
+                raise RuntimeError("no receipt after a queued recipe command")
+            return transitions.reply
 
     def read_recipe_run(
         self, run_id: str | None = None, *, request_id: str | None = None

@@ -3,6 +3,7 @@
 An operation reads and changes scenarios through the dispatcher and the stores. A route in ``reef.control.api.routes``
 reads the request, calls one operation, and writes the response.
 
+- ``recipe_snapshot`` reads committed procedures and command receipts without loading a trainer.
 - ``data`` creates, reads, queries, updates and deletes the data items of one owner. ``collections`` handles its
   collections and a scenario's benchmarks, and ``tasks`` its task archives and a scenario's task listing.
 - ``data_transfer`` imports and exports items for the data service worker (``reef.data.worker``).

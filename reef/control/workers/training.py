@@ -243,7 +243,7 @@ class LocalTrainingWorkers:
             except Exception as exc:
                 # A recipe process that failed is no result of the request: the reload starts the recipe again, and
                 # the request trains on the rebuilt instance.
-                if not isinstance(exc, RecipeHostError):
+                if not isinstance(exc, RecipeHostError) and not current.trainer_for(component).pipeline.needs_reload:
                     self.fail_request(current, exc, component)
                 self.reload_after_local_failure(current)
                 raise
@@ -344,8 +344,9 @@ class LocalTrainingWorkers:
             return replaced
 
     def reload_after_local_failure(self, current: Scenario) -> None:
-        """Reload durable state after a failed cycle; do not wake the failing worker."""
-        if not current.store.durable:
+        """Reload after a failed cycle without waking the failing worker."""
+        # An in-memory SQL journal survives a session replacement within this process.
+        if not current.store.durable and not any(part.trainer.pipeline.needs_reload for part in current.trainers):
             return
         with self.registry.lock_instance(current) as state:
             if state is InstanceState.CURRENT:

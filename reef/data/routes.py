@@ -73,6 +73,9 @@ def authorize(role: str, name: str, action: str, body: dict[str, JsonValue]) -> 
         raise PermissionError
     if action == "requeue-expired":
         return
+    if name == "recipe_commands" and action == "submit":
+        # Only the public scenario route may admit a command. It checks the snapshot and assigns the ordering key.
+        raise PermissionError
     if action == "retention":
         if role == "control":
             return
@@ -174,6 +177,7 @@ def queue_request(
     key: str,
     body: dict[str, JsonValue],
     query: Mapping[str, str],
+    dispatcher: Dispatcher | None,
 ) -> tuple[int, bytes]:
     """Run authorization and SQL on a worker thread."""
     original = body
@@ -227,7 +231,9 @@ def queue_request(
             check_fields(body, "ids", "reason")
             reply = {"count": bound.cancel_items(name, read_texts(body, "ids"), read_text(body, "reason"))}
         elif action in WORKER_ACTIONS or (action == "metadata" and "claim" in body):
-            reply = worker_operation(bound, name, item_id or None, action, body, secret, claim_after=claim_after)
+            reply = worker_operation(
+                bound, name, item_id or None, action, body, secret, dispatcher=dispatcher, claim_after=claim_after
+            )
             if action == "claims" and not reply["assignments"]:
                 raise EmptyPollError
         else:
@@ -386,6 +392,7 @@ def register_internal_routes(
                         key,
                         body,
                         dict(request.query),
+                        dispatcher,
                     )
                     break
                 except EmptyPollError:
