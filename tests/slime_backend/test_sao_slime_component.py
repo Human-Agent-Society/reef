@@ -12,6 +12,9 @@ import logging
 from pathlib import Path
 
 import pytest
+
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 from tests.support.job_data import job_data_ref
 from tests.support.slime_component import FakeTrainGroup, RecordingBatchProcessor, checkpoint_storage, finished
 from tests.support.trajectories import policy_trajectory

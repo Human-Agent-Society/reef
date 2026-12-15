@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 from reef.execution.executor.placement import GpuBundles
 from reef.inference.engines.sglang.config import SGLangSettings
 from reef.inference.engines.sglang.engine import ReefSGLangEngine

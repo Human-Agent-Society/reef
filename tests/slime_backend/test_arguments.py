@@ -6,6 +6,9 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+
+pytest.importorskip("torch")
+
 from tests.support.objectives import SLIME_ALGORITHMS
 
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments

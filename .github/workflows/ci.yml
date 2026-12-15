@@ -220,6 +220,9 @@ jobs:
       # A missing E2B SDK must fail here: pytest would skip the E2B tests.
       - name: Require the E2B SDK
         run: python -c "import connectrpc.errors, dockerfile_parse, e2b"
+      # Missing training packages must fail here: pytest would skip the modules that need them.
+      - name: Require the training packages
+        run: python -c "import ray, slime, torch"
       # Both suites collect tests/ and use complementary markers so new tests
       # cannot be silently dropped from CI. Nothing is ignored today — what
       # genuinely needs Megatron carries its own importorskip and reports as
