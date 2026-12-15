@@ -46,6 +46,9 @@ Rules:
   A stream that fails after its headers went out gets no terminal event and no receipt: the replica closes the
   connection, so the client reads a transport error, and the record keeps the incomplete delivery. A stream that the
   engine aborted keeps its terminal event, without a receipt.
+- A non-streaming call whose client disconnects before the engine answers: the replica cancels its call to the
+  engine, appends no record and ends the call with status 499, which no client reads. It looks at the connection
+  every ``CLIENT_CHECK_SECONDS``.
 """
 
 from __future__ import annotations
@@ -112,6 +115,10 @@ BINDING_HEADER = "x-reef-binding-id"
 ATTEMPT_HEADER = "x-reef-attempt-id"
 #: The client appends the record of a stream that it cuts itself, so the replica records no such stream.
 CLIENT_RECORDS_CUT_HEADER = "x-reef-client-records-cut"
+#: How often a non-streaming call looks whether its client is still connected, while it waits for the engine.
+CLIENT_CHECK_SECONDS = 1.0
+#: The status of a call whose client disconnected before the engine answered. No client reads it; the access log does.
+CLIENT_CLOSED_REQUEST_STATUS = 499
 #: The model routes that an inference replica answers: the model calls, and Anthropic's token count.
 INFERENCE_PATHS = (*MODEL_CALL_ROUTES, "/v1/messages/count_tokens")
 
@@ -791,7 +798,16 @@ class InferenceReplica:
                         client_records_cut=request.headers.get(CLIENT_RECORDS_CUT_HEADER, "").strip().lower()
                         in ("1", "true"),
                     )
-                response = await self.forward(served, path, sent, serving_config=serving_config)
+                engine_call = asyncio.ensure_future(self.forward(served, path, sent, serving_config=serving_config))
+                try:
+                    # A handler is not cancelled when its client disconnects, so the wait looks at the connection.
+                    while not (await asyncio.wait({engine_call}, timeout=CLIENT_CHECK_SECONDS))[0]:
+                        if request.transport is None:
+                            return web.Response(status=CLIENT_CLOSED_REQUEST_STATUS, reason="Client Closed Request")
+                    response = engine_call.result()
+                finally:
+                    # Cancelling the call closes its connection to the engine: the engine sees a disconnect.
+                    engine_call.cancel()
             except RuntimeLoadMismatchError as exc:
                 if attempt == attempts - 1:
                     raise web.HTTPServiceUnavailable(text=str(exc), headers={"Retry-After": "1"}) from exc

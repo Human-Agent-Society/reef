@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.serving import serve_payload
 from tests.support.tokenizers import FakeTokenizer
@@ -600,6 +600,62 @@ def test_a_ready_status_names_the_engine_state_that_its_handler_reports(tmp_path
             ColdHandler.state, ColdHandler.adding = "idle", False
             storage.close()
             coordination.close()
+
+    asyncio.run(check())
+
+
+@pytest.mark.unit
+def test_a_client_that_disconnects_cancels_the_engine_call_and_leaves_no_record(tmp_path: Path, monkeypatch) -> None:
+    """A production runner does not cancel a handler when its client disconnects, so the replica watches the
+    connection while it waits for the engine."""
+    monkeypatch.setattr("reef.inference.api.service.CLIENT_CHECK_SECONDS", 0.05)
+
+    async def check() -> None:
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        store = storage.open("math")
+        store.append_commit(expected_commit_number=0, commit=commit("artifact-1"))
+        coordination = memory_coordination()
+        number = coordination.control_lease.acquire("control-1").number
+        engine_called = asyncio.Event()
+        engine_cancelled = asyncio.Event()
+
+        async def generate(request: web.Request) -> web.Response:
+            engine_called.set()
+            try:
+                await asyncio.Future()
+            finally:
+                engine_cancelled.set()
+            return web.json_response({})
+
+        engine_app = web.Application()
+        engine_app.router.add_post("/v1/chat/completions", generate)
+        async with TestServer(engine_app, handler_cancellation=True) as engine:
+            served = ServedArtifact("artifact-1", str(engine.make_url("/")), "math-v1")
+            coordination.served_models.write(ScenarioModel("math", ACTIVE), served, control_lease_number=number)
+            # TestServer cancels a handler on disconnect; the runner of ``reef serve`` does not.
+            runner = web.AppRunner(build_inference_app(coordination.served_models, storage, Engines(), tokens=TOKEN))
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = runner.addresses[0][1]
+            try:
+                async with ClientSession() as session:
+                    call = asyncio.ensure_future(
+                        session.post(
+                            f"http://127.0.0.1:{port}/v1/chat/completions",
+                            headers=HEADERS,
+                            json={"model": "any", "messages": [{"role": "user", "content": "wait"}]},
+                        )
+                    )
+                    await asyncio.wait_for(engine_called.wait(), timeout=10)
+                    call.cancel()
+                    await asyncio.wait({call})
+                await asyncio.wait_for(engine_cancelled.wait(), timeout=10)
+            finally:
+                await runner.cleanup()
+        assert inference_records(store.records) == ()
+        storage.close()
+        coordination.close()
 
     asyncio.run(check())
 
