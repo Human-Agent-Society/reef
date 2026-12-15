@@ -176,10 +176,10 @@ def test_other_weights_replace_the_one_entry_and_never_alias_it(tmp_path, cpu_ca
 @pytest.mark.parametrize("shortage", ["limit", "space", "memory", "parent-cgroup", "disk"])
 def test_a_model_without_room_is_read_from_its_directory(tmp_path, monkeypatch, cpu_cache, shortage) -> None:
     directory = snapshot(tmp_path / "home", SHARDS)
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(ENTRY_BYTES))
     with monkeypatch.context() as patch:
         if shortage == "limit":
-            patch.setenv(CPU_MODEL_CACHE_BYTES, str(ENTRY_BYTES - 1))
+            # The files fit, but not with the entry's manifest.
+            patch.setenv(CPU_MODEL_CACHE_BYTES, str(ENTRY_BYTES))
         elif shortage == "space":
             patch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_bavail=0, f_frsize=4096))
         elif shortage == "parent-cgroup":
@@ -425,13 +425,92 @@ def test_rank_shards_of_a_model_over_the_limit_fill_and_hit_within_the_limit(
     monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(used + third.size_bytes - 1))
     assert not stage(third)
     assert "has no room for the shard" in caplog.text
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(used + third.size_bytes))
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(used + third.size_bytes + 4096))
     assert stage(third) and cached(third) == shard_bytes(third)
 
     messages = [record.getMessage() for record in caplog.records]
     assert any(message.startswith("CPU model cache shard fill for slime: 1024 bytes in ") for message in messages)
-    assert any(message.startswith("CPU model cache shard hit for slime: 1024 bytes in ") for message in messages)
+    # A shard hit is the backend's to log, once it has restored the shard.
+    assert not any("shard hit" in message for message in messages)
     assert not any(str(tmp_path) in message for message in messages)
+
+
+def fixed_records(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the cached files records of fixed length: inode numbers and times have no fixed number of digits, and
+    a manifest that holds them then has no known length."""
+    monkeypatch.setattr(cpu_model_cache, "file_record", lambda status: [0, status.st_size, 0, 0])
+
+
+@pytest.mark.unit
+def test_a_full_copy_fits_the_limit_with_its_manifest_and_a_lower_limit_reads_the_source(
+    tmp_path, monkeypatch, cpu_cache, caplog
+) -> None:
+    fixed_records(monkeypatch)
+    directory = snapshot(tmp_path / "home", SHARDS)
+    entry = cpu_cache / "entry"
+    assert load(directory) == entry / "weights"
+    needed = cpu_model_cache.tree_bytes(entry)
+    assert needed > ENTRY_BYTES
+    cpu_model_cache.remove_owned(entry)
+
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(needed - 1))
+    assert load(directory) is directory and not entry.exists()
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(needed))
+    assert load(directory) == entry / "weights"
+
+    # A job with a lower limit reads its own files, with or without a fill, and leaves the entry to the others.
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(needed - 1))
+    assert load(directory, "sglang") is directory
+    with cpu_cached_model_weights(directory, backend="slime", fill=False) as weights:
+        assert weights is directory
+    assert "more than the limit" in caplog.text
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(needed))
+    with cpu_cached_model_weights(directory, backend="slime", fill=False) as weights:
+        assert contents(weights) == ENTRY_FILES
+
+
+@pytest.mark.unit
+def test_rank_shards_fit_the_limit_with_their_manifests_and_a_lower_limit_reads_the_source(
+    tmp_path, monkeypatch, cpu_cache, caplog
+) -> None:
+    fixed_records(monkeypatch)
+    directory = snapshot(tmp_path / "home", SHARDS)
+    first, second, third = (rank_shard(directory, rank) for rank in range(3))
+    entry = cpu_cache / "entry"
+    assert stage(first) and stage(second)
+    entry_manifest_bytes = (entry / "manifest.json").stat().st_size
+    first_bytes, second_bytes = (
+        cpu_model_cache.tree_bytes(entry / "shards" / f"shard-{shard.digest}") for shard in (first, second)
+    )
+    cpu_model_cache.remove_owned(entry)
+
+    # The manifest of the empty entry counts.
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(entry_manifest_bytes - 1))
+    assert not stage(first) and not entry.exists()
+    # The shard's manifest counts when the shard publishes; a stage that cannot publish leaves nothing.
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(entry_manifest_bytes + first_bytes - 1))
+    caplog.clear()
+    assert stage(first) and cached(first) is None
+    assert "has no room for the shard's manifest" in caplog.text and "shard fill" not in caplog.text
+    assert list((entry / "shards").iterdir()) == []
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(entry_manifest_bytes + first_bytes))
+    assert stage(first) and cached(first) == shard_bytes(first)
+
+    # The stage of another rank holds its bytes until it ends.
+    limit = entry_manifest_bytes + first_bytes + second_bytes
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(limit))
+    with pytest.raises(KeyError), staged_cpu_model_shard(third, backend="slime") as mapping:
+        assert mapping is not None
+        assert stage(second) and cached(second) is None
+        raise KeyError("the third rank's backup failed")
+    assert stage(second) and cached(second) == shard_bytes(second)
+
+    # A job with a lower limit reads its own files and removes nothing.
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(limit - 1))
+    assert cached(first) is None and not stage(third)
+    assert "more than the limit" in caplog.text
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(limit))
+    assert cached(first) == shard_bytes(first) and cached(second) == shard_bytes(second)
 
 
 @pytest.mark.unit

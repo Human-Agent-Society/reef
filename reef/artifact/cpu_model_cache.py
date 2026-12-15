@@ -13,6 +13,9 @@ shard is as trustworthy as the load that made it. Its key (``RankShard.key``) bi
 inode and modification time, and the config, so a changed or repaired blob misses. No process hashes the source again.
 A hit checks the manifests and the file metadata, and reads no weight bytes of the source.
 
+Limit: every file of the entry counts against ``CPU_MODEL_CACHE_BYTES``, manifests too. A job whose limit is lower than
+the published entry reads its own files and leaves the entry for the others.
+
 Locks: every process that reads or writes the entry holds ``LOCK_NAME`` shared. A process that replaces the entry, for
 another model or form, takes it exclusive without waiting; while another process uses the entry, it reads its own
 files. A shard fill books its bytes under the short ``QUOTA_NAME`` lock, so all shards, published or incomplete, stay
@@ -60,8 +63,9 @@ SHARDS_NAME = "shards"
 SHARD_DATA = "data"
 STAGE_NAME = re.compile(r"stage-[0-9a-f]{64}")
 MANIFEST_NAME = "manifest.json"
-#: The version of the manifests; an entry or a shard of another version is no hit.
-MANIFEST_FORMAT = 2
+#: The version of the manifests; an entry or a shard of another version is no hit. Version 3 drops the shards of
+#: version 2, which a load with a custom Megatron init hook could publish.
+MANIFEST_FORMAT = 3
 MAX_INDEX_BYTES = 64 << 20
 MAX_MANIFEST_BYTES = 64 << 20
 COPY_CHUNK_BYTES = 16 << 20
@@ -481,6 +485,32 @@ def tree_bytes(path: Path) -> int:
     return status.st_size if stat.S_ISREG(status.st_mode) else 0
 
 
+def published_bytes(entry: Path) -> int:
+    """The bytes of the files that ``entry`` serves (``tree_bytes``): its manifest and its weights, or its published
+    shards with their manifests, but no stage that a process still writes."""
+    total = 0
+    with os.scandir(entry) as items:
+        for item in items:
+            if item.name == SHARDS_NAME and item.is_dir(follow_symlinks=False):
+                with os.scandir(item.path) as shards:
+                    total += sum(
+                        tree_bytes(Path(shard.path)) for shard in shards if not STAGE_NAME.fullmatch(shard.name)
+                    )
+            else:
+                total += tree_bytes(Path(item.path))
+    return total
+
+
+def check_published_limit(entry: Path, limit_bytes: int) -> None:
+    """Raise ``CpuModelCacheBypassError`` when the files that ``entry`` serves are more than ``limit_bytes``: a job
+    with a lower limit reads its own files, and the entry stays for the others."""
+    entry_bytes = published_bytes(entry)
+    if entry_bytes > limit_bytes:
+        raise CpuModelCacheBypassError(
+            f"the cache entry's {entry_bytes} bytes are more than the limit of {limit_bytes}"
+        )
+
+
 # -- The entry --------------------------------------------------------------------------------------------------------
 
 
@@ -563,14 +593,15 @@ def copy_model(model: SourceModel, weights: Path) -> dict[str, list[int]]:
     return records
 
 
-def replace_entry(root: Path, model: SourceModel, kind: EntryKind) -> None:
+def replace_entry(root: Path, model: SourceModel, kind: EntryKind, limit_bytes: int) -> None:
     """Replace the entry in ``root`` with a new entry of ``model``, while the caller holds the lock exclusive: a
     verified copy for ``full``, and an empty shards directory for ``shards``.
 
     The old entry and every fill that a crashed process left go first, so the cache holds one model at most. The fill
     writes a new directory and renames it to ``ENTRY_NAME`` when it is complete; on a failure, it removes its
-    directory. Raise ``CpuModelCacheBypassError`` when the file system of the cache or the host's memory has no room
-    for a full copy of ``model``; the old entry then stays when even its removal would not make room.
+    directory. Raise ``CpuModelCacheBypassError`` when the new entry with its manifest is more than ``limit_bytes``,
+    or when the file system of the cache or the host's memory has no room for a full copy of ``model``; the old entry
+    then stays when even its removal would not make room.
     """
     for name in os.listdir(root):
         if FILL_NAME.fullmatch(name):
@@ -594,7 +625,13 @@ def replace_entry(root: Path, model: SourceModel, kind: EntryKind) -> None:
             manifest["records"] = copy_model(model, fill / WEIGHTS_NAME)
         else:
             (fill / SHARDS_NAME).mkdir(mode=0o700)
-        write_read_only(fill / MANIFEST_NAME, json.dumps(manifest).encode())
+        manifest_bytes = json.dumps(manifest).encode()
+        entry_bytes = tree_bytes(fill) + len(manifest_bytes)
+        if entry_bytes > limit_bytes:
+            raise CpuModelCacheBypassError(
+                f"the cache entry's {entry_bytes} bytes would be more than the limit of {limit_bytes}"
+            )
+        write_read_only(fill / MANIFEST_NAME, manifest_bytes)
         fill.rename(entry)
     finally:
         if os.path.lexists(fill):
@@ -609,8 +646,9 @@ def open_entry(directory: Path, limit_bytes: int, held: ExitStack, *, fill: bool
     takes no lock, so processes that miss together hold no shared lock that stops a fill: the first of them to take
     the lock exclusive fills the entry, and the others get no lock. No process gets the lock exclusive while another
     one reads the entry, so a full fill replaces rank shards only when no process uses them. Raise
-    ``BYPASS_ERRORS`` when the load must read ``directory``: the model is not eligible or is larger than
-    ``limit_bytes``, another process holds the lock, or a file operation fails.
+    ``BYPASS_ERRORS`` when the load must read ``directory``: the model is not eligible, the model or the entry with
+    its manifest is larger than ``limit_bytes``, another process holds the lock, or a file operation fails. An entry
+    larger than ``limit_bytes`` stays for the jobs with a higher limit.
     """
     model = read_source_model(directory)
     if fill and model.total_bytes > limit_bytes:
@@ -624,18 +662,20 @@ def open_entry(directory: Path, limit_bytes: int, held: ExitStack, *, fill: bool
     if entry_kind(entry, model) == "full":
         if not try_lock(lock, exclusive=False) or entry_kind(entry, model) != "full":
             raise CpuModelCacheBypassError("another process replaces the cached model")
-        return entry / WEIGHTS_NAME, "hit", model.total_bytes
-    if not fill:
-        return None
-    if not try_lock(lock, exclusive=True):
-        raise CpuModelCacheBypassError("another process uses the cached model")
-    if entry_kind(entry, model) == "full":
         outcome = "hit"
+    elif not fill:
+        return None
     else:
-        replace_entry(root, model, "full")
-        outcome = "fill"
-    if not try_lock(lock, exclusive=False) or entry_kind(entry, model) != "full":
-        raise CpuModelCacheBypassError("another process replaced the cached model")
+        if not try_lock(lock, exclusive=True):
+            raise CpuModelCacheBypassError("another process uses the cached model")
+        if entry_kind(entry, model) == "full":
+            outcome = "hit"
+        else:
+            replace_entry(root, model, "full", limit_bytes)
+            outcome = "fill"
+        if not try_lock(lock, exclusive=False) or entry_kind(entry, model) != "full":
+            raise CpuModelCacheBypassError("another process replaced the cached model")
+    check_published_limit(entry, limit_bytes)
     return entry / WEIGHTS_NAME, outcome, model.total_bytes
 
 
@@ -646,11 +686,11 @@ def cpu_cached_model_weights(directory: Path, *, backend: str, fill: bool = True
     With the cache off (``cpu_model_cache_enabled``), yield ``directory`` and change nothing. Else yield the weights
     directory of the full cache entry when the entry holds these weights or, when ``fill`` is true, a fill makes it
     hold them now. That directory holds only the read-only weight files and the index. Yield ``directory`` when the
-    cache cannot serve the load: the model is not eligible or is larger than the limit, another process fills or reads
-    the entry, a cache operation fails, or ``fill`` is false and the cache holds no full copy. The entry's lock stays
-    shared until the block ends, so no process replaces the entry while the block reads it. An exception of the block
-    passes through unchanged. Each call logs ``backend``, the outcome and the bytes, but no path; a miss without a
-    fill logs nothing.
+    cache cannot serve the load: the model is not eligible, the model or the entry with its manifest is larger than
+    the limit, another process fills or reads the entry, a cache operation fails, or ``fill`` is false and the cache
+    holds no full copy. The entry's lock stays shared until the block ends, so no process replaces the entry while
+    the block reads it. An exception of the block passes through unchanged. Each call logs ``backend``, the outcome
+    and the bytes, but no path; a miss without a fill logs nothing.
     """
     if not cpu_model_cache_enabled():
         yield directory
@@ -721,9 +761,9 @@ def stage_is_stale(path: Path) -> bool:
         os.close(descriptor)
 
 
-def lease_shards(root: Path, lock: int, model: SourceModel) -> Path:
-    """The shards directory of the entry of ``model``, made when the entry holds no form of it, with ``lock`` held
-    shared.
+def lease_shards(root: Path, lock: int, model: SourceModel, limit_bytes: int) -> Path:
+    """The shards directory of the entry of ``model``, made within ``limit_bytes`` when the entry holds no form of
+    it, with ``lock`` held shared.
 
     A process that tries to stage its shard after a normal load retries ``LEASE_ATTEMPTS`` times: ranks that finish
     their loads together then all stage, as soon as one of them has made the entry. Raise
@@ -741,7 +781,7 @@ def lease_shards(root: Path, lock: int, model: SourceModel) -> Path:
             unlock(lock)
         elif kind is None and try_lock(lock, exclusive=True):
             if entry_kind(entry, model) is None:
-                replace_entry(root, model, "shards")
+                replace_entry(root, model, "shards", limit_bytes)
             if try_lock(lock, exclusive=False) and entry_kind(entry, model) == "shards":
                 return entry / SHARDS_NAME
             unlock(lock)
@@ -823,7 +863,7 @@ def open_stage(shard: RankShard, limit_bytes: int, held: ExitStack) -> ShardStag
     root = private_root()
     lock = open_lock(root)
     held.callback(os.close, lock)
-    shards = lease_shards(root, lock, shard.source.model)
+    shards = lease_shards(root, lock, shard.source.model, limit_bytes)
     if read_shard(shards / f"shard-{shard.digest}", shard) is not None:
         raise CpuModelCacheBypassError("another process cached the shard")
     with shard_quota(root):
@@ -839,11 +879,13 @@ def open_stage(shard: RankShard, limit_bytes: int, held: ExitStack) -> ShardStag
     return ShardStage(path, descriptor, mapping)
 
 
-def publish_stage(stage: ShardStage, shard: RankShard) -> None:
+def publish_stage(stage: ShardStage, shard: RankShard, limit_bytes: int) -> None:
     """Make ``stage`` the published shard of ``shard``: read-only, with a manifest, renamed in one step.
 
     Raise ``CpuModelCacheBypassError`` while views of the mapping remain, which could write after the publication,
-    and when the source changed since the load converted it.
+    when the source changed since the load converted it, and when the entry with the shard's manifest would be more
+    than ``limit_bytes``. The entry's size counts every stage, this one too, at its reserved size; the quota lock
+    keeps it stable from the check to the rename.
     """
     try:
         stage.mapping.close()
@@ -855,14 +897,18 @@ def publish_stage(stage: ShardStage, shard: RankShard) -> None:
     record = file_record(os.fstat(stage.descriptor))
     manifest = json.dumps({"key": shard.key, "record": record}).encode()
     with shard_quota(cpu_model_cache_root()):
+        if tree_bytes(stage.path.parent.parent) + len(manifest) > limit_bytes:
+            raise CpuModelCacheBypassError(
+                f"the cache limit of {limit_bytes} bytes has no room for the shard's manifest"
+            )
         write_read_only(stage.path / MANIFEST_NAME, manifest)
         stage.path.rename(stage.path.parent / f"shard-{shard.digest}")
 
 
-def open_shard(shard: RankShard, held: ExitStack) -> mmap.mmap | None:
+def open_shard(shard: RankShard, limit_bytes: int, held: ExitStack) -> mmap.mmap | None:
     """A private mapping of the published shard of ``shard.key``, with the entry's lock held shared in ``held``; None
-    when the cache holds no such shard. Raise ``BYPASS_ERRORS`` when another process replaces the entry or a file
-    operation fails."""
+    when the cache holds no such shard. Raise ``BYPASS_ERRORS`` when another process replaces the entry, when the
+    entry's published files are more than ``limit_bytes`` (``check_published_limit``), or a file operation fails."""
     root = private_root()
     lock = open_lock(root)
     held.callback(os.close, lock)
@@ -875,6 +921,7 @@ def open_shard(shard: RankShard, held: ExitStack) -> mmap.mmap | None:
     record = read_shard(path, shard)
     if record is None:
         return None
+    check_published_limit(entry, limit_bytes)
     descriptor = os.open(path / SHARD_DATA, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         # The mapping must be of the file that the check saw.
@@ -898,24 +945,22 @@ def cpu_cached_model_shard(shard: RankShard, *, backend: str) -> Iterator[mmap.m
     """Yield a private mapping of the published shard of ``shard.key``, or None on a miss or a bypass.
 
     The entry's lock stays shared until the block ends, so no process replaces the shard while the block reads it.
-    With the cache off, yield None and change nothing. An exception of the block passes through unchanged. A hit and a
-    bypass log ``backend`` but no path; a miss logs nothing.
+    With the cache off, yield None and change nothing. An exception of the block passes through unchanged. A bypass
+    logs ``backend`` but no path; a miss logs nothing, and the caller logs a hit once it has used the shard.
     """
     if not cpu_model_cache_enabled():
         yield None
         return
     with ExitStack() as held:
-        started = time.monotonic()
         mapping: mmap.mmap | None = None
         try:
-            mapping = open_shard(shard, held)
+            mapping = open_shard(shard, configured_limit_bytes(), held)
         except BYPASS_ERRORS as error:
             log_bypass(backend, error)
         if mapping is None:
             held.close()
         else:
             held.callback(release_mapping, mapping)
-            log_outcome(backend, "shard hit", shard.size_bytes, started)
         yield mapping
 
 
@@ -940,9 +985,10 @@ def staged_cpu_model_shard(shard: RankShard, *, backend: str) -> Iterator[mmap.m
         return
     with ExitStack() as held:
         started = time.monotonic()
+        limit_bytes = configured_limit_bytes()
         stage: ShardStage | None = None
         try:
-            stage = open_stage(shard, configured_limit_bytes(), held)
+            stage = open_stage(shard, limit_bytes, held)
         except BYPASS_ERRORS as error:
             log_bypass(backend, error)
         if stage is None:
@@ -955,7 +1001,7 @@ def staged_cpu_model_shard(shard: RankShard, *, backend: str) -> Iterator[mmap.m
             discard_stage(stage)
             raise
         try:
-            publish_stage(stage, shard)
+            publish_stage(stage, shard, limit_bytes)
         except BYPASS_ERRORS as error:
             discard_stage(stage)
             log_bypass(backend, error)

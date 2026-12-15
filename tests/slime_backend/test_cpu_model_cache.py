@@ -189,7 +189,12 @@ def slime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
 
 def arguments(directory: Path, **values: object) -> SimpleNamespace:
-    settings = {"loss_type": "policy_loss", "megatron_to_hf_mode": "raw", "padded_vocab_size": 8}
+    settings = {
+        "loss_type": "policy_loss",
+        "megatron_to_hf_mode": "raw",
+        "padded_vocab_size": 8,
+        "reef_chained_megatron_init_path": None,
+    }
     return SimpleNamespace(hf_checkpoint=str(directory), **{**settings, **values})
 
 
@@ -353,9 +358,64 @@ def test_a_failed_restore_runs_the_loader_once_and_a_backuper_that_copies_elsewh
     load(slime, args, TinyModel())
     monkeypatch.setattr(slime.tensor_backper, "TensorBackuper", FailsAfterOneTensor)
     model = TinyModel()
+    caplog.clear()
     load(slime, args, model)
 
     assert slime.calls == [str(directory)] * 3 and matches(model)
+    # The load read its own files, so the log names a bypass and no hit.
+    assert "CPU model cache bypass for slime: RuntimeError" in caplog.text
+    assert "shard hit" not in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("first_job", ["custom", "standard"])
+def test_a_job_with_a_custom_megatron_init_hook_neither_reads_nor_writes_the_cache(
+    tmp_path, cpu_cache, slime, caplog, first_job
+) -> None:
+    directory = snapshot(tmp_path / "home")
+    standard_args = arguments(directory)
+    custom_args = arguments(directory, reef_chained_megatron_init_path="recipes.example.megatron_init")
+    standard = slime.hf_to_megatron.load_model_hf_weights
+    slime_loader = standard.__wrapped__
+
+    def hooked_loader(args, model, path, config, get_hf_tensor):
+        # A user's hook wrapped Slime's loader before Reef's cache did, and its loader writes other weights.
+        slime_loader(args, model, path, config, get_hf_tensor)
+        with torch.no_grad():
+            model.norm.add_(10)
+
+    slime.hf_to_megatron.load_model_hf_weights = hooked_loader
+    cpu_model_cache.install_cpu_model_cache()
+    custom = slime.hf_to_megatron.load_model_hf_weights
+
+    def load_custom() -> None:
+        path = str(directory)
+        model = TinyModel()
+        custom(custom_args, model, path, None, slime.get_hf_tensor)
+        assert slime.calls[-1] is path
+        assert torch.equal(model.norm, expected("norm") + 10)
+
+    def load_standard() -> None:
+        model = TinyModel()
+        standard(standard_args, model, str(directory), None, slime.get_hf_tensor)
+        assert matches(model)
+
+    if first_job == "custom":
+        load_custom()
+        assert published_shards(cpu_cache) == []
+        load_standard()
+        load_standard()
+    else:
+        load_standard()
+        load_standard()
+        load_custom()
+    # One normal load published the shard, the other one restored it, and the custom load read its own files.
+    assert len(slime.calls) == 2 and len(published_shards(cpu_cache)) == 1
+    # A custom load does not read a full copy either.
+    with cpu_cached_model_weights(directory, backend="sglang") as weights:
+        assert weights == cpu_cache / "entry" / "weights"
+    load_custom()
+    assert "a custom Megatron init hook can change the loader" in caplog.text
 
 
 @pytest.mark.unit

@@ -1,3 +1,4 @@
+tests/artifact/test_cpu_model_cache.py
 tests/artifact/test_peft_validator.py
 tests/artifact/test_reef_artifacts.py
 tests/artifact/test_reef_git_lfs.py

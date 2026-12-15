@@ -11,9 +11,10 @@ names, the wrapper (``load_base_weights``):
 
 A rank shard holds only the base tensors that the load writes: Slime's ``named_params_and_buffers``, after Reef's LoRA
 filter. The actor's own ``TensorBackuper``, its optimizer state and its adapters never enter one. A critic, a router's
-expert bias and a scalar output head, which the loader treats specially, are not cached (``scan_tensors``). After any
-cache failure, the normal loader writes every tensor again. It runs at most once per load, and its exceptions pass
-through.
+expert bias and a scalar output head, which the loader treats specially, are not cached (``scan_tensors``). A job
+with a custom Megatron init hook does not use the cache at all: the hook runs before Reef wraps the loader, so its
+loader can write other weights. After any cache failure, the normal loader writes every tensor again. It runs at most
+once per load, and its exceptions pass through.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import hashlib
 import importlib
 import math
 import mmap
+import time
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
@@ -36,6 +38,7 @@ from reef.artifact.cpu_model_cache import (
     cpu_cached_model_shard,
     cpu_cached_model_weights,
     log_bypass,
+    log_outcome,
     read_shard_source,
     staged_cpu_model_shard,
 )
@@ -306,6 +309,10 @@ def publish_shard(shard: RankShard, plan: ShardPlan, args: Any, model: Any) -> N
 def load_base_weights(load: Any, args: Any, model: Any, path: str | Path, config: Any, get_hf_tensor: Any) -> Any:
     """Load the base model in ``path`` into ``model`` from the cache when it can (module docstring), else with
     ``load``, Slime's loader, which runs at most once and whose exceptions pass through."""
+    # Reef's own initializer names a user's hook here; the hook can wrap the loader before the cache does.
+    if args.reef_chained_megatron_init_path:
+        log_bypass(BACKEND, CpuModelCacheBypassError("a custom Megatron init hook can change the loader"))
+        return load(args, model, path, config, get_hf_tensor)
     source = Path(path)
     with cpu_cached_model_weights(source, backend=BACKEND, fill=False) as weights:
         if weights != source:
@@ -316,8 +323,10 @@ def load_base_weights(load: Any, args: Any, model: Any, path: str | Path, config
     except BYPASS_ERRORS as error:
         log_bypass(BACKEND, error)
         return load(args, model, path, config, get_hf_tensor)
+    started = time.monotonic()
     with cpu_cached_model_shard(shard, backend=BACKEND) as mapping:
         if mapping is not None and restored(plan, mapping, args, model):
+            log_outcome(BACKEND, "shard hit", shard.size_bytes, started)
             return None
     result = load(args, model, path, config, get_hf_tensor)
     publish_shard(shard, plan, args, model)

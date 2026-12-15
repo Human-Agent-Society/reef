@@ -99,7 +99,7 @@ Shared building blocks that the layers above use.
   - `data/`: storage for the data items of each user.
   - `coordination/`: the shared work queues, served models and the control lease.
   - `sql/`: the SQLite and PostgreSQL code, in one subpackage for each of the three stores.
-- **`artifact/`**: stores each published version of the weights or the harness.
+- **`artifact/`**: stores published weights and harness versions and manages the CPU model cache on each host.
 - **`execution/`**: schedules jobs, and starts and cleans up processes.
   - `executor/`: starts the training and inference workers.
   - `sandbox/`: runs harnesses and Harbor tasks in isolation.
