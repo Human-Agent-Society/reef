@@ -133,9 +133,12 @@ paths:
     - {$ref: '#/components/parameters/ResourceId'}
     post:
       operationId: runtimeRecipeCommandsComplete
-      summary: Complete with the typed result
+      summary: Record Control's decision
+      description: An applied result must match the version and full result that the selected trainer committed.
+        A rejection can complete a command only if the trainer has no committed result for it.
       responses:
         '200': {$ref: '#/components/responses/Resource'}
+        '409': {$ref: common.yaml#/components/responses/Error}
         default: {$ref: common.yaml#/components/responses/Error}
       parameters:
       - {$ref: common.yaml#/components/parameters/IdempotencyKey}
@@ -181,10 +184,9 @@ paths:
     - {$ref: '#/components/parameters/ResourceId'}
     post:
       operationId: runtimeRecipeCommandsCancel
-      summary: Cancel the resource at the observed revision
+      summary: No service role can cancel a recipe command.
       responses:
-        '200': {$ref: '#/components/responses/Resource'}
-        default: {$ref: common.yaml#/components/responses/Error}
+        '403': {$ref: common.yaml#/components/responses/Error}
       parameters:
       - {$ref: common.yaml#/components/parameters/IdempotencyKey}
       requestBody:
@@ -197,10 +199,9 @@ paths:
     - {$ref: '#/components/parameters/ResourceId'}
     post:
       operationId: runtimeRecipeCommandsRetry
-      summary: Retry a failed resource at the observed revision
+      summary: No service role can retry a failed recipe command through this endpoint.
       responses:
-        '200': {$ref: '#/components/responses/Resource'}
-        default: {$ref: common.yaml#/components/responses/Error}
+        '403': {$ref: common.yaml#/components/responses/Error}
       parameters:
       - {$ref: common.yaml#/components/parameters/IdempotencyKey}
       requestBody:
@@ -318,9 +319,11 @@ paths:
     - {$ref: '#/components/parameters/ResourceId'}
     post:
       operationId: runtimeRecipeCommandsMetadata
-      summary: Metadata
+      summary: Update metadata under Control's current claim
+      description: Requests without a claim return 403.
       responses:
         '200': {$ref: '#/components/responses/Resource'}
+        '403': {$ref: common.yaml#/components/responses/Error}
         default: {$ref: common.yaml#/components/responses/Error}
       parameters:
       - {$ref: common.yaml#/components/parameters/IdempotencyKey}
@@ -328,19 +331,15 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              oneOf:
-              - {$ref: common.yaml#/components/schemas/MetadataRequest}
-              - {$ref: common.yaml#/components/schemas/WorkerMetadataRequest}
+            schema: {$ref: common.yaml#/components/schemas/WorkerMetadataRequest}
   /internal/v1/recipe/commands/{command_id}/failure-annotation:
     parameters:
     - {$ref: '#/components/parameters/ResourceId'}
     post:
       operationId: runtimeRecipeCommandsFailureAnnotation
-      summary: Failure annotation
+      summary: No service role can annotate a failed recipe command.
       responses:
-        '200': {$ref: '#/components/responses/Resource'}
-        default: {$ref: common.yaml#/components/responses/Error}
+        '403': {$ref: common.yaml#/components/responses/Error}
       parameters:
       - {$ref: common.yaml#/components/parameters/IdempotencyKey}
       requestBody:
@@ -351,14 +350,9 @@ paths:
   /internal/v1/recipe/commands/cancel-batch:
     post:
       operationId: runtimeRecipeCommandsCancelBatch
-      summary: Cancel batch
+      summary: No service role can cancel a batch of recipe commands.
       responses:
-        '200':
-          description: Successful operation.
-          content:
-            application/json:
-              schema: {$ref: common.yaml#/components/schemas/Count}
-        default: {$ref: common.yaml#/components/responses/Error}
+        '403': {$ref: common.yaml#/components/responses/Error}
       parameters:
       - {$ref: common.yaml#/components/parameters/IdempotencyKey}
       requestBody:

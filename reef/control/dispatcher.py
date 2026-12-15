@@ -30,7 +30,7 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
 from reef.control.status import TrainingStatus
 from reef.control.trainers.pipeline import RECIPE_STATE_STORE_NAME
-from reef.control.trainers.procedure import ProcedureTransitions
+from reef.control.trainers.procedure import ProcedureTransitions, read_receipt
 from reef.control.training_errors import TrainingErrors
 from reef.control.workers.data_sync import DataSyncWorker, ItemSync
 from reef.control.workers.recipe_commands import CommandTarget, RecipeCommandWorker
@@ -494,8 +494,18 @@ class Dispatcher(
                 if any(part.trainer.pipeline.needs_reload for part in current.trainers):
                     self.registry.reload(scenario)
                 raise
-            self.local_workers.wake(current)
+            self.recipe_command_applied(current)
             return {"scenario": scenario, "status": dict(status)}
+
+    def recipe_command_applied(self, current: Scenario) -> None:
+        """Wake the trainers and let a selection collect procedure call results even without new records."""
+        self.local_workers.wake(current)
+        try:
+            self.request_samples(current, "commit")
+        except Exception:
+            logger.exception(
+                "scenario %r: the recipe command committed but selection could not be queued", current.name
+            )
 
     def bind_procedures(self, scenario: Scenario) -> None:
         """Bind the loaded trainers before a command or a background step can change them."""
@@ -537,8 +547,13 @@ class Dispatcher(
         with self.registry.lock_for(item.scenario):
             self.check_command_owner()
             current = self.registry.require(item.scenario)
+            previous = read_receipt(current.store.tasks, RECIPE_STATE_STORE_NAME, item)
+            if previous is not None:
+                return previous
             if command.component is None and len(current.trainers) > 1:
                 return RecipeCommandResult(0, error="name the component of the command")
+            if command.component is not None and all(part.component != command.component for part in current.trainers):
+                return RecipeCommandResult(0, error="the trainer of the command is no longer mounted")
             trainer = current.trainer_for(command.component)
             try:
                 result = trainer.apply_recipe_command(item)
@@ -547,7 +562,7 @@ class Dispatcher(
                 self.registry.reload(item.scenario)
                 raise
             if result.result is not None:
-                self.local_workers.wake(current)
+                self.recipe_command_applied(current)
             else:
                 self.check_command_owner()
             return result

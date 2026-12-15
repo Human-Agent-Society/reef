@@ -19,7 +19,7 @@ from threading import Lock
 from typing import Any
 
 from reef.artifact.artifact import Artifact
-from reef.control.recipe.interface import CallFinished
+from reef.control.recipe.interface import CallFinished, TimePassed
 from reef.control.recipe.runs import RunState, call_id_for, read_run_summary, training_end
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
@@ -413,15 +413,16 @@ class Trainer:
             return self._pipeline.recipe.status()
 
     def apply_recipe_command(self, item: WorkItem) -> RecipeCommandResult:
-        """Replay an earlier decision before testing the revision of a new command."""
+        """Apply a new command after the dispatcher checked the original journal for a receipt."""
         command = RECIPE_COMMAND.payload_of(item)
         with self._lock:
             transitions = self._pipeline.transitions
             if transitions is None:
                 return RecipeCommandResult(0, error="the trainer has no durable procedure")
-            previous = transitions.receipt(item)
-            if previous is not None:
-                return previous
+            if transitions.restoring and transitions.same_mount:
+                # A release without the journal could have advanced this mount. Restore the runner
+                # and publish its current state before a command can use the retained revision.
+                self._pipeline.give(TimePassed(time.time()))
             version = transitions.version
             if (
                 not transitions.same_mount

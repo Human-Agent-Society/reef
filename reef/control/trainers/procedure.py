@@ -14,12 +14,23 @@ from reef.control.recipe.interface import (
 from reef.control.recipe.interface.decisions import decision_from_json
 from reef.core.values import JsonValue
 from reef.storage.coordination.control_lease import ControlLease
-from reef.storage.coordination.recipe_commands import RecipeCommandResult
+from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RecipeCommandResult
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.sql.scenario.recipe_journal import RecipeJournal, open_journal, read_journal
+from reef.storage.sql.scenario.tasks import SQLTaskStore
 
 CALLS = (StartEvaluation, ProcessTrajectories, RequestTraining)
+
+
+def read_receipt(storage: TaskStorage, name: str, item: WorkItem) -> RecipeCommandResult | None:
+    """Resolve a lost acknowledgement in the original namespace, even after an unmount."""
+    component = RECIPE_COMMAND.payload_of(item).component
+    store = storage.open(name if component is None else f"{component}/{name}")
+    if not isinstance(store, SQLTaskStore):
+        return None
+    previous = read_journal(store, item.id)
+    return None if previous is None else RecipeCommandResult.from_json(previous)
 
 
 class ProcedureTransitions:
@@ -42,13 +53,10 @@ class ProcedureTransitions:
         snapshot = read_journal(journal.store, "snapshot")
         self.version: int = 0 if snapshot is None else snapshot["version"]
         self.same_mount = snapshot is not None and snapshot["recipe_sha256"] == journal.digest
+        self.initial_state: JsonValue = None if snapshot is None else snapshot["state"]
         self.restoring = True
         self.invalid = False
         self.reply: RecipeCommandResult | None = None
-
-    def receipt(self, item: WorkItem) -> RecipeCommandResult | None:
-        previous = read_journal(self.journal.store, item.id)
-        return None if previous is None else RecipeCommandResult.from_json(previous)
 
     def persist(
         self,
@@ -69,6 +77,7 @@ class ProcedureTransitions:
         # leaving delivery to the runner's first tick after a restart.
         if (
             self.same_mount
+            and (not self.restoring or self.initial_state == state)
             and state.get("status") == "running"
             and state.get("request_id") is None
             and (self.restoring or not calls)
@@ -81,6 +90,7 @@ class ProcedureTransitions:
         self.version = self.journal.commit(
             changes=changes, state=state, outbox=pending, item=item, expected_version=self.version
         )
+        self.initial_state = None
         self.restoring = False
         self.same_mount = True
         if item is not None:

@@ -22,7 +22,7 @@ from reef.core.values import JsonValue
 from reef.storage.coordination.control_lease import ControlLease
 from reef.storage.coordination.recipe_commands import RECIPE_COMMANDS, RecipeCommandResult
 from reef.storage.coordination.served_models import ControlLeaseConflictError
-from reef.storage.coordination.work_queue import WorkItem
+from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
@@ -124,15 +124,20 @@ class RecipeJournal:
         return keys.difference(needed)
 
     def check_owner(self, connection: Connection, item: WorkItem | None) -> None:
+        claim = None
         if item is not None:
             queue = SQLWorkQueue(self.lease.database)
-            queue.held(connection, item.queue, item.id, item.worker_id or "", time.time(), claim=item)
+            claim = queue.held(connection, item.queue, item.id, item.worker_id or "", time.time(), claim=item)
         current = self.lease.held(connection)
+        # Either lock can block. Check both deadlines after the wait, including any renewal of the claim.
+        now = time.time()
+        if claim is not None and (claim.lease_expires_at is None or claim.lease_expires_at <= now):
+            raise WorkLeaseLostError(f"the claim for {claim.queue}/{claim.id} expired before commit")
         if (
             current is None
             or current.instance_id != self.owner
             or current.number != self.epoch
-            or current.expires_at <= time.time()
+            or current.expires_at <= now
         ):
             raise ControlLeaseConflictError("only the active Control instance can commit a recipe transition")
 

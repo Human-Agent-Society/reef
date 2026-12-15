@@ -745,6 +745,52 @@ def test_durable_recipe_commands_replay_and_refuse_a_stale_step(tmp_path: Path) 
 
 
 @pytest.mark.integration
+def test_applied_command_survives_unmount_before_acknowledgement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.control.api.routes.recipe_commands import command_status, enqueue_command
+    from reef.control.operations.recipe_snapshot import read_snapshot
+    from reef.control.workers.recipe_commands import RecipeCommandWorker
+    from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RECIPE_COMMANDS
+
+    monkeypatch.setattr(RecipeCommandWorker, "start", lambda self: None)
+    recipe = {
+        **MOUNTED,
+        "recipes": {"study": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}},
+    }
+    with closing(assembly.build_dispatcher(deployment(tmp_path), environ={})) as control:
+        control.create_scenario("math", recipe=recipe)
+        requests = []
+        monkeypatch.setattr(control, "request_samples", lambda current, trigger: requests.append(current.name))
+        control.give_recipe_command("math", "run", {"name": "study", "request_id": "trial"})
+        snapshot = read_snapshot(control, "math")
+        assert snapshot
+        body = {
+            "command": "finish",
+            "arguments": {"reason": "done"},
+            "idempotency_key": "finish",
+            "expected_recipe_sha256": snapshot["recipe_sha256"],
+            "expected_version": snapshot["version"],
+        }
+        command_id = enqueue_command(control, "math", body)["command_id"]
+        queue = control.queue
+        first = queue.take(RECIPE_COMMANDS, "first", [RECIPE_COMMAND.kind])
+        assert first and first.id == command_id
+        applied = control.apply_recipe_command(first)
+        assert applied.result is not None
+        after_commands = requests.copy()
+        control.set_recipe("math", None)
+        queue.give_back(RECIPE_COMMANDS, command_id, "first", claim=first)
+        second = queue.take(RECIPE_COMMANDS, "second", [RECIPE_COMMAND.kind])
+        assert second and second.id == command_id
+        replay = control.apply_recipe_command(second)
+        assert replay == applied
+        queue.finish(RECIPE_COMMANDS, command_id, "second", replay.to_json(), claim=second)
+        assert command_status(control, "math", command_id)["status"] == "applied"
+        assert after_commands == ["math", "math"]
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("reloading", [False, True], ids=["load", "reload"])
 def test_failed_journal_read_never_exposes_an_unbound_trainer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reloading: bool
@@ -903,3 +949,97 @@ def test_data_takes_a_command_while_control_is_down_and_recovers_a_lost_ack(
             assert resumed.submitted.empty()
             assert read_journal(journal.store, identifier) is None
             assert command_status(data, "math", identifier)["status"] == "applied"
+
+
+@pytest.mark.integration
+def test_a_queued_command_checks_the_restored_run_after_a_downgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.control.api.routes.recipe_commands import enqueue_command
+    from reef.control.operations.recipe_snapshot import read_snapshot
+    from reef.control.workers.recipe_commands import RecipeCommandWorker
+    from reef.samples.service import SamplesWorker
+    from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RECIPE_COMMANDS
+
+    # Let the command worker reach the restored trainer before the first sample selection.
+    monkeypatch.setattr(SamplesWorker, "start", lambda self: None)
+    monkeypatch.setattr(RecipeCommandWorker, "start", lambda self: None)
+    settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
+    recipe = {
+        **MOUNTED,
+        "recipes": {"study": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}},
+    }
+    with closing(assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))) as control:
+        current, _ = control.create_scenario("math", recipe=recipe)
+        control.give_recipe_command("math", "run", {"name": "study", "request_id": "old"})
+        snapshot = read_snapshot(control, "math")
+        assert snapshot and snapshot["state"]["procedure"]["request_id"] == "old"
+
+        # A release without the journal still changes the runner's private state on the same mount.
+        current.trainer.pipeline.transitions = None
+        control.give_recipe_command("math", "stop", {})
+        control.give_recipe_command("math", "restart", {})
+        control.give_recipe_command("math", "run", {"name": "study", "request_id": "new"})
+        control.registry.reload("math")
+        assert read_snapshot(control, "math") == snapshot
+        submitted = enqueue_command(
+            control,
+            "math",
+            {
+                "command": "stop",
+                "arguments": {},
+                "expected_version": snapshot["version"],
+                "expected_recipe_sha256": snapshot["recipe_sha256"],
+                "idempotency_key": "stop-old",
+            },
+        )
+        claim = control.queue.take(RECIPE_COMMANDS, "worker", [RECIPE_COMMAND.kind])
+        assert claim and claim.id == submitted["command_id"]
+        decision = control.apply_recipe_command(claim)
+        assert decision.error and decision.version == snapshot["version"] + 1
+        restored = read_snapshot(control, "math")
+        assert restored and restored["version"] == decision.version
+        assert restored["state"]["procedure"]["request_id"] == "new"
+        assert restored["state"]["status"] == "waiting"
+
+
+@pytest.mark.integration
+def test_memory_trainer_recovers_a_lost_selection_during_journal_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.control.operations.recipe_snapshot import read_snapshot
+    from reef.control.workers.samples import LocalSampleProducers
+    from reef.samples.service import SamplesWorker, Selection
+    from reef.storage.coordination.work_queue import WorkLeaseLostError
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+
+    monkeypatch.setattr(SamplesWorker, "start", lambda self: None)
+    monkeypatch.setattr(assembly, "SQLiteScenarioStorage", lambda directory, **kwargs: SQLiteScenarioStorage(**kwargs))
+    settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
+    recipe = {
+        **MOUNTED,
+        "recipes": {"study": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}},
+    }
+    with closing(assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))) as control:
+        control.create_scenario("math", recipe=recipe)
+        control.give_recipe_command("math", "run", {"name": "study", "request_id": "trial"})
+        original = read_snapshot(control, "math")
+        current = control.registry.reload("math")
+        assert original and not current.store.durable
+        pipeline = current.trainer.pipeline
+
+        class LostSelection(Selection):
+            def progress(self, records_read: int, samples_created: int) -> None:
+                return
+
+            def check_lease(self) -> None:
+                if pipeline.needs_reload:
+                    raise WorkLeaseLostError("selection expired")
+
+        producer = LocalSampleProducers(control.registry, control.local_workers)
+        with pytest.raises(WorkLeaseLostError, match="selection expired"):
+            producer.produce("math", current.trainers[0].component, LostSelection("selection"))
+        recovered = control.registry.require("math")
+        assert recovered is not current and not recovered.trainer.pipeline.needs_reload
+        recovered.produce_samples()
+        assert read_snapshot(control, "math") == original

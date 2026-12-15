@@ -209,6 +209,64 @@ def test_duplicate_admission_scenario_isolation_and_control_delivery_over_http(t
     asyncio.run(run())
 
 
+def test_control_completion_must_match_the_committed_command_of_the_selected_trainer(tmp_path):
+    async def run() -> None:
+        dispatcher = data_dispatcher(tmp_path)
+        publish(dispatcher, "demo", "weights/recipe-journal")
+        app = create_data_app(dispatcher, tokens="public-secret", internal_api=(DEPLOYMENT, TOKENS))
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post(QUEUE, headers=AUTH, json={**COMMAND, "component": "weights"})
+            assert response.status == 202
+            command_id = (await response.json())["command_id"]
+            commands = "/internal/v1/recipe/commands"
+            item = f"{commands}/{command_id}"
+            for path in (
+                commands,
+                f"{commands}/cancel-batch",
+                f"{item}/cancel",
+                f"{item}/retry",
+                f"{item}/failure-annotation",
+                f"{item}/metadata",
+            ):
+                assert (await client.post(path, headers=headers(), json={})).status == 403
+            response = await client.post(f"{commands}/claim", headers=headers(), json={"worker_id": "control-1"})
+            [assignment] = (await response.json())["assignments"]
+            claim = {name: value for name, value in assignment["lease"].items() if name != "expires_at"}
+            metadata = await client.post(f"{item}/metadata", headers=headers(), json={"claim": claim, "updates": {}})
+            assert metadata.status == 200
+
+            async def complete(decision: dict):
+                body = {"claim": claim, "result": decision}
+                return await client.post(f"{item}/complete", headers=headers(), json=body)
+
+            applied = RecipeCommandResult(2, result={"scenario": "demo", "status": {"number": 1}}).to_json()
+            assert (await complete(applied)).status == 409
+            with closing(dispatcher.storage.open("demo")) as session:
+                SQLTaskStore(session.tasks, "recipe-journal").write_state_document(
+                    key=command_id, document=json.dumps(applied)
+                )
+                assert (await complete(applied)).status == 409
+                status = await client.get(f"{QUEUE}/{command_id}", headers=AUTH)
+                assert (await status.json())["status"] == "processing"
+                journal = SQLTaskStore(session.tasks, "weights/recipe-journal")
+                journal.write_state_document(key=command_id, document=json.dumps(applied))
+                for conflicting in (
+                    {**applied, "version": 3},
+                    RecipeCommandResult(2, result={"scenario": "demo", "status": {"number": True}}).to_json(),
+                    RecipeCommandResult(1, error="version mismatch").to_json(),
+                ):
+                    assert (await complete(conflicting)).status == 409
+                response = await complete(applied)
+                assert response.status == 200, await response.text()
+                # A lost acknowledgement can be retried after the redundant journal copy is gone.
+                journal.delete_state_document(key=command_id)
+                assert await (await complete(applied)).json() == await response.json()
+            status = await client.get(f"{QUEUE}/{command_id}", headers=AUTH)
+            assert await status.json() == {"command_id": command_id, "status": "applied", **applied}
+
+    asyncio.run(run())
+
+
 def test_pending_limit_is_atomic_across_data_requests_and_does_not_block_retries(tmp_path):
     async def run() -> None:
         dispatcher = data_dispatcher(tmp_path)
