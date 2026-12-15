@@ -88,6 +88,7 @@ The features: samples, training, evaluation, serving and agents.
 Shared building blocks that the layers above use.
 
 - **`core/`**: shared data types, config parsing and errors.
+  - `evaluation/`: data types of evaluations: scores, requests, the base class of a recipe's `evaluation`, and model calls.
   - `http/`: shared web server setup, authentication, CORS, JSON parsing, headers and error responses.
   - `reports/`: data types of feedback reports.
   - `tasks/`: data types of Harbor tasks.

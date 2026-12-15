@@ -344,7 +344,7 @@ Evaluation
 
 .. code:: text
 
-   class Evaluation:                              # reef/core/evaluation.py
+   class Evaluation:                              # reef/core/evaluation/selection.py
        sides: tuple[str, ...] = ("candidate",)
        def accepts(self, scores: VersionScores) -> bool
 
@@ -397,7 +397,7 @@ A harness recipe's training job calls ``accepts(scores)`` of the recipe's ``eval
 method, and keeps the tree when it returns True. The activation rule then decides, as in the last row, whether the
 kept version serves.
 
-``VersionScores`` (`evaluation.py <../../../reef/core/evaluation.py>`__):
+``VersionScores`` (`selection.py <../../../reef/core/evaluation/selection.py>`__):
 
 .. list-table::
    :header-rows: 1
