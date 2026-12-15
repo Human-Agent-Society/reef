@@ -874,11 +874,18 @@ Reef stores the current step with the scenario. When control restarts, it resume
 the same call ID. A client can `read the run <../../reference/http-api-scenarios.rst#read-a-recipe-run>`__
 using an ID from the parent or any child.
 
-- An external failure, a cancelled training request or a step rejected with ``StepRejectedError`` pauses
+- A named recipe can override ``can_stop_early(state, step)`` to return True for a training or evaluation
+  step that it can end early. The default is False. For training, control must first accept the request.
+  The client can then send ``early_stop`` with the run, step and attempt guards and a reason.
+  Control saves the intent and cancels the same call on recovery. After confirmed cancellation,
+  ``ctx.result`` has ``outcome="early_stopped"``, ``reason`` and the ``evaluation_id`` or ``request_id``
+  (also ``job_id`` if a job ended). It has no final score or artifact. Count the trial against its limits.
+  A worker can take time to release its resources.
+- An external failure, a direct cancellation or a step rejected with ``StepRejectedError`` pauses
   the runner. Fix the cause and send ``retry`` for a new attempt, or send ``stop``.
 - A job that produces no artifact normally pauses the runner. Set ``accepts_unpublished_training = True``
   to handle a rejected candidate or skipped job. Its result has a null ``artifact_id``, an ``outcome``
-  of ``rejected`` or ``skipped`` and a ``reason``. Failed jobs still pause the runner.
+  of ``rejected`` or ``skipped`` and a ``reason``. Other failures still pause the runner.
 - An exception in named recipe code ends the active calls as ``failed``. Read their ``error`` before
   starting again with a new request ID.
 - ``stop`` ends all active calls. Cancel jobs that already started separately. ``restart`` makes a stopped

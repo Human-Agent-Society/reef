@@ -4,7 +4,8 @@ from collections.abc import Mapping
 from typing import Any, Self
 
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.context import RunContext
+from reef.control.recipe.context import RunContext, Step
+from reef.control.recipe.directed import Directed
 from reef.core.values import JsonValue
 
 
@@ -19,3 +20,10 @@ class Study(Recipe):
         first = await ctx.run_recipe("fit", {"start": ctx.inputs["start"], "samples": ["first"]})
         assert isinstance(first, dict)
         return await ctx.run_recipe("fit", {"start": first["artifact_id"], "samples": ["second"]})
+
+
+class Experiment(Directed):
+    """A Directed recipe that lets the client end a trial early."""
+
+    def can_stop_early(self, state: JsonValue, step: Step) -> bool:
+        return True

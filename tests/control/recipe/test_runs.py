@@ -16,6 +16,8 @@ from reef.control.recipe.interface import (
     SampleSummary,
     StartEvaluation,
     TimePassed,
+    decision_from_json,
+    event_from_json,
 )
 from reef.control.recipe.runs import MAX_STATE_BYTES, RunSettings, StepRunner, read_run_summary, request_root_key
 from reef.core.job_data import JobOutcome
@@ -685,3 +687,101 @@ def test_rounds_calls_a_weight_recipe_and_recovers_its_pending_training() -> Non
                 "recipes": {"study": {**settings["recipes"]["study"], "config": {**rounds, "parameters": {}}}},
             }
         )
+
+
+EXPERIMENT = {
+    "recipes": {"study": {"implementation": "tests.support.run_programs:Experiment", "config": {"max_iterations": 2}}},
+    "kinds": ["train", "evaluate", "process"],
+    "live_training": True,
+}
+
+
+def running_experiment(training=False):
+    control = StateOnly()
+    recipe = runner(**EXPERIMENT)
+    control.give(recipe, start())
+    train = {"kind": "train", "request": {"text": "fit", "session": "", "artifact_id": "", "samples": ["x"]}}
+    [asked] = control.give(recipe, CommandGiven("step", train if training else SCORE))
+    state = recipe.status()["procedure"]
+    guard = {
+        "expected_run_id": tree(recipe)["active_run_id"],
+        "expected_step": state["number"],
+        "expected_attempt": state["attempt"],
+        "reason": "The trial cannot reach the target.",
+    }
+    return control, recipe, asked, guard
+
+
+def test_early_stop_fences_the_attempt_and_resumes_after_a_confirmed_cancellation() -> None:
+    control, recipe, asked, guard = running_experiment()
+    assert "early_stop" in recipe.status()["procedure"]["available_commands"]
+    for change in (
+        {"expected_run_id": "other"},
+        {"expected_step": 0},
+        {"expected_attempt": 1},
+        {"expected_attempt": False},
+        {"reason": " "},
+        {"reason": "a" * 1001},
+        {"job_id": "other"},
+    ):
+        with pytest.raises(ValueError):
+            control.give(recipe, CommandGiven("early_stop", {**guard, **change}))
+    for key in guard:
+        with pytest.raises(ValueError):
+            control.give(recipe, CommandGiven("early_stop", {k: v for k, v in guard.items() if k != key}))
+    command = CommandGiven("early_stop", guard)
+    [cancel] = control.give(recipe, command)
+    assert cancel.cancel and cancel.call_id == asked.call_id
+    assert decision_from_json(cancel.to_json()) == cancel
+    assert control.give(recipe, command) == []
+    assert recipe.status()["procedure"]["status"] == "running"
+    restored = runner(**EXPERIMENT)
+    assert control.give(restored, TimePassed(2)) == [cancel]
+    end = CallFinished(asked.call_id, error="cancelled by request", cancelled_id="e1")
+    assert event_from_json(end.to_json()) == end
+    assert control.give(restored, end) == []
+    assert tree(restored)["steps"][0]["result"] == {
+        "outcome": "early_stopped",
+        "evaluation_id": "e1",
+        "reason": guard["reason"],
+    }
+    assert tree(restored)["active_run_id"] == guard["expected_run_id"]
+    assert restored.status()["procedure"]["status"] == "waiting"
+    [another] = control.give(restored, CommandGiven("step", SCORE))
+    assert another.call_id != asked.call_id
+    assert control.give(restored, end) == []
+    with pytest.raises(ValueError):
+        control.give(restored, command)
+
+
+@pytest.mark.parametrize("outcome", ["finished", "failed", "cancelled"])
+def test_early_stop_training_waits_for_the_right_commit_and_counts_the_trial(outcome) -> None:
+    control, recipe, asked, guard = running_experiment(training=True)
+    command = CommandGiven("early_stop", guard)
+    with pytest.raises(ValueError):
+        control.give(recipe, command)
+    control.give(recipe, CallFinished(asked.call_id, result={"request_id": "r1"}))
+    [cancel] = control.give(recipe, command)
+    assert cancel.cancel_request_id == "r1" and decision_from_json(cancel.to_json()) == cancel
+    restored = runner(**EXPERIMENT)
+    assert control.give(restored, TimePassed(2)) == [cancel]
+    error = {"finished": None, "failed": "GPU failure", "cancelled": "cancelled by request"}[outcome]
+    job = JobOutcome("job1", "swift", "failed" if error else "finished", error=error)
+    control.give(restored, JobEnded("job1", job, "other"))
+    assert restored.status()["procedure"]["status"] == "running"
+    control.give(restored, JobEnded("job1", job, "r1", None if error else "a1"))
+    state = restored.status()["procedure"]
+    if outcome == "failed":
+        assert state["status"] == "paused"
+        [retry] = control.give(restored, CommandGiven("retry", {}))
+        assert retry.cancel_request_id is None
+        control.give(restored, CallFinished(retry.call_id, result={"request_id": "r2"}))
+        with pytest.raises(ValueError):
+            control.give(restored, command)
+        return
+    assert state["status"] == "waiting" and state["step_options"]["remaining_trainings"] == 1
+    result = tree(restored)["steps"][0]["result"]
+    if error:
+        assert result == {"outcome": "early_stopped", "job_id": "job1", "request_id": "r1", "reason": guard["reason"]}
+    else:
+        assert result["artifact_id"] == "a1" and "outcome" not in result
