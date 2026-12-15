@@ -1696,6 +1696,80 @@ def test_a_base_root_reaches_the_component_as_the_base_models_files_or_as_no_loa
     adapters.shutdown()
 
 
+def test_a_runtime_gives_one_handler_for_a_group_url_and_drops_the_least_recently_used():
+    component_url = "https://component.example"
+    runtime = RuntimeRegistry().build(
+        serving_config(component_url, artifact_format=ArtifactFormat("full").to_dict()),
+        model_path="Qwen/Qwen3-8B",
+        environ=TOKENS,
+    )
+    # One group runs at once, so the runtime keeps the handlers of two group URLs.
+    assert isinstance(runtime, EngineGroupsRuntime) and runtime.served_artifact_capacity == 1
+    first_url, second_url, third_url = (engine_group_url(component_url, full(number)) for number in (1, 2, 3))
+    first = runtime.handler_for(first_url)
+    # An inference service asks for each request: the same handler answers, so its tokenizer loads once.
+    assert first is not None and runtime.handler_for(first_url) is first
+    second = runtime.handler_for(second_url)
+    assert second is not None and second is not first
+    # A later request for the first URL makes it the most recently used one.
+    assert runtime.handler_for(first_url) is first
+    # A group name is not used again, so a third URL replaces the least recently used one.
+    assert runtime.handler_for(third_url) is not None
+    assert runtime.handler_for(first_url) is first
+    assert runtime.handler_for(second_url) is not second
+
+
+def test_a_shared_handler_serializes_concurrent_prompt_renders():
+    component_url = "https://component.example"
+    runtime = RuntimeRegistry().build(
+        serving_config(component_url, artifact_format=ArtifactFormat("full").to_dict()),
+        model_path="Qwen/Qwen3-8B",
+        environ=TOKENS,
+    )
+    handler = runtime.handler_for(engine_group_url(component_url, full(1)))
+    assert handler is not None
+    entered = threading.Event()
+    release = threading.Event()
+    in_use = threading.Lock()
+    overlapped = False
+
+    class SingleThreadTokenizer:
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, **kwargs):
+            nonlocal overlapped
+            if not in_use.acquire(blocking=False):
+                overlapped = True
+                raise RuntimeError("Already borrowed")
+            try:
+                if not entered.is_set():
+                    entered.set()
+                    release.wait(timeout=5.0)
+                return [1, 2, 3]
+            finally:
+                in_use.release()
+
+    handler._tokenizer = SingleThreadTokenizer()
+    request = {"messages": [{"role": "user", "content": "hi"}]}
+    results: list[list[int]] = []
+    errors: list[BaseException] = []
+
+    def render() -> None:
+        try:
+            results.append(handler._render_prompt(request))
+        except BaseException as exc:
+            errors.append(exc)
+
+    first = threading.Thread(target=render)
+    second = threading.Thread(target=render)
+    first.start()
+    assert entered.wait(timeout=5.0)
+    second.start()
+    time.sleep(0.05)
+    release.set()
+    first.join(timeout=5.0)
+    second.join(timeout=5.0)
+    assert not overlapped and not errors and results == [[1, 2, 3], [1, 2, 3]]
+
+
 def test_engine_groups_serve_each_scenario_on_the_components_that_have_room(component, server, tmp_path, monkeypatch):
     monkeypatch.setattr(FakeEngines, "recover", lambda engines: 0)
     url, events, services = component[0], component[1], component[3]
