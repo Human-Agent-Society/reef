@@ -27,6 +27,7 @@ dependencies = [
     # Harbor's environment contract backs reef.execution.sandbox; task directory rollouts, the task player and the
     # generator service play Harbor tasks with reef-eval.
     "harbor>=0.25,<0.28",
+    "httpx",  # The Data Service client (reef.data.client) and the scenario stores that read through it.
     "pyyaml",
     "reef-client>=0.5.0",
     "reef-eval>=0.1.1",

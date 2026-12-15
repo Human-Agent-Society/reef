@@ -395,6 +395,7 @@ jobs:
           expected_core = {
               "aiohttp",
               "harbor",
+              "httpx",
               "huggingface-hub",
               "pyyaml",
               "reef-client",
@@ -412,7 +413,6 @@ jobs:
           } - core
           assert slime == {
               "e2b",
-              "httpx",
               "memray",
               "omegaconf",
               "peft",
