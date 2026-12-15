@@ -243,8 +243,8 @@ Slime retention keeps the checkpoint that the next job starts from. A job fails 
 - Retention plans for about 8 times the HF export per saved rollout, 1.2 times with LoRA.
 - With ``--no-save-optim``, 2 times: each job rebuilds the fp32 master weights from bf16 and restarts Adam.
 
-Reuse base weights across jobs
-------------------------------
+CPU model cache for cross-job weight reuse
+------------------------------------------
 
 Set ``REEF_CPU_MODEL_CACHE_BYTES`` to a byte limit before starting workers (default ``0``, off).
 Workers running as the same user on the same Linux ``/dev/shm`` mount can cache one model at a time.
