@@ -246,15 +246,18 @@ Slime retention keeps the checkpoint that the next job starts from. A job fails 
 CPU model cache for cross-job weight reuse
 ------------------------------------------
 
-Set ``REEF_CPU_MODEL_CACHE_BYTES`` before starting workers (default ``0``, off). The byte limit includes
-manifests. Workers running as the same user on the same Linux ``/dev/shm`` mount share one model.
-Lowering the limit or disabling the cache leaves existing files until replacement or unmount.
+The CPU model cache is on by default (``REEF_CPU_MODEL_CACHE=1``). Workers running as the same
+user on the same Linux ``/dev/shm`` mount share one model. Set ``REEF_CPU_MODEL_CACHE=0`` before
+starting workers to disable reads and writes. Existing files stay until replacement or unmount.
 
 Use trusted Hugging Face snapshots whose safetensors files link to immutable blobs named by SHA-256.
 Budget for Slime's local shards or SGLang's full checkpoint. Slime reuses shards when the source
 blobs and parallel layout match. It can also read SGLang's cached files and convert them again.
-Jobs load from the source if the cache is unavailable or too small. Slime also skips the cache
-when a custom Megatron initialization hook is configured.
+
+Before adding weights, Reef checks that ``/dev/shm`` has space and at least 25% of host memory
+and each visible cgroup v2 memory limit would remain available. Jobs load from the source if
+these checks fail or the cache is unavailable. Slime also skips the cache for custom Megatron
+initialization hooks.
 
 Look for ``CPU model cache hit`` (files) or ``CPU model cache shard hit`` (restored weights) in worker
 logs. A ``fill`` writes a new entry or shard. A ``bypass`` skips the cache for that operation.

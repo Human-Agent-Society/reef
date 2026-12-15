@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from functools import wraps
 from typing import Any
 
-from reef.artifact.cpu_model_cache import CPU_MODEL_CACHE_BYTES, cpu_model_cache_enabled
+from reef.artifact.cpu_model_cache import CPU_MODEL_CACHE_ENV, cpu_model_cache_enabled
 from reef.train.learning_rate import LearningRateScheduleState
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.distill import DistillAlgorithm
@@ -103,7 +103,7 @@ def reef_rollout_env_vars(environ: Mapping[str, str] | None = None) -> dict[str,
     """Environment that must cross Slime's explicit Ray runtime boundary."""
     source = os.environ if environ is None else environ
     values = {
-        name: value for name, value in source.items() if name.startswith("SGLANG_") or name == CPU_MODEL_CACHE_BYTES
+        name: value for name, value in source.items() if name.startswith("SGLANG_") or name == CPU_MODEL_CACHE_ENV
     }
     host_ip = source.get("SLIME_HOST_IP", "").strip()
     if not host_ip:

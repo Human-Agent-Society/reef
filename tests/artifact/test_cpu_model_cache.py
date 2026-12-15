@@ -20,7 +20,7 @@ import pytest
 from reef.artifact import cpu_model_cache
 from reef.artifact.cpu_model_cache import (
     CONFIG_FILE,
-    CPU_MODEL_CACHE_BYTES,
+    CPU_MODEL_CACHE_ENV,
     INDEX_FILE,
     MODEL_FILE,
     RankShard,
@@ -64,7 +64,7 @@ def contents(directory: Path) -> dict[str, bytes]:
 
 @pytest.fixture
 def cpu_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> Path:
-    """An enabled cache of 1 MiB whose directory is in ``tmp_path``, on a host with much free memory; its directory."""
+    """A cache on by default whose directory is in ``tmp_path``, on a host with much free memory; its directory."""
     (tmp_path / "shm").mkdir()
     root = tmp_path / "shm" / "reef-model-cache"
     (tmp_path / "meminfo").write_text("MemTotal:  1000000 kB\nMemFree:  10 kB\nMemAvailable:  900000 kB\n")
@@ -75,14 +75,23 @@ def cpu_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.Lo
     monkeypatch.setattr(cpu_model_cache, "CGROUP", tmp_path / "cgroup")
     monkeypatch.setattr(cpu_model_cache, "CGROUP_ROOT", tmp_path / "groups")
     cpu_model_cache.CGROUP.write_text("0::/jobs/slime\n")
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(1 << 20))
+    monkeypatch.delenv(CPU_MODEL_CACHE_ENV, raising=False)
     monkeypatch.setattr(cpu_model_cache, "LEASE_ATTEMPTS", 2)
     monkeypatch.setattr(cpu_model_cache, "LEASE_RETRY_SECONDS", 0)
     if sys.platform != "linux":
-        # Only Linux has posix_fallocate; a stage's size already holds its bytes in the limit.
+        # Only Linux has posix_fallocate.
         monkeypatch.setattr(cpu_model_cache, "reserve_bytes", lambda descriptor, size_bytes: None)
     caplog.set_level(logging.INFO, logger=cpu_model_cache.__name__)
     return root
+
+
+def mount_of(monkeypatch: pytest.MonkeyPatch, cpu_cache: Path, capacity_bytes: int) -> None:
+    """Report the free space of a shared-memory mount of ``capacity_bytes`` that holds the cache's files only."""
+
+    def statvfs(path: object) -> SimpleNamespace:
+        return SimpleNamespace(f_bavail=capacity_bytes - cpu_model_cache.tree_bytes(cpu_cache), f_frsize=1)
+
+    monkeypatch.setattr(os, "statvfs", statvfs)
 
 
 def load(directory: Path, backend: str = "slime") -> Path:
@@ -116,24 +125,78 @@ def cached(shard: RankShard) -> bytes | None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("value", [None, "", "0", "-1", "1GiB"])
-def test_a_cache_that_is_off_yields_the_directory_and_makes_nothing(tmp_path, monkeypatch, cpu_cache, value) -> None:
+@pytest.mark.parametrize("value", ["0", " false ", "NO", "Off", "", "maybe"])
+def test_a_cache_that_is_off_yields_the_directory_and_makes_nothing(
+    tmp_path, monkeypatch, cpu_cache, caplog, value
+) -> None:
     directory = snapshot(tmp_path / "home", SHARDS)
-    if value is None:
-        monkeypatch.delenv(CPU_MODEL_CACHE_BYTES)
-    else:
-        monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, value)
+    shard = rank_shard(directory)
+    monkeypatch.setenv(CPU_MODEL_CACHE_ENV, value)
 
     assert not cpu_model_cache.cpu_model_cache_enabled()
     assert load(directory) is directory
+    assert not stage(shard) and cached(shard) is None
     assert not cpu_cache.exists()
+    # A value that is no boolean turns the cache off with a warning that does not show it.
+    assert ("is not a boolean" in caplog.text) is (value in ("", "maybe"))
+    assert "maybe" not in caplog.text
 
     # A host without /dev/shm has no cache either.
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, "1024")
+    monkeypatch.setenv(CPU_MODEL_CACHE_ENV, "on")
     monkeypatch.setattr(cpu_model_cache, "cpu_model_cache_root", lambda: tmp_path / "no-shm" / "reef-model-cache")
     assert not cpu_model_cache.cpu_model_cache_enabled()
     assert load(directory) is directory
     assert not (tmp_path / "no-shm").exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", [None, "1", " true ", "YES", "On"])
+def test_the_cache_is_on_by_default_and_for_true_values(tmp_path, monkeypatch, cpu_cache, value) -> None:
+    if value is not None:
+        monkeypatch.setenv(CPU_MODEL_CACHE_ENV, value)
+    directory = snapshot(tmp_path / "home", SHARDS)
+    shard = rank_shard(snapshot(tmp_path / "other", {MODEL_FILE: b"another model"}, index=None))
+
+    assert cpu_model_cache.cpu_model_cache_enabled()
+    assert load(directory) == cpu_cache / "entry" / "weights"
+    with cpu_cached_model_weights(directory, backend="slime", fill=False) as weights:
+        assert contents(weights) == ENTRY_FILES
+    assert stage(shard) and cached(shard) == shard_bytes(shard)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("form", ["full", "shards"])
+def test_an_off_switch_leaves_the_cache_untouched_until_it_is_on_again(tmp_path, monkeypatch, cpu_cache, form) -> None:
+    directory = snapshot(tmp_path / "home", SHARDS)
+    shard = rank_shard(directory)
+    if form == "full":
+        assert load(directory) == cpu_cache / "entry" / "weights"
+    else:
+        assert stage(shard)
+    # A fill that a killed process left, which an access with the cache on removes.
+    abandoned = cpu_cache / "fill-0123456789abcdef"
+    abandoned.mkdir()
+    files = sorted(cpu_cache.rglob("*"))
+
+    def untouchable(*arguments: object) -> None:
+        raise AssertionError("a load with the cache off reached the cache")
+
+    with monkeypatch.context() as patch:
+        patch.setenv(CPU_MODEL_CACHE_ENV, "off")
+        for name in ("cpu_model_cache_root", "open_cache", "read_source_model"):
+            patch.setattr(cpu_model_cache, name, untouchable)
+        assert load(directory) is directory and load(directory, "sglang") is directory
+        with cpu_cached_model_weights(directory, backend="slime", fill=False) as weights:
+            assert weights is directory
+        assert cached(shard) is None and not stage(shard)
+    assert sorted(cpu_cache.rglob("*")) == files
+
+    if form == "full":
+        with cpu_cached_model_weights(directory, backend="slime", fill=False) as weights:
+            assert contents(weights) == ENTRY_FILES
+    else:
+        assert cached(shard) == shard_bytes(shard)
+    assert not abandoned.exists()
 
 
 @pytest.mark.unit
@@ -173,14 +236,11 @@ def test_other_weights_replace_the_one_entry_and_never_alias_it(tmp_path, cpu_ca
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("shortage", ["limit", "space", "memory", "parent-cgroup", "disk"])
+@pytest.mark.parametrize("shortage", ["space", "memory", "parent-cgroup", "disk"])
 def test_a_model_without_room_is_read_from_its_directory(tmp_path, monkeypatch, cpu_cache, shortage) -> None:
     directory = snapshot(tmp_path / "home", SHARDS)
     with monkeypatch.context() as patch:
-        if shortage == "limit":
-            # The files fit, but not with the entry's manifest.
-            patch.setenv(CPU_MODEL_CACHE_BYTES, str(ENTRY_BYTES))
-        elif shortage == "space":
+        if shortage == "space":
             patch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_bavail=0, f_frsize=4096))
         elif shortage == "parent-cgroup":
             parent = cpu_model_cache.CGROUP_ROOT / "jobs"
@@ -289,16 +349,14 @@ def test_a_smaller_replacement_can_restore_memory_headroom(tmp_path, monkeypatch
 
 
 @pytest.mark.unit
-def test_source_growth_before_copy_does_not_exceed_the_limit(tmp_path, monkeypatch, cpu_cache) -> None:
+def test_source_growth_before_the_copy_stops_the_fill(tmp_path, monkeypatch, cpu_cache) -> None:
     directory = snapshot(tmp_path / "home", SHARDS)
-    limit = cpu_model_cache.full_entry_bytes(cpu_model_cache.read_source_model(directory))
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(limit))
     copy_verified = cpu_model_cache.copy_verified
     attempted = []
 
     def grow(file, target):
         attempted.append(file.name)
-        file.source.write_bytes(b"x" * (limit + 1))
+        file.source.write_bytes(b"x" * (ENTRY_BYTES + 1))
         with pytest.raises(cpu_model_cache.CpuModelCacheBypassError, match="changed before the copy"):
             copy_verified(file, target)
         assert target.stat().st_size == 0
@@ -436,9 +494,9 @@ def test_an_unsafe_cache_directory_or_lock_is_not_used(tmp_path, cpu_cache, unsa
 def test_an_exception_of_the_block_passes_through_unchanged(tmp_path, monkeypatch, cpu_cache, state) -> None:
     directory = snapshot(tmp_path / "home", SHARDS)
     if state == "off":
-        monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, "0")
+        monkeypatch.setenv(CPU_MODEL_CACHE_ENV, "0")
     elif state == "bypass":
-        monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, "1")
+        monkeypatch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_bavail=0, f_frsize=4096))
     elif state == "hit":
         load(directory)
     failure = KeyError("the loader failed")
@@ -455,25 +513,18 @@ def test_an_exception_of_the_block_passes_through_unchanged(tmp_path, monkeypatc
 
 
 @pytest.mark.unit
-def test_rank_shards_of_a_model_over_the_limit_fill_and_hit_within_the_limit(
-    tmp_path, monkeypatch, cpu_cache, caplog
-) -> None:
+def test_rank_shards_fill_and_hit_where_a_full_copy_has_no_room(tmp_path, monkeypatch, cpu_cache, caplog) -> None:
     directory = snapshot(tmp_path / "home", {FIRST: b"f" * 8192, SECOND: b"s" * 8192})
-    first, second, third = (rank_shard(directory, rank, 1024) for rank in range(3))
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, "8000")
+    first, second = (rank_shard(directory, rank, 1024) for rank in range(2))
+    # Room for two shards, but not for a 16 KiB copy of the model.
+    mount_of(monkeypatch, cpu_cache, 8000)
 
     assert cached(first) is None
     assert stage(first) and stage(second)
     assert cached(first) == shard_bytes(first) and cached(second) == shard_bytes(second)
-    # A full copy does not fit, so SGLang reads its own files and the shards stay.
+    # SGLang reads its own files, and the shards stay.
     assert load(directory, "sglang") is directory
-    # The limit holds every shard, its manifest, and the bytes that a stage reserved.
-    used = cpu_model_cache.tree_bytes(cpu_cache / "entry")
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(used + third.size_bytes - 1))
-    assert not stage(third)
-    assert "has no room for the shard" in caplog.text
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(used + third.size_bytes + 4096))
-    assert stage(third) and cached(third) == shard_bytes(third)
+    assert cached(first) == shard_bytes(first)
 
     messages = [record.getMessage() for record in caplog.records]
     assert any(message.startswith("CPU model cache shard fill for slime: 1024 bytes in ") for message in messages)
@@ -483,75 +534,33 @@ def test_rank_shards_of_a_model_over_the_limit_fill_and_hit_within_the_limit(
 
 
 @pytest.mark.unit
-def test_a_full_copy_fits_the_limit_with_its_manifest_and_a_lower_limit_reads_the_source(
-    tmp_path, monkeypatch, cpu_cache, caplog
-) -> None:
+@pytest.mark.parametrize("form", ["full", "shards"])
+def test_a_fill_needs_room_for_its_files_and_manifests(tmp_path, monkeypatch, cpu_cache, caplog, form) -> None:
     directory = snapshot(tmp_path / "home", SHARDS)
+    shard = rank_shard(directory)
     entry = cpu_cache / "entry"
-    assert load(directory) == entry / "weights"
-    needed = cpu_model_cache.tree_bytes(entry)
-    assert needed > ENTRY_BYTES
-    cpu_model_cache.remove_owned(entry)
+    if form == "full":
+        needed = cpu_model_cache.full_entry_bytes(cpu_model_cache.read_source_model(directory))
+    else:
+        needed = cpu_model_cache.shards_entry_bytes(shard)
 
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(needed - 1))
-    assert load(directory) is directory and not entry.exists()
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(needed))
-    assert load(directory) == entry / "weights"
+    def fill() -> bool:
+        if form == "full":
+            return load(directory) == entry / "weights"
+        return stage(shard) and cached(shard) == shard_bytes(shard)
 
-    # A job with a lower limit reads its own files, with or without a fill, and leaves the entry to the others.
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(needed - 1))
-    assert load(directory, "sglang") is directory
-    with cpu_cached_model_weights(directory, backend="slime", fill=False) as weights:
-        assert weights is directory
-    assert "more than the limit" in caplog.text
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(needed))
-    with cpu_cached_model_weights(directory, backend="slime", fill=False) as weights:
-        assert contents(weights) == ENTRY_FILES
-
-
-@pytest.mark.unit
-def test_rank_shards_fit_the_limit_with_their_manifests_and_a_lower_limit_reads_the_source(
-    tmp_path, monkeypatch, cpu_cache, caplog
-) -> None:
-    directory = snapshot(tmp_path / "home", SHARDS)
-    first, second, third = (rank_shard(directory, rank) for rank in range(3))
-    entry = cpu_cache / "entry"
-    assert stage(first) and stage(second)
-    entry_manifest_bytes = (entry / "manifest.json").stat().st_size
-    first_bytes, second_bytes = (
-        cpu_model_cache.tree_bytes(entry / "shards" / f"shard-{shard.digest}") for shard in (first, second)
-    )
-    cpu_model_cache.remove_owned(entry)
-
-    # The first shard makes the entry only when the entry, the shard and both manifests fit.
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(entry_manifest_bytes + first_bytes - 1))
-    assert not stage(first) and not entry.exists()
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(entry_manifest_bytes + first_bytes))
-    assert stage(first) and cached(first) == shard_bytes(first)
-
-    # A booking counts the stages and its own manifest; a publication also counts the manifests published since.
-    # The third shard's manifest is as long as the second's.
-    limit = entry_manifest_bytes + first_bytes + second.size_bytes + second_bytes
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(limit))
-    caplog.clear()
-    with staged_cpu_model_shard(second, backend="slime") as mapping:
-        assert mapping is not None
-        assert stage(third)
-        mapping[:] = shard_bytes(second)
-    assert cached(third) == shard_bytes(third) and cached(second) is None
-    assert "has no room for the shard's manifest" in caplog.text
-    assert sum("shard fill" in record.getMessage() for record in caplog.records) == 1
-    assert sorted(path.name for path in (entry / "shards").iterdir()) == sorted(
-        [f"shard-{first.digest}", f"shard-{third.digest}"]
-    )
-
-    # A job with a lower limit reads its own files and removes nothing.
-    published = cpu_model_cache.tree_bytes(entry)
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(published - 1))
-    assert cached(first) is None and not stage(second)
-    assert "more than the limit" in caplog.text
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(published))
-    assert cached(first) == shard_bytes(first) and cached(third) == shard_bytes(third)
+    mount_of(monkeypatch, cpu_cache, needed - 1)
+    assert not fill() and not entry.exists()
+    if form == "shards":
+        # Room for the stage, but not for its manifest when it publishes: the stage goes, and no fill is logged.
+        mount_of(monkeypatch, cpu_cache, needed)
+        with staged_cpu_model_shard(shard, backend="slime") as mapping:
+            mapping[:] = shard_bytes(shard)
+            mount_of(monkeypatch, cpu_cache, needed - 1)
+        assert cached(shard) is None and "shard fill" not in caplog.text
+        assert list((entry / "shards").iterdir()) == []
+    mount_of(monkeypatch, cpu_cache, needed)
+    assert fill() and cpu_model_cache.tree_bytes(entry) == needed
 
 
 @pytest.mark.unit
@@ -590,6 +599,20 @@ def test_a_shard_whose_source_changes_during_the_conversion_is_not_published(tmp
     assert cached(shard) is None
     assert "the model changed during the conversion" in caplog.text
     assert list((cpu_cache / "entry" / "shards").iterdir()) == []
+
+
+@pytest.mark.unit
+def test_a_rank_reserves_memory_before_it_allocates_the_pages(tmp_path, monkeypatch, cpu_cache) -> None:
+    directory = snapshot(tmp_path / "home", SHARDS)
+    first, second = (rank_shard(directory, rank, 16 << 10) for rank in range(2))
+    # The 25% reserve leaves 24 KiB for two ranks that each need 16 KiB.
+    cpu_model_cache.MEMINFO.write_text("MemTotal: 1024 kB\nMemAvailable: 280 kB\n")
+    # Delay allocation until the first write. Free memory still includes the first rank's reserved pages.
+    monkeypatch.setattr(cpu_model_cache, "reserve_bytes", lambda descriptor, size_bytes: None)
+    with staged_cpu_model_shard(first, backend="slime") as mapping:
+        assert mapping is not None and not stage(second)
+        mapping[:] = shard_bytes(first)
+    assert cached(first) == shard_bytes(first) and cached(second) is None
 
 
 @pytest.mark.unit
@@ -736,21 +759,21 @@ def test_shard_loads_read_their_own_files_while_other_processes_hold_the_locks(t
 
 @pytest.mark.unit
 @pytest.mark.parametrize("form", ["full", "shards"])
-def test_a_replacement_over_the_limit_leaves_the_previous_entry(
-    tmp_path, monkeypatch, cpu_cache, caplog, form
-) -> None:
+def test_a_replacement_without_room_leaves_the_previous_entry(tmp_path, monkeypatch, cpu_cache, caplog, form) -> None:
     previous = snapshot(tmp_path / "previous", {MODEL_FILE: b"the previous model"}, index=None)
     directory = snapshot(tmp_path / "home", SHARDS)
     shard = rank_shard(directory)
     entry = cpu_cache / "entry"
+    if form == "full":
+        needed = cpu_model_cache.full_entry_bytes(cpu_model_cache.read_source_model(directory))
+    else:
+        needed = cpu_model_cache.shards_entry_bytes(shard)
 
     def replace() -> bool:
         if form == "full":
             return load(directory, "sglang") == entry / "weights"
         return stage(shard) and cached(shard) == shard_bytes(shard)
 
-    assert replace()
-    needed = cpu_model_cache.tree_bytes(entry)
     assert load(previous) == entry / "weights"
     copied: list[str] = []
     copy_verified = cpu_model_cache.copy_verified
@@ -760,13 +783,14 @@ def test_a_replacement_over_the_limit_leaves_the_previous_entry(
         return copy_verified(file, target)
 
     monkeypatch.setattr(cpu_model_cache, "copy_verified", copy)
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(needed - 1))
+    # Even without the previous entry, the mount is one byte short of the new one.
+    mount_of(monkeypatch, cpu_cache, needed - 1)
     assert not replace() and copied == []
-    assert "would be more than the limit" in caplog.text
+    assert "has no room for the model" in caplog.text
     with cpu_cached_model_weights(previous, backend="slime", fill=False) as weights:
         assert contents(weights) == {MODEL_FILE: b"the previous model"}
 
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(needed))
+    mount_of(monkeypatch, cpu_cache, needed)
     assert replace() and cpu_model_cache.tree_bytes(entry) == needed
 
 
@@ -785,7 +809,7 @@ def test_any_access_removes_the_fills_of_killed_processes_but_not_a_live_fill(
 
     abandon()
     with monkeypatch.context() as patch:
-        patch.setenv(CPU_MODEL_CACHE_BYTES, "0")
+        patch.setenv(CPU_MODEL_CACHE_ENV, "0")
         assert load(directory) is directory and abandoned.exists()
     with open(cpu_model_cache.open_lock(cpu_cache), "r+b") as lock:
         # The process that writes this fill holds the lock exclusive.
@@ -800,7 +824,8 @@ def test_any_access_removes_the_fills_of_killed_processes_but_not_a_live_fill(
     with cpu_cached_model_weights(directory, backend="slime", fill=False) as weights:
         assert weights is directory
     assert not abandoned.exists()
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, "1")
+    # A load that finds no room recovers it as well.
+    monkeypatch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_bavail=0, f_frsize=4096))
     abandon()
     assert load(directory) is directory and not abandoned.exists()
     abandon()

@@ -10,7 +10,7 @@ from typing import Any
 import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
-from reef.artifact.cpu_model_cache import CPU_MODEL_CACHE_BYTES
+from reef.artifact.cpu_model_cache import CPU_MODEL_CACHE_ENV
 from reef.execution.executor.placement import GpuBundles
 from reef.inference.engines.process import (
     PORT_CONFLICT_ATTEMPTS,
@@ -46,7 +46,7 @@ def engine_environment(config: SGLangSettings) -> dict[str, str]:
         "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
         "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
         "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
-        **({CPU_MODEL_CACHE_BYTES: os.environ[CPU_MODEL_CACHE_BYTES]} if CPU_MODEL_CACHE_BYTES in os.environ else {}),
+        **({CPU_MODEL_CACHE_ENV: os.environ[CPU_MODEL_CACHE_ENV]} if CPU_MODEL_CACHE_ENV in os.environ else {}),
         **config.env_vars,
         REEF_SGLANG_PLUGIN_ENV: "1",
         "SGLANG_PLUGINS": ",".join(dict.fromkeys((*plugins, SGLANG_PLUGIN_NAME))),

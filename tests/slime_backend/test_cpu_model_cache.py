@@ -18,7 +18,7 @@ torch = pytest.importorskip("torch")
 safetensors_torch = pytest.importorskip("safetensors.torch")
 
 from reef.artifact import cpu_model_cache as cpu_cache_core
-from reef.artifact.cpu_model_cache import CONFIG_FILE, CPU_MODEL_CACHE_BYTES, MODEL_FILE, cpu_cached_model_weights
+from reef.artifact.cpu_model_cache import CONFIG_FILE, CPU_MODEL_CACHE_ENV, MODEL_FILE, cpu_cached_model_weights
 from reef.train.slime_backend.reef_adapters import worker_hooks
 from reef.train.slime_backend.reef_adapters.megatron import cpu_model_cache
 
@@ -108,11 +108,12 @@ def cpu_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.Lo
     monkeypatch.setattr(cpu_cache_core, "MEMINFO", tmp_path / "meminfo")
     cpu_cache_core.MEMINFO.write_text("MemTotal:  1000000 kB\nMemAvailable:  900000 kB\n")
     monkeypatch.setattr(cpu_cache_core, "CGROUP", tmp_path / "cgroup")
+    monkeypatch.setattr(cpu_cache_core, "CGROUP_ROOT", tmp_path / "groups")
     cpu_cache_core.CGROUP.write_text("0::/\n")
     monkeypatch.setattr(cpu_cache_core, "LEASE_RETRY_SECONDS", 0)
     if sys.platform != "linux":
         monkeypatch.setattr(cpu_cache_core, "reserve_bytes", lambda descriptor, size_bytes: None)
-    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(1 << 20))
+    monkeypatch.delenv(CPU_MODEL_CACHE_ENV, raising=False)
     caplog.set_level(logging.INFO, logger=cpu_cache_core.__name__)
     return root
 

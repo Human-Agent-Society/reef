@@ -50,7 +50,7 @@ def engine_input(
 
 def test_sglang_input_loads_the_model_with_the_flags_reef_serving_relies_on(monkeypatch):
     monkeypatch.setenv("SGLANG_PLUGINS", "telemetry")
-    monkeypatch.setenv("REEF_CPU_MODEL_CACHE_BYTES", "4096")
+    monkeypatch.setenv("REEF_CPU_MODEL_CACHE", "0")
     values = engine_input(options={"mem-fraction-static": 0.7}, num_gpus=4, tensor_parallel_size=2)
     config = SGLangInferenceService.from_config(values).config
     assert (config.model_path, config.num_gpus, config.gpus_per_engine, config.gpus_per_node) == (
@@ -66,7 +66,7 @@ def test_sglang_input_loads_the_model_with_the_flags_reef_serving_relies_on(monk
     # An in-place pause keeps in-flight KV across a load, so no prefix is shared.
     assert config.pause_mode == "in_place" and config.options["disable_radix_cache"] is True
     environment = engine_environment(config)
-    assert environment["REEF_CPU_MODEL_CACHE_BYTES"] == "4096"
+    assert environment["REEF_CPU_MODEL_CACHE"] == "0"
     assert environment[REEF_SGLANG_PLUGIN_ENV] == "1"
     assert environment["SGLANG_PLUGINS"] == "telemetry,reef"
     assert os.environ["SGLANG_PLUGINS"] == "telemetry"

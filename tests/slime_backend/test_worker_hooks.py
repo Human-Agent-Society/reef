@@ -47,14 +47,14 @@ def test_rollout_ray_environment_preserves_host_and_local_proxy_bypass() -> None
     values = worker_hooks.reef_rollout_env_vars(
         {
             "SLIME_HOST_IP": "[2001:db8::1]",
-            "REEF_CPU_MODEL_CACHE_BYTES": "8192",
+            "REEF_CPU_MODEL_CACHE": "0",
             "NO_PROXY": "metadata.internal,localhost",
             "no_proxy": "metadata.internal",
         }
     )
 
     assert values["SLIME_HOST_IP"] == "[2001:db8::1]"
-    assert values["REEF_CPU_MODEL_CACHE_BYTES"] == "8192"
+    assert values["REEF_CPU_MODEL_CACHE"] == "0"
     assert values["NO_PROXY"].split(",") == [
         "metadata.internal",
         "localhost",
@@ -410,6 +410,7 @@ def test_objective_initializers_chain_user_hooks(monkeypatch: pytest.MonkeyPatch
         "_install_rollout_logging",
         "_install_critic_metrics",
         "_install_critic_hf_bootstrap",
+        "install_cpu_model_cache",
         "_install_lora_hf_bootstrap",
     ):
         monkeypatch.setattr(worker_hooks, name, lambda *_, name=name: calls.append(name))

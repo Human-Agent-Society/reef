@@ -23,7 +23,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from reef.artifact.cpu_model_cache import CPU_MODEL_CACHE_BYTES
+from reef.artifact.cpu_model_cache import CPU_MODEL_CACHE_ENV
 from reef.execution.sandbox.task_environment import LEGACY_TASK_IMAGES_VARIABLE, TASK_IMAGES_VARIABLE
 from reef.train.slime_backend.facts import option_values
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
@@ -326,8 +326,8 @@ def job_runtime_env(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
     pythonpath = source.get("PYTHONPATH", "").strip()
     if pythonpath:
         env_vars["PYTHONPATH"] = pythonpath
-    if CPU_MODEL_CACHE_BYTES in source:
-        env_vars[CPU_MODEL_CACHE_BYTES] = source[CPU_MODEL_CACHE_BYTES]
+    if CPU_MODEL_CACHE_ENV in source:
+        env_vars[CPU_MODEL_CACHE_ENV] = source[CPU_MODEL_CACHE_ENV]
     env_vars.update({name: source[name] for name in TASK_ENVIRONMENT_CREDENTIALS if source.get(name)})
     env_vars.update({name: source[name] for name in TASK_ENVIRONMENT_ENDPOINTS if name in source})
     return {"env_vars": env_vars}

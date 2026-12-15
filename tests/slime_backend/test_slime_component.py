@@ -1943,18 +1943,21 @@ def test_slime_arguments_the_training_component_cannot_run_are_refused(overrides
 
 
 @pytest.mark.unit
-def test_the_worker_hooks_install_the_slime_cpu_model_cache_only_when_it_is_on(monkeypatch) -> None:
+def test_the_worker_hooks_install_the_slime_cpu_model_cache_by_default(tmp_path, monkeypatch) -> None:
     # The wrapper itself is tested in tests/slime_backend/test_cpu_model_cache.py.
     pytest.importorskip("torch")
+    from reef.artifact import cpu_model_cache as cache
     from reef.train.slime_backend.reef_adapters import worker_hooks
     from reef.train.slime_backend.reef_adapters.megatron import cpu_model_cache
 
     installs: list[str] = []
     monkeypatch.setattr(cpu_model_cache, "install_cpu_model_cache", lambda: installs.append("installed"))
-    monkeypatch.setattr(worker_hooks, "cpu_model_cache_enabled", lambda: False)
+    monkeypatch.setattr(cache, "MOUNTINFO", tmp_path / "mountinfo")
+    cache.MOUNTINFO.write_text("41 30 0:9 / /dev/shm rw - tmpfs shm rw\n")
+    monkeypatch.setenv("REEF_CPU_MODEL_CACHE", "0")
     worker_hooks.install_cpu_model_cache()
     assert installs == []
-    monkeypatch.setattr(worker_hooks, "cpu_model_cache_enabled", lambda: True)
+    monkeypatch.delenv("REEF_CPU_MODEL_CACHE")
     worker_hooks.install_cpu_model_cache()
     assert installs == ["installed"]
 
@@ -1963,7 +1966,7 @@ def test_the_worker_hooks_install_the_slime_cpu_model_cache_only_when_it_is_on(m
 def test_the_workers_runtime_env_carries_the_cuda_defaults_and_this_processs_pythonpath() -> None:
     defaults = {"CUDA_DEVICE_MAX_CONNECTIONS": "1", "NCCL_NVLS_ENABLE": "0"}
     assert startup.job_runtime_env({}) == {"env_vars": defaults}
-    cache = {"REEF_CPU_MODEL_CACHE_BYTES": "4096"}
+    cache = {"REEF_CPU_MODEL_CACHE": "0"}
     assert startup.job_runtime_env(cache) == {"env_vars": {**defaults, **cache}}
     assert startup.job_runtime_env({"PYTHONPATH": "   ", "OTHER": "x"}) == {"env_vars": defaults}
     # The operator's own values win over the defaults.

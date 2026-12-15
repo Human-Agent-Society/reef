@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from reef.artifact import cpu_model_cache
 from reef.core.weight_layout import ArtifactFormat
 from reef.inference.engines.sglang import plugin as sglang_plugin
 from reef.inference.engines.sglang.config import SGLangSettings
@@ -312,14 +313,14 @@ def test_adapter_prefix_check_exercises_actual_key_isolation(
 @pytest.mark.unit
 def test_sglang_plugin_environment_crosses_ray_actor_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
     env = {
-        "REEF_CPU_MODEL_CACHE_BYTES": "2048",
+        "REEF_CPU_MODEL_CACHE": "0",
         "SGLANG_PLUGINS": "telemetry,reef",
         REEF_SGLANG_PLUGIN_ENV: "1",
         "UNRELATED": "ignored",
     }
 
     assert reef_rollout_env_vars(env) == {
-        "REEF_CPU_MODEL_CACHE_BYTES": "2048",
+        "REEF_CPU_MODEL_CACHE": "0",
         "SGLANG_PLUGINS": "telemetry,reef",
         REEF_SGLANG_PLUGIN_ENV: "1",
     }
@@ -357,8 +358,12 @@ def test_sglang_cpu_model_cache_preserves_file_order_and_holds_the_files_until_c
     )
     monkeypatch.setitem(sys.modules, "sglang.srt.model_loader", types.SimpleNamespace(loader=loader))
     monkeypatch.setattr(sglang_plugin, "cpu_cached_model_weights", cached)
-    monkeypatch.setenv("REEF_CPU_MODEL_CACHE_BYTES", "2048")
-    monkeypatch.setattr(sglang_plugin, "cpu_model_cache_enabled", lambda: True)
+    monkeypatch.setattr(cpu_model_cache, "MOUNTINFO", tmp_path / "mountinfo")
+    cpu_model_cache.MOUNTINFO.write_text("41 30 0:9 / /dev/shm rw - tmpfs shm rw\n")
+    monkeypatch.setenv("REEF_CPU_MODEL_CACHE", "0")
+    sglang_plugin.install_cpu_model_cache()
+    assert loader.safetensors_weights_iterator is loader.buffered_multi_thread_safetensors_weights_iterator is read
+    monkeypatch.delenv("REEF_CPU_MODEL_CACHE")
     sglang_plugin.install_cpu_model_cache()
     sglang_plugin.install_cpu_model_cache()
     if buffered:
@@ -392,14 +397,14 @@ def test_native_sglang_plugin_is_explicitly_gated(monkeypatch: pytest.MonkeyPatc
         lambda: installed.append("colocated"),
     )
     monkeypatch.delenv(REEF_SGLANG_PLUGIN_ENV, raising=False)
-    monkeypatch.delenv("REEF_CPU_MODEL_CACHE_BYTES", raising=False)
+    monkeypatch.setattr(sglang_plugin, "install_cpu_model_cache", lambda: installed.append("cpu_model_cache"))
 
     sglang_plugin.install_sglang_plugin()
     assert installed == []
 
     monkeypatch.setenv(REEF_SGLANG_PLUGIN_ENV, "1")
     sglang_plugin.install_sglang_plugin()
-    assert installed == ["runtime_load_ids", "colocated"]
+    assert installed == ["runtime_load_ids", "colocated", "cpu_model_cache"]
 
 
 @pytest.mark.unit
