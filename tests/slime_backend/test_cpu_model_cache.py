@@ -17,10 +17,10 @@ import pytest
 torch = pytest.importorskip("torch")
 safetensors_torch = pytest.importorskip("safetensors.torch")
 
-from reef.artifact import model_cache as cache_core
-from reef.artifact.model_cache import CONFIG_FILE, MODEL_CACHE_BYTES, MODEL_FILE, cached_model_weights
+from reef.artifact import cpu_model_cache as cpu_cache_core
+from reef.artifact.cpu_model_cache import CONFIG_FILE, CPU_MODEL_CACHE_BYTES, MODEL_FILE, cpu_cached_model_weights
 from reef.train.slime_backend.reef_adapters import worker_hooks
-from reef.train.slime_backend.reef_adapters.megatron import model_cache
+from reef.train.slime_backend.reef_adapters.megatron import cpu_model_cache
 
 #: The Hugging Face tensors of the model, by the names that the fake Slime gives its parameters.
 HF_TENSORS = {
@@ -98,22 +98,22 @@ def snapshot(home: Path, tensors: dict[str, torch.Tensor] = HF_TENSORS) -> Path:
 
 
 @pytest.fixture
-def cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> Path:
+def cpu_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> Path:
     """An enabled cache whose directory is in ``tmp_path``, on a host with much free memory; its directory."""
     (tmp_path / "shm").mkdir()
     root = tmp_path / "shm" / "reef-model-cache"
-    monkeypatch.setattr(cache_core, "cache_root", lambda: root)
-    monkeypatch.setattr(cache_core, "MOUNTINFO", tmp_path / "mountinfo")
-    cache_core.MOUNTINFO.write_text(f"41 30 0:9 / {root.parent} rw - tmpfs shm rw\n")
-    monkeypatch.setattr(cache_core, "MEMINFO", tmp_path / "meminfo")
-    cache_core.MEMINFO.write_text("MemTotal:  1000000 kB\nMemAvailable:  900000 kB\n")
-    monkeypatch.setattr(cache_core, "CGROUP", tmp_path / "cgroup")
-    cache_core.CGROUP.write_text("0::/\n")
-    monkeypatch.setattr(cache_core, "LEASE_RETRY_SECONDS", 0)
+    monkeypatch.setattr(cpu_cache_core, "cpu_model_cache_root", lambda: root)
+    monkeypatch.setattr(cpu_cache_core, "MOUNTINFO", tmp_path / "mountinfo")
+    cpu_cache_core.MOUNTINFO.write_text(f"41 30 0:9 / {root.parent} rw - tmpfs shm rw\n")
+    monkeypatch.setattr(cpu_cache_core, "MEMINFO", tmp_path / "meminfo")
+    cpu_cache_core.MEMINFO.write_text("MemTotal:  1000000 kB\nMemAvailable:  900000 kB\n")
+    monkeypatch.setattr(cpu_cache_core, "CGROUP", tmp_path / "cgroup")
+    cpu_cache_core.CGROUP.write_text("0::/\n")
+    monkeypatch.setattr(cpu_cache_core, "LEASE_RETRY_SECONDS", 0)
     if sys.platform != "linux":
-        monkeypatch.setattr(cache_core, "reserve_bytes", lambda descriptor, size_bytes: None)
-    monkeypatch.setenv(MODEL_CACHE_BYTES, str(1 << 20))
-    caplog.set_level(logging.INFO, logger=cache_core.__name__)
+        monkeypatch.setattr(cpu_cache_core, "reserve_bytes", lambda descriptor, size_bytes: None)
+    monkeypatch.setenv(CPU_MODEL_CACHE_BYTES, str(1 << 20))
+    caplog.set_level(logging.INFO, logger=cpu_cache_core.__name__)
     return root
 
 
@@ -176,7 +176,7 @@ def slime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         megatron_core,
     ):
         monkeypatch.setitem(sys.modules, module.__name__, module)
-    model_cache.install_cpu_model_cache()
+    cpu_model_cache.install_cpu_model_cache()
     return SimpleNamespace(
         calls=calls,
         layout=layout,
@@ -199,14 +199,14 @@ def load(slime: SimpleNamespace, args: SimpleNamespace, model: torch.nn.Module, 
     return slime.hf_to_megatron.load_model_hf_weights(args, model, path, None, slime.get_hf_tensor)
 
 
-def published_shards(cache: Path) -> list[Path]:
-    shards = cache / "entry" / "shards"
+def published_shards(cpu_cache: Path) -> list[Path]:
+    shards = cpu_cache / "entry" / "shards"
     return sorted(shards.glob("shard-*")) if shards.is_dir() else []
 
 
 @pytest.mark.unit
 def test_a_cold_load_publishes_a_shard_that_fresh_models_restore_without_the_loader(
-    tmp_path, cache, slime, caplog
+    tmp_path, cpu_cache, slime, caplog
 ) -> None:
     directory = snapshot(tmp_path / "home")
     args = arguments(directory)
@@ -230,7 +230,7 @@ def test_a_cold_load_publishes_a_shard_that_fresh_models_restore_without_the_loa
 
 
 @pytest.mark.unit
-def test_each_tensor_parallel_rank_on_a_host_restores_its_own_shard(tmp_path, cache, slime) -> None:
+def test_each_tensor_parallel_rank_on_a_host_restores_its_own_shard(tmp_path, cpu_cache, slime) -> None:
     directory = snapshot(tmp_path / "home")
     args = arguments(directory)
     for rank in (0, 1):
@@ -245,12 +245,12 @@ def test_each_tensor_parallel_rank_on_a_host_restores_its_own_shard(tmp_path, ca
         assert matches(model, rank, 2)
 
     assert len(slime.calls) == 2
-    assert len(published_shards(cache)) == 2
+    assert len(published_shards(cpu_cache)) == 2
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("change", ["pipeline-rank", "padded-vocab", "mode", "dtype", "loader-code", "source"])
-def test_a_load_with_other_settings_or_a_changed_source_runs_the_loader(tmp_path, cache, slime, change) -> None:
+def test_a_load_with_other_settings_or_a_changed_source_runs_the_loader(tmp_path, cpu_cache, slime, change) -> None:
     directory = snapshot(tmp_path / "home")
     args = arguments(directory)
     load(slime, args, TinyModel())
@@ -272,12 +272,12 @@ def test_a_load_with_other_settings_or_a_changed_source_runs_the_loader(tmp_path
     load(slime, args, model)
 
     assert len(slime.calls) == 2 and matches(model)
-    assert len(published_shards(cache)) == 2
+    assert len(published_shards(cpu_cache)) == 2
 
 
 @pytest.mark.unit
 def test_the_key_holds_the_partition_attributes_that_slime_reads_and_no_other_tensor_state(
-    tmp_path, cache, slime
+    tmp_path, cpu_cache, slime
 ) -> None:
     directory = snapshot(tmp_path / "home")
     args = arguments(directory)
@@ -295,39 +295,39 @@ def test_the_key_holds_the_partition_attributes_that_slime_reads_and_no_other_te
     restored = sectioned((4, 4), grad_added_to_main_grad=True, main_param_sharded=True)
     load(slime, args, restored)
     assert len(slime.calls) == 1 and matches(restored)
-    [shard] = published_shards(cache)
+    [shard] = published_shards(cpu_cache)
     embedding = json.loads((shard / "manifest.json").read_text())["key"]["layout"]["tensors"][0]
     assert embedding[0] == "embedding"
     assert embedding[4] == {"tensor_model_parallel": True, "partition_dim": 0, "partition_sections": [4, 4]}
 
     # Other sections of the same name, type and shape take other elements for this rank.
     load(slime, args, sectioned((2, 6)))
-    assert len(slime.calls) == 2 and len(published_shards(cache)) == 2
+    assert len(slime.calls) == 2 and len(published_shards(cpu_cache)) == 2
     # Sections that the key cannot describe exactly read the source each time and publish nothing.
     for _ in range(2):
         load(slime, args, sectioned(("4", "4")))
-    assert len(slime.calls) == 4 and len(published_shards(cache)) == 2
+    assert len(slime.calls) == 4 and len(published_shards(cpu_cache)) == 2
 
 
 @pytest.mark.unit
-def test_slime_reads_sglangs_full_copy_with_the_loader_and_never_makes_one(tmp_path, cache, slime) -> None:
+def test_slime_reads_sglangs_full_copy_with_the_loader_and_never_makes_one(tmp_path, cpu_cache, slime) -> None:
     directory = snapshot(tmp_path / "home")
     args = arguments(directory)
     load(slime, args, TinyModel())
     # SGLang replaces the unused shard with a full copy of the same files.
-    with cached_model_weights(directory, backend="sglang") as weights:
-        assert weights == cache / "entry" / "weights"
+    with cpu_cached_model_weights(directory, backend="sglang") as weights:
+        assert weights == cpu_cache / "entry" / "weights"
 
     model = TinyModel()
     load(slime, args, model)
 
-    assert slime.calls == [str(directory), cache / "entry" / "weights"] and matches(model)
-    assert published_shards(cache) == []
+    assert slime.calls == [str(directory), cpu_cache / "entry" / "weights"] and matches(model)
+    assert published_shards(cpu_cache) == []
 
 
 @pytest.mark.unit
 def test_a_failed_restore_runs_the_loader_once_and_a_backuper_that_copies_elsewhere_publishes_nothing(
-    tmp_path, monkeypatch, cache, slime, caplog
+    tmp_path, monkeypatch, cpu_cache, slime, caplog
 ) -> None:
     directory = snapshot(tmp_path / "home")
     args = arguments(directory)
@@ -338,9 +338,9 @@ def test_a_failed_restore_runs_the_loader_once_and_a_backuper_that_copies_elsewh
 
     monkeypatch.setattr(slime.tensor_backper, "TensorBackuper", CopiesElsewhere)
     load(slime, args, TinyModel())
-    assert published_shards(cache) == []
+    assert published_shards(cpu_cache) == []
     assert "Slime's TensorBackuper stored a copy outside the shard" in caplog.text
-    assert not list((cache / "entry" / "shards").iterdir())
+    assert not list((cpu_cache / "entry" / "shards").iterdir())
 
     class FailsAfterOneTensor(TensorBackuper):
         @torch.no_grad()
@@ -361,7 +361,7 @@ def test_a_failed_restore_runs_the_loader_once_and_a_backuper_that_copies_elsewh
 @pytest.mark.unit
 @pytest.mark.parametrize("load_kind", ["critic", "expert-bias", "scalar-head", "adapter", "teacher"])
 def test_loads_that_a_restore_cannot_reproduce_run_the_loader_with_the_original_path(
-    tmp_path, monkeypatch, cache, slime, load_kind
+    tmp_path, monkeypatch, cpu_cache, slime, load_kind
 ) -> None:
     directory = snapshot(tmp_path / "home")
     args = arguments(directory, loss_type="value_loss" if load_kind == "critic" else "policy_loss")
@@ -388,11 +388,13 @@ def test_loads_that_a_restore_cannot_reproduce_run_the_loader_with_the_original_
         assert slime.calls[-1] is path and matches(model)
 
     assert len(slime.calls) == 2
-    assert published_shards(cache) == []
+    assert published_shards(cpu_cache) == []
 
 
 @pytest.mark.unit
-def test_the_cache_sees_only_the_base_tensors_inside_the_lora_filter_and_installs_once(tmp_path, cache, slime) -> None:
+def test_the_cache_sees_only_the_base_tensors_inside_the_lora_filter_and_installs_once(
+    tmp_path, cpu_cache, slime
+) -> None:
     class LoraModel(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -412,7 +414,7 @@ def test_the_cache_sees_only_the_base_tensors_inside_the_lora_filter_and_install
     worker_hooks._install_lora_hf_bootstrap(args)
     outer = hf_to_megatron.load_model_hf_weights
     for _ in range(2):
-        model_cache.install_cpu_model_cache()
+        cpu_model_cache.install_cpu_model_cache()
         worker_hooks._install_lora_hf_bootstrap(args)
     assert hf_to_megatron.load_model_hf_weights is outer and outer.__wrapped__ is weights
 
@@ -423,13 +425,13 @@ def test_the_cache_sees_only_the_base_tensors_inside_the_lora_filter_and_install
         assert torch.equal(model.embedding.adapter.weight, torch.full((2, 4), 7.0))
 
     assert slime.calls == [str(directory)]
-    [shard] = published_shards(cache)
+    [shard] = published_shards(cpu_cache)
     key = json.loads((shard / "manifest.json").read_text())["key"]
     assert [tensor[0] for tensor in key["layout"]["tensors"]] == ["embedding.weight"]
 
 
 @pytest.mark.unit
-def test_an_exception_of_the_loader_passes_through_and_publishes_nothing(tmp_path, cache, slime) -> None:
+def test_an_exception_of_the_loader_passes_through_and_publishes_nothing(tmp_path, cpu_cache, slime) -> None:
     directory = snapshot(tmp_path / "home")
     failure = KeyError("the loader failed")
 
@@ -438,9 +440,9 @@ def test_an_exception_of_the_loader_passes_through_and_publishes_nothing(tmp_pat
         raise failure
 
     slime.hf_to_megatron.load_model_hf_weights = fail
-    model_cache.install_cpu_model_cache()
+    cpu_model_cache.install_cpu_model_cache()
     with pytest.raises(KeyError) as raised:
         load(slime, arguments(directory), TinyModel())
 
     assert raised.value is failure and slime.calls == [str(directory)]
-    assert published_shards(cache) == []
+    assert published_shards(cpu_cache) == []

@@ -9,7 +9,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
-from reef.artifact.model_cache import cached_model_weights, model_cache_enabled
+from reef.artifact.cpu_model_cache import cpu_cached_model_weights, cpu_model_cache_enabled
 from reef.inference.interfaces import RuntimeLoadId
 
 REEF_SGLANG_PLUGIN_ENV = "SGLANG_REEF_PLUGIN"
@@ -177,7 +177,9 @@ def install_colocated_retract_offload() -> None:
     Scheduler._reef_colocated_retract_offload_installed = True
 
 
-def cached_weight_iterator(read: Callable[..., Iterator[tuple[str, Any]]]) -> Callable[..., Iterator[tuple[str, Any]]]:
+def cpu_cached_weight_iterator(
+    read: Callable[..., Iterator[tuple[str, Any]]]
+) -> Callable[..., Iterator[tuple[str, Any]]]:
     """Keep the cache lease through the last tensor, including reads on SGLang's loader threads."""
 
     @wraps(read)
@@ -187,7 +189,7 @@ def cached_weight_iterator(read: Callable[..., Iterator[tuple[str, Any]]]) -> Ca
             yield from read(hf_weights_files, *args, **kwargs)
             return
         source = paths[0].parent
-        with cached_model_weights(source, backend="sglang") as directory:
+        with cpu_cached_model_weights(source, backend="sglang") as directory:
             files = hf_weights_files
             if directory != source and all((directory / path.name).is_file() for path in paths):
                 # Preserve SGLang's selection and per-rank ordering, including on a reload.
@@ -199,14 +201,14 @@ def cached_weight_iterator(read: Callable[..., Iterator[tuple[str, Any]]]) -> Ca
 
 def install_cpu_model_cache() -> None:
     """Wrap the two safetensors readers bound by SGLang's default loader."""
-    if not model_cache_enabled():
+    if not cpu_model_cache_enabled():
         return
     from sglang.srt.model_loader import loader
 
     if "_reef_cpu_model_cache" in vars(loader):
         return
-    loader.safetensors_weights_iterator = cached_weight_iterator(loader.safetensors_weights_iterator)
-    loader.buffered_multi_thread_safetensors_weights_iterator = cached_weight_iterator(
+    loader.safetensors_weights_iterator = cpu_cached_weight_iterator(loader.safetensors_weights_iterator)
+    loader.buffered_multi_thread_safetensors_weights_iterator = cpu_cached_weight_iterator(
         loader.buffered_multi_thread_safetensors_weights_iterator
     )
     loader._reef_cpu_model_cache = True

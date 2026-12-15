@@ -7,7 +7,7 @@ names, the wrapper (``load_base_weights``):
 2. else copies this rank's tensors in place from a rank shard of the same key, with a new Slime ``TensorBackuper``
    whose copies are views of the shard file, and runs no loader;
 3. else runs the normal loader, then backs the tensors that it wrote up into a new rank shard
-   (``reef.artifact.model_cache``).
+   (``reef.artifact.cpu_model_cache``).
 
 A rank shard holds only the base tensors that the load writes: Slime's ``named_params_and_buffers``, after Reef's LoRA
 filter. The actor's own ``TensorBackuper``, its optimizer state and its adapters never enter one. A critic, a router's
@@ -29,15 +29,15 @@ from typing import Any
 
 import torch
 
-from reef.artifact.model_cache import (
+from reef.artifact.cpu_model_cache import (
     BYPASS_ERRORS,
-    CacheBypassError,
+    CpuModelCacheBypassError,
     RankShard,
-    cached_model_shard,
-    cached_model_weights,
+    cpu_cached_model_shard,
+    cpu_cached_model_weights,
     log_bypass,
     read_shard_source,
-    staged_model_shard,
+    staged_cpu_model_shard,
 )
 from reef.train.slime_backend.reef_adapters.megatron.lora import is_megatron_lora_parameter
 
@@ -116,8 +116,8 @@ class ShardPlan:
 def partition_value(name: str, value: object) -> object:
     """The JSON value of the partition attribute ``name`` of a tensor: ``tensor_model_parallel`` is a bool,
     ``parallel_mode`` a string or None, ``partition_dim`` and ``partition_stride`` ints, and ``partition_sections``
-    None or ints, in order, as a list. Raise ``CacheBypassError`` for another value, which the key could not describe
-    exactly."""
+    None or ints, in order, as a list. Raise ``CpuModelCacheBypassError`` for another value, which the key could not
+    describe exactly."""
     if name == "tensor_model_parallel" and isinstance(value, bool):
         return value
     if name == "parallel_mode" and (value is None or isinstance(value, str)):
@@ -128,7 +128,7 @@ def partition_value(name: str, value: object) -> object:
         return None
     if name == "partition_sections" and isinstance(value, (tuple, list)) and all(type(size) is int for size in value):
         return list(value)
-    raise CacheBypassError(f"a tensor's {name} is not a value that the cache can describe")
+    raise CpuModelCacheBypassError(f"a tensor's {name} is not a value that the cache can describe")
 
 
 def partition_attributes(tensor: torch.Tensor) -> dict[str, object]:
@@ -149,9 +149,9 @@ def scan_tensors(args: Any, model: Any) -> tuple[tuple[TensorSlot, ...], list[li
     for the shard's key: name, type, shape, offset and partition attributes.
 
     Slime's ``named_params_and_buffers`` is looked up now, so that Reef's LoRA filter, which replaces it during a load,
-    applies. Raise ``CacheBypassError`` for a tensor that a restore could not reproduce: an adapter, a name twice, a
-    router's expert bias, which the loader casts to FP32, a critic's value head, which the loader skips or makes up,
-    and a tensor that is not dense.
+    applies. Raise ``CpuModelCacheBypassError`` for a tensor that a restore could not reproduce: an adapter, a name
+    twice, a router's expert bias, which the loader casts to FP32, a critic's value head, which the loader skips or
+    makes up, and a tensor that is not dense.
     """
     from slime.backends.megatron_utils.update_weight import common
 
@@ -161,20 +161,20 @@ def scan_tensors(args: Any, model: Any) -> tuple[tuple[TensorSlot, ...], list[li
     offset = 0
     for name, tensor in common.named_params_and_buffers(args, model):
         if name in names or is_megatron_lora_parameter(name):
-            raise CacheBypassError("the load writes an adapter or a tensor name twice")
+            raise CpuModelCacheBypassError("the load writes an adapter or a tensor name twice")
         if name.endswith((".router.expert_bias", "output_layer.bias")) or (
             name.endswith("output_layer.weight") and tensor.dim() > 0 and tensor.shape[0] == 1
         ):
-            raise CacheBypassError("Slime's loader changes or skips a tensor of this model while it loads")
+            raise CpuModelCacheBypassError("Slime's loader changes or skips a tensor of this model while it loads")
         if tensor.layout != torch.strided or tensor.is_meta or tensor.is_quantized:
-            raise CacheBypassError("the load writes a tensor that is not dense")
+            raise CpuModelCacheBypassError("the load writes a tensor that is not dense")
         names.add(name)
         slot = TensorSlot(name, tensor.dtype, tuple(tensor.shape), offset)
         slots.append(slot)
         descriptions.append([name, str(tensor.dtype), list(tensor.shape), offset, partition_attributes(tensor)])
         offset += -(-slot.size_bytes // TENSOR_ALIGNMENT) * TENSOR_ALIGNMENT
     if not slots:
-        raise CacheBypassError("the load writes no tensor")
+        raise CpuModelCacheBypassError("the load writes no tensor")
     return tuple(slots), descriptions
 
 
@@ -183,7 +183,7 @@ def loader_identity(get_hf_tensor: Any) -> dict[str, str]:
     the loader, its sharding and the tensor names; the name of ``get_hf_tensor``; and the torch version."""
     package_file = importlib.import_module("slime.backends.megatron_utils").__file__
     if package_file is None:
-        raise CacheBypassError("Slime's megatron_utils package has no source files")
+        raise CpuModelCacheBypassError("Slime's megatron_utils package has no source files")
     package = Path(package_file).parent
     digest = hashlib.sha256()
     for path in sorted(package.rglob("*.py")):
@@ -227,11 +227,11 @@ def parallel_layout() -> dict[str, object]:
 def plan_shard(args: Any, model: Any, get_hf_tensor: Any) -> ShardPlan:
     """The shard plan of this rank's load of the base model into ``model``: the slots and the key's layout.
 
-    Raise ``CacheBypassError`` for a critic, whose value head has no Hugging Face tensor, and for a model that
+    Raise ``CpuModelCacheBypassError`` for a critic, whose value head has no Hugging Face tensor, and for a model that
     ``scan_tensors`` refuses.
     """
     if args.loss_type == "value_loss":
-        raise CacheBypassError("a critic's value head is not in the Hugging Face checkpoint")
+        raise CpuModelCacheBypassError("a critic's value head is not in the Hugging Face checkpoint")
     slots, descriptions = scan_tensors(args, model)
     layout: dict[str, object] = {
         "loader": loader_identity(get_hf_tensor),
@@ -266,11 +266,11 @@ def restore_shard(plan: ShardPlan, mapping: mmap.mmap, args: Any, model: Any) ->
 def backup_shard(plan: ShardPlan, mapping: mmap.mmap, args: Any, model: Any) -> None:
     """Copy the base tensors of ``model`` into the shard in ``mapping`` (``TensorBackuper.backup``).
 
-    Raise ``CacheBypassError`` when the load changed a tensor's type or shape, or when the backuper stored a copy
-    anywhere but in its view of the shard. The views end with this call, so the caller can unmap ``mapping``.
+    Raise ``CpuModelCacheBypassError`` when the load changed a tensor's type or shape, or when the backuper stored a
+    copy anywhere but in its view of the shard. The views end with this call, so the caller can unmap ``mapping``.
     """
     if scan_tensors(args, model)[0] != plan.slots:
-        raise CacheBypassError("the load changed a tensor's type or shape")
+        raise CpuModelCacheBypassError("the load changed a tensor's type or shape")
     backuper, views = shard_backuper(plan, mapping, args, model)
     pointers = {name: view.data_ptr() for name, view in views.items()}
     backuper.backup(SHARD_TAG)
@@ -278,7 +278,7 @@ def backup_shard(plan: ShardPlan, mapping: mmap.mmap, args: Any, model: Any) -> 
     if copies.keys() != views.keys() or any(
         copies[name] is not view or view.data_ptr() != pointers[name] for name, view in views.items()
     ):
-        raise CacheBypassError("Slime's TensorBackuper stored a copy outside the shard")
+        raise CpuModelCacheBypassError("Slime's TensorBackuper stored a copy outside the shard")
 
 
 def restored(plan: ShardPlan, mapping: mmap.mmap, args: Any, model: Any) -> bool:
@@ -296,7 +296,7 @@ def publish_shard(shard: RankShard, plan: ShardPlan, args: Any, model: Any) -> N
     """Back the tensors that a normal load wrote up into a new rank shard of ``shard``'s key. A failure leaves the
     cache without it and the model unchanged."""
     try:
-        with staged_model_shard(shard, backend=BACKEND) as mapping:
+        with staged_cpu_model_shard(shard, backend=BACKEND) as mapping:
             if mapping is not None:
                 backup_shard(plan, mapping, args, model)
     except SHARD_ERRORS as error:
@@ -307,7 +307,7 @@ def load_base_weights(load: Any, args: Any, model: Any, path: str | Path, config
     """Load the base model in ``path`` into ``model`` from the cache when it can (module docstring), else with
     ``load``, Slime's loader, which runs at most once and whose exceptions pass through."""
     source = Path(path)
-    with cached_model_weights(source, backend=BACKEND, fill=False) as weights:
+    with cpu_cached_model_weights(source, backend=BACKEND, fill=False) as weights:
         if weights != source:
             return load(args, model, weights, config, get_hf_tensor)
     try:
@@ -316,7 +316,7 @@ def load_base_weights(load: Any, args: Any, model: Any, path: str | Path, config
     except BYPASS_ERRORS as error:
         log_bypass(BACKEND, error)
         return load(args, model, path, config, get_hf_tensor)
-    with cached_model_shard(shard, backend=BACKEND) as mapping:
+    with cpu_cached_model_shard(shard, backend=BACKEND) as mapping:
         if mapping is not None and restored(plan, mapping, args, model):
             return None
     result = load(args, model, path, config, get_hf_tensor)

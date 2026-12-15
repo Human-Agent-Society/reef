@@ -36,7 +36,7 @@ model (``reef.artifact.base_root``). A new scenario of a backend that trains a
 base model starts from a base root, which the backend's facts write
 (``TrainingBackendFacts.default_start``).
 
-``reef.artifact.model_cache`` can keep one base model in host memory as
+``reef.artifact.cpu_model_cache`` can keep one base model in host memory as
 local training shards or as checkpoint files for serving and training.
 The cache has no role in publication or recovery.
 

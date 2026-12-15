@@ -327,15 +327,15 @@ def test_sglang_plugin_environment_crosses_ray_actor_boundaries(monkeypatch: pyt
 
 @pytest.mark.unit
 @pytest.mark.parametrize("buffered", [False, True])
-def test_sglang_cache_preserves_file_order_and_holds_the_files_until_close(
+def test_sglang_cpu_model_cache_preserves_file_order_and_holds_the_files_until_close(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, buffered: bool
 ) -> None:
     source = tmp_path / "source"
-    cache = tmp_path / "cache"
-    cache.mkdir()
+    cpu_cache = tmp_path / "cache"
+    cpu_cache.mkdir()
     names = ["model-2.safetensors", "model-1.safetensors"]
     for name in names:
-        (cache / name).touch()
+        (cpu_cache / name).touch()
     events = []
 
     @contextmanager
@@ -343,7 +343,7 @@ def test_sglang_cache_preserves_file_order_and_holds_the_files_until_close(
         assert directory == source and backend == "sglang"
         events.append("open")
         try:
-            yield cache
+            yield cpu_cache
         finally:
             events.append("close")
 
@@ -356,9 +356,9 @@ def test_sglang_cache_preserves_file_order_and_holds_the_files_until_close(
         safetensors_weights_iterator=read, buffered_multi_thread_safetensors_weights_iterator=read
     )
     monkeypatch.setitem(sys.modules, "sglang.srt.model_loader", types.SimpleNamespace(loader=loader))
-    monkeypatch.setattr(sglang_plugin, "cached_model_weights", cached)
+    monkeypatch.setattr(sglang_plugin, "cpu_cached_model_weights", cached)
     monkeypatch.setenv("REEF_CPU_MODEL_CACHE_BYTES", "2048")
-    monkeypatch.setattr(sglang_plugin, "model_cache_enabled", lambda: True)
+    monkeypatch.setattr(sglang_plugin, "cpu_model_cache_enabled", lambda: True)
     sglang_plugin.install_cpu_model_cache()
     sglang_plugin.install_cpu_model_cache()
     if buffered:
@@ -367,11 +367,11 @@ def test_sglang_cache_preserves_file_order_and_holds_the_files_until_close(
         reader = loader.safetensors_weights_iterator
     files = [str(source / name) for name in names]
     iterator = reader(files, prefetch=False)
-    assert next(iterator) == (str(cache / names[0]), 1)
+    assert next(iterator) == (str(cpu_cache / names[0]), 1)
     assert events == ["open"]
     iterator.close()
     assert events == ["open", "close"]
-    assert list(reader(files, prefetch=False)) == [(str(cache / name), 1) for name in names]
+    assert list(reader(files, prefetch=False)) == [(str(cpu_cache / name), 1) for name in names]
     assert events == ["open", "close", "open", "close"]
     mixed = [files[0], str(tmp_path / "other" / names[1])]
     assert list(reader(mixed, prefetch=False)) == [(file, 1) for file in mixed]

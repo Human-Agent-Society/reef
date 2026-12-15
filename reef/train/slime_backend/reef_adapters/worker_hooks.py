@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from functools import wraps
 from typing import Any
 
-from reef.artifact.model_cache import MODEL_CACHE_BYTES, model_cache_enabled
+from reef.artifact.cpu_model_cache import CPU_MODEL_CACHE_BYTES, cpu_model_cache_enabled
 from reef.train.learning_rate import LearningRateScheduleState
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.distill import DistillAlgorithm
@@ -102,7 +102,9 @@ def resolve_tensor_dtype(name: str):
 def reef_rollout_env_vars(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """Environment that must cross Slime's explicit Ray runtime boundary."""
     source = os.environ if environ is None else environ
-    values = {name: value for name, value in source.items() if name.startswith("SGLANG_") or name == MODEL_CACHE_BYTES}
+    values = {
+        name: value for name, value in source.items() if name.startswith("SGLANG_") or name == CPU_MODEL_CACHE_BYTES
+    }
     host_ip = source.get("SLIME_HOST_IP", "").strip()
     if not host_ip:
         return values
@@ -286,13 +288,13 @@ def _install_critic_metrics(args) -> None:
 
 def install_cpu_model_cache() -> None:
     """Serve the base model's Hugging Face load from the CPU model cache when it is on
-    (``reef_adapters.megatron.model_cache``)."""
-    if not model_cache_enabled():
+    (``reef_adapters.megatron.cpu_model_cache``)."""
+    if not cpu_model_cache_enabled():
         return
     # Imported here: the module loads torch.
-    from reef.train.slime_backend.reef_adapters.megatron import model_cache
+    from reef.train.slime_backend.reef_adapters.megatron import cpu_model_cache
 
-    model_cache.install_cpu_model_cache()
+    cpu_model_cache.install_cpu_model_cache()
 
 
 def _install_critic_hf_bootstrap(args) -> None:
