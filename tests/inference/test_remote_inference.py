@@ -1297,6 +1297,12 @@ def test_component_forwards_requests_to_the_engines_without_its_token(component)
         assert response.read() == b"data: 0\n\ndata: 1\n\ndata: 2\n\n"
 
 
+def test_component_sets_no_limit_on_its_connections_to_the_engines(component, server):
+    # With aiohttp's default of 100 connections, the next generation would wait in the component.
+    for session in (server.session, server.pinned_session):
+        assert session is not None and session.connector is not None and session.connector.limit == 0
+
+
 def test_a_shared_filesystem_loads_full_weights_in_place_and_uploads_adapters(component, server, tmp_path):
     url, events, work_dir, _ = component
     server.shared_filesystem = True
