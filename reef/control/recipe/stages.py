@@ -22,6 +22,7 @@ from typing import Any
 
 from reef.control.recipe.sources import RecipeSourceError, check_source_digest
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
+from reef.core.values import JsonValue
 from reef.samples import NoSamples, Samples
 from reef.train.jobs import Jobs, NoJobData
 
@@ -125,6 +126,8 @@ class PipelineSettings:
     procedure: PluginReference | None = None
     runs: Mapping[str, Any] | None = None
     algorithm_backend: str | None = None
+    #: Public resource limits supplied by the training backend for named runs.
+    recipe_resources: Mapping[str, JsonValue] = field(default_factory=dict)
 
     @property
     def has_runs(self) -> bool:

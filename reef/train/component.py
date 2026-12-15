@@ -461,6 +461,10 @@ class TrainingBackendFacts(ABC):
         """The JSON Schema of the complete parameters of a job of ``kind`` samples, or None when the backend
         declares none (``TrainingComponent.parameters_schema``)."""
 
+    def recipe_resources(self) -> Mapping[str, JsonValue]:
+        """Public capacity limits for named recipes. Omit credentials and private job parameters."""
+        return {}
+
     def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
         """The backend's own default parameters of a job of ``kind`` samples; an empty mapping for none.
 

@@ -313,7 +313,8 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
         backend = live.training_facts.algorithm_backend
         job_parameters = recipe.parameters_by_kind(backend)
         if stages.has_runs:
-            stages = replace(stages, algorithm_backend=backend)
+            resources = live.training_facts.recipe_resources() if stages.runs is not None else {}
+            stages = replace(stages, algorithm_backend=backend, recipe_resources=resources)
     return TrainerSpec(
         name=recipe.name,
         stages=stages,

@@ -734,7 +734,11 @@ class Trainer:
         stored = self._pipeline.read_state(self._pipeline.run_key)
         if not isinstance(stored, Mapping):
             return
-        run = RunState.from_json(stored)
+        for run in RunState.from_json(stored).attempts():
+            self.reconcile_attempt(run, history)
+
+    def reconcile_attempt(self, run: RunState, history: Sequence[CommitRecord]) -> None:
+        """Match a single acknowledged training attempt to its terminal commit."""
         request_id = run.request_id
         if run.status != "running" or request_id is None:
             return

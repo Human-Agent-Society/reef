@@ -867,6 +867,23 @@ The default ``Recipe.run`` supports existing ``next_step(state, step, result)`` 
 The first ``next_step`` call receives three null values. ``Directed`` uses these methods.
 ``Rounds`` returns checkpoints from its own ``run`` method.
 
+Run independent steps together
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A named checkpoint recipe with a ``step`` command can override ``allows_parallel_steps(state)``.
+Return True only when the recipe can accept independent work. The default is False.
+Concurrent training requires isolated training and an explicit ``train_from``.
+
+A backend can publish capacity limits through ``TrainingBackendFacts.recipe_resources()``.
+Read these public limits in ``ctx.resources``. An empty mapping means no limits were supplied.
+On each submission, validate dependencies and reserve capacity in the checkpoint before returning a
+``Step``. Check the total resources of all pending attempts, including those awaiting cancellation.
+Store ``ctx.step_number`` with each request. Reef supplies the same number on completion, even after
+a retry or restart. Apply each result to the latest checkpoint and release only that step's capacity.
+Results can arrive in any order. Return a checkpoint with ``Await`` while other attempts remain.
+A failed attempt blocks further submissions until the other steps drain and the client retries it.
+Drain concurrent steps before reverting to a version that only reads single-step state.
+
 Recover a run
 ~~~~~~~~~~~~~
 

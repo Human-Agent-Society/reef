@@ -104,6 +104,14 @@ class Recipe(Plugin):
         """Resume from compact state. A record-only recipe has no steps."""
         return Finish("record only"), None
 
+    def allows_parallel_steps(self, state: JsonValue) -> bool:
+        """Opt a named checkpoint into additional guarded steps while work runs.
+
+        Reserve shared capacity in the checkpoint. Associate results by ctx.step_number.
+        Return Await on each completion while other attempts remain.
+        """
+        return False
+
     def can_stop_early(self, state: JsonValue, step: Step) -> bool:
         """Return True if this named call can accept an early stop of this training or evaluation step.
 
