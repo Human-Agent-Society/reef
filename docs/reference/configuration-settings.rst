@@ -364,6 +364,9 @@ Request providers and engines that serve trained weights.
    ``inference.runtime.timeout-s`` : number : 300
        Sampling request timeout in seconds.
 
+   ``inference.runtime.max-concurrent-samples`` : integer : 64
+       Most Tinker samples that one inference process waits for at once; a further request waits.
+
    ``inference.runtime.parameterization`` : string : lora
        lora: each snapshot is a LoRA's manifest; full: Spindle's full-parameter snapshots.
 
