@@ -1703,10 +1703,14 @@ def test_a_runtime_gives_one_handler_for_a_group_url_and_drops_the_least_recentl
     first = runtime.handler_for(first_url)
     # An inference service asks for each request: the same handler answers, so its tokenizer loads once.
     assert first is not None and runtime.handler_for(first_url) is first
-    assert runtime.handler_for(second_url) is not first
+    second = runtime.handler_for(second_url)
+    assert second is not None and second is not first
+    # A later request for the first URL makes it the most recently used one.
+    assert runtime.handler_for(first_url) is first
     # A group name is not used again, so a third URL replaces the least recently used one.
     assert runtime.handler_for(third_url) is not None
-    assert runtime.handler_for(first_url) is not first
+    assert runtime.handler_for(first_url) is first
+    assert runtime.handler_for(second_url) is not second
 
 
 def test_a_shared_handler_serializes_concurrent_prompt_renders():
