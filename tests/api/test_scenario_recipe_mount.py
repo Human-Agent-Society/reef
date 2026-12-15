@@ -1077,7 +1077,9 @@ def test_control_restores_each_concurrent_call_from_the_journal(
         assert len(read_journal(journal.store, "outbox")["calls"]) == 2
     resumed = RecipeCalls()
     with closing(assembly.build_dispatcher(settings, recipe_calls=resumed, **options)) as restored:
-        trainer = restored.registry.require("math").trainer
+        # Resolve the same trainer as the background preload before waiting for its calls.
+        with restored.registry.lock_for("math"):
+            trainer = restored.registry.require("math").trainer
         pipeline = trainer.pipeline
         assert [resumed.submitted.get(timeout=5) for _ in range(2)] == [first, second]
         resumed.deliver(second, CallFinished(second.decision.call_id, result={"evaluation_id": "e2"}))
