@@ -1943,9 +1943,28 @@ def test_slime_arguments_the_training_component_cannot_run_are_refused(overrides
 
 
 @pytest.mark.unit
+def test_the_worker_hooks_install_the_slime_model_cache_only_when_it_is_on(monkeypatch) -> None:
+    # The wrapper itself is tested in tests/slime_backend/test_model_cache.py.
+    pytest.importorskip("torch")
+    from reef.train.slime_backend.reef_adapters import worker_hooks
+    from reef.train.slime_backend.reef_adapters.megatron import model_cache
+
+    installs: list[str] = []
+    monkeypatch.setattr(model_cache, "install_cpu_model_cache", lambda: installs.append("installed"))
+    monkeypatch.setattr(worker_hooks, "model_cache_enabled", lambda: False)
+    worker_hooks.install_cpu_model_cache()
+    assert installs == []
+    monkeypatch.setattr(worker_hooks, "model_cache_enabled", lambda: True)
+    worker_hooks.install_cpu_model_cache()
+    assert installs == ["installed"]
+
+
+@pytest.mark.unit
 def test_the_workers_runtime_env_carries_the_cuda_defaults_and_this_processs_pythonpath() -> None:
     defaults = {"CUDA_DEVICE_MAX_CONNECTIONS": "1", "NCCL_NVLS_ENABLE": "0"}
     assert startup.job_runtime_env({}) == {"env_vars": defaults}
+    cache = {"REEF_CPU_MODEL_CACHE_BYTES": "4096"}
+    assert startup.job_runtime_env(cache) == {"env_vars": {**defaults, **cache}}
     assert startup.job_runtime_env({"PYTHONPATH": "   ", "OTHER": "x"}) == {"env_vars": defaults}
     # The operator's own values win over the defaults.
     overridden = {"CUDA_DEVICE_MAX_CONNECTIONS": "8", "NCCL_NVLS_ENABLE": "1"}

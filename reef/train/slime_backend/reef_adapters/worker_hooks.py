@@ -6,8 +6,10 @@ import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import wraps
 from typing import Any
 
+from reef.artifact.model_cache import MODEL_CACHE_BYTES, model_cache_enabled
 from reef.train.learning_rate import LearningRateScheduleState
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.distill import DistillAlgorithm
@@ -100,7 +102,7 @@ def resolve_tensor_dtype(name: str):
 def reef_rollout_env_vars(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """Environment that must cross Slime's explicit Ray runtime boundary."""
     source = os.environ if environ is None else environ
-    values = {name: value for name, value in source.items() if name.startswith("SGLANG_")}
+    values = {name: value for name, value in source.items() if name.startswith("SGLANG_") or name == MODEL_CACHE_BYTES}
     host_ip = source.get("SLIME_HOST_IP", "").strip()
     if not host_ip:
         return values
@@ -138,6 +140,8 @@ def initialize_megatron_objective(args) -> None:
     _install_rollout_logging()
     _install_critic_metrics(args)
     _install_critic_hf_bootstrap(args)
+    # Inside the LoRA wrapper, so that the cache sees only the base tensors that the LoRA filter lets through.
+    install_cpu_model_cache()
     _install_lora_hf_bootstrap(args)
     _install_pg_primitive(args)
     _install_score_centering(args)
@@ -280,6 +284,17 @@ def _install_critic_metrics(args) -> None:
     loss.value_loss_function = value_loss_function
 
 
+def install_cpu_model_cache() -> None:
+    """Serve the base model's Hugging Face load from the CPU model cache when it is on
+    (``reef_adapters.megatron.model_cache``)."""
+    if not model_cache_enabled():
+        return
+    # Imported here: the module loads torch.
+    from reef.train.slime_backend.reef_adapters.megatron import model_cache
+
+    model_cache.install_cpu_model_cache()
+
+
 def _install_critic_hf_bootstrap(args) -> None:
     """Leave a new scalar value-head bias at its local zero initialization.
 
@@ -297,6 +312,8 @@ def _install_critic_hf_bootstrap(args) -> None:
     if getattr(current, "_reef_critic_value_head", False):
         return
 
+    # wraps copies the markers of the wrappers inside, so that each install sees its own marker on any outer wrapper.
+    @wraps(current)
     def load_model_hf_weights(args, model, path, config, get_hf_tensor):
         def critic_hf_tensor(name, reader, hf_config):
             normalized = name
@@ -335,6 +352,7 @@ def _install_lora_hf_bootstrap(args) -> None:
                 continue
             yield name.replace(".to_wrap.", "."), parameter
 
+    @wraps(current_loader)
     def load_model_hf_weights(*loader_args, **loader_kwargs):
         previous = update_common.named_params_and_buffers
         update_common.named_params_and_buffers = base_named_tensors

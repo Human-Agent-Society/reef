@@ -6,6 +6,7 @@ import importlib.util
 import sys
 import types
 from concurrent.futures import Future
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -311,15 +312,70 @@ def test_adapter_prefix_check_exercises_actual_key_isolation(
 @pytest.mark.unit
 def test_sglang_plugin_environment_crosses_ray_actor_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
     env = {
+        "REEF_CPU_MODEL_CACHE_BYTES": "2048",
         "SGLANG_PLUGINS": "telemetry,reef",
         REEF_SGLANG_PLUGIN_ENV: "1",
         "UNRELATED": "ignored",
     }
 
     assert reef_rollout_env_vars(env) == {
+        "REEF_CPU_MODEL_CACHE_BYTES": "2048",
         "SGLANG_PLUGINS": "telemetry,reef",
         REEF_SGLANG_PLUGIN_ENV: "1",
     }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("buffered", [False, True])
+def test_sglang_cache_preserves_file_order_and_holds_the_files_until_close(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, buffered: bool
+) -> None:
+    source = tmp_path / "source"
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    names = ["model-2.safetensors", "model-1.safetensors"]
+    for name in names:
+        (cache / name).touch()
+    events = []
+
+    @contextmanager
+    def cached(directory, *, backend):
+        assert directory == source and backend == "sglang"
+        events.append("open")
+        try:
+            yield cache
+        finally:
+            events.append("close")
+
+    def read(files, *, prefetch):
+        assert prefetch is False
+        for file in files:
+            yield file, 1
+
+    loader = types.SimpleNamespace(
+        safetensors_weights_iterator=read, buffered_multi_thread_safetensors_weights_iterator=read
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt.model_loader", types.SimpleNamespace(loader=loader))
+    monkeypatch.setattr(sglang_plugin, "cached_model_weights", cached)
+    monkeypatch.setenv("REEF_CPU_MODEL_CACHE_BYTES", "2048")
+    monkeypatch.setattr(sglang_plugin, "model_cache_enabled", lambda: True)
+    sglang_plugin.install_cpu_model_cache()
+    sglang_plugin.install_cpu_model_cache()
+    if buffered:
+        reader = loader.buffered_multi_thread_safetensors_weights_iterator
+    else:
+        reader = loader.safetensors_weights_iterator
+    files = [str(source / name) for name in names]
+    iterator = reader(files, prefetch=False)
+    assert next(iterator) == (str(cache / names[0]), 1)
+    assert events == ["open"]
+    iterator.close()
+    assert events == ["open", "close"]
+    assert list(reader(files, prefetch=False)) == [(str(cache / name), 1) for name in names]
+    assert events == ["open", "close", "open", "close"]
+    mixed = [files[0], str(tmp_path / "other" / names[1])]
+    assert list(reader(mixed, prefetch=False)) == [(file, 1) for file in mixed]
+    assert events == ["open", "close", "open", "close"]
 
 
 @pytest.mark.unit
@@ -336,6 +392,7 @@ def test_native_sglang_plugin_is_explicitly_gated(monkeypatch: pytest.MonkeyPatc
         lambda: installed.append("colocated"),
     )
     monkeypatch.delenv(REEF_SGLANG_PLUGIN_ENV, raising=False)
+    monkeypatch.delenv("REEF_CPU_MODEL_CACHE_BYTES", raising=False)
 
     sglang_plugin.install_sglang_plugin()
     assert installed == []

@@ -243,6 +243,43 @@ Slime retention keeps the checkpoint that the next job starts from. A job fails 
 - Retention plans for about 8 times the HF export per saved rollout, 1.2 times with LoRA.
 - With ``--no-save-optim``, 2 times: each job rebuilds the fp32 master weights from bf16 and restarts Adam.
 
+Reuse a base model in CPU memory
+--------------------------------
+
+When repeated jobs load the same Hugging Face base model, Reef can keep its weights in CPU memory
+after the workers exit. Workers must run as the same user in a private deployment on Linux and share
+the same ``/dev/shm`` mount. Each VM has its own cache. Leave this option off if the operating system
+already keeps checkpoint reads fast enough.
+
+Set ``REEF_CPU_MODEL_CACHE_BYTES`` in the deployment environment before starting the workers.
+The default is zero (off). For example, to allow up to 18 GiB of model data, set
+``REEF_CPU_MODEL_CACHE_BYTES=19327352832``. Budget separately for Ray, the workers and the operating
+system's file cache. Before copying, Reef checks free space on the memory-backed filesystem (tmpfs)
+and reserves 25% headroom against host memory and visible cgroup v2 memory limits.
+
+Use a trusted Hugging Face snapshot where each safetensors file links to an immutable blob named
+by its SHA-256 digest. Each job still resolves the source and may read file headers.
+
+- **Slime training.** Each model-parallel rank saves its share of the base weights after Slime
+  converts them to Megatron's layout. A later job with the same source and layout can restore those
+  weights into its own model buffers. Separate Hugging Face directories must point to the same
+  underlying blobs for a shard hit. Data-parallel replicas can share a shard on the same host.
+  Allow space for each distinct local shard, including any layers replicated across ranks.
+  Slime's private training backups still need their own memory.
+- **SGLang serving.** The Reef plugin needs the original checkpoint format. If the entire checkpoint
+  fits, the plugin can replace the training shards with a copy of the files after readers finish.
+  Reef verifies each file against its SHA-256 digest as it copies it. Both loaders can then use those
+  files. Slime still converts them to Megatron's layout.
+
+Slime skips shard caching for critics, scalar output heads and models with a router expert bias.
+Ordinary files, busy entries and loads that exceed the budget use the original loader.
+Look for ``CPU model cache`` in worker logs to see which loads filled, reused or bypassed the cache.
+
+One entry survives worker exit. Another eligible model replaces it when readers finish. Lowering
+the limit or turning the option off affects future loads and leaves the previous files allocated
+until replacement or teardown of the shared memory mount. The kernel can swap out pages. GPU
+allocations, optimizer state and Megatron resume checkpoints stay private to each job.
+
 Restart and recovery
 --------------------
 

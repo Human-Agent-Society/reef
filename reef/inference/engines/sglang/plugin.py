@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import wraps
+from pathlib import Path
 from typing import Any
 
+from reef.artifact.model_cache import cached_model_weights, model_cache_enabled
 from reef.inference.interfaces import RuntimeLoadId
 
 REEF_SGLANG_PLUGIN_ENV = "SGLANG_REEF_PLUGIN"
@@ -175,6 +177,41 @@ def install_colocated_retract_offload() -> None:
     Scheduler._reef_colocated_retract_offload_installed = True
 
 
+def cached_weight_iterator(read: Callable[..., Iterator[tuple[str, Any]]]) -> Callable[..., Iterator[tuple[str, Any]]]:
+    """Keep the cache lease through the last tensor, including reads on SGLang's loader threads."""
+
+    @wraps(read)
+    def weights(hf_weights_files: list[str], *args: Any, **kwargs: Any) -> Iterator[tuple[str, Any]]:
+        paths = [Path(file) for file in hf_weights_files]
+        if not paths or any(path.parent != paths[0].parent or path.suffix != ".safetensors" for path in paths):
+            yield from read(hf_weights_files, *args, **kwargs)
+            return
+        source = paths[0].parent
+        with cached_model_weights(source, backend="sglang") as directory:
+            files = hf_weights_files
+            if directory != source and all((directory / path.name).is_file() for path in paths):
+                # Preserve SGLang's selection and per-rank ordering, including on a reload.
+                files = [str(directory / path.name) for path in paths]
+            yield from read(files, *args, **kwargs)
+
+    return weights
+
+
+def install_cpu_model_cache() -> None:
+    """Wrap the two safetensors readers bound by SGLang's default loader."""
+    if not model_cache_enabled():
+        return
+    from sglang.srt.model_loader import loader
+
+    if "_reef_cpu_model_cache" in vars(loader):
+        return
+    loader.safetensors_weights_iterator = cached_weight_iterator(loader.safetensors_weights_iterator)
+    loader.buffered_multi_thread_safetensors_weights_iterator = cached_weight_iterator(
+        loader.buffered_multi_thread_safetensors_weights_iterator
+    )
+    loader._reef_cpu_model_cache = True
+
+
 def install_sglang_plugin() -> None:
     """Install hooks when a Reef-configured SGLang process loads plugins."""
     if os.environ.get(REEF_SGLANG_PLUGIN_ENV) != "1":
@@ -183,3 +220,4 @@ def install_sglang_plugin() -> None:
     # This patch is dormant unless generation is paused in retract mode, so
     # installing it for both Reef layouts keeps one native plugin lifecycle.
     install_colocated_retract_offload()
+    install_cpu_model_cache()
