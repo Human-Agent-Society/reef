@@ -55,6 +55,7 @@ from reef.control.api.app import create_app
 from reef.control.api.pages.artifact import harness_artifact_page
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
+from reef.control.operations.sample_processing import list_processing
 from reef.control.recipe import CompositeRecipe, Recipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario import Scenario
@@ -1574,6 +1575,16 @@ def test_a_lone_trainer_names_no_component_on_record(tmp_path: Path, dispatchers
     checkpoint = scenario.repository.materialize(scenario.current_snapshot()).metadata[SCENARIO_METADATA_KEY]
     assert isinstance(checkpoint, Mapping)
     assert "component" not in checkpoint
+
+
+@pytest.mark.unit
+def test_a_recipe_call_requests_a_selection_only_for_its_trainer(dispatchers: _Dispatchers) -> None:
+    dispatcher, _ = dispatchers.open(hold_local_cycles=True)
+    scenario = loaded(dispatcher)
+    dispatcher.request_samples(scenario, "background", trainer_key=HARNESS)
+    tasks = list_processing(dispatcher, scenario.name)["tasks"]
+    selected = [task["component"] for task in tasks if any(t["name"] == "background" for t in task["triggers"])]
+    assert selected == [HARNESS]
 
 
 @pytest.mark.unit

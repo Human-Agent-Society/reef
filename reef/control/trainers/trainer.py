@@ -459,6 +459,11 @@ class Trainer:
         return self._job_loop is not None
 
     @property
+    def uses_record_selection(self) -> bool:
+        """A procedure needs selections to read its calls even when it can only evaluate or process."""
+        return self.trains or self._pipeline.has_procedure
+
+    @property
     def job_running(self) -> bool:
         """Whether this trainer's committed state names a running job, which its worker polls."""
         with self._lock:
@@ -542,18 +547,17 @@ class Trainer:
         """Whether this trainer has records that its jobs would still train on.
 
         That is the case when rows are unread, job data is ready or reserved,
-        or a background job runs. A trainer that trains nothing (``trains``
-        is False) has none. The rows that the pipeline keeps for later job data do
-        not count, because a rebuilt trainer reads them again from storage.
+        or a background job runs. Even without training, keep a running procedure loaded to receive its results.
+        A rebuilt trainer reads the rows for later job data again from storage, so they do not count.
         """
-        if not self.trains:
+        if not self.uses_record_selection:
             return False
         with self._lock:
-            if (
-                self.pending_commit is not None
-                or self._pipeline.background_jobs_running()
-                or self._pipeline.holds_job_data(self.job_samples)
-            ):
+            if self._pipeline.background_jobs_running():
+                return True
+            if not self.trains:
+                return False
+            if self.pending_commit is not None or self._pipeline.holds_job_data(self.job_samples):
                 return True
             if self._pipeline.has_unread_samples():
                 return True
@@ -640,9 +644,10 @@ class Trainer:
         task in the samples that the step stores. For a procedure, ``history`` supplies the trainer's commits in
         order, so a late acknowledgement can still find the end of its request."""
         with self._lock:
-            if not self.trains:
+            if not self.uses_record_selection:
                 return ProducedSamples(changed=False, background=False)
-            self.read_job_end(JobLoopState.from_dict(self._state))
+            if self.trains:
+                self.read_job_end(JobLoopState.from_dict(self._state))
             # Another samples process can have stored the samples of later records since this trainer loaded;
             # the records that stored samples consumed never form a record set again.
             self.consumed_record_ids.update(self._pipeline.store.consumed_record_ids())
@@ -751,7 +756,7 @@ class Trainer:
             self._pipeline.job_ended(state.last_job, job.request_id, job.artifact_id)
 
     def read_new_records(self) -> None:
-        """Move the record cursor of a trainer that trains nothing past the new records, which its pipeline ends. The
+        """Move the record cursor of a record-only trainer past the new records, which its pipeline ends. The
         dispatcher calls it when records arrive."""
         with self._lock:
             self.read_records()
@@ -759,8 +764,8 @@ class Trainer:
     def read_records(self, page_read: Callable[[], None] | None = None) -> int | None:
         """Push every record after the record cursor into the pipeline and move the cursor; call ``page_read`` after
         each page. Return the data sequence of the first record of this scenario that it read, or None. The samples
-        service calls it for a trainer that trains (``produce_samples``); ``read_new_records`` calls it for one that
-        trains nothing. The caller holds the lock."""
+        service calls it for trainers that run jobs or procedures (``produce_samples``). For record-only trainers,
+        ``read_new_records`` calls it. The caller holds the lock."""
         self.read_used_records()
         first: int | None = None
         while True:

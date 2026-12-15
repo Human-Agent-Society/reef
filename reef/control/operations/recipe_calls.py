@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
@@ -66,8 +67,8 @@ class RecipeCallRunner:
     ``evaluations`` starts the evaluations. ``processor`` runs the trajectory processing, or is None for a deployment
     without a processor. ``open_evaluations`` holds each ``StartEvaluation`` call whose evaluation has not ended, by
     scenario and evaluation ID, and ``open_runs`` each ``ProcessTrajectories`` call whose run has not ended, with
-    the scenario's owner, by scenario and run ID. ``reader`` is the thread that reads ``calls`` while the runner is
-    open, else None.
+    the scenario's owner, by scenario and run ID. ``pending_selections`` holds the scenario and trainer keys whose
+    record selection the queue could not accept. ``reader`` reads ``calls`` while the runner is open, else None.
 
     Operations: ``use_processor(processor)`` sets ``processor``; call it before ``open``. ``open()`` starts the
     reader, and ``close()`` stops it. ``read_calls()`` is the reader's loop: it makes each call (``make``) and then,
@@ -85,6 +86,7 @@ class RecipeCallRunner:
         self.processor: TrajectoryProcessor | None = None
         self.open_evaluations: dict[tuple[str, str], RecipeCall] = {}
         self.open_runs: dict[tuple[str, str], tuple[RecipeCall, str]] = {}
+        self.pending_selections: set[tuple[str, str]] = set()
         self.reader: threading.Thread | None = None
 
     def use_processor(self, processor: TrajectoryProcessor) -> None:
@@ -104,6 +106,7 @@ class RecipeCallRunner:
     def read_calls(self) -> None:
         """Make each call that ``calls`` holds, until it holds None, and give the ends of the open evaluations and
         processor runs."""
+        retry_at = time.monotonic() + POLL_SECONDS
         while True:
             try:
                 call = self.calls.submitted.get(timeout=POLL_SECONDS)
@@ -118,8 +121,26 @@ class RecipeCallRunner:
                     self.make(submitted_call)
                 self.end_evaluations()
                 self.end_runs()
+                # A burst of calls must not retry every failed selection on each submission.
+                if self.pending_selections and time.monotonic() >= retry_at:
+                    retry_at = time.monotonic() + POLL_SECONDS
+                    for scenario, trainer in tuple(self.pending_selections):
+                        self.wake(scenario, trainer)
             except Exception:
                 logger.exception("could not make the calls that the recipes asked for")
+
+    def wake(self, scenario: str, trainer: str) -> None:
+        """Ask the owning trainer to read its call results. Retry only the notification if the queue is down."""
+        current = self.dispatcher.registry.get_optional(scenario)
+        if current is not None:
+            try:
+                self.dispatcher.request_samples(current, "background", trainer_key=trainer)
+            except self.dispatcher.queue.unavailable_errors:
+                self.pending_selections.add((scenario, trainer))
+                logger.exception("Could not queue a recipe selection for %r, trainer %r", scenario, trainer)
+                return
+        # Loading a scenario requests a selection of its own.
+        self.pending_selections.discard((scenario, trainer))
 
     def make(self, call: RecipeCall) -> None:
         """Do the work of ``call`` under its key. Give back at once the error of a request that control or the
@@ -151,6 +172,8 @@ class RecipeCallRunner:
                 self.open_runs[(call.scenario, call.key)] = (call, owner)
         except (ReefError, ValueError, NotImplementedError) as exc:
             self.calls.deliver(call, CallFinished(decision.call_id, error=str(exc) or type(exc).__name__))
+        # An idle recipe has no selection queued. Read an immediate answer or start fallback polling.
+        self.wake(call.scenario, call.trainer)
 
     def end_evaluations(self) -> None:
         """Give back the end of each open evaluation that ended: the result of one that finished, and the error of
@@ -179,6 +202,7 @@ class RecipeCallRunner:
                 continue
             self.calls.deliver(call, finished)
             self.open_evaluations.pop((scenario, evaluation_id))
+            self.wake(scenario, call.trainer)
 
     def end_runs(self) -> None:
         """Give back the end of each open processor run that ended: the result of one that finished, and the error
@@ -196,6 +220,7 @@ class RecipeCallRunner:
                 finished = CallFinished(call.decision.call_id, result=result)
             self.calls.deliver(call, finished)
             self.open_runs.pop((scenario, run_id))
+            self.wake(scenario, call.trainer)
 
 
 __all__ = ["RecipeCallRunner", "TrajectoryProcessor"]

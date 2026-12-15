@@ -67,7 +67,7 @@ class LocalSampleProducers(SampleProducers):
             return ProducedSamples(changed=False, background=False)
         produced = ProducedSamples(changed=False, background=False)
         for component_trainer in current.trainers:
-            if component_trainer.component == component and component_trainer.trainer.trains:
+            if component_trainer.component == component and component_trainer.trainer.uses_record_selection:
                 try:
                     produced = current.produce_samples(
                         component, UndeletedSelection(selection, self.registry, scenario)

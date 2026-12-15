@@ -625,7 +625,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         - Its storage is durable.
         - No request runs on it.
         - No trainer has records that it would still train on.
-        - No trainer has a training job that runs.
+        - No trainer has a training job or a procedure that runs.
         - No reload or close of an instance waits.
 
         A weight-training scenario is never idle, because only a delete
@@ -1024,7 +1024,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         self.request_samples(current, "data")
         self.local_workers.wake(current)
         for component_trainer in current.trainers:
-            if not component_trainer.trainer.trains:
+            if not component_trainer.trainer.uses_record_selection:
                 component_trainer.trainer.read_new_records()
 
     def next_job(self, scenario: str, component: str | None = None) -> Mapping[str, Any]:
@@ -1167,13 +1167,11 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
 
     def process_accepted_records(self, current: Scenario) -> None:
         """Start consumption only after the accepted records are durable."""
-        # Every component's trainer sees the record. A record selection makes the samples of a trainer that
-        # trains, and its worker builds jobs from them. A trainer that trains nothing only advances its record
-        # cursor, here.
+        # Selections drive procedures and make training samples. Record-only trainers advance their cursor here.
         self.request_samples(current, "records")
         self.local_workers.wake(current)
         for component_trainer in current.trainers:
-            if not component_trainer.trainer.trains:
+            if not component_trainer.trainer.uses_record_selection:
                 component_trainer.trainer.read_new_records()
 
     def control_lease_lost(self) -> None:
@@ -1207,11 +1205,14 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         """Another process queued a training request of ``scenario``: its local workers run it."""
         self.samples_added(scenario)
 
-    def request_samples(self, current: Scenario, trigger: str) -> None:
-        """Queue a record selection of the new records of each trainer of ``current`` that trains,
-        because of ``trigger`` (``reef.samples.service.TRIGGERS``)."""
+    def request_samples(self, current: Scenario, trigger: str, *, trainer_key: str | None = None) -> None:
+        """Queue record selections for ``current``, optionally limited to one sample store's trainer key."""
         for component_trainer in current.trainers:
-            if component_trainer.trainer.trains:
+            trainer = component_trainer.trainer
+            # A single trainer has the empty store key. The queue always needs the actual component.
+            if trainer_key is not None and trainer.pipeline.store.trainer != trainer_key:
+                continue
+            if trainer.uses_record_selection:
                 request_selection(self.queue, current.name, component_trainer.component, trigger=trigger)
 
     # -- Preload ---------------------------------------------------------
