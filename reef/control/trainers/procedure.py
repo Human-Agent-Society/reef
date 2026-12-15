@@ -12,6 +12,7 @@ from reef.control.recipe.interface import (
     StartEvaluation,
 )
 from reef.control.recipe.interface.decisions import decision_from_json
+from reef.control.recipe.runs import RUNS_KEY, RunState, call_id_for
 from reef.core.values import JsonValue
 from reef.storage.coordination.control_lease import ControlLease
 from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RecipeCommandResult
@@ -36,7 +37,7 @@ def read_receipt(storage: TaskStorage, name: str, item: WorkItem) -> RecipeComma
 class ProcedureTransitions:
     """The journal and revision of one loaded trainer. The trainer serializes all its transitions.
 
-    A procedure waits for at most one call. Keep that intent until the next state replaces it.
+    Keep each outstanding intent until its step ends or the trainer acknowledges the request.
     On the first tick a restored StepRunner also asks for its current call. Use the saved
     payload once, in place of the reconstructed call. Both have the same durable call ID.
     """
@@ -69,24 +70,34 @@ class ProcedureTransitions:
             raise RuntimeError("the mounted procedure did not supply its status")
         changes = {d.key: d.value for d in decisions if isinstance(d, PutState)}
         calls = [d for d in decisions if isinstance(d, CALLS)]
-        if len(calls) > 1:
-            raise ValueError("a procedure may only start one step at a time")
-        pending = calls[0].to_json() if calls else None
         remaining = [d for d in decisions if not isinstance(d, (PutState, *CALLS))]
-        # An idempotent run command can produce no new call. Keep the outstanding intent,
-        # leaving delivery to the runner's first tick after a restart.
-        if (
-            self.same_mount
-            and (not self.restoring or self.initial_state == state)
-            and state.get("status") == "running"
-            and state.get("request_id") is None
-            and (self.restoring or not calls)
-        ):
-            saved = read_journal(self.journal.store, "outbox")
-            if saved is not None and (pending is None or saved["call_id"] == pending["call_id"]):
+        pending: dict[str, JsonValue] | None = None
+        if state.get("status") == "running":
+            saved = None
+            if self.same_mount and (not self.restoring or self.initial_state == state):
+                saved = read_journal(self.journal.store, "outbox")
+            if saved is None:
+                previous = {}
+            elif "calls" in saved:
+                previous = saved["calls"]
+            else:
+                previous = {saved["call_id"]: saved}
+            # Deliver only newly emitted calls. After a restart use the committed payload for each original ID.
+            for call in calls:
+                if not self.restoring or call.call_id not in previous:
+                    previous[call.call_id] = call.to_json()
+                remaining.append(decision_from_json(previous[call.call_id]))
+            if "next_number" in state:
+                active = {
+                    call_id_for(RUNS_KEY, attempt)
+                    for attempt in RunState.from_json(state).attempts()
+                    if attempt.status == "running" and (attempt.request_id is None or attempt.early_stop_reason)
+                }
+                pending = {"calls": {key: previous[key] for key in active if key in previous}}
+            elif calls:
+                pending = previous[calls[0].call_id]
+            elif state.get("request_id") is None and saved is not None and "calls" not in saved:
                 pending = saved
-        if calls and pending is not None:
-            remaining.append(decision_from_json(pending))
         self.version = self.journal.commit(
             changes=changes, state=state, outbox=pending, item=item, expected_version=self.version
         )

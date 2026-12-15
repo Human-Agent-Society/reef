@@ -409,14 +409,20 @@ returns 400 without using the request ID.
 
 For other commands on named recipes, guard the request with ``arguments.expected_run_id`` for the active
 call and ``arguments.expected_step`` for its step number. Read the current values from
-``status.procedure.procedure.active_run_id`` and ``status.procedure.number``. Both guards are optional except for ``early_stop``.
+``status.procedure.procedure.active_run_id`` and ``status.procedure.number``. Supply both guards for ``early_stop``
+and for an additional ``step`` while running. Otherwise the guards are optional.
 Omit ``expected_run_id`` when there is no active call. A delayed command with a stale guard fails.
 
 - ``step`` gives a waiting ``Directed`` call its next ``kind`` and ``request``, with an optional ``note``.
+  A running named recipe that advertises ``step`` can also accept independent work. Use the primary
+  step number as the guard. Read the new status after each submission. The primary step is the
+  oldest running step. Other attempts appear in ``peers`` with their own number, attempt and status.
+  If one fails, remaining work continues before the runner offers ``retry``. Wait for all steps before finishing.
   ``finish`` ends that call with a required ``reason``. A waiting parent then resumes.
 - ``early_stop`` requests cancellation of one running training or evaluation attempt. Use it only when
-  ``available_commands`` lists it. Supply ``expected_run_id``, ``expected_step``, ``expected_attempt`` (the
+  ``available_commands`` lists it for the primary step or a peer allows it. Supply ``expected_run_id``, ``expected_step``, ``expected_attempt`` (the
   current integer ``status.procedure.attempt``) and ``reason`` (1 to 1000 characters without outer spaces).
+  To cancel a peer, check its ``can_stop_early`` flag and use its number and attempt instead.
   Do not supply a job or evaluation ID. While cancellation is pending, ``early_stop_reason`` records
   the reason. The recipe receives the confirmed outcome. If normal completion wins, it receives that
   result instead. Check the run again if the response is lost.

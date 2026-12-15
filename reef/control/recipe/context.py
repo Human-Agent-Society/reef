@@ -159,8 +159,13 @@ class RunContext:
     arguments: Mapping[str, JsonValue] = field(default_factory=dict)
     run_id: str | None = None
     child_result: JsonValue = None
+    step_number: int | None = None
+    resources: Mapping[str, JsonValue] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "resources", object_copy(self.resources))
+        if self.step_number is not None and (type(self.step_number) is not int or self.step_number < 0):
+            raise ValueError("step_number is a non-negative integer")
         object.__setattr__(self, "inputs", object_copy(self.inputs))
 
     async def run_recipe(self, name: str, inputs: Mapping[str, JsonValue] | None = None) -> JsonValue:

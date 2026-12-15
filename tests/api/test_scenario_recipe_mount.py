@@ -1043,3 +1043,47 @@ def test_memory_trainer_recovers_a_lost_selection_during_journal_restore(
         assert recovered is not current and not recovered.trainer.pipeline.needs_reload
         recovered.produce_samples()
         assert read_snapshot(control, "math") == original
+
+
+@pytest.mark.integration
+def test_control_restores_each_concurrent_call_from_the_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.control.recipe.interface import CallFinished
+    from reef.control.trainers.recipe_calls import RecipeCalls
+    from reef.storage.sql.scenario.recipe_journal import read_journal
+
+    settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
+    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    monkeypatch.setattr(assembly, "build_artifact_backend", lambda settings: repository)
+    recipe = {**MOUNTED, "recipes": {"study": {"implementation": "tests.support.run_programs:Concurrent"}}}
+    calls = RecipeCalls()
+    options = {"environ": {}, "components": frozenset({"control"})}
+    with closing(assembly.build_dispatcher(settings, recipe_calls=calls, **options)) as control:
+        control.create_scenario("math", recipe=recipe)
+        answer = control.give_recipe_command("math", "run", {"name": "study", "request_id": "trial"})
+        state = answer["status"]["procedure"]
+        for artifact in ("a0", "a1"):
+            args = {
+                "kind": "evaluate",
+                "request": {"artifact_id": artifact, "harness": {"name": "terminus-2"}},
+                "expected_step": state["number"],
+                "expected_run_id": state["procedure"]["active_run_id"],
+            }
+            control.give_recipe_command("math", "step", args)
+        first, second = (calls.submitted.get(timeout=5) for _ in range(2))
+        assert first.key != second.key
+        journal = control.registry.require("math").trainer.pipeline.transitions.journal
+        assert len(read_journal(journal.store, "outbox")["calls"]) == 2
+    resumed = RecipeCalls()
+    with closing(assembly.build_dispatcher(settings, recipe_calls=resumed, **options)) as restored:
+        trainer = restored.registry.require("math").trainer
+        pipeline = trainer.pipeline
+        assert [resumed.submitted.get(timeout=5) for _ in range(2)] == [first, second]
+        resumed.deliver(second, CallFinished(second.decision.call_id, result={"evaluation_id": "e2"}))
+        trainer.produce_samples()
+        assert list(read_journal(pipeline.transitions.journal.store, "outbox")["calls"]) == [first.decision.call_id]
+        resumed.deliver(first, CallFinished(first.decision.call_id, result={"evaluation_id": "e1"}))
+        trainer.produce_samples()
+        assert pipeline.status()["procedure"]["status"] == "waiting"
+        assert read_journal(pipeline.transitions.journal.store, "outbox") is None

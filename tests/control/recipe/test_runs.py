@@ -785,3 +785,84 @@ def test_early_stop_training_waits_for_the_right_commit_and_counts_the_trial(out
         assert result == {"outcome": "early_stopped", "job_id": "job1", "request_id": "r1", "reason": guard["reason"]}
     else:
         assert result["artifact_id"] == "a1" and "outcome" not in result
+
+
+CONCURRENT = {"study": {"implementation": "tests.support.run_programs:Concurrent"}}
+
+
+def test_parallel_calls_restore_cancel_and_complete_in_reverse_order() -> None:
+    recipe = runner(recipes=CONCURRENT)
+    control = StateOnly()
+    control.give(recipe, start())
+    guard = {"expected_run_id": tree(recipe)["active_run_id"], "expected_step": 1}
+    submit = CommandGiven("step", {**guard, **SCORE})
+    [first] = control.give(recipe, submit)
+    assert "step" in recipe.status()["procedure"]["available_commands"]
+    with pytest.raises(ValueError):
+        control.give(recipe, CommandGiven("step", SCORE))
+    [second] = control.give(recipe, submit)
+    assert second.call_id != first.call_id
+    assert recipe.status()["procedure"]["peers"][0]["number"] == 2
+    with pytest.raises(ValueError):
+        control.give(recipe, CommandGiven("finish", guard))
+    restored = runner(recipes=CONCURRENT)
+    assert control.give(restored, TimePassed(2)) == [first, second]
+    cancel = CommandGiven("early_stop", {**guard, "expected_step": 2, "expected_attempt": 0, "reason": "enough"})
+    [stop] = control.give(restored, cancel)
+    assert stop.call_id == second.call_id and stop.cancel
+    control.give(restored, CallFinished(second.call_id, error="cancelled", cancelled_id="e2"))
+    assert control.give(restored, CallFinished(second.call_id, result={"evaluation_id": "late"})) == []
+    [third] = control.give(restored, submit)
+    assert third.call_id != second.call_id
+    control.give(restored, CallFinished(first.call_id, result={"evaluation_id": "e1"}))
+    assert restored.status()["procedure"]["number"] == 3
+    control.give(restored, CallFinished(third.call_id, result={"evaluation_id": "e3"}))
+    assert restored.status()["procedure"]["number"] == 4
+    control.give(restored, CommandGiven("finish", {}))
+    result = runs(restored)[0]["result"]
+    assert [result[str(i)]["evaluation_id"] for i in (1, 2, 3)] == ["e1", "e2", "e3"]
+
+
+def test_parallel_failure_drains_sibling_then_retries_only_the_failed_step() -> None:
+    recipe = runner(recipes=CONCURRENT)
+    control = StateOnly()
+    control.give(recipe, start())
+    guard = {"expected_run_id": tree(recipe)["active_run_id"], "expected_step": 1}
+    submit = CommandGiven("step", {**guard, **SCORE})
+    [first] = control.give(recipe, submit)
+    [second] = control.give(recipe, submit)
+    control.give(recipe, CallFinished(first.call_id, error="failed"))
+    assert "step" not in recipe.status()["procedure"]["available_commands"]
+    control.give(recipe, CallFinished(second.call_id, result={"evaluation_id": "e2"}))
+    assert recipe.status()["procedure"]["status"] == "paused"
+    [retry] = control.give(recipe, CommandGiven("retry", guard))
+    assert retry.call_id not in (first.call_id, second.call_id)
+    control.give(recipe, CallFinished(retry.call_id, result={"evaluation_id": "e1"}))
+    assert recipe.status()["procedure"]["number"] == 3
+
+
+def test_parallel_training_needs_isolation_and_recovers_each_request() -> None:
+    request = {"kind": "train", "request": {"train_from": "base"}}
+    for isolated in (False, True):
+        recipe = runner(recipes=CONCURRENT, kinds=["train"], isolated_training=isolated, live_training=not isolated)
+        control = StateOnly()
+        control.give(recipe, start())
+        guard = {"expected_run_id": tree(recipe)["active_run_id"], "expected_step": 1}
+        submit = CommandGiven("step", {**guard, **request})
+        [first] = control.give(recipe, submit)
+        if not isolated:
+            with pytest.raises(ValueError):
+                control.give(recipe, submit)
+            continue
+        [second] = control.give(recipe, submit)
+        assert first.request["isolated"] and second.request["isolated"]
+        control.give(recipe, CallFinished(second.call_id, result={"request_id": "b"}))
+        restored = runner(recipes=CONCURRENT, kinds=["train"], isolated_training=True, live_training=False)
+        assert control.give(restored, TimePassed(3)) == [first]
+        control.give(restored, CallFinished(first.call_id, result={"request_id": "a"}))
+        outcome = JobOutcome("job", "swift", "finished")
+        control.give(restored, JobEnded("job", outcome, "b", "m2"))
+        control.give(restored, JobEnded("job", outcome, "a", "m1"))
+        control.give(restored, CommandGiven("finish", {}))
+        result = runs(restored)[0]["result"]
+        assert [result[str(i)]["artifact_id"] for i in (1, 2)] == ["m1", "m2"]
