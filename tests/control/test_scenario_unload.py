@@ -153,6 +153,19 @@ def test_idle_unload_runs_after_the_configured_idle_time(tmp_path) -> None:
 
 
 @pytest.mark.unit
+def test_publishing_serving_requests_is_not_a_use_of_the_scenario(tmp_path) -> None:
+    dispatcher = make_dispatcher(tmp_path)
+    try:
+        dispatcher.get_or_create_scenario("math")
+        after_last_use = time.monotonic()
+        assert dispatcher.publisher is not None and dispatcher.publisher.run_once()
+        # The idle unload reads this. The publisher runs each second, so its read must not count as a use.
+        assert dispatcher.registry.unused_since(after_last_use) == ("math",)
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
 def test_scenario_with_untrained_records_stays_loaded(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path, backend=StepJobs(tmp_path / "candidates"))
     try:

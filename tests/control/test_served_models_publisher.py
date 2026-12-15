@@ -66,7 +66,7 @@ class Registry:
     def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:
         return (self.scenario,)
 
-    def get_loaded(self, scenario: str) -> SimpleNamespace | None:
+    def get_optional(self, scenario: str) -> SimpleNamespace | None:
         return self.scenario if scenario == "math" else None
 
 
@@ -282,3 +282,28 @@ def test_a_manual_retry_starts_at_once_and_resets_the_delay() -> None:
     assert store.served_models.current_request("math").id == manual.id
     publisher.run_once(now=121.0)
     assert store.served_models.current_request("math").metadata == {AUTOMATIC_RETRIES: 1}
+
+
+@pytest.mark.unit
+def test_unloading_a_scenario_before_desired_keeps_its_published_request() -> None:
+    class UnloadingRegistry(Registry):
+        def __init__(self, runtime: Runtime) -> None:
+            super().__init__(runtime)
+            self.loaded = True
+
+        def get_optional(self, scenario: str) -> SimpleNamespace | None:
+            return super().get_optional(scenario) if self.loaded else None
+
+    store = coordination()
+    registry = UnloadingRegistry(Runtime())
+    lease = store.control_lease.acquire("control", now=0.0)
+    publisher = ServedModelsPublisher(registry, store, Instance(), lease, instance_id="control", stop_delay_seconds=60)
+    assert publisher.run_once(now=0.0)
+    published = store.served_models.current_request("math")
+    assert published is not None and published.payload["artifact_id"] == "artifact-1"
+
+    # The scenario unloads after loaded_scenarios() snapshots it and before desired() reads it.
+    registry.loaded = False
+    assert publisher.desired("math") is None
+    assert publisher.run_once(now=1.0)
+    assert store.served_models.current_request("math").id == published.id
